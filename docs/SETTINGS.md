@@ -121,7 +121,7 @@ allowlist — appearance and editor/terminal behavior:
 `theme`, `format_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
 which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
-`disable_inline_values`, `disable_save_before_debug`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
+`disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`.
@@ -162,6 +162,7 @@ setting means the same thing on either path.
 | `editor.autoClosingBrackets: "never"` | `disable_auto_close_pairs` |
 | `debug.inlineValues` | `disable_inline_values` (`false` or `"off"` turns them off) |
 | `debug.saveBeforeStart: "none"` | `disable_save_before_debug` (every other value saves before a launch, a task or a Testing run) |
+| `workbench.editor.enablePreviewFromQuickOpen` | `quick_open_preview` (off by default, so Quick Open pins its picks) |
 | `terminal.integrated.copyOnSelection` | `copy_on_select` |
 | `explorer.compactFolders` | `disable_compact_folders` (negated) |
 | `files.exclude` | `files_exclude` (see below) |

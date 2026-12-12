@@ -1,6 +1,7 @@
 //! Hover, and rust-analyzer's own requests (expand macro, parent module and others).
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// The answer to one of rust-analyzer's own requests (#1626), raw; `Err`
 /// says why there is none (no rust-analyzer for the file, or its error).
@@ -91,7 +92,7 @@ impl WorkerState {
             )))
         };
         let Some(doc) = self.docs.get(&path) else {
-            let _ = tx.send(not_running());
+            let _ = tx.send_to_ui(not_running());
             return;
         };
         let key = (doc.language, doc.project_root.clone());
@@ -103,7 +104,7 @@ impl WorkerState {
                 .map(|c| c.client.clone())
         });
         let (Some(client_arc), Ok(uri)) = (picked, Url::from_file_path(&path)) else {
-            let _ = tx.send(not_running());
+            let _ = tx.send_to_ui(not_running());
             return;
         };
         let params = request.params(&uri, line, character);
@@ -120,7 +121,7 @@ impl WorkerState {
                     request.method()
                 ));
             }
-            let _ = tx.send(RustAnalyzerResult {
+            let _ = tx.send_to_ui(RustAnalyzerResult {
                 request_id,
                 request,
                 outcome,
@@ -140,7 +141,7 @@ impl WorkerState {
         // one: the app holds a problem's message until the reply, and Show
         // Hover says when there is nothing (#1518).
         let none = || {
-            let _ = tx.send(HoverResult {
+            let _ = tx.send_to_ui(HoverResult {
                 request_id,
                 text: None,
             });
@@ -173,7 +174,7 @@ impl WorkerState {
                 "hover response id={request_id} server={server_name} has_text={}",
                 text.is_some()
             ));
-            let _ = tx.send(HoverResult { request_id, text });
+            let _ = tx.send_to_ui(HoverResult { request_id, text });
         });
     }
 }

@@ -14,6 +14,7 @@ impl SearchPanel {
         self.carets[SearchField::Query.index()] = None;
         self.carets[SearchField::Replace.index()] = None;
         self.hits.clear();
+        self.hits_revision = self.hits_revision.wrapping_add(1);
         self.selected = 0;
         self.scroll = 0;
         self.selection = None;
@@ -104,6 +105,7 @@ impl SearchPanel {
         }
         merged.extend(rest);
         self.hits = merged;
+        self.hits_revision = self.hits_revision.wrapping_add(1);
     }
 
     /// `query_error` for the current query and toggles, compiled once per
@@ -124,6 +126,7 @@ impl SearchPanel {
     #[cfg(test)]
     pub fn run_query(&mut self) {
         self.hits.clear();
+        self.hits_revision = self.hits_revision.wrapping_add(1);
         self.add_hits(search_workspace(&self.root, &self.query, self.opts));
         self.selected = 0;
         self.scroll = 0;

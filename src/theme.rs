@@ -103,6 +103,14 @@ impl SyntaxPalette {
         tag: (0xf0, 0x8c, 0x8c),
         fg: (0xd3, 0xd9, 0xd8),
     };
+
+    /// Croft Present's code palette: Croft Loch's tones with a hair
+    /// brighter comment ink so every role clears 4.5:1 even over the brightest
+    /// top-left teal and bottom-right amber corners of the ambient glow.
+    pub const PRESENT: SyntaxPalette = SyntaxPalette {
+        comment: (0x7e, 0x90, 0x8e),
+        ..SyntaxPalette::LOCH
+    };
 }
 
 /// The layered surfaces a `surfaces` theme paints in place of pane boxes
@@ -143,10 +151,83 @@ impl Surfaces {
     }
 }
 
+/// Dual-corner radial ambient glow painted across pane backgrounds
+/// (Croft Present): a cool teal aura anchored at the top-left and a
+/// warm amber aura anchored at the bottom-right, settling to the obsidian
+/// canvas through the middle. Evaluated per cell with a C2-smooth polynomial
+/// radial kernel `(1 - d^2)^3` (zero `sqrt` calls, zero allocations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbientGlow {
+    /// Peak additive RGB of the top-left radial glow on pure black.
+    pub top_left: (u8, u8, u8),
+    /// Peak additive RGB of the bottom-right radial glow on pure black.
+    pub bottom_right: (u8, u8, u8),
+}
+
+impl AmbientGlow {
+    /// Croft's presentation glow: cool teal in the top-left and warm amber
+    /// (a low-intensity relative of [`BRAND_ORANGE`]) in the bottom-right.
+    pub const DEFAULT: AmbientGlow = AmbientGlow {
+        top_left: (0x10, 0x28, 0x26),
+        bottom_right: (0x24, 0x14, 0x0a),
+    };
+
+    /// Smooth C2 radial falloff in `0.0..=1.0` for normalized offset `(dx, dy)`
+    /// from a glow center (`0.0` outside the unit ellipse, `1.0` at center).
+    #[inline]
+    fn radial_weight(dx: f32, dy: f32) -> f32 {
+        let d2 = dx * dx + dy * dy;
+        if d2 >= 1.0 {
+            0.0
+        } else {
+            let w = 1.0 - d2;
+            w * w * w
+        }
+    }
+
+    /// Sample the additive glow RGB at normalized frame coordinates
+    /// `u, v in 0.0..=1.0` (top-left `(0, 0)` to bottom-right `(1, 1)`).
+    #[inline]
+    pub fn sample(self, u: f32, v: f32) -> (u8, u8, u8) {
+        let w_tl = Self::radial_weight((u - 0.14) / 0.62, (v - 0.06) / 0.68);
+        let w_br = Self::radial_weight((u - 0.88) / 0.66, (v - 0.94) / 0.68);
+        let ch = |tl: u8, br: u8| {
+            (f32::from(tl) * w_tl + f32::from(br) * w_br)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (
+            ch(self.top_left.0, self.bottom_right.0),
+            ch(self.top_left.1, self.bottom_right.1),
+            ch(self.top_left.2, self.bottom_right.2),
+        )
+    }
+
+    /// Apply the ambient glow at `(u, v)` onto a resting surface color `base`
+    /// scaled by `strength` (`1.0` on the obsidian canvas, attenuated on
+    /// elevated chrome so surface separation stays crisp everywhere).
+    #[inline]
+    pub fn apply_to_surface(
+        self,
+        base: (u8, u8, u8),
+        u: f32,
+        v: f32,
+        strength: f32,
+    ) -> (u8, u8, u8) {
+        let g = self.sample(u, v);
+        let add = |b: u8, d: u8| {
+            (f32::from(b) + f32::from(d) * strength)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (add(base.0, g.0), add(base.1, g.1), add(base.2, g.2))
+    }
+}
+
 /// A complete IDE color palette. `Copy` and cheap to pass by value: the strings
 /// are interned to `&'static` when loaded from a manifest, and the colors are
 /// plain bytes. Equality is by value, so a registry-loaded theme compares equal
-/// to the matching [`Theme::LOCH`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
+/// to the matching [`Theme::LOCH`]/[`Theme::PRESENT`]/[`Theme::BLACK`]/[`Theme::DARK_BLUE`] const.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     id: &'static str,
@@ -176,6 +257,9 @@ pub struct Theme {
     high_contrast: bool,
     /// Layered surfaces instead of boxed panes: see [`Theme::surfaces`].
     surfaces: Option<Surfaces>,
+    /// Dual-corner radial ambient glow across pane backgrounds: see
+    /// [`Theme::ambient_glow`].
+    ambient_glow: Option<AmbientGlow>,
 }
 
 impl Theme {
@@ -205,6 +289,7 @@ impl Theme {
         tab_pill: (0x3c, 0x8a, 0x7e),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Croft Loch — the default: Croft Black's canvas and teal drawn as
@@ -239,6 +324,40 @@ impl Theme {
             hairline: (0x23, 0x28, 0x2a),
             muted: (0x7d, 0x87, 0x86),
         }),
+        ambient_glow: None,
+    };
+
+    /// Croft Present — Croft's presentation look: layered obsidian
+    /// surfaces bathed in a subtle teal-to-amber ambient radial glow across
+    /// every pane background, with the brand gradient along the focused pane's
+    /// top edge. Values mirror the bundled manifest.
+    pub const PRESENT: Theme = Theme {
+        id: "present",
+        label: "Croft Present",
+        bg: (0x00, 0x00, 0x00),
+        accent: (0x4f, 0xb1, 0xa6),
+        selection: (0x26, 0x4f, 0x4a),
+        search: (0x0b, 0x0d, 0x0e),
+        button: (0x0e, 0x7e, 0x76),
+        gradient: true,
+        osk_key: (0x20, 0x24, 0x2b),
+        osk_special: (0x14, 0x16, 0x1b),
+        osk_armed: (0x0e, 0x7e, 0x76),
+        ansi: VSCODE_ANSI,
+        syntax: SyntaxPalette::PRESENT,
+        tab_strip: (0x0e, 0x10, 0x11),
+        tab_inactive: (0x0e, 0x10, 0x11),
+        tab_active: (0x00, 0x00, 0x00),
+        tab_hover: (0x1b, 0x1d, 0x1e),
+        tab_pill: (0x2e, 0x30, 0x31),
+        high_contrast: false,
+        surfaces: Some(Surfaces {
+            chrome: (0x0e, 0x10, 0x11),
+            raised: (0x15, 0x18, 0x19),
+            hairline: (0x23, 0x28, 0x2a),
+            muted: (0x8a, 0x96, 0x95),
+        }),
+        ambient_glow: Some(AmbientGlow::DEFAULT),
     };
 
     /// Croft Dark (Blue) — the historical look. Const mirror of the manifest,
@@ -265,6 +384,7 @@ impl Theme {
         tab_pill: (0x4e, 0x9a, 0xff),
         high_contrast: false,
         surfaces: None,
+        ambient_glow: None,
     };
 
     /// Every available theme in pick-list order, loaded once from the bundled +
@@ -344,6 +464,7 @@ impl Theme {
             tab_pill: hex_or(&d.tab_close_pill, accent),
             high_contrast: d.high_contrast,
             surfaces: d.surfaces.then(|| surfaces_from_decl(d)),
+            ambient_glow: d.ambient_glow.then(|| ambient_glow_from_decl(d)),
             gradient: d.gradient,
             osk_key: parse_hex(&d.osk_key),
             osk_special: parse_hex(&d.osk_special),
@@ -387,11 +508,18 @@ impl Theme {
     /// Resolve a persisted `id` to a theme, falling back to the default for
     /// anything unrecognized (forward/backward-compatible prefs).
     pub fn from_id(id: &str) -> Self {
-        Theme::all()
-            .iter()
-            .find(|t| t.id == id)
-            .copied()
-            .unwrap_or_else(Theme::default_theme)
+        let all = Theme::all();
+        if let Some(theme) = all.iter().find(|t| t.id == id) {
+            return *theme;
+        }
+        // Keep configs persisted under the old `"presentability"` id loading
+        // Croft Present after the rename.
+        if id == "presentability"
+            && let Some(theme) = all.iter().find(|t| t.id == "present")
+        {
+            return *theme;
+        }
+        Theme::default_theme()
     }
 
     /// Stable on-disk identifier, persisted in the prefs file.
@@ -446,6 +574,12 @@ impl Theme {
         self.surfaces
     }
 
+    /// Dual-corner radial ambient glow painted across pane backgrounds (Croft
+    /// Present), or `None` for a flat background.
+    pub fn ambient_glow(self) -> Option<AmbientGlow> {
+        self.ambient_glow
+    }
+
     /// Adapt a hardcoded dark-chrome color to the active theme. On every
     /// dark theme but a high contrast or `surfaces` one this is the identity,
     /// so wrapping a legacy constant in `theme.ui(..)` is byte-for-byte
@@ -478,6 +612,34 @@ impl Theme {
             return rgb(c);
         }
         light_ui(dark)
+    }
+
+    /// Adapt a foreground-only icon color (file-type devicons, folder and
+    /// symbol icons) to the active theme (#1024). Unlike [`Theme::ui`], which
+    /// must distinguish dark background fills from light foregrounds on light
+    /// themes, an icon color is always foreground text — so dark saturated
+    /// hues like Python blue (`#3572a5`) or HTML orange (`#e44d26`) keep their
+    /// hue and are darkened only as needed to reach readable contrast on light
+    /// surfaces instead of being washed into pale background fills.
+    pub fn icon_fg(self, dark: Color) -> Color {
+        if !self.is_light() {
+            return self.ui(dark);
+        }
+        let Color::Rgb(r, g, b) = dark else {
+            return self.ui(dark);
+        };
+        let ratio = if self.high_contrast { 7.0 } else { 4.5 };
+        let bg = if self.high_contrast {
+            (0xff, 0xff, 0xff)
+        } else {
+            self.bg
+        };
+        // Check against both the editor canvas and the slightly shaded
+        // sidebar/status chrome (~9% darker than canvas, e.g. #e8e8e8 on
+        // Croft Light) so file icons read cleanly across every light panel.
+        let chrome_bg = blend((0x00, 0x00, 0x00), 0.09, bg);
+        let raised = raise_contrast((r, g, b), bg, (0x00, 0x00, 0x00), ratio);
+        rgb(raise_contrast(raised, chrome_bg, (0x00, 0x00, 0x00), ratio))
     }
 
     /// [`Theme::ui`] for a dark `surfaces` theme. croft's hardcoded chrome is
@@ -590,7 +752,7 @@ fn light_ui(dark: Color) -> Color {
         // else (Reset, the legible named colors, indexed) passes through.
         return match dark {
             Color::White => Color::Rgb(0x1f, 0x1f, 0x1f),
-            Color::Yellow | Color::LightYellow => Color::Rgb(0xbf, 0x88, 0x03),
+            Color::Yellow | Color::LightYellow => Color::Rgb(0x8a, 0x5b, 0x00),
             Color::Green | Color::LightGreen => Color::Rgb(0x10, 0x7c, 0x10),
             Color::Cyan | Color::LightCyan => Color::Rgb(0x05, 0x98, 0xbc),
             Color::Gray => Color::Rgb(0x61, 0x61, 0x61),
@@ -653,10 +815,9 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         (0x4e, 0x9a, 0xff) => (0x00, 0x5f, 0xb8),
         (0x88, 0xc0, 0xd0) => (0x00, 0x5f, 0xb8),
         // -- status hues (dark-tuned pastels -> saturated-on-white) ----
-        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
-        (0xe5, 0xc0, 0x7b) => (0xbf, 0x88, 0x03),
-        (0xeb, 0xcb, 0x8b) => (0xbf, 0x88, 0x03),
-        (0xcc, 0xa7, 0x00) => (0xbf, 0x88, 0x03),
+        (0xe5, 0xc0, 0x7b) => (0x8a, 0x5b, 0x00),
+        (0xeb, 0xcb, 0x8b) => (0x8a, 0x5b, 0x00),
+        (0xcc, 0xa7, 0x00) => (0x8a, 0x5b, 0x00),
         (0xff, 0xa5, 0x00) => (0xc0, 0x6c, 0x00),
         (0xff, 0x9d, 0x2f) => (0xc0, 0x6c, 0x00),
         (0xe0, 0x9a, 0x4e) => (0xc0, 0x6c, 0x00),
@@ -669,12 +830,12 @@ fn light_vocab((r, g, b): (u8, u8, u8)) -> Option<(u8, u8, u8)> {
         // The luminance flip would land both on one dull plum, losing hover.
         (0xdb, 0x61, 0xa2) => (0xbf, 0x39, 0x89),
         (0xf7, 0x78, 0xba) => (0x99, 0x28, 0x6e),
-        // Fills that carry BLACK text (the editor block cursor, the
-        // active search-match band): they must stay light so the black
-        // glyph keeps its contrast, not be darkened as if they were
-        // foregrounds (review round 1).
+        // Fills that carry BLACK text (the editor block cursor, search-match
+        // bands, quick-select badges): they must stay light enough for black
+        // glyphs to keep >= 4.5:1 contrast, not be darkened as foregrounds.
         (0xae, 0xc6, 0xff) => (0xad, 0xd6, 0xff),
         (0xff, 0x8c, 0x2a) => (0xff, 0x8c, 0x2a),
+        (0xff, 0xd7, 0x4a) => (0xbf, 0x88, 0x03),
         _ => return None,
     })
 }
@@ -709,7 +870,8 @@ impl Theme {
     /// built-in dark theme has a light accent, so black text is unchanged
     /// there; a dark accent (Croft Light's #005fb8) flips to white.
     pub fn accent_contrast_fg(self) -> Color {
-        if luma(self.accent) < 128.0 {
+        if contrast_ratio((0xff, 0xff, 0xff), self.accent) >= contrast_ratio((0, 0, 0), self.accent)
+        {
             Color::White
         } else {
             Color::Black
@@ -1257,6 +1419,7 @@ fn blend(fg: (u8, u8, u8), alpha: f32, bg: (u8, u8, u8)) -> (u8, u8, u8) {
 fn parse_hex(s: &str) -> (u8, u8, u8) {
     let h = s.strip_prefix('#').unwrap_or(s);
     if h.len() == 6
+        && h.is_ascii()
         && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1297,6 +1460,15 @@ fn surfaces_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> Surfaces {
     }
 }
 
+/// An `ambient_glow` theme's corner glow peaks, defaulting any omitted corner
+/// to Croft's presentation teal and warm amber ([`AmbientGlow::DEFAULT`]).
+fn ambient_glow_from_decl(d: &crate::lsp::manifest::ThemeDecl) -> AmbientGlow {
+    AmbientGlow {
+        top_left: hex_or(&d.glow_top_left, AmbientGlow::DEFAULT.top_left),
+        bottom_right: hex_or(&d.glow_bottom_right, AmbientGlow::DEFAULT.bottom_right),
+    }
+}
+
 /// Parse an optional `#rrggbb`, falling back to `default` when the string is
 /// empty (the field was omitted in the manifest) — lets a theme override only
 /// the syntax colors it cares about and inherit Base16 for the rest.
@@ -1314,92 +1486,100 @@ fn intern(s: &str) -> &'static str {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dark_blue_keeps_the_historical_background() {
-        assert_eq!(Theme::DARK_BLUE.editor_bg_rgb(), (0x1e, 0x22, 0x2e));
+    fn high_contrast_pair() -> [Theme; 2] {
+        [Theme::from_id("hc-black"), Theme::from_id("hc-light")]
     }
 
-    #[test]
-    fn black_is_true_black() {
-        assert_eq!(Theme::BLACK.editor_bg_rgb(), (0x00, 0x00, 0x00));
+    fn color_luma(c: Color) -> f32 {
+        let Color::Rgb(r, g, b) = c else {
+            panic!("expected Rgb, got {c:?}");
+        };
+        luma((r, g, b))
     }
 
+    /// `parse_hex` and `hex_or` parse `#rrggbb` / `rrggbb`, degrade safely on
+    /// malformed or multi-byte UTF-8 inputs, and preserve defaults on empty strings.
     #[test]
-    fn parse_hex_reads_rrggbb_and_degrades_to_black() {
-        assert_eq!(parse_hex("#1e222e"), (0x1e, 0x22, 0x2e));
-        assert_eq!(parse_hex("000000"), (0, 0, 0));
-        assert_eq!(parse_hex("nonsense"), (0, 0, 0));
+    fn parse_hex_and_hex_or_handle_valid_malformed_and_utf8_inputs() {
+        for (raw, want) in [
+            ("#1e222e", (0x1e, 0x22, 0x2e)),
+            ("000000", (0, 0, 0)),
+            ("nonsense", (0, 0, 0)),
+            // Six UTF-8 bytes whose byte offset 2 falls mid-character must not panic.
+            ("a€ab", (0, 0, 0)),
+            ("#a€ab", (0, 0, 0)),
+        ] {
+            assert_eq!(parse_hex(raw), want, "parse_hex({raw:?})");
+        }
+        assert_eq!(hex_or("", (1, 2, 3)), (1, 2, 3));
+        assert_eq!(hex_or("#0a0b0c", (1, 2, 3)), (0x0a, 0x0b, 0x0c));
     }
 
+    /// Bundled manifest themes match the baked-in const palettes (including
+    /// historical tab-strip chrome), round-trip through `from_id`, and fall back
+    /// to Croft Loch on empty or unknown ids.
     #[test]
-    fn bundled_manifest_themes_match_the_const_palettes() {
-        // The data move must be byte-for-byte: the baked-in manifest reproduces
-        // the historical const palettes exactly.
-        assert_eq!(
-            Theme::from_id("black"),
-            Theme::BLACK,
-            "manifest == const BLACK"
-        );
-        assert_eq!(
-            Theme::from_id("dark-blue"),
-            Theme::DARK_BLUE,
-            "manifest == const DARK_BLUE"
-        );
-        assert_eq!(
-            Theme::from_id("loch"),
-            Theme::LOCH,
-            "manifest == const LOCH"
-        );
-    }
+    fn registry_defaults_round_trip_and_const_parity() {
+        assert_eq!(Theme::default_theme(), Theme::LOCH);
+        assert_eq!(Theme::default(), Theme::LOCH);
+        assert_eq!(Theme::from_id(""), Theme::LOCH);
+        assert_eq!(Theme::from_id("chartreuse"), Theme::LOCH);
 
-    #[test]
-    fn built_in_tab_chrome_is_byte_identical_to_the_legacy_constants() {
-        // The tab strip's colors were hardcoded constants in
-        // src/widgets/editor.rs before they became theme data; the two
-        // built-ins must keep rendering exactly as before the move.
+        for (id, expected) in [
+            ("black", Theme::BLACK),
+            ("dark-blue", Theme::DARK_BLUE),
+            ("loch", Theme::LOCH),
+            ("present", Theme::PRESENT),
+        ] {
+            assert_eq!(Theme::from_id(id), expected, "manifest == const `{id}`");
+        }
+
+        for theme in Theme::all() {
+            assert_eq!(Theme::from_id(theme.id()), *theme, "{}", theme.id());
+        }
+
+        // Historical tab-chrome constants preserved byte-identically on built-ins.
         let b = Theme::BLACK;
-        assert_eq!(b.tab_strip_bg(), Color::Rgb(0x1f, 0x24, 0x36));
-        assert_eq!(b.tab_inactive_bg(), Color::Rgb(0x2a, 0x2f, 0x3e));
-        assert_eq!(b.tab_active_bg(), Color::Rgb(0x26, 0x4f, 0x4a));
-        assert_eq!(b.tab_hover_bg(), Color::Rgb(0x2f, 0x35, 0x50));
-        assert_eq!(b.tab_close_pill_bg(), Color::Rgb(0x3c, 0x8a, 0x7e));
+        assert_eq!(
+            (
+                b.tab_strip_bg(),
+                b.tab_inactive_bg(),
+                b.tab_active_bg(),
+                b.tab_hover_bg(),
+                b.tab_close_pill_bg(),
+            ),
+            (
+                Color::Rgb(0x1f, 0x24, 0x36),
+                Color::Rgb(0x2a, 0x2f, 0x3e),
+                Color::Rgb(0x26, 0x4f, 0x4a),
+                Color::Rgb(0x2f, 0x35, 0x50),
+                Color::Rgb(0x3c, 0x8a, 0x7e),
+            )
+        );
         let d = Theme::DARK_BLUE;
-        assert_eq!(d.tab_strip_bg(), Color::Rgb(0x1f, 0x24, 0x36));
-        assert_eq!(d.tab_inactive_bg(), Color::Rgb(0x2a, 0x2f, 0x3e));
-        assert_eq!(d.tab_active_bg(), Color::Rgb(0x1e, 0x3a, 0x6e));
-        assert_eq!(d.tab_hover_bg(), Color::Rgb(0x34, 0x50, 0x7f));
-        assert_eq!(d.tab_close_pill_bg(), Color::Rgb(0x4e, 0x9a, 0xff));
-    }
-
-    #[test]
-    fn manifest_themes_without_tab_colors_derive_them_from_the_palette() {
-        // A theme that declares no tab_* fields still gets full tab chrome:
-        // strip from its secondary panel fill, active tab from its selection,
-        // close pill from its accent. No theme can fall back to another
-        // theme's (navy) chrome.
-        let s = Theme::from_id("solarized-dark");
-        assert_eq!(s.id(), "solarized-dark");
-        assert_eq!(s.tab_strip_bg(), s.search_bg());
-        assert_eq!(s.tab_active_bg(), s.selection());
-        assert_eq!(s.tab_close_pill_bg(), s.accent());
-        assert_ne!(
-            s.tab_strip_bg(),
-            Theme::DARK_BLUE.tab_strip_bg(),
-            "solarized must not wear the built-ins' navy strip"
+        assert_eq!(
+            (
+                d.tab_strip_bg(),
+                d.tab_inactive_bg(),
+                d.tab_active_bg(),
+                d.tab_hover_bg(),
+                d.tab_close_pill_bg(),
+            ),
+            (
+                Color::Rgb(0x1f, 0x24, 0x36),
+                Color::Rgb(0x2a, 0x2f, 0x3e),
+                Color::Rgb(0x1e, 0x3a, 0x6e),
+                Color::Rgb(0x34, 0x50, 0x7f),
+                Color::Rgb(0x4e, 0x9a, 0xff),
+            )
         );
     }
 
+    /// All bundled editor-inspired themes parse into the registry, and feature
+    /// flags (`gradient`, `is_light`, `high_contrast`, `surfaces`, `ambient_glow`)
+    /// apply exclusively to the intended themes.
     #[test]
-    fn registry_lists_both_first_party_themes() {
-        let ids: Vec<&str> = Theme::all().iter().map(|t| t.id()).collect();
-        assert!(ids.contains(&"black"));
-        assert!(ids.contains(&"dark-blue"));
-    }
-
-    #[test]
-    fn editor_inspired_themes_all_load() {
-        // Every bundled [[themes]] block must parse (a bad hex or missing field
-        // silently drops the theme via `.ok()`), so pin the full roster.
+    fn bundled_theme_roster_and_feature_flags() {
         let ids: Vec<&str> = Theme::all().iter().map(|t| t.id()).collect();
         for id in [
             "one-dark-pro",
@@ -1415,126 +1595,102 @@ mod tests {
         ] {
             assert!(ids.contains(&id), "theme `{id}` missing from registry");
         }
-        // These are imports of external editor palettes, not croft's own brand:
-        // they must use the flat-accent look, never the teal gradient chrome.
-        // Croft Black and Croft Loch are the brand.
+
         for t in Theme::all() {
-            if !matches!(t.id(), "black" | "loch") {
-                assert!(!t.gradient(), "`{}` must not use gradient chrome", t.id());
-            }
+            let id = t.id();
+            assert_eq!(
+                t.gradient(),
+                matches!(id, "black" | "loch" | "present"),
+                "gradient flag on `{id}`"
+            );
+            assert_eq!(
+                t.is_light(),
+                matches!(id, "light" | "hc-light"),
+                "is_light flag on `{id}`"
+            );
+            assert_eq!(
+                t.high_contrast(),
+                matches!(id, "hc-black" | "hc-light"),
+                "high_contrast flag on `{id}`"
+            );
+            assert_eq!(
+                t.surfaces().is_some(),
+                matches!(id, "loch" | "present"),
+                "surfaces flag on `{id}`"
+            );
+            assert_eq!(
+                t.ambient_glow().is_some(),
+                id == "present",
+                "ambient_glow flag on `{id}`"
+            );
         }
+        assert_eq!(Theme::BLACK.surfaces(), None);
+        assert_eq!(Theme::LOCH.ambient_glow(), None);
+        assert_eq!(Theme::BLACK.ambient_glow(), None);
     }
 
+    /// Imported manifest themes derive omitted tab chrome from their own palette
+    /// and carry distinct syntax and ANSI palettes while built-ins keep defaults.
     #[test]
-    fn imported_themes_carry_their_own_syntax_palette() {
-        // The whole point of the fix: switching theme must recolor code. Pin a
-        // couple of signature token colors so a regression to Base16 is caught.
+    fn imported_and_derived_theme_palettes() {
+        let s = Theme::from_id("solarized-dark");
+        assert_eq!(s.tab_strip_bg(), s.search_bg());
+        assert_eq!(s.tab_active_bg(), s.selection());
+        assert_eq!(s.tab_close_pill_bg(), s.accent());
+        assert_ne!(
+            s.tab_strip_bg(),
+            Theme::DARK_BLUE.tab_strip_bg(),
+            "solarized must not wear the built-ins' navy strip"
+        );
+
         let one_dark = Theme::from_id("one-dark-pro");
-        assert_eq!(one_dark.syntax().keyword, (0xc6, 0x78, 0xdd)); // purple
+        assert_eq!(one_dark.syntax().keyword, (0xc6, 0x78, 0xdd));
         assert_ne!(one_dark.syntax(), SyntaxPalette::BASE16);
 
         let dracula = Theme::from_id("dracula");
-        assert_eq!(dracula.syntax().string, (0xf1, 0xfa, 0x8c)); // yellow
+        assert_eq!(dracula.syntax().string, (0xf1, 0xfa, 0x8c));
         assert_ne!(dracula.syntax().keyword, one_dark.syntax().keyword);
-
-        // Built-ins keep the historical Base16 code colors (no regression).
-        assert_eq!(Theme::BLACK.syntax(), SyntaxPalette::BASE16);
-        assert_eq!(Theme::DARK_BLUE.syntax(), SyntaxPalette::BASE16);
-    }
-
-    #[test]
-    fn imported_themes_carry_their_own_ansi_terminal_palette() {
-        // The terminal palette must follow the theme too, not fall back to the
-        // shared VS Code default. Pin a couple of signature ANSI slots.
-        let dracula = Theme::from_id("dracula").ansi();
-        assert_eq!(dracula[5], (0xff, 0x79, 0xc6)); // magenta = Dracula pink
-        assert_ne!(dracula, VSCODE_ANSI);
+        assert_eq!(dracula.ansi()[5], (0xff, 0x79, 0xc6));
+        assert_ne!(dracula.ansi(), VSCODE_ANSI);
 
         let gruvbox = Theme::from_id("gruvbox-dark").ansi();
-        assert_eq!(gruvbox[1], (0xcc, 0x24, 0x1d)); // red
-        assert_ne!(gruvbox, dracula);
+        assert_eq!(gruvbox[1], (0xcc, 0x24, 0x1d));
+        assert_ne!(gruvbox, dracula.ansi());
 
-        // Built-ins keep the VS Code default ANSI (no regression).
+        assert_eq!(Theme::BLACK.syntax(), SyntaxPalette::BASE16);
+        assert_eq!(Theme::DARK_BLUE.syntax(), SyntaxPalette::BASE16);
         assert_eq!(Theme::BLACK.ansi(), VSCODE_ANSI);
     }
 
-    #[test]
-    fn omitted_syntax_fields_fall_back_to_base16() {
-        assert_eq!(hex_or("", (1, 2, 3)), (1, 2, 3));
-        assert_eq!(hex_or("#0a0b0c", (1, 2, 3)), (0x0a, 0x0b, 0x0c));
-    }
-
-    #[test]
-    fn id_round_trips_through_from_id() {
-        for theme in Theme::all() {
-            assert_eq!(Theme::from_id(theme.id()), *theme);
-        }
-    }
-
-    #[test]
-    fn unknown_id_falls_back_to_default() {
-        assert_eq!(Theme::from_id("chartreuse"), Theme::default_theme());
-    }
-
-    #[test]
-    fn default_is_croft_loch() {
-        assert_eq!(Theme::default_theme(), Theme::LOCH);
-        assert_eq!(Theme::default(), Theme::LOCH);
-        // A config that never picked a theme gets it too.
-        assert_eq!(Theme::from_id(""), Theme::LOCH);
-    }
-
-    #[test]
-    fn black_uses_gradient_brand_chrome_dark_blue_does_not() {
-        assert!(Theme::BLACK.gradient());
-        assert!(!Theme::DARK_BLUE.gradient());
-    }
-
+    /// Croft Light ships VS Code Light Modern's verified chrome, syntax, ANSI,
+    /// and tab-strip palette.
     #[test]
     fn croft_light_ships_the_verified_vscode_light_palette() {
         let l = Theme::from_id("light");
         assert_eq!(l.label(), "Croft Light");
-        assert!(l.is_light(), "white background must classify as light");
+        assert!(l.is_light());
+        assert!(!l.gradient());
         assert_eq!(l.editor_bg_rgb(), (0xff, 0xff, 0xff));
         assert_eq!(l.accent_rgb(), (0x00, 0x5f, 0xb8));
-        assert!(!l.gradient(), "the teal brand gradient is dark chrome");
-        // VS Code Light+ code colors: blue keywords, red strings, green
-        // comments, the Light Modern editor foreground.
         assert_eq!(l.syntax().keyword, (0x00, 0x00, 0xff));
         assert_eq!(l.syntax().string, (0xa3, 0x15, 0x15));
         assert_eq!(l.syntax().comment, (0x00, 0x80, 0x00));
         assert_eq!(l.syntax().fg, (0x3b, 0x3b, 0x3b));
-        // VS Code's light terminal ANSI palette: the dark green and the
-        // grey "white" slots are its signatures.
         assert_eq!(l.ansi()[2], (0x10, 0x7c, 0x10));
         assert_eq!(l.ansi()[7], (0x55, 0x55, 0x55));
-        // Tab chrome: the white active tab lifting off the #f8f8f8 strip.
         assert_eq!(l.tab_strip_bg(), Color::Rgb(0xf8, 0xf8, 0xf8));
         assert_eq!(l.tab_active_bg(), Color::Rgb(0xff, 0xff, 0xff));
     }
 
+    /// `Theme::ui` is the identity on plain dark themes and maps dark chrome
+    /// vocabulary, named colors, unmapped fallbacks, and light-preserving fills
+    /// onto VS Code Light Modern on Croft Light.
     #[test]
-    fn only_the_light_theme_classifies_as_light() {
-        for t in Theme::all() {
-            assert_eq!(
-                t.is_light(),
-                t.id() == "light" || t.id() == "hc-light",
-                "`{}` misclassified by is_light",
-                t.id()
-            );
-        }
-    }
-
-    #[test]
-    fn the_ui_adapter_is_the_identity_on_every_dark_theme() {
-        // The whole sweep's safety net: wrapping a hardcoded chrome color in
-        // `theme.ui(..)` must be byte-for-byte invisible on dark themes.
-        // High contrast themes adapt on purpose (#1548), and so does a
-        // `surfaces` theme (Croft Loch).
-        for t in Theme::all() {
-            if t.is_light() || t.high_contrast() || t.surfaces().is_some() {
-                continue;
-            }
+    fn ui_adapter_dark_identity_and_light_mapping() {
+        for t in Theme::all()
+            .iter()
+            .filter(|t| !t.is_light() && !t.high_contrast() && t.surfaces().is_none())
+        {
             for c in [
                 Color::Rgb(0x16, 0x18, 0x1f),
                 Color::Rgb(0xec, 0xef, 0xf4),
@@ -1545,214 +1701,80 @@ mod tests {
                 assert_eq!(t.ui(c), c, "`{}` must pass {c:?} through", t.id());
             }
         }
-    }
 
-    #[test]
-    fn the_ui_adapter_maps_the_dark_chrome_vocabulary_onto_light() {
         let l = Theme::from_id("light");
-        // The recurring popup constants land on their Light Modern versions.
-        assert_eq!(
-            l.ui(Color::Rgb(0x16, 0x18, 0x1f)),
-            Color::Rgb(0xf8, 0xf8, 0xf8),
-            "popup fill -> quickInput.background"
-        );
-        assert_eq!(
-            l.ui(Color::Rgb(0xec, 0xef, 0xf4)),
-            Color::Rgb(0x3b, 0x3b, 0x3b),
-            "primary text -> Light Modern foreground"
-        );
-        assert_eq!(
-            l.ui(Color::Rgb(0x4e, 0x9a, 0xff)),
-            Color::Rgb(0x00, 0x5f, 0xb8),
-            "accent blue -> focusBorder"
-        );
-        assert_eq!(
-            l.ui(Color::Rgb(0x1e, 0x3a, 0x6e)),
-            Color::Rgb(0xe8, 0xe8, 0xe8),
-            "selected row -> list.activeSelectionBackground"
-        );
-        assert_eq!(
-            l.ui(Color::White),
-            Color::Rgb(0x1f, 0x1f, 0x1f),
-            "white popup titles go near-black"
-        );
-        let luma = |c: Color| {
-            let Color::Rgb(r, g, b) = c else {
-                panic!("adapter must return Rgb, got {c:?}")
-            };
-            0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
-        };
-        // Unmapped colors still land legibly: a light foreground darkens,
-        // a dark fill lightens to near-white.
-        assert!(luma(l.ui(Color::Rgb(0xab, 0xcd, 0xef))) < 128.0);
-        assert!(luma(l.ui(Color::Rgb(0x10, 0x20, 0x30))) > 200.0);
-        // Fills that carry black text (block cursor, active search match)
-        // must stay LIGHT rather than be darkened as foregrounds.
-        assert!(luma(l.ui(Color::Rgb(0xae, 0xc6, 0xff))) > 150.0);
-        assert!(luma(l.ui(Color::Rgb(0xff, 0x8c, 0x2a))) > 150.0);
-    }
-
-    /// #248: the current-line wash is the accent at 8% — a whisper on the
-    /// Black theme, and near-white on Croft Light so black text keeps its
-    /// contrast.
-    #[test]
-    fn current_line_wash_is_a_whisper_of_the_accent() {
-        assert_eq!(Theme::BLACK.current_line_bg(), Color::Rgb(0x06, 0x0e, 0x0d));
-        let l = Theme::from_id("light");
-        let Color::Rgb(r, g, b) = l.current_line_bg() else {
-            panic!("expected Rgb")
-        };
-        assert!(0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) > 230.0);
-    }
-
-    /// Croft Loch's editor draws from its own tones: a visible chrome band
-    /// for the caret's line, apart from the raised sticky headers and the
-    /// teal selection; hairline guides and scrollbar thumb with a brighter
-    /// step for the active guide and a focused pane; faint line numbers;
-    /// and the accent for a secondary caret. Croft Black keeps every value.
-    #[test]
-    fn croft_loch_editor_washes_come_from_its_tones() {
-        let loch = Theme::LOCH;
-        let t = tones(loch).expect("Loch has surfaces");
-        assert_eq!(loch.current_line_bg(), t.chrome());
-        assert_ne!(loch.current_line_bg(), loch.sticky_scroll_bg());
-        assert_ne!(
-            loch.current_line_bg(),
-            loch.ui(Color::Rgb(0x26, 0x4f, 0x78))
-        );
-        assert_eq!(loch.sticky_scroll_bg(), t.raised());
-        assert_eq!(loch.indent_guide(), t.hairline());
-        assert_ne!(loch.indent_guide_active(), loch.indent_guide());
-        assert_eq!(loch.scrollbar_thumb(), t.hairline());
-        let luma = |c: Color| match c {
-            Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
-            _ => panic!("expected Rgb"),
-        };
-        assert!(luma(loch.scrollbar_thumb_focused()) > luma(loch.scrollbar_thumb()));
-        assert_eq!(loch.line_number_fg(), t.faint());
-        assert_eq!(loch.line_number_active(), t.text());
-        assert_eq!(loch.secondary_caret_bg(), loch.accent());
-        let black = Theme::BLACK;
-        assert_eq!(black.line_number_fg(), Color::DarkGray);
-        assert_eq!(black.line_number_active(), Color::Rgb(0xc6, 0xc6, 0xc6));
-        assert_eq!(black.secondary_caret_bg(), Color::Rgb(0xae, 0xc6, 0xff));
-        assert_eq!(black.scrollbar_thumb(), Color::Rgb(0x30, 0x30, 0x30));
-        assert_eq!(black.indent_guide(), Color::Rgb(0x34, 0x34, 0x34));
-        assert_eq!(black.sticky_scroll_bg(), Color::Rgb(0x0f, 0x0f, 0x0f));
-    }
-
-    /// Croft Loch's code palette is its own, tuned for the black canvas,
-    /// and every role stays readable there; the boxed built-ins keep
-    /// Base16 Ocean byte for byte.
-    #[test]
-    fn croft_loch_carries_a_code_palette_for_its_black_canvas() {
-        let p = Theme::LOCH.syntax();
-        assert_eq!(p, SyntaxPalette::LOCH);
-        assert_ne!(p, SyntaxPalette::BASE16);
-        assert_eq!(
-            Theme::from_id("loch").syntax(),
-            p,
-            "manifest mirrors the const"
-        );
-        for (role, c) in [
-            ("comment", p.comment),
-            ("keyword", p.keyword),
-            ("string", p.string),
-            ("constant", p.constant),
-            ("function", p.function),
-            ("type", p.type_),
-            ("tag", p.tag),
-            ("fg", p.fg),
+        for (label, dark, want) in [
+            (
+                "popup fill",
+                Color::Rgb(0x16, 0x18, 0x1f),
+                Color::Rgb(0xf8, 0xf8, 0xf8),
+            ),
+            (
+                "primary text",
+                Color::Rgb(0xec, 0xef, 0xf4),
+                Color::Rgb(0x3b, 0x3b, 0x3b),
+            ),
+            (
+                "accent blue",
+                Color::Rgb(0x4e, 0x9a, 0xff),
+                Color::Rgb(0x00, 0x5f, 0xb8),
+            ),
+            (
+                "selected row",
+                Color::Rgb(0x1e, 0x3a, 0x6e),
+                Color::Rgb(0xe8, 0xe8, 0xe8),
+            ),
+            ("white title", Color::White, Color::Rgb(0x1f, 0x1f, 0x1f)),
         ] {
-            let ratio = contrast_ratio(c, Theme::LOCH.editor_bg_rgb());
-            assert!(ratio >= 4.5, "{role} reads at {ratio:.2}:1");
+            assert_eq!(l.ui(dark), want, "{label}");
         }
-        assert_eq!(Theme::BLACK.syntax(), SyntaxPalette::BASE16);
+        assert!(color_luma(l.ui(Color::Rgb(0xab, 0xcd, 0xef))) < 128.0);
+        assert!(color_luma(l.ui(Color::Rgb(0x10, 0x20, 0x30))) > 200.0);
+        // Fills carrying black text (block cursor, active search match) stay light.
+        assert!(color_luma(l.ui(Color::Rgb(0xae, 0xc6, 0xff))) > 150.0);
+        assert!(color_luma(l.ui(Color::Rgb(0xff, 0x8c, 0x2a))) > 150.0);
     }
 
+    /// #248: current-line wash, accent contrast foreground, and white/black
+    /// derived blends (`ignored_fg`, `sticky_scroll_bg`, `occurrence_bg`) flip
+    /// direction cleanly on light backgrounds while preserving dark values.
     #[test]
-    fn accent_contrast_fg_flips_only_on_dark_accents() {
-        // Built-in dark themes have light accents: black text, unchanged.
+    fn derived_blends_and_accent_contrast() {
+        let l = Theme::from_id("light");
+        assert_eq!(Theme::BLACK.current_line_bg(), Color::Rgb(0x06, 0x0e, 0x0d));
+        assert!(color_luma(l.current_line_bg()) > 230.0);
+
         assert_eq!(Theme::BLACK.accent_contrast_fg(), Color::Black);
         assert_eq!(Theme::DARK_BLUE.accent_contrast_fg(), Color::Black);
-        // Croft Light's #005fb8 accent is dark: white text keeps contrast.
-        assert_eq!(Theme::from_id("light").accent_contrast_fg(), Color::White);
+        assert_eq!(l.accent_contrast_fg(), Color::White);
+
+        assert!(color_luma(l.ignored_fg()) < 200.0, "ignored files visible");
+        assert!(color_luma(l.sticky_scroll_bg()) < 254.0);
+        assert!(
+            color_luma(l.occurrence_bg()) > 180.0,
+            "occurrence stays wash"
+        );
+        assert_eq!(Theme::BLACK.ignored_fg(), Color::Rgb(0x8c, 0x8c, 0x8c));
     }
 
+    /// #225, #1940: activity-bar icon and sponsor-heart inks follow dark chrome,
+    /// VS Code Light Modern contrast, and Croft Loch's stepped surface tones.
     #[test]
-    fn derived_blends_flip_direction_on_the_light_background() {
+    fn activity_icon_and_sponsor_heart_inks() {
         let l = Theme::from_id("light");
-        let luma = |c: Color| {
-            let Color::Rgb(r, g, b) = c else {
-                panic!("expected Rgb, got {c:?}")
-            };
-            0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
-        };
-        // The white-blend helpers must darken on white, not brighten into
-        // invisibility: ignored files a readable grey, sticky headers a
-        // shade below the editor surface, occurrence tints a light wash
-        // that keeps black text legible.
-        assert!(
-            luma(l.ignored_fg()) < 200.0,
-            "ignored files must stay visible"
-        );
-        assert!(luma(l.sticky_scroll_bg()) < 255.0 - 1.0);
-        assert!(
-            luma(l.occurrence_bg()) > 180.0,
-            "occurrence tint must stay a wash"
-        );
-        // Dark themes keep their historical values.
-        assert_eq!(
-            Theme::BLACK.ignored_fg(),
-            Color::Rgb(0x8c, 0x8c, 0x8c),
-            "black ignored grey unchanged"
-        );
-    }
-
-    /// Issue #225: the activity-bar icons are baked as inline images with a
-    /// tint chosen away from the render call site, so the palette has to come
-    /// from the theme. On a light bar the dark chrome's white ink would paint
-    /// the selected icon invisible.
-    #[test]
-    fn light_activity_icon_ink_is_vs_code_light_modern() {
-        let l = Theme::from_id("light");
-        assert_eq!(
-            l.activity_icon_active_rgb(),
-            (0x1f, 0x1f, 0x1f),
-            "selected / hovered icon = activityBar.foreground"
-        );
-        assert_eq!(
-            l.activity_icon_inactive_rgb(),
-            (0x61, 0x61, 0x61),
-            "resting icon = activityBar.inactiveForeground"
-        );
-        assert_eq!(
-            l.activity_icon_pill_rgb(),
-            (0x00, 0x5f, 0xb8),
-            "selection bar = activityBar.activeBorder"
-        );
-        // Every ink must read against the bar it is painted on, and the
-        // selected icon must be darker than the resting ones so selection
-        // survives without relying on the pill alone.
+        assert_eq!(l.activity_icon_active_rgb(), (0x1f, 0x1f, 0x1f));
+        assert_eq!(l.activity_icon_inactive_rgb(), (0x61, 0x61, 0x61));
+        assert_eq!(l.activity_icon_pill_rgb(), (0x00, 0x5f, 0xb8));
         let bar = luma(l.editor_bg_rgb());
         for ink in [
             l.activity_icon_active_rgb(),
             l.activity_icon_inactive_rgb(),
             l.activity_icon_pill_rgb(),
         ] {
-            assert!(
-                bar - luma(ink) > 90.0,
-                "{ink:?} must contrast against the light activity bar"
-            );
+            assert!(bar - luma(ink) > 90.0, "{ink:?} contrast on light bar");
         }
-        assert!(
-            luma(l.activity_icon_active_rgb()) < luma(l.activity_icon_inactive_rgb()),
-            "the selected icon reads stronger than the resting ones"
-        );
-    }
+        assert!(luma(l.activity_icon_active_rgb()) < luma(l.activity_icon_inactive_rgb()));
 
-    #[test]
-    fn dark_activity_icon_ink_keeps_the_historical_chrome() {
         for t in Theme::all()
             .iter()
             .filter(|t| !t.is_light() && !t.high_contrast() && t.surfaces().is_none())
@@ -1761,19 +1783,10 @@ mod tests {
             assert_eq!(t.activity_icon_inactive_rgb(), (0x9d, 0xa5, 0xb4));
             assert_eq!(t.activity_icon_pill_rgb(), (0x4e, 0x9a, 0xff));
         }
-        // Croft Loch's selection bar is its own teal, not the VS Code blue.
-        let loch = Theme::from_id("loch");
-        assert_eq!(loch.activity_icon_pill_rgb(), loch.accent_rgb());
-    }
 
-    /// Croft Loch's activity bar recedes: icons rest in the muted ink, hover
-    /// lifts one to body text, the selected one is the strong ink, and the
-    /// sponsor heart rests muted with its pink kept for the pointer. Every
-    /// other theme's hover is still its active ink.
-    #[test]
-    fn croft_loch_activity_icons_rest_muted_and_hover_a_step_below_selected() {
         let loch = Theme::from_id("loch");
         let t = tones(loch).unwrap();
+        assert_eq!(loch.activity_icon_pill_rgb(), loch.accent_rgb());
         assert_eq!(loch.activity_icon_inactive_rgb(), t.muted);
         assert_eq!(loch.activity_icon_hover_rgb(), t.text);
         assert_eq!(loch.activity_icon_active_rgb(), t.strong);
@@ -1791,56 +1804,122 @@ mod tests {
                 theme.label()
             );
         }
-    }
 
-    /// #1940: the sponsor heart is GitHub Sponsors' pink on a dark bar and
-    /// GitHub's light-mode pink on Croft Light. On every theme its hover is a
-    /// different ink, so the pointer still shows on it.
-    #[test]
-    fn the_sponsor_heart_wears_github_sponsors_pink_and_hover_shows() {
         assert_eq!(Theme::BLACK.activity_sponsor_rgb(), (0xdb, 0x61, 0xa2));
-        assert_eq!(
-            Theme::from_id("light").activity_sponsor_rgb(),
-            (0xbf, 0x39, 0x89)
-        );
-        for t in Theme::all() {
+        assert_eq!(l.activity_sponsor_rgb(), (0xbf, 0x39, 0x89));
+        for theme in Theme::all() {
             assert_ne!(
-                t.activity_sponsor_rgb(),
-                t.activity_sponsor_hover_rgb(),
+                theme.activity_sponsor_rgb(),
+                theme.activity_sponsor_hover_rgb(),
                 "{}",
-                t.label()
+                theme.label()
             );
         }
     }
 
-    fn high_contrast_pair() -> [Theme; 2] {
-        [Theme::from_id("hc-black"), Theme::from_id("hc-light")]
+    /// Croft Loch layers surfaces on Croft Black's canvas, derives editor washes
+    /// from its tones (while Croft Black keeps legacy constants), and moves navy
+    /// chrome onto its surfaces while leaving status hues untouched.
+    #[test]
+    fn croft_loch_surfaces_tones_and_ui_adapter() {
+        let loch = Theme::from_id("loch");
+        let s = loch.surfaces().expect("Croft Loch draws surfaces");
+        assert_eq!(loch.label(), "Croft Loch");
+        assert_eq!(loch.editor_bg_rgb(), (0x00, 0x00, 0x00));
+        assert_eq!(loch.accent_rgb(), Theme::BLACK.accent_rgb());
+        assert_eq!(s.chrome, (0x0e, 0x10, 0x11));
+        assert_eq!(s.raised, (0x15, 0x18, 0x19));
+        assert_eq!(s.hairline, (0x23, 0x28, 0x2a));
+        assert_eq!(s.muted, (0x7d, 0x87, 0x86));
+        assert_eq!(loch.tab_active_bg(), loch.editor_bg());
+        assert_eq!(loch.tab_strip_bg(), s.chrome());
+
+        // Editor washes from tones vs Croft Black legacy values.
+        let t = tones(loch).expect("Loch has tones");
+        assert_eq!(loch.current_line_bg(), t.chrome());
+        assert_ne!(loch.current_line_bg(), loch.sticky_scroll_bg());
+        assert_ne!(
+            loch.current_line_bg(),
+            loch.ui(Color::Rgb(0x26, 0x4f, 0x78))
+        );
+        assert_eq!(loch.sticky_scroll_bg(), t.raised());
+        assert_eq!(loch.indent_guide(), t.hairline());
+        assert_ne!(loch.indent_guide_active(), loch.indent_guide());
+        assert_eq!(loch.scrollbar_thumb(), t.hairline());
+        assert!(color_luma(loch.scrollbar_thumb_focused()) > color_luma(loch.scrollbar_thumb()));
+        assert_eq!(loch.line_number_fg(), t.faint());
+        assert_eq!(loch.line_number_active(), t.text());
+        assert_eq!(loch.secondary_caret_bg(), loch.accent());
+
+        let black = Theme::BLACK;
+        assert_eq!(black.line_number_fg(), Color::DarkGray);
+        assert_eq!(black.line_number_active(), Color::Rgb(0xc6, 0xc6, 0xc6));
+        assert_eq!(black.secondary_caret_bg(), Color::Rgb(0xae, 0xc6, 0xff));
+        assert_eq!(black.scrollbar_thumb(), Color::Rgb(0x30, 0x30, 0x30));
+        assert_eq!(black.indent_guide(), Color::Rgb(0x34, 0x34, 0x34));
+        assert_eq!(black.sticky_scroll_bg(), Color::Rgb(0x0f, 0x0f, 0x0f));
+
+        // Legacy navy chrome adapts to surfaces; greys lose navy cast; status hues stay.
+        assert_eq!(loch.ui(Color::Rgb(0x16, 0x18, 0x1f)), s.raised());
+        assert_eq!(loch.ui(Color::Rgb(0x1e, 0x3a, 0x6e)), loch.selection());
+        assert_eq!(loch.ui(Color::Rgb(0x4e, 0x9a, 0xff)), loch.accent());
+        assert_eq!(loch.ui(Color::Rgb(0x3b, 0x42, 0x52)), s.hairline());
+        let Color::Rgb(r, g, b) = loch.ui(Color::Rgb(0x2a, 0x2f, 0x3e)) else {
+            panic!("expected Rgb");
+        };
+        assert!(b <= r + 6 && g <= r + 6, "no navy left: {r} {g} {b}");
+        assert!((luma((r, g, b)) - luma((0x2a, 0x2f, 0x3e))).abs() < 3.0);
+        for c in [
+            Color::Rgb(0xf1, 0x4c, 0x4c),
+            Color::Rgb(0xcc, 0xa7, 0x00),
+            Color::Reset,
+            Color::White,
+            Color::DarkGray,
+        ] {
+            assert_eq!(loch.ui(c), c);
+        }
     }
 
-    /// #1548: croft ships VS Code's two high contrast themes: pure black or
-    /// white behind pure white or black text.
+    /// Croft Loch's code palette is its own, tuned for the black canvas,
+    /// and every role stays readable there; the boxed built-ins keep
+    /// Base16 Ocean byte for byte.
     #[test]
-    fn croft_ships_dark_and_light_high_contrast_themes() {
+    fn croft_loch_carries_a_code_palette_for_its_black_canvas() {
+        let p = Theme::LOCH.syntax();
+        assert_eq!(p, SyntaxPalette::LOCH);
+        assert_ne!(p, SyntaxPalette::BASE16);
+        assert_eq!(Theme::from_id("loch").syntax(), p);
+        for (role, c) in [
+            ("comment", p.comment),
+            ("keyword", p.keyword),
+            ("string", p.string),
+            ("constant", p.constant),
+            ("function", p.function),
+            ("type", p.type_),
+            ("tag", p.tag),
+            ("fg", p.fg),
+        ] {
+            let ratio = contrast_ratio(c, Theme::LOCH.editor_bg_rgb());
+            assert!(ratio >= 4.5, "{role} reads at {ratio:.2}:1");
+        }
+        assert_eq!(Theme::BLACK.syntax(), SyntaxPalette::BASE16);
+    }
+
+    /// #1548: Dark and Light High Contrast themes ship pure black/white grounds
+    /// with WCAG AAA (7:1) syntax/tab contrast and 4.5:1 ANSI terminal contrast.
+    #[test]
+    fn high_contrast_themes_and_wcag_readability() {
         let [dark, light] = high_contrast_pair();
         assert_eq!(dark.label(), "High Contrast");
         assert_eq!(light.label(), "High Contrast Light");
-        assert!(dark.high_contrast() && light.high_contrast());
-        assert!(!dark.is_light() && light.is_light());
         assert_eq!(dark.editor_bg_rgb(), (0x00, 0x00, 0x00));
         assert_eq!(light.editor_bg_rgb(), (0xff, 0xff, 0xff));
         assert_eq!(dark.syntax().fg, (0xff, 0xff, 0xff));
         assert_eq!(light.syntax().fg, (0x00, 0x00, 0x00));
-        // VS Code's high contrast focus colors carry the active chrome.
         assert_eq!(dark.accent_rgb(), (0xf3, 0x85, 0x18));
         assert_eq!(light.accent_rgb(), (0x0f, 0x4a, 0x85));
-        assert!(!dark.gradient() && !light.gradient(), "no gradient chrome");
-    }
 
-    /// #1548: every code color reads at 7:1 (WCAG AAA) on its background,
-    /// and every terminal color but the background's own at 4.5:1.
-    #[test]
-    fn high_contrast_code_and_terminal_colors_are_readable() {
-        for t in high_contrast_pair() {
+        for t in [dark, light] {
             let bg = t.editor_bg_rgb();
             let s = t.syntax();
             for (role, c) in [
@@ -1857,35 +1936,27 @@ mod tests {
                 assert!(r >= 7.0, "{} {role} {c:?} reads at {r:.2}:1", t.id());
             }
             for (i, c) in t.ansi().iter().enumerate() {
-                if *c == bg {
-                    continue;
+                if *c != bg {
+                    let r = contrast_ratio(*c, bg);
+                    assert!(r >= 4.5, "{} ansi {i} {c:?} reads at {r:.2}:1", t.id());
                 }
-                let r = contrast_ratio(*c, bg);
-                assert!(r >= 4.5, "{} ansi {i} {c:?} reads at {r:.2}:1", t.id());
             }
-            let tab = rgb(t.syntax().fg);
-            assert_ne!(
-                t.tab_active_bg(),
-                tab,
-                "{}: the active tab label shows",
-                t.id()
-            );
             let Color::Rgb(r, g, b) = t.tab_active_bg() else {
                 panic!("tab fill is rgb");
             };
             assert!(
                 contrast_ratio((r, g, b), t.syntax().fg) >= 7.0,
-                "{}: the active tab's label reads on its fill",
+                "{}: active tab label contrast",
                 t.id()
             );
         }
     }
 
-    /// #1548: croft's chrome greys (dim labels, hints, panel and popup
-    /// fills) resolve to the pure foreground and background, and colored
-    /// chrome keeps its hue but is lifted to 7:1.
+    /// #1548: High Contrast `ui()` snaps chrome greys to pure fg/bg, lifts
+    /// colored chrome and unmapped saturated light status hues to 7:1, keeps
+    /// tinted selection bands, and leaves non-HC themes unchanged.
     #[test]
-    fn high_contrast_chrome_has_no_dim_text_or_grey_panels() {
+    fn high_contrast_ui_adapter_and_status_hues() {
         let [dark, light] = high_contrast_pair();
         for grey in [
             (0x6c, 0x76, 0x86),
@@ -1930,131 +2001,37 @@ mod tests {
                 let Color::Rgb(r, g, b) = t.ui(rgb(hue)) else {
                     panic!("rgb in, rgb out");
                 };
-                let ratio = contrast_ratio((r, g, b), bg);
-                assert!(
-                    ratio >= 7.0,
-                    "{} {hue:?} -> {:?} at {ratio:.2}:1",
-                    t.id(),
-                    (r, g, b)
-                );
+                assert!(contrast_ratio((r, g, b), bg) >= 7.0, "{} {hue:?}", t.id());
             }
-            // A tinted fill (a selection, a diff band) keeps its color: the
-            // dark vocabulary's own on black, its light adaptation on white.
             let band = rgb((0x26, 0x4f, 0x78));
             let kept = if t.is_light() { light_ui(band) } else { band };
             assert_eq!(t.ui(band), kept, "{}", t.id());
             assert_eq!(t.ui(Color::Reset), Color::Reset);
         }
-    }
 
-    /// #1548: on High Contrast Light a saturated status foreground outside
-    /// the light vocabulary (the breakpoint dot's red) stays a readable
-    /// red, not paled by the light fallback into a grey fill and so into
-    /// the white background.
-    #[test]
-    fn high_contrast_light_keeps_unmapped_status_hues_visible() {
-        let light = Theme::from_id("hc-light");
+        // Unmapped saturated status hues stay vivid and >= 7:1 on HC Light.
         for hue in [(0xe5, 0x14, 0x00), (0x00, 0x7a, 0xcc), (0x10, 0xc0, 0x30)] {
             let Color::Rgb(r, g, b) = light.ui(rgb(hue)) else {
                 panic!("rgb in, rgb out");
             };
-            assert!(
-                contrast_ratio((r, g, b), (0xff, 0xff, 0xff)) >= 7.0,
-                "{hue:?} -> {:?}",
-                (r, g, b)
-            );
-            assert!(
-                r.max(g).max(b) - r.min(g).min(b) >= 0x30,
-                "{hue:?} keeps its hue"
-            );
+            assert!(contrast_ratio((r, g, b), (0xff, 0xff, 0xff)) >= 7.0);
+            assert!(r.max(g).max(b) - r.min(g).min(b) >= 0x30, "{hue:?} hue");
         }
-        // Negative: Croft Light's own fallback is unchanged.
-        let croft = Theme::from_id("light");
+
+        // Negative: non-HC themes keep their softer greys and normal light fallback.
+        let croft_light = Theme::from_id("light");
         assert_eq!(
-            croft.ui(rgb((0xe5, 0x14, 0x00))),
+            croft_light.ui(rgb((0xe5, 0x14, 0x00))),
             rgb(light_fallback((0xe5, 0x14, 0x00)))
         );
-    }
-
-    /// #1548 negative: high contrast is opt-in per theme. Every other theme
-    /// keeps its own chrome, including Croft Light's softer greys.
-    #[test]
-    fn only_the_high_contrast_themes_adapt_chrome_to_high_contrast() {
-        for t in Theme::all() {
-            assert_eq!(
-                t.high_contrast(),
-                matches!(t.id(), "hc-black" | "hc-light"),
-                "{}",
-                t.id()
-            );
-        }
-        let light = Theme::from_id("light");
         assert_eq!(
-            light.ui(Color::Rgb(0x8b, 0x93, 0xa1)),
-            Color::Rgb(0x71, 0x71, 0x71),
-            "Croft Light keeps its dim hint grey"
+            croft_light.ui(Color::Rgb(0x8b, 0x93, 0xa1)),
+            Color::Rgb(0x71, 0x71, 0x71)
         );
         assert_eq!(
             Theme::BLACK.ui(Color::Rgb(0x6c, 0x76, 0x86)),
             Color::Rgb(0x6c, 0x76, 0x86)
         );
-        assert!(
-            contrast_ratio((0x6c, 0x76, 0x86), (0, 0, 0)) < 7.0,
-            "the grey HC lifts is dim"
-        );
-    }
-
-    #[test]
-    fn croft_loch_draws_surfaces_on_croft_blacks_canvas() {
-        let loch = Theme::from_id("loch");
-        assert_eq!(loch.id(), "loch");
-        assert_eq!(loch.label(), "Croft Loch");
-        assert_eq!(loch.editor_bg_rgb(), (0x00, 0x00, 0x00));
-        assert_eq!(loch.accent_rgb(), Theme::BLACK.accent_rgb());
-        assert!(loch.gradient(), "the brand gradient marks focus");
-        let s = loch.surfaces().expect("Croft Loch draws surfaces");
-        assert_eq!(s.chrome, (0x0e, 0x10, 0x11));
-        assert_eq!(s.raised, (0x15, 0x18, 0x19));
-        assert_eq!(s.hairline, (0x23, 0x28, 0x2a));
-        assert_eq!(s.muted, (0x7d, 0x87, 0x86));
-        // The active tab wears the canvas so it joins the code beneath it.
-        assert_eq!(loch.tab_active_bg(), loch.editor_bg());
-        assert_eq!(loch.tab_strip_bg(), s.chrome());
-    }
-
-    #[test]
-    fn only_croft_loch_draws_surfaces() {
-        for t in Theme::all() {
-            assert_eq!(t.surfaces().is_some(), t.id() == "loch", "{}", t.id());
-        }
-        assert_eq!(Theme::BLACK.surfaces(), None);
-    }
-
-    #[test]
-    fn croft_loch_moves_the_navy_chrome_onto_its_surfaces() {
-        let loch = Theme::from_id("loch");
-        let s = loch.surfaces().unwrap();
-        // Popup bodies, the navy selected row and the legacy blue accent.
-        assert_eq!(loch.ui(Color::Rgb(0x16, 0x18, 0x1f)), s.raised());
-        assert_eq!(loch.ui(Color::Rgb(0x1e, 0x3a, 0x6e)), loch.selection());
-        assert_eq!(loch.ui(Color::Rgb(0x4e, 0x9a, 0xff)), loch.accent());
-        assert_eq!(loch.ui(Color::Rgb(0x3b, 0x42, 0x52)), s.hairline());
-        // A navy grey keeps its lightness and loses its blue cast.
-        let Color::Rgb(r, g, b) = loch.ui(Color::Rgb(0x2a, 0x2f, 0x3e)) else {
-            panic!("an RGB grey stays RGB");
-        };
-        assert!(b <= r + 6 && g <= r + 6, "no navy left: {r} {g} {b}");
-        assert!((luma((r, g, b)) - luma((0x2a, 0x2f, 0x3e))).abs() < 3.0);
-        // Status hues and named colors are left alone.
-        for c in [
-            Color::Rgb(0xf1, 0x4c, 0x4c),
-            Color::Rgb(0xcc, 0xa7, 0x00),
-            Color::Reset,
-            Color::White,
-            Color::DarkGray,
-        ] {
-            assert_eq!(loch.ui(c), c);
-        }
     }
 
     /// #2020: the diff's removed and added rows stay red and green under
@@ -2088,12 +2065,119 @@ mod tests {
         }
     }
 
+    /// `AmbientGlow::DEFAULT` peaks at cool teal (top-left) and warm amber
+    /// (bottom-right), settles near black in the center, and Croft Presentability
+    /// keeps all syntax and muted chrome roles >= 4.5:1 across peak glow corners.
     #[test]
-    fn a_surfaces_theme_that_names_no_tones_derives_them() {
+    fn croft_present_ambient_glow_and_readability() {
+        let g = AmbientGlow::DEFAULT;
+        let tl = g.sample(0.14, 0.06);
+        let br = g.sample(0.88, 0.94);
+        assert_eq!(tl, g.top_left);
+        assert!(tl.1 > tl.0 && tl.2 > tl.0, "TL reads teal: {tl:?}");
+        assert_eq!(br, g.bottom_right);
+        assert!(br.0 > br.1 && br.1 > br.2, "BR reads warm amber: {br:?}");
+        assert_eq!(g.sample(1.0, 0.0), (0, 0, 0));
+        assert_eq!(g.sample(0.0, 1.0), (0, 0, 0));
+        assert!(
+            luma(g.sample(0.50, 0.50)) < 3.0,
+            "center stays calm obsidian"
+        );
+
+        let p = Theme::from_id("present");
+        let s = p.surfaces().expect("surfaces");
+        let glow = p.ambient_glow().expect("ambient glow");
+        assert_eq!(p.label(), "Croft Present");
+        assert_eq!(Theme::from_id("presentability"), Theme::PRESENT);
+        assert_eq!(p.editor_bg_rgb(), (0x00, 0x00, 0x00));
+        assert_eq!(glow, AmbientGlow::DEFAULT);
+        assert_eq!(p.tab_active_bg(), p.editor_bg());
+        assert_eq!(p.tab_strip_bg(), s.chrome());
+
+        let canvas_peaks = [
+            p.editor_bg_rgb(),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.14, 0.06, 1.0),
+            glow.apply_to_surface(p.editor_bg_rgb(), 0.88, 0.94, 1.0),
+        ];
+        let syn = p.syntax();
+        for (role, ink) in [
+            ("comment", syn.comment),
+            ("keyword", syn.keyword),
+            ("string", syn.string),
+            ("constant", syn.constant),
+            ("function", syn.function),
+            ("type", syn.type_),
+            ("tag", syn.tag),
+            ("fg", syn.fg),
+        ] {
+            for bg in canvas_peaks {
+                let ratio = contrast_ratio(ink, bg);
+                assert!(ratio >= 4.5, "{role} on {bg:?} reads at {ratio:.2}:1");
+            }
+        }
+        for bg in [
+            s.chrome,
+            glow.apply_to_surface(s.chrome, 0.14, 0.06, 0.78),
+            glow.apply_to_surface(s.chrome, 0.88, 0.94, 0.78),
+        ] {
+            let ratio = contrast_ratio(s.muted, bg);
+            assert!(ratio >= 4.5, "muted chrome on {bg:?} reads at {ratio:.2}:1");
+        }
+    }
+
+    /// Third-party manifests can declare `ambient_glow` (default, custom, or
+    /// malformed UTF-8 hex), dark `surfaces` with derived tone steps, and light
+    /// `surfaces` with explicit chrome tones falling back to `light_ui`.
+    #[test]
+    fn third_party_manifest_surfaces_and_ambient_glow() {
         let manifest = r##"
-id = "third-party"
+id = "third-party-ext"
 name = "Third Party"
 api_version = 1
+
+[[themes]]
+id = "aurora-default"
+label = "Aurora Default"
+background = "#000000"
+accent = "#4fb1a6"
+selection = "#264f4a"
+search = "#0b0d0e"
+button = "#0e7e76"
+surfaces = true
+ambient_glow = true
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#0e7e76"
+
+[[themes]]
+id = "aurora-custom"
+label = "Aurora Custom"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "#112233"
+glow_bottom_right = "#331122"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
+
+[[themes]]
+id = "aurora-malformed"
+label = "Aurora Malformed"
+background = "#050508"
+accent = "#88aaff"
+selection = "#223344"
+search = "#101218"
+button = "#3355aa"
+ambient_glow = true
+glow_top_left = "a€ab"
+glow_bottom_right = "#a€ab"
+osk_key = "#202020"
+osk_special = "#181818"
+osk_armed = "#3355aa"
 
 [[themes]]
 id = "slate"
@@ -2107,27 +2191,6 @@ surfaces = true
 osk_key = "#202020"
 osk_special = "#181818"
 osk_armed = "#3355aa"
-"##;
-        let m = crate::lsp::manifest::parse(manifest).expect("parses");
-        let t = Theme::from_decl(&m.themes[0]);
-        let s = t.surfaces().expect("surfaces declared");
-        // No gradient, and its overlays still get the card frame.
-        assert!(!t.gradient());
-        assert!(t.framed_overlays());
-        let bg = (0x10, 0x14, 0x18);
-        // Each tone steps further from the background than the last.
-        assert!(luma(bg) < luma(s.chrome));
-        assert!(luma(s.chrome) < luma(s.raised));
-        assert!(luma(s.raised) < luma(s.hairline));
-        assert!(luma(s.hairline) < luma(s.muted));
-    }
-
-    #[test]
-    fn a_light_surfaces_theme_draws_its_chrome_roles_from_its_own_tones() {
-        let manifest = r##"
-id = "third-party-light"
-name = "Third Party Light"
-api_version = 1
 
 [[themes]]
 id = "paper"
@@ -2145,16 +2208,103 @@ osk_special = "#d8d8d8"
 osk_armed = "#3366cc"
 "##;
         let m = crate::lsp::manifest::parse(manifest).expect("parses");
-        let t = Theme::from_decl(&m.themes[0]);
-        assert!(t.is_light());
-        // The chrome roles take the theme's declared tones...
-        assert_eq!(t.ui(Color::Rgb(0x16, 0x18, 0x1f)), rgb((0xff, 0xff, 0xff)));
-        assert_eq!(t.ui(Color::Rgb(0x3b, 0x42, 0x52)), rgb((0xd8, 0xd8, 0xd8)));
-        assert_eq!(t.ui(Color::Rgb(0x1e, 0x3a, 0x6e)), t.selection());
-        assert_eq!(t.ui(Color::Rgb(0x4e, 0x9a, 0xff)), t.accent());
-        // ...and the rest lands where it does on any light theme.
+
+        assert_eq!(
+            Theme::from_decl(&m.themes[0]).ambient_glow(),
+            Some(AmbientGlow::DEFAULT)
+        );
+        assert_eq!(
+            Theme::from_decl(&m.themes[1]).ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0x11, 0x22, 0x33),
+                bottom_right: (0x33, 0x11, 0x22),
+            })
+        );
+        assert_eq!(
+            Theme::from_decl(&m.themes[2]).ambient_glow(),
+            Some(AmbientGlow {
+                top_left: (0, 0, 0),
+                bottom_right: (0, 0, 0),
+            })
+        );
+
+        let slate = Theme::from_decl(&m.themes[3]);
+        let s = slate.surfaces().expect("surfaces declared");
+        assert!(!slate.gradient() && slate.framed_overlays());
+        assert!(luma((0x10, 0x14, 0x18)) < luma(s.chrome));
+        assert!(luma(s.chrome) < luma(s.raised));
+        assert!(luma(s.raised) < luma(s.hairline));
+        assert!(luma(s.hairline) < luma(s.muted));
+
+        let paper = Theme::from_decl(&m.themes[4]);
+        assert!(paper.is_light());
+        assert_eq!(
+            paper.ui(Color::Rgb(0x16, 0x18, 0x1f)),
+            rgb((0xff, 0xff, 0xff))
+        );
+        assert_eq!(
+            paper.ui(Color::Rgb(0x3b, 0x42, 0x52)),
+            rgb((0xd8, 0xd8, 0xd8))
+        );
+        assert_eq!(paper.ui(Color::Rgb(0x1e, 0x3a, 0x6e)), paper.selection());
+        assert_eq!(paper.ui(Color::Rgb(0x4e, 0x9a, 0xff)), paper.accent());
         for c in [Color::White, Color::Rgb(0x9d, 0xa5, 0xb4), Color::Reset] {
-            assert_eq!(t.ui(c), light_ui(c));
+            assert_eq!(paper.ui(c), light_ui(c));
         }
+    }
+
+    /// #1024: on Croft Light, file icons (Python blue, HTML orange, JS yellow,
+    /// default grey) keep readable >= 4.5:1 contrast via `icon_fg` instead of
+    /// being washed into pale `#dee5eb` / `#f3e1dc` fills, and status-bar
+    /// yellow/dirty hues reach >= 4.5:1 against `#e8e8e8`.
+    #[test]
+    fn croft_light_icon_fg_and_status_amber_meet_wcag_aa() {
+        let light = Theme::from_id("light");
+        let surfaces = [(0xff, 0xff, 0xff), (0xf3, 0xf3, 0xf3), (0xe8, 0xe8, 0xe8)];
+        for (name, ext) in [
+            ("app.py", ".py"),
+            ("index.html", ".html"),
+            ("app.js", ".js"),
+            ("main.rs", ".rs"),
+            ("notes.txt", ".txt"),
+            ("sheet.xlsx", ".xlsx"),
+        ] {
+            let icon = crate::icons::for_path(name, ext);
+            let Color::Rgb(r, g, b) = light.icon_fg(icon.color) else {
+                panic!("{name}: expected rgb icon color");
+            };
+            for bg in surfaces {
+                let ratio = contrast_ratio((r, g, b), bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: icon color ({r:#x},{g:#x},{b:#x}) on {bg:?} had contrast {ratio:.2} < 4.5"
+                );
+            }
+        }
+        for dark_amber in [
+            Color::Yellow,
+            Color::Rgb(0xeb, 0xcb, 0x8b),
+            Color::Rgb(0xe5, 0xc0, 0x7b),
+            Color::Rgb(0xcc, 0xa7, 0x00),
+        ] {
+            let Color::Rgb(r, g, b) = light.ui(dark_amber) else {
+                panic!("expected rgb amber");
+            };
+            let ratio = contrast_ratio((r, g, b), (0xe8, 0xe8, 0xe8));
+            assert!(
+                ratio >= 4.5,
+                "amber {dark_amber:?} -> ({r:#x},{g:#x},{b:#x}) contrast {ratio:.2} < 4.5 on #e8e8e8"
+            );
+        }
+        let Color::Rgb(gr, gg, gb) = light.ui(Color::Rgb(0xff, 0xd7, 0x4a)) else {
+            panic!("expected rgb search highlight gold");
+        };
+        assert!(
+            contrast_ratio((0, 0, 0), (gr, gg, gb)) >= 4.5,
+            "black text on light search-highlight gold ({gr:#x},{gg:#x},{gb:#x}) must meet WCAG AA"
+        );
+        let black = Theme::BLACK;
+        let py = crate::icons::for_path("app.py", ".py").color;
+        assert_eq!(black.icon_fg(py), black.ui(py));
     }
 }

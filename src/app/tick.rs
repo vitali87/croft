@@ -39,6 +39,7 @@ fn status_fingerprint(s: &str) -> u64 {
 /// Run one background pass: every poll and drain, in the order the main loop
 /// has always run them. Each call's own effects (the status line, a panel's
 /// state) happen here; the answer says only whether the screen needs drawing.
+#[inline(never)]
 pub(super) fn tick_background(app: &mut App) -> BackgroundTick {
     let status_before = status_fingerprint(&app.status);
     let (mut changed, symbol_views_settled) = tick_file_changes(app);
@@ -97,6 +98,7 @@ fn tick_file_changes(app: &mut App) -> (bool, bool) {
 /// CodeQL's jobs, search hits, the log index, remote config, pulls and relay
 /// copies, Go to File's line checks, view and hook requests, and the
 /// pull-request and code-scanning polls.
+#[inline(never)]
 fn tick_background_results(app: &mut App) -> bool {
     let ext_index_changed = app.drain_ext_index_refresh();
     let codeql_changed = app.drain_codeql_run()
@@ -147,6 +149,7 @@ fn tick_background_results(app: &mut App) -> bool {
 
 /// Agent approvals and their ledger, notebook kernels, forwarded ports,
 /// and the people in a shared session.
+#[inline(never)]
 fn tick_agents_and_collaborators(app: &mut App) -> bool {
     app.sync_approval_check();
     app.persist_agent_ledger(false);
@@ -166,6 +169,7 @@ fn tick_agents_and_collaborators(app: &mut App) -> bool {
 /// Same-file tabs again, terminal bells, finished blocks and their
 /// outputs, pane labels, agent and fleet events, the terminal session, auto
 /// save and hot exit.
+#[inline(never)]
 fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
     let symbol_views_changed = app.sync_symbol_views() | symbol_views_settled;
     let bells_changed = app.drain_terminal_bells();
@@ -193,6 +197,7 @@ fn tick_panes_and_saves(app: &mut App, symbol_views_settled: bool) -> bool {
 
 /// Highlighting, pictures baked off the UI thread, and the bookmarks of
 /// closed tabs.
+#[inline(never)]
 fn tick_highlights_and_pictures(app: &mut App) -> bool {
     let highlights_changed = app.poll_highlights();
     // Pictures baked off the UI thread (#1973) go up as they land.
@@ -209,6 +214,7 @@ fn tick_highlights_and_pictures(app: &mut App) -> bool {
 /// Live Run, Markdown previews and the minimap, code lenses, the config
 /// watcher, inline suggestions, review jobs, the connect and install dialogs,
 /// update checks, HTTP replies and redaction reveals.
+#[inline(never)]
 fn tick_watchers_and_dialogs(app: &mut App) -> bool {
     let live_run_changed = app.tick_live_run()
         | app.sync_markdown_side_previews()
@@ -246,6 +252,7 @@ fn sync_language_servers(app: &mut App) {
 
 /// Markdown lint, SARIF results and their marks, git gutters, blame and
 /// provenance.
+#[inline(never)]
 fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     let markdown_lint_changed = app.sync_markdown_lint();
     let sarif_diagnostics_changed = app.sync_sarif_diagnostics();
@@ -269,6 +276,7 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
 }
 
 /// The OUTLINE, workspace symbols, and the Explorer's other views.
+#[inline(never)]
 fn tick_outline_and_explorer(app: &mut App) -> bool {
     // Request/refresh the OUTLINE for the active file (after sync_lsp so the
     // edit-seq it reads is current) and advance follow-cursor.
@@ -284,6 +292,7 @@ fn tick_outline_and_explorer(app: &mut App) -> bool {
 }
 
 /// The language servers' replies, each to its own feature.
+#[inline(never)]
 fn tick_language_server_replies(app: &mut App) -> bool {
     app.refresh_semantic_tokens_if_requested();
     app.refresh_inlay_hints_if_requested();
@@ -357,6 +366,7 @@ fn tick_language_server_replies(app: &mut App) -> bool {
 
 /// The debugger, the test runner and its coverage and watch, and the
 /// notice of a red test run.
+#[inline(never)]
 fn tick_debugger_and_tests(app: &mut App) -> bool {
     let dap_changed = app.poll_dap() | app.poll_debug_build() | app.poll_debug_setups();
     let tests_changed = app.test_worker.drain(&mut app.testing)
@@ -384,6 +394,7 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
 }
 
 /// MCP servers and the pair navigator.
+#[inline(never)]
 fn tick_ai_tools(app: &mut App) -> bool {
     let mcp_changed = app.poll_mcp();
     let pair_changed = app.maybe_seat_navigator()
@@ -396,6 +407,7 @@ fn tick_ai_tools(app: &mut App) -> bool {
 
 /// Voice input, hints and Screencast Mode that expire, the zoxide
 /// install, and language-server installs.
+#[inline(never)]
 fn tick_timers_and_installs(app: &mut App) -> bool {
     let voice_changed = app.drain_voice();
     let zen_hint_changed = app.expire_zen_hint(std::time::Instant::now());

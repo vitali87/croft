@@ -1,6 +1,57 @@
 //! Live collaboration: owner and guest sessions and their shared edits.
 
 use super::*;
+use std::time::{Duration, Instant};
+
+/// Spawn a local collab relay on `root/collab.sock` and wait until it is live.
+fn spawn_relay(root: &Path) -> PathBuf {
+    let socket = root.join("collab.sock");
+    let s = socket.clone();
+    std::thread::spawn(move || {
+        let _ = crate::collab::relay_serve(&s);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) {
+        assert!(Instant::now() < deadline, "relay never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    socket
+}
+
+/// Poll every app's collab session until `done` holds (5s bound).
+fn pump_apps_until(apps: &mut [&mut App], what: &str, done: impl Fn(&[&mut App]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(apps) {
+        assert!(Instant::now() < deadline, "never settled: {what}");
+        for app in apps.iter_mut() {
+            app.poll_collab();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A relay on a temp socket with `name` holding `content`, plus an owner and a
+/// `--solo` guest that have both opened it and bootstrapped.
+fn collab_pair_on(name: &str, content: &str) -> (tempfile::TempDir, PathBuf, App, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join(name);
+    std::fs::write(&file, content).unwrap();
+    let socket = spawn_relay(tmp.path());
+    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
+    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
+    owner.open_file_at_launch(&file);
+    guest.open_file_at_launch(&file);
+    pump_apps_until(&mut [&mut owner, &mut guest], "bootstrap", |apps| {
+        apps[1]
+            .collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live(name))
+    });
+    (tmp, file, owner, guest)
+}
 
 /// #862 negative: edits the user already chose to leave behind at the
 /// connect prompt (D records them; the answer itself would start a real
@@ -27,130 +78,137 @@ fn edits_left_at_the_connect_prompt_are_not_asked_about_again() {
     assert!(app.pending_unsaved.is_some());
 }
 
+/// Session-host presence (#977): typist switches stash, restore, and clamp
+/// per-participant carets; roster transitions announce joins/detaches cleanly,
+/// never display `"0 attached"` after sole detach, greet reattaches, and keep
+/// status untouched on same-client resizes.
 #[test]
-fn typist_change_stashes_and_restores_per_participant_carets() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world\nsecond line\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.open_at(&file, 0, 0).unwrap();
+fn session_presence_tracks_participant_carets_and_roster_status() {
+    use crate::session_host::Participant;
 
-    // Participant 1 starts typing with the cursor at (1, 3): no stash to
-    // restore, cursor untouched.
-    app.editor.cursor_row = 1;
-    app.editor.cursor_col = 3;
-    app.apply_typist_change(1);
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
-
-    // Participant 1 moves to (0, 2); then participant 2 takes over: 1's
-    // caret is parked where they left it.
-    app.editor.cursor_row = 0;
-    app.editor.cursor_col = 2;
-    app.apply_typist_change(2);
-    let parked = app.session_carets.get(&1).expect("caret parked for 1");
-    assert_eq!((parked.row, parked.col), (0, 2));
-
-    // Participant 2 works at (1, 4); participant 1 returns: 2 is parked and
-    // 1's caret is restored.
-    app.editor.cursor_row = 1;
-    app.editor.cursor_col = 4;
-    app.apply_typist_change(1);
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 2));
-    let parked = app.session_carets.get(&2).expect("caret parked for 2");
-    assert_eq!((parked.row, parked.col), (1, 4));
-
-    // A parked caret past the end of a shrunken buffer restores clamped.
-    app.session_carets.insert(
-        3,
-        SessionCaret {
-            path: app.editor.path.clone().unwrap(),
-            row: 99,
-            col: 99,
-        },
-    );
-    app.apply_typist_change(3);
-    assert!(app.editor.cursor_row < app.editor.lines.len());
-    let line_len = app.editor.lines[app.editor.cursor_row].chars().count();
-    assert!(app.editor.cursor_col <= line_len);
-}
-
-/// Headless end-to-end of the Phase D live wiring: two Apps on the same
-/// workspace (an owner and a solo guest) connected through a real relay
-/// socket. The guest bootstraps the owner's buffer, edits flow both ways and
-/// converge, the guest never echoes an applied edit back, and the save-owner
-/// gates hold (guest Cmd+S is a no-op with a hint; the owner writes).
-#[test]
-fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
+    // 1. Typist change stashes, restores, and clamps per-participant carets.
     {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f.txt");
+        std::fs::write(&file, "hello world\nsecond line\n").unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.open_at(&file, 0, 0).unwrap();
+
+        app.editor.cursor_row = 1;
+        app.editor.cursor_col = 3;
+        app.apply_typist_change(1);
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 2;
+        app.apply_typist_change(2);
+        let parked = app.session_carets.get(&1).expect("caret parked for 1");
+        assert_eq!((parked.row, parked.col), (0, 2));
+
+        app.editor.cursor_row = 1;
+        app.editor.cursor_col = 4;
+        app.apply_typist_change(1);
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 2));
+        let parked = app.session_carets.get(&2).expect("caret parked for 2");
+        assert_eq!((parked.row, parked.col), (1, 4));
+
+        // A parked caret past the end of a shrunken buffer restores clamped.
+        app.session_carets.insert(
+            3,
+            SessionCaret {
+                path: app.editor.path.clone().unwrap(),
+                row: 99,
+                col: 99,
+            },
+        );
+        app.apply_typist_change(3);
+        assert!(app.editor.cursor_row < app.editor.lines.len());
+        let line_len = app.editor.lines[app.editor.cursor_row].chars().count();
+        assert!(app.editor.cursor_col <= line_len);
     }
 
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
+    // 2. Roster transitions: attach, detach, sole detach, reattach, resize.
+    {
+        let p = |id: u64, control: bool| Participant {
+            id,
+            name: format!("client-{id}"),
+            cols: 80,
+            rows: 24,
+            control,
+            version: env!("CARGO_PKG_VERSION").to_string(),
         };
 
-    // Guest opens the shared file and bootstraps it from the owner's buffer.
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.status = String::from("Ready");
 
-    // Guest types; the owner's buffer converges (through poll_collab's
-    // extract, the relay, and apply_collab_spans on the owner side).
+        app.apply_session_roster(vec![p(1, true)], None);
+        assert_eq!(app.status, "Ready");
+
+        app.apply_session_roster(vec![p(1, true), p(2, false)], None);
+        assert!(
+            app.status
+                .contains("A participant attached read-only (2 attached)")
+        );
+
+        app.apply_session_roster(vec![p(1, true)], None);
+        assert_eq!(app.status, "A participant detached (1 attached)");
+
+        app.apply_session_roster(vec![], None);
+        assert!(
+            !app.status.contains("0 attached"),
+            "empty roster must never say 0 attached: {}",
+            app.status
+        );
+        assert_eq!(app.status, "Ready");
+
+        app.apply_session_roster(vec![p(3, true)], None);
+        assert_eq!(app.status, "Reattached to the session");
+
+        // Sub-500ms detach + reattach (direct replacement of participant IDs).
+        app.status = String::from("A participant detached (1 attached)");
+        app.apply_session_roster(vec![p(4, true)], None);
+        assert_eq!(app.status, "Reattached to the session");
+
+        // Resizing the same client leaves status untouched.
+        app.status = String::from("Saved main.rs");
+        let mut resized = p(4, true);
+        resized.cols = 120;
+        app.apply_session_roster(vec![resized], None);
+        assert_eq!(app.status, "Saved main.rs");
+    }
+}
+
+/// Headless end-to-end of the Phase D live wiring (#56, #1379): two Apps on
+/// the same workspace (an owner and a solo guest) connected through a real
+/// relay socket. The guest bootstraps the owner's buffer, edits flow both ways
+/// and converge, the guest never echoes an applied edit back, and the
+/// save-owner gates hold (guest Cmd+S and Save with Sudo are no-ops with a
+/// hint; the owner writes).
+#[test]
+fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
+    let (_tmp, file, mut owner, mut guest) = collab_pair_on("f.txt", "hello world");
+
     guest.editor.insert_str("GUEST ");
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "guest edit reaches owner",
-        &|o, _| o.editor.lines[0].contains("GUEST"),
+        |apps| apps[0].editor.lines[0].contains("GUEST"),
     );
 
-    // Concurrent edits from both sides converge to identical buffers.
     owner.editor.cursor_row = 0;
     owner.editor.cursor_col = 0;
     owner.editor.insert_str("OWNER ");
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "concurrent edits converge",
-        &|o, g| o.editor.lines == g.editor.lines && o.editor.lines[0].contains("OWNER"),
+        |apps| {
+            apps[0].editor.lines == apps[1].editor.lines
+                && apps[0].editor.lines[0].contains("OWNER")
+        },
     );
 
-    // Settle: buffer convergence does not imply the WIRE is drained (#56).
-    // Typing sends caret frames besides the edits, every drained event —
-    // a caret included — reports redraw-worthy from poll_collab, and the
-    // relay thread can deliver a trailing caret after the convergence
-    // predicate already passed. Drain those, bounded so a genuine echo
-    // storm still reaches the silence check below and fails there.
+    // Drain trailing caret frames (#56), then verify wire quiescence (no echo).
     let settle = Instant::now() + Duration::from_secs(5);
     loop {
         let owner_drained = owner.poll_collab();
@@ -164,7 +222,6 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
         );
         std::thread::sleep(Duration::from_millis(2));
     }
-    // No echo: with the wire drained and both sides idle, it stays quiet.
     let settled = owner.editor.lines.clone();
     for _ in 0..20 {
         assert!(!owner.poll_collab(), "owner must be quiescent");
@@ -174,7 +231,7 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
     assert_eq!(owner.editor.lines, settled);
     assert_eq!(guest.editor.lines, settled);
 
-    // Save-owner gate: the guest's Cmd+S never writes shared files.
+    // Save-owner gate: neither Cmd+S nor Save with Sudo (#1379) writes for guest.
     let disk_before = std::fs::read_to_string(&file).unwrap();
     guest.save();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), disk_before);
@@ -183,7 +240,6 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
         "guest gets a hint, got: {}",
         guest.status
     );
-    // Nor does File: Save with Sudo (#1379).
     let panes = guest.terminals.len();
     guest.run_command(crate::widgets::command_palette::Command::SaveWithSudo);
     assert_eq!(guest.terminals.len(), panes);
@@ -199,104 +255,61 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
     );
 }
 
-/// A relay on a temp socket with `plan.txt` from #1147 beside it, plus an
-/// owner and a `--solo` guest that have both opened it and bootstrapped.
-fn collab_owner_and_guest_on_plan() -> (tempfile::TempDir, std::path::PathBuf, App, App) {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("plan.txt");
-    std::fs::write(&file, "Owner: alice\nDue: Friday").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    pump_apps_until(&mut [&mut owner, &mut guest], "bootstrap", |apps| {
-        apps[1]
-            .collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("plan.txt"))
-    });
-    (tmp, file, owner, guest)
-}
+/// #1147: while the owner is alive across heartbeats, guest saves stay
+/// deferred; once the owner quits, stranded guest edits rejoin and converge
+/// when a new owner connects; and after that owner quits, guest Cmd+S writes
+/// the converged work to disk.
+#[test]
+fn guest_save_defers_to_live_owner_writes_after_owner_leaves_and_rejoins_new_owner() {
+    let (tmp, file, mut owner, mut guest) = collab_pair_on("plan.txt", "Owner: alice\nDue: Friday");
+    let socket = owner.collab.config.clone().unwrap().0;
 
-/// Poll every app's collab session until `done` holds (5s bound).
-fn pump_apps_until(apps: &mut [&mut App], what: &str, done: impl Fn(&[&mut App]) -> bool) {
-    use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !done(apps) {
-        assert!(Instant::now() < deadline, "never settled: {what}");
-        for app in apps.iter_mut() {
-            app.poll_collab();
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// The guest's edit to line 2 of `plan.txt`, typed and synced to the owner.
-fn guest_moves_the_due_date(owner: &mut App, guest: &mut App) {
+    // Guest edits line 2 and syncs to owner.
     guest.editor.cursor_row = 1;
     guest.editor.cursor_col = "Due: Friday".len();
     guest.editor.insert_str(" -> moved to Monday");
-    pump_apps_until(&mut [owner, guest], "the edit reaches the owner", |apps| {
-        apps[0]
-            .editor
-            .lines
-            .get(1)
-            .is_some_and(|l| l.ends_with("Monday"))
-    });
-}
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "the edit reaches the owner",
+        |apps| {
+            apps[0]
+                .editor
+                .lines
+                .get(1)
+                .is_some_and(|l| l.ends_with("Monday"))
+        },
+    );
 
-/// #1147: once the owner quits, the guest's Cmd+S writes the file instead
-/// of deferring to an owner that is gone.
-#[test]
-fn a_guest_saves_to_disk_once_the_owner_quits() {
-    use std::time::{Duration, Instant};
-    let (_tmp, file, mut owner, mut guest) = collab_owner_and_guest_on_plan();
-    guest_moves_the_due_date(&mut owner, &mut guest);
-    drop(owner);
-    let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until && !guest.status.contains("owner left") {
+    // 1. While the owner stays present across multiple heartbeats, guest saves defer.
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        owner.poll_collab();
         guest.poll_collab();
         std::thread::sleep(Duration::from_millis(5));
     }
     guest.save();
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
-        "Owner: alice\nDue: Friday -> moved to Monday",
-        "{}",
-        guest.status
+        "Owner: alice\nDue: Friday"
     );
-}
+    assert!(guest.status.contains("owner saves"), "{}", guest.status);
 
-/// #1147: a new owner on the same relay gets the edits the stranded guest
-/// made after the first owner left, instead of the two forking.
-#[test]
-fn a_new_owner_receives_the_stranded_guests_edits() {
-    use std::time::{Duration, Instant};
-    let (tmp, file, mut owner, mut guest) = collab_owner_and_guest_on_plan();
-    guest_moves_the_due_date(&mut owner, &mut guest);
-    let socket = owner.collab.config.clone().unwrap().0;
+    // 2. Owner quits -> guest makes stranded edits -> new owner joins and converges.
     drop(owner);
-    let until = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < until && !guest.status.contains("owner left") {
-        guest.poll_collab();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let wait_owner_left = |guest: &mut App| {
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && !guest.status.contains("owner left") {
+            guest.poll_collab();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            guest.status.contains("owner left"),
+            "expected owner-left notice, got: {}",
+            guest.status
+        );
+    };
+    wait_owner_left(&mut guest);
+
     guest.editor.cursor_row = 0;
     guest.editor.cursor_col = "Owner: alice".len();
     guest.editor.insert_str(" and bob");
@@ -315,115 +328,91 @@ fn a_new_owner_receives_the_stranded_guests_edits() {
         guest.editor.lines,
         vec!["Owner: alice and bob", "Due: Friday -> moved to Monday"]
     );
-}
+    assert!(
+        !guest.status.contains("owner left"),
+        "OwnerReturned replaces the owner-left banner, got: {}",
+        guest.status
+    );
 
-/// While the owner is still there, a guest's save stays with the owner,
-/// however long the session runs between saves.
-#[test]
-fn a_guest_save_still_defers_to_an_owner_that_is_present() {
-    use std::time::{Duration, Instant};
-    let (_tmp, file, mut owner, mut guest) = collab_owner_and_guest_on_plan();
-    guest_moves_the_due_date(&mut owner, &mut guest);
-    let until = Instant::now() + Duration::from_millis(2500);
-    while Instant::now() < until {
-        owner.poll_collab();
-        guest.poll_collab();
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // 3. Once the second owner quits too, guest Cmd+S persists directly to disk.
+    drop(owner2);
+    wait_owner_left(&mut guest);
     guest.save();
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
-        "Owner: alice\nDue: Friday"
+        "Owner: alice and bob\nDue: Friday -> moved to Monday",
+        "{}",
+        guest.status
     );
-    assert!(guest.status.contains("owner saves"), "{}", guest.status);
 }
 
-/// Splitting (or reopening) a live shared file loads the DISK copy, which
-/// is stale by construction: a guest never writes shared files, so an
-/// unsaved session's work exists only in buffers and replicas. The stale
-/// duplicate used to become the active buffer, catch incoming spans at
-/// nonsense offsets, and — on the first keystroke — broadcast a diff of
-/// the live doc against the old disk text, reverting every peer to the
-/// pre-session file. A fresh buffer of a live file must be seeded from the
-/// replicated text, and every pane of the file must mirror the session.
+/// Splitting a live shared file seeds the duplicate pane from the replicated
+/// document (never reverting peers to the stale disk copy), keeps every pane
+/// mirrored while online, and replays offline edits made in both split panes
+/// once the link reconnects.
 #[test]
-fn splitting_a_live_file_does_not_revert_the_session() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
+fn split_live_file_mirrors_online_and_replays_offline_edits_across_panes() {
+    let (_tmp, _file, mut owner, mut guest) = collab_pair_on("f.txt", "hello world");
 
-    // An hour of unsaved session work, in miniature.
     guest.editor.insert_str("SESSION ");
-    pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
-        o.editor.lines == g.editor.lines && o.editor.lines[0].contains("SESSION")
-    });
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "session edit converges",
+        |apps| {
+            apps[0].editor.lines == apps[1].editor.lines
+                && apps[0].editor.lines[0].contains("SESSION")
+        },
+    );
     let session_text = owner.editor.lines.clone();
 
-    // The guest splits: the duplicate is read from the stale disk copy.
+    // 1. Splitting seeds from the live doc and typing extends without reverting.
     guest.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "the split pane seeds from the live doc, not the disk",
-        &|_, g| g.editor.lines == session_text,
+        |apps| apps[1].editor.lines == session_text,
     );
-
-    // Typing in the split must extend the session, never revert it.
     guest.editor.insert_str("MORE ");
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "the split edit reaches the owner",
-        &|o, _| o.editor.lines[0].contains("MORE"),
+        |apps| apps[0].editor.lines[0].contains("MORE"),
     );
     assert!(
         owner.editor.lines[0].contains("SESSION"),
         "the pre-split session work survived, got: {:?}",
         owner.editor.lines
     );
-
-    // Both guest panes mirror the live document.
-    pump_until(&mut owner, &mut guest, "both panes mirror", &|o, g| {
-        g.editor.lines == o.editor.lines
-            && g.editor_layout
-                .inactive_groups()
-                .all(|grp| grp.editors.iter().all(|ed| ed.lines == o.editor.lines))
+    pump_apps_until(&mut [&mut owner, &mut guest], "both panes mirror", |apps| {
+        apps[1].editor.lines == apps[0].editor.lines
+            && apps[1].editor_layout.inactive_groups().all(|grp| {
+                grp.editors
+                    .iter()
+                    .all(|ed| ed.lines == apps[0].editor.lines)
+            })
     });
+
+    // 2. Link dies (no harvested merge base): edits in both panes survive reconnect.
+    guest.collab.session = None;
+    guest.collab.last_connect = Some(Instant::now());
+    guest.editor.insert_str("RIGHT ");
+    guest.poll_collab();
+    guest.focus_editor_group(true);
+    guest.editor.insert_str("LEFT ");
+    guest.poll_collab();
+
+    guest.collab.last_connect = None;
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "both offline edits reach the owner",
+        |apps| {
+            let text = apps[0].editor.lines.join("\n");
+            text.contains("SESSION")
+                && text.contains("MORE")
+                && text.contains("RIGHT")
+                && text.contains("LEFT")
+        },
+    );
 }
 
 /// A guest whose bootstrap nobody answered degrades to plain local editing,
@@ -433,26 +422,14 @@ fn splitting_a_live_file_does_not_revert_the_session() {
 /// a refused save meant the work could never persist anywhere.
 #[test]
 fn a_guest_without_an_owner_degrades_to_local_editing_and_saves() {
-    use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "hello").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let socket = spawn_relay(tmp.path());
 
     // A guest alone on the relay: nobody answers its snapshot request.
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
     guest.open_file_at_launch(&file);
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -489,177 +466,93 @@ fn a_guest_without_an_owner_degrades_to_local_editing_and_saves() {
     );
 }
 
-/// An edit the guest made while the relay link was down exists nowhere but
-/// its buffer: the op never reached the owner. Reconnection bootstraps from
-/// the owner's older snapshot, and replacing the buffer with it silently
-/// deleted the offline work. The divergence must instead be re-injected as
-/// local edits, so the guest keeps its work and the owner receives it.
+/// While the relay link is down, a disconnected guest can save its shared file
+/// to disk, and reconnecting replays its offline edits three-way against the
+/// last shared base so both guest and owner edits made during the outage
+/// survive on every replica.
 #[test]
-fn reconnecting_replays_offline_guest_edits_instead_of_deleting_them() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
-    guest.editor.insert_str("SESSION ");
-    pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
-        o.editor.lines == g.editor.lines && o.editor.lines[0].contains("SESSION")
-    });
+fn disconnected_guest_saves_and_reconnect_merges_offline_edits() {
+    let (_tmp, file, mut owner, mut guest) = collab_pair_on("f.txt", "alpha\nbeta\ngamma");
 
-    // The link dies: drive the same teardown poll_collab runs after
-    // detecting a dead channel (session dropped, config kept). Hold the
-    // reconnect backoff while the guest keeps typing offline.
+    // Pre-outage live edit so the harvested merge base diverges from disk.
+    guest.editor.insert_str("SESSION ");
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "session edit converges",
+        |apps| {
+            apps[0].editor.lines == apps[1].editor.lines
+                && apps[0].editor.lines[0].contains("SESSION")
+        },
+    );
+
+    // Link dies through the real teardown (harvests merge base).
     let dead = guest.collab.session.take().unwrap();
     guest.drop_lost_collab_session(dead);
     guest.collab.last_connect = Some(Instant::now());
-    guest.editor.insert_str("OFFLINE ");
-    let offline_text = guest.editor.lines.clone();
 
-    // Reconnect: the file re-bootstraps from the owner's older snapshot.
+    // Guest edits line 1 offline and saves directly to disk while disconnected.
+    guest.editor.insert_str("OFFLINE ");
+    guest.save();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        guest.editor.lines.join("\n"),
+        "a disconnected guest's save must reach disk, got status: {}",
+        guest.status
+    );
+
+    // Meanwhile, the owner edits line 3 and flushes it into its live doc.
+    owner.editor.cursor_row = 2;
+    owner.editor.cursor_col = 0;
+    owner.editor.insert_str("OWNER ");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !owner
+        .collab
+        .session
+        .as_ref()
+        .and_then(|s| s.doc_text("f.txt"))
+        .is_some_and(|t| t.contains("OWNER"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "owner edit never entered collab doc"
+        );
+        owner.poll_collab();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Reconnect: guest keeps offline work and merges with owner's outage edit.
     guest.collab.last_connect = None;
-    pump_until(&mut owner, &mut guest, "reconnect goes live", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
+        "reconnect goes live",
+        |apps| {
+            apps[1]
+                .collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_live("f.txt"))
+        },
+    );
     assert!(
         guest.editor.lines[0].contains("OFFLINE"),
         "the bootstrap deleted the guest's offline edit, got: {:?}",
         guest.editor.lines
     );
-    assert_eq!(
-        guest.editor.lines, offline_text,
-        "the guest's buffer must survive the reconnect intact"
-    );
-    // The offline edit reaches the owner: nothing was lost.
-    pump_until(
-        &mut owner,
-        &mut guest,
-        "the offline edit reaches the owner",
-        &|o, g| o.editor.lines == g.editor.lines && o.editor.lines[0].contains("OFFLINE"),
-    );
-}
-
-/// The converse of the replay test above: while the guest was offline, the
-/// OWNER also edited the file. The guest's whole diverged buffer replayed
-/// over the reconnect bootstrap used to read the owner's unseen edit as a
-/// deletion and strip it from every replica. The reconnect must merge the
-/// guest's offline delta with the owner's snapshot (three-way, against the
-/// last shared text harvested when the link died).
-#[test]
-fn reconnect_replay_preserves_owner_edits_made_during_the_outage() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "alpha\nbeta\ngamma").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
-
-    // The guest's link dies through the real teardown (which harvests the
-    // merge base); it edits line 1 offline while the owner edits line 3.
-    let dead = guest.collab.session.take().unwrap();
-    guest.drop_lost_collab_session(dead);
-    guest.collab.last_connect = Some(Instant::now());
-    guest.editor.insert_str("OFFLINE ");
-    let owner_pump = |owner: &mut App| {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            owner.poll_collab();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    owner.editor.cursor_row = 2;
-    owner.editor.cursor_col = 0;
-    owner.editor.insert_str("OWNER ");
-    owner_pump(&mut owner);
-
-    // Reconnect: both offline-era edits must survive, everywhere.
-    guest.collab.last_connect = None;
-    pump_until(&mut owner, &mut guest, "reconnect goes live", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "both offline-era edits converge on every replica",
-        &|o, g| {
-            // `get`, not indexing: if the merge dropped a line, the test must
-            // fail at the deadline with "never settled", not panic here.
-            o.editor.lines == g.editor.lines
-                && o.editor
+        |apps| {
+            apps[0].editor.lines == apps[1].editor.lines
+                && apps[0]
+                    .editor
                     .lines
                     .first()
-                    .is_some_and(|l| l.contains("OFFLINE"))
-                && o.editor.lines.get(2).is_some_and(|l| l.contains("OWNER"))
+                    .is_some_and(|l| l.contains("SESSION") && l.contains("OFFLINE"))
+                && apps[0]
+                    .editor
+                    .lines
+                    .get(2)
+                    .is_some_and(|l| l.contains("OWNER"))
         },
     );
 }
@@ -671,53 +564,34 @@ fn reconnect_replay_preserves_owner_edits_made_during_the_outage() {
 /// tab out of receiving the session's updates.
 #[test]
 fn collab_never_touches_diff_image_or_sheet_tabs() {
-    use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let socket = spawn_relay(tmp.path());
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
     owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    guest.collab.config = Some((socket, crate::collab::CollabRole::Guest));
     owner.open_file_at_launch(&file);
     // The guest's diff tab lands at index 0, AHEAD of the text tab: a
     // first-found-by-path lookup would hand it the session's updates.
     guest.editor.open_diff(&file, &file).unwrap();
     guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
+    pump_apps_until(&mut [&mut owner, &mut guest], "bootstrap", |apps| {
+        apps[1]
+            .collab
             .session
             .as_ref()
             .is_some_and(|s| s.is_live("f.txt"))
     });
     owner.editor.insert_str("OWNER ");
-    pump_until(
-        &mut owner,
-        &mut guest,
+    pump_apps_until(
+        &mut [&mut owner, &mut guest],
         "the owner edit reaches the guest text tab",
-        &|o, g| g.editor.lines == o.editor.lines && g.editor.lines[0].contains("OWNER"),
+        |apps| {
+            apps[1].editor.lines == apps[0].editor.lines
+                && apps[1].editor.lines[0].contains("OWNER")
+        },
     );
     let diff_tab = &guest.editor.editors[0];
     assert!(diff_tab.diff.is_some(), "the diff tab survived");
@@ -731,171 +605,6 @@ fn collab_never_touches_diff_image_or_sheet_tabs() {
     );
 }
 
-/// While the relay link is down there is no session to defer to: the guest
-/// editing offline must be able to save its shared file, or a permanent
-/// relay outage strands the work in RAM forever (the save gate used to
-/// treat a missing session as "shared, owner saves").
-#[test]
-fn a_disconnected_guest_can_still_save_its_shared_file() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
-
-    // The link dies; the guest keeps editing offline and saves.
-    guest.collab.session = None;
-    guest.collab.last_connect = Some(Instant::now());
-    guest.editor.insert_str("OFF ");
-    guest.save();
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        guest.editor.lines.join("\n"),
-        "a disconnected guest's save must reach disk, got status: {}",
-        guest.status
-    );
-}
-
-/// Two split panes of a shared file edited while the link is down must both
-/// keep their work through the reconnect. Panes cannot converge through the
-/// doc while there is no session, so the active pane (the only one input
-/// reaches) mirrors onto its siblings — the reconnect then replays exactly
-/// one offline text per file, holding every edit.
-#[test]
-fn offline_edits_in_split_panes_all_survive_a_reconnect() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
-    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
-    let mut guest = App::new(tmp.path().to_path_buf()).unwrap();
-    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
-    owner.open_file_at_launch(&file);
-    guest.open_file_at_launch(&file);
-    let pump_until =
-        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(owner, guest) {
-                assert!(Instant::now() < deadline, "never settled: {what}");
-                owner.poll_collab();
-                guest.poll_collab();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-    pump_until(&mut owner, &mut guest, "bootstrap", &|_, g| {
-        g.collab
-            .session
-            .as_ref()
-            .is_some_and(|s| s.is_live("f.txt"))
-    });
-    guest.editor.insert_str("SESSION ");
-    pump_until(&mut owner, &mut guest, "session edit converges", &|o, g| {
-        o.editor.lines == g.editor.lines && o.editor.lines[0].contains("SESSION")
-    });
-    guest.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
-    let session_text = owner.editor.lines.clone();
-    pump_until(&mut owner, &mut guest, "both panes attach", &|_, g| {
-        g.editor.lines == session_text
-            && g.editor_layout
-                .inactive_groups()
-                .all(|grp| grp.editors.iter().all(|ed| ed.lines == session_text))
-    });
-
-    // The link dies. Both panes are edited while offline.
-    guest.collab.session = None;
-    guest.collab.last_connect = Some(Instant::now());
-    guest.editor.insert_str("RIGHT ");
-    guest.poll_collab();
-    guest.focus_editor_group(true);
-    guest.editor.insert_str("LEFT ");
-    guest.poll_collab();
-
-    // Reconnect: every offline edit must reach the owner.
-    guest.collab.last_connect = None;
-    pump_until(
-        &mut owner,
-        &mut guest,
-        "both offline edits reach the owner",
-        &|o, _| {
-            let text = o.editor.lines.join("\n");
-            text.contains("RIGHT") && text.contains("LEFT")
-        },
-    );
-}
-
-/// Collab carets are keyed by root-relative file paths: after a re-root, a
-/// same-named file under the new root would wear a departed peer's caret
-/// from the old workspace. Re-rooting clears them; a live session
-/// repopulates its own on the next poll.
-#[test]
-fn changing_the_workspace_root_drops_stale_collab_carets() {
-    let tmp = tempfile::tempdir().unwrap();
-    let inner = tmp.path().join("inner");
-    std::fs::create_dir_all(&inner).unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.collab.carets.insert(
-        7,
-        CollabCaret {
-            file: String::from("src/main.rs"),
-            row: 3,
-            col: 1,
-            name: String::from("guest"),
-            last_moved: std::time::Instant::now(),
-        },
-    );
-    app.change_workspace_root(inner);
-    assert!(
-        app.collab.carets.is_empty(),
-        "old-workspace carets must not survive a re-root"
-    );
-}
-
 /// #2062: a workspace switch starts the multiplayer side over as
 /// `CollabState::rebind` says. A session croft was launched into stays live,
 /// with its socket, stream, connect throttle, last caret sent and name-tag
@@ -904,7 +613,7 @@ fn changing_the_workspace_root_drops_stale_collab_carets() {
 /// starts it over.
 #[test]
 fn a_workspace_switch_keeps_a_launched_session_and_drops_the_old_roots_files() {
-    let (_tmp, _file, _owner, mut guest) = collab_owner_and_guest_on_plan();
+    let (_tmp, _file, _owner, mut guest) = collab_pair_on("plan.txt", "Owner: alice\nDue: Friday");
     let elsewhere = tempfile::tempdir().unwrap();
     let config = guest.collab.config.clone();
     let connected = guest.collab.last_connect;
@@ -919,7 +628,7 @@ fn a_workspace_switch_keeps_a_launched_session_and_drops_the_old_roots_files() {
             row: 1,
             col: 0,
             name: String::from("owner"),
-            last_moved: std::time::Instant::now(),
+            last_moved: Instant::now(),
         },
     );
     guest.collab.caret_sent = Some((String::from("plan.txt"), 1, 2));
@@ -956,67 +665,52 @@ fn a_workspace_switch_keeps_a_launched_session_and_drops_the_old_roots_files() {
     assert_eq!(stream.as_ref().map(|s| s.undo_group), Some(77));
 }
 
-/// A solo guest viewport never hosts the navigator: the owner's croft does,
-/// or two hosts would fight over one seat.
+/// A solo guest never hosts the navigator, and on the owner side a pilot's
+/// `StreamState` drives the badge lifecycle while `collab_cancel_stream`
+/// hints when idle and broadcasts `StreamCancel` when active.
 #[test]
-fn solo_guest_never_hosts_the_navigator() {
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("collab.sock");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("x.pair.json");
-    app.pair.socket = socket.clone();
-    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
-    app.collab.config = Some((socket, crate::collab::CollabRole::Guest));
-    app.pair.spawn_override = Some(Box::new(|_| {
-        panic!("a solo guest must never spawn the pilot");
-    }));
-    crate::session::write_pair_record(
-        &app.pair.record_path,
-        &crate::session::PairRecord {
-            model: None,
-            name: "navigator".into(),
-            enabled: true,
-            task: None,
-            provider: None,
-            base_url: None,
-            context: None,
-            tuning: Default::default(),
-        },
-    )
-    .unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_none());
-}
+fn navigator_seat_skips_solo_guest_and_drives_stream_badge_and_cancel() {
+    // 1. Solo guest viewport never spawns the navigator host.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("collab.sock");
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.pair.record_path = tmp.path().join("x.pair.json");
+        app.pair.socket = socket.clone();
+        app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
+        app.collab.config = Some((socket, crate::collab::CollabRole::Guest));
+        app.pair.spawn_override = Some(Box::new(|_| {
+            panic!("a solo guest must never spawn the pilot");
+        }));
+        crate::session::write_pair_record(
+            &app.pair.record_path,
+            &crate::session::PairRecord {
+                model: None,
+                name: "navigator".into(),
+                enabled: true,
+                task: None,
+                provider: None,
+                base_url: None,
+                context: None,
+                tuning: Default::default(),
+            },
+        )
+        .unwrap();
+        app.pair.last_check = None;
+        app.maybe_seat_navigator();
+        assert!(app.pair.host.is_none());
+    }
 
-/// The AI-stream badge lifecycle: a pilot's StreamState(active) sets
-/// `collab.stream` on a dirty tick, the cancel action broadcasts
-/// StreamCancel to the pilot, and StreamState(inactive) clears the badge.
-/// With no active stream, cancel is a hint, not a broadcast.
-#[test]
-fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
-    use std::time::{Duration, Instant};
+    // 2. Owner stream badge & StreamCancel lifecycle with a pilot seat.
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "hello world").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let socket = spawn_relay(tmp.path());
 
     let mut owner = App::new(tmp.path().to_path_buf()).unwrap();
     owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     owner.open_file_at_launch(&file);
 
-    // Cancel with no stream: a hint, nothing on the wire required yet.
     owner.collab_cancel_stream();
     assert!(
         owner.status.to_lowercase().contains("no ai stream"),
@@ -1024,10 +718,7 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
         owner.status
     );
 
-    // The relay is a dumb fan-out with no replay, so the owner must be
-    // connected BEFORE the pilot broadcasts or the message is simply lost
-    // (poll_collab's lazy connect is throttled and can lose that race
-    // under a contended parallel suite).
+    // Owner must be connected before the pilot broadcasts (relay has no replay).
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner never joined the relay");
@@ -1035,7 +726,6 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // A pilot stand-in seat on the same relay.
     let mut pilot = {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1049,7 +739,6 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
         }
     };
 
-    // Stream starts: the owner's badge state fills on a dirty tick.
     pilot.send_stream_state("f.txt", true);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut dirty_on_arrival = false;
@@ -1065,7 +754,6 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
         ("pilot", "f.txt")
     );
 
-    // The owner cancels: the pilot's seat receives StreamCancel.
     owner.collab_cancel_stream();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1080,7 +768,6 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // Stream ends: the badge clears.
     pilot.send_stream_state("f.txt", false);
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner.collab.stream.is_some() {
@@ -1095,7 +782,6 @@ fn collab_stream_state_drives_the_badge_and_cancel_broadcasts() {
 /// text, the peer's stays, and the peer sees the undo as an ordinary edit.
 #[test]
 fn undo_reverts_only_your_own_edit_and_keeps_the_peers() {
-    use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
     let (mut owner, mut pilot) =
         owner_and_pilot_on(&tmp, "def a():\n    return 1\ndef b():\n    return 2");
@@ -1140,83 +826,80 @@ fn undo_reverts_only_your_own_edit_and_keeps_the_peers() {
     }
 }
 
-/// #918: a peer's edit before the caret, earlier on its line or on a line
-/// above, carries the caret and the view with the text, so the next
-/// keystrokes land where they were aimed and the lines on screen stay put.
+/// #918: peer edits before the caret carry both caret and scroll offset,
+/// interleaved turns at the same spot keep each side's words in order, and
+/// remote caret name-tag fade signals exactly one redraw per transition.
 #[test]
-fn a_peer_edit_before_the_caret_carries_it_and_the_view() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut text: Vec<String> = (0..60).map(|i| format!("# {i}")).collect();
-    text[40] = "    return f\"hi {name}\"".into();
-    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, &text.join("\n"));
-    owner.editor.scroll = 30;
-    owner.editor.cursor_row = 40;
-    owner.editor.cursor_col = text[40].len();
-    text[40] = "    result = return f\"hi {name}\"".into();
-    pilot_writes(&mut owner, &mut pilot, &text.join("\n"));
-    text.insert(0, "import os".into());
-    pilot_writes(&mut owner, &mut pilot, &text.join("\n"));
-    assert_eq!(owner.editor.scroll, 31, "the view still starts at # 30");
-    owner.editor.insert_str("  # A");
-    assert_eq!(
-        owner.editor.lines[41],
-        "    result = return f\"hi {name}\"  # A"
-    );
-}
-
-/// #918: two people typing in turns at the same spot each get their words
-/// in the order typed; a caret left at its old column wrote each word in
-/// front of the one before it.
-#[test]
-fn turns_typed_at_one_spot_keep_each_side_s_words_in_order() {
-    let (_tmp, _file, mut owner, mut guest) = collab_owner_and_guest_on_plan();
-    for app in [&mut owner, &mut guest] {
-        app.editor.cursor_row = 0;
-        app.editor.cursor_col = "Owner: alice".len();
+fn peer_edits_carry_caret_scroll_interleaved_turns_and_fade_labels() {
+    // 1. Peer edits earlier on the line and above the viewport carry caret & scroll.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut text: Vec<String> = (0..60).map(|i| format!("# {i}")).collect();
+        text[40] = "    return f\"hi {name}\"".into();
+        let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, &text.join("\n"));
+        owner.editor.scroll = 30;
+        owner.editor.cursor_row = 40;
+        owner.editor.cursor_col = text[40].len();
+        text[40] = "    result = return f\"hi {name}\"".into();
+        pilot_writes(&mut owner, &mut pilot, &text.join("\n"));
+        text.insert(0, "import os".into());
+        pilot_writes(&mut owner, &mut pilot, &text.join("\n"));
+        assert_eq!(owner.editor.scroll, 31, "the view still starts at # 30");
+        owner.editor.insert_str("  # A");
+        assert_eq!(
+            owner.editor.lines[41],
+            "    result = return f\"hi {name}\"  # A"
+        );
     }
-    for word in ["one", "two", "three"] {
-        for typist in [0, 1] {
-            let mut apps = [&mut owner, &mut guest];
-            let tag = ["A", "B"][typist];
-            apps[typist].editor.insert_str(&format!(" {tag}-{word}"));
-            pump_apps_until(&mut apps, "the word reaches the peer", |apps| {
-                apps[0].editor.lines == apps[1].editor.lines
-            });
+
+    // 2. Interleaved turns at the same spot preserve word order.
+    {
+        let (_tmp, _file, mut owner, mut guest) =
+            collab_pair_on("plan.txt", "Owner: alice\nDue: Friday");
+        for app in [&mut owner, &mut guest] {
+            app.editor.cursor_row = 0;
+            app.editor.cursor_col = "Owner: alice".len();
         }
+        for word in ["one", "two", "three"] {
+            for typist in [0, 1] {
+                let mut apps = [&mut owner, &mut guest];
+                let tag = ["A", "B"][typist];
+                apps[typist].editor.insert_str(&format!(" {tag}-{word}"));
+                pump_apps_until(&mut apps, "the word reaches the peer", |apps| {
+                    apps[0].editor.lines == apps[1].editor.lines
+                });
+            }
+        }
+        assert_eq!(
+            owner.editor.lines[0],
+            "Owner: alice A-one B-one A-two B-two A-three B-three"
+        );
     }
-    assert_eq!(
-        owner.editor.lines[0],
-        "Owner: alice A-one B-one A-two B-two A-three B-three"
-    );
-}
 
-/// A caret name tag is visible while inside its 2s fade window and signals
-/// exactly one redraw when it appears and one when it expires — no redraw
-/// churn in between (the tick loop repaints only on `poll_collab() == true`).
-#[test]
-fn collab_caret_label_fade_signals_one_redraw_per_transition() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(
-        !app.collab_labels_dirty(),
-        "no carets, no labels, no redraw"
-    );
+    // 3. Remote caret name-tag fade signals one redraw on appear and one on expire.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        assert!(
+            !app.collab_labels_dirty(),
+            "no carets, no labels, no redraw"
+        );
 
-    app.collab.carets.insert(
-        2,
-        CollabCaret {
-            file: "f.txt".into(),
-            row: 0,
-            col: 3,
-            name: "claude".into(),
-            last_moved: std::time::Instant::now(),
-        },
-    );
-    assert!(app.collab_labels_dirty(), "fresh tag: one redraw");
-    assert!(!app.collab_labels_dirty(), "still visible: quiet");
+        app.collab.carets.insert(
+            2,
+            CollabCaret {
+                file: "f.txt".into(),
+                row: 0,
+                col: 3,
+                name: "claude".into(),
+                last_moved: Instant::now(),
+            },
+        );
+        assert!(app.collab_labels_dirty(), "fresh tag: one redraw");
+        assert!(!app.collab_labels_dirty(), "still visible: quiet");
 
-    app.collab.carets.get_mut(&2).unwrap().last_moved =
-        std::time::Instant::now() - std::time::Duration::from_secs(3);
-    assert!(app.collab_labels_dirty(), "expired tag: one redraw");
-    assert!(!app.collab_labels_dirty(), "stays hidden: quiet");
+        app.collab.carets.get_mut(&2).unwrap().last_moved = Instant::now() - Duration::from_secs(3);
+        assert!(app.collab_labels_dirty(), "expired tag: one redraw");
+        assert!(!app.collab_labels_dirty(), "stays hidden: quiet");
+    }
 }

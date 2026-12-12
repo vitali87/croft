@@ -577,6 +577,10 @@ pub struct SarifView {
     /// Screen columns the list occupies: `[list_x, list_x + list_width)`.
     pub list_x: u16,
     pub list_width: u16,
+    /// Whether the details/preview pane fit on the last painted frame (#1093).
+    pub details_visible: bool,
+    /// Height of the details/preview pane on the last painted frame (#1093).
+    pub details_rows_visible: u16,
     pub detail_tab: DetailTab,
     /// The step (Steps tab), frame (Stacks tab) or location (Info tab) last
     /// opened with `n`/`N`; reset when the selected result changes.
@@ -623,6 +627,8 @@ impl SarifView {
             rows_visible: 0,
             list_x: 0,
             list_width: 0,
+            details_visible: true,
+            details_rows_visible: 0,
             detail_tab: DetailTab::Info,
             nav_cursor: None,
             link_cursor: None,
@@ -1807,6 +1813,8 @@ pub(crate) fn display_file(uri: &str, roots: &[PathBuf]) -> String {
 mod tests {
     use super::*;
 
+    /// `source_window` returns `radius` context lines on each side of the
+    /// target and clamps cleanly at file start, past end, and empty inputs.
     #[test]
     fn source_window_keeps_radius_lines_each_side_and_clamps_at_the_ends() {
         let text = (1..=20)
@@ -1882,23 +1890,11 @@ mod tests {
             .collect()
     }
 
-    // ── export ──────────────────────────────────────────────────────────
+    // ── added logs and export ───────────────────────────────────────────
 
-    #[test]
-    fn k_hides_and_shows_the_non_problem_kinds_together() {
-        let mut v = sample();
-        v.entries[1].kind = Kind::Pass;
-        v.entries[3].kind = Kind::Informational;
-        v.entries[4].kind = Kind::Review;
-        assert_eq!(v.visible().len(), 5);
-        assert!(v.toggle_non_problem_kinds());
-        let shown: Vec<usize> = v.visible().iter().map(|&i| v.entries[i].result).collect();
-        assert!(!shown.contains(&1) && !shown.contains(&3), "{shown:?}");
-        assert!(shown.contains(&4), "review is a problem kind");
-        assert!(!v.toggle_non_problem_kinds());
-        assert_eq!(v.visible().len(), 5);
-    }
-
+    /// #577: `refresh_added_logs` reloads an added log when its mtime advances,
+    /// preserves the selected result across shifted indices, and keeps the
+    /// previous log intact if a rewrite fails to parse.
     #[test]
     fn an_added_log_changed_on_disk_is_read_again_keeping_the_selection() {
         let log_text = |rules: &[&str]| {
@@ -1952,6 +1948,8 @@ mod tests {
         assert_eq!(v.entries.len(), 4);
     }
 
+    /// #577: `close_added_logs` closes every log beyond the viewer's own and
+    /// clears a baseline pointing at a closed log.
     #[test]
     fn closing_the_added_logs_keeps_the_viewers_own() {
         let log = |rule: &str| {
@@ -1973,6 +1971,7 @@ mod tests {
         assert_eq!(v.baseline, None, "the baseline went with its log");
     }
 
+    /// #577: `export_csv` emits only visible rows with RFC 4180 quoting.
     #[test]
     fn export_csv_lists_the_visible_results_with_quoting() {
         let mut v = sample();
@@ -1984,7 +1983,6 @@ mod tests {
             lines[0],
             "rule,level,file,line,column,message,baseline,suppression"
         );
-        // The note is filtered out; everything else is listed.
         assert_eq!(lines.len(), 1 + 4, "{csv}");
         assert!(!csv.contains("prefer ? over unwrap"));
         assert!(
@@ -2001,61 +1999,87 @@ mod tests {
 
     // ── query grammar ───────────────────────────────────────────────────
 
+    /// #577: `parse_query` and `matches` handle AND/OR (with optional spaces
+    /// around `|` and dangling `|`), field qualifiers, negation, unknown field
+    /// prefixes, case-insensitivity, empty queries, plain-text matching across
+    /// rule/file/message, and a bare `-` token.
     #[test]
-    fn query_terms_are_anded() {
+    fn query_grammar_handles_and_or_negation_fields_and_edge_cases() {
         let v = sample();
-        let q = parse_query("sql header");
-        let hits: Vec<_> = v
-            .entries
-            .iter()
-            .filter(|e| matches(&q, e))
-            .map(|e| e.result)
-            .collect();
-        assert_eq!(hits, vec![2]);
-    }
-
-    #[test]
-    fn query_pipe_is_or() {
-        let v = sample();
-        let q = parse_query("header|unused");
-        let hits: Vec<_> = v
-            .entries
-            .iter()
-            .filter(|e| matches(&q, e))
-            .map(|e| e.result)
-            .collect();
-        assert_eq!(hits, vec![1, 2]);
-        // Spaces around the bar are the same alternative, not three
-        // AND-ed clauses (#577).
-        for spaced in ["header | unused", "header |unused", "header| unused"] {
-            assert_eq!(parse_query(spaced), q, "{spaced:?}");
+        let hit = |s: &str| -> Vec<usize> {
+            let q = parse_query(s);
+            v.entries
+                .iter()
+                .filter(|e| matches(&q, e))
+                .map(|e| e.result)
+                .collect()
+        };
+        let cases: [(&str, &[usize]); 14] = [
+            ("sql header", &[2]),
+            ("header|unused", &[1, 2]),
+            ("rule:r1 -file:b.rs", &[0]),
+            ("level:note", &[3]),
+            ("tag:style", &[3]),
+            ("msg:sql", &[0, 2]),
+            ("tool:lint", &[0, 1, 2, 3, 4]),
+            ("zz:top", &[]),
+            ("SQL", &[0, 2]),
+            ("   ", &[0, 1, 2, 3, 4]),
+            ("r2-name", &[1]),
+            ("b.rs", &[2]),
+            ("unwrap", &[3]),
+            ("header |", &[2]),
+        ];
+        for (query, expected) in cases {
+            assert_eq!(hit(query), expected, "query={query:?}");
         }
-        // A bar with nothing on one side is not an empty alternative.
+
+        let pipe = parse_query("header|unused");
+        for spaced in ["header | unused", "header |unused", "header| unused"] {
+            assert_eq!(parse_query(spaced), pipe, "{spaced:?}");
+        }
         assert_eq!(parse_query("header |"), parse_query("header"));
+
+        let bare_minus = parse_query("-");
+        assert_eq!(bare_minus.clauses.len(), 1);
+        assert_eq!(
+            bare_minus.clauses[0],
+            [Term {
+                field: None,
+                needle: "-".into(),
+                negated: false,
+            }]
+        );
     }
 
+    /// #577: `highlight_ranges` marks positive message/plain terms, merges
+    /// overlaps, skips negated or non-message fields, and bails when
+    /// lowercasing changes byte length.
     #[test]
     fn the_filters_message_words_are_the_highlighted_ranges() {
         let h = |q: &str, m: &str| highlight_ranges(&parse_query(q), m);
         assert_eq!(h("sql", "SQL built from SQL"), [(0, 3), (15, 18)]);
         assert_eq!(h("built | from", "SQL built from"), [(4, 9), (10, 14)]);
         assert_eq!(h("msg:from", "SQL built from"), [(10, 14)]);
-        // Negated terms and other fields do not mark the message.
         assert!(h("-sql rule:sql", "SQL built").is_empty());
-        // Overlaps merge.
         assert_eq!(h("buil uilt", "built"), [(0, 5)]);
-        // Lowercasing that changes lengths is not guessed at.
         assert!(h("i", "İstanbul").is_empty());
     }
 
+    /// `cwe_number` and `cwe:` queries match CWE taxa and tags regardless of
+    /// prefix or leading zeros, without prefix-matching shorter numbers.
     #[test]
     fn a_cwe_filter_matches_taxa_and_tags_however_written() {
-        assert_eq!(cwe_number("89"), Some(89));
-        assert_eq!(cwe_number("CWE-089"), Some(89));
-        assert_eq!(cwe_number("external/cwe/cwe-089"), Some(89));
-        assert_eq!(cwe_number("cwe-79: XSS"), Some(79));
-        assert_eq!(cwe_number("8x9"), None);
-        assert_eq!(cwe_number("security"), None);
+        for (input, expected) in [
+            ("89", Some(89)),
+            ("CWE-089", Some(89)),
+            ("external/cwe/cwe-089", Some(89)),
+            ("cwe-79: XSS", Some(79)),
+            ("8x9", None),
+            ("security", None),
+        ] {
+            assert_eq!(cwe_number(input), expected, "cwe_number({input:?})");
+        }
         let mut v = sample();
         v.entries[0].tags = vec![String::from("external/cwe/cwe-089")];
         v.entries[1].taxa = vec![String::from("CWE-79")];
@@ -2067,116 +2091,29 @@ mod tests {
                 .map(|e| e.result)
                 .collect()
         };
-        assert_eq!(hits("cwe:89"), vec![v.entries[0].result]);
-        assert_eq!(hits("cwe:CWE-0089"), vec![v.entries[0].result]);
-        assert_eq!(hits("cwe:79"), vec![v.entries[1].result]);
+        assert_eq!(hits("cwe:89"), [v.entries[0].result]);
+        assert_eq!(hits("cwe:CWE-0089"), [v.entries[0].result]);
+        assert_eq!(hits("cwe:79"), [v.entries[1].result]);
         assert_eq!(
             hits("cwe:89 | cwe:79"),
-            vec![v.entries[0].result, v.entries[1].result]
+            [v.entries[0].result, v.entries[1].result]
         );
         assert!(hits("cwe:8").is_empty(), "a number, not a prefix");
         assert_eq!(
             hits("CWE-79"),
-            vec![v.entries[1].result],
+            [v.entries[1].result],
             "taxa are searched too"
-        );
-    }
-
-    #[test]
-    fn rank_is_a_column_shown_to_one_decimal() {
-        let log = crate::sarif::load::parse_log(
-            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[
-                {"ruleId":"R1","message":{"text":"m"},"rank":87.25},
-                {"ruleId":"R2","message":{"text":"m"}}]}]}"#,
-        )
-        .unwrap();
-        let run = &log.runs[0];
-        let results = run.results.as_ref().unwrap();
-        let ranked = entry_for(run, &results[0], (0, 0, 0), &[]);
-        let plain = entry_for(run, &results[1], (0, 0, 1), &[]);
-        assert_eq!(ExtraColumn::Rank.cell(&ranked), "87.2");
-        assert_eq!(ExtraColumn::Rank.cell(&plain), "");
-        assert_eq!(
-            parse_columns("rank, rule"),
-            Ok(vec![ExtraColumn::Rank, ExtraColumn::Rule])
-        );
-    }
-
-    #[test]
-    fn a_results_taxa_come_from_the_result_and_its_rule() {
-        let log = crate::sarif::load::parse_log(
-            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T","rules":[
-                {"id":"R1","relationships":[{"target":{"id":"89","toolComponent":{"name":"CWE"}}}]}]}},
-              "results":[{"ruleId":"R1","message":{"text":"m"},
-                "taxa":[{"id":"OWASP-A03","toolComponent":{"name":"OWASP"}},{"id":"89","toolComponent":{"name":"CWE"}}]}]}]}"#,
-        )
-        .unwrap();
-        let run = &log.runs[0];
-        let result = &run.results.as_ref().unwrap()[0];
-        let e = entry_for(run, result, (0, 0, 0), &[]);
-        assert_eq!(e.taxa, ["OWASP-A03", "CWE-89"]);
-    }
-
-    #[test]
-    fn query_negation_and_fields() {
-        let v = sample();
-        let hit = |s: &str| -> Vec<usize> {
-            let q = parse_query(s);
-            v.entries
-                .iter()
-                .filter(|e| matches(&q, e))
-                .map(|e| e.result)
-                .collect()
-        };
-        assert_eq!(hit("rule:r1 -file:b.rs"), vec![0]);
-        assert_eq!(hit("level:note"), vec![3]);
-        assert_eq!(hit("tag:style"), vec![3]);
-        assert_eq!(hit("msg:sql"), vec![0, 2]);
-        assert_eq!(hit("tool:lint").len(), 5);
-        // A field name that is not a field is just text.
-        assert_eq!(hit("zz:top"), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn query_is_case_insensitive_and_empty_matches_all() {
-        let v = sample();
-        let q = parse_query("SQL");
-        assert_eq!(v.entries.iter().filter(|e| matches(&q, e)).count(), 2);
-        let q = parse_query("   ");
-        assert_eq!(v.entries.iter().filter(|e| matches(&q, e)).count(), 5);
-    }
-
-    #[test]
-    fn query_plain_text_searches_rule_file_and_message() {
-        let v = sample();
-        let hit = |s: &str| {
-            v.entries
-                .iter()
-                .filter(|e| matches(&parse_query(s), e))
-                .count()
-        };
-        assert_eq!(hit("r2-name"), 1);
-        assert_eq!(hit("b.rs"), 1);
-        assert_eq!(hit("unwrap"), 1);
-    }
-
-    #[test]
-    fn query_bare_minus_is_text() {
-        let q = parse_query("-");
-        assert_eq!(
-            q.clauses,
-            vec![vec![Term {
-                field: None,
-                needle: "-".into(),
-                negated: false
-            }]]
         );
     }
 
     // ── filters ─────────────────────────────────────────────────────────
 
+    /// Default filters hide only absent and accepted-suppressed entries, chips
+    /// and `toggle_non_problem_kinds` (#577) filter visible rows, `clear_filters`
+    /// resets everything, and `level_counts` ignores level chips while
+    /// respecting other chips.
     #[test]
-    fn default_filters_hide_absent_and_suppressed_only() {
+    fn filters_chips_kind_toggle_and_level_counts() {
         let f = Filters::default();
         assert!(f.hidden_baselines.contains(&BaselineState::Absent));
         assert!(
@@ -2189,65 +2126,72 @@ mod tests {
         );
         assert!(f.hidden_levels.is_empty());
         assert!(f.hidden_kinds.is_empty());
-    }
 
-    #[test]
-    fn chips_hide_results() {
         let mut v = sample();
         v.entries[1].suppression = SuppressionState::Suppressed;
         v.entries[2].baseline = BaselineState::Absent;
-        assert_eq!(v.visible(), vec![0, 3, 4]);
+        assert_eq!(v.visible(), [0, 3, 4]);
         v.filters.hidden_levels.insert(Level::Note);
-        assert_eq!(v.visible(), vec![0, 4]);
+        assert_eq!(v.visible(), [0, 4]);
         v.clear_filters();
-        assert_eq!(v.visible(), vec![0, 1, 2, 3, 4]);
-    }
+        assert_eq!(v.visible(), [0, 1, 2, 3, 4]);
 
-    #[test]
-    fn level_counts_ignore_level_chips_but_respect_others() {
-        let mut v = sample();
-        v.filters.hidden_levels.insert(Level::Error);
-        v.entries[1].suppression = SuppressionState::Suppressed;
+        // `level_counts` ignores level chips but respects suppression chips.
+        let mut counts_v = sample();
+        counts_v.filters.hidden_levels.insert(Level::Error);
+        counts_v.entries[1].suppression = SuppressionState::Suppressed;
         assert_eq!(
-            v.level_counts(),
+            counts_v.level_counts(),
             [
                 (Level::Error, 2),
                 (Level::Warning, 0),
                 (Level::Note, 1),
-                (Level::None, 1)
+                (Level::None, 1),
             ]
         );
+
+        // `K` hides Pass/Informational/NotApplicable together while keeping Review.
+        let mut kinds_v = sample();
+        kinds_v.entries[1].kind = Kind::Pass;
+        kinds_v.entries[3].kind = Kind::Informational;
+        kinds_v.entries[4].kind = Kind::Review;
+        assert_eq!(kinds_v.visible().len(), 5);
+        assert!(kinds_v.toggle_non_problem_kinds());
+        let shown: Vec<usize> = kinds_v
+            .visible()
+            .iter()
+            .map(|&i| kinds_v.entries[i].result)
+            .collect();
+        assert!(!shown.contains(&1) && !shown.contains(&3), "{shown:?}");
+        assert!(shown.contains(&4), "review is a problem kind");
+        assert!(!kinds_v.toggle_non_problem_kinds());
+        assert_eq!(kinds_v.visible().len(), 5);
     }
 
     // ── grouping and sort ───────────────────────────────────────────────
 
+    /// Grouping by `Tab::Locations`, `Tab::Rules`, and `Tab::Logs` orders
+    /// groups largest-first (with line order within file groups) and omits
+    /// groups with no visible results.
     #[test]
-    fn locations_group_by_file_biggest_first_items_by_line() {
-        let v = sample();
+    fn grouping_by_tab_orders_largest_first_and_drops_empty_groups() {
+        let mut v = sample();
         let rows = v.rows();
         assert_eq!(
             groups(&rows),
-            vec![
+            [
                 ("src/a.rs".to_string(), 3),
                 ("No location".to_string(), 1),
                 ("src/b.rs".to_string(), 1),
             ]
         );
-        assert_eq!(items(&rows), vec![1, 3, 0, 4, 2]);
-    }
+        assert_eq!(items(&rows), [1, 3, 0, 4, 2]);
 
-    #[test]
-    fn rules_tab_groups_by_rule() {
-        let mut v = sample();
         v.set_tab(Tab::Rules);
-        let g = groups(&v.rows());
-        assert_eq!(g[0], ("R1 · R1-name".to_string(), 2));
-        assert_eq!(g.len(), 4);
-    }
+        let rule_groups = groups(&v.rows());
+        assert_eq!(rule_groups[0], ("R1 · R1-name".to_string(), 2));
+        assert_eq!(rule_groups.len(), 4);
 
-    #[test]
-    fn logs_tab_groups_by_log_file() {
-        let mut v = sample();
         v.logs = vec![
             LoadedLog {
                 path: PathBuf::from("/x/one.sarif"),
@@ -2262,12 +2206,18 @@ mod tests {
         v.set_tab(Tab::Logs);
         assert_eq!(
             groups(&v.rows()),
-            vec![("one.sarif".to_string(), 4), ("two.sarif".to_string(), 1)]
+            [("one.sarif".to_string(), 4), ("two.sarif".to_string(), 1)]
         );
+
+        v.set_tab(Tab::Locations);
+        v.set_query("header");
+        assert_eq!(groups(&v.rows()), [("src/b.rs".to_string(), 1)]);
     }
 
+    /// `sort_by` toggles direction on repeat clicks and orders across all five
+    /// sortable columns (`Line`, `Message`, `Level`, `File`, `Rule`).
     #[test]
-    fn sort_by_toggles_direction_and_switches_column() {
+    fn sort_by_orders_all_columns_and_toggles_direction() {
         let mut v = sample();
         v.sort_by(Column::Line);
         assert_eq!(v.sort, (Column::Line, false));
@@ -2277,11 +2227,7 @@ mod tests {
         assert_eq!(items(&v.rows())[..3], [3, 0, 1]);
         v.sort_by(Column::Level);
         assert_eq!(items(&v.rows())[..3], [0, 1, 3]);
-    }
 
-    #[test]
-    fn sort_by_file_and_rule() {
-        let mut v = sample();
         v.set_tab(Tab::Rules);
         v.sort_by(Column::File);
         // R1 holds results 0 (src/a.rs) and 2 (src/b.rs).
@@ -2312,14 +2258,19 @@ mod tests {
              "message":{"text":"ok"}}
         ]}]}"#;
 
+    /// `build_entries` / `entry_for` resolves rule metadata, workspace-relative
+    /// and foreign/relative paths, rank formatting + `parse_columns`, and
+    /// deduplicated taxa from both result and rule relationships.
     #[test]
-    fn build_entries_resolves_everything_the_list_needs() {
+    fn build_entries_resolves_fields_paths_rank_and_taxa() {
         let log = crate::sarif::load::parse_log(LOG).unwrap();
-        let logs = vec![LoadedLog {
-            path: PathBuf::from("/ws/out.sarif"),
-            log,
-        }];
-        let es = build_entries(&logs, &[PathBuf::from("/ws")]);
+        let es = build_entries(
+            &[LoadedLog {
+                path: PathBuf::from("/ws/out.sarif"),
+                log,
+            }],
+            &[PathBuf::from("/ws")],
+        );
         assert_eq!(es.len(), 2);
         let e = &es[0];
         assert_eq!((e.log, e.run, e.result), (0, 0, 0));
@@ -2334,48 +2285,73 @@ mod tests {
         assert_eq!(e.uri, "file:///ws/src/db.js");
         assert_eq!(e.file, "src/db.js");
         assert_eq!((e.line, e.column), (42, 7));
-        assert_eq!(
-            e.tags,
-            vec!["security".to_string(), "external/cwe/cwe-089".to_string()]
-        );
+        assert_eq!(e.tags, ["security", "external/cwe/cwe-089"]);
         let p = &es[1];
         assert_eq!(p.kind, Kind::Pass);
         assert_eq!(p.level, Level::None);
         assert_eq!((p.uri.as_str(), p.file.as_str(), p.line), ("", "", 0));
         assert_eq!(p.rule_name, "");
-    }
 
-    #[test]
-    fn build_entries_keeps_foreign_paths_whole() {
-        let log = crate::sarif::load::parse_log(
+        // Foreign absolute paths and relative URIs stay whole.
+        let paths_log = crate::sarif::load::parse_log(
             r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"t"}},"results":[
                 {"message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"file:///ci/x.c"}}}]},
                 {"message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"rel/y.c"}}}]}
             ]}]}"#,
         )
         .unwrap();
-        let es = build_entries(
+        let path_es = build_entries(
             &[LoadedLog {
                 path: PathBuf::new(),
-                log,
+                log: paths_log,
             }],
             &[PathBuf::from("/ws")],
         );
-        assert_eq!(es[0].file, "/ci/x.c");
-        assert_eq!(es[1].file, "rel/y.c");
-    }
+        assert_eq!(path_es[0].file, "/ci/x.c");
+        assert_eq!(path_es[1].file, "rel/y.c");
 
-    #[test]
-    fn empty_groups_are_dropped() {
-        let mut v = sample();
-        v.set_query("header");
-        assert_eq!(groups(&v.rows()), vec![("src/b.rs".to_string(), 1)]);
+        // Rank formats to 1 decimal, empty when absent, and `parse_columns` parses it.
+        let rank_log = crate::sarif::load::parse_log(
+            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[
+                {"ruleId":"R1","message":{"text":"m"},"rank":87.25},
+                {"ruleId":"R2","message":{"text":"m"}}]}]}"#,
+        )
+        .unwrap();
+        let run = &rank_log.runs[0];
+        let results = run.results.as_ref().unwrap();
+        assert_eq!(
+            ExtraColumn::Rank.cell(&entry_for(run, &results[0], (0, 0, 0), &[])),
+            "87.2"
+        );
+        assert_eq!(
+            ExtraColumn::Rank.cell(&entry_for(run, &results[1], (0, 0, 1), &[])),
+            ""
+        );
+        assert_eq!(
+            parse_columns("rank, rule"),
+            Ok(vec![ExtraColumn::Rank, ExtraColumn::Rule])
+        );
+
+        // Taxa merge and deduplicate result taxa and rule relationship targets.
+        let taxa_log = crate::sarif::load::parse_log(
+            r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T","rules":[
+                {"id":"R1","relationships":[{"target":{"id":"89","toolComponent":{"name":"CWE"}}}]}]}},
+              "results":[{"ruleId":"R1","message":{"text":"m"},
+                "taxa":[{"id":"OWASP-A03","toolComponent":{"name":"OWASP"}},{"id":"89","toolComponent":{"name":"CWE"}}]}]}]}"#,
+        )
+        .unwrap();
+        let trun = &taxa_log.runs[0];
+        let te = entry_for(trun, &trun.results.as_ref().unwrap()[0], (0, 0, 0), &[]);
+        assert_eq!(te.taxa, ["OWASP-A03", "CWE-89"]);
     }
 
     // ── folding and selection ───────────────────────────────────────────
 
+    /// Selection clamps across headers and items, folding collapses/unfolds
+    /// groups (landing on the header) and `fold_all`, query updates preserve
+    /// or clamp selection, and switching tabs resets selection to 0.
     #[test]
-    fn selection_moves_over_headers_and_items_and_clamps() {
+    fn selection_folding_query_reselect_and_tab_reset() {
         let mut v = sample();
         assert_eq!(v.selected, 0);
         assert!(v.selected_entry().is_none(), "row 0 is a header");
@@ -2389,11 +2365,9 @@ mod tests {
         assert_eq!(v.selected, 0);
         v.select_last();
         assert_eq!(v.selected, v.rows().len() - 1);
-    }
 
-    #[test]
-    fn fold_from_an_item_folds_its_group_and_lands_on_the_header() {
-        let mut v = sample();
+        // Folding from an item collapses its group and lands on the header.
+        v.select_first();
         v.move_selection(2); // second item of src/a.rs
         v.toggle_fold();
         let rows = v.rows();
@@ -2405,41 +2379,30 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(items(&rows), vec![4, 2]);
+        assert_eq!(items(&rows), [4, 2]);
         v.toggle_fold();
-        assert_eq!(items(&v.rows()), vec![1, 3, 0, 4, 2]);
-    }
+        assert_eq!(items(&v.rows()), [1, 3, 0, 4, 2]);
 
-    #[test]
-    fn fold_all_and_unfold_all() {
-        let mut v = sample();
+        // Fold all / unfold all.
         v.fold_all(true);
         assert!(items(&v.rows()).is_empty());
         assert_eq!(v.rows().len(), 3);
         v.fold_all(false);
         assert_eq!(items(&v.rows()).len(), 5);
-    }
 
-    #[test]
-    fn query_change_keeps_the_selected_result() {
-        let mut v = sample();
+        // Query change preserves selection when still visible, clamps when gone.
+        v.select_first();
         v.move_selection(3); // result 0 (src/a.rs line 30)
         assert_eq!(v.selected_entry().unwrap().result, 0);
         v.set_query("sql");
         assert_eq!(v.selected_entry().unwrap().result, 0);
-    }
-
-    #[test]
-    fn query_change_clamps_when_the_selection_disappears() {
-        let mut v = sample();
+        v.set_query("");
         v.select_last();
         v.set_query("unused");
         assert!(v.selected < v.rows().len());
-    }
 
-    #[test]
-    fn tab_switch_resets_selection() {
-        let mut v = sample();
+        // Switching tabs resets selection to 0.
+        v.set_query("");
         v.move_selection(3);
         v.set_tab(Tab::Rules);
         assert_eq!(v.selected, 0);

@@ -26,6 +26,57 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use regex::Regex;
 
+/// Idle scans back off, but never stop: a background job can listen long
+/// after the prompt returns, without printing another byte.
+pub(crate) struct PollCadence {
+    last: std::time::Instant,
+    interval: std::time::Duration,
+    activity: bool,
+    force_due: bool,
+}
+
+impl PollCadence {
+    pub(crate) const BASE: std::time::Duration = std::time::Duration::from_secs(3);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub(crate) fn new(now: std::time::Instant) -> Self {
+        Self {
+            last: now,
+            interval: Self::BASE,
+            activity: false,
+            force_due: false,
+        }
+    }
+
+    pub(crate) fn activity(&mut self) {
+        self.interval = Self::BASE;
+        self.activity = true;
+    }
+
+    pub(crate) fn request(&mut self) {
+        self.activity();
+        self.force_due = true;
+    }
+
+    pub(crate) fn due(&self, now: std::time::Instant) -> bool {
+        self.force_due || now.saturating_duration_since(self.last) >= self.interval
+    }
+
+    pub(crate) fn started(&mut self, now: std::time::Instant) {
+        self.last = now;
+        self.activity = false;
+        self.force_due = false;
+    }
+
+    pub(crate) fn completed(&mut self, unchanged: bool) {
+        self.interval = if unchanged && !self.activity {
+            (self.interval * 2).min(Self::MAX)
+        } else {
+            Self::BASE
+        };
+    }
+}
+
 /// A loopback listener we noticed, from either source. The app turns this into
 /// a registry entry and (on a remote session) an offer to forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -440,13 +491,13 @@ fn probe_fd_limit() -> Option<libc::rlimit> {
 
 /// PIDs in `root`'s process subtree (inclusive), from one `ps` snapshot. Used
 /// to scope the socket poll to the shell's own children so we don't surface
-/// every system daemon listening on loopback. Empty on `ps` failure (the poll
-/// then reports nothing, falling back to the output scrape).
-fn descendant_pids(root: i32) -> HashSet<i32> {
+/// every system daemon listening on loopback. Keep the root on `ps` failure
+/// but mark the subtree incomplete so the next scan retries promptly.
+fn descendant_pids(root: i32) -> (HashSet<i32>, bool) {
     let mut subtree: HashSet<i32> = HashSet::new();
     subtree.insert(root);
     let Ok(out) = probe("ps").args(["-axo", "pid=,ppid="]).output() else {
-        return subtree;
+        return (subtree, false);
     };
     let text = String::from_utf8_lossy(&out.stdout);
     let pairs: Vec<(i32, i32)> = text
@@ -470,18 +521,52 @@ fn descendant_pids(root: i32) -> HashSet<i32> {
             break;
         }
     }
-    subtree
+    (subtree, out.status.success())
+}
+
+/// A childless shell with no socket descriptors cannot own a listener. Checking
+/// its procfs entries avoids two host-wide process scans on an idle Linux pane.
+#[cfg(target_os = "linux")]
+fn shell_has_no_possible_listener(root: &std::path::Path) -> std::io::Result<bool> {
+    // Linux records children against the thread that spawned them.
+    for task in std::fs::read_dir(root.join("task"))? {
+        if !std::fs::read_to_string(task?.path().join("children"))?
+            .trim()
+            .is_empty()
+        {
+            return Ok(false);
+        }
+    }
+    for entry in std::fs::read_dir(root.join("fd"))? {
+        if std::fs::read_link(entry?.path())?
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"socket:[")
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Listening loopback TCP ports owned by `shell_pid`'s subtree, via `lsof`
 /// (macOS + Linux) with an `ss` fallback (Linux without lsof). Best-effort:
-/// any failure yields an empty list and the output scrape carries the load.
-pub fn poll_listeners(shell_pid: i32) -> Vec<PortHit> {
-    let pids = descendant_pids(shell_pid);
-    if let Some(hits) = poll_via_lsof(&pids) {
-        return hits;
+/// retain available hits and report whether both probes completed cleanly.
+pub fn poll_listeners(shell_pid: i32) -> (Vec<PortHit>, bool) {
+    #[cfg(target_os = "linux")]
+    if shell_has_no_possible_listener(std::path::Path::new(&format!("/proc/{shell_pid}")))
+        .unwrap_or(false)
+    {
+        return (Vec::new(), true);
     }
-    poll_via_ss(&pids).unwrap_or_default()
+    let (pids, subtree_complete) = descendant_pids(shell_pid);
+    if let Some((hits, probe_complete)) = poll_via_lsof(&pids) {
+        return (hits, subtree_complete && probe_complete);
+    }
+    match poll_via_ss(&pids) {
+        Some(hits) => (hits, subtree_complete),
+        None => (Vec::new(), false),
+    }
 }
 
 /// Every loopback TCP port listening on this machine, whoever owns it. The
@@ -517,7 +602,10 @@ fn listening_snapshot(
                 .collect(),
         );
     }
-    let rows = lsof_rows(&lsof()?)?;
+    let (rows, complete) = lsof_rows(&lsof()?)?;
+    if !complete {
+        return None;
+    }
     Some(parse_lsof(&rows).into_iter().map(|h| h.port).collect())
 }
 
@@ -541,9 +629,9 @@ fn run_ss(args: &[&str]) -> Option<std::process::Output> {
     }
 }
 
-fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
+fn poll_via_lsof(pids: &HashSet<i32>) -> Option<(Vec<PortHit>, bool)> {
     if pids.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), true));
     }
     let pid_arg = pids
         .iter()
@@ -555,19 +643,24 @@ fn poll_via_lsof(pids: &HashSet<i32>) -> Option<Vec<PortHit>> {
         .args(["-a", "-p", &pid_arg])
         .output()
         .ok()?;
-    Some(parse_lsof(&lsof_rows(&out)?))
+    let (rows, complete) = lsof_rows(&out)?;
+    Some((parse_lsof(&rows), complete))
 }
 
-/// What a finished `lsof` scan printed, or `None` when lsof failed. lsof
-/// exits 1 with nothing on either stream when no socket matches, which is
-/// the usual answer while no dev server runs: that is an empty scan, and
-/// reading it as a failure sent every poll on to `ss` as well (#1903). A
-/// real failure, a bad option or a denied read, says why on stderr, which
-/// `-w` keeps free of warnings.
-fn lsof_rows(out: &std::process::Output) -> Option<String> {
-    let no_match = out.status.code() == Some(1) && out.stderr.is_empty();
-    (out.status.success() || !out.stdout.is_empty() || no_match)
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// What a finished `lsof` scan printed and whether the probe completed
+/// cleanly, or `None` when lsof failed without usable rows. lsof exits 1 with
+/// nothing on either stream when no socket matches, which is the usual answer
+/// while no dev server runs: that is a complete empty scan, and reading it as
+/// a failure sent every poll on to `ss` as well (#1903). Non-empty stdout with
+/// a failing exit retains partial hits for surfacing, but reports
+/// `complete = false` so adaptive backoff retries promptly instead of caching
+/// an interrupted probe. A real failure, a bad option or a denied read, says
+/// why on stderr, which `-w` keeps free of warnings.
+fn lsof_rows(out: &std::process::Output) -> Option<(String, bool)> {
+    let no_match = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
+    let complete = out.status.success() || no_match;
+    (complete || !out.stdout.is_empty())
+        .then(|| (String::from_utf8_lossy(&out.stdout).into_owned(), complete))
 }
 
 /// Parse `lsof` rows from a [`LSOF_LISTEN_ARGS`] scan. Field 0 is the
@@ -666,117 +759,198 @@ fn loopback_port(addr: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
-    /// A kernel notice about a hung NFS mount is printed on the controlling
-    /// tty of the process waiting on it. A socket probe runs every few
-    /// seconds, so it must own no tty: it leads its own session.
+    /// Every hit `chunks` produce, fed to one sniffer in order.
+    fn sniff_all(chunks: &[&[u8]]) -> Vec<PortHit> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut s = PortSniffer::new();
+        for c in chunks {
+            s.sniff(c, &tx);
+        }
+        rx.try_iter().collect()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_socket_probe_runs_in_its_own_session() {
-        // Asked of the kernel, not of `ps`: macOS `ps` exposes no session id.
+    fn idle_shell_probe_requires_readable_children_and_no_socket() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("task/1")).unwrap();
+        fs::create_dir_all(root.join("task/2")).unwrap();
+        fs::create_dir(root.join("fd")).unwrap();
+        fs::write(root.join("task/1/children"), "").unwrap();
+        assert!(shell_has_no_possible_listener(root).is_err());
+        fs::write(root.join("task/2/children"), "42 ").unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+        fs::write(root.join("task/2/children"), "").unwrap();
+        std::os::unix::fs::symlink("/dev/pts/1", root.join("fd/0")).unwrap();
+        assert!(shell_has_no_possible_listener(root).unwrap());
+        std::os::unix::fs::symlink("socket:[1234]", root.join("fd/3")).unwrap();
+        assert!(!shell_has_no_possible_listener(root).unwrap());
+    }
+
+    /// `PollCadence` backs off exponentially while idle (capped at 30 s) and
+    /// resets on changed results, terminal activity, or manual refresh requests,
+    /// including events arriving mid-scan.
+    #[test]
+    fn poll_cadence_backs_off_and_resets_on_activity_or_refresh() {
+        use std::time::{Duration, Instant};
+        let mut now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for seconds in [3, 6, 12, 24, 30, 30] {
+            assert!(!cadence.due(now + Duration::from_secs(seconds - 1)));
+            now += Duration::from_secs(seconds);
+            assert!(cadence.due(now), "silent background jobs still get a scan");
+            cadence.started(now);
+            cadence.completed(true);
+        }
+        cadence.completed(false);
+        assert!(cadence.due(now + Duration::from_secs(3)));
+
+        // Activity and manual requests reset backoff and survive an in-flight scan.
+        let now = Instant::now();
+        let mut cadence = PollCadence::new(now);
+        for _ in 0..5 {
+            cadence.completed(true);
+        }
+        cadence.activity();
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.activity();
+        cadence.completed(true);
+        assert!(cadence.due(now + Duration::from_secs(3)));
+        cadence.started(now);
+        cadence.completed(true);
+        cadence.request();
+        assert!(cadence.due(now));
+        cadence.started(now);
+        assert!(!cadence.due(now));
+        cadence.request();
+        cadence.completed(true);
+        assert!(cadence.due(now));
+    }
+
+    /// #1903: `probe` detaches helpers into their own session (no inherited
+    /// controlling tty for hung-NFS notices) and lowers `RLIMIT_NOFILE` to at
+    /// most `PROBE_FD_LIMIT`.
+    #[test]
+    fn probe_detaches_session_and_lowers_descriptor_limit() {
         let mut child = probe("sleep").arg("5").spawn().unwrap();
         let pid = child.id() as libc::pid_t;
         // SAFETY: getsid only reads the session id of a live pid.
         let (sid, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(sid, pid, "the probe is not its own session leader");
-        assert_ne!(sid, ours, "the probe shares croft's session");
-    }
+        assert_eq!(sid, pid, "probe must be its own session leader");
+        assert_ne!(sid, ours, "probe must not share croft's session");
 
-    /// The scoped `-b -w` scan still finds a listener: bind one and look
-    /// for it through the real call site. Skipped where lsof is not
-    /// installed.
-    #[test]
-    fn the_lsof_scan_still_finds_a_loopback_listener() {
-        if probe("lsof").arg("-v").output().is_err() {
-            return;
-        }
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
-        assert!(
-            hits.iter().any(|h| h.port == port),
-            "port {port} missing from {hits:?}"
-        );
-    }
-
-    /// A helper runs under at most [`PROBE_FD_LIMIT`] descriptors, so an
-    /// lsof that closes every one up to the limit stays cheap (#1903).
-    #[test]
-    fn a_socket_probe_runs_under_a_low_descriptor_limit() {
         let out = probe("sh").args(["-c", "ulimit -n"]).output().unwrap();
         let limit: libc::rlim_t = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        assert!(limit <= PROBE_FD_LIMIT, "the helper ran under {limit}");
-        let lowered = probe_fd_limit();
-        assert!(lowered.is_none_or(|l| l.rlim_cur == PROBE_FD_LIMIT));
+        assert!(limit <= PROBE_FD_LIMIT, "helper ran under {limit}");
+        assert!(probe_fd_limit().is_none_or(|l| l.rlim_cur == PROBE_FD_LIMIT));
     }
 
-    /// lsof's "nothing matched" is exit 1 with both streams empty: an
-    /// answer of no listeners, so `ss` is not run after it (#1903).
+    /// #1903: `lsof_rows` treats silent exit-1 as a complete empty scan,
+    /// retains partial stdout as incomplete, and rejects errors;
+    /// `listening_snapshot` trusts `ss` first and falls back to complete `lsof`.
     #[test]
-    fn an_lsof_that_matched_nothing_is_an_empty_scan_not_a_failure() {
+    fn lsof_rows_and_listening_snapshot_prefer_ss_and_handle_empty_or_partial_scans() {
         use std::os::unix::process::ExitStatusExt;
         let out = |code: i32, stdout: &str, stderr: &str| std::process::Output {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: stdout.into(),
             stderr: stderr.into(),
         };
-        assert_eq!(lsof_rows(&out(1, "", "")).as_deref(), Some(""));
-        assert_eq!(lsof_rows(&out(0, "", "")).as_deref(), Some(""));
-        let row = "COMMAND PID\nnode 7 u IPv4 TCP 127.0.0.1:3000 (LISTEN)\n";
-        assert_eq!(lsof_rows(&out(1, row, "")).as_deref(), Some(row));
-        assert_eq!(lsof_rows(&out(1, "", "lsof: illegal option")), None);
-        assert_eq!(lsof_rows(&out(2, "", "")), None);
-    }
+        let lsof_row = "COMMAND PID\nnode 7 u IPv4 TCP 127.0.0.1:3000 (LISTEN)\n";
+        for (label, output, expected) in [
+            (
+                "exit 1 empty = empty scan",
+                out(1, "", ""),
+                Some((String::new(), true)),
+            ),
+            ("exit 0 empty", out(0, "", ""), Some((String::new(), true))),
+            (
+                "exit 0 with row",
+                out(0, lsof_row, ""),
+                Some((lsof_row.to_string(), true)),
+            ),
+            (
+                "exit 1 partial stdout",
+                out(1, lsof_row, ""),
+                Some((lsof_row.to_string(), false)),
+            ),
+            (
+                "exit 1 partial + stderr",
+                out(1, lsof_row, "lsof: partial"),
+                Some((lsof_row.to_string(), false)),
+            ),
+            (
+                "exit 1 stderr error",
+                out(1, "", "lsof: illegal option"),
+                None,
+            ),
+            ("exit 2 error", out(2, "", ""), None),
+        ] {
+            assert_eq!(lsof_rows(&output), expected, "{label}");
+        }
 
-    /// The still-up snapshot trusts `ss` over `lsof`. An unprivileged lsof
-    /// can't see another user's sockets, such as a root-owned `docker-proxy`
-    /// publishing a container's port, and with none of the user's own
-    /// listening it answers with an empty scan. ss reads the kernel's table
-    /// and lists the port, so lsof is only asked when ss didn't run.
-    #[test]
-    fn the_still_up_snapshot_asks_ss_before_lsof() {
-        use std::os::unix::process::ExitStatusExt;
-        let out = |code: i32, stdout: &str| std::process::Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
-            stdout: stdout.into(),
-            stderr: Vec::new(),
-        };
-        let ss = "LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:*\n";
-        let lsof = "COMMAND PID\nnode 7 u IPv4 TCP 127.0.0.1:3000 (LISTEN)\n";
+        let ss_row = "LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:*\n";
         let unasked =
             || -> Option<std::process::Output> { panic!("lsof ran although ss answered") };
         assert_eq!(
-            listening_snapshot(Some(out(0, ss)), unasked),
+            listening_snapshot(Some(out(0, ss_row, "")), unasked),
             Some(HashSet::from([8080]))
         );
         assert_eq!(
-            listening_snapshot(None, || Some(out(0, lsof))),
+            listening_snapshot(None, || Some(out(0, lsof_row, ""))),
             Some(HashSet::from([3000]))
         );
         assert_eq!(
-            listening_snapshot(Some(out(1, "")), || Some(out(0, lsof))),
+            listening_snapshot(Some(out(1, "", "")), || Some(out(0, lsof_row, ""))),
             Some(HashSet::from([3000]))
         );
         assert_eq!(
-            listening_snapshot(None, || Some(out(1, ""))),
+            listening_snapshot(None, || Some(out(1, "", ""))),
             Some(HashSet::new())
+        );
+        assert_eq!(
+            listening_snapshot(None, || Some(out(1, lsof_row, ""))),
+            None,
+            "partial lsof on non-zero exit must not drive reconciliation"
         );
         assert_eq!(listening_snapshot(None, || None), None);
     }
 
-    /// The real lsof on a process with no listener: an empty scan rather
-    /// than `None`, which is what sent the poll on to `ss`. Skipped where
-    /// lsof is not installed.
+    /// Live OS probes: `poll_all_listening` includes our bound loopback
+    /// listener, and where `lsof` is installed `poll_via_lsof` finds our port
+    /// and returns a complete empty scan for a child process without sockets.
     #[test]
-    fn the_lsof_scan_of_a_process_without_listeners_is_empty() {
+    fn live_lsof_and_reconciliation_scans_find_loopback_listeners() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback port");
+        let port = listener.local_addr().unwrap().port();
+        if let Some(all) = poll_all_listening() {
+            assert!(
+                all.contains(&port),
+                "port {port} is listening but missing from reconciliation snapshot"
+            );
+        }
+
         if probe("lsof").arg("-v").output().is_err() {
             return;
         }
+        let (hits, complete) =
+            poll_via_lsof(&HashSet::from([std::process::id() as i32])).expect("lsof ran");
+        assert!(complete);
+        assert!(
+            hits.iter().any(|h| h.port == port),
+            "port {port} missing from {hits:?}"
+        );
+
         let mut child = probe("sleep").arg("5").spawn().unwrap();
-        let hits = poll_via_lsof(&HashSet::from([child.id() as i32]));
+        let empty = poll_via_lsof(&HashSet::from([child.id() as i32]));
         let _ = child.kill();
         let _ = child.wait();
-        assert_eq!(hits, Some(Vec::new()));
+        assert_eq!(empty, Some((Vec::new(), true)));
     }
 
     /// Every poll helper is spawned through `probe`, so none can bring the
@@ -792,213 +966,113 @@ mod tests {
         );
     }
 
+    /// `scan` extracts loopback URLs (with scheme defaults and URL precedence
+    /// over bare matches) and `port`/`host:port` announce lines while rejecting
+    /// public hosts, bare counts, and clock times.
     #[test]
-    fn scans_a_vite_banner_url_with_port_and_path() {
-        let hits = scan("  VITE v5.2  ready  ->  Local: http://localhost:3000/app");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].port, 3000);
-        assert_eq!(hits[0].url.as_deref(), Some("http://localhost:3000/app"));
-    }
+    fn scan_matches_loopback_urls_and_announces_while_rejecting_noise() {
+        for (line, port, url) in [
+            (
+                "  VITE v5.2  ready  ->  Local: http://localhost:3000/app",
+                3000u16,
+                Some("http://localhost:3000/app"),
+            ),
+            (
+                "ready at https://localhost/",
+                443,
+                Some("https://localhost/"),
+            ),
+            (
+                "listening on http://127.0.0.1:5000 — now serving 5000",
+                5000,
+                Some("http://127.0.0.1:5000"),
+            ),
+            ("INFO server listening on port 8080", 8080, None),
+            ("Example app listening on port: 3000", 3000, None),
+            ("Server listening on port : 8080", 8080, None),
+            ("serving at :4000", 4000, None),
+            ("bound to 0.0.0.0:9229", 9229, None),
+            ("bound to 0.0.0.0:80", 80, None),
+            ("listening on 127.0.0.1:80", 80, None),
+            ("bound to api1:80", 80, None),
+            ("listening on web-1:80", 80, None),
+        ] {
+            let hits = scan(line);
+            assert_eq!(hits.len(), 1, "{line:?} -> {hits:?}");
+            assert_eq!(hits[0].port, port, "{line:?}");
+            assert_eq!(hits[0].url.as_deref(), url, "{line:?}");
+        }
 
-    #[test]
-    fn scans_a_bare_listening_line() {
-        let hits = scan("INFO server listening on port 8080");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].port, 8080);
-        assert!(hits[0].url.is_none());
-    }
-
-    /// The reconciliation snapshot must cover every loopback listener, not just
-    /// a croft pane's process subtree. A container's published port is nobody's
-    /// descendant; judging it by the scoped scan retired the row and cancelled
-    /// its tunnel seconds after the output scrape found it. This test's own
-    /// listener is owned by the test binary, which is exactly such an outsider.
-    #[test]
-    fn the_reconciliation_snapshot_covers_listeners_outside_any_subtree() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
-        let port = listener.local_addr().unwrap().port();
-        let Some(all) = poll_all_listening() else {
-            // No lsof and no ss: the app skips reconciliation entirely, which
-            // is the safe direction, and there is nothing to assert here.
-            return;
-        };
-        assert!(
-            all.contains(&port),
-            "port {port} is listening but missing from the snapshot"
-        );
-    }
-
-    /// A test harness counting its cases is not a dev server. Matching a bare
-    /// number after an announce verb fabricates a port, which on a remote
-    /// session offers to `ssh -O forward` a port nothing is listening on.
-    #[test]
-    fn a_plain_count_after_an_announce_verb_is_not_a_port() {
-        for line in [
+        for noise in [
+            "see https://example.com:8443/docs",
             "running 289 tests",
             "Started 15 workers",
             "started 42 jobs, running 1200 checks",
-        ] {
-            assert!(scan(line).is_empty(), "{line:?} must not report a port");
-        }
-    }
-
-    /// A clock time is not a port either. The colon branch has to let
-    /// `0.0.0.0:80` through, so the digits before it are what separate an
-    /// address from an hour.
-    #[test]
-    fn a_clock_time_after_an_announce_verb_is_not_a_port() {
-        for line in [
             "Started backup at 03:15",
             "server started, running since 10:22",
             "running 289 tests across 12:30 minutes",
         ] {
-            assert!(scan(line).is_empty(), "{line:?} must not report a port");
+            assert!(scan(noise).is_empty(), "{noise:?} must not report a port");
         }
     }
 
-    /// The announce forms the scrape exists for still match: a spelled-out
-    /// `port N`, `port: N` (Express's own boilerplate), and a `host:N` / `:N`
-    /// address, including the two-digit well-known ones a clock could shadow.
+    /// #1449: `PortSniffer` handles chunk splits (host, trailing colon, split
+    /// port digits), never double-emits via carry, re-emits after restart, and
+    /// holds/flushes a trailing URL once via `has_pending` + `flush`.
     #[test]
-    fn announce_lines_with_a_port_or_a_colon_still_match() {
-        for (line, port) in [
-            ("Listening on port 8080", 8080u16),
-            ("Example app listening on port: 3000", 3000),
-            ("Server listening on port : 8080", 8080),
-            ("serving at :4000", 4000),
-            ("bound to 0.0.0.0:9229", 9229),
-            ("bound to 0.0.0.0:80", 80),
-            ("listening on 127.0.0.1:80", 80),
-            // A numeric-suffixed hostname is not a clock: only a STANDALONE
-            // one or two digit number before the colon reads as an hour.
-            ("bound to api1:80", 80),
-            ("listening on web-1:80", 80),
-        ] {
-            let hits = scan(line);
-            assert_eq!(hits.len(), 1, "{line:?}");
-            assert_eq!(hits[0].port, port, "{line:?}");
+    fn sniffer_handles_chunk_boundaries_restarts_and_pending_flush() {
+        type SniffCase<'a> = (&'a str, &'a [&'a [u8]], &'a [(u16, Option<&'a str>)]);
+        let cases: &[SniffCase<'_>] = &[
+            (
+                "carry does not double-emit",
+                &[b"up at http://localhost:3000/\n", b"$ \n"],
+                &[(3000, Some("http://localhost:3000/"))],
+            ),
+            (
+                "restart re-emits port",
+                &[
+                    b"Serving on http://localhost:8000/\n",
+                    b"^C\nKeyboard interrupt received, exiting.\n",
+                    b"Serving on http://localhost:8000/\n",
+                ],
+                &[
+                    (8000, Some("http://localhost:8000/")),
+                    (8000, Some("http://localhost:8000/")),
+                ],
+            ),
+            (
+                "host split across chunks",
+                &[b"Local:  http://localho", b"st:4173/ ready"],
+                &[(4173, Some("http://localhost:4173/"))],
+            ),
+            (
+                "cut before port does not emit 80",
+                &[b"Local: http://localhost:", b"5173/\n"],
+                &[(5173, Some("http://localhost:5173/"))],
+            ),
+            (
+                "trailing URL emitted on next read",
+                &[b"up at http://localhost:3000/", b"\n"],
+                &[(3000, Some("http://localhost:3000/"))],
+            ),
+            (
+                "port digits split across reads",
+                &[b"up at http://localhost:30", b"00/app\n"],
+                &[(3000, Some("http://localhost:3000/app"))],
+            ),
+        ];
+        for &(label, chunks, expected) in cases {
+            let hits = sniff_all(chunks);
+            let got: Vec<(u16, Option<&str>)> =
+                hits.iter().map(|h| (h.port, h.url.as_deref())).collect();
+            assert_eq!(got, expected, "{label}");
         }
-    }
 
-    #[test]
-    fn url_wins_over_bare_for_the_same_port() {
-        let hits = scan("listening on http://127.0.0.1:5000 — now serving 5000");
-        assert_eq!(hits.iter().filter(|h| h.port == 5000).count(), 1);
-        assert!(hits.iter().any(|h| h.port == 5000 && h.url.is_some()));
-    }
-
-    #[test]
-    fn ignores_public_hosts() {
-        assert!(scan("see https://example.com:8443/docs").is_empty());
-    }
-
-    #[test]
-    fn https_url_without_explicit_port_defaults_to_443() {
-        let hits = scan("ready at https://localhost/");
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].port, 443);
-    }
-
-    #[test]
-    fn sniffer_does_not_double_emit_a_banner_via_the_carry() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut s = PortSniffer::new();
-        s.sniff(b"up at http://localhost:3000/\n", &tx);
-        // The banner now lives only in the carried tail; a follow-up chunk that
-        // doesn't reprint it must not re-emit the port.
-        s.sniff(b"$ \n", &tx);
-        let got: Vec<_> = rx.try_iter().collect();
-        assert_eq!(got.len(), 1, "carried banner is not re-emitted: {got:?}");
-        assert_eq!(got[0].port, 3000);
-    }
-
-    #[test]
-    fn sniffer_re_emits_a_port_after_the_server_stops_and_restarts() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut s = PortSniffer::new();
-        s.sniff(b"Serving on http://localhost:8000/\n", &tx);
-        // Server killed: a chunk with no port clears the suppression.
-        s.sniff(b"^C\nKeyboard interrupt received, exiting.\n", &tx);
-        // Restarted: the same port must be reported again so the toast fires.
-        s.sniff(b"Serving on http://localhost:8000/\n", &tx);
-        let got: Vec<_> = rx.try_iter().collect();
-        assert_eq!(got.len(), 2, "restart re-emits the port: {got:?}");
-        assert!(got.iter().all(|h| h.port == 8000));
-    }
-
-    #[test]
-    fn sniffer_catches_a_port_split_across_chunks() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut s = PortSniffer::new();
-        s.sniff(b"Local:  http://localho", &tx);
-        s.sniff(b"st:4173/ ready", &tx);
-        let got: Vec<_> = rx.try_iter().collect();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].port, 4173);
-    }
-
-    /// Every hit `chunks` produce, fed to one sniffer in order.
-    fn sniff_all(chunks: &[&[u8]]) -> Vec<PortHit> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut s = PortSniffer::new();
-        for c in chunks {
-            s.sniff(c, &tx);
-        }
-        rx.try_iter().collect()
-    }
-
-    /// #1449: Vite colours its URL and bolds the port, so the bytes hide
-    /// the URL behind escape codes. The scrape reads the text, not them.
-    #[test]
-    fn sniffer_reads_a_vite_url_through_its_colour_codes() {
-        let got = sniff_all(&[
-            b"  \xe2\x9e\x9c  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n",
-        ]);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].port, 5173);
-        assert_eq!(got[0].url.as_deref(), Some("http://localhost:5173/"));
-        let bold = sniff_all(&[b"\x1b[1mhttp://127.0.0.1:8000\x1b[0m\n"]);
-        assert_eq!(bold.len(), 1, "{bold:?}");
-        assert_eq!(bold[0].port, 8000);
-        assert_eq!(bold[0].url.as_deref(), Some("http://127.0.0.1:8000"));
-    }
-
-    /// #1449: an escape code split across two reads is still dropped whole,
-    /// and the URL it sat in is reported once, with its port.
-    #[test]
-    fn sniffer_reads_a_url_whose_escape_code_is_split_across_reads() {
-        let got = sniff_all(&[
-            b"Local: \x1b[36mhttp://localhost:\x1b[",
-            b"1m5173\x1b[22m/\x1b[39m\n",
-        ]);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].port, 5173);
-        assert_eq!(got[0].url.as_deref(), Some("http://localhost:5173/"));
-        // An OSC (a window title) split the same way is dropped too.
-        let osc = sniff_all(&[
-            b"\x1b]0;vite ht",
-            b"tp://localhost:1\x07up at http://localhost:4000/\n",
-        ]);
-        assert_eq!(osc.iter().map(|h| h.port).collect::<Vec<_>>(), vec![4000]);
-    }
-
-    /// #1449 negative: a read that ends right after `localhost:` is not a
-    /// URL on port 80; the port is still to come.
-    #[test]
-    fn a_url_cut_before_its_port_is_not_reported_on_port_80() {
-        let got = sniff_all(&[b"Local: http://localhost:", b"5173/\n"]);
-        assert_eq!(got.iter().map(|h| h.port).collect::<Vec<_>>(), vec![5173]);
-    }
-
-    /// #1449: a URL that ends the server's output, with no newline and no
-    /// further read, is held back only until the output goes quiet: the
-    /// reader's flush sends it, once.
-    #[test]
-    fn a_url_ending_the_output_is_sent_by_the_flush_once() {
+        // Trailing URL with no further read is held pending until flush, then emitted once.
         let (tx, rx) = std::sync::mpsc::channel();
         let mut s = PortSniffer::new();
         s.sniff(b"Local: \x1b[36mhttp://localhost:5173\x1b[39m", &tx);
-        assert!(rx.try_iter().next().is_none(), "held back, may still grow");
+        assert!(rx.try_iter().next().is_none(), "held back while growing");
         assert!(s.has_pending());
         s.flush(&tx);
         let got: Vec<_> = rx.try_iter().collect();
@@ -1006,141 +1080,207 @@ mod tests {
         assert_eq!(got[0].url.as_deref(), Some("http://localhost:5173"));
         assert!(!s.has_pending());
         s.sniff(b"\n", &tx);
-        assert!(rx.try_iter().next().is_none(), "not sent a second time");
+        assert!(rx.try_iter().next().is_none(), "not emitted a second time");
     }
 
-    /// #1449 negative: a URL at the very end of a read waits for the next
-    /// read, and is reported then even when nothing more of it arrives.
+    /// #1449: `PortSniffer` strips CSI and OSC escape sequences (including
+    /// sequences split across reads) and never mistakes SGR numeric parameters
+    /// for ports.
     #[test]
-    fn a_url_ending_a_read_is_reported_with_the_next_read() {
-        let got = sniff_all(&[b"up at http://localhost:3000/", b"\n"]);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].url.as_deref(), Some("http://localhost:3000/"));
-        let longer = sniff_all(&[b"up at http://localhost:30", b"00/app\n"]);
-        assert_eq!(longer.len(), 1, "{longer:?}");
-        assert_eq!(longer[0].url.as_deref(), Some("http://localhost:3000/app"));
+    fn sniffer_strips_ansi_and_osc_escapes_including_across_chunks() {
+        type SniffCase<'a> = (&'a str, &'a [&'a [u8]], &'a [(u16, Option<&'a str>)]);
+        let cases: &[SniffCase<'_>] = &[
+            (
+                "vite coloured URL with bold port",
+                &[b"  \xe2\x9e\x9c  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n"],
+                &[(5173, Some("http://localhost:5173/"))],
+            ),
+            (
+                "bold 127.0.0.1 URL",
+                &[b"\x1b[1mhttp://127.0.0.1:8000\x1b[0m\n"],
+                &[(8000, Some("http://127.0.0.1:8000"))],
+            ),
+            (
+                "CSI split across chunks",
+                &[
+                    b"Local: \x1b[36mhttp://localhost:\x1b[",
+                    b"1m5173\x1b[22m/\x1b[39m\n",
+                ],
+                &[(5173, Some("http://localhost:5173/"))],
+            ),
+            (
+                "OSC window title split across chunks",
+                &[
+                    b"\x1b]0;vite ht",
+                    b"tp://localhost:1\x07up at http://localhost:4000/\n",
+                ],
+                &[(4000, Some("http://localhost:4000/"))],
+            ),
+            (
+                "SGR parameter digits are not a port",
+                &[b"server listening\x1b[38:2::255:100:0m on \x1b[0mthe socket\n"],
+                &[],
+            ),
+        ];
+        for &(label, chunks, expected) in cases {
+            let hits = sniff_all(chunks);
+            let got: Vec<(u16, Option<&str>)> =
+                hits.iter().map(|h| (h.port, h.url.as_deref())).collect();
+            assert_eq!(got, expected, "{label}");
+        }
     }
 
-    /// #1449 negative: the numbers inside an escape code are never a port.
+    /// `parse_lsof`, `parse_ss`, and `loopback_port` keep only loopback/wildcard
+    /// listeners and scope `ss` rows to the shell's PID subtree.
     #[test]
-    fn digits_inside_an_escape_code_are_not_a_port() {
-        let got = sniff_all(&[b"server listening\x1b[38:2::255:100:0m on \x1b[0mthe socket\n"]);
-        assert!(got.is_empty(), "{got:?}");
-    }
-
-    #[test]
-    fn parses_lsof_loopback_listeners_only() {
-        let sample = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
-                      node 123 me 21u IPv4 0xabc 0t0 TCP 127.0.0.1:3000 (LISTEN)\n\
-                      ssh 99 me 5u IPv4 0xdef 0t0 TCP 10.0.0.2:22 (LISTEN)\n";
-        let hits = parse_lsof(sample);
+    fn parses_lsof_and_ss_loopback_listeners() {
+        let lsof = "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n\
+                    node 123 me 21u IPv4 0xabc 0t0 TCP 127.0.0.1:3000 (LISTEN)\n\
+                    ssh 99 me 5u IPv4 0xdef 0t0 TCP 10.0.0.2:22 (LISTEN)\n";
+        let hits = parse_lsof(lsof);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].port, 3000);
-        assert_eq!(hits[0].process.as_deref(), Some("node"));
-    }
+        assert_eq!(
+            (hits[0].port, hits[0].process.as_deref()),
+            (3000, Some("node"))
+        );
 
-    #[test]
-    fn parses_ss_rows_scoped_to_pids() {
-        let sample = "LISTEN 0 511 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=4242,fd=7))\n\
-                      LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n";
-        let mut pids = HashSet::new();
-        pids.insert(4242);
-        let hits = parse_ss(sample, &pids);
+        let ss = "LISTEN 0 511 127.0.0.1:5432 0.0.0.0:* users:((\"postgres\",pid=4242,fd=7))\n\
+                  LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n";
+        let hits = parse_ss(ss, &HashSet::from([4242]));
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].port, 5432);
-        assert_eq!(hits[0].process.as_deref(), Some("postgres"));
+        assert_eq!(
+            (hits[0].port, hits[0].process.as_deref()),
+            (5432, Some("postgres"))
+        );
+
+        for (addr, expected) in [
+            ("127.0.0.1:3000", Some(3000)),
+            ("*:8080", Some(8080)),
+            ("[::1]:9000", Some(9000)),
+            ("192.168.1.5:3000", None),
+        ] {
+            assert_eq!(loopback_port(addr), expected, "{addr:?}");
+        }
     }
 
+    /// #1355: `url_at` resolves a clicked link, ignores surrounding prose,
+    /// trims trailing sentence punctuation and unmatched enclosing parentheses,
+    /// and preserves balanced parentheses belonging to the URL path.
     #[test]
-    fn url_at_finds_the_link_under_the_cursor() {
-        let line = "  visit http://localhost:3000/app for the UI";
-        // Column inside the URL.
-        assert_eq!(
-            url_at(line, 20).as_deref(),
-            Some("http://localhost:3000/app")
-        );
-        // Column in the surrounding prose: no URL.
-        assert!(url_at(line, 2).is_none());
+    fn url_at_resolves_links_trimming_punctuation_and_unmatched_parens() {
+        for (label, line, col, expected) in [
+            (
+                "inside URL",
+                "  visit http://localhost:3000/app for the UI",
+                20,
+                Some("http://localhost:3000/app"),
+            ),
+            (
+                "outside URL",
+                "  visit http://localhost:3000/app for the UI",
+                2,
+                None,
+            ),
+            (
+                "trailing dot trimmed",
+                "see https://example.com/docs.",
+                10,
+                Some("https://example.com/docs"),
+            ),
+            (
+                "balanced Wikipedia parens kept",
+                "see https://en.wikipedia.org/wiki/Rust_(programming_language) for history",
+                10,
+                Some("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            ),
+            (
+                "balanced MSDN parens with trailing dot",
+                "docs: https://learn.microsoft.com/en-us/previous-versions/ms123(v=vs.85).",
+                10,
+                Some("https://learn.microsoft.com/en-us/previous-versions/ms123(v=vs.85)"),
+            ),
+            (
+                "enclosing parens stripped",
+                "(see https://x.dev/a)",
+                8,
+                Some("https://x.dev/a"),
+            ),
+            (
+                "enclosing parens + dot stripped",
+                "(docs at https://x.dev/a).",
+                12,
+                Some("https://x.dev/a"),
+            ),
+            (
+                "only unmatched outer paren dropped",
+                "(https://en.wikipedia.org/wiki/Rust_(programming_language))",
+                5,
+                Some("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            ),
+            (
+                "markdown link syntax",
+                "a [link](https://x.dev/b) in markdown",
+                12,
+                Some("https://x.dev/b"),
+            ),
+        ] {
+            assert_eq!(url_at(line, col).as_deref(), expected, "{label}");
+        }
     }
 
-    #[test]
-    fn url_at_trims_trailing_punctuation() {
-        let line = "see https://example.com/docs.";
-        assert_eq!(
-            url_at(line, 10).as_deref(),
-            Some("https://example.com/docs")
-        );
-    }
-
-    /// #1355: Wikipedia, MSDN and many docs sites put `(...)` in paths;
-    /// the click opened `…/wiki/Rust_`, a different page.
-    #[test]
-    fn url_at_keeps_parentheses_that_belong_to_the_url() {
-        let line = "see https://en.wikipedia.org/wiki/Rust_(programming_language) for history";
-        assert_eq!(
-            url_at(line, 10).as_deref(),
-            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
-        );
-        let line = "docs: https://learn.microsoft.com/en-us/previous-versions/ms123(v=vs.85).";
-        assert_eq!(
-            url_at(line, 10).as_deref(),
-            Some("https://learn.microsoft.com/en-us/previous-versions/ms123(v=vs.85)")
-        );
-    }
-
-    #[test]
-    fn url_at_still_leaves_out_the_parenthesis_around_a_url() {
-        let line = "(see https://x.dev/a)";
-        assert_eq!(url_at(line, 8).as_deref(), Some("https://x.dev/a"));
-        let line = "(docs at https://x.dev/a).";
-        assert_eq!(url_at(line, 12).as_deref(), Some("https://x.dev/a"));
-        let line = "(https://en.wikipedia.org/wiki/Rust_(programming_language))";
-        assert_eq!(
-            url_at(line, 5).as_deref(),
-            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
-            "only the unmatched closing parenthesis is dropped"
-        );
-        let line = "a [link](https://x.dev/b) in markdown";
-        assert_eq!(url_at(line, 12).as_deref(), Some("https://x.dev/b"));
-    }
-
+    /// `loopback_url_target` and `loopback_url_port` classify IPv4/IPv6
+    /// loopback dev servers with scheme defaults and reject public or spoofed
+    /// hosts.
     #[test]
     fn loopback_url_port_classifies_dev_servers() {
-        assert_eq!(
-            loopback_url_target("http://localhost:3000/app"),
-            Some(LoopbackTarget {
-                port: 3000,
-                ipv6: false
-            })
-        );
-        assert_eq!(loopback_url_port("https://127.0.0.1/"), Some(443));
-        assert_eq!(loopback_url_port("http://localhost/"), Some(80));
-        assert_eq!(
-            loopback_url_target("https://[::1]:8443/docs"),
-            Some(LoopbackTarget {
-                port: 8443,
-                ipv6: true
-            })
-        );
-        assert_eq!(
-            loopback_url_target("http://0.0.0.0:8080/"),
-            Some(LoopbackTarget {
-                port: 8080,
-                ipv6: false
-            })
-        );
-        assert!(loopback_url_port("https://example.com:8443/").is_none());
-        assert!(loopback_url_port("https://localhost.run/docs").is_none());
-        assert!(loopback_url_port("https://localhost.example.com/docs").is_none());
-        assert!(loopback_url_port("https://localhost@evil.com/").is_none());
-        assert!(loopback_url_port("http://127.0.0.1.evil.com/").is_none());
-    }
-
-    #[test]
-    fn loopback_port_rejects_public_bind() {
-        assert_eq!(loopback_port("127.0.0.1:3000"), Some(3000));
-        assert_eq!(loopback_port("*:8080"), Some(8080));
-        assert_eq!(loopback_port("[::1]:9000"), Some(9000));
-        assert_eq!(loopback_port("192.168.1.5:3000"), None);
+        for (url, expected) in [
+            (
+                "http://localhost:3000/app",
+                Some(LoopbackTarget {
+                    port: 3000,
+                    ipv6: false,
+                }),
+            ),
+            (
+                "https://127.0.0.1/",
+                Some(LoopbackTarget {
+                    port: 443,
+                    ipv6: false,
+                }),
+            ),
+            (
+                "http://localhost/",
+                Some(LoopbackTarget {
+                    port: 80,
+                    ipv6: false,
+                }),
+            ),
+            (
+                "https://[::1]:8443/docs",
+                Some(LoopbackTarget {
+                    port: 8443,
+                    ipv6: true,
+                }),
+            ),
+            (
+                "http://0.0.0.0:8080/",
+                Some(LoopbackTarget {
+                    port: 8080,
+                    ipv6: false,
+                }),
+            ),
+            ("https://example.com:8443/", None),
+            ("https://localhost.run/docs", None),
+            ("https://localhost.example.com/docs", None),
+            ("https://localhost@evil.com/", None),
+            ("http://127.0.0.1.evil.com/", None),
+        ] {
+            assert_eq!(loopback_url_target(url), expected, "{url:?}");
+            assert_eq!(
+                loopback_url_port(url),
+                expected.map(|t| t.port),
+                "port for {url:?}"
+            );
+        }
     }
 }

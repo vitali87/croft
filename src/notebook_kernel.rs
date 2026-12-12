@@ -710,8 +710,32 @@ mod tests {
 
     const NB: &str = "{\n \"cells\": [\n  {\n   \"cell_type\": \"markdown\",\n   \"metadata\": {},\n   \"source\": [\n    \"# t\"\n   ]\n  },\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": 7,\n   \"id\": \"c-a\",\n   \"metadata\": {},\n   \"outputs\": [\n    {\n     \"name\": \"stdout\",\n     \"output_type\": \"stream\",\n     \"text\": [\n      \"old\\n\"\n     ]\n    }\n   ],\n   \"source\": [\n    \"print(1+1)\\n\",\n    \"40+2\"\n   ]\n  }\n ],\n \"metadata\": {\n  \"kernelspec\": {\n   \"display_name\": \"Python 3\",\n   \"language\": \"python\",\n   \"name\": \"python3\"\n  }\n },\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
 
+    fn spec(name: &str, display: &str, language: &str) -> KernelSpec {
+        KernelSpec {
+            name: name.into(),
+            display: display.into(),
+            language: language.into(),
+        }
+    }
+
+    fn installed() -> Vec<KernelSpec> {
+        vec![
+            spec("ir", "R", "R"),
+            spec("python3", "Python 3 (ipykernel)", "python"),
+        ]
+    }
+
+    fn run_without_kernel() -> NotebookRun {
+        NotebookRun::for_test().0
+    }
+
+    fn display(text: &str) -> Value {
+        serde_json::json!({"output_type": "display_data", "data": {"text/plain": text}, "metadata": {}})
+    }
+
+    /// Reading code cells and kernelspec metadata, selecting the preferred kernel, and updating kernelspec (#1377).
     #[test]
-    fn code_cells_and_the_kernel_come_from_the_notebook() {
+    fn notebook_metadata_cells_and_kernel_selection() {
         assert_eq!(kernel_name(NB), "python3");
         assert_eq!(kernel_name("{\"cells\": []}"), "python3");
         let cells = code_cells(NB);
@@ -721,10 +745,60 @@ mod tests {
         assert_eq!(cells[0].source, "print(1+1)\n40+2");
         assert_eq!(code_cell(NB, 1), Some(cells[0].clone()));
         assert_eq!(code_cell(NB, 0), None, "a markdown cell does not run");
+
+        let specs = installed();
+        for (current, language, expected) in [
+            ("ir", Some("python"), 0),
+            ("conda-env-ds-py", Some("python"), 1),
+            ("conda-env-ds-py", Some("r"), 0),
+            ("julia-1.10", Some("julia"), 0),
+            ("gone", None, 0),
+        ] {
+            assert_eq!(
+                preferred_kernel(&specs, current, language),
+                expected,
+                "preferred_kernel({current:?}, {language:?})"
+            );
+        }
+
+        for (label, doc, expected) in [
+            (
+                "kernelspec language",
+                r#"{"metadata":{"kernelspec":{"name":"conda-env-ds-py","language":"Python"}},"cells":[]}"#,
+                Some("python"),
+            ),
+            (
+                "language_info fallback",
+                r#"{"metadata":{"language_info":{"name":"python"}},"cells":[]}"#,
+                Some("python"),
+            ),
+            ("absent", r#"{"cells":[]}"#, None),
+        ] {
+            assert_eq!(notebook_language(doc).as_deref(), expected, "{label}");
+        }
+
+        let nb = NB.replace("\"name\": \"python3\"", "\"name\": \"conda-env-ds-py\"");
+        let out = set_kernelspec(&nb, &spec("python3", "Python 3 (ipykernel)", "python")).unwrap();
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["metadata"]["kernelspec"]["name"], "python3");
+        assert_eq!(
+            doc["metadata"]["kernelspec"]["display_name"],
+            "Python 3 (ipykernel)"
+        );
+        assert_eq!(doc["metadata"]["kernelspec"]["language"], "python");
+        assert_eq!(kernel_name(&out), "python3");
+        assert_eq!(
+            doc["cells"],
+            serde_json::from_str::<Value>(NB).unwrap()["cells"]
+        );
+        assert_eq!(doc["nbformat_minor"], 5);
+        let bare = set_kernelspec(r#"{"cells":[]}"#, &spec("ir", "R", "R")).unwrap();
+        assert_eq!(kernel_name(&bare), "ir");
     }
 
+    /// Applying cell edits writes nbformat layout, tracks cells by id across insertions, and returns `None` if deleted.
     #[test]
-    fn a_run_replaces_outputs_and_count_in_jupyter_layout() {
+    fn cell_apply_layout_and_id_tracking() {
         let cell = code_cell(NB, 1).unwrap();
         let t = apply(NB, &cell, CellEdit::Begin).unwrap();
         assert!(!t.contains("old"));
@@ -750,11 +824,7 @@ mod tests {
                 "   \"outputs\": [\n    {\n     \"name\": \"stdout\",\n     \"output_type\": \"stream\",\n     \"text\": [\n      \"2\\n\"\n     ]\n    },\n    {\n     \"data\": {\n      \"text/plain\": [\n       \"42\"\n      ]\n     },\n     \"execution_count\": 1,\n     \"metadata\": {},\n     \"output_type\": \"execute_result\"\n    }\n   ],",
             );
         assert_eq!(t, expected);
-    }
 
-    #[test]
-    fn a_cell_is_found_by_id_after_cells_move_and_lost_when_deleted() {
-        let cell = code_cell(NB, 1).unwrap();
         // A cell inserted above: index 1 is now the new cell, id still finds ours.
         let moved = NB.replacen(
             "  {\n   \"cell_type\": \"markdown\"",
@@ -769,31 +839,32 @@ mod tests {
         assert!(apply(gone, &cell, CellEdit::Done(Some(1))).is_none());
     }
 
+    /// Workspace venvs (`.venv`, `.env`) are preferred ahead of `python3`, skipping non-executable binaries (#2810).
     #[test]
-    fn candidates_prefer_the_workspace_venv() {
+    fn python_candidates_prefer_runnable_workspace_venvs() {
         let dir = tempfile::tempdir().unwrap();
         let py = dir.path().join(".venv/bin/python");
         std::fs::create_dir_all(py.parent().unwrap()).unwrap();
         std::fs::write(&py, "").unwrap();
         std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let c = python_candidates(dir.path(), None);
-        assert_eq!(c, vec![py, PathBuf::from("python3")]);
-    }
+        assert_eq!(
+            python_candidates(dir.path(), None),
+            [py, PathBuf::from("python3")]
+        );
 
-    /// #2810: a workspace venv named `.env` is a candidate too, as it is
-    /// for Run, Debug and the tests; a `python` that cannot run is not.
-    #[test]
-    fn candidates_take_an_env_venv_and_skip_what_cannot_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let stray = dir.path().join(".venv/bin/python");
+        // Non-executable `.venv/bin/python` is skipped in favor of runnable `.env/bin/python`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let stray = dir2.path().join(".venv/bin/python");
         std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
         std::fs::write(&stray, "").unwrap();
-        let py = dir.path().join(".env/bin/python");
-        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
-        std::fs::write(&py, "").unwrap();
-        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let c = python_candidates(dir.path(), None);
-        assert_eq!(c, vec![py, PathBuf::from("python3")]);
+        let env_py = dir2.path().join(".env/bin/python");
+        std::fs::create_dir_all(env_py.parent().unwrap()).unwrap();
+        std::fs::write(&env_py, "").unwrap();
+        std::fs::set_permissions(&env_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            python_candidates(dir2.path(), None),
+            [env_py, PathBuf::from("python3")]
+        );
     }
 
     /// Runs a real kernel. Set `CROFT_TEST_JUPYTER_PYTHON` to the `python`
@@ -854,119 +925,21 @@ mod tests {
         ));
     }
 
-    fn spec(name: &str, display: &str, language: &str) -> KernelSpec {
-        KernelSpec {
-            name: name.into(),
-            display: display.into(),
-            language: language.into(),
-        }
-    }
-
-    fn installed() -> Vec<KernelSpec> {
-        vec![
-            spec("ir", "R", "R"),
-            spec("python3", "Python 3 (ipykernel)", "python"),
-        ]
-    }
-
+    /// `NotebookRun::fold` writes outputs, settles restarts, keeps cells on missing kernels, and marks failed or exited kernels ended (#878, #1377).
     #[test]
-    fn a_missing_kernel_keeps_the_cells_until_another_is_chosen() {
-        let (mut run, _kernel, _old) = NotebookRun::for_test();
-        run.execute(code_cell(NB, 1).unwrap());
-        run.backlog = vec![Event::Missing {
-            kernel: "conda-env-ds-py".into(),
-            specs: installed(),
-        }];
-        let (text, notes) = run.fold(NB);
-        assert!(text.is_none());
-        assert_eq!(
-            notes,
-            vec![
-                "Kernel 'conda-env-ds-py' is not installed here: select one to run this notebook"
-                    .to_string()
-            ]
-        );
-        assert_eq!(
-            run.choice,
-            Some(KernelChoice {
-                requested: "conda-env-ds-py".into(),
-                specs: installed(),
-            })
-        );
-        assert_eq!(
-            run.running_indices(),
-            vec![1],
-            "the cell waits for a kernel"
-        );
-        // The chosen kernel gets the cell that was waiting.
-        let (session, _events, requests) = KernelSession::for_test();
-        run.restart_with(session);
-        assert!(run.choice.is_none());
-        match requests.try_iter().collect::<Vec<_>>().as_slice() {
-            [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)\n40+2"),
-            other => panic!("expected the waiting cell, got {other:?}"),
-        }
-        assert_eq!(run.running_indices(), vec![1]);
-    }
+    fn notebook_run_lifecycle_fold_restart_and_errors() {
+        let ready = || Event::Ready {
+            kernel: "python3".into(),
+            display: "Python 3".into(),
+        };
 
-    #[test]
-    fn the_picker_opens_on_the_notebooks_kernel_or_its_language() {
-        let specs = installed();
-        assert_eq!(preferred_kernel(&specs, "ir", Some("python")), 0);
-        assert_eq!(
-            preferred_kernel(&specs, "conda-env-ds-py", Some("python")),
-            1
-        );
-        assert_eq!(preferred_kernel(&specs, "conda-env-ds-py", Some("r")), 0);
-        // Negative: nothing matches, so the first row.
-        assert_eq!(preferred_kernel(&specs, "julia-1.10", Some("julia")), 0);
-        assert_eq!(preferred_kernel(&specs, "gone", None), 0);
-        let nb = r#"{"metadata":{"kernelspec":{"name":"conda-env-ds-py","language":"Python"}},"cells":[]}"#;
-        assert_eq!(notebook_language(nb).as_deref(), Some("python"));
-        let info = r#"{"metadata":{"language_info":{"name":"python"}},"cells":[]}"#;
-        assert_eq!(notebook_language(info).as_deref(), Some("python"));
-        assert_eq!(notebook_language(r#"{"cells":[]}"#), None);
-    }
-
-    #[test]
-    fn choosing_a_kernel_writes_it_into_the_notebook_metadata() {
-        let nb = NB.replace("\"name\": \"python3\"", "\"name\": \"conda-env-ds-py\"");
-        let out = set_kernelspec(&nb, &spec("python3", "Python 3 (ipykernel)", "python")).unwrap();
-        let doc: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(doc["metadata"]["kernelspec"]["name"], "python3");
-        assert_eq!(
-            doc["metadata"]["kernelspec"]["display_name"],
-            "Python 3 (ipykernel)"
-        );
-        assert_eq!(doc["metadata"]["kernelspec"]["language"], "python");
-        assert_eq!(kernel_name(&out), "python3");
-        // Negative: the cells and the rest of the file are untouched.
-        assert_eq!(
-            doc["cells"],
-            serde_json::from_str::<Value>(NB).unwrap()["cells"]
-        );
-        assert_eq!(doc["nbformat_minor"], 5);
-        // A notebook with no metadata gets one.
-        let bare = set_kernelspec(r#"{"cells":[]}"#, &spec("ir", "R", "R")).unwrap();
-        assert_eq!(kernel_name(&bare), "ir");
-    }
-
-    fn run_without_kernel() -> NotebookRun {
-        NotebookRun::for_test().0
-    }
-
-    #[test]
-    fn folding_events_writes_outputs_and_clears_the_running_mark() {
+        // Normal run: Ready clears old outputs, stray ids are ignored, Done settles the cell.
         let mut run = run_without_kernel();
-        let cell = code_cell(NB, 1).unwrap();
-        run.execute(cell);
-        assert_eq!(run.running_indices(), vec![1]);
+        run.execute(code_cell(NB, 1).unwrap());
+        assert_eq!(run.running_indices(), [1]);
         let id = run.pending[0].0.clone();
         run.backlog = vec![
-            Event::Ready {
-                kernel: "python3".into(),
-                display: "Python 3".into(),
-            },
+            ready(),
             Event::Output {
                 id: id.clone(),
                 output: serde_json::json!({"output_type": "stream", "name": "stdout", "text": "2\n"}),
@@ -985,80 +958,172 @@ mod tests {
         let doc: Value = serde_json::from_str(&text.unwrap()).unwrap();
         assert_eq!(doc["cells"][1]["execution_count"], 3);
         let outputs = doc["cells"][1]["outputs"].as_array().unwrap();
-        assert_eq!(
-            outputs.len(),
-            1,
-            "the kernel coming up cleared the old output; no stray: {outputs:?}"
-        );
+        assert_eq!(outputs.len(), 1, "no old or stray output: {outputs:?}");
         assert_eq!(outputs[0]["text"][0], "2\n");
-        assert_eq!(notes, vec!["Kernel ready: Python 3".to_string()]);
+        assert_eq!(notes, ["Kernel ready: Python 3"]);
         assert!(run.running_indices().is_empty());
         assert_eq!(run.kernel.as_deref(), Some("Python 3"));
-    }
 
-    #[test]
-    fn a_kernel_that_never_starts_leaves_nothing_running() {
-        let mut run = run_without_kernel();
-        run.execute(code_cell(NB, 1).unwrap());
-        run.backlog = vec![Event::Error {
+        // Missing kernel keeps queued cells until `restart_with` hands them to the chosen session.
+        let (mut missing, _ev, _old_req) = NotebookRun::for_test();
+        missing.execute(code_cell(NB, 1).unwrap());
+        missing.backlog = vec![Event::Missing {
+            kernel: "conda-env-ds-py".into(),
+            specs: installed(),
+        }];
+        let (text, notes) = missing.fold(NB);
+        assert!(text.is_none());
+        assert_eq!(
+            notes,
+            ["Kernel 'conda-env-ds-py' is not installed here: select one to run this notebook"]
+        );
+        assert_eq!(
+            missing.choice,
+            Some(KernelChoice {
+                requested: "conda-env-ds-py".into(),
+                specs: installed(),
+            })
+        );
+        assert_eq!(missing.running_indices(), [1]);
+        let (session, _events, requests) = KernelSession::for_test();
+        missing.restart_with(session);
+        assert!(missing.choice.is_none());
+        match requests.try_iter().collect::<Vec<_>>().as_slice() {
+            [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)\n40+2"),
+            other => panic!("expected the waiting cell, got {other:?}"),
+        }
+        assert_eq!(missing.running_indices(), [1]);
+
+        // Start failure leaves cell outputs intact and ends the run.
+        let mut dead = run_without_kernel();
+        dead.execute(code_cell(NB, 1).unwrap());
+        dead.backlog = vec![Event::Error {
             message: "no Python".into(),
         }];
-        let (text, notes) = run.fold(NB);
-        assert!(text.is_none(), "the cell keeps its outputs and count");
-        assert_eq!(notes, vec!["Kernel: no Python".to_string()]);
-        assert!(run.running_indices().is_empty());
-        assert!(run.ended(), "#878: the next run needs a new kernel");
-        // Negative: a failed request on a kernel that is up is not a
-        // failed start; the kernel keeps serving.
+        let (text, notes) = dead.fold(NB);
+        assert!(text.is_none());
+        assert_eq!(notes, ["Kernel: no Python"]);
+        assert!(dead.running_indices().is_empty());
+        assert!(dead.ended());
+
+        // Runtime error on a live kernel keeps serving; bridge Exited ends the run.
         let mut up = run_without_kernel();
         up.backlog = vec![
-            Event::Ready {
-                kernel: "python3".into(),
-                display: "Python 3".into(),
-            },
+            ready(),
             Event::Error {
                 message: "restart: Invalid Signature".into(),
             },
         ];
         up.fold(NB);
         assert!(!up.ended());
-        // A bridge that exits after its kernel came up ends the run too:
-        // the cells it owed stop waiting and the next run starts afresh.
         up.execute(code_cell(NB, 1).unwrap());
         up.backlog = vec![Event::Exited];
         let (_, notes) = up.fold(NB);
         assert!(up.ended());
         assert!(up.running_indices().is_empty());
-        assert_eq!(
-            notes,
-            vec!["Kernel exited: the next run starts a new one".to_string()]
+        assert_eq!(notes, ["Kernel exited: the next run starts a new one"]);
+
+        // First Ready keeps queued cells running; a second Ready (restart) settles pending cells.
+        let mut restarted = run_without_kernel();
+        restarted.execute(code_cell(NB, 1).unwrap());
+        restarted.backlog = vec![ready()];
+        restarted.fold(NB);
+        assert_eq!(restarted.running_indices(), [1]);
+        restarted.backlog = vec![ready()];
+        restarted.fold(NB);
+        assert!(
+            restarted.running_indices().is_empty(),
+            "no cell stays at In [*] across a restart"
         );
     }
 
+    /// Updatable displays replace outputs in place across cells, preserve `execute_result` metadata, ignore stale or OOB updates, and send `Forget` on rerun (#1475).
     #[test]
-    fn a_restart_settles_cells_the_old_kernel_was_running() {
-        let mut run = run_without_kernel();
-        let ready = || Event::Ready {
-            kernel: "python3".into(),
-            display: "Python 3".into(),
-        };
-        run.backlog = vec![ready()];
-        run.fold(NB);
-        run.execute(code_cell(NB, 1).unwrap());
-        assert_eq!(run.running_indices(), vec![1]);
-        // The restarted kernel announces itself; the old one never answers.
-        run.backlog = vec![ready()];
-        run.fold(NB);
-        assert!(
-            run.running_indices().is_empty(),
-            "no cell stays at In [*] across a restart"
-        );
-        // The first Ready of a run is not a restart: it clears nothing.
-        let mut fresh = run_without_kernel();
-        fresh.execute(code_cell(NB, 1).unwrap());
-        fresh.backlog = vec![ready()];
-        fresh.fold(NB);
-        assert_eq!(fresh.running_indices(), vec![1]);
+    fn display_updates_and_forget_in_notebook_run() {
+        let (mut run, _events, requests) = NotebookRun::for_test();
+        let cell = code_cell(NB, 1).unwrap();
+        let doc = apply(NB, &cell, CellEdit::Begin).unwrap();
+        run.execute(cell.clone());
+        let old = run.pending[0].0.clone();
+        run.backlog = vec![
+            Event::Output {
+                id: old.clone(),
+                output: display("download: 0%"),
+            },
+            Event::Output {
+                id: old.clone(),
+                output: serde_json::json!({"output_type": "stream", "name": "stdout", "text": "done\n"}),
+            },
+            Event::Done {
+                id: old.clone(),
+                execution_count: Some(1),
+                status: "ok".into(),
+            },
+        ];
+        let doc = run.fold(&doc).0.unwrap();
+
+        // Update after the cell finished replaces output 0 in place and leaves output 1 alone.
+        run.backlog = vec![Event::Update {
+            id: old.clone(),
+            index: 0,
+            output: display("download: verified"),
+        }];
+        let doc = run.fold(&doc).0.unwrap();
+        let parsed: Value = serde_json::from_str(&doc).unwrap();
+        let outputs = parsed["cells"][1]["outputs"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert_eq!(outputs[0]["data"]["text/plain"][0], "download: verified");
+        assert_eq!(outputs[1]["text"][0], "done\n");
+
+        // Out-of-bounds update changes nothing.
+        run.backlog = vec![Event::Update {
+            id: old.clone(),
+            index: 5,
+            output: display("nowhere"),
+        }];
+        assert!(run.fold(&doc).0.is_none(), "no output 5 to replace");
+
+        // Rerunning forgets the old run (notifying the bridge) and drops stale updates.
+        run.execute(cell.clone());
+        let forgets: Vec<_> = requests
+            .try_iter()
+            .filter_map(|r| match r {
+                Request::Forget { ids } => Some(ids),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(forgets, [vec![old.clone()]]);
+        run.backlog = vec![Event::Update {
+            id: old,
+            index: 0,
+            output: display("stale"),
+        }];
+        assert!(run.fold(&doc).0.is_none(), "the rerun owns the cell now");
+
+        // Updating an execute_result keeps its output_type and execution_count.
+        let mut er = run_without_kernel();
+        let fresh = apply(NB, &cell, CellEdit::Begin).unwrap();
+        er.execute(cell);
+        let id = er.pending[0].0.clone();
+        er.backlog = vec![
+            Event::Output {
+                id: id.clone(),
+                output: serde_json::json!({"output_type": "execute_result", "execution_count": 4,
+                    "data": {"text/plain": "0%"}, "metadata": {}}),
+            },
+            Event::Update {
+                id,
+                index: 0,
+                output: serde_json::json!({"output_type": "display_data",
+                    "data": {"text/plain": "100%"}, "metadata": {"done": true}}),
+            },
+        ];
+        let parsed: Value = serde_json::from_str(&er.fold(&fresh).0.unwrap()).unwrap();
+        let out = &parsed["cells"][1]["outputs"][0];
+        assert_eq!(out["output_type"], "execute_result", "{out}");
+        assert_eq!(out["execution_count"], 4, "{out}");
+        assert_eq!(out["data"]["text/plain"][0], "100%");
+        assert_eq!(out["metadata"]["done"], true);
     }
 
     /// A stand-in for `jupyter_client` (#1477): it records which threads
@@ -1231,85 +1296,6 @@ class KernelManager:
         })
     }
 
-    #[test]
-    fn one_thread_owns_the_kernel_sockets_across_a_restart() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
-        let (events, touched) = bridge_against_fake(&RUN_HANG_RESTART_RUN, false);
-        // zmq sockets are not thread-safe: a second reader is what lost the
-        // restart's reply and left cells at In [*].
-        assert_eq!(
-            touched.len(),
-            1,
-            "threads that used the client: {touched:?}"
-        );
-        let readies = events
-            .iter()
-            .filter(|e| matches!(e, Event::Ready { .. }))
-            .count();
-        assert_eq!(
-            readies, 2,
-            "the restart must announce the new kernel: {events:?}"
-        );
-        assert_eq!(
-            done_status(&events, "b").as_deref(),
-            Some("ok"),
-            "{events:?}"
-        );
-    }
-
-    #[test]
-    fn a_failed_restart_still_settles_the_cells_it_lost() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
-        let (events, _) = bridge_against_fake(&RUN_HANG_RESTART_RUN, true);
-        assert_eq!(
-            done_status(&events, "h").as_deref(),
-            Some("error"),
-            "the runaway cell must not stay at In [*]: {events:?}"
-        );
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                Event::Error { message } if message.starts_with("restart:")
-            )),
-            "the failure is reported: {events:?}"
-        );
-        // The bridge keeps serving after it.
-        assert_eq!(
-            done_status(&events, "b").as_deref(),
-            Some("ok"),
-            "{events:?}"
-        );
-    }
-
-    /// Negative: without a restart, a finished cell is reported once, as ok,
-    /// and nothing is settled as failed.
-    #[test]
-    fn cells_without_a_restart_finish_ok() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
-        let (events, _) = bridge_against_fake(
-            &[
-                r#"{"op":"execute","id":"a","code":"x = 1"}"#,
-                r#"{"op":"execute","id":"b","code":"y = 2"}"#,
-            ],
-            false,
-        );
-        assert_eq!(done_status(&events, "a").as_deref(), Some("ok"));
-        assert_eq!(done_status(&events, "b").as_deref(), Some("ok"));
-        assert!(
-            !events.iter().any(|e| matches!(e, Event::Error { .. })),
-            "{events:?}"
-        );
-    }
-
     /// An iopub message of `kind` for the fake kernel's `emit:` cells.
     fn iopub(kind: &str, text: &str, display_id: Option<&str>) -> Value {
         let mut content = serde_json::json!({"data": {"text/plain": text}, "metadata": {}});
@@ -1341,14 +1327,75 @@ class KernelManager:
             .collect()
     }
 
-    /// #1475: `display(..., display_id=True)` then `.update()` reaches croft
-    /// as an update of that output, from its own cell or a later one.
+    /// The bridge keeps kernel sockets on one thread across restarts, settles lost cells on a failed restart, and runs normal cells cleanly (#1477).
     #[test]
-    fn the_bridge_turns_display_updates_into_replacements() {
+    fn bridge_restart_and_normal_execution() {
         if !crate::lsp::manager::is_on_path("python3") {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
+        // Single-threaded socket ownership across a restart.
+        let (events, touched) = bridge_against_fake(&RUN_HANG_RESTART_RUN, false);
+        assert_eq!(
+            touched.len(),
+            1,
+            "threads that used the client: {touched:?}"
+        );
+        let readies = events
+            .iter()
+            .filter(|e| matches!(e, Event::Ready { .. }))
+            .count();
+        assert_eq!(readies, 2, "restart must announce new kernel: {events:?}");
+        assert_eq!(
+            done_status(&events, "b").as_deref(),
+            Some("ok"),
+            "{events:?}"
+        );
+
+        // Failed restart settles the runaway cell as error, reports the failure, and keeps serving.
+        let (events, _) = bridge_against_fake(&RUN_HANG_RESTART_RUN, true);
+        assert_eq!(
+            done_status(&events, "h").as_deref(),
+            Some("error"),
+            "the runaway cell must not stay at In [*]: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Error { message } if message.starts_with("restart:")
+            )),
+            "the failure is reported: {events:?}"
+        );
+        assert_eq!(
+            done_status(&events, "b").as_deref(),
+            Some("ok"),
+            "{events:?}"
+        );
+
+        // Without a restart, cells finish ok with no errors.
+        let (events, _) = bridge_against_fake(
+            &[
+                r#"{"op":"execute","id":"a","code":"x = 1"}"#,
+                r#"{"op":"execute","id":"b","code":"y = 2"}"#,
+            ],
+            false,
+        );
+        assert_eq!(done_status(&events, "a").as_deref(), Some("ok"));
+        assert_eq!(done_status(&events, "b").as_deref(), Some("ok"));
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Error { .. })),
+            "{events:?}"
+        );
+    }
+
+    /// The bridge translates display updates across cells, ignores unknown or cleared displays, and drops displays of forgotten runs (#1475).
+    #[test]
+    fn bridge_display_updates_clear_and_forget() {
+        if !crate::lsp::manager::is_on_path("python3") {
+            eprintln!("SKIPPED: python3 not on PATH");
+            return;
+        }
+        // Display updates within the same cell and from a later cell.
         let stream = serde_json::json!(["stream", {"name": "stdout", "text": "done\n"}]);
         let a = emitting(
             "a",
@@ -1369,7 +1416,7 @@ class KernelManager:
         let (events, _) = bridge_against_fake(&[&a, &b], false);
         assert_eq!(
             updates(&events),
-            vec![
+            [
                 ("a".to_string(), 0, "download: 50%".to_string()),
                 ("a".to_string(), 0, "download: verified".to_string()),
             ],
@@ -1380,18 +1427,10 @@ class KernelManager:
             _ => None,
         });
         assert_eq!(first.unwrap()["data"]["text/plain"], "download: 0%");
-    }
 
-    /// #1475 negative: an update for a display nobody made, or for one its
-    /// cell has since cleared, changes nothing.
-    #[test]
-    fn an_unknown_or_cleared_display_is_not_updated() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
+        // Unknown and cleared displays produce no updates.
         let clear = serde_json::json!(["clear_output", {"wait": false}]);
-        let a = emitting(
+        let cleared = emitting(
             "a",
             &[
                 iopub("update_display_data", "ghost", Some("nobody")),
@@ -1401,160 +1440,19 @@ class KernelManager:
                 iopub("update_display_data", "new", Some("gone")),
             ],
         );
-        let (events, _) = bridge_against_fake(&[&a], false);
+        let (events, _) = bridge_against_fake(&[&cleared], false);
         assert!(updates(&events).is_empty(), "{events:?}");
         assert_eq!(done_status(&events, "a").as_deref(), Some("ok"));
-    }
 
-    fn display(text: &str) -> Value {
-        serde_json::json!({"output_type": "display_data", "data": {"text/plain": text}, "metadata": {}})
-    }
-
-    /// #1475: an update replaces the output in place, even once its cell
-    /// finished and another cell sent the update, and is saved that way.
-    #[test]
-    fn an_update_replaces_a_finished_cells_display() {
-        let mut run = run_without_kernel();
-        let cell = code_cell(NB, 1).unwrap();
-        let doc = apply(NB, &cell, CellEdit::Begin).unwrap();
-        run.execute(cell);
-        let id = run.pending[0].0.clone();
-        run.backlog = vec![
-            Event::Output {
-                id: id.clone(),
-                output: display("download: 0%"),
-            },
-            Event::Output {
-                id: id.clone(),
-                output: serde_json::json!({"output_type": "stream", "name": "stdout", "text": "done\n"}),
-            },
-            Event::Done {
-                id: id.clone(),
-                execution_count: Some(1),
-                status: "ok".into(),
-            },
-        ];
-        let doc = run.fold(&doc).0.unwrap();
-        // The cell is done; the update comes from a later run.
-        run.backlog = vec![Event::Update {
-            id,
-            index: 0,
-            output: display("download: verified"),
-        }];
-        let doc: Value = serde_json::from_str(&run.fold(&doc).0.unwrap()).unwrap();
-        let outputs = doc["cells"][1]["outputs"].as_array().unwrap();
-        assert_eq!(outputs.len(), 2, "{outputs:?}");
-        assert_eq!(outputs[0]["data"]["text/plain"][0], "download: verified");
-        assert_eq!(outputs[1]["text"][0], "done\n");
-    }
-
-    /// #1475 negative: once the cell runs again its old display is gone, so
-    /// an update to it (or to an output the cell no longer has) is dropped.
-    #[test]
-    fn an_update_after_a_rerun_or_past_the_outputs_changes_nothing() {
-        let mut run = run_without_kernel();
-        let cell = code_cell(NB, 1).unwrap();
-        let doc = apply(NB, &cell, CellEdit::Begin).unwrap();
-        run.execute(cell.clone());
-        let old = run.pending[0].0.clone();
-        run.backlog = vec![
-            Event::Output {
-                id: old.clone(),
-                output: display("first run"),
-            },
-            Event::Done {
-                id: old.clone(),
-                execution_count: Some(1),
-                status: "ok".into(),
-            },
-        ];
-        let doc = run.fold(&doc).0.unwrap();
-        run.backlog = vec![Event::Update {
-            id: old.clone(),
-            index: 5,
-            output: display("nowhere"),
-        }];
-        assert!(run.fold(&doc).0.is_none(), "no output 5 to replace");
-        run.execute(cell);
-        run.backlog = vec![Event::Update {
-            id: old,
-            index: 0,
-            output: display("stale"),
-        }];
-        assert!(run.fold(&doc).0.is_none(), "the rerun owns the cell now");
-    }
-
-    /// #1475: an update to an `execute_result` changes its data and
-    /// metadata only; it stays an `execute_result` with its count.
-    #[test]
-    fn an_update_keeps_an_execute_results_type_and_count() {
-        let mut run = run_without_kernel();
-        let cell = code_cell(NB, 1).unwrap();
-        let doc = apply(NB, &cell, CellEdit::Begin).unwrap();
-        run.execute(cell);
-        let id = run.pending[0].0.clone();
-        run.backlog = vec![
-            Event::Output {
-                id: id.clone(),
-                output: serde_json::json!({"output_type": "execute_result", "execution_count": 4,
-                    "data": {"text/plain": "0%"}, "metadata": {}}),
-            },
-            Event::Update {
-                id,
-                index: 0,
-                output: serde_json::json!({"output_type": "display_data",
-                    "data": {"text/plain": "100%"}, "metadata": {"done": true}}),
-            },
-        ];
-        let doc: Value = serde_json::from_str(&run.fold(&doc).0.unwrap()).unwrap();
-        let out = &doc["cells"][1]["outputs"][0];
-        assert_eq!(out["output_type"], "execute_result", "{out}");
-        assert_eq!(out["execution_count"], 4, "{out}");
-        assert_eq!(out["data"]["text/plain"][0], "100%");
-        assert_eq!(out["metadata"]["done"], true);
-    }
-
-    /// #1475: rerunning a cell tells the bridge to forget its last run, so
-    /// display registrations do not pile up across reruns.
-    #[test]
-    fn a_rerun_tells_the_bridge_to_forget_the_last_run() {
-        let (mut run, _events, requests) = NotebookRun::for_test();
-        let cell = code_cell(NB, 1).unwrap();
-        run.execute(cell.clone());
-        let old = run.pending[0].0.clone();
-        run.backlog = vec![Event::Done {
-            id: old.clone(),
-            execution_count: Some(1),
-            status: "ok".into(),
-        }];
-        run.fold(NB);
-        run.execute(cell);
-        let forgets: Vec<_> = requests
-            .try_iter()
-            .filter_map(|r| match r {
-                Request::Forget { ids } => Some(ids),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(forgets, vec![vec![old]]);
-    }
-
-    /// #1475: once croft forgets a run, the bridge stops sending updates
-    /// for its displays, while other runs' displays still update.
-    #[test]
-    fn the_bridge_drops_displays_of_forgotten_runs() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
-        let a = emitting("a", &[iopub("display_data", "a", Some("bar"))]);
-        let b = emitting("b", &[iopub("display_data", "b", Some("bar"))]);
+        // Forgetting a run drops its displays while leaving other runs' displays active.
+        let fa = emitting("a", &[iopub("display_data", "a", Some("bar"))]);
+        let fb = emitting("b", &[iopub("display_data", "b", Some("bar"))]);
         let forget = r#"{"op":"forget","ids":["a"]}"#;
-        let c = emitting("c", &[iopub("update_display_data", "new", Some("bar"))]);
-        let (events, _) = bridge_against_fake(&[&a, &b, forget, &c], false);
+        let fc = emitting("c", &[iopub("update_display_data", "new", Some("bar"))]);
+        let (events, _) = bridge_against_fake(&[&fa, &fb, forget, &fc], false);
         assert_eq!(
             updates(&events),
-            vec![("b".to_string(), 0, "new".to_string())],
+            [("b".to_string(), 0, "new".to_string())],
             "{events:?}"
         );
     }
@@ -1585,27 +1483,16 @@ class KernelManager:
         );
     }
 
-    fn fake_specs() -> Vec<KernelSpec> {
-        vec![
-            KernelSpec {
-                name: "ir".into(),
-                display: "R".into(),
-                language: "R".into(),
-            },
-            KernelSpec {
-                name: "python3".into(),
-                display: "Python 3 (ipykernel)".into(),
-                language: "python".into(),
-            },
-        ]
-    }
-
+    /// The bridge lists installed kernels, reports missing kernels without starting, and starts installed kernels directly (#1377).
     #[test]
-    fn a_kernel_this_machine_lacks_is_reported_with_the_installed_ones() {
+    fn bridge_kernelspec_listing_missing_and_installed() {
         if !crate::lsp::manager::is_on_path("python3") {
             eprintln!("SKIPPED: python3 not on PATH");
             return;
         }
+        let (events, _) = bridge_run("--list", &[], false, true);
+        assert_eq!(events, [Event::Specs { specs: installed() }]);
+
         let (events, _) = bridge_run(
             "conda-env-ds-py",
             &[r#"{"op":"execute","id":"a","code":"x = 1"}"#],
@@ -1614,22 +1501,13 @@ class KernelManager:
         );
         assert_eq!(
             events,
-            vec![Event::Missing {
+            [Event::Missing {
                 kernel: "conda-env-ds-py".into(),
-                specs: fake_specs(),
+                specs: installed(),
             }],
             "no kernel is started and nothing runs"
         );
-    }
 
-    /// Negative: a notebook naming an installed kernel starts it with no
-    /// question, as before.
-    #[test]
-    fn an_installed_kernel_starts_without_asking() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
         let (events, _) = bridge_run(
             "python3",
             &[r#"{"op":"execute","id":"a","code":"x = 1"}"#],
@@ -1645,20 +1523,5 @@ class KernelManager:
             "{events:?}"
         );
         assert_eq!(done_status(&events, "a").as_deref(), Some("ok"));
-    }
-
-    #[test]
-    fn the_bridge_lists_the_installed_kernels() {
-        if !crate::lsp::manager::is_on_path("python3") {
-            eprintln!("SKIPPED: python3 not on PATH");
-            return;
-        }
-        let (events, _) = bridge_run("--list", &[], false, true);
-        assert_eq!(
-            events,
-            vec![Event::Specs {
-                specs: fake_specs()
-            }]
-        );
     }
 }

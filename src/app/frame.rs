@@ -554,6 +554,7 @@ impl App {
     /// Render the frame the terminal is sent: [`Self::render`], with every
     /// colour fitted to the terminal's depth (#1433), and no underline
     /// colour for a terminal that would misread one (#2661).
+    #[inline(never)]
     pub(super) fn render_for_terminal(&mut self, frame: &mut ratatui::Frame) {
         self.render(frame);
         self.color_depth.fit_buffer(frame.buffer_mut());
@@ -562,6 +563,7 @@ impl App {
         }
     }
 
+    #[inline(never)]
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
         let _turn = crate::proc::UiTurn::enter();
         // Set again by the welcome panel when it paints the button.
@@ -572,6 +574,7 @@ impl App {
         let mut tab_tooltip_area: Option<Rect> = None;
         let size = frame.area();
         self.last_frame_area = size;
+        self.dismiss_stale_context_menu();
         if let Some(menu) = self.context_menu.as_mut() {
             menu.localize();
         }
@@ -842,63 +845,8 @@ impl App {
             // Every other sidebar view fills it with its single activity widget.
             match self.sidebar_view {
                 SidebarView::Explorer => self.render_explorer_sections(frame, usable_area),
-                SidebarView::Search => self.search.draw(&side_cx, usable_area, frame.buffer_mut()),
-                SidebarView::SourceControl => {
-                    scm_drawn = true;
-                    // The COMMITS graph section docks under the change list,
-                    // capped at half the strip (like the Explorer sub-views).
-                    // Hidden entirely while the repo empty-state hero shows.
-                    let graph_h = if self.source_control.status.in_repo {
-                        self.commit_graph
-                            .desired_height(usable_area.height)
-                            .min(usable_area.height.saturating_sub(6))
-                    } else {
-                        0
-                    };
-                    let scm_area = Rect {
-                        height: usable_area.height - graph_h,
-                        ..usable_area
-                    };
-                    self.sync_nested_repos();
-                    self.source_control
-                        .draw(&side_cx, scm_area, frame.buffer_mut());
-                    if graph_h > 0 {
-                        let graph_area = Rect {
-                            y: usable_area.y + usable_area.height - graph_h,
-                            height: graph_h,
-                            ..usable_area
-                        };
-                        self.commit_graph.has_keys = self.source_control.keys
-                            == crate::widgets::source_control::KeyStop::Commits;
-                        self.commit_graph
-                            .draw(&side_cx, graph_area, frame.buffer_mut());
-                    } else {
-                        self.commit_graph.last_area = Rect::default();
-                    }
-                }
-                SidebarView::Remote => self.remote.draw(&side_cx, usable_area, frame.buffer_mut()),
-                SidebarView::RunDebug => {
-                    // Keep active file / runnability / launch.json count synced
-                    // whenever the focused file changes while Run & Debug stays
-                    // open (#2943), and refresh breakpoints before drawing.
-                    self.sync_run_debug_if_file_changed();
-                    self.sync_breakpoint_list();
-                    self.run_debug
-                        .draw(&side_cx, usable_area, frame.buffer_mut())
-                }
-                SidebarView::Extensions => {
-                    self.extensions
-                        .draw(&side_cx, usable_area, frame.buffer_mut())
-                }
-                SidebarView::Testing => {
-                    self.testing.draw(&side_cx, usable_area, frame.buffer_mut())
-                }
-                SidebarView::CodeQL => {
-                    let running = self.codeql_jobs.run.as_ref().map(|(_, since)| {
-                        (self.codeql_jobs.run_name.clone(), since.elapsed().as_secs())
-                    });
-                    self.codeql.set_running(running);
-                    self.codeql.draw(&side_cx, usable_area, frame.buffer_mut())
+                _ => {
+                    scm_drawn = self.render_non_explorer_sidebar(frame, &side_cx, usable_area);
                 }
             }
         }
@@ -1631,30 +1579,7 @@ impl App {
                         self.panel_hits.pane_labels.push(label_rect);
                     }
                 }
-                BottomPanelTab::Problems => {
-                    // The terminals are hidden behind the PROBLEMS view.
-                    self.hide_terminal_panes();
-                    self.problems.draw(&panel_cx, content, frame.buffer_mut());
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Output => {
-                    self.hide_terminal_panes();
-                    // Drawn from the channel as it is now (#2861): the tab may
-                    // have been shown since the tick last brought it up to date.
-                    self.output.sync();
-                    self.output.draw(&panel_cx, content, frame.buffer_mut());
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Ports => {
-                    self.hide_terminal_panes();
-                    self.ports.draw(&panel_cx, content, frame.buffer_mut());
-                    self.paint_panel_view_top(frame, content);
-                }
-                BottomPanelTab::Captures => {
-                    self.hide_terminal_panes();
-                    self.captures.draw(&panel_cx, content, frame.buffer_mut());
-                    self.paint_panel_view_top(frame, content);
-                }
+                _ => self.render_non_terminal_panel(frame, &panel_cx, content),
             }
         } else {
             self.hide_terminal_panes();
@@ -2347,7 +2272,9 @@ impl App {
                         right.paint_str(PILL_CAP_L, cap_style);
                         right.paint_str(
                             lang_glyph_str,
-                            Style::default().fg(language_icon.color).bg(fill),
+                            Style::default()
+                                .fg(self.theme.icon_fg(language_icon.color))
+                                .bg(fill),
                         );
                         right.paint_str(" ", text_style);
                         right.paint_str(lang_label, text_style);
@@ -2381,6 +2308,88 @@ impl App {
         // The shell's grey history suggestion is part of its typed line, so
         // it is drawn with the panes, under every pop-up (#2667).
         self.paint_terminal_suggestion(frame);
+        // Ambient radial backdrop pass (Croft Present): washes every
+        // pane's resting background across the workbench before pop-ups draw
+        // (so modal scrims dim the glowing panes and picture occlusion notes
+        // see the final pane cells). On Kitty, deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`)
+        // image placements keep `Color::Reset` so Kitty shows them beneath text
+        // and pop-ups; on non-Kitty protocols, opaque activity-bar icon cells
+        // keep their untouched `Color::Reset`.
+        if self.theme.ambient_glow().is_some() {
+            if self.inline_protocol == crate::iterm2_inline::InlineImageProtocol::Kitty {
+                let mut reset_buf = [Rect::default(); 6];
+                let mut reset_len = 0usize;
+                let mut push_rect = |r: Rect| {
+                    if r.width > 0 && r.height > 0 && reset_len < reset_buf.len() {
+                        reset_buf[reset_len] = r;
+                        reset_len += 1;
+                    }
+                };
+                for side in 0..2 {
+                    if self.overlays.editor[side].has_image()
+                        && let Some(l) = self.overlays.editor[side].layout()
+                    {
+                        push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                    }
+                }
+                if self.overlays.terminal_image.has_image()
+                    && let Some(l) = self.overlays.terminal_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.overlays.markdown_image.has_image()
+                    && let Some(l) = self.overlays.markdown_image.layout()
+                {
+                    push_rect(Rect::new(l.cell_x, l.cell_y, l.cell_w, l.cell_h));
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::SourceControl
+                    && !self.source_control.status.in_repo
+                    && self.source_control.inline_hero_image_active
+                    && self.cell_pixel.is_some()
+                    && !self.theme.is_light()
+                {
+                    push_rect(self.source_control.last_hero_area);
+                }
+                if self.show_tree
+                    && self.sidebar_view == SidebarView::Remote
+                    && self.remote.targets.is_empty()
+                    && self.overlays.ssh.has_image()
+                    && let Some((cx, cy)) = self.remote.last_image_cell
+                {
+                    push_rect(Rect::new(
+                        cx,
+                        cy,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_W,
+                        crate::widgets::remote::SSH_EMPTY_STATE_CELLS_H,
+                    ));
+                }
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: true,
+                        skip_reset: &[],
+                        reset_resting: &reset_buf[..reset_len],
+                    },
+                );
+            } else {
+                let skip_reset: &[Rect] = if self.overlays.activity.has_images() {
+                    self.sidebar_areas.activity_icons.all()
+                } else {
+                    &[]
+                };
+                crate::widgets::surface::paint_ambient_backdrop(
+                    frame.buffer_mut(),
+                    self.theme,
+                    crate::widgets::surface::AmbientBackdropMasks {
+                        preserve_reset: false,
+                        skip_reset,
+                        reset_resting: &[],
+                    },
+                );
+            }
+        }
         // Every picture's place is known now and nothing is drawn over the
         // panes yet: what lies under each picture is noted, to compare with
         // the finished frame (#2663).
@@ -2389,9 +2398,6 @@ impl App {
             frame.render_widget(popup, area);
         }
 
-        // Overlays render last so they sit on top of everything else. The port
-        // toast goes first so modals/menus paint above it.
-        //
         // The hover note popup (editor symbol hover / terminal annotation
         // note) renders here against the WHOLE frame, not the editor's
         // focused_area: its anchor may sit in the terminal panel, and the
@@ -2412,55 +2418,9 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
-        self.render_port_toast(frame);
-        self.render_update_toast(frame);
-        self.render_zen_hint(frame);
-        // Source Control's menus hang from the view's `⋯` pill and the
-        // Commit button's `▾`: with the view or what they hang from off
-        // screen they close, so they never take keys unseen.
-        if !scm_drawn || self.scm_menu_layout().is_none() {
-            self.close_scm_menus();
+        if self.has_any_overlay_to_render() {
+            self.render_active_overlays(frame, scm_drawn);
         }
-        self.render_context_menu(frame);
-        self.render_prompt(frame);
-        self.render_local_open_confirm(frame);
-        self.render_discard_confirm(frame);
-        self.render_revert_hunk_confirm(frame);
-        self.render_discard_all_confirm(frame);
-        self.render_stash_drop_confirm(frame);
-        self.render_unsaved_scm_confirm(frame);
-        self.render_replace_all_confirm(frame);
-        self.render_broadcast_confirm(frame);
-        self.render_terminal_paste_confirm(frame);
-        self.render_run_block_confirm(frame);
-        self.render_unsaved_confirm(frame);
-        self.render_lossy_save_confirm(frame);
-        self.render_editor_find(frame);
-        self.render_terminal_find(frame);
-        self.render_file_finder(frame);
-        self.render_command_palette(frame);
-        // Above the pickers a tour step opens (#863), so they never hide
-        // the caption explaining them.
-        self.render_tour_caption(frame);
-        self.render_go_to_symbol(frame);
-        self.render_workspace_symbols(frame);
-        self.render_process_picker(frame);
-        self.render_zoxide_jump(frame);
-        self.render_command_history_popup(frame);
-        self.render_branch_picker(frame);
-        // Below the input prompt: Enter on a number or text setting opens
-        // the prompt over the editor, and drawn after it the editor hid it.
-        self.render_settings_editor(frame);
-        self.render_input_prompt(frame);
-        self.render_list_picker(frame);
-        self.render_shortcuts_modal(frame);
-        self.render_connect_dialog(frame);
-        // The startup unsupported-terminal nudge renders last so it sits above
-        // every other overlay until the user dismisses it.
-        self.render_approval_popup(frame);
-        self.render_message_card(frame);
-        self.render_terminal_warning(frame);
-        self.drop_covered_update_controls(frame.buffer_mut());
 
         // Chrome button-hint tooltip. Rendered at the top level against the
         // whole frame (not the editor's `focused_area`) because the controls it
@@ -2492,7 +2452,9 @@ impl App {
         // composite over the tooltip; re-emitting the box last wins the cell.
         self.ui_tooltip_area = tooltip_area;
 
-        self.render_screencast(frame, main_area);
+        if self.screencast.is_on() {
+            self.render_screencast(frame, main_area);
+        }
         // The last of the frame's drawing: a picture whose cells changed
         // since the note above has a pop-up over it, and waits (#2663).
         self.note_pictures_after_popups(frame.buffer_mut());
@@ -2565,7 +2527,215 @@ impl App {
         crate::startup_trace::mark("status bar and popups drawn");
     }
 
+    #[cold]
+    #[inline(never)]
+    fn render_non_explorer_sidebar(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        side_cx: &crate::widgets::view_cx::ViewCx,
+        usable_area: Rect,
+    ) -> bool {
+        let mut scm_drawn = false;
+        match self.sidebar_view {
+            SidebarView::Explorer => {}
+            SidebarView::Search => self.search.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::SourceControl => {
+                scm_drawn = true;
+                // The COMMITS graph section docks under the change list,
+                // capped at half the strip (like the Explorer sub-views).
+                // Hidden entirely while the repo empty-state hero shows.
+                let graph_h = if self.source_control.status.in_repo {
+                    self.commit_graph
+                        .desired_height(usable_area.height)
+                        .min(usable_area.height.saturating_sub(6))
+                } else {
+                    0
+                };
+                let scm_area = Rect {
+                    height: usable_area.height - graph_h,
+                    ..usable_area
+                };
+                self.sync_nested_repos();
+                self.source_control
+                    .draw(side_cx, scm_area, frame.buffer_mut());
+                if graph_h > 0 {
+                    let graph_area = Rect {
+                        y: usable_area.y + usable_area.height - graph_h,
+                        height: graph_h,
+                        ..usable_area
+                    };
+                    self.commit_graph.has_keys = self.source_control.keys
+                        == crate::widgets::source_control::KeyStop::Commits;
+                    self.commit_graph
+                        .draw(side_cx, graph_area, frame.buffer_mut());
+                } else {
+                    self.commit_graph.last_area = Rect::default();
+                }
+            }
+            SidebarView::Remote => self.remote.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::RunDebug => {
+                // Keep active file / runnability / launch.json count synced
+                // whenever the focused file changes while Run & Debug stays
+                // open (#2943), and refresh breakpoints before drawing.
+                self.sync_run_debug_if_file_changed();
+                self.sync_breakpoint_list();
+                self.run_debug
+                    .draw(side_cx, usable_area, frame.buffer_mut())
+            }
+            SidebarView::Extensions => {
+                self.extensions
+                    .draw(side_cx, usable_area, frame.buffer_mut())
+            }
+            SidebarView::Testing => self.testing.draw(side_cx, usable_area, frame.buffer_mut()),
+            SidebarView::CodeQL => {
+                let running = self.codeql_jobs.run.as_ref().map(|(_, since)| {
+                    (self.codeql_jobs.run_name.clone(), since.elapsed().as_secs())
+                });
+                self.codeql.set_running(running);
+                self.codeql.draw(side_cx, usable_area, frame.buffer_mut())
+            }
+        }
+        scm_drawn
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_non_terminal_panel(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        panel_cx: &crate::widgets::view_cx::ViewCx,
+        content: Rect,
+    ) {
+        match self.bottom_panel_tab {
+            BottomPanelTab::Terminal => {}
+            BottomPanelTab::Problems => {
+                // The terminals are hidden behind the PROBLEMS view.
+                self.hide_terminal_panes();
+                self.problems.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Output => {
+                self.hide_terminal_panes();
+                // Drawn from the channel as it is now (#2861): the tab may
+                // have been shown since the tick last brought it up to date.
+                self.output.sync();
+                self.output.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Ports => {
+                self.hide_terminal_panes();
+                self.ports.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+            BottomPanelTab::Captures => {
+                self.hide_terminal_panes();
+                self.captures.draw(panel_cx, content, frame.buffer_mut());
+                self.paint_panel_view_top(frame, content);
+            }
+        }
+    }
+
+    fn has_any_overlay_to_render(&self) -> bool {
+        self.port_toast.is_some()
+            || self.update_toast.is_some()
+            || self.update_card_rect.is_some()
+            || self.zen_hint_until.is_some()
+            || self.context_menu.is_some()
+            || self.prompt.is_some()
+            || self.pending_local_open.is_some()
+            || self.pending_discard.is_some()
+            || self.pending_revert_hunk.is_some()
+            || self.pending_discard_all
+            || self.pending_stash_drop.is_some()
+            || self.pending_unsaved_scm.is_some()
+            || self.pending_replace_all.is_some()
+            || self.pending_broadcast_enable
+            || self.pending_terminal_paste.is_some()
+            || self.pending_run_block.is_some()
+            || self.pending_rerun_command.is_some()
+            || self.pending_unsaved.is_some()
+            || self.pending_lossy_save.is_some()
+            || self.editor_find.is_some()
+            || self.terminal_find.is_some()
+            || self.file_finder.is_some()
+            || self.command_palette.is_some()
+            || self.tour.is_some()
+            || self.go_to_symbol.is_some()
+            || self.workspace_symbols.is_some()
+            || self.process_picker.is_some()
+            || self.zoxide_jump.is_some()
+            || self.command_history_popup.is_some()
+            || self.branch_picker.is_some()
+            || self.settings_editor.is_some()
+            || self.input_prompt.is_some()
+            || self.list_picker.is_some()
+            || self.shortcuts_modal.is_some()
+            || self.connect_dialog.is_some()
+            || self.approval_ui.is_some()
+            || self.message_card.is_some()
+            || self.pending_terminal_warning
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_active_overlays(&mut self, frame: &mut ratatui::Frame, scm_drawn: bool) {
+        // Overlays render last so they sit on top of everything else. The port
+        // toast goes first so modals/menus paint above it.
+        self.render_port_toast(frame);
+        self.render_update_toast(frame);
+        self.render_zen_hint(frame);
+        // Source Control's menus hang from the view's `⋯` pill and the
+        // Commit button's `▾`: with the view or what they hang from off
+        // screen they close, so they never take keys unseen.
+        if !scm_drawn || self.scm_menu_layout().is_none() {
+            self.close_scm_menus();
+        }
+        self.render_context_menu(frame);
+        self.render_prompt(frame);
+        self.render_local_open_confirm(frame);
+        self.render_discard_confirm(frame);
+        self.render_revert_hunk_confirm(frame);
+        self.render_discard_all_confirm(frame);
+        self.render_stash_drop_confirm(frame);
+        self.render_unsaved_scm_confirm(frame);
+        self.render_replace_all_confirm(frame);
+        self.render_broadcast_confirm(frame);
+        self.render_terminal_paste_confirm(frame);
+        self.render_run_block_confirm(frame);
+        self.render_rerun_command_confirm(frame);
+        self.render_unsaved_confirm(frame);
+        self.render_lossy_save_confirm(frame);
+        self.render_editor_find(frame);
+        self.render_terminal_find(frame);
+        self.render_file_finder(frame);
+        self.render_command_palette(frame);
+        // Above the pickers a tour step opens (#863), so they never hide
+        // the caption explaining them.
+        self.render_tour_caption(frame);
+        self.render_go_to_symbol(frame);
+        self.render_workspace_symbols(frame);
+        self.render_process_picker(frame);
+        self.render_zoxide_jump(frame);
+        self.render_command_history_popup(frame);
+        self.render_branch_picker(frame);
+        // Below the input prompt: Enter on a number or text setting opens
+        // the prompt over the editor, and drawn after it the editor hid it.
+        self.render_settings_editor(frame);
+        self.render_input_prompt(frame);
+        self.render_list_picker(frame);
+        self.render_shortcuts_modal(frame);
+        self.render_connect_dialog(frame);
+        // The startup unsupported-terminal nudge renders last so it sits above
+        // every other overlay until the user dismisses it.
+        self.render_approval_popup(frame);
+        self.render_message_card(frame);
+        self.render_terminal_warning(frame);
+        self.drop_covered_update_controls(frame.buffer_mut());
+    }
+
     /// What screen reader mode describes this frame (#621).
+    #[cold]
+    #[inline(never)]
     pub(super) fn a11y_snapshot(&self) -> crate::a11y::Snapshot {
         use crate::a11y::Snapshot;
         let tr = |s: &str| crate::i18n::tr(s).into_owned();
@@ -2958,6 +3128,23 @@ impl App {
                 ],
             ));
         }
+        if let Some(pending) = &self.pending_rerun_command {
+            let title = if !pending.authenticated {
+                "Re-run unverified command?"
+            } else if pending.destructive {
+                "Re-run command? It looks destructive"
+            } else {
+                "Re-run command?"
+            };
+            return Some(said(
+                title,
+                &[
+                    format!("{} {}", tr("in pane"), pending.pane_name),
+                    pending.cmd.lines().collect::<Vec<_>>().join("; "),
+                ],
+                &[yes_no("Y, yes, run")],
+            ));
+        }
         if let Some(block) = &self.pending_run_block {
             let title = if block.destructive {
                 "Run this block? It looks destructive"
@@ -3027,9 +3214,11 @@ impl App {
                 tr("Files are rewritten on disk"),
             ];
             if skipped > 0 {
-                parts.push(format!(
-                    "{skipped} open file(s) with unsaved changes will be skipped"
-                ));
+                parts.push(
+                    self.replace_all_skip_notice(skipped)
+                        .trim_end_matches('.')
+                        .to_string(),
+                );
             }
             return Some(said(
                 "Replace all?",

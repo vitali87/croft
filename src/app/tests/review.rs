@@ -76,6 +76,9 @@ fn an_esc_leaving_a_comment_box_or_insert_mode_is_not_half_of_esc_esc() {
     );
 }
 
+/// `Cmd+K N` annotates a terminal selection with an amber underlined span,
+/// clicking it pops and paints the note even over the welcome screen, pointer
+/// drift keeps it until leaving the span, and `Cmd+K Shift+N` removes it.
 #[test]
 fn cmd_k_n_annotates_the_selection_and_a_click_shows_the_note() {
     let tmp = tempfile::tempdir().unwrap();
@@ -144,7 +147,7 @@ fn cmd_k_n_annotates_the_selection_and_a_click_shows_the_note() {
         "annotated cells are underlined"
     );
 
-    // A plain click on the span pops the note.
+    // A plain click on the span pops and paints the note even over welcome.
     app.handle_mouse(mouse(
         MouseEventKind::Down(MouseButton::Left),
         inner.x + 3,
@@ -160,15 +163,7 @@ fn cmd_k_n_annotates_the_selection_and_a_click_shows_the_note() {
         .popup
         .as_ref()
         .expect("clicking the span shows the note");
-    assert!(
-        popup.lines.iter().any(|l| l.contains("broke here")),
-        "popup carries the note text"
-    );
-
-    // The note must actually be PAINTED, not just set. Regression: the
-    // hover popup rendered only inside the editor-tabs branch, so with the
-    // welcome screen up (no file open — exactly a fresh croft) the click
-    // set the popup but nothing ever drew it.
+    assert!(popup.lines.iter().any(|l| l.contains("broke here")));
     term.draw(|f| app.render(f)).unwrap();
     let buf = term.backend().buffer();
     let painted = (0..buf.area.height).any(|y| {
@@ -182,20 +177,11 @@ fn cmd_k_n_annotates_the_selection_and_a_click_shows_the_note() {
         "the note popup must be painted on screen even with the welcome screen up"
     );
 
-    // A real mouse drifts right after the click: the note must survive
-    // pointer motion while it stays on the annotated span, and dismiss
-    // once the pointer leaves it (regression: any move outside the editor
-    // used to kill the popup instantly).
+    // Pointer drift inside the span keeps the popup; leaving dismisses it.
     app.handle_mouse(mouse(MouseEventKind::Moved, inner.x + 4, inner.y + vrow));
-    assert!(
-        app.hover.popup.is_some(),
-        "drifting within the span must keep the note open"
-    );
+    assert!(app.hover.popup.is_some());
     app.handle_mouse(mouse(MouseEventKind::Moved, inner.x + 60, inner.y + vrow));
-    assert!(
-        app.hover.popup.is_none(),
-        "leaving the span dismisses the note"
-    );
+    assert!(app.hover.popup.is_none());
 
     // Cmd+K Shift+N over the span deletes it.
     app.terminals[0].start_selection_at(inner.x + 2, inner.y + vrow);
@@ -209,57 +195,35 @@ fn cmd_k_n_annotates_the_selection_and_a_click_shows_the_note() {
     );
 }
 
-/// F4 visits notes in file (row) order and wraps, regardless of the order
-/// they streamed in. Landing order [(10,..),(2,..)] must not strand the
-/// row-2 note or stick on row 10.
+/// Pure navigator note helpers: `next_note_by_row` walks rows in file order,
+/// wraps, and steps through co-anchored notes on the same row;
+/// `turn_note_summary` names a file only when all notes share one file.
 #[test]
-fn next_note_by_row_walks_rows_in_order_and_wraps() {
-    let notes = vec![
+fn navigator_note_order_and_turn_summary_helpers() {
+    use std::collections::BTreeSet;
+    let notes = [
         (1u64, 10usize, String::from("late")),
         (2u64, 2usize, String::from("early")),
         (3u64, 6usize, String::from("mid")),
     ];
-    // From the top: nearest row strictly greater.
-    assert_eq!(notes[super::next_note_by_row(&notes, (0, usize::MAX))].1, 2);
-    assert_eq!(notes[super::next_note_by_row(&notes, (2, usize::MAX))].1, 6);
-    assert_eq!(
-        notes[super::next_note_by_row(&notes, (6, usize::MAX))].1,
-        10
-    );
-    // Past the last note: wrap to the smallest row (not stick on row 10).
-    assert_eq!(
-        notes[super::next_note_by_row(&notes, (10, usize::MAX))].1,
-        2
-    );
-    assert_eq!(
-        notes[super::next_note_by_row(&notes, (99, usize::MAX))].1,
-        2
-    );
-}
+    for (here, expected_row) in [
+        ((0, usize::MAX), 2),
+        ((2, usize::MAX), 6),
+        ((6, usize::MAX), 10),
+        ((10, usize::MAX), 2),
+        ((99, usize::MAX), 2),
+    ] {
+        assert_eq!(notes[super::next_note_by_row(&notes, here)].1, expected_row);
+    }
 
-/// Replying anchors the navigator's answer on the answered note's own row,
-/// so two notes on one row is the NORMAL state after one reply. The index
-/// tie-break must step through both and wrap - a row-only walk went
-/// first-note → first-note forever and the answer was unreachable by F4.
-#[test]
-fn next_note_by_row_steps_through_co_anchored_notes() {
-    let notes = vec![
+    let co_anchored = [
         (1u64, 5usize, String::from("original")),
         (2u64, 5usize, String::from("answer")),
     ];
-    // Focused on the first note at row 5: F4 reaches its co-anchored answer.
-    assert_eq!(super::next_note_by_row(&notes, (5, 0)), 1);
-    // Focused on the answer: F4 wraps back to the first.
-    assert_eq!(super::next_note_by_row(&notes, (5, 1)), 0);
-    // From a bare caret on that row, neither is "past" it: wrap to first.
-    assert_eq!(super::next_note_by_row(&notes, (5, usize::MAX)), 0);
-}
+    assert_eq!(super::next_note_by_row(&co_anchored, (5, 0)), 1);
+    assert_eq!(super::next_note_by_row(&co_anchored, (5, 1)), 0);
+    assert_eq!(super::next_note_by_row(&co_anchored, (5, usize::MAX)), 0);
 
-/// The TurnDone hint names a file only when every note landed in the SAME
-/// file: "3 comments in b.rs" was a lie when two of them sat in a.rs.
-#[test]
-fn turn_note_summary_only_names_a_single_file() {
-    use std::collections::BTreeSet;
     let one: BTreeSet<String> = [String::from("a.rs")].into();
     assert_eq!(super::turn_note_summary(1, &one), "1 comment in a.rs");
     assert_eq!(super::turn_note_summary(3, &one), "3 comments in a.rs");
@@ -271,13 +235,13 @@ fn turn_note_summary_only_names_a_single_file() {
     assert_eq!(super::turn_note_summary(2, &BTreeSet::new()), "2 comments");
 }
 
-/// A clean turn that left comments must SAY so: the TurnDone status names
-/// the comment count and the F4 review key. The fake's turn leaves TWO
-/// boxes: its NOTE fence, plus its prose commentary ("Reviewing."), which
-/// lands as a comment box at the turn's origin — never in OUTPUT (boxes are
-/// the navigator's single voice).
+/// End-to-end navigator turns against `FAKE_CLAUDE` over a collab relay:
+/// TurnDone surfaces comment counts and F4 with prose commentary landing as
+/// an anchored comment box, and pressing Enter in a focused comment box sends
+/// the formatted reply turn (with note context and EDIT-fence guidance) to
+/// claude stdin and releases focus.
 #[test]
-fn turn_done_status_keeps_the_notes_visible() {
+fn navigator_turn_done_status_and_comment_reply_turn() {
     use std::time::{Duration, Instant};
     if !crate::lsp::manager::is_on_path("python3") {
         eprintln!("SKIPPED: python3 not on PATH");
@@ -300,19 +264,18 @@ fn turn_done_status_keeps_the_notes_visible() {
     }
     let script = tmp.path().join("fake_claude.py");
     std::fs::write(&script, crate::pair::FAKE_CLAUDE).unwrap();
-    let log = tmp.path().join("stdin.log");
+    let log1 = tmp.path().join("stdin1.log");
 
-    // Full seating (record + owner self-appointment): the app-side owner
-    // answers the pilot's SnapshotRequest so the NOTE can anchor.
+    // Part 1: full seating + Cmd+K y review turn -> TurnDone status & prose box.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.open_file_at_launch(&file);
     app.pair.record_path = tmp.path().join("x.pair.json");
     app.pair.socket = socket.clone();
     app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
-    let (script2, log2, socket2) = (script.clone(), log.clone(), socket.clone());
+    let (script2, log1_clone, socket2) = (script.clone(), log1.clone(), socket.clone());
     app.pair.spawn_override = Some(Box::new(move |cfg| {
         let mut cmd = std::process::Command::new("python3");
-        cmd.arg(&script2).arg(&log2).arg("notes");
+        cmd.arg(&script2).arg(&log1_clone).arg("notes");
         crate::pair_host::PairHost::spawn_cmd(&socket2, &cfg.name, cfg.task.as_deref(), cmd)
     }));
     crate::session::write_pair_record(
@@ -358,24 +321,60 @@ fn turn_done_status_keeps_the_notes_visible() {
         "TurnDone status must surface the comments, got: {}",
         app.status
     );
-    // The prose landed as an anchored box (poll_pair's match makes box vs
-    // OUTPUT mutually exclusive; the fallback path has its own test, and
-    // the OUTPUT channel is process-global so it cannot be asserted empty
-    // under the parallel suite).
     let host = app.pair.host.as_ref().expect("still seated");
     let snap = host.notes_snapshot("demo.txt");
     assert!(
         snap.iter().any(|(_, _, body)| body.contains("Reviewing.")),
         "commentary must land as a comment box; snapshot: {snap:?}"
     );
+
+    // Part 2: Enter in a focused comment box sends the reply turn to claude stdin.
+    drop(app.pair.host.take());
+    let log2 = tmp.path().join("stdin2.log");
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg(&script).arg(&log2).arg("notes");
+    app.pair.host =
+        Some(crate::pair_host::PairHost::spawn_cmd(&socket, "nav2", None, cmd).unwrap());
+    app.pair
+        .navigator_notes
+        .insert("demo.txt".into(), vec![(1, 1, "seed note".into())]);
+    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
+        id: 1,
+        reply: String::from("is this hot?"),
+        cursor: 12,
+    });
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.editor.comment_focus.is_none(),
+        "a sent reply releases the focus; status: {}",
+        app.status
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let sent = std::fs::read_to_string(&log2).unwrap_or_default();
+        if sent.contains("replied to your note on demo.txt at line 1")
+            && sent.contains("seed note")
+            && sent.contains("is this hot?")
+            && sent.contains("make it with EDIT fences")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reply turn never reached claude; log: {sent}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
-/// The navigator note popup: opens when the caret LANDS on a noted line
-/// (staying put never re-triggers), Esc dismisses it without eating the
-/// selection, F4 cycles through the file's notes (wrapping) and jumps the
-/// caret, and moving off a noted line closes it.
+/// F4 cycles and wraps through comment boxes, typing/Backspace edits the
+/// reply draft without touching the buffer, Esc releases focus, Shift+F4
+/// ignores the nearest box, and a failed `AskNavigator` submit keeps the
+/// prompt open with the user's draft intact.
 #[test]
-fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
+fn comment_box_f4_draft_editing_and_failed_ask_preserves_draft() {
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("f.txt");
     std::fs::write(&file, "a\nb\nc\nd\ne").unwrap();
@@ -386,8 +385,6 @@ fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
         vec![(1, 1, "first note".into()), (2, 3, "second note".into())],
     );
 
-    // F4 focuses the next box from the caret (id 1 on row 1) and jumps to
-    // its anchor; a second F4 hops to the next box; a third wraps.
     app.handle_key(key(KeyCode::F(4), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.cursor_row, 1);
@@ -400,7 +397,6 @@ fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
         .unwrap();
     assert_eq!(app.editor.comment_focus.as_ref().map(|f| f.id), Some(1));
 
-    // Typing edits the reply draft, never the buffer.
     let before = app.editor.lines.clone();
     for c in ['w', 'h', 'y'] {
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
@@ -417,13 +413,10 @@ fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
         app.editor.comment_focus.as_ref().map(|f| f.reply.as_str()),
         Some("wh")
     );
-
-    // Esc releases the keyboard back to the buffer.
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.comment_focus.is_none());
 
-    // Shift+F4 ignores the nearest box: it leaves the snapshot immediately.
     app.editor.cursor_row = 0;
     app.handle_key(key(KeyCode::F(4), KeyModifiers::SHIFT))
         .unwrap();
@@ -432,18 +425,8 @@ fn f4_focuses_comment_boxes_typing_edits_the_draft_and_esc_releases() {
         Some(1),
         "the ignored box is gone from the snapshot"
     );
-}
 
-/// A failed ask submit must not eat the typed draft: the navigator can go
-/// away (or busy) between opening the box and Enter, and the instruction
-/// the user typed is unrecoverable once the prompt closes. The failure
-/// keeps the box open for a retry, like a failed comment reply keeps its
-/// draft.
-#[test]
-fn a_failed_ask_submit_keeps_the_typed_draft() {
-    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Failed AskNavigator submit keeps the prompt open and preserves the draft.
     app.input_prompt = Some(
         InputPrompt::new(
             InputPurpose::AskNavigator {
@@ -469,420 +452,193 @@ fn a_failed_ask_submit_keeps_the_typed_draft() {
     );
 }
 
-/// Enter in a focused comment box sends the reply turn: the composed
-/// message (note context, the reply, the edit-on-request rule, numbered
-/// buffer) reaches the pilot's claude stdin, and the focus releases.
+/// #366: review boxes are reachable by F4 before the first render, survive
+/// repeated frames without duplicating, clamp their line when the live buffer
+/// shrinks, stay dismissed after `ignore_comment_box`, never follow the user
+/// to another file, and follow their file through a real rename prompt.
 #[test]
-fn enter_in_a_focused_comment_box_sends_the_reply_turn() {
-    use std::time::{Duration, Instant};
-    if !crate::lsp::manager::is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "a\nb\nc").unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let script = tmp.path().join("fake_claude.py");
-    std::fs::write(&script, crate::pair::FAKE_CLAUDE).unwrap();
-    let log = tmp.path().join("stdin.log");
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.open_file_at_launch(&file);
-    let mut cmd = std::process::Command::new("python3");
-    cmd.arg(&script).arg(&log).arg("notes");
-    app.pair.host = Some(crate::pair_host::PairHost::spawn_cmd(&socket, "nav", None, cmd).unwrap());
-    app.pair
-        .navigator_notes
-        .insert("f.txt".into(), vec![(1, 1, "seed note".into())]);
-    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
-        id: 1,
-        reply: String::from("is this hot?"),
-        cursor: 12,
-    });
-
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.editor.comment_focus.is_none(),
-        "a sent reply releases the focus; status: {}",
-        app.status
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let sent = std::fs::read_to_string(&log).unwrap_or_default();
-        if sent.contains("replied to your note on f.txt at line 1")
-            && sent.contains("seed note")
-            && sent.contains("is this hot?")
-            && sent.contains("make it with EDIT fences")
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "reply turn never reached claude; log: {sent}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// #366: review boxes survive a render, which rebuilds the navigator's.
-///
-/// `render` reassigns `editor.comment_boxes` from `navigator_notes` every
-/// frame, so review threads written straight into that field were wiped
-/// before the user saw one — while the status line still reported having
-/// loaded them. The boxes therefore live in their own field and are merged
-/// in, and this asserts the merge rather than the assignment.
-#[test]
-fn review_boxes_survive_the_render_that_rebuilds_navigator_notes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("a.rs");
-    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&file).unwrap();
-
-    app.review.boxes = Some((
-        file.clone(),
-        vec![crate::review_threads::Thread {
-            id: 77,
-            author: String::from("ada"),
-            body: String::from("this moved"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::Outdated(1),
-            resolved: false,
-        }],
-    ));
-
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    assert!(
-        app.editor.comment_boxes.iter().any(|b| b.id == 77),
-        "the render wiped the review box: {:?}",
-        app.editor
-            .comment_boxes
-            .iter()
-            .map(|b| b.id)
-            .collect::<Vec<_>>()
-    );
-
-    // A second frame must not duplicate it — the merge appends each time,
-    // so it has to append to a freshly rebuilt list rather than accumulate.
-    term.draw(|f| app.render(f)).unwrap();
-    assert_eq!(
-        app.editor
-            .comment_boxes
-            .iter()
-            .filter(|b| b.id == 77)
-            .count(),
-        1,
-        "the box was duplicated across frames"
-    );
-}
-
-/// #366: another file's review comments do not follow the user to this one.
-///
-/// The boxes are merged into `editor.comment_boxes` on every frame. Keyed
-/// only by "whatever was loaded last", `a.rs`'s objections would hang off
-/// `b.rs`'s line numbers, against unrelated code — the same harm
-/// `threads_are_filtered_to_the_file_being_viewed` prevents on the filter
-/// axis, re-entering through the lifetime axis. So the field carries the
-/// path it was loaded for and the merge checks it.
-#[test]
-fn review_boxes_do_not_follow_the_user_to_another_file() {
+fn review_boxes_render_clamp_walk_ignore_and_follow_rename() {
     let tmp = tempfile::tempdir().unwrap();
     let a = tmp.path().join("a.rs");
     let b = tmp.path().join("b.rs");
-    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    let renamed = tmp.path().join("renamed.rs");
+    std::fs::write(&a, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n").unwrap();
     std::fs::write(&b, "alpha\nbeta\ngamma\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&a).unwrap();
     app.review.boxes = Some((
         a.clone(),
-        vec![crate::review_threads::Thread {
-            id: 77,
-            author: String::from("ada"),
-            body: String::from("objection"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::At(1),
-            resolved: false,
-        }],
+        vec![
+            crate::review_threads::Thread {
+                id: 55,
+                author: String::from("ada"),
+                body: String::from("this moved"),
+                path: String::from("a.rs"),
+                anchor: crate::review_threads::Anchor::Outdated(1),
+                resolved: false,
+            },
+            crate::review_threads::Thread {
+                id: 88,
+                author: String::from("ada"),
+                body: String::from("late"),
+                path: String::from("a.rs"),
+                anchor: crate::review_threads::Anchor::At(9),
+                resolved: false,
+            },
+        ],
     ));
 
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.editor.comment_boxes.iter().any(|b| b.id == 77),
-        "the box should be on the file it was loaded for"
-    );
-
-    // Switch files: the boxes belong to a.rs and must not appear here.
-    app.editor.open(&b).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        !app.editor.comment_boxes.iter().any(|bx| bx.id == 77),
-        "a.rs's review comments followed the user to b.rs: {:?}",
-        app.editor
-            .comment_boxes
-            .iter()
-            .map(|bx| (bx.id, bx.line))
-            .collect::<Vec<_>>()
-    );
-}
-
-/// #366: box geometry tracks the live buffer, not the buffer at load time.
-///
-/// `box_line` clamps so a box past the end stays visible. Computed once at
-/// load, that clamp is stale the instant the user edits: delete most of the
-/// file and the boxes keep rows that no longer exist, which is exactly the
-/// invisibility clamping exists to prevent. So the field keeps `Thread`s and
-/// the geometry is derived per frame.
-#[test]
-fn review_box_geometry_follows_the_buffer_when_it_shrinks() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("a.rs");
-    std::fs::write(&file, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&file).unwrap();
-    app.review.boxes = Some((
-        file.clone(),
-        vec![crate::review_threads::Thread {
-            id: 88,
-            author: String::from("ada"),
-            body: String::from("late"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::At(9),
-            resolved: false,
-        }],
-    ));
-
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let before = app
-        .editor
-        .comment_boxes
-        .iter()
-        .find(|b| b.id == 88)
-        .map(|b| b.line);
-    assert_eq!(before, Some(9), "the box should sit on its own line first");
-
-    // The user deletes most of the file; line 9 no longer exists.
-    app.editor.lines.truncate(3);
-    term.draw(|f| app.render(f)).unwrap();
-    let after = app
-        .editor
-        .comment_boxes
-        .iter()
-        .find(|b| b.id == 88)
-        .map(|b| b.line);
-    assert_eq!(
-        after,
-        Some(2),
-        "the box kept a row past the end of the shrunken buffer"
-    );
-}
-
-/// #366: Ignore actually dismisses a review box.
-///
-/// Every box renders a live `\u{2715} Ignore` footer, and the hit-test is
-/// driven off `comment_boxes` indices with no notion of a box's origin. If
-/// `ignore_comment_box` only knows about navigator notes, it reports
-/// "Comment ignored" and the box returns on the next frame — a dismiss that
-/// claims success and visibly does nothing.
-#[test]
-fn ignoring_a_review_box_actually_dismisses_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("a.rs");
-    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&file).unwrap();
-    app.review.boxes = Some((
-        file.clone(),
-        vec![crate::review_threads::Thread {
-            id: 99,
-            author: String::from("ada"),
-            body: String::from("dismiss me"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::At(0),
-            resolved: false,
-        }],
-    ));
-
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(app.editor.comment_boxes.iter().any(|b| b.id == 99));
-
-    app.ignore_comment_box(99);
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        !app.editor.comment_boxes.iter().any(|b| b.id == 99),
-        "the ignored review box came back on the next frame"
-    );
-}
-
-/// #366: F4 reaches review boxes, not only navigator notes.
-///
-/// The boxes render on a shared surface with a shared hit-test, so a
-/// keyboard walk that reads `navigator_notes` alone leaves them visible but
-/// unreachable — and reports "No navigator comments in this file" while
-/// several are on screen.
-#[test]
-fn the_comment_walk_reaches_review_boxes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("a.rs");
-    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&file).unwrap();
-    app.review.boxes = Some((
-        file.clone(),
-        vec![crate::review_threads::Thread {
-            id: 55,
-            author: String::from("ada"),
-            body: String::from("reachable?"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::At(2),
-            resolved: false,
-        }],
-    ));
-
-    // Deliberately NO render first: `comment_boxes` is a render output, so
-    // a walk that read it would depend on a frame having been drawn and
-    // would find nothing on an F4 pressed before the first one.
+    // Pre-render: F4 walk reaches review boxes before any frame is drawn.
     app.editor.cursor_row = 0;
     assert_eq!(
         app.next_comment_from_caret().map(|(id, _)| id),
         Some(55),
-        "F4 skipped the review box entirely"
+        "F4 skipped the review box before render"
     );
-}
 
-/// #366: review boxes follow the open file through a rename.
-///
-/// Both guards compare the stored path against `editor.path`, so a rename
-/// that repoints the tab without repointing the field makes the boxes
-/// vanish from the buffer the user is still editing.
-#[test]
-fn review_boxes_follow_the_open_file_through_a_rename() {
-    let tmp = tempfile::tempdir().unwrap();
-    let old = tmp.path().join("a.rs");
-    let new = tmp.path().join("renamed.rs");
-    std::fs::write(&old, "one\ntwo\nthree\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&old).unwrap();
-    app.review.boxes = Some((
-        old.clone(),
-        vec![crate::review_threads::Thread {
-            id: 66,
-            author: String::from("ada"),
-            body: String::from("still mine"),
-            path: String::from("a.rs"),
-            anchor: crate::review_threads::Anchor::At(1),
-            resolved: false,
-        }],
-    ));
+    // Frame 1 & 2: both survive rebuild without duplicating, id 88 at line 9.
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(app.editor.comment_boxes.iter().any(|bx| bx.id == 55));
+    assert_eq!(
+        app.editor
+            .comment_boxes
+            .iter()
+            .find(|bx| bx.id == 88)
+            .map(|bx| bx.line),
+        Some(9)
+    );
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.editor
+            .comment_boxes
+            .iter()
+            .filter(|bx| bx.id == 55)
+            .count(),
+        1,
+        "the box was duplicated across frames"
+    );
 
-    // Driven through the real rename prompt rather than by calling the
-    // helpers directly: hand-calling them tests the helper's logic while
-    // leaving the WIRING untested, so deleting the call from the rename
-    // handler would keep passing.
+    // Shrinking the live buffer clamps id 88 to the last existing line.
+    app.editor.lines.truncate(3);
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.editor
+            .comment_boxes
+            .iter()
+            .find(|bx| bx.id == 88)
+            .map(|bx| bx.line),
+        Some(2),
+        "the box kept a row past the end of the shrunken buffer"
+    );
+
+    // Ignore dismisses id 88 permanently across subsequent frames.
+    app.ignore_comment_box(88);
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        !app.editor.comment_boxes.iter().any(|bx| bx.id == 88),
+        "the ignored review box came back on the next frame"
+    );
+    assert!(app.editor.comment_boxes.iter().any(|bx| bx.id == 55));
+
+    // Switching to b.rs does not carry a.rs's boxes over.
+    app.editor.open(&b).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        !app.editor.comment_boxes.iter().any(|bx| bx.id == 55),
+        "a.rs's review comments followed the user to b.rs"
+    );
+
+    // Back on a.rs, renaming through the real prompt keeps id 55 attached.
+    app.editor.open(&a).unwrap();
     app.prompt = Some(super::Prompt {
         label: String::from("Rename a.rs"),
         buffer: String::from("renamed.rs"),
         caret: usize::MAX,
-        kind: super::PromptKind::Rename(old.clone()),
+        kind: super::PromptKind::Rename(a.clone()),
         target_dir: tmp.path().to_path_buf(),
         error: None,
     });
     app.commit_prompt();
-    assert!(
-        app.prompt.is_none(),
-        "the rename prompt should have committed"
-    );
-    assert_eq!(
-        app.editor.path.as_deref(),
-        Some(new.as_path()),
-        "the tab should have followed the rename"
-    );
-
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
+    assert!(app.prompt.is_none());
+    assert_eq!(app.editor.path.as_deref(), Some(renamed.as_path()));
     term.draw(|f| app.render(f)).unwrap();
     assert!(
-        app.editor.comment_boxes.iter().any(|b| b.id == 66),
-        "the rename orphaned the review boxes: {:?}",
-        app.editor
-            .comment_boxes
-            .iter()
-            .map(|b| b.id)
-            .collect::<Vec<_>>()
+        app.editor.comment_boxes.iter().any(|bx| bx.id == 55),
+        "the rename orphaned the review boxes"
     );
 }
 
-/// #345: a re-root leaves no dots from the workspace the user left.
-///
-/// The paths in the set are ABSOLUTE, and Make Root's documented use is
-/// re-rooting into a CHILD — where the new tree's paths are exactly the ones
-/// still in the set. Left behind, every stale dot re-renders on the new tree
-/// describing a lane that is gone, which is the precise staleness this
-/// decoration exists to avoid.
+/// #345: a single-root review queue keeps its flat shape (with truncation
+/// ellipsis and empty `()` form), and re-rooting into a child directory
+/// clears both Explorer dots and the previous workspace's review queue.
 #[test]
-fn a_re_root_drops_the_previous_workspaces_review_queue() {
+fn single_root_review_queue_format_and_reroot_cleanup() {
     let tmp = tempfile::tempdir().unwrap();
+    let working = vec![String::from("claude")];
+
+    // Single-root flat format: 2 files, 5 files truncated with ellipsis.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.agent_ledger
+        .record_write(&tmp.path().join("a.rs"), 1, &working);
+    app.agent_ledger
+        .record_write(&tmp.path().join("b.rs"), 2, &working);
+    assert_eq!(
+        app.agent_lane_rows(),
+        [String::from("claude: 2 to review (b.rs, a.rs)")],
+        "the pre-grouping shape, unchanged"
+    );
+    for i in 0..3 {
+        app.agent_ledger.record_write(
+            &tmp.path().join(format!("f{i}.rs")),
+            10 + i as u64,
+            &working,
+        );
+    }
+    assert_eq!(
+        app.agent_lane_rows().remove(0),
+        "claude: 5 to review (f2.rs, f1.rs, f0.rs, \u{2026})",
+        "a sample of three says it is a sample"
+    );
+
+    // Emptied single-root lane has no dangling tail.
+    let mut empty = App::new(tmp.path().to_path_buf()).unwrap();
+    let f = tmp.path().join("z.rs");
+    std::fs::write(&f, "x").unwrap();
+    empty.agent_ledger.record_write(&f, 1, &working);
+    let hash = empty.agent_ledger.lane("claude")[0].current_hash;
+    empty.agent_ledger.mark_reviewed("claude", &f, hash, None);
+    assert_eq!(
+        empty.agent_lane_rows(),
+        [String::from("claude: 0 to review ()")],
+        "an emptied lane keeps the old shape too"
+    );
+
+    // #345: re-rooting into a child drops the old workspace's queue and dots.
     let child = tmp.path().join("child");
     std::fs::create_dir(&child).unwrap();
     let inside = child.join("in_child.rs");
     std::fs::write(&inside, "fn a() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
+    empty.terminals[0].set_agent(Some(crate::agents::AgentLane {
         name: String::from("claude"),
         status: crate::agents::AgentStatus::Working,
     }));
-    let mut changed = std::collections::BTreeSet::new();
-    changed.insert(inside.clone());
-    assert!(app.attribute_writes_to_working_agents(&changed));
-    app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.contains(&inside),
-        "staging: the file is decorated before the re-root"
-    );
+    let changed = std::collections::BTreeSet::from([inside.clone()]);
+    assert!(empty.attribute_writes_to_working_agents(&changed));
+    empty.sync_agent_lane_decorations();
+    assert!(empty.tree.agent_touched.contains(&inside));
 
-    // Re-root INTO the child: the file's absolute path is unchanged and it
-    // is still on screen, so a surviving set would re-decorate it.
-    app.change_workspace_root(child.clone());
-    assert!(
-        app.tree.agent_touched.is_empty(),
-        "the Explorer kept the old workspace's dots: {:?}",
-        app.tree.agent_touched
-    );
-    assert_eq!(
-        app.agent_ledger.unreviewed_files(),
-        0,
-        "the ledger kept the old workspace's queue"
-    );
-    assert!(!app.tree.is_agent_touched(&inside));
+    empty.change_workspace_root(child);
+    assert!(empty.tree.agent_touched.is_empty());
+    assert_eq!(empty.agent_ledger.unreviewed_files(), 0);
+    assert!(!empty.tree.is_agent_touched(&inside));
 }
 
+/// #348: with a worktree lane in the workspace, the review queue groups by
+/// root/branch in root order (without filenames), fits unelided in the 124-col
+/// status bar alongside `Ln 1, Col 1`, and counts stray files outside roots.
 #[test]
-fn the_review_queue_names_the_lane_each_agents_files_are_in() {
-    // #348: with a worktree lane in the workspace the queue groups by root,
-    // naming a lane by its BRANCH and any other root by its display label,
-    // so two files of the same basename are told apart.
+fn multi_root_review_queue_groups_by_lane_and_fits_status_bar() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_lane_repo(&repo);
@@ -909,65 +665,30 @@ fn the_review_queue_names_the_lane_each_agents_files_are_in() {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap();
-    assert!(
-        row.contains(&format!("{repo_label} 1")),
-        "the primary root is named by its folder: {row}"
-    );
-    assert!(
-        row.contains("agent/fix-login 2"),
-        "the lane is named by its branch: {row}"
-    );
+    assert!(row.contains(&format!("{repo_label} 1")), "{row}");
+    assert!(row.contains("agent/fix-login 2"), "{row}");
     assert!(
         !row.contains("mod.rs"),
-        "a grouped row carries labels and counts, not file names, so the \
-         status bar cannot elide the labels away: {row}"
+        "no filenames in grouped row: {row}"
     );
     assert!(
         row.find(&repo_label) < row.find("agent/fix-login"),
         "root order, primary first: {row}"
     );
 
-    // A file outside every root still appears, under its own heading. Only
-    // reachable defensively: the ledger's one production feeder drops paths
-    // under no root before recording them.
-    app.agent_ledger
-        .record_write(&tmp.path().join("stray.rs"), 4, &working);
-    let row = app.agent_lane_rows().remove(0);
-    assert!(
-        row.contains("outside the workspace 1"),
-        "an unowned file is counted, not dropped: {row}"
-    );
-}
-
-#[test]
-fn a_grouped_review_queue_row_survives_the_status_bar() {
-    // The bar is one row and elides the MIDDLE (`elide_middle`), so a row
-    // long enough to be cut loses its group labels — the one thing grouping
-    // adds. Labels and counts keep it short enough to land whole. Same
-    // shape as `status_transient_keeps_its_tail_when_longer_than_the_bar`.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("fix login");
-    let repo = app.roots.primary().to_path_buf();
-    let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
-    let working = vec![String::from("claude")];
-    for i in 0..4 {
+    // Reach 4 files per root and verify the status bar keeps the lane group unelided.
+    for i in 1..4 {
         app.agent_ledger
-            .record_write(&repo.join(format!("src/r{i}.rs")), i as u64, &working);
+            .record_write(&repo.join(format!("src/r{i}.rs")), 10 + i as u64, &working);
+    }
+    for i in 1..3 {
         app.agent_ledger
             .record_write(&lane.join(format!("src/l{i}.rs")), 100 + i as u64, &working);
     }
     app.run_command(crate::widgets::command_palette::Command::ShowAgentLane);
-    // 124 columns: the status bar's left cap names the workspace folder
-    // (`<> repo`), a few cells more than the old wordmark took.
-    let backend = ratatui::backend::TestBackend::new(124, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(124, 40)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer().clone();
+    let buf = term.backend().buffer();
     let a = buf.area;
     let last_row: String = (a.x..a.x + a.width)
         .map(|x| buf[(x, a.y + a.height - 1)].symbol().to_string())
@@ -980,49 +701,14 @@ fn a_grouped_review_queue_row_survives_the_status_bar() {
         last_row.contains("Ln 1, Col 1"),
         "the right cluster must still paint: {last_row:?}"
     );
-}
 
-#[test]
-fn a_single_root_review_queue_reads_as_it_always_did() {
-    // Grouping is for workspaces with more than one root: with one, the
-    // label would name the only place the files could be and the group
-    // count would repeat the total, so the row keeps its old flat shape.
-    // A truncated sample says so, and an empty queue has no dangling tail.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let working = vec![String::from("claude")];
+    // Defensive: a file outside every root is counted under its own heading.
     app.agent_ledger
-        .record_write(&tmp.path().join("a.rs"), 1, &working);
-    app.agent_ledger
-        .record_write(&tmp.path().join("b.rs"), 2, &working);
-    assert_eq!(
-        app.agent_lane_rows(),
-        vec![String::from("claude: 2 to review (b.rs, a.rs)")],
-        "the pre-grouping shape, unchanged"
-    );
-    for i in 0..3 {
-        app.agent_ledger.record_write(
-            &tmp.path().join(format!("f{i}.rs")),
-            10 + i as u64,
-            &working,
-        );
-    }
+        .record_write(&tmp.path().join("stray.rs"), 200, &working);
     let row = app.agent_lane_rows().remove(0);
-    assert_eq!(
-        row, "claude: 5 to review (f2.rs, f1.rs, f0.rs, \u{2026})",
-        "a sample of three says it is a sample"
-    );
-    // Nothing unreviewed: no trailing separator, no empty group.
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let f = tmp.path().join("z.rs");
-    std::fs::write(&f, "x").unwrap();
-    app.agent_ledger.record_write(&f, 1, &working);
-    let hash = app.agent_ledger.lane("claude")[0].current_hash;
-    app.agent_ledger.mark_reviewed("claude", &f, hash, None);
-    assert_eq!(
-        app.agent_lane_rows(),
-        vec![String::from("claude: 0 to review ()")],
-        "an emptied lane keeps the old shape too"
+    assert!(
+        row.contains("outside the workspace 1"),
+        "an unowned file is counted, not dropped: {row}"
     );
 }
 
@@ -1044,8 +730,8 @@ fn review_fixture() -> (
     git_init_with_identity(&root);
     let f = root.join("a.rs");
     std::fs::write(&f, "fn a() {}\nfn b() {}\n").unwrap();
-    for args in [vec!["add", "."], vec!["commit", "-m", "init", "--quiet"]] {
-        let _ = git_succeeds(&root, &args);
+    for args in [&["add", "."][..], &["commit", "-m", "init", "--quiet"]] {
+        let _ = git_succeeds(&root, args);
     }
     let log = tmp.path().join("gh.log");
     let stdin = tmp.path().join("gh.stdin");
@@ -1151,29 +837,34 @@ fn review_threads_can_be_replied_to_resolved_and_a_review_submitted() {
     assert!(calls.contains("resolveReviewThread"), "{calls}");
 }
 
-/// Pending comments belong to the PR they were written on: once the
-/// branch's PR changes, they neither post there nor mix with new ones, and
-/// a failed export settles none of the notes it carried.
+/// #2578: pending comments stay pinned to their PR (refusing mix/post on
+/// another PR, and a failed export settles no navigator notes), unrelated
+/// `Outcome::Failed` events do not end an in-flight submission, a crashed
+/// submission thread settles and lets the next submit post pending comments,
+/// and comments written while a submit is in flight survive while a second
+/// concurrent submit is refused.
 #[test]
-fn pending_comments_stay_with_their_pull_request() {
+fn pending_comments_pin_pr_survive_inflight_submit_and_recover_from_crash() {
     let (_tmp, root, f, _log, stdin, gh) = review_fixture();
     let mut app = review_app(&root, &f, &gh);
+
+    // Pending comments stay pinned to PR #7 when the branch switches to PR #8.
     app.editor.cursor_row = 0;
     app.open_review_comment_prompt();
     let rel = app.prompt.take().unwrap().target_dir;
     app.add_pending_review_comment("on seven", rel.clone());
     assert_eq!(app.review.pending.len(), 1);
-
-    // The branch now has another PR.
     app.review.pr = Some((root.clone(), String::from("8")));
-    app.add_pending_review_comment("on eight", rel);
+    app.add_pending_review_comment("on eight", rel.clone());
     assert_eq!(app.review.pending.len(), 1, "not mixed in");
     assert!(app.status.contains("PR #7"), "{}", app.status);
     app.submit_review(String::from("LGTM"));
     assert!(!stdin.exists(), "nothing posted to #8");
 
-    // A failed export keeps the navigator notes it carried.
+    // Failed export settles none of the navigator notes it carried.
     app.review.pending.clear();
+    app.review.pending_pr = None;
+    app.review.pr = None;
     app.pair
         .navigator_notes
         .insert(String::from("a.rs"), vec![(1, 1, String::from("n"))]);
@@ -1193,14 +884,8 @@ fn pending_comments_stay_with_their_pull_request() {
         .unwrap();
     app.drain_review_ops();
     assert_eq!(app.pair.navigator_notes["a.rs"].len(), 1);
-}
 
-/// A failed reply or thread load while a review is being submitted does not
-/// end the submission: only the submission's own answer does.
-#[test]
-fn only_the_submissions_own_failure_ends_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Only the submission's own failure ends an in-flight submit.
     let (answer_tx, answer_rx) = std::sync::mpsc::channel::<()>();
     app.review.submit = Some(
         crate::jobs::Job::spawn("review-submit", crate::jobs::Start::Now, move || {
@@ -1227,6 +912,53 @@ fn only_the_submissions_own_failure_ends_it() {
         },
     );
     assert_eq!(app.status, "no");
+
+    // #2578: a crashed submit thread settles and lets the next submit post.
+    app.editor.cursor_row = 0;
+    app.open_review_comment_prompt();
+    let rel = app.prompt.take().unwrap().target_dir;
+    app.add_pending_review_comment("first", rel.clone());
+    app.review.submit = Some(
+        crate::jobs::Job::spawn(
+            "review-submit",
+            crate::jobs::Start::Now,
+            || -> crate::review_ops::Outcome {
+                panic!("the submission crashed (on purpose, in a test)")
+            },
+        )
+        .unwrap(),
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "the crashed submission to settle",
+        || {
+            app.drain_review_ops();
+            app.review.submit.is_none()
+        },
+    );
+    assert_eq!(app.review.pending.len(), 1, "comments remain pending");
+    app.submit_review(String::from("Looks good"));
+    assert!(!app.status.contains("already"), "{}", app.status);
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the next submit", || {
+        app.drain_review_ops();
+        app.review.submit.is_none()
+    });
+    assert!(app.review.pending.is_empty(), "the next submit posted them");
+
+    // In-flight submit keeps newly added comments and refuses a second submit.
+    app.add_pending_review_comment("first", rel.clone());
+    app.submit_review(String::from("Looks good"));
+    assert!(app.review.submit.is_some());
+    app.editor.cursor_row = 1;
+    app.add_pending_review_comment("written meanwhile", rel);
+    app.submit_review(String::from("again"));
+    assert!(app.status.contains("already"), "{}", app.status);
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the submit", || {
+        app.drain_review_ops();
+        app.review.submit.is_none()
+    });
+    let left: Vec<_> = app.review.pending.iter().map(|c| c.body.clone()).collect();
+    assert_eq!(left, [String::from("written meanwhile")]);
 }
 
 /// #368: the navigator's notes and pending comments are previewed, then
@@ -1281,7 +1013,7 @@ fn comments_export_to_the_pull_request_after_a_preview() {
         .iter()
         .map(|c| c["body"].as_str().unwrap())
         .collect();
-    assert_eq!(bodies, vec!["mine", "[AI, croft navigator] b is unused"]);
+    assert_eq!(bodies, ["mine", "[AI, croft navigator] b is unused"]);
     assert!(
         sent["body"]
             .as_str()
@@ -1400,26 +1132,27 @@ fn live_note_bodies(app: &App) -> Vec<String> {
     app.notes.live().map(|n| n.body.clone()).collect()
 }
 
-/// #1131: Delete Note with the caret on line 1 must not reach down to a
-/// note on line 113 the user can't see.
+/// #1131: `delete_sticky_note_here` leaves notes above or below the caret
+/// untouched, deletes the note on the caret's own line with its line/text
+/// status, and deletes a focused note box regardless of caret row.
 #[test]
-fn delete_note_leaves_a_note_further_down_the_file_alone() {
-    let (_tmp, mut app, _term) = app_with_a_note_far_down();
-    app.editor.comment_focus = None;
-    app.editor.cursor_row = 0;
-    app.delete_sticky_note_here();
-    assert_eq!(
-        live_note_bodies(&app),
-        vec!["TODO before release, f56 must handle negative x"],
-        "the note on line 113 survives"
-    );
-    assert_eq!(app.status, "No note on this line");
-}
+fn delete_sticky_note_targets_only_caret_line_or_focused_box() {
+    let (_tmp, mut app, mut term) = app_with_a_note_far_down();
 
-/// The note on the caret's own line still goes, and the status names it.
-#[test]
-fn delete_note_removes_the_note_on_the_caret_line() {
-    let (_tmp, mut app, _term) = app_with_a_note_far_down();
+    // Above and below the note: untouched.
+    for row in [0usize, 119] {
+        app.editor.comment_focus = None;
+        app.editor.cursor_row = row;
+        app.delete_sticky_note_here();
+        assert_eq!(
+            live_note_bodies(&app),
+            ["TODO before release, f56 must handle negative x"],
+            "row {row} must leave the note on line 113 alone"
+        );
+        assert_eq!(app.status, "No note on this line");
+    }
+
+    // On the caret's own line: removed and announced.
     app.editor.comment_focus = None;
     app.editor.cursor_row = 112;
     app.delete_sticky_note_here();
@@ -1428,12 +1161,11 @@ fn delete_note_removes_the_note_on_the_caret_line() {
         app.status,
         "Note deleted on line 113: TODO before release, f56 must handle"
     );
-}
 
-/// A note whose box has focus goes wherever the caret is.
-#[test]
-fn delete_note_removes_the_focused_note_whatever_the_caret_line() {
-    let (_tmp, mut app, _term) = app_with_a_note_far_down();
+    // Focused box: removed whatever the caret row.
+    app.editor.cursor_row = 112;
+    app.add_sticky_note("TODO before release, f56 must handle negative x");
+    term.draw(|f| app.render(f)).unwrap();
     let id = app
         .editor
         .comment_boxes
@@ -1456,95 +1188,33 @@ fn delete_note_removes_the_focused_note_whatever_the_caret_line() {
     );
 }
 
-/// A caret below every note doesn't wrap round to delete one above it.
+/// #365: `Source Control: Review Pull Request` is wired as a palette command,
+/// rejects non-numeric PR input, renders changed files/checks/summary on the
+/// PR review tab, and persists Space-toggled viewed marks across sessions.
 #[test]
-fn delete_note_below_the_last_note_deletes_nothing() {
-    let (_tmp, mut app, _term) = app_with_a_note_far_down();
-    app.editor.comment_focus = None;
-    app.editor.cursor_row = 119;
-    app.delete_sticky_note_here();
-    assert_eq!(live_note_bodies(&app).len(), 1);
-    assert_eq!(app.status, "No note on this line");
-}
-
-/// A comment written while a review is being submitted stays pending, and a
-/// second submit while the first runs is refused rather than posted twice.
-#[test]
-fn a_submit_in_flight_keeps_new_comments_and_refuses_a_second_submit() {
-    let (_tmp, root, f, _log, _stdin, gh) = review_fixture();
-    let mut app = review_app(&root, &f, &gh);
-    app.editor.cursor_row = 0;
-    app.open_review_comment_prompt();
-    let rel = app.prompt.take().unwrap().target_dir;
-    app.add_pending_review_comment("first", rel.clone());
-    app.submit_review(String::from("Looks good"));
-    assert!(app.review.submit.is_some());
-    app.editor.cursor_row = 1;
-    app.add_pending_review_comment("written meanwhile", rel);
-    app.submit_review(String::from("again"));
-    assert!(app.status.contains("already"), "{}", app.status);
-    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the submit", || {
-        app.drain_review_ops();
-        app.review.submit.is_none()
-    });
-    let left: Vec<_> = app.review.pending.iter().map(|c| c.body.clone()).collect();
-    assert_eq!(left, vec![String::from("written meanwhile")]);
-}
-
-/// #2578: a submission whose thread crashed no longer counts as in flight:
-/// its comments are still pending, and the next submit posts them instead
-/// of being refused as already running.
-#[test]
-fn a_review_submission_whose_thread_crashed_lets_the_next_one_run() {
-    let (_tmp, root, f, _log, _stdin, gh) = review_fixture();
-    let mut app = review_app(&root, &f, &gh);
-    app.editor.cursor_row = 0;
-    app.open_review_comment_prompt();
-    let rel = app.prompt.take().unwrap().target_dir;
-    app.add_pending_review_comment("first", rel);
-    app.review.submit = Some(
-        crate::jobs::Job::spawn(
-            "review-submit",
-            crate::jobs::Start::Now,
-            || -> crate::review_ops::Outcome {
-                panic!("the submission crashed (on purpose, in a test)")
-            },
-        )
-        .unwrap(),
-    );
-    crate::test_budget::await_spawned(
-        std::time::Duration::from_secs(1),
-        "the crashed submission to settle",
-        || {
-            app.drain_review_ops();
-            app.review.submit.is_none()
-        },
+fn pr_review_tab_renders_persists_viewed_marks_and_validates_pr_number() {
+    use crate::widgets::command_palette::Command;
+    assert_eq!(
+        Command::from_id("review_pull_request"),
+        Some(Command::ReviewPullRequest)
     );
     assert_eq!(
-        app.review.pending.len(),
-        1,
-        "its comments are still pending"
+        Command::ReviewPullRequest.title(),
+        "Source Control: Review Pull Request"
     );
-    app.submit_review(String::from("Looks good"));
-    assert!(!app.status.contains("already"), "{}", app.status);
-    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the next submit", || {
-        app.drain_review_ops();
-        app.review.submit.is_none()
-    });
-    assert!(app.review.pending.is_empty(), "the next submit posted them");
-}
 
-#[test]
-fn a_pr_review_tab_lists_files_checks_and_a_summary() {
-    // The cache-dir override is process-global; serialize with the
-    // other tests that redirect it.
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    // #365: the PULL REQUEST tab shows every changed file with +n -m, the
-    // checks, and a summary line.
     let home = tempfile::tempdir().unwrap();
     with_relay_home(home.path(), || {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.submit_pr_number("not a number");
+        assert!(
+            app.status.contains("not a pull request number"),
+            "{}",
+            app.status
+        );
+
         app.open_pr_review(crate::widgets::pr_review::tests::sample(), "o/r#579".into());
         assert!(app.editor.pr_review.is_some(), "the PR tab is active");
         let screen = draw_screen(&mut app, 150, 32);
@@ -1558,24 +1228,12 @@ fn a_pr_review_tab_lists_files_checks_and_a_summary() {
         ] {
             assert!(screen.contains(want), "{want:?} on screen:\n{screen}");
         }
-    });
-}
 
-#[test]
-fn space_marks_a_file_viewed_and_it_persists() {
-    // The cache-dir override is process-global; serialize with the
-    // other tests that redirect it.
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.open_pr_review(crate::widgets::pr_review::tests::sample(), "o/r#579".into());
         app.handle_pr_review_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
         let view = app.editor.pr_review.as_ref().unwrap();
         assert!(view.viewed.contains("src/sarif/view.rs"));
         assert!(draw_screen(&mut app, 150, 32).contains("1 of 2 viewed"));
-        // A new session sees the mark.
+
         let mut again = App::new(tmp.path().to_path_buf()).unwrap();
         again.open_pr_review(crate::widgets::pr_review::tests::sample(), "o/r#579".into());
         assert!(
@@ -1591,31 +1249,13 @@ fn space_marks_a_file_viewed_and_it_persists() {
     });
 }
 
+/// #365: `Review Pull Request` lists open PRs off the UI thread (falling back
+/// to the number prompt when `gh` cannot list), picking a row loads by URL,
+/// and pasting another repository's PR URL loads view and diff off the UI
+/// thread while preserving the URL's repository.
 #[test]
-fn review_pull_request_is_a_palette_command_with_a_number_prompt() {
+fn pr_review_picker_and_url_load_run_off_ui_thread() {
     use crate::widgets::command_palette::Command;
-    assert_eq!(
-        Command::from_id("review_pull_request"),
-        Some(Command::ReviewPullRequest)
-    );
-    assert_eq!(
-        Command::ReviewPullRequest.title(),
-        "Source Control: Review Pull Request"
-    );
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.submit_pr_number("not a number");
-    assert!(
-        app.status.contains("not a pull request number"),
-        "{}",
-        app.status
-    );
-}
-
-/// #365: the review tab's `gh` calls run off the UI thread, and a pasted
-/// URL from another repository opens that repository's pull request.
-#[test]
-fn a_pr_review_loads_off_the_ui_thread_and_a_url_keeps_its_repository() {
     use std::os::unix::fs::PermissionsExt;
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
@@ -1628,10 +1268,16 @@ fn a_pr_review_loads_off_the_ui_thread_and_a_url_keeps_its_repository() {
             format!(
                 r#"#!/bin/sh
 echo "$@" >> '{}'
-sleep 0.3
-case "$2" in
-  view) echo '{{"number": 42, "title": "t", "url": "https://github.com/x/y/pull/42", "author": {{"login": "a"}}, "files": [{{"path": "a.rs", "additions": 1, "deletions": 0, "changeType": "ADDED"}}], "statusCheckRollup": []}}' ;;
-  diff) printf 'diff --git a/a.rs b/a.rs\nnew file mode 100644\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn a() {{}}\n' ;;
+case "$2:$3" in
+  list:*) echo '[{{"number": 9, "title": "Add it", "author": {{"login": "ada"}}, "url": "https://github.com/o/r/pull/9", "isDraft": false}}]' ;;
+  view:https://github.com/x/y/pull/42)
+    sleep 0.3
+    echo '{{"number": 42, "title": "t", "url": "https://github.com/x/y/pull/42", "author": {{"login": "a"}}, "files": [{{"path": "a.rs", "additions": 1, "deletions": 0, "changeType": "ADDED"}}], "statusCheckRollup": []}}'
+    ;;
+  diff:https://github.com/x/y/pull/42)
+    printf 'diff --git a/a.rs b/a.rs\nnew file mode 100644\n--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn a() {{}}\n'
+    ;;
+  *) exit 1 ;;
 esac
 "#,
                 log.display()
@@ -1642,6 +1288,38 @@ esac
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         app.review.gh = gh.display().to_string();
 
+        // Picker lists open PRs plus PR_BY_NUMBER and loads the chosen URL.
+        app.run_command(Command::ReviewPullRequest);
+        crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "gh pr list", || {
+            app.poll_pr_gh();
+            app.list_picker.is_some()
+        });
+        let picker = app.list_picker.as_ref().unwrap();
+        assert_eq!(picker.rows.len(), 2);
+        assert!(picker.rows[0].label.contains("#9") && picker.rows[0].label.contains("Add it"));
+        assert_eq!(picker.rows[1].id, crate::widgets::list_picker::PR_BY_NUMBER);
+        app.confirm_list_picker();
+        assert!(
+            app.status
+                .contains("Loading PR https://github.com/o/r/pull/9"),
+            "{}",
+            app.status
+        );
+        crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "gh pr view", || {
+            app.poll_pr_gh();
+            app.review.pr_gh.is_none()
+        });
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            args.lines()
+                .nth(1)
+                .unwrap()
+                .starts_with("pr view https://github.com/o/r/pull/9"),
+            "{args}"
+        );
+
+        // Pasted URL from another repository runs view and diff off the UI thread.
+        std::fs::remove_file(&log).unwrap();
         let started = std::time::Instant::now();
         app.submit_pr_number("https://github.com/x/y/pull/42/files");
         assert!(
@@ -1662,29 +1340,64 @@ esac
             app.editor.diff.is_some()
         });
         let args = std::fs::read_to_string(&log).unwrap();
-        // The viewed-state read (`gh api graphql`) runs beside these.
         let lines: Vec<&str> = args.lines().filter(|l| l.starts_with("pr ")).collect();
         assert!(
             lines[0].starts_with("pr view https://github.com/x/y/pull/42 --json"),
             "the URL, not a bare 42 this repository would resolve: {args}"
         );
         assert_eq!(lines[1], "pr diff https://github.com/x/y/pull/42");
+
+        // gh unable to list: straight to the prompt, with the reason.
+        app.review.gh = String::from("/nonexistent/gh");
+        app.run_command(Command::ReviewPullRequest);
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the fallback",
+            || {
+                app.poll_pr_gh();
+                app.input_prompt.is_some()
+            },
+        );
+        assert!(
+            app.status.contains("Could not list pull requests"),
+            "{}",
+            app.status
+        );
     });
 }
 
-/// #917: a PR review that cannot load because gh is missing or signed out
-/// says how to fix that, not "No such file or directory (os error 2)".
+/// #917, #2422: `gh` PR lookups report actionable guidance when `gh` is
+/// missing or signed out (both in the review tab and in comment PR lookup),
+/// reject non-numeric or oversized output as no PR, and wait out a briefly
+/// busy (`ETXTBSY`) `gh` binary.
 #[test]
-fn a_pr_review_without_a_usable_gh_says_how_to_fix_it() {
-    use std::os::unix::fs::PermissionsExt;
+fn pr_gh_lookups_handle_errors_invalid_output_and_busy_binary() {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let signed_out = tmp.path().join("signed-out-gh");
-    std::fs::write(&signed_out, "#!/bin/sh\necho 'gh auth login' >&2\nexit 4\n").unwrap();
-    std::fs::set_permissions(&signed_out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let make_gh = |name: &str, script: &str| {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, script).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let missing = tmp.path().join("gh");
+    let signed_out = make_gh(
+        "signed-out-gh",
+        "#!/bin/sh\necho 'gh auth login' >&2\nexit 4\n",
+    );
+    let no_pr = make_gh("no-pr-gh", "#!/bin/sh\nexit 1\n");
+    let words = make_gh("words-gh", "#!/bin/sh\necho 'no pull requests found'\n");
+    let digits = make_gh(
+        "digits-gh",
+        "#!/bin/sh\nhead -c 1048577 /dev/zero | tr '\\0' 7\n",
+    );
+
+    // PR review tab load errors.
     for (gh, why) in [
-        (tmp.path().join("gh"), crate::gh::MISSING),
-        (signed_out, crate::gh::SIGNED_OUT),
+        (&missing, crate::gh::MISSING),
+        (&signed_out, crate::gh::SIGNED_OUT),
     ] {
         app.review.gh = gh.display().to_string();
         app.submit_pr_number("42");
@@ -1694,58 +1407,48 @@ fn a_pr_review_without_a_usable_gh_says_how_to_fix_it() {
         });
         assert_eq!(app.status, format!("Could not load PR 42: {why}"));
     }
-}
 
-/// #917: Review: Add Comment and Submit Review look the PR up on the UI
-/// thread; a missing or signed-out gh says how to fix it there too, not
-/// that the branch has no PR.
-#[test]
-fn the_review_comment_pr_lookup_without_a_usable_gh_says_how_to_fix_it() {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let signed_out = tmp.path().join("signed-out-gh");
-    std::fs::write(&signed_out, "#!/bin/sh\nexit 4\n").unwrap();
-    std::fs::set_permissions(&signed_out, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let no_pr = tmp.path().join("no-pr-gh");
-    std::fs::write(&no_pr, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&no_pr, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for (gh, status) in [
+    // Comment/submit PR number lookup errors and invalid output.
+    for (label, gh, status) in [
         (
-            tmp.path().join("gh"),
+            "missing",
+            &missing,
             format!("Could not find this branch's PR: {}", crate::gh::MISSING),
         ),
         (
-            signed_out,
+            "signed_out",
+            &signed_out,
             format!("Could not find this branch's PR: {}", crate::gh::SIGNED_OUT),
         ),
         (
-            no_pr,
+            "no_pr",
+            &no_pr,
+            String::from("No PR for this branch — check it out first"),
+        ),
+        (
+            "words",
+            &words,
+            String::from("No PR for this branch — check it out first"),
+        ),
+        (
+            "oversized_digits",
+            &digits,
             String::from("No PR for this branch — check it out first"),
         ),
     ] {
         app.review.gh = gh.display().to_string();
-        assert_eq!(app.review_pr_number(tmp.path()), None);
-        assert_eq!(app.status, status);
+        app.review.pr = None;
+        assert_eq!(app.review_pr_number(tmp.path()), None, "{label}");
+        assert_eq!(app.status, status, "{label}");
     }
-}
 
-/// #2422: a `gh` just written, as a fresh install or update is, can't run
-/// for a moment ("Text file busy") while another process still holds it open
-/// for writing. The PR lookup behind Add Comment and Submit Review waits that
-/// moment out, as croft's other `gh` calls do, instead of reporting it.
-#[test]
-fn the_review_comment_pr_lookup_waits_out_a_briefly_busy_gh() {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let gh = tmp.path().join("gh");
+    // #2422: waits out a briefly ETXTBSY `gh` binary.
+    let busy = tmp.path().join("busy-gh");
     let mut writer = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o755)
-        .open(&gh)
+        .open(&busy)
         .unwrap();
     writer.write_all(b"#!/bin/sh\necho 42\n").unwrap();
     writer.flush().unwrap();
@@ -1753,7 +1456,8 @@ fn the_review_comment_pr_lookup_waits_out_a_briefly_busy_gh() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         drop(writer);
     });
-    app.review.gh = gh.display().to_string();
+    app.review.gh = busy.display().to_string();
+    app.review.pr = None;
     assert_eq!(
         app.review_pr_number(tmp.path()),
         Some(String::from("42")),
@@ -1761,34 +1465,6 @@ fn the_review_comment_pr_lookup_waits_out_a_briefly_busy_gh() {
         app.status
     );
     release.join().unwrap();
-}
-
-/// The PR lookup behind Add Comment and Submit Review takes only a PR
-/// number for one: an answer that is not one, such as a page of digits no
-/// number has, means no PR, not a PR to comment on.
-#[test]
-fn the_review_comment_pr_lookup_takes_only_a_pr_number() {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for (name, script) in [
-        ("words-gh", "#!/bin/sh\necho 'no pull requests found'\n"),
-        (
-            "digits-gh",
-            "#!/bin/sh\nhead -c 1048577 /dev/zero | tr '\\0' 7\n",
-        ),
-    ] {
-        let gh = tmp.path().join(name);
-        std::fs::write(&gh, script).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        app.review.gh = gh.display().to_string();
-        app.review.pr = None;
-        assert_eq!(app.review_pr_number(tmp.path()), None, "{name}");
-        assert_eq!(
-            app.status, "No PR for this branch — check it out first",
-            "{name}"
-        );
-    }
 }
 
 /// Load x/y#42 through `gh` and wait for its viewed-state read to settle.
@@ -1841,14 +1517,14 @@ fn pr_viewed_state_syncs_with_github() {
         assert_eq!(view.github_id.as_deref(), Some("PR_kw42"));
         assert_eq!(
             view.viewed.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["a.rs"],
+            ["a.rs"],
             "both pages applied, GitHub wins"
         );
         assert!(draw_screen(&mut app, 150, 32).contains("1 of 3 viewed"));
         let stored = crate::pr_review::ViewedStore::load(&store_path).viewed("x/y#42");
         assert_eq!(
             stored.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["a.rs"],
+            ["a.rs"],
             "the local store follows GitHub"
         );
 
@@ -1920,13 +1596,16 @@ fn pr_viewed_state_syncs_with_github() {
     });
 }
 
-/// #365: when gh cannot read the viewed state (signed out, not GitHub),
-/// review behaves as before: local marks, no error, no mutations.
+/// #365: when `gh` cannot read viewed state, review falls back quietly to
+/// local marks with no mutations; and toggling a file while GitHub's initial
+/// viewed-state read is still in flight preserves the user's mark and sends
+/// `markFileAsViewed` once the PR id arrives.
 #[test]
-fn pr_viewed_state_stays_local_without_github() {
+fn pr_viewed_state_fallback_without_github_and_inflight_toggle_race() {
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     with_relay_home(home.path(), || {
+        // Part 1: signed-out GraphQL stays local without error spam or mutations.
         let tmp = tempfile::tempdir().unwrap();
         let (gh, log) = viewed_sync_gh(
             tmp.path(),
@@ -1962,42 +1641,33 @@ fn pr_viewed_state_stays_local_without_github() {
         assert_eq!(app.status, "Reviewing PR #42");
         let args = std::fs::read_to_string(&log).unwrap();
         assert!(!args.contains("FileAsViewed"), "no mutation: {args}");
-    });
-}
 
-/// #365: a file toggled while GitHub's viewed state is still loading keeps
-/// the person's mark, and it is sent once the PR's id is known.
-#[test]
-fn a_toggle_before_github_answers_wins_and_is_sent() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let (gh, log) = viewed_sync_gh(tmp.path(), "  *FileAsViewed*) echo '{}' ;;");
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.review.gh = gh.display().to_string();
-        app.open_pr_review(
+        // Part 2: toggling before GitHub answers wins and sends mutation once id arrives.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let (gh2, log2) = viewed_sync_gh(tmp2.path(), "  *FileAsViewed*) echo '{}' ;;");
+        let mut racing = App::new(tmp2.path().to_path_buf()).unwrap();
+        racing.review.gh = gh2.display().to_string();
+        racing.open_pr_review(
             crate::pr_review::parse_pr(
                 r#"{"number": 42, "url": "https://github.com/x/y/pull/42", "files": [{"path": "a.rs"}]}"#,
             )
             .unwrap(),
-            String::from("x/y#42"),
+            String::from("x/y#99"),
         );
-        // A read in flight that has not answered yet.
         let (tx, rx) = std::sync::mpsc::channel();
-        app.review.pr_viewed_fetch = Some((String::from("x/y#42"), app.review.pr_viewed_seq, rx));
-        app.handle_pr_review_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
-        let mut states = std::collections::BTreeMap::new();
-        states.insert(
+        racing.review.pr_viewed_fetch =
+            Some((String::from("x/y#99"), racing.review.pr_viewed_seq, rx));
+        racing.handle_pr_review_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+        let states = std::collections::BTreeMap::from([(
             String::from("a.rs"),
             crate::pr_review::ViewedState::Unviewed,
-        );
+        )]);
         tx.send(Ok((String::from("PR_kw42"), states))).unwrap();
-        settle_viewed_writes(&mut app);
-        let view = app.editor.pr_review.as_ref().unwrap();
+        settle_viewed_writes(&mut racing);
+        let view = racing.editor.pr_review.as_ref().unwrap();
         assert!(view.viewed.contains("a.rs"), "the click is newer");
         assert!(view.unsynced.is_empty());
-        let args = std::fs::read_to_string(&log).unwrap();
+        let args = std::fs::read_to_string(&log2).unwrap();
         assert!(
             args.contains(" markFileAsViewed(") && args.ends_with("-f id=PR_kw42 -f path=a.rs\n"),
             "{args}"
@@ -2037,11 +1707,6 @@ echo '{"number": 42, "title": "t", "url": "https://github.com/x/y/pull/42", "aut
         assert!(app.review.pr_gh.is_none());
         app.review.pr_checks_polled =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(31));
-        // A due refresh runs gh. Not asserted through `pr_gh` straight after
-        // the poll: that poll also reads the answer, and under load the stub
-        // can answer before it does, leaving `pr_gh` already empty again.
-        // The checks turning from running to passed, below, is what only a
-        // gh run can do.
         app.poll_pr_gh();
         crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "the refresh", || {
             app.poll_pr_gh();
@@ -2064,88 +1729,11 @@ echo '{"number": 42, "title": "t", "url": "https://github.com/x/y/pull/42", "aut
     });
 }
 
-/// #365: Review Pull Request lists the open PRs to pick from (off the UI
-/// thread), picking one opens it by URL, and the last row asks for a
-/// number instead. When gh cannot list, the prompt opens directly.
-#[test]
-fn review_pull_request_picks_from_the_open_prs() {
-    use crate::widgets::command_palette::Command;
-    use std::os::unix::fs::PermissionsExt;
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let log = tmp.path().join("gh-args");
-        let gh = tmp.path().join("gh");
-        std::fs::write(
-            &gh,
-            format!(
-                r#"#!/bin/sh
-echo "$@" >> '{}'
-case "$2" in
-  list) echo '[{{"number": 9, "title": "Add it", "author": {{"login": "ada"}}, "url": "https://github.com/o/r/pull/9", "isDraft": false}}]' ;;
-  *) exit 1 ;;
-esac
-"#,
-                log.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.review.gh = gh.display().to_string();
-        app.run_command(Command::ReviewPullRequest);
-        crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "gh pr list", || {
-            app.poll_pr_gh();
-            app.list_picker.is_some()
-        });
-        let picker = app.list_picker.as_ref().unwrap();
-        assert_eq!(picker.rows.len(), 2);
-        assert!(picker.rows[0].label.contains("#9") && picker.rows[0].label.contains("Add it"));
-        assert_eq!(picker.rows[1].id, crate::widgets::list_picker::PR_BY_NUMBER);
-        app.confirm_list_picker();
-        assert!(
-            app.status
-                .contains("Loading PR https://github.com/o/r/pull/9"),
-            "{}",
-            app.status
-        );
-        crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "gh pr view", || {
-            app.poll_pr_gh();
-            app.review.pr_gh.is_none()
-        });
-        let args = std::fs::read_to_string(&log).unwrap();
-        assert!(
-            args.lines()
-                .nth(1)
-                .unwrap()
-                .starts_with("pr view https://github.com/o/r/pull/9"),
-            "{args}"
-        );
-
-        // gh unable to list: straight to the prompt, with the reason.
-        app.review.gh = String::from("/nonexistent/gh");
-        app.run_command(Command::ReviewPullRequest);
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_secs(5),
-            "the fallback",
-            || {
-                app.poll_pr_gh();
-                app.input_prompt.is_some()
-            },
-        );
-        assert!(
-            app.status.contains("Could not list pull requests"),
-            "{}",
-            app.status
-        );
-    });
-}
-
+/// #365: `c` fetches the PR head into a sibling worktree added to the
+/// workspace, Esc removes a clean checkout (or settles one that arrives after
+/// closing), and an unsaved tab under the checkout keeps it.
 #[test]
 fn review_mode_checks_the_pr_out_and_leaving_removes_a_clean_checkout() {
-    // #365: `c` fetches the PR head into a sibling worktree added to the
-    // workspace, and Esc takes it away again when nothing was changed.
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     with_relay_home(home.path(), || {

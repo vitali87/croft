@@ -2,6 +2,7 @@
 //! and the call and type hierarchies.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 #[derive(Debug)]
 pub struct DefinitionResult {
@@ -274,7 +275,7 @@ impl WorkerState {
             match self.pick_server(&path, |c| c.supports_definition).await {
                 Ok(picked) => picked,
                 Err(NoServer::Unsupported) => {
-                    let _ = tx.send(DefinitionResult {
+                    let _ = tx.send_to_ui(DefinitionResult {
                         request_id,
                         target: None,
                     });
@@ -306,7 +307,7 @@ impl WorkerState {
                 "definition response id={request_id} server={server_name} has_target={}",
                 target.is_some()
             ));
-            let _ = tx.send(DefinitionResult { request_id, target });
+            let _ = tx.send_to_ui(DefinitionResult { request_id, target });
         });
     }
 
@@ -322,7 +323,7 @@ impl WorkerState {
             match self.pick_server(&path, |c| c.supports_declaration).await {
                 Ok(picked) => picked,
                 Err(NoServer::Unsupported) => {
-                    let _ = tx.send(DeclarationResult {
+                    let _ = tx.send_to_ui(DeclarationResult {
                         request_id,
                         target: None,
                         unsupported: true,
@@ -357,7 +358,7 @@ impl WorkerState {
                 "declaration response id={request_id} server={server_name} has_target={}",
                 target.is_some()
             ));
-            let _ = tx.send(DeclarationResult {
+            let _ = tx.send_to_ui(DeclarationResult {
                 request_id,
                 target,
                 unsupported: false,
@@ -379,7 +380,7 @@ impl WorkerState {
         {
             Ok(picked) => picked,
             Err(NoServer::Unsupported) => {
-                let _ = tx.send(TypeDefinitionResult {
+                let _ = tx.send_to_ui(TypeDefinitionResult {
                     request_id,
                     target: None,
                     unsupported: true,
@@ -414,7 +415,7 @@ impl WorkerState {
                 "type_definition response id={request_id} server={server_name} has_target={}",
                 target.is_some()
             ));
-            let _ = tx.send(TypeDefinitionResult {
+            let _ = tx.send_to_ui(TypeDefinitionResult {
                 request_id,
                 target,
                 unsupported: false,
@@ -434,7 +435,7 @@ impl WorkerState {
             match self.pick_server(&path, |c| c.supports_implementation).await {
                 Ok(picked) => picked,
                 Err(NoServer::Unsupported) => {
-                    let _ = tx.send(ImplementationResult {
+                    let _ = tx.send_to_ui(ImplementationResult {
                         request_id,
                         targets: Vec::new(),
                         unsupported: true,
@@ -469,7 +470,7 @@ impl WorkerState {
                 "implementation response id={request_id} server={server_name} count={}",
                 targets.len()
             ));
-            let _ = tx.send(ImplementationResult {
+            let _ = tx.send_to_ui(ImplementationResult {
                 request_id,
                 targets,
                 unsupported: false,
@@ -489,7 +490,7 @@ impl WorkerState {
             match self.pick_server(&path, |c| c.supports_references).await {
                 Ok(picked) => picked,
                 Err(NoServer::Unsupported) => {
-                    let _ = tx.send(ReferencesResult {
+                    let _ = tx.send_to_ui(ReferencesResult {
                         request_id,
                         targets: Vec::new(),
                         unsupported: true,
@@ -524,7 +525,7 @@ impl WorkerState {
                 "references response id={request_id} server={server_name} count={}",
                 targets.len()
             ));
-            let _ = tx.send(ReferencesResult {
+            let _ = tx.send_to_ui(ReferencesResult {
                 request_id,
                 targets,
                 unsupported: false,
@@ -555,7 +556,7 @@ impl WorkerState {
             match self.pick_server(&path, |c| c.supports_call_hierarchy).await {
                 Ok(picked) => picked,
                 Err(NoServer::Unsupported) => {
-                    let _ = tx.send(CallHierarchyResult {
+                    let _ = tx.send_to_ui(CallHierarchyResult {
                         request_id,
                         kind,
                         sites: Vec::new(),
@@ -575,7 +576,7 @@ impl WorkerState {
                 Ok(Some(mut items)) if !items.is_empty() => items.remove(0),
                 Ok(_) => {
                     drop(client);
-                    let _ = tx.send(CallHierarchyResult {
+                    let _ = tx.send_to_ui(CallHierarchyResult {
                         request_id,
                         kind,
                         sites: Vec::new(),
@@ -610,7 +611,7 @@ impl WorkerState {
                 }
             };
             drop(client);
-            let _ = tx.send(CallHierarchyResult {
+            let _ = tx.send_to_ui(CallHierarchyResult {
                 request_id,
                 kind,
                 sites,
@@ -655,7 +656,7 @@ impl WorkerState {
             unsupported,
         };
         let Some((server_name, client_arc)) = picked else {
-            let _ = tx.send(reply(Vec::new(), true));
+            let _ = tx.send_to_ui(reply(Vec::new(), true));
             return;
         };
         let Ok(uri) = Url::from_file_path(&path) else {
@@ -668,7 +669,7 @@ impl WorkerState {
                 Ok(Some(mut items)) if !items.is_empty() => items.remove(0),
                 Ok(_) => {
                     drop(client);
-                    let _ = tx.send(reply(Vec::new(), false));
+                    let _ = tx.send_to_ui(reply(Vec::new(), false));
                     return;
                 }
                 Err(e) => {
@@ -687,7 +688,7 @@ impl WorkerState {
                 }
             };
             drop(client);
-            let _ = tx.send(reply(sites, false));
+            let _ = tx.send_to_ui(reply(sites, false));
         });
     }
 }

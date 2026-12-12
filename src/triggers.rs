@@ -975,22 +975,11 @@ mod tests {
         TriggerSet::from_json(json)
     }
 
+    /// JSONC config parsing keeps valid rules alongside comments, trailing commas, and bad rows,
+    /// reports skipped-row/parse problems, and computes highlight/redaction/event flags.
     #[test]
-    fn redacted_ranges_follow_a_secret_across_a_wrap() {
-        let s = TriggerSet::default().with_builtin_redactions();
-        let rows = vec![
-            String::from("GH=ghp_abcdefghij"),
-            String::from("klmnopqrstuvwxyz0123456789 ok"),
-        ];
-        let ranges = redacted_row_ranges(&rows, &[true, false], &s);
-        assert_eq!(ranges[0], vec![(3, 14)]);
-        assert_eq!(ranges[1], vec![(0, 26)]);
-        assert!(redacted_row_ranges(&rows, &[false, false], &s)[0].is_empty());
-    }
-
-    #[test]
-    fn one_bad_row_or_a_trailing_comma_keeps_the_other_rules() {
-        let set = TriggerSet::from_json(
+    fn jsonc_config_parses_all_actions_and_skips_bad_rows() {
+        let partial = TriggerSet::from_json(
             r#"[
   // mine
   { "regex": "x-api-key: (\\S+)", "action": "redact" },
@@ -999,19 +988,13 @@ mod tests {
   { "regex": "(", "action": "highlight" },
 ]"#,
         );
-        assert_eq!(set.user_rules, 1);
+        assert_eq!(partial.user_rules, 1);
         assert_eq!(
-            set.problem.as_deref(),
+            partial.problem.as_deref(),
             Some("3 rows of triggers.json skipped")
         );
-        let broken = TriggerSet::from_json("[{");
-        assert_eq!(broken.user_rules, 0);
-        assert!(broken.problem.unwrap().contains("does not parse"));
-    }
 
-    #[test]
-    fn config_rows_parse_and_bad_rows_are_skipped() {
-        let s = set(r##"// comment survives
+        let mixed = set(r##"// comment survives
 [
   { "regex": "\\bERROR\\b", "action": "highlight", "fg": "#ffffff", "bg": "#c0392b" },
   { "regex": "((broken", "action": "highlight" },
@@ -1021,238 +1004,264 @@ mod tests {
   { "regex": "what", "action": "unknown-action" }
 ]"##);
         assert_eq!(
-            s.triggers.len(),
+            mixed.triggers.len(),
             3,
-            "bad regex, disabled and unknown-action rows must be skipped: {s:?}"
+            "bad regex, disabled and unknown-action rows must be skipped: {mixed:?}"
         );
-        assert!(s.has_highlights());
-        assert!(s.has_events());
-        assert_eq!(s.triggers[0].fg, Some((0xff, 0xff, 0xff)));
-        assert_eq!(s.triggers[0].bg, Some((0xc0, 0x39, 0x2b)));
+        assert!(mixed.has_highlights());
+        assert!(mixed.has_events());
+        assert!(!mixed.has_redactions());
+        assert_eq!(mixed.triggers[0].fg, Some((0xff, 0xff, 0xff)));
+        assert_eq!(mixed.triggers[0].bg, Some((0xc0, 0x39, 0x2b)));
+        assert_eq!(
+            mixed.problem.as_deref(),
+            Some("1 row of triggers.json skipped")
+        );
+
+        let redact = set(r##"[
+  { "regex": "secret=(\\S+)", "action": "redact", "copy": "masked" },
+  { "regex": "token=\\S+", "action": "redact" }
+]"##);
+        assert_eq!(redact.triggers.len(), 2);
+        assert!(redact.has_highlights(), "redact rides the paint pass");
+        assert!(redact.has_redactions());
+        assert!(
+            !redact.has_events(),
+            "redact never wakes the reader-thread scanner"
+        );
+        assert!(redact.triggers[0].copy_masked);
+        assert!(!redact.triggers[1].copy_masked);
+
+        let broken = TriggerSet::from_json("[{");
+        assert_eq!(broken.user_rules, 0);
+        assert!(broken.problem.unwrap().contains("does not parse"));
         assert!(set("total garbage").is_empty());
         assert!(set("").is_empty());
     }
 
+    /// Highlight and redact spans use char indices over UTF-8, honour group-1 vs full-match and
+    /// copy-masked filtering, and follow secrets across soft-wrapped rows.
     #[test]
-    fn redact_rows_parse_with_their_copy_mode() {
-        let s = set(r##"[
-  { "regex": "secret=(\\S+)", "action": "redact", "copy": "masked" },
-  { "regex": "token=\\S+", "action": "redact" }
+    fn highlight_and_redact_spans_respect_char_indices_groups_copy_mode_and_wraps() {
+        let hl = set(r##"[
+  { "regex": "ERROR", "action": "highlight", "bg": "#c0392b" },
+  { "regex": "ok", "action": "highlight", "fg": "#00ff00" }
 ]"##);
-        assert_eq!(s.triggers.len(), 2);
-        assert!(s.has_highlights(), "redact rides the paint pass");
-        assert!(s.has_redactions());
-        assert!(
-            !s.has_events(),
-            "redact never wakes the reader-thread scanner"
-        );
-        assert!(s.triggers[0].copy_masked);
-        assert!(!s.triggers[1].copy_masked);
-    }
+        let hl_spans = highlight_spans("naïve ERROR then ok", &hl);
+        assert_eq!(hl_spans.len(), 2, "{hl_spans:?}");
+        assert_eq!((hl_spans[0].start, hl_spans[0].len), (6, 5));
+        assert_eq!(hl_spans[0].bg, Some((0xc0, 0x39, 0x2b)));
+        assert_eq!(hl_spans[0].fg, None);
+        assert_eq!((hl_spans[1].start, hl_spans[1].len), (17, 2));
 
-    #[test]
-    fn redact_spans_mask_group_one_when_present_else_the_whole_match() {
-        let s = set(r##"[
+        let rd = set(r##"[
   { "regex": "secret=(\\S+)", "action": "redact", "copy": "masked" },
   { "regex": "token=\\S+", "action": "redact" }
 ]"##);
-        let spans = redact_spans("naïve secret=abc token=xyz", &s);
-        // "naïve secret=" is 13 chars: the group starts after the '='.
+        // "naïve secret=" is 13 chars: group 1 starts after '='.
         assert_eq!(
-            spans,
+            redact_spans("naïve secret=abc token=xyz", &rd),
             vec![
                 RedactSpan {
                     start: 13,
                     len: 3,
-                    copy_masked: true
+                    copy_masked: true,
                 },
                 RedactSpan {
                     start: 17,
                     len: 9,
-                    copy_masked: false
+                    copy_masked: false,
                 },
             ]
         );
         assert_eq!(
-            mask_text("naïve secret=abc token=xyz", &s, false),
+            mask_text("naïve secret=abc token=xyz", &rd, false),
             "naïve secret=••• •••••••••",
-            "the dump masks every rule, width preserved"
+            "dump masks every rule, width preserved"
         );
         assert_eq!(
-            mask_text("naïve secret=abc token=xyz", &s, true),
+            mask_text("naïve secret=abc token=xyz", &rd, true),
             "naïve secret=••• token=xyz",
-            "a copy masks only rules marked copy=masked"
+            "copy masks only rules marked copy=masked"
         );
         assert_eq!(
-            mask_text("line one\nsecret=q\n", &s, false),
+            mask_text("line one\nsecret=q\n", &rd, false),
             "line one\nsecret=•\n",
-            "masking is per line and keeps the newlines"
+            "masking is per line and keeps newlines"
         );
+
+        let builtin = TriggerSet::default().with_builtin_redactions();
+        let rows = [
+            String::from("GH=ghp_abcdefghij"),
+            String::from("klmnopqrstuvwxyz0123456789 ok"),
+        ];
+        let ranges = redacted_row_ranges(&rows, &[true, false], &builtin);
+        assert_eq!(ranges[0], vec![(3, 14)]);
+        assert_eq!(ranges[1], vec![(0, 26)]);
+        assert!(redacted_row_ranges(&rows, &[false, false], &builtin)[0].is_empty());
     }
 
-    /// A redact rule paints; it must never become a status-bar hit, or the
-    /// bar would print the secret the pane just masked.
+    /// #360 / #921: built-in redaction masks AWS, OpenAI/Anthropic/OpenRouter, GitHub, Slack,
+    /// GitLab, Stripe, Google, JWT, Bearer, and URL password credentials while leaving prose
+    /// untouched and deduplicating overlapping rules.
     #[test]
-    fn redact_rules_never_fire_as_hits() {
-        let s = TriggerSet::default().with_builtin_redactions();
-        let mut sc = TriggerScanner::new();
-        let mut out = Vec::new();
-        sc.scan(b"key AKIAIOSFODNN7EXAMPLE end\n", &s, &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        let user = set(r##"[{ "regex": "hunter2", "action": "redact" }]"##);
-        sc.scan(b"pw hunter2\n", &user, &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        assert!(!s.has_events(), "nothing here wakes the scanner");
-    }
-
-    #[test]
-    fn builtin_rules_mask_the_usual_key_shapes_and_leave_prose_alone() {
-        let s = TriggerSet::default().with_builtin_redactions();
-        let masked = |line: &str| mask_text(line, &s, false);
-        assert_eq!(
-            masked("export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"),
-            "export AWS_ACCESS_KEY_ID=••••••••••••••••••••"
-        );
-        let key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123";
-        assert_eq!(
-            masked(&format!("OPENAI_API_KEY={key}")),
-            format!("OPENAI_API_KEY={}", "•".repeat(key.len()))
-        );
-        assert_eq!(
-            masked("token: ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
-            "token: ••••••••••••••••••••••••••••••••••••••••"
-        );
-        assert_eq!(
-            masked("xoxb-123456789012-abcdefGHIJ"),
-            "••••••••••••••••••••••••••••"
-        );
-        assert_eq!(
-            masked("ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"),
-            "•".repeat(40),
-            "a real token can be digit-free; the prefix is the anchor"
-        );
-        assert_eq!(masked("xoxb-abcdefghijklmnopqrstuvwx"), "•".repeat(29));
-        assert_eq!(
-            masked("sk-proj-abcdefghijklmnopqrstuvwxyzABCDEFGH"),
-            "•".repeat(42),
-            "one labelled segment is a key shape"
-        );
-        let ant = "sk-ant-api03-AbCdEf1234567890AbCdEf1234567890";
-        assert_eq!(masked(ant), "•".repeat(ant.len()), "two labels: Anthropic");
-        let or = "sk-or-v1-abcdef1234567890abcdef1234567890";
-        assert_eq!(masked(or), "•".repeat(or.len()), "two labels: OpenRouter");
-        let plain_body = "sk-abcdefghijklmnopqrstuvwxyzabcdefgH1";
-        assert_eq!(
-            masked(plain_body),
-            "•".repeat(plain_body.len()),
-            "no label, mixed body"
-        );
-        let lowercase_body = "sk-ant-api03-abcdefghijklmnopqrstuvwxyzabcdef";
-        assert_eq!(
-            masked(lowercase_body),
-            "•".repeat(lowercase_body.len()),
-            "a labelled key masks whatever its body looks like"
-        );
-        let labelled_word = "sk-learn-preprocessingtransformerspipeline";
-        assert_eq!(
-            masked(labelled_word),
-            "•".repeat(labelled_word.len()),
-            "a labelled lowercase token masks too: a click reveals it, a missed key never comes back"
-        );
-        assert_eq!(
-            masked(r#"{"Authorization": "Bearer tok_abcdef1234567890"}"#),
-            r#"{"Authorization": "Bearer ••••••••••••••••••••"}"#,
-            "the JSON header form"
-        );
-        assert_eq!(
-            masked("Authorization: Bearer abcdef0123456789ABCDEF, X-Other: 1"),
-            "Authorization: Bearer ••••••••••••••••••••••, X-Other: 1",
-            "a trailing comma stays outside"
-        );
-        assert_eq!(
-            masked("curl -H 'Authorization: Bearer abcdef0123456789ABCDEF' https://x"),
-            "curl -H 'Authorization: Bearer ••••••••••••••••••••••' https://x",
-            "the closing quote stays outside the mask"
-        );
-        assert_eq!(
-            masked("Authorization: Bearer abcdef0123456789ABCDEF"),
-            "Authorization: Bearer ••••••••••••••••••••••",
-            "a bearer header keeps its words, the token goes"
-        );
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
-        assert_eq!(masked(jwt), "•".repeat(jwt.chars().count()));
-        for prose in [
-            "cargo build --release",
-            "Bearer of bad news",
-            "Bearer responsibilities matter",
-            "run task sk-something-like-this-long",
-            "sk-preprocessingtransformerspipeline",
-            "the skeleton key",
-            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-        ] {
-            assert_eq!(masked(prose), prose, "prose must not be masked");
-        }
-        // The user's own rules come after the built-ins and still apply.
-        let both =
-            set(r##"[{ "regex": "hunter2", "action": "redact" }]"##).with_builtin_redactions();
-        assert_eq!(mask_text("pw hunter2", &both, false), "pw •••••••");
-    }
-
-    /// #921: the AWS secret access key is the credential (the `AKIA…` id
-    /// only names it), so it is masked wherever a variable, config key,
-    /// JSON field or `aws configure` prompt names it; GitLab, Stripe and
-    /// Google keys and URL passwords are masked by their own shapes.
-    #[test]
-    fn builtin_rules_mask_aws_secrets_and_other_credential_shapes() {
+    fn builtin_rules_mask_secrets_and_leave_prose_alone() {
         let s = TriggerSet::default().with_builtin_redactions();
         let masked = |line: &str| mask_text(line, &s, false);
         let dots = |v: &str| "•".repeat(v.chars().count());
-        // Samples are split so a secret scanner never takes them for keys.
+
+        // Samples are split where needed so secret scanners never take them for real keys.
         let secret = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYEXAMPLEKEY");
         let token = format!("IQoJb3JpZ2luX2Vj{}", "AbC0/+".repeat(20));
-        for (before, value, after) in [
-            ("aws_secret_access_key = ", secret, ""),
-            ("export AWS_SECRET_ACCESS_KEY=", secret, ""),
-            ("AWS_SECRET_ACCESS_KEY='", secret, "'"),
-            ("{'aws_secret_access_key': '", secret, "'}"),
-            ("        \"SecretAccessKey\": \"", secret, "\","),
-            ("AWS Secret Access Key [None]: ", secret, ""),
-            ("aws_session_token = ", &token, ""),
-            ("export AWS_SESSION_TOKEN=", &token, ""),
-            ("        \"SessionToken\": \"", &token, "\""),
+        let glpat = format!("glpat-{}", "abcdefghijklmnopqrst");
+        let glrt = format!("glrt-{}", "t1_AbCdEfGhIjKlMnOpQrSt");
+        let stripe_live = format!("sk_{}_51H{}", "live", "abcdefGHIJKLmnop1234");
+        let stripe_test = format!("rk_{}_{}", "test", "abcdefGHIJKLmnop1234");
+        let gapi = format!("AIza{}", "SyA-1234567890abcdefghijklmnopqrstu");
+
+        for (before, value, after, label) in [
+            (
+                "export AWS_ACCESS_KEY_ID=",
+                "AKIAIOSFODNN7EXAMPLE",
+                "",
+                "AWS key id",
+            ),
+            (
+                "OPENAI_API_KEY=",
+                "sk-proj-abcdefghijklmnopqrstuvwxyz0123",
+                "",
+                "OpenAI sk-proj",
+            ),
+            (
+                "token: ",
+                "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "",
+                "GitHub ghp",
+            ),
+            (
+                "",
+                "ghp_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ",
+                "",
+                "digit-free ghp",
+            ),
+            ("", "xoxb-123456789012-abcdefGHIJ", "", "Slack xoxb"),
+            ("", "xoxb-abcdefghijklmnopqrstuvwx", "", "digit-free xoxb"),
+            (
+                "",
+                "sk-proj-abcdefghijklmnopqrstuvwxyzABCDEFGH",
+                "",
+                "one-label sk",
+            ),
+            (
+                "",
+                "sk-ant-api03-AbCdEf1234567890AbCdEf1234567890",
+                "",
+                "Anthropic two-label",
+            ),
+            (
+                "",
+                "sk-or-v1-abcdef1234567890abcdef1234567890",
+                "",
+                "OpenRouter two-label",
+            ),
+            (
+                "",
+                "sk-abcdefghijklmnopqrstuvwxyzabcdefgH1",
+                "",
+                "unlabelled mixed sk",
+            ),
+            (
+                "",
+                "sk-ant-api03-abcdefghijklmnopqrstuvwxyzabcdef",
+                "",
+                "labelled lowercase sk",
+            ),
+            (
+                "",
+                "sk-learn-preprocessingtransformerspipeline",
+                "",
+                "labelled lowercase word",
+            ),
+            (
+                r#"{"Authorization": "Bearer "#,
+                "tok_abcdef1234567890",
+                r#""}"#,
+                "JSON bearer",
+            ),
+            (
+                "Authorization: Bearer ",
+                "abcdef0123456789ABCDEF",
+                ", X-Other: 1",
+                "bearer comma",
+            ),
+            (
+                "curl -H 'Authorization: Bearer ",
+                "abcdef0123456789ABCDEF",
+                "' https://x",
+                "bearer quote",
+            ),
+            (
+                "Authorization: Bearer ",
+                "abcdef0123456789ABCDEF",
+                "",
+                "bearer header",
+            ),
+            (
+                "",
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "",
+                "JWT",
+            ),
+            ("aws_secret_access_key = ", secret, "", "AWS ini"),
+            ("export AWS_SECRET_ACCESS_KEY=", secret, "", "AWS export"),
+            ("AWS_SECRET_ACCESS_KEY='", secret, "'", "AWS single-quoted"),
+            ("{'aws_secret_access_key': '", secret, "'}", "AWS dict"),
+            ("        \"SecretAccessKey\": \"", secret, "\",", "AWS JSON"),
+            (
+                "AWS Secret Access Key [None]: ",
+                secret,
+                "",
+                "aws configure prompt",
+            ),
+            ("aws_session_token = ", &token, "", "AWS session ini"),
+            (
+                "export AWS_SESSION_TOKEN=",
+                &token,
+                "",
+                "AWS session export",
+            ),
+            (
+                "        \"SessionToken\": \"",
+                &token,
+                "\"",
+                "AWS session JSON",
+            ),
+            ("key ", &glpat, " end", "GitLab glpat"),
+            ("key ", &glrt, " end", "GitLab glrt"),
+            ("key ", &stripe_live, " end", "Stripe sk_live"),
+            ("key ", &stripe_test, " end", "Stripe rk_test"),
+            ("key ", &gapi, " end", "Google AIza"),
+            (
+                "DATABASE_URL=postgres://admin:",
+                "hunter2secret",
+                "@db.example.com:5432/app",
+                "URL password",
+            ),
+            ("redis://:", "s3cret", "@cache:6379", "URL empty user"),
+            (
+                "https://user:",
+                "pa@ss",
+                "@host/x?to=a@b",
+                "URL raw @ in password",
+            ),
         ] {
             assert_eq!(
                 masked(&format!("{before}{value}{after}")),
                 format!("{before}{}{after}", dots(value)),
-                "only the value goes, the name stays readable"
+                "{label}"
             );
         }
-        for key in [
-            format!("glpat-{}", "abcdefghijklmnopqrst"),
-            format!("glrt-{}", "t1_AbCdEfGhIjKlMnOpQrSt"),
-            format!("sk_{}_51H{}", "live", "abcdefGHIJKLmnop1234"),
-            format!("rk_{}_{}", "test", "abcdefGHIJKLmnop1234"),
-            format!("AIza{}", "SyA-1234567890abcdefghijklmnopqrstu"),
-        ] {
-            assert_eq!(
-                masked(&format!("key {key} end")),
-                format!("key {} end", dots(&key))
-            );
-        }
-        assert_eq!(
-            masked("DATABASE_URL=postgres://admin:hunter2secret@db.example.com:5432/app"),
-            "DATABASE_URL=postgres://admin:•••••••••••••@db.example.com:5432/app",
-            "only the password goes; user and host stay readable"
-        );
-        assert_eq!(
-            masked("redis://:s3cret@cache:6379"),
-            "redis://:••••••@cache:6379"
-        );
-        assert_eq!(
-            masked("https://user:pa@ss@host/x?to=a@b"),
-            "https://user:•••••@host/x?to=a@b",
-            "a raw @ in the password is masked through the last @ before the path"
-        );
+
         let clone_url = format!(
             "origin https://oauth2:glpat-{}@gitlab.com/x.git",
             "a".repeat(20)
@@ -1262,7 +1271,15 @@ mod tests {
             1,
             "a token that is also a URL password is one secret on the status chip"
         );
+
         for prose in [
+            "cargo build --release",
+            "Bearer of bad news",
+            "Bearer responsibilities matter",
+            "run task sk-something-like-this-long",
+            "sk-preprocessingtransformerspipeline",
+            "the skeleton key",
+            "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "AWS_SECRET_ACCESS_KEY=test",
             "aws_secret_access_key = ${AWS_SECRET}",
             "AWS_SESSION_TOKEN=short",
@@ -1272,35 +1289,31 @@ mod tests {
             "sk_live_short",
             "glpat-short",
         ] {
-            assert_eq!(masked(prose), prose, "not a credential");
+            assert_eq!(masked(prose), prose, "prose must not be masked: {prose}");
         }
+
+        // User redact rules apply alongside the built-ins.
+        let both =
+            set(r##"[{ "regex": "hunter2", "action": "redact" }]"##).with_builtin_redactions();
+        assert_eq!(mask_text("pw hunter2", &both, false), "pw •••••••");
     }
 
+    /// #1450: `TriggerScanner` strips CSI/OSC escapes, handles `\r` rewrites and (chunk-split)
+    /// CRLF, interpolates notify/bell/capture hits with byte end offsets, drops runaway lines
+    /// past `LINE_CAP`, and never fires redact rules.
     #[test]
-    fn highlight_spans_are_char_indexed_per_trigger_colours() {
-        let s = set(r##"[
-  { "regex": "ERROR", "action": "highlight", "bg": "#c0392b" },
-  { "regex": "ok", "action": "highlight", "fg": "#00ff00" }
-]"##);
-        let spans = highlight_spans("naïve ERROR then ok", &s);
-        assert_eq!(spans.len(), 2, "{spans:?}");
-        let err = &spans[0];
-        // "naïve " is 6 chars (7 bytes) — spans must be char-indexed.
-        assert_eq!((err.start, err.len), (6, 5));
-        assert_eq!(err.bg, Some((0xc0, 0x39, 0x2b)));
-        assert_eq!(err.fg, None);
-        assert_eq!((spans[1].start, spans[1].len), (17, 2));
-    }
-
-    #[test]
-    fn scanner_fires_on_completed_lines_with_interpolation() {
+    fn scanner_fires_notify_bell_and_capture_with_line_framing_and_cap() {
         let s = set(r##"[
   { "regex": "BUILD (\\w+)", "action": "notify", "message": "build: \\1" },
-  { "regex": "beep", "action": "bell" }
+  { "regex": "deploy (ok|failed)", "action": "notify" },
+  { "regex": "beep", "action": "bell" },
+  { "regex": "error\\[(\\w+)\\]", "action": "capture", "message": "rustc \\1" }
 ]"##);
+        assert!(s.has_events());
         let mut sc = TriggerScanner::new();
         let mut out = Vec::new();
-        // Escape sequences are stripped; the line only fires on \n.
+
+        // CSI stripped; fires only on \n with capture interpolation.
         sc.scan(b"\x1b[32mBUILD \x1b[1mFAILED\x1b[0m", &s, &mut out);
         assert!(out.is_empty(), "no newline yet: {out:?}");
         sc.scan(b"\n", &s, &mut out);
@@ -1315,26 +1328,60 @@ mod tests {
             }]
         );
         out.clear();
-        // \r rewrites the line: the overwritten progress text never fires.
+
+        // Notify without a template reports the whole match.
+        sc.scan(b"deploy failed\n", &s, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].message, "deploy failed");
+        out.clear();
+
+        // \r rewrites the line; OSC bodies are swallowed even across chunks.
         sc.scan(b"beep 10%\rdone 100%\n", &s, &mut out);
         assert!(out.is_empty(), "text before \\r must not fire: {out:?}");
-        // OSC bodies are swallowed even when split across chunks.
         sc.scan(b"\x1b]0;beep title", &s, &mut out);
         sc.scan(b"\x07real beep\n", &s, &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].action, TriggerAction::Bell);
         assert_eq!(out[0].message, "beep");
         out.clear();
-        // A PTY's plain CRLF line ending completes the line — the CR just
-        // before the LF must NOT count as a rewrite (regression: every real
-        // shell line ends \r\n, so triggers never fired at all). Also holds
-        // when the CR is the last byte of a chunk.
+
+        // Plain CRLF and chunk-split CRLF complete the line rather than rewriting it.
         sc.scan(b"beep one\r\n", &s, &mut out);
         assert_eq!(out.len(), 1, "CRLF must complete the line: {out:?}");
         out.clear();
         sc.scan(b"beep two\r", &s, &mut out);
         sc.scan(b"\n", &s, &mut out);
         assert_eq!(out.len(), 1, "chunk-split CRLF must complete: {out:?}");
+        out.clear();
+
+        // Capture reports the full line and byte offset just past its newline (#1450).
+        sc.scan(b"error[E0308]: mismatched types\r\n", &s, &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].action, TriggerAction::Capture);
+        assert_eq!(out[0].message, "rustc E0308");
+        assert_eq!(out[0].line, "error[E0308]: mismatched types");
+        out.clear();
+        sc.scan(b"ok\r\nerror[E1]: x\r\nmore\n", &s, &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].end, "ok\r\nerror[E1]: x\r\n".len());
+        out.clear();
+
+        // Bytes past LINE_CAP are dropped.
+        let long = vec![b'x'; LINE_CAP + 512];
+        sc.scan(&long, &s, &mut out);
+        sc.scan(b"beep\n", &s, &mut out);
+        assert!(
+            out.is_empty(),
+            "bytes past LINE_CAP must not match: {out:?}"
+        );
+
+        // Redact rules (built-in and user) paint only and never fire as status-bar hits.
+        let builtin = TriggerSet::default().with_builtin_redactions();
+        assert!(!builtin.has_events());
+        sc.scan(b"key AKIAIOSFODNN7EXAMPLE end\n", &builtin, &mut out);
+        let user_redact = set(r##"[{ "regex": "hunter2", "action": "redact" }]"##);
+        sc.scan(b"pw hunter2\n", &user_redact, &mut out);
+        assert!(out.is_empty(), "redact rules must never fire: {out:?}");
     }
 
     /// The scanner tracks alt-screen entry/exit POSITIONALLY through the
@@ -1470,41 +1517,30 @@ mod tests {
         assert_eq!(out[0].line, "PRIMARY OK");
     }
 
-    /// CAN/SUB cancel an incomplete CSI and an ESC inside one starts a new
-    /// escape (VT100 semantics): retaining them as CSI parameters made the
-    /// malformed CSI swallow the following `ESC [?1049h`, so alt-screen
-    /// entry went unseen and full-screen content fired triggers.
+    /// VT100/ECMA-48 aborts (CAN/SUB/ESC in CSI, CAN/SUB in OSC/DCS/APC/PM/SOS) release the
+    /// scanner so following primary text and alt-screen entries are never swallowed.
     #[test]
-    fn a_cancelled_csi_does_not_swallow_the_alt_screen_entry() {
-        let s = set(r##"[ { "regex": "SECRET", "action": "notify" } ]"##);
-        let mut sc = TriggerScanner::new();
-        let mut out = Vec::new();
-        // CAN aborts the dangling CSI; the alt entry after it must count.
-        sc.scan(b"\x1b[\x18\x1b[?1049hSECRET\n\x1b[?1049l", &s, &mut out);
-        assert!(
-            out.is_empty(),
-            "CAN-cancelled CSI ate the alt entry: {out:?}"
-        );
-        // SUB likewise.
-        sc.scan(b"\x1b[12\x1a\x1b[?1049hSECRET\n\x1b[?1049l", &s, &mut out);
-        assert!(
-            out.is_empty(),
-            "SUB-cancelled CSI ate the alt entry: {out:?}"
-        );
-        // An ESC inside an incomplete CSI begins a NEW escape sequence.
-        sc.scan(b"\x1b[12\x1b[?1049hSECRET\n\x1b[?1049l", &s, &mut out);
-        assert!(out.is_empty(), "ESC-in-CSI ate the alt entry: {out:?}");
-    }
-
-    /// CAN/SUB abort control strings too (ECMA-48): an unterminated OSC /
-    /// DCS / APC / PM / SOS cancelled by CAN or SUB used to keep the
-    /// scanner in its string state, swallowing ordinary output and the
-    /// alt-screen boundary until some unrelated BEL/ST arrived.
-    #[test]
-    fn can_and_sub_cancel_an_unterminated_control_string() {
+    fn cancelled_csi_and_control_strings_preserve_alt_screen_tracking() {
         let s = set(
             r##"[ { "regex": "PRIMARY OK", "action": "notify" }, { "regex": "SECRET", "action": "notify" } ]"##,
         );
+        let mut sc = TriggerScanner::new();
+        let mut out = Vec::new();
+        for (label, seq) in [
+            (
+                "CAN-cancelled CSI",
+                b"\x1b[\x18\x1b[?1049hSECRET\n\x1b[?1049l".as_slice(),
+            ),
+            (
+                "SUB-cancelled CSI",
+                b"\x1b[12\x1a\x1b[?1049hSECRET\n\x1b[?1049l",
+            ),
+            ("ESC-in-CSI", b"\x1b[12\x1b[?1049hSECRET\n\x1b[?1049l"),
+        ] {
+            sc.scan(seq, &s, &mut out);
+            assert!(out.is_empty(), "{label} ate the alt entry: {out:?}");
+        }
+
         for intro in [b"\x1b]".as_slice(), b"\x1bP", b"\x1b_", b"\x1b^", b"\x1bX"] {
             for cancel in [0x18u8, 0x1a] {
                 let mut sc = TriggerScanner::new();
@@ -1518,8 +1554,7 @@ mod tests {
                 assert_eq!(
                     out.len(),
                     1,
-                    "intro {intro:?} cancel {cancel:#x}: the cancelled string must \
-                     release the scanner: {out:?}"
+                    "intro {intro:?} cancel {cancel:#x}: cancelled string must release scanner: {out:?}"
                 );
                 assert_eq!(
                     out[0].line, "PRIMARY OK",
@@ -1527,53 +1562,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn scanner_caps_runaway_lines() {
-        let s = set(r#"[ { "regex": "needle", "action": "notify" } ]"#);
-        let mut sc = TriggerScanner::new();
-        let mut out = Vec::new();
-        let long = vec![b'x'; LINE_CAP + 512];
-        sc.scan(&long, &s, &mut out);
-        sc.scan(b"needle\n", &s, &mut out);
-        assert!(
-            out.is_empty(),
-            "bytes past the cap are dropped, the needle never enters the buffer: {out:?}"
-        );
-    }
-
-    #[test]
-    fn capture_action_parses_and_scanner_reports_the_full_line() {
-        let s = set(
-            r#"[ { "regex": "error\\[(\\w+)\\]", "action": "capture", "message": "rustc \\1" } ]"#,
-        );
-        assert!(s.has_events(), "capture is an event action");
-        let mut sc = TriggerScanner::new();
-        let mut out = Vec::new();
-        sc.scan(b"error[E0308]: mismatched types\r\n", &s, &mut out);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].action, TriggerAction::Capture);
-        assert_eq!(out[0].message, "rustc E0308");
-        assert_eq!(
-            out[0].line, "error[E0308]: mismatched types",
-            "a capture hit carries the whole matched line for the panel"
-        );
-        // Where the line ended in the scanned bytes, for the pane's reader
-        // to stop its parser at (#1450): just past the newline.
-        out.clear();
-        sc.scan(b"ok\r\nerror[E1]: x\r\nmore\n", &s, &mut out);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].end, "ok\r\nerror[E1]: x\r\n".len());
-    }
-
-    #[test]
-    fn notify_without_a_template_reports_the_whole_match() {
-        let s = set(r#"[ { "regex": "deploy (ok|failed)", "action": "notify" } ]"#);
-        let mut sc = TriggerScanner::new();
-        let mut out = Vec::new();
-        sc.scan(b"deploy failed\n", &s, &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].message, "deploy failed");
     }
 }

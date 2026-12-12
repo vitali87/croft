@@ -1,0 +1,1 @@
+- Inline git blame now refreshes automatically after edits (via debounced `git blame --contents -`) and immediately on save or external reload, so adding or deleting lines no longer blanks blame for the rest of the file (#1079).

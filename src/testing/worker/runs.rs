@@ -2,6 +2,7 @@
 //! runner's arguments.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 pub(super) fn run_all(root: &Path, tx: &EpochTx) {
     // `None` (no enabled runner claims the root) must never fall through to
@@ -106,7 +107,7 @@ pub(super) fn run_one_case_seen(root: &Path, tx: &EpochTx, runner: Runner, name:
                 if let TestResponse::Case(case) = &resp {
                     seen |= case.name == name;
                 }
-                let _ = tx.tx.send((epoch, resp));
+                let _ = tx.tx.send_to_ui((epoch, resp));
             }
             seen
         });

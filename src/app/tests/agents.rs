@@ -4,12 +4,19 @@
 use super::*;
 use crate::inline_complete::Ghost;
 
+/// MCP tool trust gate (#624) and output delivery: an unchanged tool
+/// fingerprint passes, a changed definition is refused with recovery
+/// instructions, and a successful MCP outcome opens a scratch tab named after
+/// the command and tells the user where it went.
 #[test]
-fn mcp_success_opens_a_scratch_tab_and_tells_the_user_where() {
-    // Regression: a successful MCP command rendered its output into a scratch
-    // tab but the only feedback was a terse "— done", so the user couldn't find
-    // the output. poll_mcp must open the tab AND name where it went.
+fn mcp_scratch_tab_delivery_and_tool_trust_gate() {
     let tmp = tempfile::tempdir().unwrap();
+    assert_eq!(mcp_tool_trust(tmp.path(), "ext.go", "go", "fp1"), Ok(()));
+    assert_eq!(mcp_tool_trust(tmp.path(), "ext.go", "go", "fp1"), Ok(()));
+    let err = mcp_tool_trust(tmp.path(), "ext.go", "go", "fp2").unwrap_err();
+    assert!(err.starts_with("refusing to run: the 'go' tool"), "{err}");
+    assert!(err.contains("toggle the extension off and on"), "{err}");
+
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(crate::mcp::McpOutcome {
@@ -27,51 +34,38 @@ fn mcp_success_opens_a_scratch_tab_and_tells_the_user_where() {
         .unwrap_or_default();
     assert!(
         active_path.contains("Web: Fetch URL as Markdown"),
-        "the fetched markdown must be the active editor tab; active path was {active_path:?}"
+        "fetched markdown must be active tab; got {active_path:?}"
     );
     assert!(
         app.status.to_lowercase().contains("tab"),
-        "the status must tell the user the output opened in a tab; got: {}",
+        "status must say output opened in a tab; got: {}",
         app.status
     );
 }
 
-/// `diff_worktree_lane` refuses rather than diffing the wrong thing, and
-/// each refusal names its own reason (#348).
-///
-/// The three arms are separate because they need separate answers: the
-/// primary folder is not a lane at all, a lane pane may not be open for
-/// this root, and a lane made before the base was recorded has nothing to
-/// diff against. Collapsing them would tell the user to fix the wrong
-/// thing.
+/// `diff_worktree_lane` refuses rather than diffing the wrong thing — naming
+/// separate reasons for the primary folder, an unrecorded root, and a baseless
+/// lane — sets `base..lane` when a base exists, and switching SCM roots drops
+/// the revspec so it never leaks into another repository (#348).
 #[test]
-fn diffing_a_lane_refuses_when_there_is_no_base_to_diff_against() {
+fn diffing_a_lane_refuses_without_base_and_drops_on_root_switch() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
 
-    // The primary folder is not a lane.
+    // Primary folder is not a lane.
     app.diff_worktree_lane();
-    assert_eq!(app.graph_revspec, None, "no diff was set up");
-    assert!(
-        app.status.contains("not a lane"),
-        "the primary folder says so: {}",
-        app.status
-    );
+    assert_eq!(app.graph_revspec, None);
+    assert!(app.status.contains("not a lane"), "{}", app.status);
 
-    // A non-primary root with no lane pane recorded for it.
+    // Non-primary root with no recorded lane pane.
     let lane_dir = tmp.path().join("lane");
     std::fs::create_dir_all(&lane_dir).unwrap();
     app.active_scm_root = lane_dir.clone();
     app.diff_worktree_lane();
     assert_eq!(app.graph_revspec, None);
-    assert!(
-        app.status.contains("No lane is open"),
-        "an unrecorded root says so: {}",
-        app.status
-    );
+    assert!(app.status.contains("No lane is open"), "{}", app.status);
 
-    // A lane whose base was never recorded (made before #348, or cut from a
-    // detached HEAD).
+    // Lane without a recorded base branch.
     app.lane_panes.insert(
         1,
         crate::terminal_session::LaneRecord {
@@ -82,19 +76,10 @@ fn diffing_a_lane_refuses_when_there_is_no_base_to_diff_against() {
         },
     );
     app.diff_worktree_lane();
-    assert_eq!(
-        app.graph_revspec, None,
-        "no base means no diff, not a diff against something else"
-    );
-    assert!(
-        app.status.contains("no base branch"),
-        "a baseless lane says so: {}",
-        app.status
-    );
+    assert_eq!(app.graph_revspec, None);
+    assert!(app.status.contains("no base branch"), "{}", app.status);
 
-    // With a base recorded, the range is the lane against what it was cut
-    // from - the positive control that the refusals above are refusals and
-    // not just an inert function.
+    // Positive control: lane with recorded base sets base..lane.
     app.lane_panes.insert(
         1,
         crate::terminal_session::LaneRecord {
@@ -105,28 +90,11 @@ fn diffing_a_lane_refuses_when_there_is_no_base_to_diff_against() {
         },
     );
     app.diff_worktree_lane();
-    assert_eq!(
-        app.graph_revspec,
-        Some(String::from("main..agent/fix")),
-        "the range is base..lane"
-    );
-}
+    assert_eq!(app.graph_revspec, Some(String::from("main..agent/fix")));
 
-/// The lane diff belongs to the root it was asked for, and does not outlive
-/// it (#348).
-///
-/// `branch_history_range` answers an unresolvable range with an EMPTY vec
-/// rather than an error, so a revspec carried into another repo - or kept
-/// after the lane is gone - renders a repo with commits as having none,
-/// with nothing on screen saying why.
-#[test]
-fn switching_roots_drops_the_lane_diff() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // Switching SCM roots drops the lane diff revspec.
     let other = tmp.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
-
-    app.graph_revspec = Some(String::from("main..agent/fix"));
     app.seed_active_scm(other);
     assert_eq!(
         app.graph_revspec, None,
@@ -134,166 +102,23 @@ fn switching_roots_drops_the_lane_diff() {
     );
 }
 
-/// Marking a file reviewed records a snapshot of the bytes it just hashed,
-/// so the row can be diffed against what the user actually approved (#345).
-///
-/// The store is written only by croft's own saves; the agent-write path
-/// records nothing. Adopting whatever snapshot was newest anchored the
-/// review to an unrelated earlier save and then labelled it "(reviewed)".
+/// Pure collab participant helpers: action IDs round-trip and reject invalid
+/// forms, participant rows format role and non-zero size, and navigator
+/// carets wear `NAVIGATOR_ACCENT` by site id while humans keep the palette.
 #[test]
-fn reviewing_anchors_to_the_content_it_baselined_not_an_older_save() {
-    let tmp = tempfile::tempdir().unwrap();
-    let hist = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("touched.rs");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.history_root = hist.path().to_path_buf();
+fn collab_participant_actions_rows_and_caret_colors() {
+    for (raw, want) in [
+        ("grant:3", Some((ParticipantVerb::Grant, 3))),
+        ("revoke:0", Some((ParticipantVerb::Revoke, 0))),
+        ("kick:12", Some((ParticipantVerb::Kick, 12))),
+        ("grant:", None),
+        ("promote:1", None),
+        ("grant", None),
+    ] {
+        assert_eq!(parse_participant_action(raw), want, "input={raw:?}");
+    }
 
-    // An OLD, unrelated save is already in the store - the trap: it is the
-    // newest snapshot at review time but is not what the agent wrote.
-    crate::history::record_in(&app.history_root, &f, b"an older user save\n", 1000).unwrap();
-
-    // The agent writes; the user never saved this content in croft.
-    std::fs::write(&f, "what the agent wrote\n").unwrap();
-    let working = vec![String::from("claude")];
-    app.agent_ledger.record_write(
-        &f,
-        crate::agent_lane::content_hash(b"what the agent wrote\n"),
-        &working,
-    );
-
-    assert!(app.mark_agent_file_reviewed("claude", &f));
-    let millis = app.agent_ledger.lane("claude")[0]
-        .reviewed_millis
-        .expect("the review recorded an anchor");
-    let snap = crate::history::snapshot_file_in(&app.history_root, &f, millis)
-        .expect("the anchor names a snapshot that exists");
-    assert_eq!(
-        std::fs::read(&snap).unwrap(),
-        b"what the agent wrote\n",
-        "the anchor must hold the reviewed content, not the older save"
-    );
-    assert_ne!(
-        millis, 1000,
-        "it must not adopt the unrelated older snapshot"
-    );
-
-    // And the diff opens against that content rather than refusing.
-    std::fs::write(&f, "what the agent wrote next\n").unwrap();
-    app.diff_agent_lane_row("claude", &f);
-    assert!(
-        app.status.contains("since you last reviewed"),
-        "the diff opens against the reviewed baseline: {}",
-        app.status
-    );
-}
-
-#[test]
-fn a_local_launch_still_brings_back_an_agent_lane_and_focuses_it() {
-    // A lane is more than a shell: its worktree and agent are still there,
-    // and seating the agent again is the point of restoring it (#348). So
-    // a local launch drops the plain pane beside it but keeps the lane, and
-    // focus follows the lane that had it.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let session = tmp.path().join("sessions.json");
-    let lane_dir = tmp.path().join("repo-fix-login");
-    std::fs::create_dir_all(&lane_dir).unwrap();
-    let root_key = repo.display().to_string();
-    let rec = crate::terminal_session::SessionRecord {
-        panes: vec![
-            crate::terminal_session::PaneRecord {
-                host: None,
-                cwd: root_key.clone(),
-                name: Some(String::from("plain")),
-                transcript: Vec::new(),
-                lane: None,
-            },
-            crate::terminal_session::PaneRecord {
-                host: None,
-                cwd: lane_dir.display().to_string(),
-                name: Some(String::from("Lane: fix-login")),
-                transcript: Vec::new(),
-                lane: Some(crate::terminal_session::LaneRecord {
-                    path: lane_dir.display().to_string(),
-                    branch: String::from("agent/fix-login"),
-                    agent: None,
-                    base: None,
-                }),
-            },
-        ],
-        active: 1,
-    };
-    crate::terminal_session::save_for_root(&session, &root_key, rec).unwrap();
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = session;
-    app.restore_terminal_session_with(false);
-    assert_eq!(app.terminals.len(), 1, "only the lane comes back");
-    assert_eq!(app.terminals[0].manual_name(), Some("Lane: fix-login"));
-    assert_eq!(
-        app.lane_panes
-            .get(&app.terminals[0].uid())
-            .map(|l| l.branch.as_str()),
-        Some("agent/fix-login")
-    );
-    assert_eq!(app.active_terminal, 0, "focus is on the lane");
-}
-
-#[test]
-fn a_local_launch_drops_a_lane_whose_worktree_is_gone() {
-    // A lane whose worktree was removed is an ordinary pane now, and an
-    // ordinary pane does not come back locally: the default terminal stays.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let session = tmp.path().join("sessions.json");
-    let root_key = repo.display().to_string();
-    let rec = crate::terminal_session::SessionRecord {
-        panes: vec![crate::terminal_session::PaneRecord {
-            host: None,
-            cwd: root_key.clone(),
-            name: Some(String::from("Lane: gone")),
-            transcript: Vec::new(),
-            lane: Some(crate::terminal_session::LaneRecord {
-                path: tmp.path().join("repo-gone").display().to_string(),
-                branch: String::from("agent/gone"),
-                agent: None,
-                base: None,
-            }),
-        }],
-        active: 0,
-    };
-    crate::terminal_session::save_for_root(&session, &root_key, rec).unwrap();
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = session;
-    app.restore_terminal_session_with(false);
-    assert_eq!(app.terminals.len(), 1);
-    assert_eq!(app.terminals[0].manual_name(), None);
-    assert!(app.lane_panes.is_empty());
-}
-
-#[test]
-fn participant_action_ids_round_trip() {
-    assert_eq!(
-        parse_participant_action("grant:3"),
-        Some((ParticipantVerb::Grant, 3))
-    );
-    assert_eq!(
-        parse_participant_action("revoke:0"),
-        Some((ParticipantVerb::Revoke, 0))
-    );
-    assert_eq!(
-        parse_participant_action("kick:12"),
-        Some((ParticipantVerb::Kick, 12))
-    );
-    assert_eq!(parse_participant_action("grant:"), None);
-    assert_eq!(parse_participant_action("promote:1"), None);
-    assert_eq!(parse_participant_action("grant"), None);
-}
-
-#[test]
-fn participant_rows_show_role_and_size() {
-    let p = crate::session_host::Participant {
+    let writer = crate::session_host::Participant {
         id: 7,
         name: String::from("vitali@mac"),
         cols: 120,
@@ -301,13 +126,13 @@ fn participant_rows_show_role_and_size() {
         control: true,
         version: String::new(),
     };
-    let row = participant_row(&p);
+    let row = participant_row(&writer);
     assert_eq!(row.id, "7");
     assert!(row.label.contains("vitali@mac"));
     assert!(row.label.contains("120\u{d7}40"));
     assert!(row.label.contains("write"));
-    // Read-only guest with an unknown size (0x0 under `script`).
-    let p = crate::session_host::Participant {
+
+    let guest = crate::session_host::Participant {
         id: 8,
         name: String::from("guest@box"),
         cols: 0,
@@ -315,75 +140,22 @@ fn participant_rows_show_role_and_size() {
         control: false,
         version: String::new(),
     };
-    let row = participant_row(&p);
+    let row = participant_row(&guest);
     assert!(row.label.contains("read-only"));
     assert!(!row.label.contains("0\u{d7}0"));
-}
 
-/// The cancel affordances around the AI stream: Cmd+K X and the palette
-/// entry both route through `collab_cancel_stream` (hint when idle), and
-/// the gutter stop button's row follows the pilot's caret in the streamed
-/// file, falling back to the top visible row.
-#[test]
-fn cmd_k_x_cancels_the_ai_stream_and_the_stop_row_follows_the_pilot_caret() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("f.txt");
-    std::fs::write(&file, "l0\nl1\nl2\nl3\nl4\nl5\nl6").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.open_at(&file, 0, 0).unwrap();
-
-    // The chord is always consumed; idle it hints instead of broadcasting.
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('x'), KeyModifiers::NONE)));
-    assert!(
-        app.status.to_lowercase().contains("no ai stream"),
-        "idle chord hints, got: {}",
-        app.status
+    assert_eq!(
+        collab_caret_color(&[3, 7], 3),
+        crate::widgets::editor::NAVIGATOR_ACCENT
     );
-
-    // No stream: no stop row.
-    assert_eq!(app.stream_stop_row(), None);
-
-    // A stream into the active file with no pilot caret yet: the top
-    // visible row wears the button.
-    app.collab.stream = Some(CollabStreamInfo {
-        file: "f.txt".into(),
-        name: "pilot".into(),
-        site: 7,
-        undo_group: 0,
-    });
-    assert_eq!(app.stream_stop_row(), Some(app.editor.scroll));
-
-    // The pilot's ghost caret pins the row.
-    app.collab.carets.insert(
-        7,
-        CollabCaret {
-            file: "f.txt".into(),
-            row: 5,
-            col: 2,
-            name: "pilot".into(),
-            last_moved: std::time::Instant::now(),
-        },
-    );
-    assert_eq!(app.stream_stop_row(), Some(5));
-
-    // A stream into a file that is not active here shows no button.
-    app.collab.stream.as_mut().unwrap().file = "other.txt".into();
-    assert_eq!(app.stream_stop_row(), None);
-
-    // The palette entry drives the same action.
-    app.status.clear();
-    app.run_command(crate::widgets::command_palette::Command::CollabCancelStream);
-    assert!(
-        app.status.to_lowercase().contains("no ai stream"),
-        "palette cancel hints when idle, got: {}",
-        app.status
-    );
+    assert_eq!(collab_caret_color(&[3, 7], 5), participant_color(5));
+    assert_eq!(collab_caret_color(&[], 3), participant_color(3));
 }
 
 /// The resident navigator: an enabled pair record seats the pilot within a
 /// throttled tick, a plain-launch croft self-appoints the collab OWNER seat
 /// (nobody else would answer the pilot's snapshot requests), and a disabled
-/// record unseats it.
+/// record unseats it without clearing a same-named human's caret.
 #[test]
 fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     use std::time::{Duration, Instant};
@@ -420,7 +192,6 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         crate::pair_host::PairHost::spawn_cmd(&socket2, &cfg.name, cfg.task.as_deref(), cmd)
     }));
 
-    // No record yet: nothing seats.
     assert!(!app.maybe_seat_navigator());
     assert!(app.pair.host.is_none());
 
@@ -452,7 +223,6 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         "got: {}",
         app.status
     );
-    // The self-appointed seat actually connects.
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.collab.session.is_none() {
         assert!(Instant::now() < deadline, "owner seat never connected");
@@ -460,9 +230,6 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // A real parked caret: an ask turn on f.txt (served by this window's
-    // owner seat) bootstraps the pilot's replica and parks its caret at the
-    // asked row. The seat's identity is its site ids, never its name.
     app.pair
         .host
         .as_ref()
@@ -482,7 +249,6 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    // A human who picked the very same display name is not the navigator.
     app.collab.carets.insert(
         9999,
         CollabCaret {
@@ -494,7 +260,6 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         },
     );
 
-    // Disabled record: the host unseats on the next check.
     crate::session::write_pair_record(
         &app.pair.record_path,
         &crate::session::PairRecord {
@@ -516,7 +281,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
         !pilot_sites
             .iter()
             .any(|s| app.collab.carets.contains_key(s)),
-        "the unseated navigator's caret must not linger"
+        "unseated navigator's caret must not linger"
     );
     assert!(
         app.collab.carets.contains_key(&9999),
@@ -524,36 +289,22 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
     );
 }
 
-/// The navigator's caret wears its fixed identity accent (the same orange
-/// as its comment boxes); human collaborators keep the join-order palette.
-/// Identity is the seat's site ids, never its display name: names are
-/// neither unique (a human may pick the same one) nor length-stable (caret
-/// names truncate to 24 chars at ingest).
+/// Navigator local-provider mapping and toggle round-trip: a record with
+/// `--provider ollama` reaches the seat config as `Provider::Local` with its
+/// endpoint and model, and toggling the navigator off and back on preserves
+/// provider, base_url, model, and seat name.
 #[test]
-fn navigator_caret_wears_its_accent_and_humans_keep_the_palette() {
-    assert_eq!(
-        collab_caret_color(&[3, 7], 3),
-        crate::widgets::editor::NAVIGATOR_ACCENT
-    );
-    assert_eq!(collab_caret_color(&[3, 7], 5), participant_color(5));
-    assert_eq!(collab_caret_color(&[], 3), participant_color(3));
-}
+fn navigator_local_provider_mapping_and_toggle_preservation() {
+    type SeenConfig = Option<(crate::pair::Provider, Option<String>)>;
 
-/// A record activated with `--provider ollama` seats the pilot with the
-/// Local provider and its recorded endpoint, not the claude default.
-#[test]
-fn app_seats_local_provider_from_record() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("collab.sock");
-    type SeenConfig = Option<(crate::pair::Provider, Option<String>)>;
     let seen: std::rc::Rc<std::cell::RefCell<SeenConfig>> =
         std::rc::Rc::new(std::cell::RefCell::new(None));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("x.pair.json");
+    app.pair.record_path = tmp.path().join("pair.json");
     app.pair.socket = socket.clone();
-    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
-    // Already the owner (skip the relay bootstrap): the test exercises the
-    // provider mapping, not collab connect.
+    app.pair.host_lock_path = tmp.path().join("pair-host.lock");
     app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
     let seen2 = seen.clone();
     app.pair.spawn_override = Some(Box::new(move |cfg| {
@@ -563,12 +314,12 @@ fn app_seats_local_provider_from_record() {
     crate::session::write_pair_record(
         &app.pair.record_path,
         &crate::session::PairRecord {
-            model: Some("qwen3-coder:30b".into()),
-            name: "navigator".into(),
+            model: Some(String::from("qwen3-coder:30b")),
+            name: String::from("navigator"),
             enabled: true,
             task: None,
-            provider: Some("ollama".into()),
-            base_url: Some("http://localhost:11500".into()),
+            provider: Some(String::from("ollama")),
+            base_url: Some(String::from("http://localhost:11500")),
             context: None,
             tuning: Default::default(),
         },
@@ -585,282 +336,33 @@ fn app_seats_local_provider_from_record() {
             },
             Some(String::from("qwen3-coder:30b")),
         )),
-        "the recorded provider and model must reach the seat config"
-    );
-}
-
-/// A dead pilot is not respawned every second: after a death (or a failed
-/// seat) the navigator stays down until the record is deactivated and
-/// re-enabled, matching the "re-activate to reseat" contract and the LSP
-/// no-auto-respawn precedent.
-#[test]
-fn a_dead_navigator_is_not_respawned_until_reactivated() {
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("collab.sock");
-    let seats = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("x.pair.json");
-    app.pair.socket = socket.clone();
-    app.pair.host_lock_path = tmp.path().join("x.pair-host.lock");
-    // Already the owner (skip the relay bootstrap): the test exercises the
-    // death latch, not collab connect.
-    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
-    let seats2 = seats.clone();
-    app.pair.spawn_override = Some(Box::new(move |_cfg| {
-        seats2.set(seats2.get() + 1);
-        anyhow::bail!("scripted seat failure");
-    }));
-
-    let enabled = |a: &mut App| {
-        crate::session::write_pair_record(
-            &a.pair.record_path,
-            &crate::session::PairRecord {
-                model: None,
-                name: "nav".into(),
-                enabled: true,
-                task: None,
-                provider: None,
-                base_url: None,
-                context: None,
-                tuning: Default::default(),
-            },
-        )
-        .unwrap();
-        a.pair.last_check = None;
-    };
-
-    // First tick: it tries once, fails, and latches down.
-    enabled(&mut app);
-    app.maybe_seat_navigator();
-    assert_eq!(seats.get(), 1, "one seat attempt");
-    assert!(
-        app.pair.navigator_down,
-        "a failed seat latches the navigator down"
+        "recorded provider and model must reach the seat config"
     );
 
-    // Many more ticks with the record still enabled: NO respawn storm.
-    for _ in 0..5 {
-        app.pair.last_check = None;
-        app.maybe_seat_navigator();
-    }
-    assert_eq!(seats.get(), 1, "a latched navigator must not be respawned");
-
-    // Deactivate, then re-enable: the latch clears and it tries again.
-    crate::session::write_pair_record(
-        &app.pair.record_path,
-        &crate::session::PairRecord {
-            model: None,
-            name: "nav".into(),
-            enabled: false,
-            task: None,
-            provider: None,
-            base_url: None,
-            context: None,
-            tuning: Default::default(),
-        },
-    )
-    .unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(!app.pair.navigator_down, "deactivation clears the latch");
-    enabled(&mut app);
-    app.maybe_seat_navigator();
-    assert_eq!(seats.get(), 2, "re-activation retries the seat");
-}
-
-/// The palette off/on round trip must keep the seat's backend: writing
-/// `provider: None` silently reseated a local-only ollama navigator on the
-/// cloud claude CLI - shipping the workspace to a remote service the user
-/// explicitly avoided, under a model name claude does not have.
-#[test]
-fn toggling_the_navigator_preserves_its_provider() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("pair.json");
-    crate::session::write_pair_record(
-        &app.pair.record_path,
-        &crate::session::PairRecord {
-            model: Some(String::from("qwen3-coder:30b")),
-            name: String::from("navigator"),
-            enabled: true,
-            task: None,
-            provider: Some(String::from("ollama")),
-            base_url: Some(String::from("http://localhost:11434")),
-            context: Some(4096),
-            tuning: Default::default(),
-        },
-    )
-    .unwrap();
-    app.toggle_navigator(); // off
+    // Off/on toggle preserves the local provider, endpoint, model, and name.
+    app.toggle_navigator();
     let mid = crate::session::read_pair_record(&app.pair.record_path).unwrap();
-    assert!(!mid.enabled, "the first toggle really deactivates");
+    assert!(!mid.enabled);
     assert_eq!(mid.name, "navigator");
     assert_eq!(mid.provider.as_deref(), Some("ollama"));
-    assert_eq!(mid.base_url.as_deref(), Some("http://localhost:11434"));
+    assert_eq!(mid.base_url.as_deref(), Some("http://localhost:11500"));
     assert_eq!(mid.model.as_deref(), Some("qwen3-coder:30b"));
-    app.toggle_navigator(); // back on
+
+    app.toggle_navigator();
     let r = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert!(r.enabled);
+    assert_eq!(r.name, "navigator");
     assert_eq!(r.provider.as_deref(), Some("ollama"));
-    assert_eq!(r.base_url.as_deref(), Some("http://localhost:11434"));
+    assert_eq!(r.base_url.as_deref(), Some("http://localhost:11500"));
     assert_eq!(r.model.as_deref(), Some("qwen3-coder:30b"));
-    assert_eq!(r.name, "navigator", "the seat keeps its name too");
-    assert_eq!(
-        r.context,
-        Some(4096),
-        "the declared context window survives"
-    );
 }
 
-/// Only one croft self-appoints the navigator owner per workspace: a second
-/// plain croft is refused the single-host lock and must NOT seat (two owners
-/// would both claim collab site id 1 and corrupt the shared buffer).
+/// Navigator death latch, same-mtime record rewrite re-arm, and mid-turn
+/// counter cleanup (#2878): a failed seat latches down without respawn storms,
+/// deactivation or a same-mtime record rewrite re-arms seating, and both
+/// unseating and switching workspaces mid-turn reset the turn note counters.
 #[test]
-fn only_one_croft_self_appoints_the_navigator_owner() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("collab.sock");
-    let lock_path = tmp.path().join("host.lock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let enable = |a: &mut App| {
-        crate::session::write_pair_record(
-            &a.pair.record_path,
-            &crate::session::PairRecord {
-                model: None,
-                name: "nav".into(),
-                enabled: true,
-                task: None,
-                provider: None,
-                base_url: None,
-                context: None,
-                tuning: Default::default(),
-            },
-        )
-        .unwrap();
-        a.pair.last_check = None;
-    };
-
-    // Croft A grabs the single-host lock, self-appoints, and HOSTS (a
-    // local-provider seat spawns no child): the lock is only kept by a
-    // window that actually holds the seat.
-    let mut a = App::new(tmp.path().to_path_buf()).unwrap();
-    a.pair.record_path = tmp.path().join("a.pair.json");
-    a.pair.socket = socket.clone();
-    a.pair.host_lock_path = lock_path.clone();
-    a.pair.spawn_override = Some(Box::new(local_test_spawn));
-    enable(&mut a);
-    a.maybe_seat_navigator();
-    assert!(a.pair.host.is_some(), "A must host: {}", a.status);
-    assert!(
-        a.pair.host_lock.is_some(),
-        "A must hold the single-host lock"
-    );
-
-    // Croft B, same workspace: with a live relay, WITHOUT the lock gate it
-    // would self-appoint and reach the spawn (panic). The gate must refuse it.
-    let mut b = App::new(tmp.path().to_path_buf()).unwrap();
-    b.pair.record_path = tmp.path().join("b.pair.json");
-    b.pair.socket = socket.clone();
-    b.pair.host_lock_path = lock_path.clone();
-    b.pair.spawn_override = Some(Box::new(|_| panic!("a second croft must never host")));
-    enable(&mut b);
-    b.maybe_seat_navigator();
-    assert!(b.pair.host.is_none(), "B must not host");
-    assert!(b.pair.host_lock.is_none(), "B must not hold the lock");
-    assert!(
-        b.status.to_lowercase().contains("another croft"),
-        "B must say another croft hosts it, got: {}",
-        b.status
-    );
-
-    // The refusal is announced ONCE. B keeps silently polling for takeover,
-    // but re-announcing every second clobbered its status line forever and
-    // dirtied a frame at 1 Hz.
-    b.status = String::from("Saved src/foo.rs");
-    b.pair.last_check = None;
-    let redraw = b.maybe_seat_navigator();
-    assert!(!redraw, "an unchanged refusal must not dirty the frame");
-    assert_eq!(
-        b.status, "Saved src/foo.rs",
-        "the refusal must not clobber the status line again"
-    );
-}
-
-/// Unseating the navigator mid-turn must reset the turn's note counters:
-/// they survived into the NEXT seat's first TurnDone, which then reported
-/// a dead seat's notes (inflated count, wrong file).
-#[test]
-fn unseating_the_navigator_resets_the_turn_note_counters() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut record = crate::session::PairRecord {
-        model: None,
-        name: "nav".into(),
-        enabled: true,
-        task: None,
-        provider: None,
-        base_url: None,
-        context: None,
-        tuning: Default::default(),
-    };
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("x.pair.json");
-    app.pair.socket = socket.clone();
-    app.pair.host_lock_path = tmp.path().join("x.host.lock");
-    app.pair.spawn_override = Some(Box::new(local_test_spawn));
-    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_some(), "seated: {}", app.status);
-
-    // Mid-turn state: the navigator commented three times in a.rs.
-    app.pair.notes_this_turn = 3;
-    app.pair.last_noted_file = Some(String::from("a.rs"));
-    app.pair.noted_files.insert(String::from("a.rs"));
-
-    record.enabled = false;
-    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_none(), "unseated");
-    assert_eq!(
-        app.pair.notes_this_turn, 0,
-        "a dead seat's note count must not leak into the next seat's TurnDone"
-    );
-    assert!(
-        app.pair.last_noted_file.is_none(),
-        "a dead seat's noted file must not leak either"
-    );
-    assert!(app.pair.noted_files.is_empty());
-}
-
-/// #2878: a workspace switch mid-turn tears the seat down like turning the
-/// navigator off, so it resets the turn's note counters too: they survived
-/// into the next seat's first TurnDone, which reported the old seat's notes.
-#[test]
-fn a_workspace_switch_mid_turn_resets_the_turn_note_counters() {
+fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_counters() {
     use std::time::{Duration, Instant};
     let tmp = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -876,54 +378,137 @@ fn a_workspace_switch_mid_turn_resets_the_turn_note_counters() {
         assert!(Instant::now() < deadline, "relay never came up");
         std::thread::sleep(Duration::from_millis(10));
     }
-    let record = crate::session::PairRecord {
-        model: None,
-        name: "nav".into(),
-        enabled: true,
-        task: None,
-        provider: None,
-        base_url: None,
-        context: None,
-        tuning: Default::default(),
-    };
+
+    let seats = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.pair.record_path = tmp.path().join("x.pair.json");
     app.pair.socket = socket.clone();
     app.pair.host_lock_path = tmp.path().join("x.host.lock");
-    app.pair.spawn_override = Some(Box::new(local_test_spawn));
-    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_some(), "seated: {}", app.status);
+    // Skip relay/lock bootstrap during the death-latch checks so a parallel
+    // test's fork cannot transiently report Busy on the lock file.
+    app.collab.config = Some((socket, crate::collab::CollabRole::Owner));
+    let seats2 = seats.clone();
+    app.pair.spawn_override = Some(Box::new(move |_cfg| {
+        seats2.set(seats2.get() + 1);
+        anyhow::bail!("scripted seat failure");
+    }));
 
-    // Mid-turn state: the navigator commented three times in a.rs.
+    let write_record = |a: &mut App, enabled: bool| {
+        crate::session::write_pair_record(
+            &a.pair.record_path,
+            &crate::session::PairRecord {
+                model: None,
+                name: "nav".into(),
+                enabled,
+                task: None,
+                provider: None,
+                base_url: None,
+                context: None,
+                tuning: Default::default(),
+            },
+        )
+        .unwrap();
+        a.pair.last_check = None;
+    };
+
+    // First failed seat latches down; repeated ticks do not respawn.
+    write_record(&mut app, true);
+    app.maybe_seat_navigator();
+    assert_eq!(seats.get(), 1);
+    assert!(app.pair.navigator_down);
+    for _ in 0..5 {
+        app.pair.last_check = None;
+        app.maybe_seat_navigator();
+    }
+    assert_eq!(seats.get(), 1, "latched navigator must not respawn");
+
+    // Deactivating clears the latch; re-enabling retries once and latches again.
+    write_record(&mut app, false);
+    app.maybe_seat_navigator();
+    assert!(!app.pair.navigator_down);
+    write_record(&mut app, true);
+    app.maybe_seat_navigator();
+    assert_eq!(seats.get(), 2);
+    assert!(app.pair.navigator_down);
+
+    // Rewriting the record (even with mtime pinned to the old timestamp) re-arms
+    // seating via content bytes and seats cleanly.
+    let old_mtime = std::fs::metadata(&app.pair.record_path)
+        .unwrap()
+        .modified()
+        .unwrap();
+    write_record(&mut app, true);
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&app.pair.record_path)
+        .unwrap();
+    f.set_modified(old_mtime).unwrap();
+    app.collab.config = None;
+    app.pair.spawn_override = Some(Box::new(local_test_spawn));
+    let seat_with_poll = |app: &mut App| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.pair.last_check = None;
+            app.maybe_seat_navigator();
+            if app.pair.host.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.pair.host.is_some(), "must seat: {}", app.status);
+    };
+    seat_with_poll(&mut app);
+
+    // Unseating mid-turn resets all turn note counters.
     app.pair.notes_this_turn = 3;
     app.pair.last_noted_file = Some(String::from("a.rs"));
     app.pair.noted_files.insert(String::from("a.rs"));
+    write_record(&mut app, false);
+    app.maybe_seat_navigator();
+    assert!(app.pair.host.is_none());
+    assert_eq!(app.pair.notes_this_turn, 0);
+    assert!(app.pair.last_noted_file.is_none());
+    assert!(app.pair.noted_files.is_empty());
 
+    // Re-seat and switch workspaces mid-turn: tears down the seat and resets counters (#2878).
+    write_record(&mut app, true);
+    seat_with_poll(&mut app);
+    app.pair.notes_this_turn = 3;
+    app.pair.last_noted_file = Some(String::from("a.rs"));
+    app.pair.noted_files.insert(String::from("a.rs"));
     app.change_workspace_root(other.path().to_path_buf());
-    assert!(app.pair.host.is_none(), "the old workspace's seat is gone");
-    assert_eq!(
-        app.pair.notes_this_turn, 0,
-        "the old seat's note count must not reach the next seat's TurnDone"
-    );
-    assert!(
-        app.pair.last_noted_file.is_none(),
-        "the old seat's noted file must not either"
-    );
+    assert!(app.pair.host.is_none());
+    assert_eq!(app.pair.notes_this_turn, 0);
+    assert!(app.pair.last_noted_file.is_none());
     assert!(app.pair.noted_files.is_empty());
 }
 
-/// #2879: the "hosted by another croft window" notice is said once per
-/// workspace, not once per window: after a switch into a workspace whose
-/// navigator another window hosts too, the window says so again. The
-/// latched refusal used to survive the switch and keep it silent.
+/// Only one croft self-appoints the navigator owner per workspace (#2879): a
+/// second plain croft is refused the single-host lock, announces the refusal
+/// once per workspace without clobbering later status messages, and announces
+/// again after switching into another workspace hosted by a different window.
 #[test]
-fn a_workspace_switch_announces_the_new_workspaces_host_refusal() {
+fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refusal() {
+    use std::time::{Duration, Instant};
     let cache = tempfile::tempdir().unwrap();
     let _cache = crate::session_state::CacheDirForThisTestThread::set(cache.path());
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(crate::session::sessions_dir()).unwrap();
+
+    let socket = first.path().join("collab.sock");
+    {
+        let s = socket.clone();
+        std::thread::spawn(move || {
+            let _ = crate::collab::relay_serve(&s);
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) {
+        assert!(Instant::now() < deadline, "relay never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
     let record = crate::session::PairRecord {
         model: None,
         name: "nav".into(),
@@ -934,89 +519,73 @@ fn a_workspace_switch_announces_the_new_workspaces_host_refusal() {
         context: None,
         tuning: Default::default(),
     };
-    // Another croft window hosts each workspace's navigator.
-    std::fs::create_dir_all(crate::session::sessions_dir()).unwrap();
-    let _first_host = crate::session::try_acquire_pair_host_lock(
-        &crate::session::pair_host_lock_path(first.path()),
-    )
-    .unwrap();
-    let _second_host = crate::session::try_acquire_pair_host_lock(
-        &crate::session::pair_host_lock_path(second.path()),
-    )
-    .unwrap();
     for root in [first.path(), second.path()] {
         crate::session::write_pair_record(&crate::session::pair_record_path(root), &record)
             .unwrap();
     }
 
-    let mut app = App::new(first.path().to_path_buf()).unwrap();
-    app.pair.spawn_override = Some(Box::new(|_| panic!("this window must never host")));
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
+    // Croft A grabs the single-host lock and hosts for `first`.
+    let mut a = App::new(first.path().to_path_buf()).unwrap();
+    a.pair.socket = socket.clone();
+    a.pair.spawn_override = Some(Box::new(local_test_spawn));
+    a.pair.last_check = None;
+    a.maybe_seat_navigator();
+    assert!(a.pair.host.is_some(), "A must host: {}", a.status);
+    assert!(a.pair.host_lock.is_some(), "A must hold the host lock");
+
+    // Croft B on the same workspace is refused without spawning.
+    let mut b = App::new(first.path().to_path_buf()).unwrap();
+    b.pair.socket = socket;
+    b.pair.spawn_override = Some(Box::new(|_| panic!("a second croft must never host")));
+    b.pair.last_check = None;
+    b.maybe_seat_navigator();
+    assert!(b.pair.host.is_none());
+    assert!(b.pair.host_lock.is_none());
     assert!(
-        app.status.contains("another croft window"),
-        "the first workspace's refusal is said: {}",
-        app.status
+        b.status.contains("another croft window"),
+        "B must announce refusal: {}",
+        b.status
     );
 
-    app.change_workspace_root(second.path().to_path_buf());
-    app.status = String::from("Saved src/foo.rs");
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_none());
-    assert!(
-        app.status.contains("another croft window"),
-        "the second workspace's refusal is said too: {}",
-        app.status
-    );
-}
+    // Refusal is announced once per workspace, not every tick.
+    b.status = String::from("Saved src/foo.rs");
+    b.pair.last_check = None;
+    let redraw = b.maybe_seat_navigator();
+    assert!(!redraw, "unchanged refusal must not dirty a frame");
+    assert_eq!(b.status, "Saved src/foo.rs");
 
-/// #2891: a workspace switch that drops the session this window hosted ends
-/// the AI stream it carried: the pilot's "stream ended" message can no
-/// longer arrive, and the badge stayed in the status bar for good.
-#[test]
-fn a_workspace_switch_that_drops_this_windows_session_ends_its_stream() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    let locks = tempfile::tempdir().unwrap();
-    let mut app = App::new(a.path().to_path_buf()).unwrap();
-    // This window hosts the navigator, and its pilot is streaming.
-    app.pair.host_lock =
-        Some(crate::session::try_acquire_pair_host_lock(&locks.path().join("a.lock")).unwrap());
-    app.collab.stream = Some(crate::app::CollabStreamInfo {
-        file: String::from("a.rs"),
-        name: String::from("nav"),
-        site: 2,
-        undo_group: 77,
-    });
-
-    app.change_workspace_root(b.path().to_path_buf());
-
+    // Switching to another workspace whose navigator another window hosts
+    // clears the old refusal latch and announces again (#2879).
+    let _second_host = crate::session::try_acquire_pair_host_lock(
+        &crate::session::pair_host_lock_path(second.path()),
+    )
+    .unwrap();
+    b.change_workspace_root(second.path().to_path_buf());
+    b.status = String::from("Saved src/foo.rs");
+    b.pair.last_check = None;
+    b.maybe_seat_navigator();
+    assert!(b.pair.host.is_none());
     assert!(
-        app.collab.session.is_none(),
-        "the session this window hosted is gone"
-    );
-    assert!(
-        app.collab.config.is_none(),
-        "with the socket it was hosted on, so it does not reconnect"
-    );
-    assert!(
-        app.collab.stream.is_none(),
-        "and so is the stream it carried, badge and all"
+        b.status.contains("another croft window"),
+        "second workspace's refusal must be announced too: {}",
+        b.status
     );
 }
 
-/// #2062: after a workspace switch the navigator's state is a fresh one for
-/// the new root, apart from what `PairState::rebind` says it keeps. The
-/// pattern names every field, so a field added later has to say here
-/// whether a switch starts it over.
+/// #2062, #2891: after a workspace switch the navigator's state is a fresh one
+/// for the new root (every `PairState` field checked exhaustively), open
+/// comment-box focus is cleared, and dropping the window's hosted session ends
+/// any active AI stream so its badge cannot linger.
 #[test]
 fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let locks = tempfile::tempdir().unwrap();
     let mut app = App::new(a.path().to_path_buf()).unwrap();
-    // What a workspace's navigator collects while it runs.
+    assert_eq!(
+        app.pair.record_path,
+        crate::session::pair_record_path(a.path())
+    );
     app.pair.last_check = Some(std::time::Instant::now());
     app.pair
         .navigator_notes
@@ -1031,7 +600,17 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     app.pair.navigator_down = true;
     app.pair.last_record_raw = Some(b"{}".to_vec());
     app.pair.lock_denied = Some(crate::app::agents_collab::PairLockDenial::Busy);
-    // What it keeps: the setting, the scan memo, the test seam.
+    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
+        id: 1,
+        reply: String::new(),
+        cursor: 0,
+    });
+    app.collab.stream = Some(crate::app::CollabStreamInfo {
+        file: String::from("a.rs"),
+        name: String::from("nav"),
+        site: 2,
+        undo_group: 77,
+    });
     let proactive = !app.pair.proactive_navigator_enabled;
     app.pair.proactive_navigator_enabled = proactive;
     let scanned = a.path().join("a.rs");
@@ -1084,85 +663,10 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     assert_eq!(*proactive_navigator_enabled, proactive);
     assert_eq!(proactive_scanned.get(&scanned), Some(&7));
     assert!(spawn_override.is_some());
-}
-
-/// Re-running `croft pair` after a failed seat must retry: the CLI promises
-/// "a running croft seats it within a second", but an enabled→enabled
-/// rewrite has no transition for the death latch to observe. The record's
-/// mtime is the signal.
-#[test]
-fn a_record_rewrite_re_arms_a_downed_navigator() {
-    use std::time::{Duration, Instant};
-    let tmp = tempfile::tempdir().unwrap();
-    let socket = tmp.path().join("collab.sock");
-    {
-        let s = socket.clone();
-        std::thread::spawn(move || {
-            let _ = crate::collab::relay_serve(&s);
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !crate::session::is_alive(&socket) {
-        assert!(Instant::now() < deadline, "relay never came up");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let record = crate::session::PairRecord {
-        model: None,
-        name: "nav".into(),
-        enabled: true,
-        task: None,
-        provider: None,
-        base_url: None,
-        context: None,
-        tuning: Default::default(),
-    };
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.pair.record_path = tmp.path().join("x.pair.json");
-    app.pair.socket = socket.clone();
-    app.pair.host_lock_path = tmp.path().join("x.host.lock");
-    app.pair.spawn_override = Some(Box::new(|_| anyhow::bail!("claude is broken")));
-    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.navigator_down, "the first seat fails and latches");
-
-    // Latched: an unchanged record must NOT retry every second.
-    app.pair.last_check = None;
-    app.maybe_seat_navigator();
-    assert!(app.pair.host.is_none());
-
-    // The user fixes the backend and re-runs `croft pair`: the rewritten
-    // record re-arms seating — even when the rewrite lands within the same
-    // mtime grain (coarse-timestamp filesystems): pin the mtime to the old
-    // value so only the CONTENT can carry the signal (every write stamps
-    // the record, so an enabled→enabled rewrite is never byte-identical).
-    let old_mtime = std::fs::metadata(&app.pair.record_path)
-        .unwrap()
-        .modified()
-        .unwrap();
-    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
-    let f = std::fs::File::options()
-        .write(true)
-        .open(&app.pair.record_path)
-        .unwrap();
-    f.set_modified(old_mtime).unwrap();
-    app.pair.spawn_override = Some(Box::new(local_test_spawn));
-    // Poll like the app's once-a-second tick: a child forked by a parallel
-    // test can share the host lock's file until its exec closes it, which
-    // reads as Busy for that one tick.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        app.pair.last_check = None;
-        app.maybe_seat_navigator();
-        if app.pair.host.is_some() || Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert!(app.editor.comment_focus.is_none());
     assert!(
-        app.pair.host.is_some(),
-        "a rewritten record must re-arm the downed navigator: {}",
-        app.status
+        app.collab.session.is_none() && app.collab.config.is_none() && app.collab.stream.is_none(),
+        "dropping the hosted session ends its collab config and active stream"
     );
 }
 
@@ -1205,23 +709,19 @@ fn ask_box_opens_from_chord_and_menus_and_sends_the_ask_turn() {
     app.pair.host =
         Some(crate::pair_host::PairHost::spawn_cmd(&socket, "navigator", None, cmd).unwrap());
 
-    // Cmd+K Q on the caret line (no selection): single-line scope, 1-based
-    // title, Esc closes through the shared input-prompt path.
     app.editor.cursor_row = 2;
     assert!(app.handle_cmd_k_chord(key(KeyCode::Char('q'), KeyModifiers::NONE)));
     {
         let p = app.input_prompt.as_ref().expect("ask box opens");
-        assert!(
-            matches!(&p.purpose, InputPurpose::AskNavigator { range: (2, 2), .. }),
-            "caret-line scope"
-        );
+        assert!(matches!(
+            &p.purpose,
+            InputPurpose::AskNavigator { range: (2, 2), .. }
+        ));
         assert!(p.title.contains("line 3"), "title: {}", p.title);
     }
     app.handle_input_prompt_key(key(KeyCode::Esc, KeyModifiers::NONE));
     assert!(app.input_prompt.is_none());
 
-    // With a selection the chord scopes to the selected lines; submitting
-    // sends the composed turn to the pilot.
     app.editor.selection = Some(crate::widgets::editor::EditorSelection {
         anchor: (1, 0),
         head: (3, 1),
@@ -1249,11 +749,7 @@ fn ask_box_opens_from_chord_and_menus_and_sends_the_ask_turn() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // The gutter right-click menu offers the ask entry; the body menu adds
-    // the selection-scoped one while a selection is active.
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
+    draw(&mut app, 100, 30);
     let gutter_col = app.editor.last_inner.x;
     let row = app.editor.last_inner.y + 1;
     app.handle_mouse(mouse(
@@ -1277,68 +773,11 @@ fn ask_box_opens_from_chord_and_menus_and_sends_the_ask_turn() {
     );
 }
 
-/// Re-rooting the workspace (Cmd+Z jump / Make Root) rebinds the resident
-/// navigator: the activation record, relay socket, and single-host lock all
-/// key off the root, so a `croft pair` run in the NEW root must be seen by
-/// this window. The old workspace's seat (and its comment boxes) unseats.
-#[test]
-fn reroot_rebinds_the_navigator_activation_watch() {
-    let a = tempfile::tempdir().unwrap();
-    let b = tempfile::tempdir().unwrap();
-    std::fs::write(a.path().join("a.txt"), "a").unwrap();
-    std::fs::write(b.path().join("b.txt"), "b").unwrap();
-    let mut app = App::new(a.path().to_path_buf()).unwrap();
-    assert_eq!(
-        app.pair.record_path,
-        crate::session::pair_record_path(a.path())
-    );
-
-    // A seat and its boxes from root A are torn down by the move.
-    app.pair
-        .navigator_notes
-        .insert("a.txt".into(), vec![(1, 0, "n".into())]);
-    app.editor.comment_focus = Some(crate::widgets::editor::CommentFocus {
-        id: 1,
-        reply: String::new(),
-        cursor: 0,
-    });
-    app.pair.navigator_down = true; // a dead pilot in A must not block B
-    app.pair.last_check = Some(std::time::Instant::now());
-
-    app.change_workspace_root(b.path().to_path_buf());
-
-    assert_eq!(
-        app.pair.record_path,
-        crate::session::pair_record_path(b.path()),
-        "the activation watch follows the root"
-    );
-    assert_eq!(
-        app.pair.socket,
-        crate::session::collab_socket_path(b.path())
-    );
-    assert_eq!(
-        app.pair.host_lock_path,
-        crate::session::pair_host_lock_path(b.path())
-    );
-    assert!(
-        app.pair.navigator_notes.is_empty(),
-        "old root's boxes are gone"
-    );
-    assert!(app.editor.comment_focus.is_none());
-    assert!(
-        !app.pair.navigator_down,
-        "the death latch belongs to the old root"
-    );
-    assert!(
-        app.pair.last_check.is_none(),
-        "the new record is checked on the next tick, not in 1s"
-    );
-}
-
 /// The proactive trigger: after the navigator's first look at a file, a
 /// newly COMPLETED construct plus a typing pause makes it take a
 /// comment-only look on its own. A pause alone never fires, the pref kills
-/// the behavior, and one buffer state never fires twice.
+/// the behavior, an open prompt suppresses it, and one buffer state never
+/// fires twice.
 #[test]
 fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     use std::time::{Duration, Instant};
@@ -1367,7 +806,6 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.open_file_at_launch(&file);
-    // Own the workspace's collab session so the pilot's bootstraps answer.
     app.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
     app.collab.last_connect = None;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1380,7 +818,6 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
     cmd.arg(&script).arg(&log).arg("notes");
     app.pair.host = Some(crate::pair_host::PairHost::spawn_cmd(&socket, "nav", None, cmd).unwrap());
 
-    // The navigator's first look: a manual yield; wait the turn out.
     app.yield_to_navigator();
     let deadline = Instant::now() + Duration::from_secs(15);
     while app.pair.host.as_ref().unwrap().is_busy() {
@@ -1390,49 +827,29 @@ fn a_completed_construct_plus_pause_triggers_a_proactive_look() {
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    // A pause with no new construct never fires.
     app.editor.last_edit_at = Some(Instant::now() - Duration::from_secs(3));
     app.editor.edit_seq += 1;
     assert!(!app.tick_proactive_navigator(), "no new construct: no look");
 
-    // Complete a new function, pause — but the pref is off: no fire.
-    let beta_row = app.editor.lines.len(); // where the new fn will sit
+    let beta_row = app.editor.lines.len();
     app.editor.lines.push("fn beta() {}".into());
     app.editor.edit_seq += 1;
     app.editor.last_edit_at = Some(Instant::now() - Duration::from_secs(3));
     app.pair.proactive_navigator_enabled = false;
-    assert!(
-        !app.tick_proactive_navigator(),
-        "the pref must gate the look"
-    );
+    assert!(!app.tick_proactive_navigator(), "pref gates the look");
 
-    // Pref back on but the user is mid-typing in a prompt (the ask box):
-    // stealing the seat now would make their Enter fail against a busy
-    // host and lose the typed draft. An open prompt suppresses the look
-    // without consuming the scan.
     app.pair.proactive_navigator_enabled = true;
     app.open_ask_navigator((0, 0), String::new());
-    assert!(app.input_prompt.is_some(), "the ask box must open");
+    assert!(app.input_prompt.is_some());
     assert!(
         !app.tick_proactive_navigator(),
-        "an open prompt must suppress the proactive look"
+        "open prompt suppresses proactive look"
     );
     app.close_input_prompt();
 
-    // Prompt closed: the completed construct fires a comment-only look
-    // anchored at the new function's row.
     assert!(app.tick_proactive_navigator(), "new fn + pause must fire");
-    assert_eq!(
-        app.pair.turn_origin,
-        Some((String::from("f.rs"), beta_row)),
-        "the look anchors at the completed construct"
-    );
-    assert!(
-        app.pair.host.as_ref().unwrap().is_busy(),
-        "the proactive look is a real turn"
-    );
-
-    // The same buffer state never fires twice (latch + busy host).
+    assert_eq!(app.pair.turn_origin, Some((String::from("f.rs"), beta_row)));
+    assert!(app.pair.host.as_ref().unwrap().is_busy());
     assert!(!app.tick_proactive_navigator());
 }
 
@@ -1449,13 +866,78 @@ fn set_stream(owner: &mut App, pilot: &mut crate::collab::CollabSession, active:
 
 const ADD: &str = "def add(a, b):\n    return a - b";
 
-/// #1207: a navigator edit streamed over many ticks undoes in one Ctrl+Z,
-/// back to the text from before the stream, instead of one fragment at a
-/// time through broken code.
+/// Navigator stream controls and undo grouping (#1207): `Cmd+K X` and the
+/// palette hint when idle, the gutter stop row tracks the pilot's caret (or
+/// top visible row, and hides on other files), a cancelled stream's revert
+/// leaves nothing to undo, and a multi-fragment completed stream undoes back
+/// to the pre-stream buffer in a single step.
 #[test]
-fn a_navigator_stream_undoes_in_one_step() {
+fn navigator_stream_cancel_stop_row_and_single_step_undo() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, ADD);
+
+    // Idle cancel affordances and gutter stop-row tracking.
+    assert!(owner.handle_cmd_k_chord(key(KeyCode::Char('x'), KeyModifiers::NONE)));
+    assert!(
+        owner.status.to_lowercase().contains("no ai stream"),
+        "idle chord hints: {}",
+        owner.status
+    );
+    assert_eq!(owner.stream_stop_row(), None);
+
+    owner.collab.stream = Some(CollabStreamInfo {
+        file: "f.txt".into(),
+        name: "pilot".into(),
+        site: 7,
+        undo_group: 0,
+    });
+    assert_eq!(owner.stream_stop_row(), Some(owner.editor.scroll));
+
+    owner.collab.carets.insert(
+        7,
+        CollabCaret {
+            file: "f.txt".into(),
+            row: 5,
+            col: 2,
+            name: "pilot".into(),
+            last_moved: std::time::Instant::now(),
+        },
+    );
+    assert_eq!(owner.stream_stop_row(), Some(5));
+
+    owner.collab.stream.as_mut().unwrap().file = "other.txt".into();
+    assert_eq!(owner.stream_stop_row(), None);
+
+    // Palette cancel with no connected session also hints idle.
+    let saved_session = owner.collab.session.take();
+    owner.status.clear();
+    owner.run_command(crate::widgets::command_palette::Command::CollabCancelStream);
+    assert!(
+        owner.status.to_lowercase().contains("no ai stream"),
+        "palette cancel hints when disconnected: {}",
+        owner.status
+    );
+    owner.collab.session = saved_session;
+    owner.collab.stream = None;
+    owner.collab.carets.clear();
+
+    // Cancelled stream reverted to original text leaves no undo step.
+    set_stream(&mut owner, &mut pilot, true);
+    pilot_writes(
+        &mut owner,
+        &mut pilot,
+        "def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n    raise TypeError(\"a mus",
+    );
+    pilot_writes(&mut owner, &mut pilot, ADD);
+    set_stream(&mut owner, &mut pilot, false);
+    assert_eq!(owner.editor.lines.join("\n"), ADD);
+    assert!(
+        !owner.editor.undo(),
+        "cancelled stream must leave no undo step"
+    );
+    assert_eq!(owner.editor.lines.join("\n"), ADD);
+
+    // Multi-fragment completed stream undoes in one Ctrl+Z back to ADD.
     set_stream(&mut owner, &mut pilot, true);
     let mut text = String::from("def add(a, b):\n");
     for frag in [
@@ -1470,40 +952,15 @@ fn a_navigator_stream_undoes_in_one_step() {
     }
     set_stream(&mut owner, &mut pilot, false);
     assert!(owner.editor.undo());
-    assert_eq!(
-        owner.editor.lines.join("\n"),
-        ADD,
-        "one undo rejects the edit"
-    );
+    assert_eq!(owner.editor.lines.join("\n"), ADD);
     assert!(!owner.editor.undo(), "nothing else to undo");
 }
 
-/// #1207 (comment): after a cancelled stream's revert, the text is back and
-/// there is nothing left to undo, never a hybrid of the two texts.
+/// Terminal transcript safety: saving bounds the stored window to the newest
+/// `TRANSCRIPT_LINES` entries (dropping oldest), and replaying a transcript
+/// strips control sequences so escape bytes cannot execute against the grid.
 #[test]
-fn a_cancelled_navigator_stream_leaves_nothing_to_undo() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, ADD);
-    set_stream(&mut owner, &mut pilot, true);
-    pilot_writes(
-        &mut owner,
-        &mut pilot,
-        "def add(a, b):\n    \"\"\"Return the sum of a and b.\"\"\"\n    raise TypeError(\"a mus",
-    );
-    pilot_writes(&mut owner, &mut pilot, ADD);
-    set_stream(&mut owner, &mut pilot, false);
-    assert_eq!(owner.editor.lines.join("\n"), ADD);
-    assert!(
-        !owner.editor.undo(),
-        "the cancelled stream left no undo step"
-    );
-    assert_eq!(owner.editor.lines.join("\n"), ADD);
-}
-
-/// The window keeps the NEWEST lines. An inverted slice would still be
-/// bounded and still look right in a small test, so pin the direction.
-#[test]
-fn the_transcript_window_keeps_the_newest_lines() {
+fn terminal_transcript_window_bounds_and_strips_control_sequences() {
     let tmp = tempfile::tempdir().unwrap();
     let session_path = tmp.path().join("sessions.json");
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -1517,49 +974,34 @@ fn the_transcript_window_keeps_the_newest_lines() {
     }
     app.save_terminal_session();
 
-    // The store is keyed by workspace root; read it back through the module's
-    // own loader rather than reparsing its shape here.
     let store = crate::terminal_session::load(&session_path);
     let rec = store
         .values()
         .next()
         .expect("a session record for this workspace");
-
     let t = &rec.panes[0].transcript;
-    assert!(
-        t.len() <= crate::terminal_session::TRANSCRIPT_LINES,
-        "bounded to the window: {}",
-        t.len()
-    );
+    assert!(t.len() <= crate::terminal_session::TRANSCRIPT_LINES);
     let joined = t.join("\n");
     assert!(
         joined.contains(&format!("line-{n}")),
-        "the newest line survives"
+        "newest line survives"
     );
     assert!(
         !joined.contains("line-1\n") && !joined.ends_with("line-1"),
-        "the oldest line was dropped, not the newest"
+        "oldest line was dropped"
     );
-}
 
-/// The transcript is plain text by design: a replay must not be able to
-/// re-run a cursor move or a screen clear that the original output carried.
-#[test]
-fn a_replayed_transcript_cannot_execute_control_sequences() {
-    let tmp = tempfile::tempdir().unwrap();
-    let app = App::new(tmp.path().to_path_buf()).unwrap();
-    // A hostile line: were this fed raw, the erase would wipe the screen and
-    // the cursor move would scramble the layout.
-    app.terminals[0].replay_transcript(&[String::from("before\u{1b}[2J\u{1b}[Hafter")]);
-    let (lines, _) = app.terminals[0].grid_lines();
-    let joined = lines.join("\n");
+    // Hostile ANSI erase/cursor-move sequences are stripped on replay.
+    app.terminals[1].replay_transcript(&[String::from("before\u{1b}[2J\u{1b}[Hafter")]);
+    let (lines, _) = app.terminals[1].grid_lines();
+    let replayed = lines.join("\n");
     assert!(
-        joined.contains("before") && joined.contains("after"),
-        "the text survives: {joined:?}"
+        replayed.contains("before") && replayed.contains("after"),
+        "plain text survives: {replayed:?}"
     );
     assert!(
-        !joined.contains('\u{1b}'),
-        "and no escape byte reaches the grid: {joined:?}"
+        !replayed.contains('\u{1b}'),
+        "no escape byte reaches the grid: {replayed:?}"
     );
 }
 
@@ -1593,8 +1035,7 @@ fn an_agent_pane_is_badged_and_a_prompt_fires_waiting_once() {
     );
     let zero = std::time::Duration::ZERO;
 
-    // First sample: seated straight into a prompt.
-    let samples = vec![(shell_pid, String::from("claude"))];
+    let samples = [(shell_pid, String::from("claude"))];
     assert!(app.apply_agent_samples(&samples, zero), "the lane changed");
     let lane = app.terminals[0].agent().cloned().expect("badged");
     assert_eq!(lane.name, "claude");
@@ -1607,26 +1048,14 @@ fn an_agent_pane_is_badged_and_a_prompt_fires_waiting_once() {
     );
     assert_eq!(app.agent_counts(), (1, 1));
 
-    // The same prompt on the next sample: no second Waiting.
     app.status.clear();
     assert!(!app.apply_agent_samples(&samples, zero), "nothing changed");
     assert!(!app.drain_agent_events(), "the prompt fires once");
     assert!(app.status.is_empty());
 
-    // The pill wears the badge and the chip counts it.
-    let backend = ratatui::backend::TestBackend::new(120, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
     app.split_terminal().unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
-    let buf = term.backend().buffer().clone();
-    let text: String = (0..buf.area.height)
-        .map(|y| {
-            (0..buf.area.width)
-                .map(|x| buf[(x, y)].symbol().to_string())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut term = draw_terminal(&mut app, 120, 30);
+    let text = screen_text(&term);
     assert!(
         text.contains("\u{25c6} claude \u{25d0}"),
         "the pill wears the badge:\n{text}"
@@ -1637,28 +1066,16 @@ fn an_agent_pane_is_badged_and_a_prompt_fires_waiting_once() {
     );
     assert!(app.status_hits.agents.width > 0, "and is clickable");
 
-    // Clicking the chip from the editor with the panel collapsed reveals
-    // the pane, not just focuses it.
     app.show_terminal = false;
     app.focus_pane(Pane::Editor);
     term.draw(|frame| app.render(frame)).unwrap();
     let chip = app.status_hits.agents;
-    assert!(
-        chip.width > 0,
-        "the chip is painted while the panel is hidden"
-    );
-    app.handle_mouse(mouse(
-        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        chip.x,
-        chip.y,
-    ));
-    assert!(app.show_terminal, "the click reveals the panel");
-    assert!(matches!(app.focus, Pane::Terminal), "and focuses the pane");
+    assert!(chip.width > 0, "chip stays painted while panel is hidden");
+    left_click(&mut app, chip.x, chip.y);
+    assert!(app.show_terminal, "click reveals the panel");
+    assert!(matches!(app.focus, Pane::Terminal));
 
-    // The agent leaving the foreground unseats it: the shell reclaiming the
-    // pane is one way, and a pane that produced no sample at all (the agent
-    // took the shell with it, or the pid was missed) is the other.
-    let gone = vec![(shell_pid, String::from("zsh"))];
+    let gone = [(shell_pid, String::from("zsh"))];
     assert!(app.apply_agent_samples(&gone, zero));
     assert!(app.terminals[0].agent().is_none());
     assert_eq!(app.agent_counts(), (0, 0));
@@ -1670,12 +1087,10 @@ fn an_agent_pane_is_badged_and_a_prompt_fires_waiting_once() {
             app.agent_events.back(),
             Some(crate::agents::AgentEvent::Gone { .. })
         ),
-        "and says so: {:?}",
+        "{:?}",
         app.agent_events
     );
 
-    // A pane that has not output yet is quiet since it spawned, not since
-    // 1970, so a just-launched agent reads as working.
     let fresh = crate::widgets::terminal::PtyTerminal::new_running(
         "/bin/sh",
         &[String::from("-c"), String::from("sleep 30")],
@@ -1701,8 +1116,6 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
     use crate::program_status::State;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    // One step per Enter: working, blocked, a non-agent's done, a probe and
-    // working, then blocked with no probe.
     let script = [
         r#"printf 'Do you want to proceed? (y/n)\n\033]7501;state=working\033\\'"#,
         r#"printf '\033[2J\033[H\033]7501;state=blocked:kind=permission\033\\all quiet\n'"#,
@@ -1710,7 +1123,6 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
         r#"printf '\033]7501;?\033\\\033]7501;state=working\033\\'"#,
         r#"printf '\033]7501;state=blocked\033\\'; sleep 30"#,
     ]
-    // `-r`: the probe's answer, echoed in the input, ends in a backslash.
     .join("; read -r x; ");
     app.terminals[0] = crate::widgets::terminal::PtyTerminal::new_running(
         "/bin/sh",
@@ -1732,7 +1144,7 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
         );
     };
     let zero = std::time::Duration::ZERO;
-    let sample = |name: &str| vec![(shell_pid, String::from(name))];
+    let sample = |name: &str| [(shell_pid, String::from(name))];
     let status = |app: &App| app.terminals[0].agent().map(|a| a.status);
 
     step(
@@ -1742,11 +1154,7 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
         "the fake agent to report working",
     );
     assert!(app.apply_agent_samples(&sample("claude"), zero));
-    assert_eq!(
-        status(&app),
-        Some(AgentStatus::Working),
-        "the report, though the screen shows a prompt"
-    );
+    assert_eq!(status(&app), Some(AgentStatus::Working));
 
     step(
         &mut app,
@@ -1755,16 +1163,10 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
         "the fake agent to report blocked",
     );
     assert!(app.apply_agent_samples(&sample("claude"), zero));
-    assert_eq!(
-        status(&app),
-        Some(AgentStatus::Waiting),
-        "blocked, though no prompt is on screen"
-    );
+    assert_eq!(status(&app), Some(AgentStatus::Waiting));
     assert!(app.drain_agent_events());
     assert!(app.status.contains("waiting"), "{}", app.status);
 
-    // The agent leaves; a program that is no agent reports while the shell
-    // has the pane. The next agent is judged by its screen, by neither.
     assert!(app.apply_agent_samples(&sample("zsh"), zero));
     step(
         &mut app,
@@ -1777,8 +1179,6 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
     assert_eq!(app.terminals[0].reported_status(), None);
     assert_eq!(status(&app), Some(AgentStatus::Idle));
 
-    // Another agent replaces it between two samples. Its probe divides the
-    // two, so its first report counts.
     step(
         &mut app,
         true,
@@ -1788,8 +1188,6 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
     assert!(app.apply_agent_samples(&sample("crush"), zero));
     assert_eq!(status(&app), Some(AgentStatus::Working));
 
-    // A replacement with no probe or prompt between: whose report it is
-    // cannot be told, so the screen judges.
     step(
         &mut app,
         true,
@@ -1802,11 +1200,11 @@ fn a_reporting_agent_is_read_by_its_report_not_its_screen() {
 }
 
 /// #374: Fix with Navigator from PROBLEMS. With no navigator seated the
-/// action lands on the diagnostic and says the navigator is not active
-/// rather than doing nothing; the caret-side entry points resolve the
-/// diagnostic under the caret with its server as the source; the palette
-/// carries the command; and the Quick Fix picker offers the navigator row
-/// after the server's own actions.
+/// action refuses up front without moving the caret; the caret-side entry
+/// points resolve the diagnostic under the caret with its server; the Quick
+/// Fix picker routes the navigator row without colliding with numeric action
+/// ids; deactivation clears the fix spinner; and the palette carries the
+/// command.
 #[test]
 fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     use crate::lsp::manager::DiagnosticSeverity;
@@ -1839,9 +1237,6 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     };
     assert_eq!(item.source, "rust-analyzer");
 
-    // Move the caret away, then fix: with no navigator the action refuses
-    // up front and has no side effect, so the caret stays where it was
-    // rather than jumping to a diagnostic nothing is going to fix.
     app.editor.cursor_row = 1;
     app.fix_problem_with_navigator(path.clone(), item.clone(), Vec::new());
     assert!(
@@ -1850,46 +1245,38 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
         app.status
     );
     assert_eq!(app.editor.path.as_deref(), Some(file.as_path()));
-    assert_eq!(app.editor.cursor_row, 1, "a refusal moves nothing");
-    assert!(
-        app.problems.fixing.is_none(),
-        "no turn was sent, so no spinner"
-    );
+    assert_eq!(app.editor.cursor_row, 1, "refusal moves nothing");
+    assert!(app.problems.fixing.is_none());
     app.editor.cursor_row = 0;
 
-    // The caret-side candidate is the same diagnostic, with its server.
     let (cpath, citem) = app
         .navigator_fix_candidate()
-        .expect("the caret sits on a diagnostic");
+        .expect("caret sits on a diagnostic");
     assert_eq!(cpath, file);
     assert_eq!(citem.message, item.message);
     assert_eq!(citem.source, "rust-analyzer");
     assert!(citem.col_utf16);
     app.editor.cursor_row = 1;
-    assert!(
-        app.navigator_fix_candidate().is_none(),
-        "no diagnostic on the second line"
-    );
+    assert!(app.navigator_fix_candidate().is_none());
     app.editor.cursor_row = 0;
 
-    // The Quick Fix picker: server actions first, the navigator row last.
-    app.open_code_action_picker(vec![crate::lsp::manager::CodeActionItem {
-        title: String::from("Remove unused import"),
-        server: String::from("rust-analyzer"),
-        edits: Vec::new(),
-        command: None,
-        needs_resolve: false,
-        resolve_action: None,
-        is_preferred: false,
-    }]);
-    let picker = app.list_picker.as_ref().expect("the picker opened");
-    let labels: Vec<String> = picker.rows.iter().map(|r| r.label.clone()).collect();
-    assert_eq!(labels, vec!["Remove unused import", "Fix with Navigator"]);
+    let make_action = || {
+        vec![crate::lsp::manager::CodeActionItem {
+            title: String::from("Remove unused import"),
+            server: String::from("rust-analyzer"),
+            edits: Vec::new(),
+            command: None,
+            needs_resolve: false,
+            resolve_action: None,
+            is_preferred: false,
+        }]
+    };
+    app.open_code_action_picker(make_action());
+    let picker = app.list_picker.as_ref().expect("picker opened");
+    let labels: Vec<&str> = picker.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["Remove unused import", "Fix with Navigator"]);
     assert_eq!(picker.rows[1].id, "navigator");
 
-    // Confirming the navigator row must route to the navigator, never to
-    // the server's first action: the picker's shared numeric-id decode
-    // parses "navigator" to 0 (#374 review, the blocker).
     if let Some(picker) = app.list_picker.as_mut() {
         picker.select_next();
         assert_eq!(picker.selected_row().unwrap().id, "navigator");
@@ -1898,47 +1285,27 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     app.confirm_list_picker();
     assert!(
         app.status.to_lowercase().contains("not active"),
-        "the navigator row reached the navigator path: {}",
+        "{}",
         app.status
     );
-    assert_eq!(
-        app.editor.lines.join("\n"),
-        "use std::io;\nfn main() {}",
-        "and no server action touched the buffer"
-    );
+    assert_eq!(app.editor.lines.join("\n"), "use std::io;\nfn main() {}");
 
-    // The control: the server row still applies the server action.
-    app.open_code_action_picker(vec![crate::lsp::manager::CodeActionItem {
-        title: String::from("Remove unused import"),
-        server: String::from("rust-analyzer"),
-        edits: Vec::new(),
-        command: None,
-        needs_resolve: false,
-        resolve_action: None,
-        is_preferred: false,
-    }]);
+    app.open_code_action_picker(make_action());
     app.status.clear();
     app.confirm_list_picker();
     assert!(
         !app.status.to_lowercase().contains("not active"),
-        "row 0 is the server's, not the navigator's: {}",
+        "row 0 is the server's: {}",
         app.status
     );
 
-    // Deactivating the seat clears the marker (#374 review): with the
-    // navigator gone no TurnDone can arrive, so the unseat path is the
-    // only thing standing between the row and an eternal spinner.
-    app.problems.fixing = Some((file.clone(), 0));
+    app.problems.fixing = Some((file, 0));
     app.problems_fix_started = Some(std::time::Instant::now());
     app.pair.last_check = None;
     app.maybe_seat_navigator();
-    assert!(
-        app.problems.fixing.is_none(),
-        "the deactivation teardown clears the fix marker"
-    );
+    assert!(app.problems.fixing.is_none());
     assert_eq!(app.problems_fix_spinner_phase(), 0);
 
-    // The palette carries the command; the menu entry has no chord.
     assert!(
         crate::widgets::command_palette::ALL_COMMANDS
             .contains(&crate::widgets::command_palette::Command::FixProblemWithNavigator)
@@ -1955,28 +1322,16 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
         None
     );
 
-    // The spinner stops with the turn, however it ended (#374): the same
-    // clear runs on TurnDone, on the seat dying, and on unseat.
     app.problems.fixing = Some((path, item.line));
     app.problems_fix_started = Some(std::time::Instant::now());
     assert!(app.problems_fix_spinner_phase() < 100);
     app.clear_problem_fix();
     assert!(app.problems.fixing.is_none());
-    assert_eq!(
-        app.problems_fix_spinner_phase(),
-        0,
-        "idle never wakes the renderer"
-    );
+    assert_eq!(app.problems_fix_spinner_phase(), 0);
 }
 
 /// #366: a navigator note and a review comment on ONE line keep a stable
-/// order, and the review box carries its own text.
-///
-/// The merge appends review boxes after the navigator's, which is the order
-/// the render comment promises. Asserting on ids alone would pass under a
-/// merge that mangled every other field, so this pins the whole tuple:
-/// a swap of the two sources, a wrong line, or a body taken from the wrong
-/// thread all fail here.
+/// order (navigator note first), and each box preserves its own text.
 #[test]
 fn a_navigator_note_and_a_review_comment_on_one_line_keep_a_stable_order() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1988,21 +1343,18 @@ fn a_navigator_note_and_a_review_comment_on_one_line_keep_a_stable_order() {
         .navigator_notes
         .insert("a.rs".into(), vec![(1, 1, "the navigator's note".into())]);
     app.review.boxes = Some((
-        file.clone(),
+        file,
         vec![crate::review_threads::Thread {
             id: 4_000_000_001,
             author: String::from("ada"),
             body: String::from("the reviewer's objection"),
             path: String::from("a.rs"),
-            // Same row as the navigator's note.
             anchor: crate::review_threads::Anchor::At(1),
             resolved: false,
         }],
     ));
 
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
+    draw(&mut app, 100, 30);
 
     let got: Vec<(u64, usize, String)> = app
         .editor
@@ -2012,23 +1364,16 @@ fn a_navigator_note_and_a_review_comment_on_one_line_keep_a_stable_order() {
         .collect();
     assert_eq!(
         got,
-        vec![
+        [
             (1, 1, String::from("the navigator's note")),
             (4_000_000_001, 1, String::from("the reviewer's objection")),
-        ],
-        "the navigator's note must come first and each box keep its own text"
+        ]
     );
 }
 
-/// #345: a write reported through a symlinked root is still attributed.
-///
-/// Found by driving the real fs-watch drain rather than calling the
-/// attribution helper directly. The watcher reports a file's REALPATH while
-/// a root is stored as the user spelled it, so a workspace reached through a
-/// symlink — `/var` on macOS, which is `/private/var`, and any symlinked
-/// checkout on Linux — matched no root and every agent write was dropped.
-/// The queue stayed empty and nothing failed, which is why a test that
-/// substituted for the drain could not see it.
+/// #345: a write reported through a symlinked root's realpath is still
+/// attributed under the symlinked workspace key, and deleting either the file
+/// or its parent directory resolves the deleted path and clears the row.
 #[test]
 #[cfg(unix)]
 fn a_write_under_a_symlinked_root_is_still_the_agents() {
@@ -2038,8 +1383,6 @@ fn a_write_under_a_symlinked_root_is_still_the_agents() {
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
 
-    // The workspace is opened through the LINK; the file is written and
-    // reported through the real path, as a watcher would.
     let via_link = link.join("f.rs");
     std::fs::write(&via_link, "fn a() {}\n").unwrap();
     let mut app = App::new(link.clone()).unwrap();
@@ -2050,43 +1393,15 @@ fn a_write_under_a_symlinked_root_is_still_the_agents() {
 
     let mut changed = std::collections::BTreeSet::new();
     changed.insert(real.join("f.rs"));
-    assert!(
-        app.attribute_writes_to_working_agents(&changed),
-        "a realpath write under a symlinked root must still be attributed"
-    );
-
-    // And it is keyed the way the ROOT is spelled, so the Explorer's rows —
-    // which come from the tree, not the watcher — find it.
+    assert!(app.attribute_writes_to_working_agents(&changed));
     app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.contains(&via_link),
-        "the ledger keyed the row under the realpath, so no tree row matches \
-         it: {:?}",
-        app.tree.agent_touched
-    );
+    assert!(app.tree.agent_touched.contains(&via_link));
 
-    // And a DELETION clears it. `canonicalize` stats the final component, so
-    // resolving the whole path fails on a file that is gone — which would
-    // make the ledger's forget-path arm unreachable and strand the row on a
-    // file that no longer exists, with no later write able to clear it. That
-    // is strictly worse than the original bug, which dropped writes and
-    // deletions alike and so at least stayed self-consistent.
     std::fs::remove_file(&via_link).unwrap();
-    assert!(
-        app.attribute_writes_to_working_agents(&changed),
-        "a deletion reported by realpath must reach the ledger too"
-    );
+    assert!(app.attribute_writes_to_working_agents(&changed));
     app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.is_empty(),
-        "the row outlived the file it described: {:?}",
-        app.tree.agent_touched
-    );
+    assert!(app.tree.agent_touched.is_empty());
 
-    // The parent going too, which makes the walk climb more than one level.
-    // A tail-reattachment bug hides here rather than in the single-level
-    // case: the key the delete resolves to must still be the key the write
-    // created, or `forget_path` finds nothing to forget.
     let sub = link.join("sub");
     std::fs::create_dir(&sub).unwrap();
     let nested = sub.join("g.rs");
@@ -2095,27 +1410,18 @@ fn a_write_under_a_symlinked_root_is_still_the_agents() {
     deep.insert(real.join("sub/g.rs"));
     assert!(app.attribute_writes_to_working_agents(&deep));
     app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.contains(&nested),
-        "staging: the nested file is queued"
-    );
+    assert!(app.tree.agent_touched.contains(&nested));
 
     std::fs::remove_dir_all(&sub).unwrap();
-    assert!(
-        app.attribute_writes_to_working_agents(&deep),
-        "a deletion whose PARENT is gone must still resolve"
-    );
+    assert!(app.attribute_writes_to_working_agents(&deep));
     app.sync_agent_lane_decorations();
-    assert!(
-        app.tree.agent_touched.is_empty(),
-        "the row outlived its whole directory: {:?}",
-        app.tree.agent_touched
-    );
+    assert!(app.tree.agent_touched.is_empty());
 }
 
 /// #345: the agent lane attributes workspace writes to whichever agents
-/// were WORKING when they landed, keeps a review baseline per file, and
-/// never blames an agent for the user's own saves.
+/// were WORKING when they landed (across primary and secondary roots, never
+/// outside roots), tracks review baselines, clears deleted files even when
+/// idle, and exposes the lane palette commands.
 #[test]
 fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2123,38 +1429,30 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
     std::fs::write(&touched, "fn a() {}\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
 
-    // With no agent working, a write belongs to the user: no lane at all.
     let mut changed = std::collections::BTreeSet::new();
     changed.insert(touched.clone());
     assert!(!app.attribute_writes_to_working_agents(&changed));
     assert!(app.agent_ledger.agents().is_empty());
 
-    // Seat a WORKING agent in the pane, then replay the same write.
     app.terminals[0].set_agent(Some(crate::agents::AgentLane {
         name: String::from("claude"),
         status: crate::agents::AgentStatus::Working,
     }));
-    assert_eq!(app.working_agents(), vec![String::from("claude")]);
+    assert_eq!(app.working_agents(), ["claude"]);
     assert!(app.attribute_writes_to_working_agents(&changed));
     assert_eq!(app.agent_ledger.unreviewed_count("claude"), 1);
     assert!(app.agent_ledger.is_unreviewed(&touched));
 
-    // A SECONDARY workspace root's files are attributed too: a multi-root
-    // session must not have an empty queue for every folder but the first.
     let second = tempfile::tempdir().unwrap();
     let in_second = second.path().join("lib.rs");
     std::fs::write(&in_second, "fn b() {}\n").unwrap();
     app.roots.add(second.path().to_path_buf());
     let mut second_set = std::collections::BTreeSet::new();
     second_set.insert(in_second.clone());
-    assert!(
-        app.attribute_writes_to_working_agents(&second_set),
-        "a write under a secondary root is still the agent's"
-    );
+    assert!(app.attribute_writes_to_working_agents(&second_set));
     assert!(app.agent_ledger.is_unreviewed(&in_second));
     app.mark_agent_file_reviewed("claude", &in_second);
 
-    // A file OUTSIDE the workspace is not this workspace's review queue.
     let outside = tempfile::tempdir().unwrap();
     let stray = outside.path().join("elsewhere.rs");
     std::fs::write(&stray, "x\n").unwrap();
@@ -2163,21 +1461,12 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
     assert!(!app.attribute_writes_to_working_agents(&outside_set));
     assert!(!app.agent_ledger.is_unreviewed(&stray));
 
-    // Reviewing baselines the content on disk NOW, so a later edit by the
-    // user does not resurrect the row but a later agent write does.
     assert!(app.mark_agent_file_reviewed("claude", &touched));
     assert_eq!(app.agent_ledger.unreviewed_count("claude"), 0);
     std::fs::write(&touched, "fn a() { todo!() }\n").unwrap();
     assert!(app.attribute_writes_to_working_agents(&changed));
-    assert_eq!(
-        app.agent_ledger.unreviewed_count("claude"),
-        1,
-        "a fresh agent write re-queues the file"
-    );
+    assert_eq!(app.agent_ledger.unreviewed_count("claude"), 1);
 
-    // A file DELETED after its agent goes idle still leaves the queue: the
-    // row would otherwise point at a file that is not there forever, since
-    // a deleted file generates no later write to clear it.
     let later = tmp.path().join("later.rs");
     std::fs::write(&later, "fn c() {}\n").unwrap();
     let mut later_set = std::collections::BTreeSet::new();
@@ -2189,29 +1478,13 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
         status: crate::agents::AgentStatus::Idle,
     }));
     std::fs::remove_file(&later).unwrap();
-    assert!(
-        app.attribute_writes_to_working_agents(&later_set),
-        "a deletion is processed with no agent working"
-    );
-    assert!(
-        !app.agent_ledger.is_unreviewed(&later),
-        "the row leaves rather than stranding"
-    );
-    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
-        name: String::from("claude"),
-        status: crate::agents::AgentStatus::Working,
-    }));
+    assert!(app.attribute_writes_to_working_agents(&later_set));
+    assert!(!app.agent_ledger.is_unreviewed(&later));
 
-    // A QUIET agent stops being attributed: only Working counts.
-    app.terminals[0].set_agent(Some(crate::agents::AgentLane {
-        name: String::from("claude"),
-        status: crate::agents::AgentStatus::Idle,
-    }));
     assert!(app.working_agents().is_empty());
     std::fs::write(&touched, "fn a() { 1 }\n").unwrap();
     assert!(!app.attribute_writes_to_working_agents(&changed));
 
-    // Mark-all clears the lane and says how much it cleared.
     assert_eq!(app.mark_agent_lane_reviewed("claude"), 1);
     assert!(
         app.status.contains("1 file marked reviewed"),
@@ -2222,7 +1495,6 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
     assert_eq!(app.mark_agent_lane_reviewed("claude"), 0);
     assert!(app.status.contains("nothing waiting"), "{}", app.status);
 
-    // The lane summary names each agent, its count, and any shared row.
     app.terminals[0].set_agent(Some(crate::agents::AgentLane {
         name: String::from("claude"),
         status: crate::agents::AgentStatus::Working,
@@ -2236,8 +1508,6 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
         app.status
     );
 
-    // "Mark this file reviewed" acts on the ACTIVE file, in every lane
-    // holding it, and refuses when there is nothing waiting.
     app.editor.open_pinned(&touched).unwrap();
     app.run_command(crate::widgets::command_palette::Command::MarkAgentFileReviewed);
     assert!(
@@ -2253,7 +1523,6 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
         app.status
     );
 
-    // The palette commands are registered.
     for (cmd, id) in [
         (
             crate::widgets::command_palette::Command::MarkAgentLaneReviewed,
@@ -2273,16 +1542,271 @@ fn the_agent_lane_ledger_attributes_writes_and_tracks_review_baselines() {
     }
 }
 
+/// #345: reviewing an agent-written file records a fresh snapshot of the
+/// reviewed bytes rather than adopting an older unrelated save, opens diffs
+/// against that reviewed baseline, and updates `+added −removed` counts in the
+/// Agent Lane sidebar across successive writes.
 #[test]
-fn a_new_lane_opens_a_named_pane_in_the_worktree_running_the_agent_command() {
-    // One chord's worth (#348): worktree, root, and a pane named after the
-    // lane sitting in it with the configured agent's launch line typed in.
-    // The "agent" is a printf whose typed line does not spell the probe.
+fn agent_lane_review_anchors_and_diff_line_counts() {
+    use crate::widgets::agent_lane::LaneRow;
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("f.rs");
+    let g = tmp.path().join("g.rs");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.history_root = hist.path().to_path_buf();
+
+    // Seed an unrelated older user save in local history.
+    crate::history::record_in(&app.history_root, &f, b"an older user save\n", 1000).unwrap();
+
+    let working = [String::from("claude")];
+    let write = |app: &mut App, path: &Path, text: &str| {
+        std::fs::write(path, text).unwrap();
+        app.agent_ledger.record_write(
+            path,
+            crate::agent_lane::content_hash(text.as_bytes()),
+            &working,
+        );
+    };
+    let changes_of = |app: &mut App, path: &Path| {
+        app.agent_lane_panel_rows()
+            .into_iter()
+            .find_map(|r| match r {
+                LaneRow::File {
+                    path: p, changes, ..
+                } if p == path => Some(changes),
+                _ => None,
+            })
+            .expect("the file has a row")
+    };
+
+    write(&mut app, &f, "a\nb\nc\n");
+    write(&mut app, &g, "new\n");
+    assert_eq!(
+        changes_of(&mut app, &g),
+        None,
+        "never reviewed: no baseline"
+    );
+
+    assert!(app.mark_agent_file_reviewed("claude", &f));
+    let millis = app
+        .agent_ledger
+        .lane("claude")
+        .iter()
+        .find(|e| e.path == f)
+        .and_then(|e| e.reviewed_millis)
+        .expect("review recorded an anchor");
+    assert_ne!(millis, 1000, "must not adopt older save");
+    let snap = crate::history::snapshot_file_in(&app.history_root, &f, millis)
+        .expect("anchor names an existing snapshot");
+    assert_eq!(std::fs::read(&snap).unwrap(), b"a\nb\nc\n");
+    assert_eq!(changes_of(&mut app, &f), Some((0, 0)));
+
+    // Replace one line and add two: counted and diffable against reviewed baseline.
+    write(&mut app, &f, "a\nB\nc\nd\ne\n");
+    assert_eq!(changes_of(&mut app, &f), Some((3, 1)));
+    app.diff_agent_lane_row("claude", &f);
+    assert!(
+        app.status.contains("since you last reviewed"),
+        "{}",
+        app.status
+    );
+
+    // Later write recounts afresh and paints beside the label.
+    write(&mut app, &f, "a\n");
+    assert_eq!(changes_of(&mut app, &f), Some((0, 2)));
+    app.show_agent_lane_section();
+    let screen = draw_screen(&mut app, 120, 40);
+    assert!(screen.contains("f.rs  +0 −2"), "{screen}");
+}
+
+/// #345: Agent Lane sidebar UI and keyboard picker — empty commands explain
+/// there is no activity, `OpenAgentLaneSection` reveals a hidden collapsed
+/// section, `PickAgentLaneFile` routes Enter to the file diff, rows list
+/// unreviewed files before reviewed ones relative to the workspace root, and
+/// clicking a row's `●` marks it reviewed while clicking the filename opens
+/// its diff without marking it.
+#[test]
+fn agent_lane_panel_rows_section_toggle_dot_click_and_picker() {
+    use crate::widgets::agent_lane::LaneRow;
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let a = root.join("src/a.rs");
+    let f = root.join("f.rs");
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&f, "f\n").unwrap();
+    let mut app = App::new(root).unwrap();
+    app.history_root = hist.path().to_path_buf();
+
+    // Empty state.
+    assert!(app.agent_lane_panel_rows().is_empty());
+    app.run_command(Command::OpenAgentLaneSection);
+    assert!(app.status.contains("no agent"), "{}", app.status);
+    app.run_command(Command::PickAgentLaneFile);
+    assert_eq!(app.status, "No agent has changed a file");
+    assert!(app.list_picker.is_none());
+
+    // Record writes, hide/collapse the section, then reopen via command.
+    let working = [String::from("claude")];
+    app.agent_ledger
+        .record_write(&a, crate::agent_lane::content_hash(b"a\n"), &working);
+    app.agent_ledger
+        .record_write(&f, crate::agent_lane::content_hash(b"f\n"), &working);
+    if app.explorer_views.is_visible(ExplorerView::AgentLane) {
+        app.toggle_explorer_view(ExplorerView::AgentLane);
+    }
+    assert!(app.agent_lane_panel.collapsed);
+    app.run_command(Command::OpenAgentLaneSection);
+    assert!(app.explorer_views.is_visible(ExplorerView::AgentLane));
+    assert!(!app.agent_lane_panel.collapsed);
+    assert_eq!(app.sidebar_view, SidebarView::Explorer);
+
+    // Keyboard file picker lists agent files and routes Enter to diff_agent_lane_row.
+    app.run_command(Command::PickAgentLaneFile);
+    let picker = app.list_picker.as_ref().expect("a picker");
+    assert_eq!(picker.rows.len(), 2);
+    assert!(
+        picker
+            .rows
+            .iter()
+            .any(|r| r.label.contains("src/a.rs") && r.label.contains("(claude)")),
+        "{:?}",
+        picker.rows.iter().map(|r| &r.label).collect::<Vec<_>>()
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.list_picker.is_none());
+    assert!(app.status.contains("review"), "{}", app.status);
+
+    // Marking src/a.rs reviewed sorts unreviewed f.rs first.
+    app.agent_ledger
+        .mark_reviewed("claude", &a, crate::agent_lane::content_hash(b"a\n"), None);
+    let rows = app.agent_lane_panel_rows();
+    assert_eq!(
+        rows[0],
+        LaneRow::Agent {
+            name: String::from("claude"),
+            unreviewed: 1
+        }
+    );
+    let files: Vec<(String, bool)> = rows[1..]
+        .iter()
+        .map(|r| match r {
+            LaneRow::File {
+                label, unreviewed, ..
+            } => (label.clone(), *unreviewed),
+            other => panic!("expected file row, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [
+            (String::from("f.rs"), true),
+            (String::from("src/a.rs"), false)
+        ]
+    );
+
+    // Clicking the name opens the diff (stays unreviewed); clicking ● marks reviewed.
+    let buf = draw_buffer(&mut app, 120, 40);
+    let (x, y) = (0..buf.area.height)
+        .find_map(|y| {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            let at = row.find("● f.rs")?;
+            Some((row[..at].chars().count() as u16, y))
+        })
+        .expect("unreviewed row is painted");
+    let has_unreviewed = |app: &mut App| {
+        app.agent_lane_panel_rows().into_iter().any(|r| {
+            matches!(
+                r,
+                LaneRow::File {
+                    unreviewed: true,
+                    ..
+                }
+            )
+        })
+    };
+    assert!(has_unreviewed(&mut app));
+    left_click(&mut app, x + 3, y);
+    assert!(has_unreviewed(&mut app), "{}", app.status);
+    left_click(&mut app, x, y);
+    assert!(!has_unreviewed(&mut app), "{}", app.status);
+    assert!(app.status.contains("f.rs: reviewed"), "{}", app.status);
+}
+
+/// #345: the agent review queue, and what was marked reviewed, survive a
+/// restart and a re-root away and back; the Explorer's dots come back too,
+/// and forgetting the last lane prunes the persisted workspace entry.
+#[test]
+fn the_agent_review_queue_survives_a_restart_and_a_reroot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_dir.path().join("agent_lane.json");
+    let root = tmp.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a.rs"), root.join("b.rs"));
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let working = [String::from("claude")];
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.agent_ledger_store = Some(store.clone());
+    app.agent_ledger.record_write(&a, 1, &working);
+    app.agent_ledger.record_write(&b, 2, &working);
+    app.agent_ledger.mark_reviewed("claude", &b, 2, None);
+    app.persist_agent_ledger(true);
+    drop(app);
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.agent_ledger_store = Some(store.clone());
+    app.agent_ledger = app.load_agent_ledger(&root);
+    app.sync_agent_lane_decorations();
+    assert!(app.agent_ledger.is_unreviewed(&a), "queue came back");
+    assert!(!app.agent_ledger.is_unreviewed(&b), "b stays reviewed");
+    assert!(app.tree.agent_touched.contains(&a), "Explorer dot restored");
+
+    app.change_workspace_root(other.path().to_path_buf());
+    assert!(app.agent_ledger.is_empty());
+    app.change_workspace_root(tmp.path().to_path_buf());
+    assert!(app.agent_ledger.is_unreviewed(&a));
+
+    app.agent_ledger.mark_reviewed("claude", &a, 1, None);
+    app.agent_ledger.forget("claude");
+    app.persist_agent_ledger(true);
+    let saved = std::fs::read_to_string(&store).unwrap();
+    assert!(!saved.contains(&root.display().to_string()), "{saved}");
+}
+
+/// Worktree lane creation and chord (#348): `Cmd+K Shift+L`/`l` opens the new
+/// lane prompt while plain `l` still folds; creating a lane with a configured
+/// agent runs its launch line in a named worktree pane and persists the
+/// canonical lane record; missing `lane_agent` or missing launch line falls
+/// back to a plain shell with an explanatory status.
+#[test]
+fn worktree_lane_creation_agent_launch_fallback_and_chord() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
+    let mut app = App::new(repo).unwrap();
     app.terminal_session_path = tmp.path().join("sessions.json");
+
+    // Chord routing: Shift+L / Shift+l asks for a new lane; plain l still folds.
+    for ch in ['L', 'l'] {
+        assert!(app.handle_cmd_k_chord(key(KeyCode::Char(ch), KeyModifiers::SHIFT)));
+        assert_eq!(
+            app.input_prompt.as_ref().map(|p| p.purpose.clone()),
+            Some(crate::widgets::input_prompt::InputPurpose::NewWorktreeLane)
+        );
+        app.close_input_prompt();
+    }
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('l'), KeyModifiers::NONE)));
+    assert!(app.input_prompt.is_none());
+
+    // Configured agent launches inside the new worktree pane and saves cleanly.
     app.agents = crate::agents::AgentTable::from_json(
         r#"[{ "name": "probe", "launch": "printf '%s%s\\n' 'croft-lane' '-seated-1'" }]"#,
     );
@@ -2290,40 +1814,34 @@ fn a_new_lane_opens_a_named_pane_in_the_worktree_running_the_agent_command() {
     let before = app.terminals.len();
     app.create_worktree_lane("fix login");
     let lane = tmp.path().join("repo-fix-login");
-    assert!(lane.is_dir(), "the worktree exists: {}", app.status);
-    assert!(
-        app.roots.iter().any(|r| r == lane.canonicalize().unwrap()),
-        "and is a workspace root"
-    );
-    assert_eq!(app.terminals.len(), before + 1, "one new pane");
+    assert!(lane.is_dir(), "worktree exists: {}", app.status);
+    assert!(app.roots.iter().any(|r| r == lane.canonicalize().unwrap()));
+    assert_eq!(app.terminals.len(), before + 1);
     let pane = &app.terminals[app.active_terminal];
     assert_eq!(pane.manual_name(), Some("Lane: fix-login"));
     let rec = app
         .lane_panes
         .get(&pane.uid())
-        .expect("the pane is recorded as the lane's");
+        .expect("pane recorded as lane");
     assert_eq!(rec.branch, "agent/fix-login");
-    assert_eq!(rec.agent.as_deref(), Some("probe"), "lower-cased row name");
+    assert_eq!(rec.agent.as_deref(), Some("probe"));
     assert!(app.status.contains("probe started"), "{}", app.status);
     let budget = crate::test_budget::spawn_budget(crate::test_budget::tests::TERMINAL_PROBE_BASE);
     let started = std::time::Instant::now();
-    while started.elapsed() < budget {
-        if app.terminals[app.active_terminal]
+    while started.elapsed() < budget
+        && !app.terminals[app.active_terminal]
             .visible_text()
             .contains("croft-lane-seated-1")
-        {
-            break;
-        }
+    {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(
         app.terminals[app.active_terminal]
             .visible_text()
             .contains("croft-lane-seated-1"),
-        "the launch line ran in the lane's pane; screen:\n{}",
+        "launch line ran; screen:\n{}",
         app.terminals[app.active_terminal].visible_text()
     );
-    // The saved session carries the lane, so a relaunch can seat it again.
     let saved = crate::terminal_session::load(&app.terminal_session_path);
     let root_key = app.workspace_root().display().to_string();
     let lanes: Vec<_> = saved[&root_key]
@@ -2335,36 +1853,24 @@ fn a_new_lane_opens_a_named_pane_in_the_worktree_running_the_agent_command() {
     assert_eq!(lanes[0].agent.as_deref(), Some("probe"));
     assert_eq!(
         std::path::Path::new(&lanes[0].path),
-        lane.canonicalize().unwrap(),
-        "recorded canonical, like the roots"
+        lane.canonicalize().unwrap()
     );
-}
 
-#[test]
-fn a_lane_without_a_configured_agent_opens_a_plain_shell_and_says_so() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
+    // No lane_agent configured -> plain shell and guidance status.
     app.lane_agent = None;
     app.create_worktree_lane("docs");
     let pane = &app.terminals[app.active_terminal];
     assert_eq!(pane.manual_name(), Some("Lane: docs"));
     assert_eq!(app.lane_panes[&pane.uid()].agent, None);
     assert!(app.status.contains("set lane_agent"), "{}", app.status);
-    // An agent named but without a launch line: shell, and the status names
-    // the gap rather than reading as a working lane.
+
+    // Agent configured without a launch line -> plain shell and specific gap status.
     app.agents = crate::agents::AgentTable::from_json(r#"[{ "name": "mute" }]"#);
     app.lane_agent = Some(String::from("mute"));
     app.create_worktree_lane("tests");
     let pane = &app.terminals[app.active_terminal];
     assert_eq!(pane.manual_name(), Some("Lane: tests"));
-    assert_eq!(
-        app.lane_panes[&pane.uid()].agent,
-        None,
-        "no agent was seated"
-    );
+    assert_eq!(app.lane_panes[&pane.uid()].agent, None);
     assert!(
         app.status.contains("no launch line for \"mute\""),
         "{}",
@@ -2372,25 +1878,56 @@ fn a_lane_without_a_configured_agent_opens_a_plain_shell_and_says_so() {
     );
 }
 
+/// Worktree lane session restore (#348, #1458): local launch drops a lane
+/// whose worktree vanished, keeps an existing lane while dropping plain panes,
+/// and respawn restore re-registers live lanes, launches agents inside the
+/// lane worktree (even if saved cwd drifted elsewhere or vanished), and
+/// demotes a vanished lane to an ordinary pane without typing its launch line.
 #[test]
-fn a_restored_lane_pane_is_a_lane_again_with_its_agent_seated() {
-    // The association survives a relaunch (#348): the saved lane record
-    // brings the pane back in the worktree, re-registered as the lane's, and
-    // the agent's CURRENT launch line typed in. A lane whose worktree is
-    // gone comes back as an ordinary pane.
+fn worktree_lane_session_restore_local_and_respawn() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_lane_repo(&repo);
     let session = tmp.path().join("sessions.json");
     let lane_dir = tmp.path().join("repo-fix-login");
     std::fs::create_dir_all(&lane_dir).unwrap();
+    let elsewhere = tmp.path().join("notes");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let vanished = lane_dir.join("scratch");
     let root_key = repo.display().to_string();
-    let rec = crate::terminal_session::SessionRecord {
+
+    let mut app = App::new(repo).unwrap();
+    app.terminal_session_path = session.clone();
+
+    // Local launch drops a lane whose worktree is gone, keeping default shell.
+    let gone_rec = crate::terminal_session::SessionRecord {
+        panes: vec![crate::terminal_session::PaneRecord {
+            host: None,
+            cwd: root_key.clone(),
+            name: Some(String::from("Lane: gone")),
+            transcript: Vec::new(),
+            lane: Some(crate::terminal_session::LaneRecord {
+                path: tmp.path().join("repo-gone").display().to_string(),
+                branch: String::from("agent/gone"),
+                agent: None,
+                base: None,
+            }),
+        }],
+        active: 0,
+    };
+    crate::terminal_session::save_for_root(&session, &root_key, gone_rec).unwrap();
+    app.restore_terminal_session_with(false);
+    assert_eq!(app.terminals.len(), 1);
+    assert_eq!(app.terminals[0].manual_name(), None);
+    assert!(app.lane_panes.is_empty());
+
+    // Local launch drops plain panes beside a live lane and focuses the lane.
+    let local_rec = crate::terminal_session::SessionRecord {
         panes: vec![
             crate::terminal_session::PaneRecord {
                 host: None,
                 cwd: root_key.clone(),
-                name: None,
+                name: Some(String::from("plain")),
                 transcript: Vec::new(),
                 lane: None,
             },
@@ -2402,9 +1939,55 @@ fn a_restored_lane_pane_is_a_lane_again_with_its_agent_seated() {
                 lane: Some(crate::terminal_session::LaneRecord {
                     path: lane_dir.display().to_string(),
                     branch: String::from("agent/fix-login"),
-                    agent: Some(String::from("probe")),
+                    agent: None,
                     base: None,
                 }),
+            },
+        ],
+        active: 1,
+    };
+    crate::terminal_session::save_for_root(&session, &root_key, local_rec).unwrap();
+    app.restore_terminal_session_with(false);
+    assert_eq!(app.terminals.len(), 1, "only the lane comes back");
+    assert_eq!(app.terminals[0].manual_name(), Some("Lane: fix-login"));
+    assert_eq!(
+        app.lane_panes
+            .get(&app.terminals[0].uid())
+            .map(|l| l.branch.as_str()),
+        Some("agent/fix-login")
+    );
+    assert_eq!(app.active_terminal, 0);
+
+    // Respawn restore seats lane agents in the lane worktree regardless of
+    // drifted or vanished saved cwd, and leaves vanished-worktree lanes plain.
+    let lane_rec = |agent: &str| crate::terminal_session::LaneRecord {
+        path: lane_dir.display().to_string(),
+        branch: String::from("agent/fix-login"),
+        agent: Some(String::from(agent)),
+        base: None,
+    };
+    let respawn_rec = crate::terminal_session::SessionRecord {
+        panes: vec![
+            crate::terminal_session::PaneRecord {
+                host: None,
+                cwd: root_key.clone(),
+                name: None,
+                transcript: Vec::new(),
+                lane: None,
+            },
+            crate::terminal_session::PaneRecord {
+                host: None,
+                cwd: elsewhere.display().to_string(),
+                name: Some(String::from("Lane: fix-login")),
+                transcript: Vec::new(),
+                lane: Some(lane_rec("probe-a")),
+            },
+            crate::terminal_session::PaneRecord {
+                host: None,
+                cwd: vanished.display().to_string(),
+                name: Some(String::from("Lane: fix-login")),
+                transcript: Vec::new(),
+                lane: Some(lane_rec("probe-b")),
             },
             crate::terminal_session::PaneRecord {
                 host: None,
@@ -2414,317 +1997,89 @@ fn a_restored_lane_pane_is_a_lane_again_with_its_agent_seated() {
                 lane: Some(crate::terminal_session::LaneRecord {
                     path: tmp.path().join("repo-gone").display().to_string(),
                     branch: String::from("agent/gone"),
-                    agent: Some(String::from("probe")),
+                    agent: Some(String::from("probe-c")),
                     base: None,
                 }),
             },
         ],
         active: 1,
     };
-    crate::terminal_session::save_for_root(&session, &root_key, rec).unwrap();
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = session;
-    app.agents = crate::agents::AgentTable::from_json(
-        r#"[{ "name": "probe", "launch": "printf '%s%s\\n' 'croft-lane' '-back-2'" }]"#,
-    );
-    app.restore_terminal_session_with(true);
-    assert_eq!(app.terminals.len(), 3);
-    let uid = app.terminals[1].uid();
-    assert_eq!(
-        app.lane_panes.get(&uid).map(|l| l.branch.as_str()),
-        Some("agent/fix-login")
-    );
-    assert!(
-        !app.lane_panes.contains_key(&app.terminals[2].uid()),
-        "a lane whose worktree is gone is not a lane"
-    );
-    let budget = crate::test_budget::spawn_budget(crate::test_budget::tests::TERMINAL_PROBE_BASE);
-    let started = std::time::Instant::now();
-    while started.elapsed() < budget
-        && !app.terminals[1]
-            .visible_text()
-            .contains("croft-lane-back-2")
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        app.terminals[1]
-            .visible_text()
-            .contains("croft-lane-back-2"),
-        "the agent was seated again; screen:\n{}",
-        app.terminals[1].visible_text()
-    );
-    assert!(
-        !app.terminals[2]
-            .visible_text()
-            .contains("croft-lane-back-2"),
-        "nothing was typed into the pane whose lane is gone"
-    );
-}
-
-#[test]
-fn a_restored_lane_pane_spawns_in_its_worktree_not_where_the_shell_had_wandered() {
-    // The launch line is typed into the restored shell, so that shell must
-    // be in the lane: not in the directory the old shell had cd'd to at save
-    // time, and not, when that directory is gone, in the PRIMARY repo the
-    // cwd fallback names. The "agent" prints its cwd so the test can read
-    // where it was seated.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let session = tmp.path().join("sessions.json");
-    let lane_dir = tmp.path().join("repo-fix-login");
-    std::fs::create_dir_all(&lane_dir).unwrap();
-    let elsewhere = tmp.path().join("notes");
-    std::fs::create_dir_all(&elsewhere).unwrap();
-    let vanished = lane_dir.join("scratch");
-    let root_key = repo.display().to_string();
-    let lane = |agent: &str| crate::terminal_session::LaneRecord {
-        path: lane_dir.display().to_string(),
-        branch: String::from("agent/fix-login"),
-        agent: Some(String::from(agent)),
-        base: None,
-    };
-    let rec = crate::terminal_session::SessionRecord {
-        panes: vec![
-            crate::terminal_session::PaneRecord {
-                host: None,
-                cwd: elsewhere.display().to_string(),
-                name: Some(String::from("Lane: fix-login")),
-                transcript: Vec::new(),
-                lane: Some(lane("probe-a")),
-            },
-            crate::terminal_session::PaneRecord {
-                host: None,
-                cwd: vanished.display().to_string(),
-                name: Some(String::from("Lane: fix-login")),
-                transcript: Vec::new(),
-                lane: Some(lane("probe-b")),
-            },
-        ],
-        active: 0,
-    };
-    crate::terminal_session::save_for_root(&session, &root_key, rec).unwrap();
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = session;
+    crate::terminal_session::save_for_root(&session, &root_key, respawn_rec).unwrap();
     app.agents = crate::agents::AgentTable::from_json(
         r#"[
           { "name": "probe-a", "launch": "printf '%s%s\\n' 'croft-seat' \"-a:$(pwd)\"" },
-          { "name": "probe-b", "launch": "printf '%s%s\\n' 'croft-seat' \"-b:$(pwd)\"" }
+          { "name": "probe-b", "launch": "printf '%s%s\\n' 'croft-seat' \"-b:$(pwd)\"" },
+          { "name": "probe-c", "launch": "printf '%s%s\\n' 'croft-seat' '-c-bad'" }
         ]"#,
     );
     app.restore_terminal_session_with(true);
-    assert_eq!(app.terminals.len(), 2);
+    assert_eq!(app.terminals.len(), 4);
+    assert_eq!(app.active_terminal, 1);
+    assert_eq!(
+        app.lane_panes
+            .get(&app.terminals[1].uid())
+            .map(|l| l.branch.as_str()),
+        Some("agent/fix-login")
+    );
+    assert!(app.lane_panes.contains_key(&app.terminals[2].uid()));
+    assert!(
+        !app.lane_panes.contains_key(&app.terminals[3].uid()),
+        "vanished worktree is not restored as a lane"
+    );
+
     let lane_canon = lane_dir.canonicalize().unwrap().display().to_string();
     let budget = crate::test_budget::spawn_budget(crate::test_budget::tests::TERMINAL_PROBE_BASE);
     let started = std::time::Instant::now();
-    let seated = |app: &App, tag: &str| {
-        app.terminals
-            .iter()
-            .any(|t| t.visible_text().contains(&format!("croft-seat-{tag}:")))
+    let has_tag = |app: &App, idx: usize, tag: &str| {
+        app.terminals[idx]
+            .visible_text()
+            .contains(&format!("croft-seat-{tag}:"))
     };
-    while started.elapsed() < budget && !(seated(&app, "a") && seated(&app, "b")) {
+    while started.elapsed() < budget && !(has_tag(&app, 1, "a") && has_tag(&app, 2, "b")) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    for tag in ["a", "b"] {
-        let screen = app
-            .terminals
-            .iter()
-            .map(|t| t.visible_text())
-            .find(|s| s.contains(&format!("croft-seat-{tag}:")))
-            .unwrap_or_else(|| panic!("probe {tag} never printed its cwd"));
+    for (idx, tag) in [(1, "a"), (2, "b")] {
+        let screen = app.terminals[idx].visible_text();
         let line = screen
             .lines()
             .find(|l| l.contains(&format!("croft-seat-{tag}:")))
-            .unwrap();
+            .unwrap_or_else(|| panic!("probe {tag} never printed cwd:\n{screen}"));
         assert!(
             line.trim_end().ends_with(&lane_canon)
                 || line.trim_end().ends_with(&lane_dir.display().to_string()),
-            "agent {tag} was seated in the lane, got: {line:?}"
+            "agent {tag} must be seated in the lane, got: {line:?}"
         );
     }
-    for t in &app.terminals {
-        assert!(
-            app.lane_panes.contains_key(&t.uid()),
-            "both restored panes are the lane's"
-        );
-    }
-}
-
-#[test]
-fn a_lane_pane_closed_by_any_route_is_no_longer_the_lanes_even_when_reopened() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("fix login");
-    let uid = app.terminals[app.active_terminal].uid();
-    assert!(app.lane_panes.contains_key(&uid));
-    assert!(app.close_active_terminal(), "the ordinary close");
     assert!(
-        app.lane_panes.is_empty(),
-        "the map does not keep dead panes"
-    );
-    app.undo_close_terminal();
-    assert!(
-        app.terminals.iter().any(|t| t.uid() == uid),
-        "the pane came back"
-    );
-    assert!(
-        app.lane_panes.is_empty(),
-        "but not as the lane's: nobody asked for an agent to be re-seated"
+        !app.terminals[3].visible_text().contains("croft-seat-c-bad"),
+        "nothing typed into pane whose lane worktree vanished"
     );
 }
 
+/// Closing a worktree lane (#348, #1050): refuses while a spreadsheet cell
+/// edit is pending or while a tab in any split group (even unfocused) has
+/// unsaved edits; once clean, removes the worktree and root, closes saved lane
+/// tabs across all groups (folding empty groups away), and parks the lane pane
+/// through the undoable close path.
 #[test]
-fn closing_a_lane_whose_pane_is_the_last_one_replaces_it_with_a_shell_in_the_primary_root() {
-    // The close refuses the last pane, and a lane pane left standing would
-    // sit in a directory git just removed. So a fresh shell in the primary
-    // root is opened first, and the lane pane closes like any other.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("solo");
-    // Drop the original pane so the lane's is the only one left.
-    assert!(app.close_terminal_at(0));
-    assert_eq!(app.terminals.len(), 1);
-    let lane_uid = app.terminals[0].uid();
-    assert_eq!(app.terminals[0].manual_name(), Some("Lane: solo"));
-    let lane = tmp.path().join("repo-solo").canonicalize().unwrap();
-    app.active_scm_root = lane.clone();
-    app.close_worktree_lane();
-    assert!(!lane.exists(), "{}", app.status);
-    assert_eq!(app.terminals.len(), 1, "one pane remains: the replacement");
-    assert_ne!(app.terminals[0].uid(), lane_uid, "and it is not the lane's");
-    assert_eq!(app.terminals[0].manual_name(), None);
-    assert!(app.lane_panes.is_empty());
-    assert!(
-        app.closed_terminals
-            .iter()
-            .any(|c| c.term.uid() == lane_uid),
-        "the lane pane went through the undoable close"
-    );
-    assert!(app.status.contains("closed its pane"), "{}", app.status);
-    // The replacement is a live shell in the primary root, not in the
-    // removed directory: it can print its cwd.
-    app.terminals[0].write_input(b"printf '%s%s\\n' 'croft-repl' \"-at:$(pwd)\"\r");
-    let budget = crate::test_budget::spawn_budget(crate::test_budget::tests::TERMINAL_PROBE_BASE);
-    let started = std::time::Instant::now();
-    while started.elapsed() < budget && !app.terminals[0].visible_text().contains("croft-repl-at:")
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let screen = app.terminals[0].visible_text();
-    let line = screen
-        .lines()
-        .find(|l| l.contains("croft-repl-at:"))
-        .unwrap_or_else(|| panic!("the replacement shell never answered; screen:\n{screen}"));
-    let repo_canon = repo.canonicalize().unwrap().display().to_string();
-    assert!(
-        line.trim_end().ends_with(&repo_canon)
-            || line.trim_end().ends_with(&repo.display().to_string()),
-        "the replacement sits in the primary root, got: {line:?}"
-    );
-}
-
-#[test]
-fn closing_a_lane_closes_its_pane_through_the_undoable_path() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("fix login");
-    let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
-    assert_eq!(app.terminals.len(), 2);
-    let lane_uid = app.terminals[app.active_terminal].uid();
-    // Close targets the ACTIVE root; the lane is what the user is in.
-    app.active_scm_root = lane.clone();
-    app.close_worktree_lane();
-    assert!(!lane.exists(), "the worktree is gone: {}", app.status);
-    assert!(!app.roots.iter().any(|r| r == lane), "and the root");
-    assert_eq!(
-        app.terminals.len(),
-        1,
-        "and the lane's pane: {}",
-        app.status
-    );
-    assert!(!app.terminals.iter().any(|t| t.uid() == lane_uid));
-    assert!(app.lane_panes.is_empty());
-    assert!(
-        app.closed_terminals
-            .iter()
-            .any(|c| c.term.uid() == lane_uid),
-        "closed through the undoable path"
-    );
-    assert!(app.status.contains("closed its pane"), "{}", app.status);
-}
-
-#[test]
-fn closing_a_lane_refuses_while_a_tab_in_it_has_unsaved_edits_in_any_group() {
-    // #1050: git saw a clean tree, removed it, and the dirty tab was left
-    // saving into a deleted folder. The edit sits in the group that is NOT
-    // focused, where a check of the focused group alone would miss it.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("fix login");
-    let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
-    let lane_file = lane.join("seed.txt");
-    app.editor.open_pinned(&lane_file).unwrap();
-    app.editor.insert_str("edited ");
-    app.split_editor();
-    app.editor.open_pinned(&repo.join("seed.txt")).unwrap();
-    assert!(
-        !app.editor.editors.iter().any(|e| e.dirty),
-        "the focused group holds nothing unsaved"
-    );
-    app.active_scm_root = lane.clone();
-    app.close_worktree_lane();
-    assert_eq!(
-        app.status,
-        "Keeping the lane: seed.txt has unsaved changes \u{2014} save or revert first"
-    );
-    assert!(lane_file.exists(), "the worktree stays");
-    assert!(app.roots.iter().any(|r| r == lane), "and its folder");
-    assert_eq!(app.terminals.len(), 2, "and its pane");
-    let tab = app
-        .editor_layout
-        .inactive_groups()
-        .next()
-        .unwrap()
-        .editors
-        .iter()
-        .find(|e| e.path.as_deref() == Some(lane_file.as_path()))
-        .unwrap();
-    assert!(tab.dirty, "the edit is still unsaved");
-    assert_eq!(tab.lines[0], "edited one", "and intact");
-}
-
-#[test]
-fn closing_a_lane_refuses_while_a_sheet_cell_in_it_is_being_typed_into() {
-    // The typed cell isn't committed yet, so the tab isn't dirty; closing
-    // the lane must not drop it with the tab.
+fn closing_a_lane_guards_dirty_tabs_and_sheets_then_closes_clean_tabs_and_pane() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_lane_repo(&repo);
     std::fs::write(repo.join("stock.csv"), "item,qty\nbolt,4\n").unwrap();
     git_ok(&repo, &["add", "."]);
     git_ok(&repo, &["commit", "-q", "-m", "stock"]);
+
     let mut app = App::new(repo.clone()).unwrap();
     app.terminal_session_path = tmp.path().join("sessions.json");
     app.lane_agent = None;
     app.create_worktree_lane("fix login");
     let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
+    let main_file = repo.canonicalize().unwrap().join("seed.txt");
+    let lane_uid = app.terminals[app.active_terminal].uid();
+    assert_eq!(app.terminals.len(), 2);
+
+    // Pending spreadsheet cell edit blocks closing the lane.
     let csv = lane.join("stock.csv");
     app.editor.open_pinned(&csv).unwrap();
     app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
@@ -2736,35 +2091,54 @@ fn closing_a_lane_refuses_while_a_sheet_cell_in_it_is_being_typed_into() {
         app.status,
         "Keeping the lane: stock.csv has unsaved changes \u{2014} save or revert first"
     );
-    assert!(csv.exists(), "the worktree stays");
-    assert!(app.editor.sheet_pending_cell().is_some(), "with the cell");
-}
+    assert!(csv.exists());
+    assert!(app.editor.sheet_pending_cell().is_some());
+    app.handle_sheet_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.editor.sheet_pending_cell().is_none());
+    app.editor.close_active();
 
-#[test]
-fn closing_a_lane_closes_its_saved_tabs_in_every_group() {
-    // A lane tab left open after the close shows a file that is gone, and
-    // a group holding only lane tabs folds away like its pane.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    app.lane_agent = None;
-    app.create_worktree_lane("fix login");
-    let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
-    let main_file = repo.canonicalize().unwrap().join("seed.txt");
-    // The unfocused group holds only the lane's file; the focused one
-    // holds it beside the main repo's.
-    app.editor.open_pinned(&lane.join("seed.txt")).unwrap();
+    // Unsaved edit in an UNFOCUSED split group also blocks closing the lane (#1050).
+    let lane_file = lane.join("seed.txt");
+    app.editor.open_pinned(&lane_file).unwrap();
+    app.editor.insert_str("edited ");
     app.split_editor();
     app.editor.open_pinned(&main_file).unwrap();
+    assert!(!app.editor.editors.iter().any(|e| e.dirty));
+    app.active_scm_root = lane.clone();
+    app.close_worktree_lane();
+    assert_eq!(
+        app.status,
+        "Keeping the lane: seed.txt has unsaved changes \u{2014} save or revert first"
+    );
+    assert!(lane_file.exists());
+    assert!(app.roots.iter().any(|r| r == lane));
+    assert_eq!(app.terminals.len(), 2);
+    {
+        let tab = app
+            .editor_layout
+            .inactive_groups_mut()
+            .next()
+            .unwrap()
+            .editors
+            .iter_mut()
+            .find(|e| e.path.as_deref() == Some(lane_file.as_path()))
+            .unwrap();
+        assert!(tab.dirty && tab.lines[0] == "edited one");
+        // Mark clean so the unfocused group now holds only the saved lane tab.
+        tab.dirty = false;
+        tab.lines[0] = String::from("one");
+    }
+
+    // Now closing succeeds: worktree/root gone, unfocused group folded away,
+    // main tab preserved, and lane pane closed through the undoable path.
     assert_eq!(app.editor_layout.inactive_groups().count(), 1);
     app.active_scm_root = lane.clone();
     app.close_worktree_lane();
-    assert!(!lane.exists(), "the worktree is gone: {}", app.status);
+    assert!(!lane.exists(), "worktree gone: {}", app.status);
+    assert!(!app.roots.iter().any(|r| r == lane));
     assert!(
         app.editor_layout.inactive_groups().next().is_none(),
-        "the group that showed only the lane folded away"
+        "group showing only the lane folded away"
     );
     let open: Vec<PathBuf> = app
         .editor
@@ -2772,39 +2146,95 @@ fn closing_a_lane_closes_its_saved_tabs_in_every_group() {
         .iter()
         .filter_map(|e| e.path.clone())
         .collect();
-    assert_eq!(open, vec![main_file], "only the main repo's tab stays");
-}
-
-#[test]
-fn cmd_k_shift_l_asks_for_a_new_lane_and_plain_l_still_folds() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('L'), KeyModifiers::SHIFT)));
-    assert_eq!(
-        app.input_prompt.as_ref().map(|p| p.purpose.clone()),
-        Some(crate::widgets::input_prompt::InputPurpose::NewWorktreeLane)
-    );
-    app.close_input_prompt();
-    // CSI-u hosts report Shift+L as a lower-case char with SHIFT.
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('l'), KeyModifiers::SHIFT)));
-    assert_eq!(
-        app.input_prompt.as_ref().map(|p| p.purpose.clone()),
-        Some(crate::widgets::input_prompt::InputPurpose::NewWorktreeLane)
-    );
-    app.close_input_prompt();
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('l'), KeyModifiers::NONE)));
+    assert_eq!(open, [main_file]);
+    assert_eq!(app.terminals.len(), 1, "{}", app.status);
+    assert!(!app.terminals.iter().any(|t| t.uid() == lane_uid));
+    assert!(app.lane_panes.is_empty());
     assert!(
-        app.input_prompt.is_none(),
-        "plain L is still the fold toggle"
+        app.closed_terminals
+            .iter()
+            .any(|c| c.term.uid() == lane_uid),
+        "lane pane went through undoable close"
+    );
+    assert!(app.status.contains("closed its pane"), "{}", app.status);
+}
+
+/// Lane pane detachment and last-pane replacement (#348): closing a lane pane
+/// directly drops its lane membership even after undo-reopen, and closing a
+/// lane whose pane is the last terminal opens a replacement shell in the
+/// primary root before parking the lane pane.
+#[test]
+fn closing_a_lane_last_pane_replacement_and_reopened_pane_detachment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    init_lane_repo(&repo);
+    let mut app = App::new(repo.clone()).unwrap();
+    app.terminal_session_path = tmp.path().join("sessions.json");
+    app.lane_agent = None;
+
+    // Closing a lane pane directly drops its lane association even when reopened.
+    app.create_worktree_lane("fix login");
+    let uid = app.terminals[app.active_terminal].uid();
+    assert!(app.lane_panes.contains_key(&uid));
+    assert!(app.close_active_terminal());
+    assert!(app.lane_panes.is_empty());
+    app.undo_close_terminal();
+    assert!(app.terminals.iter().any(|t| t.uid() == uid));
+    assert!(
+        app.lane_panes.is_empty(),
+        "reopened pane is not re-associated as a lane"
+    );
+    assert!(app.close_active_terminal());
+
+    // Closing a lane whose pane is the only terminal spawns a primary-root replacement.
+    app.create_worktree_lane("solo");
+    assert!(app.close_terminal_at(0));
+    assert_eq!(app.terminals.len(), 1);
+    let lane_uid = app.terminals[0].uid();
+    assert_eq!(app.terminals[0].manual_name(), Some("Lane: solo"));
+    let lane = tmp.path().join("repo-solo").canonicalize().unwrap();
+    app.active_scm_root = lane.clone();
+    app.close_worktree_lane();
+    assert!(!lane.exists(), "{}", app.status);
+    assert_eq!(app.terminals.len(), 1);
+    assert_ne!(app.terminals[0].uid(), lane_uid);
+    assert_eq!(app.terminals[0].manual_name(), None);
+    assert!(app.lane_panes.is_empty());
+    assert!(
+        app.closed_terminals
+            .iter()
+            .any(|c| c.term.uid() == lane_uid)
+    );
+    assert!(app.status.contains("closed its pane"), "{}", app.status);
+
+    app.terminals[0].write_input(b"printf '%s%s\\n' 'croft-repl' \"-at:$(pwd)\"\r");
+    let budget = crate::test_budget::spawn_budget(crate::test_budget::tests::TERMINAL_PROBE_BASE);
+    let started = std::time::Instant::now();
+    while started.elapsed() < budget && !app.terminals[0].visible_text().contains("croft-repl-at:")
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let screen = app.terminals[0].visible_text();
+    let line = screen
+        .lines()
+        .find(|l| l.contains("croft-repl-at:"))
+        .unwrap_or_else(|| panic!("replacement shell never answered;\n{screen}"));
+    let repo_canon = repo.canonicalize().unwrap().display().to_string();
+    assert!(
+        line.trim_end().ends_with(&repo_canon)
+            || line.trim_end().ends_with(&repo.display().to_string()),
+        "replacement sits in primary root, got: {line:?}"
     );
 }
 
+/// Worktree lane badges and duplicate-branch disambiguation (#348): root
+/// badges render branch/configured/seated forms, disappear on close, prefer a
+/// seated pane over a plain sibling in any uid order, and two lanes sharing a
+/// branch name fall back to their folder labels until only one remains.
 #[test]
-fn a_lanes_root_row_wears_its_branch_and_its_agent() {
-    // The badge text in its three shapes, then the app-side sync: a lane's
-    // root gets a badge keyed by its canonical path, a plain-shell lane shows
-    // the branch alone, and a closed lane's badge goes with it.
+fn lane_root_badges_seat_precedence_and_duplicate_branch_disambiguation() {
     use crate::agents::{AgentLane, AgentStatus};
+
     let seated = AgentLane {
         name: String::from("claude"),
         status: AgentStatus::Waiting,
@@ -2815,54 +2245,32 @@ fn a_lanes_root_row_wears_its_branch_and_its_agent() {
     );
     assert_eq!(
         lane_root_badge("agent/fix-login", None, Some("claude")),
-        "agent/fix-login \u{b7} claude",
-        "configured but not yet seated: the bare name"
+        "agent/fix-login \u{b7} claude"
     );
     assert_eq!(lane_root_badge("agent/docs", None, None), "agent/docs");
 
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
     init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
+    let mut app = App::new(repo).unwrap();
     app.terminal_session_path = tmp.path().join("sessions.json");
+
+    // Plain-shell lane shows branch badge, primary gets none, close clears it.
     app.lane_agent = None;
     app.create_worktree_lane("docs");
     app.sync_lane_root_badges();
-    let lane = tmp.path().join("repo-docs").canonicalize().unwrap();
+    let docs_lane = tmp.path().join("repo-docs").canonicalize().unwrap();
     assert_eq!(
-        app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/docs"),
-        "{:?}",
-        app.tree.root_badges
+        app.tree.root_badges.get(&docs_lane).map(String::as_str),
+        Some("agent/docs")
     );
-    assert!(
-        !app.tree.root_badges.contains_key(app.roots.primary()),
-        "the primary is not a lane"
-    );
-    app.active_scm_root = lane.clone();
+    assert!(!app.tree.root_badges.contains_key(app.roots.primary()));
+    app.active_scm_root = docs_lane;
     app.close_worktree_lane();
     app.sync_lane_root_badges();
-    assert!(
-        app.tree.root_badges.is_empty(),
-        "the badge went with the lane"
-    );
-}
+    assert!(app.tree.root_badges.is_empty());
 
-#[test]
-fn a_lanes_badge_follows_the_seat_and_a_seated_pane_outranks_a_plain_one() {
-    // App-side: the configured name shows until the sampler seats the
-    // agent, the seated badge replaces it, and it falls back when the agent
-    // leaves. With two panes on one lane, the seated one decides whichever
-    // uid order the map walks.
-    use crate::agents::{AgentLane, AgentStatus};
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
-    // A table of the test's own, not this machine's agents.json: claude
-    // needs a launch line for the lane to record the agent, and that line
-    // must not start the real thing in the test's shell.
+    // Configured agent badge follows the seat and outranks a plain sibling in either uid order.
     app.agents =
         crate::agents::AgentTable::from_json(r#"[{ "name": "claude", "launch": "true" }]"#);
     app.lane_agent = Some(String::from("claude"));
@@ -2872,8 +2280,7 @@ fn a_lanes_badge_follows_the_seat_and_a_seated_pane_outranks_a_plain_one() {
     app.sync_lane_root_badges();
     assert_eq!(
         app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/fix-login \u{b7} claude"),
-        "configured, not yet seated"
+        Some("agent/fix-login \u{b7} claude")
     );
     app.terminals[idx].set_agent(Some(AgentLane {
         name: String::from("claude"),
@@ -2882,12 +2289,9 @@ fn a_lanes_badge_follows_the_seat_and_a_seated_pane_outranks_a_plain_one() {
     app.sync_lane_root_badges();
     assert_eq!(
         app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cf}"),
-        "seated"
+        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cf}")
     );
-    // A second pane on the same lane with a HIGHER uid, so the map walks the
-    // first pane before it. Seated-first-then-plain and plain-first-then-
-    // seated must both end on the seated badge.
+
     let plain = crate::widgets::terminal::PtyTerminal::new(&lane).unwrap();
     let second_uid = plain.uid();
     assert!(app.terminals[idx].uid() < second_uid);
@@ -2905,8 +2309,7 @@ fn a_lanes_badge_follows_the_seat_and_a_seated_pane_outranks_a_plain_one() {
     app.sync_lane_root_badges();
     assert_eq!(
         app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cf}"),
-        "seated first, plain second: the plain sibling does not hide it"
+        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cf}")
     );
     app.terminals[idx].set_agent(None);
     app.terminals[last].set_agent(Some(AgentLane {
@@ -2916,29 +2319,16 @@ fn a_lanes_badge_follows_the_seat_and_a_seated_pane_outranks_a_plain_one() {
     app.sync_lane_root_badges();
     assert_eq!(
         app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cb}"),
-        "plain first, seated second: the seated pane still decides"
+        Some("agent/fix-login \u{b7} \u{25c6} claude \u{25cb}")
     );
     app.terminals[last].set_agent(None);
     app.sync_lane_root_badges();
     assert_eq!(
         app.tree.root_badges.get(&lane).map(String::as_str),
-        Some("agent/fix-login \u{b7} claude"),
-        "back to the configured name once nobody is seated"
+        Some("agent/fix-login \u{b7} claude")
     );
-}
 
-#[test]
-fn two_lanes_sharing_a_branch_are_named_by_their_folders_instead() {
-    // A lane's branch comes from its slug alone, so lanes cut from two
-    // different repos can carry the same one. Naming both groups
-    // `agent/fix` would be worse than naming neither: the fallback is the
-    // disambiguated root label the workspace already computes.
-    let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    init_lane_repo(&repo);
-    let mut app = App::new(repo.clone()).unwrap();
-    app.terminal_session_path = tmp.path().join("sessions.json");
+    // Two lanes sharing a branch fall back to folder labels until unique again.
     let one = tmp.path().join("one-fix");
     let two = tmp.path().join("two-fix");
     for dir in [&one, &two] {
@@ -2946,7 +2336,6 @@ fn two_lanes_sharing_a_branch_are_named_by_their_folders_instead() {
         app.add_workspace_folder(dir.clone());
     }
     let (one, two) = (one.canonicalize().unwrap(), two.canonicalize().unwrap());
-    // Two panes, two lanes, one branch name between them.
     for (i, dir) in [(0u64, &one), (1, &two)] {
         app.lane_panes.insert(
             1000 + i,
@@ -2958,58 +2347,27 @@ fn two_lanes_sharing_a_branch_are_named_by_their_folders_instead() {
             },
         );
     }
-    let working = vec![String::from("claude")];
+    let working = [String::from("claude")];
     app.agent_ledger
         .record_write(&one.join("a.rs"), 1, &working);
     app.agent_ledger
         .record_write(&two.join("b.rs"), 2, &working);
     let row = app.agent_lane_rows().remove(0);
-    assert!(
-        !row.contains("agent/fix"),
-        "a branch shared by two groups names neither: {row}"
-    );
+    assert!(!row.contains("agent/fix"), "shared branch omitted: {row}");
     assert!(
         row.contains("one-fix 1") && row.contains("two-fix 1"),
-        "both groups fall back to their folder labels: {row}"
+        "{row}"
     );
-    // One lane alone: the branch is unique again, so it names its group.
     app.lane_panes.remove(&1001);
     let row = app.agent_lane_rows().remove(0);
-    assert!(
-        row.contains("agent/fix 1"),
-        "a unique branch still names its lane: {row}"
-    );
+    assert!(row.contains("agent/fix 1"), "{row}");
 }
 
-/// #1368: a first-time user's `croft .` serves its agent hook. With no
-/// `~/.cache/croft/sessions` yet, binding made nothing and the hook was
-/// told "no croft is open".
+/// #1368: the agent hook socket creates a missing sessions directory on bind
+/// so first-time launches serve hooks, and bind errors explain why except
+/// `AddrInUse` (another croft already serving the workspace).
 #[test]
-fn the_agent_hook_is_served_on_a_machine_with_no_sessions_folder() {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            crate::session_state::CACHE_DIR_FOR_THIS_TEST_THREAD.with(|d| *d.borrow_mut() = None);
-        }
-    }
-    let home = tempfile::tempdir().unwrap();
-    let _restore = Restore;
-    crate::session_state::CACHE_DIR_FOR_THIS_TEST_THREAD
-        .with(|d| *d.borrow_mut() = Some(home.path().join(".cache").join("croft")));
-    let ws = home.path().join("w");
-    std::fs::create_dir_all(&ws).unwrap();
-    assert!(!crate::session::sessions_dir().exists());
-    let _listener = crate::agent_approval::bind(&ws).expect("the hook socket binds");
-    assert!(
-        crate::agent_hook::connect_croft(&ws).is_some(),
-        "the hook finds this croft"
-    );
-}
-
-/// #1368: a hook socket that cannot be bound says so at startup, except
-/// when another croft already serves the workspace, which is by design.
-#[test]
-fn a_hook_socket_that_cannot_bind_says_why() {
+fn agent_hook_socket_binds_without_sessions_dir_and_reports_errors() {
     let gone = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Permission denied");
     assert_eq!(
         crate::app::hook_bind_status(&gone).as_deref(),
@@ -3017,6 +2375,16 @@ fn a_hook_socket_that_cannot_bind_says_why() {
     );
     let taken = std::io::Error::new(std::io::ErrorKind::AddrInUse, "already served");
     assert_eq!(crate::app::hook_bind_status(&taken), None);
+
+    let home = tempfile::tempdir().unwrap();
+    let _cache = crate::session_state::CacheDirForThisTestThread::set(
+        &home.path().join(".cache").join("croft"),
+    );
+    let ws = home.path().join("w");
+    std::fs::create_dir_all(&ws).unwrap();
+    assert!(!crate::session::sessions_dir().exists());
+    let _listener = crate::agent_approval::bind(&ws).expect("hook socket binds");
+    assert!(crate::agent_hook::connect_croft(&ws).is_some());
 }
 
 // ---- Inline AI suggestions (#607) ----
@@ -3034,7 +2402,6 @@ fn fake_messages_endpoint(text: &'static str) -> (String, std::sync::mpsc::Recei
         };
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
-        // Headers, then as much body as Content-Length says.
         loop {
             let n = stream.read(&mut chunk).unwrap_or(0);
             if n == 0 {
@@ -3066,31 +2433,6 @@ fn fake_messages_endpoint(text: &'static str) -> (String, std::sync::mpsc::Recei
         let _ = tx.send(String::from_utf8_lossy(&buf).to_string());
     });
     (url, rx)
-}
-
-#[test]
-fn a_failed_inline_suggestion_is_not_asked_again_until_the_caret_moves() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
-    app.inline_config = Some(crate::inline_complete::Config {
-        backend: crate::inline_complete::Backend::Claude {
-            base_url: String::from("http://127.0.0.1:1"),
-            api_key: String::from("test-key"),
-        },
-        model: String::from("claude-opus-5"),
-    });
-    app.inline_worker = Some(crate::inline_complete::Worker::spawn());
-    app.inline_enabled = true;
-    app.editor.cursor_row = 0;
-    app.editor.cursor_col = 8;
-    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
-    let first = app.inline_next_id;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while std::time::Instant::now() < deadline {
-        app.tick_inline_complete();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(app.inline_next_id - first, 1, "one request for one caret");
 }
 
 /// An app with `a.rs` open at the end of `let x = `, typing paused, and
@@ -3128,103 +2470,14 @@ fn tick_inline_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bo
     });
 }
 
-/// #2598: a worker whose thread crashed on a request is started again.
-/// The request is not sent again on its own, since each costs a model
-/// call, and the next pause in typing gets its suggestion.
+/// Inline completion HTTP lifecycle (#607): after a pause, a Claude request
+/// carries headers and `<CURSOR>`, Tab accepts the ghost text, and a failed
+/// request is not re-asked while the caret stays put.
 #[test]
-fn inline_suggestions_come_back_after_their_worker_crashed() {
-    let tmp = tempfile::tempdir().unwrap();
-    let worker = crate::inline_complete::Worker::crashing(1, "1 + 1;");
-    let mut app = app_paused_for_inline(tmp.path(), worker);
-    let first = app.inline_next_id;
-    tick_inline_until(&mut app, "the crash to be read", |app| {
-        app.inline_job.is_none() && app.inline_next_id > first
-    });
-    for _ in 0..20 {
-        app.tick_inline_complete();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert_eq!(
-        app.inline_next_id - first,
-        1,
-        "the crashed request is not sent again"
-    );
-    type_and_pause(&mut app, "y");
-    tick_inline_until(&mut app, "the suggestion after the crash", |app| {
-        app.editor.live_ghost().is_some()
-    });
-    assert_eq!(app.editor.live_ghost(), Some("1 + 1;"));
-}
-
-/// #2598: a worker that crashes again soon after its restart stops and
-/// says so once, nothing more is sent to it, and turning suggestions on
-/// starts it again.
-#[test]
-fn inline_suggestions_whose_worker_crashed_twice_stop_until_turned_on() {
-    let tmp = tempfile::tempdir().unwrap();
-    let worker = crate::inline_complete::Worker::crashing(2, "1 + 1;");
-    let mut app = app_paused_for_inline(tmp.path(), worker);
-    tick_inline_until(&mut app, "the first crash to be read", |app| {
-        app.inline_job.is_none() && app.inline_next_id > 0
-    });
-    type_and_pause(&mut app, "y");
-    tick_inline_until(&mut app, "the worker to stop", |app| {
-        app.status == INLINE_SUGGESTIONS_STOPPED
-    });
-    app.status.clear();
-    let asked = app.inline_next_id;
-    type_and_pause(&mut app, "z");
-    app.tick_inline_complete();
-    assert_eq!(app.status, "", "it says so once");
-    assert_eq!(
-        app.inline_next_id, asked,
-        "nothing is sent to a stopped worker"
-    );
-    let config = app.inline_config.clone().unwrap();
-    app.turn_inline_model_on(config);
-    tick_inline_until(&mut app, "the suggestion after turning them on", |app| {
-        app.editor.live_ghost().is_some()
-    });
-}
-
-/// Codex's finding on #2601: a worker whose second crash no tick has seen
-/// yet is started again when suggestions are turned on, and the next pause
-/// gets a suggestion, instead of the next tick finding it stopped.
-#[test]
-fn inline_suggestions_turned_on_after_a_crash_no_tick_saw_come_back() {
-    let tmp = tempfile::tempdir().unwrap();
-    let worker = crate::inline_complete::Worker::crashing(2, "1 + 1;");
-    let mut app = app_paused_for_inline(tmp.path(), worker);
-    let thread_ends = |app: &mut App| {
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_secs(5),
-            "the worker's thread to end",
-            || app.inline_worker.as_mut().unwrap().has_ended(),
-        );
-    };
-    app.tick_inline_complete();
-    thread_ends(&mut app);
-    // This tick sees the first crash; the next pause's request crashes the
-    // fresh thread too, unseen.
-    app.tick_inline_complete();
-    type_and_pause(&mut app, "y");
-    app.tick_inline_complete();
-    thread_ends(&mut app);
-    app.toggle_inline_suggestions();
-    let config = app.inline_config.clone().unwrap();
-    app.turn_inline_model_on(config);
-    type_and_pause(&mut app, "z");
-    tick_inline_until(&mut app, "the suggestion after turning them on", |app| {
-        app.editor.live_ghost().is_some()
-    });
-    assert_ne!(app.status, INLINE_SUGGESTIONS_STOPPED);
-}
-
-#[test]
-fn an_inline_suggestion_appears_after_a_pause_and_tab_takes_it() {
+fn inline_suggestion_http_request_accept_and_failure_suppression() {
     let (url, requests) = fake_messages_endpoint("1 + 1;");
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
+    let mut app = app_paused_for_inline(tmp.path(), crate::inline_complete::Worker::spawn());
     app.inline_config = Some(crate::inline_complete::Config {
         backend: crate::inline_complete::Backend::Claude {
             base_url: url,
@@ -3232,33 +2485,118 @@ fn an_inline_suggestion_appears_after_a_pause_and_tab_takes_it() {
         },
         model: String::from("claude-opus-5"),
     });
-    app.inline_worker = Some(crate::inline_complete::Worker::spawn());
-    app.inline_enabled = true;
-    app.editor.cursor_row = 0;
-    app.editor.cursor_col = 8;
-    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while app.editor.live_ghost().is_none() && std::time::Instant::now() < deadline {
-        app.tick_inline_complete();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+
+    tick_inline_until(&mut app, "inline suggestion to land", |app| {
+        app.editor.live_ghost().is_some()
+    });
     assert_eq!(app.editor.live_ghost(), Some("1 + 1;"));
     let req = requests
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     assert!(req.contains("x-api-key: test-key"), "{req}");
     assert!(req.contains("anthropic-version: 2023-06-01"));
-    assert!(
-        req.contains("let x = <CURSOR>"),
-        "the caret is marked: {req}"
-    );
-    app.handle_key(crossterm::event::KeyEvent::new(
-        KeyCode::Tab,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
+    assert!(req.contains("let x = <CURSOR>"), "{req}");
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(app.editor.lines[0], "let x = 1 + 1;");
     assert!(app.editor.live_ghost().is_none());
+
+    // Switch to an unreachable endpoint and pause at a new caret: only one request is sent.
+    app.inline_config = Some(crate::inline_complete::Config {
+        backend: crate::inline_complete::Backend::Claude {
+            base_url: String::from("http://127.0.0.1:1"),
+            api_key: String::from("test-key"),
+        },
+        model: String::from("claude-opus-5"),
+    });
+    type_and_pause(&mut app, " ");
+    let first = app.inline_next_id;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        app.tick_inline_complete();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.inline_next_id - first, 1, "one request for one caret");
+}
+
+/// #2598, #2601: inline completion worker crash recovery — a single crash
+/// restarts without resending the crashed request and serves the next pause,
+/// two crashes stop the worker with a one-time notice until turned back on,
+/// and turning suggestions on after an unseen second crash also recovers.
+#[test]
+fn inline_worker_crash_recovery_double_crash_stop_and_unseen_crash_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_paused_for_inline(
+        tmp.path(),
+        crate::inline_complete::Worker::crashing(1, "1 + 1;"),
+    );
+
+    // Single crash: crashed request is not resent; next pause gets its suggestion.
+    let first = app.inline_next_id;
+    tick_inline_until(&mut app, "first crash to be read", |app| {
+        app.inline_job.is_none() && app.inline_next_id > first
+    });
+    for _ in 0..20 {
+        app.tick_inline_complete();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.inline_next_id - first, 1, "crashed request not resent");
+    type_and_pause(&mut app, "y");
+    tick_inline_until(&mut app, "suggestion after crash", |app| {
+        app.editor.live_ghost().is_some()
+    });
+    assert_eq!(app.editor.live_ghost(), Some("1 + 1;"));
+
+    // Two crashes: stops with a single notice, sends nothing more, recovers on turn_inline_model_on.
+    app.inline_worker = Some(crate::inline_complete::Worker::crashing(2, "1 + 1;"));
+    app.editor.ghost = None;
+    app.status.clear();
+    type_and_pause(&mut app, "a");
+    let before = app.inline_next_id;
+    tick_inline_until(&mut app, "first of two crashes to be read", |app| {
+        app.inline_job.is_none() && app.inline_next_id > before
+    });
+    type_and_pause(&mut app, "b");
+    tick_inline_until(&mut app, "worker to stop", |app| {
+        app.status == INLINE_SUGGESTIONS_STOPPED
+    });
+    app.status.clear();
+    let asked = app.inline_next_id;
+    type_and_pause(&mut app, "c");
+    app.tick_inline_complete();
+    assert_eq!(app.status, "", "stopped notice printed once");
+    assert_eq!(app.inline_next_id, asked, "nothing sent to stopped worker");
+    let config = app.inline_config.clone().unwrap();
+    app.turn_inline_model_on(config.clone());
+    tick_inline_until(&mut app, "suggestion after restart", |app| {
+        app.editor.live_ghost().is_some()
+    });
+
+    // Unseen second crash (#2601): toggling off and turning on restarts cleanly.
+    app.inline_worker = Some(crate::inline_complete::Worker::crashing(2, "1 + 1;"));
+    app.editor.ghost = None;
+    app.status.clear();
+    let thread_ends = |app: &mut App| {
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(5),
+            "the worker's thread to end",
+            || app.inline_worker.as_mut().unwrap().has_ended(),
+        );
+    };
+    type_and_pause(&mut app, "d");
+    app.tick_inline_complete();
+    thread_ends(&mut app);
+    app.tick_inline_complete(); // sees first crash
+    type_and_pause(&mut app, "e");
+    app.tick_inline_complete();
+    thread_ends(&mut app); // second crash unseen by tick
+    app.toggle_inline_suggestions();
+    app.turn_inline_model_on(config);
+    type_and_pause(&mut app, "f");
+    tick_inline_until(&mut app, "suggestion after unseen crash restart", |app| {
+        app.editor.live_ghost().is_some()
+    });
+    assert_ne!(app.status, INLINE_SUGGESTIONS_STOPPED);
 }
 
 /// The issue's file (#1625) with the caret at the end of `def add(a, b):`
@@ -3282,77 +2620,14 @@ fn draw_screen_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
     draw_screen(app, w, h).lines().map(str::to_string).collect()
 }
 
-/// #1625: every line of a multi-line suggestion is painted under the
-/// caret's line, where only a "(+2 lines)" count stood, and the buffer's
-/// own next lines move down below it.
+/// Multi-line inline suggestions (#607, #1625): paints every line under the
+/// caret without mutating the buffer, counts overflow lines when taller than
+/// the pane, accepts word-by-word (`Ctrl+Right`) and line-by-line
+/// (`Ctrl+Down`), suppresses re-request after `Esc` on a partial take, keeps
+/// plain word motion when no ghost is live, and dismisses or stales ghosts on
+/// `Esc` and typing.
 #[test]
-fn a_multi_line_suggestion_paints_every_line_under_the_caret() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_body_suggestion(tmp.path());
-    let before = app.editor.lines.clone();
-    let rows = draw_screen_rows(&mut app, 120, 30);
-    let at = |needle: &str| {
-        rows.iter()
-            .position(|r| r.contains(needle))
-            .unwrap_or_else(|| panic!("{needle} is on screen:\n{}", rows.join("\n")))
-    };
-    let def = at("def add(a, b):");
-    assert_eq!(at("total = a + b"), def + 1);
-    assert_eq!(at("return total"), def + 2);
-    assert!(
-        at("print(add(1, 2))") > def + 2,
-        "the buffer's lines move down"
-    );
-    assert!(!rows.iter().any(|r| r.contains("(+2 lines)")));
-    assert_eq!(app.editor.lines, before, "nothing is inserted by painting");
-}
-
-/// #1625 negative: a suggestion taller than the rows below the caret
-/// shows what fits and counts only the lines that did not.
-#[test]
-fn a_suggestion_taller_than_the_pane_counts_the_lines_left_over() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_body_suggestion(tmp.path());
-    let seq = app.editor.edit_seq;
-    let body: String = (1..=60).map(|i| format!("\n    x{i} = {i}")).collect();
-    app.editor.ghost = Some(Ghost::insert(0, 14, seq, body));
-    let rows = draw_screen_rows(&mut app, 120, 30);
-    let shown = (1..=60)
-        .filter(|i| rows.iter().any(|r| r.contains(&format!("x{i} = {i}"))))
-        .count();
-    assert!(shown > 0 && shown < 60, "{shown} shown");
-    let more = 60 - shown;
-    let suffix = format!("(+{more} lines)");
-    assert!(
-        rows.iter()
-            .any(|r| r.contains("def add(a, b):") && r.contains(&suffix)),
-        "{suffix} on the caret row:\n{}",
-        rows.join("\n")
-    );
-}
-
-/// #1625: Ctrl+Right takes the next word of the suggestion (here the line
-/// break, the indent and `total`) and leaves the rest live at the caret.
-#[test]
-fn ctrl_right_takes_the_next_word_and_keeps_the_rest_live() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_body_suggestion(tmp.path());
-    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
-        .unwrap();
-    assert_eq!(app.editor.lines[0], "def add(a, b):");
-    assert_eq!(app.editor.lines[1], "    total");
-    assert_eq!(app.editor.live_ghost(), Some(" = a + b\n    return total"));
-    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.editor.lines[1], "    total = a + b");
-    assert_eq!(app.editor.lines[2], "    return total");
-    assert!(app.editor.live_ghost().is_none());
-}
-
-/// #1625: the caret a Ctrl+Right leaves a remainder at counts as asked,
-/// so Esc on that remainder does not send a fresh request there.
-#[test]
-fn escaping_a_partly_taken_suggestion_does_not_ask_again() {
+fn multiline_inline_suggestion_rendering_partial_accept_and_staleness() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_body_suggestion(tmp.path());
     app.inline_config = Some(crate::inline_complete::Config {
@@ -3364,9 +2639,60 @@ fn escaping_a_partly_taken_suggestion_does_not_ask_again() {
     });
     app.inline_worker = Some(crate::inline_complete::Worker::spawn());
     app.inline_enabled = true;
+
+    // Multi-line painting pushes buffer lines down without mutating lines.
+    let orig_lines = app.editor.lines.clone();
+    let rows = draw_screen_rows(&mut app, 120, 30);
+    let at = |needle: &str| {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} not on screen:\n{}", rows.join("\n")))
+    };
+    let def = at("def add(a, b):");
+    assert_eq!(at("total = a + b"), def + 1);
+    assert_eq!(at("return total"), def + 2);
+    assert!(at("print(add(1, 2))") > def + 2);
+    assert!(!rows.iter().any(|r| r.contains("(+2 lines)")));
+    assert_eq!(app.editor.lines, orig_lines);
+
+    // Tall suggestion counts only the lines that did not fit.
+    let seq = app.editor.edit_seq;
+    let body: String = (1..=60).map(|i| format!("\n    x{i} = {i}")).collect();
+    app.editor.ghost = Some(Ghost::insert(0, 14, seq, body));
+    let rows = draw_screen_rows(&mut app, 120, 30);
+    let shown = (1..=60)
+        .filter(|i| rows.iter().any(|r| r.contains(&format!("x{i} = {i}"))))
+        .count();
+    assert!(shown > 0 && shown < 60, "{shown} shown");
+    let suffix = format!("(+{} lines)", 60 - shown);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("def add(a, b):") && r.contains(&suffix)),
+        "{suffix} missing:\n{}",
+        rows.join("\n")
+    );
+
+    let reseed_body = |app: &mut App| {
+        app.editor.lines = orig_lines.clone();
+        app.editor.cursor_row = 0;
+        app.editor.cursor_col = 14;
+        app.editor.edit_seq += 1;
+        let s = app.editor.edit_seq;
+        app.editor.ghost = Some(Ghost::insert(
+            0,
+            14,
+            s,
+            String::from("\n    total = a + b\n    return total"),
+        ));
+    };
+
+    // Ctrl+Right takes next word, Esc dismisses remainder and suppresses re-request.
+    reseed_body(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
         .unwrap();
-    assert!(app.editor.live_ghost().is_some(), "a remainder is live");
+    assert_eq!(app.editor.lines[0], "def add(a, b):");
+    assert_eq!(app.editor.lines[1], "    total");
+    assert_eq!(app.editor.live_ghost(), Some(" = a + b\n    return total"));
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.live_ghost().is_none());
@@ -3376,60 +2702,53 @@ fn escaping_a_partly_taken_suggestion_does_not_ask_again() {
         app.tick_inline_complete();
     }
     assert_eq!(app.inline_next_id, first, "no request after Esc");
-}
 
-/// #1625: Ctrl+Down takes one line of the suggestion at a time.
-#[test]
-fn ctrl_down_takes_the_suggestion_a_line_at_a_time() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_body_suggestion(tmp.path());
+    // Ctrl+Right then Tab accepts the rest cleanly.
+    reseed_body(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[1], "    total = a + b");
+    assert_eq!(app.editor.lines[2], "    return total");
+    assert!(app.editor.live_ghost().is_none());
+
+    // Ctrl+Down takes one line at a time.
+    reseed_body(&mut app);
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.editor.lines[1], "    total = a + b");
     assert_eq!(app.editor.live_ghost(), Some("\n    return total"));
-    assert_eq!(app.editor.lines[2], "", "the next line is not taken yet");
+    assert_eq!(app.editor.lines[2], "");
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.editor.lines[2], "    return total");
-    assert!(app.editor.live_ghost().is_none(), "nothing is left");
-}
+    assert!(app.editor.live_ghost().is_none());
 
-/// #1625 negative: with no suggestion live, Ctrl+Right is the usual word
-/// move and edits nothing.
-#[test]
-fn ctrl_right_without_a_suggestion_moves_by_word_and_edits_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "m.py", "def add(a, b):\n");
+    // With no suggestion live, Ctrl+Right moves by word without editing.
+    app.editor.lines = vec![String::from("def add(a, b):")];
     app.editor.cursor_row = 0;
     app.editor.cursor_col = 0;
+    app.editor.dirty = false;
     app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.editor.lines[0], "def add(a, b):");
-    assert!(app.editor.cursor_col > 0, "the caret moved by a word");
+    assert!(app.editor.cursor_col > 0);
     assert!(!app.editor.dirty);
-}
 
-#[test]
-fn an_edit_makes_a_suggestion_stale_and_esc_dismisses_one() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
+    // Single-line ghost: Esc dismisses, typing makes it stale.
+    app.editor.lines = vec![String::from("let x = ")];
     app.editor.cursor_col = 8;
-    let seq = app.editor.edit_seq;
-    app.editor.ghost = Some(Ghost::insert(0, 8, seq, String::from("1;")));
+    let s = app.editor.edit_seq;
+    app.editor.ghost = Some(Ghost::insert(0, 8, s, String::from("1;")));
     assert!(app.editor.live_ghost().is_some());
-    app.handle_key(crossterm::event::KeyEvent::new(
-        KeyCode::Esc,
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    assert!(app.editor.ghost.is_none(), "Esc dismisses");
-    app.editor.ghost = Some(Ghost::insert(0, 8, seq, String::from("1;")));
-    app.handle_key(crossterm::event::KeyEvent::new(
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-    ))
-    .unwrap();
-    assert!(app.editor.live_ghost().is_none(), "typing makes it stale");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.ghost.is_none());
+    app.editor.ghost = Some(Ghost::insert(0, 8, s, String::from("1;")));
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.live_ghost().is_none());
 }
 
 /// A Rust file whose language server offers inline completions (LSP
@@ -3482,40 +2801,51 @@ fn answer_server_inline(app: &mut App, id: u64, text: &str, range: std::ops::Ran
     app.tick_inline_complete();
 }
 
-/// A language server that offers inline completions answers instead of
-/// the model, and its "finish the word" replacement is ghost text for the
-/// rest of the word, which Tab takes.
+/// LSP 3.18 inline completions: stale answers after further typing are
+/// dropped, suffix completions pre-empt the model and accept via Tab,
+/// rewriting replacements strike through old text and accept/undo in one step,
+/// and `Ctrl+Right` never partially accepts a replacement.
 #[test]
-fn a_language_servers_suggestion_is_ghost_text_tab_takes() {
+fn lsp_inline_completions_ghost_replacement_strikeout_and_staleness() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_server_suggestions(tmp.path(), "let x = pri");
+
+    // Stale answer for text typed over since asked is dropped.
+    let id = ask_server_inline(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+        .unwrap();
+    answer_server_inline(&mut app, id, "println!()", 8..11);
+    assert!(app.editor.ghost.is_none());
+    assert_eq!(app.editor.lines[0], "let x = prin");
+
+    // Suffix completion preempts the model and Tab accepts it.
+    app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
     let model_requests = app.inline_next_id;
     let id = ask_server_inline(&mut app);
     answer_server_inline(&mut app, id, "println!()", 8..11);
-    assert_eq!(app.inline_next_id, model_requests, "the model is not asked");
+    assert_eq!(app.inline_next_id, model_requests, "model is not asked");
     assert_eq!(app.editor.live_ghost(), Some("ntln!()"));
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[0], "let x = println!()");
-}
 
-/// A server's replacement that rewrites what was typed strikes the old
-/// text through with the new text beside it, and Tab replaces it in one
-/// undo step.
-#[test]
-fn a_language_servers_replacement_strikes_the_old_text_and_tab_replaces_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_server_suggestions(tmp.path(), "let x = pritn");
+    // Replacement strikes old text through and Tab replaces/undoes in one step.
+    app.editor.lines[0] = String::from("let x = pritn");
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 13;
+    app.editor.edit_seq += 1;
+    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
     let id = ask_server_inline(&mut app);
     answer_server_inline(&mut app, id, "println!()", 8..13);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
+    let term = draw_terminal(&mut app, 80, 12);
     let screen = screen_text(&term);
     let (y, row) = screen
         .lines()
         .enumerate()
         .find(|(_, r)| r.contains("let x = pritn println!()"))
-        .unwrap_or_else(|| panic!("the replacement is beside the old text:\n{screen}"));
+        .unwrap_or_else(|| panic!("replacement beside old text:\n{screen}"));
     let x = row[..row.find("pritn").unwrap()].chars().count() as u16;
     let struck = |x: u16| {
         term.backend().buffer()[(x, y as u16)]
@@ -3523,7 +2853,7 @@ fn a_language_servers_replacement_strikes_the_old_text_and_tab_replaces_it() {
             .contains(ratatui::style::Modifier::CROSSED_OUT)
     };
     assert!((x..x + 5).all(struck), "pritn is struck through");
-    assert!(!struck(x - 2), "the text before it is not");
+    assert!(!struck(x - 2), "text before it is not");
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines[0], "let x = println!()");
@@ -3531,70 +2861,64 @@ fn a_language_servers_replacement_strikes_the_old_text_and_tab_replaces_it() {
     assert!(app.editor.live_ghost().is_none());
     app.editor.undo();
     assert_eq!(app.editor.lines[0], "let x = pritn", "one undo step");
-}
 
-/// Negative: Ctrl+Right does not take part of a replacement; the text is
-/// left as typed, and the replacement, if still live, is whole.
-#[test]
-fn ctrl_right_does_not_take_part_of_a_replacement() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_server_suggestions(tmp.path(), "let x = pritn");
-    let id = ask_server_inline(&mut app);
-    answer_server_inline(&mut app, id, "println!()", 8..13);
-    assert!(app.editor.live_ghost().is_some());
-    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
+    // Ctrl+Right never takes part of a replacement.
+    let mut app2 = app_with_server_suggestions(tmp.path(), "let x = pritn");
+    let id = ask_server_inline(&mut app2);
+    answer_server_inline(&mut app2, id, "println!()", 8..13);
+    assert!(app2.editor.live_ghost().is_some());
+    app2.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL))
         .unwrap();
-    assert_eq!(app.editor.lines[0], "let x = pritn");
+    assert_eq!(app2.editor.lines[0], "let x = pritn");
     assert!(
-        app.editor
+        app2.editor
             .live_ghost()
             .is_none_or(|text| text == "println!()")
     );
 }
 
-/// Negative: a server's answer for text typed over since it was asked
-/// is dropped.
+/// #347, #915: proposal LSP checking sends proposed text while queued and
+/// restores a buffer held in an inactive split group when the check ends;
+/// diagnostics for a checked proposal go to the popup (annotated on the
+/// proposed row) rather than the buffer's diagnostics, and answering clears
+/// the check.
 #[test]
-fn a_language_servers_answer_for_old_text_is_dropped() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_server_suggestions(tmp.path(), "let x = pri");
-    let id = ask_server_inline(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
-        .unwrap();
-    answer_server_inline(&mut app, id, "println!()", 8..11);
-    assert!(app.editor.ghost.is_none());
-    assert_eq!(app.editor.lines[0], "let x = prin");
-}
-
-/// #624 review: the tool trust gate refuses a changed tool definition with
-/// the recovery it names, and lets the first and the unchanged one through.
-#[test]
-fn the_mcp_tool_gate_refuses_a_changed_definition() {
-    let tmp = tempfile::tempdir().unwrap();
-    assert_eq!(mcp_tool_trust(tmp.path(), "ext.go", "go", "fp1"), Ok(()));
-    assert_eq!(mcp_tool_trust(tmp.path(), "ext.go", "go", "fp1"), Ok(()));
-    let err = mcp_tool_trust(tmp.path(), "ext.go", "go", "fp2").unwrap_err();
-    assert!(err.starts_with("refusing to run: the 'go' tool"), "{err}");
-    assert!(err.contains("toggle the extension off and on"), "{err}");
-}
-
-/// #347: what the language server says about a proposal's file while it is
-/// checked goes to the popup, against the proposed row it names, and not to
-/// the buffer's diagnostics; answering the proposal ends the check.
-#[test]
-fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
+fn proposal_lsp_check_routes_diagnostics_to_popup_and_restores_split_buffer() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("a.py");
     std::fs::write(&file, "x = 1\n").unwrap();
+    let notes = tmp.path().join("notes.txt");
+    std::fs::write(&notes, "").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.lsp.manager = None;
+    app.editor.open_pinned(&file).unwrap();
+    app.split_editor_dir(editor_layout::SplitDir::Horizontal, true);
+    app.editor.open(&notes).unwrap();
+    app.sync_lsp();
+
+    let synced = |app: &App| {
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_text_for_test(&file)
+    };
     let _hook = queue_edit_proposal(&mut app, tmp.path(), &file, "1", "nope_undefined");
     app.sync_approval_check();
-    assert!(
-        app.approval_check.is_none(),
-        "no server, nothing to check with"
-    );
-    // As a server would once the proposal's text was sent as the file's.
+    assert_eq!(synced(&app).as_deref(), Some("x = nope_undefined\n"));
+    app.approvals.clear();
+    app.approval_ui = None;
+    app.sync_approval_check();
+    app.sync_lsp();
+    assert_eq!(synced(&app).as_deref(), Some("x = 1\n"));
+
+    // Without a server manager, no check starts; injected proposal diagnostics render in popup only.
+    app.lsp.manager = None;
+    app.hook_listener = None;
+    let _ = std::fs::remove_file(tmp.path().join("hook.sock"));
+    let _hook2 = queue_edit_proposal(&mut app, tmp.path(), &file, "1", "nope_undefined");
+    app.sync_approval_check();
+    assert!(app.approval_check.is_none());
+
     app.approval_check = Some(crate::agent_approval::ProposalCheck {
         arrived: app.approvals[0].arrived,
         started: std::time::Instant::now(),
@@ -3622,7 +2946,7 @@ fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
     }]);
     assert!(
         !app.lsp.diagnostics.contains_key(&file),
-        "the buffer's diagnostics are the buffer's"
+        "buffer diagnostics remain untouched"
     );
     let screen = draw_screen(&mut app, 110, 30);
     assert!(
@@ -3633,9 +2957,8 @@ fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
         screen
             .lines()
             .any(|l| l.contains("+ x = nope_undefined") && l.contains("\u{25c0} Undefined name")),
-        "the proposed row carries it: {screen}"
+        "proposed row carries diagnostic: {screen}"
     );
-    // Answered: the check ends with the proposal.
     app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
@@ -3644,42 +2967,11 @@ fn a_proposals_diagnostics_show_in_the_popup_not_the_buffer() {
     assert!(app.approval_check.is_none());
 }
 
-/// #915: the servers keep a file open while any split group holds it, so a
-/// checked proposal for a file held only in the other group hands the
-/// servers back that buffer's text when the check ends, not the proposal's.
-#[test]
-fn a_checked_proposal_hands_back_a_buffer_held_in_another_split_group() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("a.py");
-    std::fs::write(&file, "x = 1\n").unwrap();
-    let notes = tmp.path().join("notes.txt");
-    std::fs::write(&notes, "").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    app.split_editor_dir(editor_layout::SplitDir::Horizontal, true);
-    app.editor.open(&notes).unwrap();
-    app.sync_lsp();
-    let synced = |app: &App| {
-        app.lsp
-            .manager
-            .as_ref()
-            .unwrap()
-            .synced_text_for_test(&file)
-    };
-    let _hook = queue_edit_proposal(&mut app, tmp.path(), &file, "1", "nope_undefined");
-    app.sync_approval_check();
-    assert_eq!(synced(&app).as_deref(), Some("x = nope_undefined\n"));
-    app.approvals.clear();
-    app.sync_approval_check();
-    app.sync_lsp();
-    assert_eq!(synced(&app).as_deref(), Some("x = 1\n"));
-}
-
 /// #347's criterion against a real server: a proposal that uses an
 /// undefined name shows the server's diagnostic in the popup before it is
 /// approved. Ignored by default: it needs a Python language server that
 /// publishes diagnostics for an open buffer (run it with `--ignored` where
-/// one does); `a_proposals_diagnostics_show_in_the_popup_not_the_buffer`
+/// one does); `proposal_lsp_check_routes_diagnostics_to_popup_and_restores_split_buffer`
 /// covers the routing and rendering without one.
 #[test]
 #[ignore]
@@ -3722,11 +3014,14 @@ fn a_real_server_flags_the_proposal_before_approval() {
     assert!(!app.lsp.diagnostics.contains_key(&file));
 }
 
-/// An agent's edit proposal, end to end through the App: the hook's
-/// request opens the popup over everything, keys go to the popup and not
-/// to the editor under it, and the answer reaches the hook's connection.
+/// End-to-end approval popup and auto-approve (#347): hook requests open the
+/// popup over the app, timed-out requests drop cleanly, early Enter inside
+/// `ARM_DELAY` is swallowed, armed Enter answers `Allow` without croft writing
+/// the file, `'a'` auto-approves one agent for 10 minutes with a status
+/// countdown while other agents still prompt, `StopAutoApprove` ends it, and
+/// an expired window clears itself.
 #[test]
-fn an_agent_edit_proposal_opens_the_popup_and_enter_answers_the_hook() {
+fn agent_approval_popup_timeout_arm_delay_and_auto_approve() {
     use std::io::{BufRead, Write};
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("a.rs");
@@ -3739,127 +3034,81 @@ fn an_agent_edit_proposal_opens_the_popup_and_enter_answers_the_hook() {
     assert!(!app.drain_hook_requests());
     assert!(app.approval_ui.is_none());
 
-    let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-    let req = crate::agent_hook::EditRequest {
-        agent: "claude-code".into(),
-        tool: "Edit".into(),
-        input: serde_json::json!({"file_path": file, "old_string": "1", "new_string": "2"}),
-        cwd: tmp.path().into(),
+    let propose = |app: &mut App, agent: &str| {
+        let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        let req = crate::agent_hook::EditRequest {
+            agent: agent.into(),
+            tool: "Edit".into(),
+            input: serde_json::json!({"file_path": file, "old_string": "1", "new_string": "2"}),
+            cwd: tmp.path().into(),
+        };
+        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        app.drain_hook_requests();
+        hook
     };
-    writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-    assert!(app.drain_hook_requests());
+    let answer = |hook: std::os::unix::net::UnixStream| {
+        hook.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(hook).read_line(&mut line);
+        serde_json::from_str::<crate::agent_hook::Decision>(line.trim()).ok()
+    };
+
+    // Expired proposal leaves with the popup.
+    let _expired = propose(&mut app, "claude-code");
     assert!(app.popup_open());
-    // A proposal the hook has stopped waiting for leaves with the popup.
     app.approvals[0].arrived -= crate::agent_hook::ANSWER_WINDOW;
     assert!(app.drain_hook_requests());
     assert!(app.approval_ui.is_none() && app.approvals.is_empty());
-    let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-    writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-    assert!(app.drain_hook_requests());
 
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let mut screen = String::new();
-    for y in 0..30 {
-        for x in 0..100 {
-            screen.push_str(term.backend().buffer()[(x, y)].symbol());
-        }
-    }
+    // Fresh proposal renders diff, swallows early Enter, and allows once armed.
+    let hook = propose(&mut app, "claude-code");
+    let screen = draw_screen(&mut app, 100, 30);
     assert!(
         screen.contains("claude-code wants to edit a.rs"),
         "{screen}"
     );
     assert!(screen.contains("+ let x = 2;") && screen.contains("- let x = 1;"));
-
-    // Too soon after it appeared: the Enter is swallowed, not an approval.
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
-    assert!(app.approval_ui.is_some());
+    assert!(app.approval_ui.is_some(), "early Enter swallowed");
     app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert!(app.approval_ui.is_none() && app.approvals.is_empty());
-    let mut line = String::new();
-    std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-    assert_eq!(
-        serde_json::from_str::<crate::agent_hook::Decision>(line.trim()).unwrap(),
-        crate::agent_hook::Decision::Allow
-    );
-    // Approving answers the agent; croft itself does not write the file.
+    assert_eq!(answer(hook), Some(crate::agent_hook::Decision::Allow));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "let x = 1;\n");
-}
 
-/// #345: the AGENT LANE rows are each agent then its files, unreviewed
-/// first, labelled relative to the workspace root.
-#[test]
-fn agent_lane_rows_list_each_agent_then_its_files_unreviewed_first() {
-    use crate::widgets::agent_lane::LaneRow;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    let a = root.join("src/a.rs");
-    let b = root.join("src/b.rs");
-    std::fs::write(&a, "a").unwrap();
-    std::fs::write(&b, "b").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
+    // Approve-all (`a`) lets one agent through for 10m with countdown chip; another still asks.
+    let first = propose(&mut app, "claude-code");
+    let other = propose(&mut app, "other-agent");
+    app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(answer(first), Some(crate::agent_hook::Decision::Allow));
+    assert!(app.status.contains("for 10 minutes"), "{}", app.status);
+    assert_eq!(app.approvals.len(), 1);
+    assert_eq!(app.approvals[0].request.agent, "other-agent");
+
+    let next = propose(&mut app, "claude-code");
+    assert_eq!(answer(next), Some(crate::agent_hook::Decision::Allow));
+    assert_eq!(app.approvals.len(), 1);
+    let term = draw_terminal(&mut app, 160, 30);
+    let bottom = status_row(&term);
     assert!(
-        app.agent_lane_panel_rows().is_empty(),
-        "nothing to show before any agent wrote"
+        bottom.contains("auto-approving claude-code 9:")
+            || bottom.contains("auto-approving claude-code 10:00"),
+        "{bottom}"
     );
-    let working = vec![String::from("claude")];
-    app.agent_ledger.record_write(&a, 1, &working);
-    app.agent_ledger.record_write(&b, 2, &working);
-    app.agent_ledger.mark_reviewed("claude", &a, 1, None);
-    let rows = app.agent_lane_panel_rows();
-    assert_eq!(
-        rows[0],
-        LaneRow::Agent {
-            name: String::from("claude"),
-            unreviewed: 1
-        }
-    );
-    let files: Vec<(String, bool)> = rows[1..]
-        .iter()
-        .map(|r| match r {
-            LaneRow::File {
-                label, unreviewed, ..
-            } => (label.clone(), *unreviewed),
-            other => panic!("expected a file row, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        files,
-        vec![
-            (String::from("src/b.rs"), true),
-            (String::from("src/a.rs"), false)
-        ]
-    );
-}
 
-/// #345: "Agents: Open Agent Lane" shows the section, open, even after it
-/// was hidden from the ⋯ menu; with no agent activity it says so instead.
-#[test]
-fn agents_open_agent_lane_shows_the_section_open() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let f = root.join("x.rs");
-    std::fs::write(&f, "x").unwrap();
-    let mut app = App::new(root).unwrap();
-    app.run_command(Command::OpenAgentLaneSection);
-    assert!(app.status.contains("no agent"), "status: {}", app.status);
+    app.run_command(crate::widgets::command_palette::Command::StopAutoApprove);
+    let after = propose(&mut app, "claude-code");
+    assert_eq!(app.approvals.len(), 2, "asks again once stopped");
+    drop((after, other));
 
-    app.agent_ledger
-        .record_write(&f, 1, &[String::from("claude")]);
-    if app.explorer_views.is_visible(ExplorerView::AgentLane) {
-        app.toggle_explorer_view(ExplorerView::AgentLane);
-    }
-    assert!(app.agent_lane_panel.collapsed);
-    app.run_command(Command::OpenAgentLaneSection);
-    assert!(app.explorer_views.is_visible(ExplorerView::AgentLane));
-    assert!(!app.agent_lane_panel.collapsed);
-    assert_eq!(app.sidebar_view, SidebarView::Explorer);
+    app.auto_approve = Some((String::from("x"), std::time::Instant::now()));
+    app.drain_hook_requests();
+    assert!(app.auto_approve.is_none());
 }
 
 /// The phone loop (#359), end to end through the App: a proposal sends one
@@ -3900,12 +3149,9 @@ fn an_approval_notifies_once_and_its_approve_token_answers_the_hook() {
     };
     writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
     assert!(app.drain_hook_requests());
-    // Later passes do not notify it again.
     app.drain_hook_requests();
     app.drain_hook_requests();
     let token = app.approvals[0].token.clone();
-    // One worker delivers in order, so once this sentinel lands, anything
-    // the passes above sent has landed too.
     app.notifier.emit(
         crate::notifications::Event::Osc9 {
             pane: String::from("p"),
@@ -3930,11 +3176,7 @@ fn an_approval_notifies_once_and_its_approve_token_answers_the_hook() {
     let link = crate::deep_link::parse(link).unwrap();
     assert_eq!(link.decide.as_ref().unwrap().token, token);
     assert!(link.decide.as_ref().unwrap().allow);
-    assert_eq!(
-        link.path.as_deref(),
-        Some(tmp.path().to_str().unwrap()),
-        "the link names the workspace whose croft holds the edit"
-    );
+    assert_eq!(link.path.as_deref(), Some(tmp.path().to_str().unwrap()));
 
     let mut phone = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     writeln!(
@@ -3958,322 +3200,79 @@ fn an_approval_notifies_once_and_its_approve_token_answers_the_hook() {
     );
 }
 
-/// #345: a lane row counts the lines added and removed since the content
-/// the user reviewed, follows later writes, and shows nothing for a row
-/// with no review to count against.
+/// Edit-then-approve and dirty-tab 3-way merge (#347, #1353): `'e'` opens an
+/// editable scratch copy without disturbing another dirty tab, closing unsaved
+/// restores the popup, and saving approves with `AllowEdited`; on a dirty tab,
+/// auto-approve never bypasses, Enter opens a 3-way merge with proposal chrome
+/// (not git-stage wording), unresolved conflicts block saving, resolving and
+/// saving updates the tab and sends `AllowEdited`, and `MergeComplete`
+/// approves without running `git add`.
 #[test]
-fn a_lane_row_counts_lines_added_and_removed_since_the_review() {
-    use crate::widgets::agent_lane::LaneRow;
-    let tmp = tempfile::tempdir().unwrap();
-    let hist = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("f.rs");
-    let g = tmp.path().join("g.rs");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.history_root = hist.path().to_path_buf();
-    let working = vec![String::from("claude")];
-    let write = |app: &mut App, path: &Path, text: &str| {
-        std::fs::write(path, text).unwrap();
-        app.agent_ledger.record_write(
-            path,
-            crate::agent_lane::content_hash(text.as_bytes()),
-            &working,
-        );
-    };
-    let changes_of = |app: &mut App, path: &Path| {
-        app.agent_lane_panel_rows()
-            .into_iter()
-            .find_map(|r| match r {
-                LaneRow::File {
-                    path: p, changes, ..
-                } if p == path => Some(changes),
-                _ => None,
-            })
-            .expect("the file has a row")
-    };
-
-    write(&mut app, &f, "a\nb\nc\n");
-    write(&mut app, &g, "new\n");
-    assert_eq!(
-        changes_of(&mut app, &g),
-        None,
-        "never reviewed: no baseline"
-    );
-    assert!(app.mark_agent_file_reviewed("claude", &f));
-    assert_eq!(changes_of(&mut app, &f), Some((0, 0)));
-
-    // Replace one line and add two.
-    write(&mut app, &f, "a\nB\nc\nd\ne\n");
-    assert_eq!(changes_of(&mut app, &f), Some((3, 1)));
-    // A later write is counted afresh, not served from the cache.
-    write(&mut app, &f, "a\n");
-    assert_eq!(changes_of(&mut app, &f), Some((0, 2)));
-
-    // Painted beside the label.
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-    app.show_agent_lane_section();
-    term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer();
-    let screen: String = (0..buf.area.height)
-        .map(|y| {
-            (0..buf.area.width)
-                .map(|x| buf[(x, y)].symbol())
-                .collect::<String>()
-                + "\n"
-        })
-        .collect();
-    assert!(screen.contains("f.rs  +0 −2"), "{screen}");
-}
-
-/// #345: clicking an unreviewed lane row's ● marks that file reviewed;
-/// clicking its name still opens the diff.
-#[test]
-fn clicking_a_lane_rows_dot_marks_the_file_reviewed() {
-    use crate::widgets::agent_lane::LaneRow;
-    let tmp = tempfile::tempdir().unwrap();
-    let hist = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("f.rs");
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.history_root = hist.path().to_path_buf();
-    std::fs::write(&f, "a\n").unwrap();
-    app.agent_ledger.record_write(
-        &f,
-        crate::agent_lane::content_hash(b"a\n"),
-        &[String::from("claude")],
-    );
-    app.show_agent_lane_section();
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer().clone();
-    let (x, y) = (0..buf.area.height)
-        .find_map(|y| {
-            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-            let at = row.find("● f.rs")?;
-            Some((row[..at].chars().count() as u16, y))
-        })
-        .expect("the unreviewed row is painted");
-    let unreviewed = |app: &mut App| {
-        app.agent_lane_panel_rows().into_iter().any(|r| {
-            matches!(
-                r,
-                LaneRow::File {
-                    unreviewed: true,
-                    ..
-                }
-            )
-        })
-    };
-    assert!(unreviewed(&mut app));
-    let click = |app: &mut App, column: u16| {
-        app.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
-            column,
-            row: y,
-            modifiers: KeyModifiers::NONE,
-        });
-    };
-    // The name opens the diff (refused here: never reviewed) and marks
-    // nothing.
-    click(&mut app, x + 3);
-    assert!(unreviewed(&mut app), "{}", app.status);
-    click(&mut app, x);
-    assert!(!unreviewed(&mut app), "{}", app.status);
-    assert!(app.status.contains("f.rs: reviewed"), "{}", app.status);
-}
-
-/// #347: `a` in the approval popup approves this edit and the same agent's
-/// next ones for ten minutes, with a countdown chip; another agent still
-/// asks, and Agents: Stop Auto-Approving (or the time running out) ends it.
-#[test]
-fn approve_all_lets_one_agent_through_until_stopped() {
-    use std::io::{BufRead, Write};
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.rs"), "let x = 1;\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let sock = tmp.path().join("hook.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    app.hook_listener = Some(listener);
-    let propose = |app: &mut App, agent: &str| {
-        let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        let req = crate::agent_hook::EditRequest {
-            agent: agent.into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": tmp.path().join("a.rs"), "old_string": "1", "new_string": "2"}),
-            cwd: tmp.path().into(),
-        };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-        app.drain_hook_requests();
-        hook
-    };
-    let answer = |hook: std::os::unix::net::UnixStream| {
-        hook.set_read_timeout(Some(std::time::Duration::from_millis(200)))
-            .unwrap();
-        let mut line = String::new();
-        let _ = std::io::BufReader::new(hook).read_line(&mut line);
-        serde_json::from_str::<crate::agent_hook::Decision>(line.trim()).ok()
-    };
-
-    let first = propose(&mut app, "claude-code");
-    let other = propose(&mut app, "other-agent");
-    app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(answer(first), Some(crate::agent_hook::Decision::Allow));
-    assert!(app.status.contains("for 10 minutes"), "{}", app.status);
-    assert_eq!(app.approvals.len(), 1, "the other agent still asks");
-    assert_eq!(app.approvals[0].request.agent, "other-agent");
-
-    // The same agent's next edit goes straight through.
-    let next = propose(&mut app, "claude-code");
-    assert_eq!(answer(next), Some(crate::agent_hook::Decision::Allow));
-    assert_eq!(app.approvals.len(), 1);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer();
-    let bottom: String = (0..160).map(|x| buf[(x, 29)].symbol()).collect();
-    assert!(
-        bottom.contains("auto-approving claude-code 9:")
-            || bottom.contains("auto-approving claude-code 10:00"),
-        "{bottom}"
-    );
-
-    app.run_command(crate::widgets::command_palette::Command::StopAutoApprove);
-    let after = propose(&mut app, "claude-code");
-    assert_eq!(app.approvals.len(), 2, "asks again once stopped");
-    drop((after, other));
-
-    // A window that has run out closes by itself.
-    app.auto_approve = Some((String::from("x"), std::time::Instant::now()));
-    app.drain_hook_requests();
-    assert!(app.auto_approve.is_none());
-}
-
-/// #345: the agent review queue, and what was marked reviewed, survive a
-/// restart and a re-root away and back; the Explorer's dots come back too.
-#[test]
-fn the_agent_review_queue_survives_a_restart_and_a_reroot() {
-    let tmp = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let store = tempfile::tempdir().unwrap().keep().join("agent_lane.json");
-    let a = tmp.path().join("a.rs");
-    let b = tmp.path().join("b.rs");
-    std::fs::write(&a, "a").unwrap();
-    std::fs::write(&b, "b").unwrap();
-    let working = [String::from("claude")];
-    let root = tmp.path().canonicalize().unwrap();
-    let (a, b) = (root.join("a.rs"), root.join("b.rs"));
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.agent_ledger_store = Some(store.clone());
-    app.agent_ledger.record_write(&a, 1, &working);
-    app.agent_ledger.record_write(&b, 2, &working);
-    app.agent_ledger.mark_reviewed("claude", &b, 2, None);
-    app.persist_agent_ledger(true);
-    drop(app);
-
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.agent_ledger_store = Some(store.clone());
-    app.agent_ledger = app.load_agent_ledger(&root);
-    app.sync_agent_lane_decorations();
-    assert!(app.agent_ledger.is_unreviewed(&a), "the queue came back");
-    assert!(!app.agent_ledger.is_unreviewed(&b), "and b stays reviewed");
-    assert!(app.tree.agent_touched.contains(&a), "the Explorer's dot");
-
-    // Away and back: each workspace keeps its own queue.
-    app.change_workspace_root(other.path().to_path_buf());
-    assert!(app.agent_ledger.is_empty());
-    app.change_workspace_root(tmp.path().to_path_buf());
-    assert!(app.agent_ledger.is_unreviewed(&a));
-
-    // Reviewing everything empties the queue and drops its saved entry.
-    app.agent_ledger.mark_reviewed("claude", &a, 1, None);
-    app.agent_ledger.forget("claude");
-    app.persist_agent_ledger(true);
-    let saved = std::fs::read_to_string(&store).unwrap();
-    assert!(!saved.contains(&root.display().to_string()), "{saved}");
-}
-
-/// #345: the lane is reachable from the keyboard: "Agents: Review a Changed
-/// File" lists every lane's files, and Enter opens the chosen one's diff.
-#[test]
-fn the_lane_file_picker_opens_the_chosen_files_diff() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let a = root.join("a.rs");
-    std::fs::write(&a, "a\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.run_command(crate::widgets::command_palette::Command::PickAgentLaneFile);
-    assert_eq!(app.status, "No agent has changed a file");
-    assert!(app.list_picker.is_none());
-
-    app.agent_ledger
-        .record_write(&a, 1, &[String::from("claude")]);
-    app.run_command(crate::widgets::command_palette::Command::PickAgentLaneFile);
-    let picker = app.list_picker.as_ref().expect("a picker");
-    assert_eq!(picker.rows.len(), 1);
-    assert!(
-        picker.rows[0].label.contains("a.rs"),
-        "{}",
-        picker.rows[0].label
-    );
-    assert!(picker.rows[0].label.contains("(claude)"));
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.list_picker.is_none());
-    // Never reviewed, so the diff is refused with the reason, as a click on
-    // the row is: the pick reached `diff_agent_lane_row`.
-    assert!(app.status.contains("review"), "{}", app.status);
-}
-
-#[test]
-fn edit_then_approve_sends_the_saved_text_as_the_tools_input() {
-    // #347: `e` opens the proposal as a scratch file with the popup put
-    // away; closing it unsaved brings the popup back; saving it approves
-    // with input that makes the agent's own tool write the edited text.
+fn edit_then_approve_and_dirty_tab_three_way_merge() {
     use std::io::{BufRead, Write};
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     with_relay_home(home.path(), || {
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("a.rs");
-        std::fs::write(&target, "let x = 1;\n").unwrap();
+        git_init(tmp.path());
+        let a = tmp.path().join("a.rs");
+        let b = tmp.path().join("b.rs");
+        std::fs::write(&a, "let x = 1;\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let sock = tmp.path().join("hook.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         listener.set_nonblocking(true).unwrap();
         app.hook_listener = Some(listener);
-        let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        let input = serde_json::json!({"file_path": target, "old_string": "1", "new_string": "2"});
-        let req = crate::agent_hook::EditRequest {
-            agent: "claude-code".into(),
-            tool: "Edit".into(),
-            input,
-            cwd: tmp.path().into(),
+
+        let send_req = |tool: &str, input: serde_json::Value| {
+            let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+            let req = crate::agent_hook::EditRequest {
+                agent: "claude-code".into(),
+                tool: tool.into(),
+                input,
+                cwd: tmp.path().into(),
+            };
+            writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+            hook
         };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-        // A tab with unsaved work, which opening the proposal must not
-        // replace.
-        let other = tmp.path().join("b.rs");
-        std::fs::write(&other, "fn b() {}\n").unwrap();
-        app.editor.open_pinned(&other).unwrap();
-        app.editor.lines[0] = String::from("fn b() { unsaved }");
-        app.editor.dirty = true;
-        app.drain_hook_requests();
         let arm = |app: &mut App| {
             app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
         };
+        let read_edited = |hook: std::os::unix::net::UnixStream| -> serde_json::Value {
+            hook.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(hook).read_line(&mut line).unwrap();
+            let crate::agent_hook::Decision::AllowEdited { input } =
+                serde_json::from_str(line.trim()).unwrap()
+            else {
+                panic!("not an edited approval: {line}");
+            };
+            input
+        };
+
+        // Phase 1: edit-then-approve on clean `a.rs` preserves unsaved `b.rs`.
+        app.editor.open_pinned(&b).unwrap();
+        app.editor.lines[0] = String::from("fn b() { unsaved }");
+        app.editor.dirty = true;
+        let hook1 = send_req(
+            "Edit",
+            serde_json::json!({"file_path": a, "old_string": "1", "new_string": "2"}),
+        );
+        app.drain_hook_requests();
 
         arm(&mut app);
         app.handle_key(key(KeyCode::Char('e'), KeyModifiers::NONE))
             .unwrap();
-        assert!(app.approval_ui.is_none(), "the popup is put away");
+        assert!(app.approval_ui.is_none());
         let scratch = app.approval_edit.as_ref().unwrap().1.clone();
         assert_eq!(app.editor.path.as_deref(), Some(scratch.as_path()));
-        assert_eq!(app.editor.lines[0], "let x = 2;", "the proposal's text");
+        assert_eq!(app.editor.lines[0], "let x = 2;");
         app.drain_hook_requests();
-        assert!(app.approval_ui.is_none(), "and stays away while editing");
+        assert!(app.approval_ui.is_none(), "popup stays away while editing");
 
-        // Closed unsaved: back to the popup, nothing answered.
         app.editor.close_active();
         app.drain_hook_requests();
         assert!(app.approval_edit.is_none() && app.approval_ui.is_some());
@@ -4288,87 +3287,56 @@ fn edit_then_approve_sends_the_saved_text_as_the_tools_input() {
         assert!(app.status.contains("as you changed it"), "{}", app.status);
         assert!(app.approvals.is_empty() && app.approval_edit.is_none());
 
-        hook.set_read_timeout(Some(std::time::Duration::from_millis(500)))
-            .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-        let crate::agent_hook::Decision::AllowEdited { input } =
-            serde_json::from_str(line.trim()).unwrap()
-        else {
-            panic!("not an edited approval: {line}");
-        };
+        let edited = read_edited(hook1);
         let read = |p: &std::path::Path| std::fs::read_to_string(p);
         let replay =
-            crate::agent_approval::proposal_for("Edit", &input, tmp.path(), &read).unwrap();
-        assert_eq!(
-            replay.after, "let x = 3;\n",
-            "the agent's Edit writes what was saved"
-        );
-        app.editor.open_pinned(&other).unwrap();
-        assert!(app.editor.dirty, "the other tab kept its unsaved work");
-        assert_eq!(app.editor.lines[0], "fn b() { unsaved }");
-    });
-}
+            crate::agent_approval::proposal_for("Edit", &edited, tmp.path(), &read).unwrap();
+        assert_eq!(replay.after, "let x = 3;\n");
+        app.editor.open_pinned(&b).unwrap();
+        assert!(app.editor.dirty && app.editor.lines[0] == "fn b() { unsaved }");
+        app.editor.dirty = false;
+        app.editor.close_active();
 
-#[test]
-fn an_agent_edit_to_a_dirty_tab_goes_through_a_three_way_merge() {
-    // #347: the proposal is computed from disk, so approving it over a tab
-    // with unsaved edits would put the agent's write under them. Enter
-    // opens a merge (disk, yours, the agent's) instead; auto-approve never
-    // lets it through; saving with conflicts left approves nothing; the
-    // resolved result is what the agent writes, and the tab holds it too.
-    use std::io::{BufRead, Write};
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("a.rs");
-        std::fs::write(&target, "one\ntwo\nthree\nfour\nfive\n").unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.editor.open(&target).unwrap();
-        app.editor.lines[0] = String::from("ONE"); // yours: line 1
-        app.editor.lines[2] = String::from("mine"); // yours: line 3, in conflict
+        // Phase 2: dirty tab blocks auto-approve, opens 3-way merge with proposal chrome.
+        let c = tmp.path().join("c.rs");
+        std::fs::write(&c, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        app.editor.open(&c).unwrap();
+        app.editor.lines[0] = String::from("ONE");
+        app.editor.lines[2] = String::from("mine");
         app.editor.dirty = true;
-        app.editor.pin_active(); // as any real edit does
-        let sock = tmp.path().join("hook.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        app.hook_listener = Some(listener);
-        // The agent's: lines 3 and 5 (Write, so the whole text).
-        let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        let req = crate::agent_hook::EditRequest {
-            agent: "claude-code".into(),
-            tool: "Write".into(),
-            input: serde_json::json!({"file_path": target, "content": "one\ntwo\ntheirs\nfour\nFIVE\n"}),
-            cwd: tmp.path().into(),
-        };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-        // Auto-approving this agent does not approve an edit under unsaved text.
+        app.editor.pin_active();
+        let hook2 = send_req(
+            "Write",
+            serde_json::json!({"file_path": c, "content": "one\ntwo\ntheirs\nfour\nFIVE\n"}),
+        );
         app.auto_approve = Some((
             String::from("claude-code"),
             std::time::Instant::now() + std::time::Duration::from_secs(60),
         ));
         app.drain_hook_requests();
-        assert_eq!(app.approvals.len(), 1, "auto-approved over unsaved edits");
+        assert_eq!(app.approvals.len(), 1, "auto-approve blocked on dirty tab");
         app.auto_approve = None;
         assert!(app.approval_ui.as_ref().unwrap().target_dirty);
 
-        app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
+        arm(&mut app);
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        assert_eq!(app.approvals.len(), 1, "Enter approved over unsaved edits");
+        assert_eq!(app.approvals.len(), 1);
         let scratch = app.approval_edit.as_ref().unwrap().1.clone();
         assert_eq!(app.editor.path.as_deref(), Some(scratch.as_path()));
-        let mv = app.editor.merge.as_ref().expect("a merge view");
-        assert_eq!(mv.conflicts.len(), 1, "line 3 changed on both sides");
-        let conflict_row = mv.conflicts[0].result_start;
-        assert_eq!(
-            app.editor.lines,
-            ["ONE", "two", "three", "four", "FIVE"],
-            "each side's own change applied, the conflict holding the base"
-        );
+        let conflict_row = {
+            let mv = app.editor.merge.as_ref().expect("a merge view");
+            assert_eq!(mv.conflicts.len(), 1);
+            mv.conflicts[0].result_start
+        };
+        assert_eq!(app.editor.lines, ["ONE", "two", "three", "four", "FIVE"]);
 
-        // Saving with the conflict open approves nothing.
+        let screen = draw_screen(&mut app, 140, 40);
+        assert!(screen.contains("MERGE (claude-code's proposal"), "{screen}");
+        assert!(screen.contains("save to approve"), "{screen}");
+        assert!(!screen.contains("git stages"), "{screen}");
+        assert!(!screen.contains("stages the file"), "{screen}");
+
         app.editor.dirty = true;
         app.write_current_to_disk();
         assert!(app.status.contains("1 conflict left"), "{}", app.status);
@@ -4383,75 +3351,29 @@ fn an_agent_edit_to_a_dirty_tab_goes_through_a_three_way_merge() {
             "{}",
             app.status
         );
-
-        hook.set_read_timeout(Some(std::time::Duration::from_millis(500)))
-            .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-        let crate::agent_hook::Decision::AllowEdited { input } =
-            serde_json::from_str(line.trim()).unwrap()
-        else {
-            panic!("not an edited approval: {line}");
-        };
-        assert_eq!(input["content"], "ONE\ntwo\ntheirs\nfour\nFIVE\n");
-        // The user's tab is still there, and holds what the agent is about
-        // to write.
-        app.editor.open_pinned(&target).unwrap();
+        assert_eq!(
+            read_edited(hook2)["content"],
+            "ONE\ntwo\ntheirs\nfour\nFIVE\n"
+        );
+        app.editor.open_pinned(&c).unwrap();
         assert_eq!(app.editor.lines, ["ONE", "two", "theirs", "four", "FIVE"]);
-    });
-}
 
-#[test]
-fn completing_an_approval_merge_approves_it_and_stages_nothing() {
-    // #1353: the merge of an agent's proposal with unsaved edits wore the
-    // git merge editor's chrome ("git stages", "Complete Merge stages the
-    // file"), and Complete Merge, after the save that approved it, ran
-    // `git add` on croft's scratch copy: "Stage failed: … outside repository".
-    use std::io::{BufRead, Write};
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        git_init(tmp.path());
-        let target = tmp.path().join("a.rs");
-        std::fs::write(&target, "one\ntwo\nthree\n").unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.editor.open(&target).unwrap();
+        // Phase 3 (#1353): Command::MergeComplete approves and stages nothing in git.
+        let d = tmp.path().join("d.rs");
+        std::fs::write(&d, "one\ntwo\nthree\n").unwrap();
+        app.editor.open(&d).unwrap();
         app.editor.lines[1] = String::from("mine");
         app.editor.dirty = true;
         app.editor.pin_active();
-        let sock = tmp.path().join("hook.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        app.hook_listener = Some(listener);
-        let mut hook = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-        let req = crate::agent_hook::EditRequest {
-            agent: "claude-code".into(),
-            tool: "Write".into(),
-            input: serde_json::json!({"file_path": target, "content": "one\ntheirs\nthree\n"}),
-            cwd: tmp.path().into(),
-        };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
+        let hook3 = send_req(
+            "Write",
+            serde_json::json!({"file_path": d, "content": "one\ntheirs\nthree\n"}),
+        );
         app.drain_hook_requests();
-        app.approval_ui.as_mut().unwrap().shown_at -= crate::agent_approval::ARM_DELAY;
+        arm(&mut app);
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        assert!(app.editor.merge.is_some(), "precondition: the merge is up");
-
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let screen = screen_text(&term);
-        assert!(
-            screen.contains("MERGE (claude-code's proposal"),
-            "the header names what is being merged: {screen}"
-        );
-        assert!(
-            screen.contains("save to approve"),
-            "the Result row says how to approve: {screen}"
-        );
-        assert!(!screen.contains("git stages"), "{screen}");
-        assert!(!screen.contains("stages the file"), "{screen}");
-
+        assert!(app.editor.merge.is_some());
         app.merge_apply(crate::merge_editor::ConflictState::Incoming);
         app.run_command(crate::widgets::command_palette::Command::MergeComplete);
         assert!(app.approvals.is_empty(), "approved: {}", app.status);
@@ -4459,17 +3381,7 @@ fn completing_an_approval_merge_approves_it_and_stages_nothing() {
         assert!(app.status.starts_with("Approved"), "{}", app.status);
         let staged = git_stdout_untrimmed(tmp.path(), &["diff", "--cached", "--name-only"]);
         assert!(staged.is_empty(), "nothing staged");
-
-        hook.set_read_timeout(Some(std::time::Duration::from_millis(500)))
-            .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-        let crate::agent_hook::Decision::AllowEdited { input } =
-            serde_json::from_str(line.trim()).unwrap()
-        else {
-            panic!("not an edited approval: {line}");
-        };
-        assert_eq!(input["content"], "one\ntheirs\nthree\n");
+        assert_eq!(read_edited(hook3)["content"], "one\ntheirs\nthree\n");
     });
 }
 

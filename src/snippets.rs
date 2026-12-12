@@ -645,168 +645,75 @@ mod tests {
         super::parse_body(body, &|_| None)
     }
 
-    /// #1641: `javascriptreact` and `jsonc` snippets apply to their own
-    /// language; snippets scoped to the base language still apply there,
-    /// and not the other way round.
+    /// Tab stops, placeholders (including nested), choices, escapes, `$0`
+    /// sorting, and repeated-stop deduplication.
     #[test]
-    fn react_and_jsonc_scopes_take_their_base_language_too() {
-        let set = SnippetSet::from_json(
-            r#"{
-              "rfc": { "prefix": "rfc", "body": "x", "scope": "javascriptreact" },
-              "clg": { "prefix": "clg", "body": "y", "scope": "javascript" },
-              "key": { "prefix": "key", "body": "z", "scope": "json" }
-            }"#,
+    fn parse_body_stops_placeholders_choices_and_escapes() {
+        // (label, body, expected_text, expected_stops: (num, offset, len))
+        struct BodyCase(
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static [(u32, usize, usize)],
         );
-        assert!(set.exact("rfc", "javascriptreact").is_some());
-        assert!(set.exact("clg", "javascriptreact").is_some());
-        assert!(set.exact("key", "jsonc").is_some());
-        assert!(set.exact("rfc", "javascript").is_none());
-        assert!(set.exact("clg", "typescriptreact").is_none());
+        let cases = [
+            BodyCase(
+                "bare stop",
+                "console.log($1)",
+                "console.log()",
+                &[(1, 12, 0)],
+            ),
+            BodyCase(
+                "placeholders",
+                "for ${1:i} in ${2:range}:",
+                "for i in range:",
+                &[(1, 4, 1), (2, 9, 5)],
+            ),
+            BodyCase(
+                "nested placeholders",
+                "${1:foo(${2:x})}$0",
+                "foo(x)",
+                &[(1, 0, 6), (2, 4, 1), (0, 6, 0)],
+            ),
+            BodyCase(
+                "non-escape backslash",
+                r#"printf("%d\n", $1)"#,
+                r#"printf("%d\n", )"#,
+                &[(1, 15, 0)],
+            ),
+            BodyCase(
+                "choice and escapes",
+                r"${1|one,two|} \$5 \} a\b",
+                "one $5 } a\\b",
+                &[(1, 0, 3)],
+            ),
+            BodyCase(
+                "$0 sorts last",
+                "try:\n    $0\nexcept $1:",
+                "try:\n    \nexcept :",
+                &[(1, 17, 0), (0, 9, 0)],
+            ),
+            BodyCase("repeated stop", "$1 = $1 + 1", " =  + 1", &[(1, 0, 0)]),
+        ];
+        for BodyCase(label, body, text, stops) in cases {
+            let p = parse_body(body);
+            assert_eq!(p.text, text, "text for {label}");
+            let got: Vec<_> = p.stops.iter().map(|s| (s.num, s.offset, s.len)).collect();
+            assert_eq!(got, stops, "stops for {label}");
+        }
     }
 
+    /// #914: variables insert values, fall back to defaults when empty/unknown,
+    /// skip defaults unread without resolving inner variables, turn bare unknown
+    /// variables into trailing placeholders, and leave transforms literal.
     #[test]
-    fn snippets_with_a_trailing_comma_or_block_comment_still_load() {
-        // #1191: VS Code's snippet files are JSONC, and a pasted one has both.
-        let set = SnippetSet::from_json(
-            "{\n  /* logging */\n  \"log\": { \"prefix\": \"log\", \"body\": \"console.log($1);\" },\n  \"todo\": { \"prefix\": \"todo\", \"body\": [\"// TODO: $1\",], },\n}\n",
-        );
-        assert_eq!(set.matching("log", "javascript").len(), 1);
-        let todo = set.matching("todo", "javascript");
-        assert_eq!(todo.len(), 1);
-        assert_eq!(
-            todo[0].body, "// TODO: $1",
-            "a comment marker inside a string stays"
-        );
-    }
-
-    #[test]
-    fn snippet_bodies_keep_what_only_looks_like_jsonc() {
-        // Negative: commas before a brace and comment markers inside strings
-        // are the snippet's text, not JSONC to strip.
-        let set =
-            SnippetSet::from_json(r#"{"c": {"prefix": "cm", "body": "/* $1 */ f(a, }) // end"}}"#);
-        assert_eq!(set.matching("cm", "c")[0].body, "/* $1 */ f(a, }) // end");
-    }
-
-    #[test]
-    fn a_snippets_file_that_does_not_parse_says_so() {
-        // A file that is broken (not merely JSONC) loads nothing, as before,
-        // but no longer silently: the reason comes back for OUTPUT.
-        let (set, warning) = SnippetSet::parse(r#"{"log": {"prefix": "log" "body": "x"}}"#);
-        assert!(set.matching("log", "javascript").is_empty());
-        let warning = warning.expect("a warning");
-        assert!(warning.contains("does not parse"), "{warning}");
-        let (_, none) = SnippetSet::parse("{}");
-        assert_eq!(none, None, "an empty file is fine");
-    }
-
-    #[test]
-    fn lsp_snippets_keep_backslashes_nest_placeholders_and_pick_a_choice() {
-        let p = parse_body(r#"printf("%d\n", $1)"#);
-        assert_eq!(p.text, r#"printf("%d\n", )"#);
-        let p = parse_body("${1:foo(${2:x})}$0");
-        assert_eq!(p.text, "foo(x)");
-        assert_eq!(
-            p.stops[0],
-            TabStop {
-                num: 1,
-                offset: 0,
-                len: 6
-            }
-        );
-        assert_eq!(
-            p.stops[1],
-            TabStop {
-                num: 2,
-                offset: 4,
-                len: 1
-            }
-        );
-        let p = parse_body(r"${1|one,two|} \$5 \} a\b");
-        assert_eq!(p.text, "one $5 } a\\b");
-        assert_eq!(
-            p.stops[0],
-            TabStop {
-                num: 1,
-                offset: 0,
-                len: 3
-            }
-        );
-    }
-
-    #[test]
-    fn parses_single_bare_stop() {
-        let p = parse_body("console.log($1)");
-        assert_eq!(p.text, "console.log()");
-        assert_eq!(
-            p.stops,
-            vec![TabStop {
-                num: 1,
-                offset: 12,
-                len: 0
-            }]
-        );
-    }
-
-    #[test]
-    fn placeholder_text_is_inserted_and_measured() {
-        let p = parse_body("for ${1:i} in ${2:range}:");
-        assert_eq!(p.text, "for i in range:");
-        assert_eq!(
-            p.stops,
-            vec![
-                TabStop {
-                    num: 1,
-                    offset: 4,
-                    len: 1
-                },
-                TabStop {
-                    num: 2,
-                    offset: 9,
-                    len: 5
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn final_zero_stop_sorts_last_regardless_of_position() {
-        let p = parse_body("try:\n    $0\nexcept $1:");
-        let nums: Vec<u32> = p.stops.iter().map(|s| s.num).collect();
-        assert_eq!(nums, vec![1, 0], "$0 must be visited last");
-    }
-
-    #[test]
-    fn repeated_number_duplicates_text_but_only_first_is_a_stop() {
-        let p = parse_body("$1 = $1 + 1");
-        assert_eq!(p.text, " =  + 1");
-        assert_eq!(p.stops.len(), 1, "mirror occurrences are not extra stops");
-        assert_eq!(p.stops[0].offset, 0);
-    }
-
-    #[test]
-    fn escaped_dollar_is_literal() {
-        let p = parse_body("cost is \\$5 for $1");
-        assert_eq!(p.text, "cost is $5 for ");
-        assert_eq!(p.stops.len(), 1);
-    }
-
-    /// #914: as in VS Code, an unknown variable becomes a placeholder
-    /// holding its name, numbered after the snippet's own stops. A
-    /// transform is not read: its `$` stays literal.
-    #[test]
-    fn an_unknown_variable_becomes_a_placeholder_after_the_stops() {
+    fn parse_body_variables_defaults_and_unknowns() {
         let p = parse_body("$foo and ${bar} $1 $foo$0");
         assert_eq!(p.text, "foo and bar  foo");
         let stops: Vec<_> = p.stops.iter().map(|s| (s.num, s.offset, s.len)).collect();
         assert_eq!(stops, [(1, 12, 0), (2, 0, 3), (3, 8, 3), (0, 16, 0)]);
         assert_eq!(parse_body("${foo/a/b/} $").text, "${foo/a/b/} $");
-    }
 
-    /// #914: a known variable inserts its value, dropping its default (and
-    /// the stops in it); an empty one inserts its default, stops and all.
-    #[test]
-    fn a_variable_inserts_its_value_or_else_its_default() {
         let vars = |name: &str| match name {
             "TM_FILENAME" => Some("t.py".to_string()),
             "TM_SELECTED_TEXT" => Some(String::new()),
@@ -815,19 +722,17 @@ mod tests {
         let body = "# $TM_FILENAME ${TM_FILENAME:x$1} ${TM_SELECTED_TEXT:pass$2}$TM_SELECTED_TEXT${NOPE:d}";
         let p = super::parse_body(body, &vars);
         assert_eq!(p.text, "# t.py t.py passd");
-        let stop = TabStop {
-            num: 2,
-            offset: 16,
-            len: 0,
-        };
-        assert_eq!(p.stops, [stop]);
-    }
+        assert_eq!(
+            p.stops,
+            [TabStop {
+                num: 2,
+                offset: 16,
+                len: 0,
+            }]
+        );
 
-    /// #914: the default of a variable with a value is skipped unread: a
-    /// variable inside it is never looked up, so `${TM_FILENAME:$CLIPBOARD}`
-    /// does not wait on a clipboard read for a value it drops.
-    #[test]
-    fn a_skipped_default_looks_up_none_of_its_variables() {
+        // A variable with a value skips its default unread so `${TM_FILENAME:$CLIPBOARD}`
+        // never triggers a lookup for variables inside the dropped default.
         let asked = std::cell::RefCell::new(Vec::new());
         let vars = |name: &str| {
             asked.borrow_mut().push(name.to_string());
@@ -838,6 +743,7 @@ mod tests {
         assert_eq!(*asked.borrow(), ["TM_FILENAME"]);
     }
 
+    /// #914: clock and random variables match VS Code formats and reject unknown names.
     #[test]
     fn clock_variables_take_vs_code_s_formats() {
         let year = clock_var("CURRENT_YEAR").unwrap();
@@ -851,6 +757,7 @@ mod tests {
         assert!(clock_var("CURRENT_NOPE").is_none() && clock_var("TM_FILENAME").is_none());
     }
 
+    /// `offset_to_line_col` maps char offsets across newlines.
     #[test]
     fn offset_to_line_col_spans_newlines() {
         assert_eq!(offset_to_line_col("ab\ncd", 0), (0, 0));
@@ -858,121 +765,60 @@ mod tests {
         assert_eq!(offset_to_line_col("ab\ncd", 4), (1, 1));
     }
 
+    /// #1191: JSONC comments and trailing commas load while preserving literal
+    /// comment/comma markers inside strings, and `TEMPLATE` parses and expands.
     #[test]
-    fn loads_string_and_array_bodies_with_scope() {
-        let json = r#"{
-            "Log": { "prefix": "log", "body": "console.log($1)", "scope": "javascript, typescript" },
-            "Guard": { "prefix": "main", "body": ["line1", "line2"] }
-        }"#;
-        let set = SnippetSet::from_json(json);
-        // Scope with a space after the comma still matches typescript.
-        assert!(set.exact("log", "typescript").is_some());
-        assert!(set.exact("log", "python").is_none());
-        // Array body joined with newlines; no scope -> every language.
-        let guard = set
-            .exact("main", "python")
-            .expect("no-scope snippet is universal");
-        assert_eq!(guard.body, "line1\nline2");
-    }
+    fn jsonc_loading_literal_markers_and_template() {
+        let set = SnippetSet::from_json(
+            "{\n  /* logging */\n  \"log\": { \"prefix\": \"log\", \"body\": \"console.log($1);\" },\n  \"todo\": { \"prefix\": \"todo\", \"body\": [\"// TODO: $1\",], },\n  \"cm\": { \"prefix\": \"cm\", \"body\": \"/* $1 */ f(a, }) // end\" },\n}\n",
+        );
+        assert_eq!(set.matching("log", "javascript").len(), 1);
+        let todo = set.matching("todo", "javascript");
+        assert_eq!(todo.len(), 1);
+        assert_eq!(
+            todo[0].body, "// TODO: $1",
+            "a comment marker inside a string stays"
+        );
+        assert_eq!(set.matching("cm", "c")[0].body, "/* $1 */ f(a, }) // end");
 
-    #[test]
-    fn scope_filters_by_language() {
-        let json = r#"{ "Log": { "prefix": "log", "body": "x", "scope": "javascript" } }"#;
-        let set = SnippetSet::from_json(json);
-        assert!(set.exact("log", "python").is_none());
-        assert!(set.exact("log", "javascript").is_some());
-    }
-
-    #[test]
-    fn matching_filters_by_prefix_and_scope_for_the_popup() {
-        let json = r#"{
-            "Log": { "prefix": "log", "body": "x", "scope": "javascript" },
-            "Loop": { "prefix": "loop", "body": "y" }
-        }"#;
-        let set = SnippetSet::from_json(json);
-        // Prefix "lo" matches both in JS (Loop has no scope -> universal).
-        let js: Vec<&str> = set
-            .matching("lo", "javascript")
-            .iter()
-            .map(|s| s.prefix.as_str())
-            .collect();
-        assert_eq!(js.len(), 2);
-        // In Python only the unscoped "loop" survives.
-        let py: Vec<&str> = set
-            .matching("lo", "python")
-            .iter()
-            .map(|s| s.prefix.as_str())
-            .collect();
-        assert_eq!(py, vec!["loop"]);
-    }
-
-    #[test]
-    fn exact_requires_full_prefix_match() {
-        let json = r#"{ "Log": { "prefix": "log", "body": "x" } }"#;
-        let set = SnippetSet::from_json(json);
-        assert!(set.exact("lo", "javascript").is_none());
-        assert!(set.exact("log", "javascript").is_some());
-    }
-
-    #[test]
-    fn template_is_valid_and_expands() {
-        let set = SnippetSet::from_json(TEMPLATE);
-        assert!(!set.is_empty());
-        let log = set
+        let template = SnippetSet::from_json(TEMPLATE);
+        assert!(!template.is_empty());
+        assert!(template.warnings().is_empty());
+        let log = template
             .exact("log", "javascript")
             .expect("template log snippet");
-        let parsed = parse_body(&log.body);
-        assert_eq!(parsed.text, "console.log()");
+        assert_eq!(parse_body(&log.body).text, "console.log()");
     }
 
+    /// #1191, #1483: broken files report parse warnings, malformed entries are
+    /// skipped and named while valid entries load, and empty/no-prefix inputs
+    /// produce no warnings.
     #[test]
-    fn junk_json_is_empty_not_fatal() {
-        assert!(SnippetSet::from_json("not json").is_empty());
-        assert!(SnippetSet::from_json("").is_empty());
-    }
+    fn parse_warnings_errors_and_empty_inputs() {
+        let (set, warning) = SnippetSet::parse(r#"{"log": {"prefix": "log" "body": "x"}}"#);
+        assert!(set.is_empty());
+        assert!(set.is_broken());
+        let warning = warning.expect("a parse warning");
+        assert!(warning.contains("does not parse"), "{warning}");
+        assert!(warning.starts_with("snippets.json could not be read"));
 
-    #[test]
-    fn an_array_prefix_expands_from_each_of_its_words() {
-        let json = r#"{
-            "For loop": {
-                "prefix": ["for", "fori"],
-                "body": ["for ${1:i} in range(${2:10}):", "    $0"],
-                "scope": "python"
-            }
-        }"#;
-        let set = SnippetSet::from_json(json);
-        for word in ["for", "fori"] {
-            let s = set
-                .exact(word, "python")
-                .unwrap_or_else(|| panic!("{word} must expand"));
-            assert_eq!(s.body, "for ${1:i} in range(${2:10}):\n    $0");
+        for broken in ["{ \"Log\": { \"prefix\": \"log\", ", "not json"] {
+            let set = SnippetSet::from_json(broken);
+            assert!(set.is_empty(), "{broken}");
+            assert!(set.is_broken(), "{broken}");
+            assert_eq!(set.warnings().len(), 1, "{broken}");
+            assert!(set.warnings()[0].starts_with("snippets.json could not be read"));
         }
-        assert!(set.exact("fori", "rust").is_none(), "scope still applies");
-        assert!(set.warnings().is_empty());
-    }
 
-    #[test]
-    fn an_array_prefix_does_not_hide_the_other_snippets() {
-        let json = format!(
-            "{}, \"For loop\": {{ \"prefix\": [\"for\", \"fori\"], \"body\": \"x\" }} }}",
-            TEMPLATE.trim_end().trim_end_matches('}').trim_end()
+        // One malformed entry is skipped and named while sibling entries load.
+        let set = SnippetSet::from_json(
+            r#"{
+                "Log": { "prefix": "log", "body": "console.log($1)" },
+                "Broken": { "prefix": 42, "body": "x" },
+                "Main": { "prefix": "main", "body": "if __name__ == '__main__':" }
+            }"#,
         );
-        let set = SnippetSet::from_json(&json);
-        assert!(
-            set.exact("log", "javascript").is_some(),
-            "template snippets stay"
-        );
-        assert!(set.exact("fori", "python").is_some());
-    }
-
-    #[test]
-    fn a_malformed_entry_is_skipped_and_named_while_the_rest_load() {
-        let json = r#"{
-            "Log": { "prefix": "log", "body": "console.log($1)" },
-            "Broken": { "prefix": 42, "body": "x" },
-            "Main": { "prefix": "main", "body": "if __name__ == '__main__':" }
-        }"#;
-        let set = SnippetSet::from_json(json);
+        assert!(!set.is_broken());
         assert!(set.exact("log", "javascript").is_some());
         assert!(set.exact("main", "python").is_some());
         assert_eq!(set.warnings().len(), 1, "{:?}", set.warnings());
@@ -981,53 +827,113 @@ mod tests {
             "{:?}",
             set.warnings()
         );
-    }
 
-    #[test]
-    fn an_entry_with_no_prefix_is_not_an_error() {
-        // Legal in VS Code: such a snippet is only reachable from Insert Snippet.
-        let json = r##"{
-            "Header": { "body": "# header" },
-            "Log": { "prefix": "log", "body": "x" }
-        }"##;
-        let set = SnippetSet::from_json(json);
-        assert!(set.exact("log", "javascript").is_some());
-        assert!(set.warnings().is_empty(), "{:?}", set.warnings());
-    }
-
-    #[test]
-    fn an_unreadable_file_reports_an_error_instead_of_loading_nothing_silently() {
-        let set = SnippetSet::from_json("{ \"Log\": { \"prefix\": \"log\", ");
-        assert!(set.is_empty());
-        assert_eq!(set.warnings().len(), 1);
-        assert!(set.warnings()[0].starts_with("snippets.json could not be read"));
-    }
-
-    /// Negative: an empty or comment-only file is not a mistake.
-    #[test]
-    fn an_empty_file_has_no_warnings() {
-        assert!(SnippetSet::from_json("").warnings().is_empty());
-        assert!(
-            SnippetSet::from_json("// nothing yet\n")
-                .warnings()
-                .is_empty()
+        // Missing prefix (reachable via Insert Snippet in VS Code) and empty/comment-only files are clean.
+        let no_prefix = SnippetSet::from_json(
+            r##"{ "Header": { "body": "# header" }, "Log": { "prefix": "log", "body": "x" } }"##,
         );
-        assert!(SnippetSet::from_json("{}").warnings().is_empty());
+        assert!(no_prefix.exact("log", "javascript").is_some());
+        assert!(
+            no_prefix.warnings().is_empty(),
+            "{:?}",
+            no_prefix.warnings()
+        );
+
+        for empty in ["", "// nothing yet\n", "{}"] {
+            let (set, warning) = SnippetSet::parse(empty);
+            assert!(set.is_empty(), "{empty:?}");
+            assert!(!set.is_broken(), "{empty:?}");
+            assert_eq!(warning, None, "{empty:?}");
+            assert!(set.warnings().is_empty(), "{empty:?}");
+        }
     }
 
-    /// #1484: on a prefix both define, the snippet already in the set (the
-    /// user's) wins Tab; the appended one still shows in completion.
+    /// #1641: string/array bodies, array prefixes, language scope filtering,
+    /// and base-language fallback for `javascriptreact` and `jsonc`.
     #[test]
-    fn appended_snippets_lose_a_shared_prefix_but_still_complete() {
-        let mut set = SnippetSet::from_json(r#"{ "Mine": { "prefix": "tlog", "body": "mine" } }"#);
-        set.append(SnippetSet::from_json(
-            r#"{ "Team": { "prefix": "tlog", "body": "team" }, "Other": { "prefix": "tdb", "body": "db" } }"#,
-        ));
-        assert_eq!(set.exact("tlog", "python").unwrap().body, "mine");
-        assert_eq!(set.exact("tdb", "python").unwrap().body, "db");
-        assert_eq!(set.matching("tlog", "python").len(), 2);
+    fn loading_prefixes_bodies_and_language_scopes() {
+        let set = SnippetSet::from_json(
+            r#"{
+                "Log": { "prefix": "log", "body": "console.log($1)", "scope": "javascript, typescript" },
+                "Guard": { "prefix": "main", "body": ["line1", "line2"] },
+                "rfc": { "prefix": "rfc", "body": "x", "scope": "javascriptreact" },
+                "clg": { "prefix": "clg", "body": "y", "scope": "javascript" },
+                "key": { "prefix": "key", "body": "z", "scope": "json" },
+                "For loop": {
+                    "prefix": ["for", "fori"],
+                    "body": ["for ${1:i} in range(${2:10}):", "    $0"],
+                    "scope": "python"
+                }
+            }"#,
+        );
+        assert!(set.warnings().is_empty());
+        assert!(set.exact("log", "typescript").is_some());
+        assert!(set.exact("log", "python").is_none());
+        assert_eq!(
+            set.exact("main", "python")
+                .expect("no-scope snippet is universal")
+                .body,
+            "line1\nline2"
+        );
+        // #1641: react/jsonc accept their own and base language scopes, not the reverse.
+        assert!(set.exact("rfc", "javascriptreact").is_some());
+        assert!(set.exact("clg", "javascriptreact").is_some());
+        assert!(set.exact("key", "jsonc").is_some());
+        assert!(set.exact("rfc", "javascript").is_none());
+        assert!(set.exact("clg", "typescriptreact").is_none());
+        // Array prefixes expand from every trigger word while respecting scope.
+        for word in ["for", "fori"] {
+            let s = set
+                .exact(word, "python")
+                .unwrap_or_else(|| panic!("{word} must expand"));
+            assert_eq!(s.body, "for ${1:i} in range(${2:10}):\n    $0");
+        }
+        assert!(set.exact("fori", "rust").is_none(), "scope still applies");
+
+        // An array prefix entry alongside TEMPLATE preserves existing snippets.
+        let combined = format!(
+            "{}, \"For loop\": {{ \"prefix\": [\"for\", \"fori\"], \"body\": \"x\" }} }}",
+            TEMPLATE.trim_end().trim_end_matches('}').trim_end()
+        );
+        let combined = SnippetSet::from_json(&combined);
+        assert!(combined.exact("log", "javascript").is_some());
+        assert!(combined.exact("fori", "python").is_some());
     }
 
+    /// #1484: `matching` filters by prefix and scope, `exact` requires a full
+    /// prefix match, and `append` lets existing snippets win shared prefixes
+    /// while keeping both visible in completion.
+    #[test]
+    fn matching_exact_and_append_precedence() {
+        let mut set = SnippetSet::from_json(
+            r#"{
+                "Log": { "prefix": "log", "body": "mine", "scope": "javascript" },
+                "Loop": { "prefix": "loop", "body": "y" }
+            }"#,
+        );
+        assert!(set.exact("lo", "javascript").is_none());
+        assert!(set.exact("log", "javascript").is_some());
+        assert_eq!(set.matching("lo", "javascript").len(), 2);
+        let py: Vec<&str> = set
+            .matching("lo", "python")
+            .iter()
+            .map(|s| s.prefix.as_str())
+            .collect();
+        assert_eq!(py, ["loop"]);
+
+        set.append(SnippetSet::from_json(
+            r#"{
+                "Team": { "prefix": "log", "body": "team", "scope": "javascript" },
+                "Other": { "prefix": "tdb", "body": "db" }
+            }"#,
+        ));
+        assert_eq!(set.exact("log", "javascript").unwrap().body, "mine");
+        assert_eq!(set.exact("tdb", "python").unwrap().body, "db");
+        assert_eq!(set.matching("log", "javascript").len(), 2);
+    }
+
+    /// #1484: project snippets load sorted `.vscode/*.code-snippets` files
+    /// followed by `.croft/snippets.json`, ignoring non-matching files and directories.
     #[test]
     fn project_files_are_the_vscode_code_snippets_then_croft_s_own() {
         let tmp = tempfile::tempdir().unwrap();

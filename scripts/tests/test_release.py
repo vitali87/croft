@@ -1473,6 +1473,46 @@ class Workflows(unittest.TestCase):
             self.assertEqual(output.read_text(), "")
             self.assertEqual(head(repo), before)
 
+    def test_setting_commit_with_allow_ancestor_finds_historical_release_commit(self):
+        """When completing a crates.io upload for an already-released GitHub
+        version after later commits landed on main, --allow-ancestor locates
+        the exact commit that set that historical version."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            with_scripts(repo)
+            repo.commit()
+            repo.write("Cargo.toml", with_version("0.2.12"))
+            repo.commit()
+            commit_212 = head(repo)
+            repo.write("src/lib.rs", SHIPPED.replace("/ 2", "/ 3"))
+            repo.commit()
+            repo.write("Cargo.toml", with_version("0.2.13"))
+            repo.commit()
+            self.assertEqual(
+                release.setting_commit("0.2.12", cwd=repo.path, allow_ancestor=True),
+                commit_212,
+            )
+            with self.assertRaisesRegex(release.ReleaseError, "carries no version 0.2.99"):
+                release.setting_commit("0.2.99", cwd=repo.path, allow_ancestor=True)
+
+            output = Path(tmp) / "output.txt"
+            out = subprocess.run(
+                ["bash", "-c", step_script(PUBLISH_CRATE, SOURCE_STEP)],
+                cwd=repo.path,
+                env={
+                    **os.environ,
+                    "VERSION": "0.2.12",
+                    "RELEASED": "true",
+                    "GITHUB_OUTPUT": str(output),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertIn(f"commit={commit_212}\n", output.read_text())
+            self.assertEqual(head(repo), commit_212)
+
 
 if __name__ == "__main__":
     unittest.main()

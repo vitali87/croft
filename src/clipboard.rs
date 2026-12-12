@@ -255,25 +255,6 @@ mod helper {
             std::time::Instant::now() + std::time::Duration::from_secs(1)
         }
 
-        /// #1154: a copy helper that never exits is given up on at the
-        /// deadline, and so is one that never reads the text it's handed.
-        #[test]
-        fn a_clipboard_writer_that_never_exits_is_given_up_on() {
-            let started = std::time::Instant::now();
-            assert!(!super::write_via(
-                &["sh", "-c", "cat >/dev/null; sleep 30"],
-                "hi",
-                soon()
-            ));
-            let big = "x".repeat(1 << 20);
-            assert!(!super::write_via(&["sh", "-c", "sleep 30"], &big, soon()));
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
-                "took {:?}",
-                started.elapsed()
-            );
-        }
-
         /// Whether `pid` has exited (or is a zombie no one has reaped yet),
         /// polled for up to two seconds.
         fn gone_soon(pid: &str) -> bool {
@@ -293,75 +274,16 @@ mod helper {
             }
         }
 
-        /// A helper croft gives up on takes what it started with it. A child
-        /// left holding the pipe kept croft's writer thread blocked until it
-        /// exited on its own, and that late write raised SIGPIPE, which
-        /// killed the whole test binary in CI.
+        /// #1154: `write_via` and `read_via` copy/read cleanly on success,
+        /// reject non-zero exits, unread input, and spent deadlines, and give
+        /// up at the deadline on helpers that never read, answer, or exit.
         #[test]
-        fn giving_up_on_a_clipboard_writer_kills_what_it_started() {
-            let dir = tempfile::tempdir().unwrap();
-            let pidfile = dir.path().join("pid");
-            let script = format!("sleep 30 <&0 & echo $! > '{}'; wait", pidfile.display());
-            let big = "x".repeat(1 << 20);
-            assert!(!super::write_via(&["sh", "-c", &script], &big, soon()));
-            let pid = std::fs::read_to_string(&pidfile).unwrap();
-            let pid = pid.trim();
-            assert!(
-                gone_soon(pid),
-                "the helper's child {pid} outlived the give-up"
-            );
-        }
-
-        /// The same for a paste: a reader croft gives up on doesn't leave a
-        /// child holding its stdout.
-        #[test]
-        fn giving_up_on_a_clipboard_reader_kills_what_it_started() {
-            let dir = tempfile::tempdir().unwrap();
-            let pidfile = dir.path().join("pid");
-            let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-            assert_eq!(super::read_via(&["sh", "-c", &script], deadline), None);
-            let pid = std::fs::read_to_string(&pidfile).unwrap();
-            let pid = pid.trim();
-            assert!(
-                gone_soon(pid),
-                "the helper's child {pid} outlived the give-up"
-            );
-        }
-
-        /// Negative: a helper that copies and exits keeps what it left
-        /// behind, as xclip and wl-copy leave a process serving the
-        /// selection. Only a helper croft gives up on loses its children.
-        #[test]
-        fn a_clipboard_writer_that_copies_keeps_what_it_left_running() {
-            let dir = tempfile::tempdir().unwrap();
-            let pidfile = dir.path().join("pid");
-            let script = format!(
-                "cat >/dev/null; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
-                pidfile.display()
-            );
-            assert!(super::write_via(&["sh", "-c", &script], "kept", soon()));
-            let pid = std::fs::read_to_string(&pidfile).unwrap();
-            let pid = pid.trim();
-            assert!(!gone_soon(pid), "the selection server {pid} was killed");
-            let _ = std::process::Command::new("kill").arg(pid).status();
-        }
-
-        /// A helper that exits cleanly without taking all of the text did not
-        /// copy it.
-        #[test]
-        fn a_clipboard_writer_that_skips_the_text_did_not_copy_it() {
-            let big = "x".repeat(4 << 20);
-            assert!(!super::write_via(&["sh", "-c", "exit 0"], &big, soon()));
-        }
-
-        /// A helper that takes the text and exits still copies, a failing
-        /// one doesn't, and a spent deadline starts nothing.
-        #[test]
-        fn a_clipboard_writer_that_exits_still_copies() {
+        fn write_and_read_via_handle_success_failure_spent_deadline_and_hangs() {
             let dir = tempfile::tempdir().unwrap();
             let out = dir.path().join("clip");
             let sink = format!("cat > '{}'", out.display());
+
+            // Writer: happy path, non-zero exit, ignored input, spent deadline.
             assert!(super::write_via(&["sh", "-c", &sink], "copied", soon()));
             assert_eq!(std::fs::read_to_string(&out).unwrap(), "copied");
             assert!(!super::write_via(
@@ -369,33 +291,96 @@ mod helper {
                 "x",
                 soon()
             ));
+            let huge = "x".repeat(4 << 20);
+            assert!(!super::write_via(&["sh", "-c", "exit 0"], &huge, soon()));
             std::fs::remove_file(&out).unwrap();
             assert!(!super::write_via(
                 &["sh", "-c", &sink],
                 "late",
                 std::time::Instant::now()
             ));
-            assert!(!out.exists(), "nothing ran");
-        }
+            assert!(!out.exists(), "spent deadline must start nothing");
 
-        #[test]
-        fn a_clipboard_reader_that_never_answers_is_given_up_on() {
-            let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(1);
-            let started = std::time::Instant::now();
-            assert_eq!(super::read_via(&["sh", "-c", "sleep 30"], deadline()), None);
-            // Closing stdout and staying alive is bounded too.
+            // Reader: happy path and spent deadline.
             assert_eq!(
-                super::read_via(&["sh", "-c", "exec 1>&-; sleep 30"], deadline()),
-                None
-            );
-            assert!(started.elapsed() < std::time::Duration::from_secs(10));
-            // A spent deadline starts nothing.
-            let past = std::time::Instant::now();
-            assert_eq!(super::read_via(&["sh", "-c", "printf foo"], past), None);
-            assert_eq!(
-                super::read_via(&["sh", "-c", "printf foo"], deadline()).as_deref(),
+                super::read_via(&["sh", "-c", "printf foo"], soon()).as_deref(),
                 Some("foo")
             );
+            assert_eq!(
+                super::read_via(&["sh", "-c", "printf foo"], std::time::Instant::now()),
+                None
+            );
+
+            // Hung writers (never exits; never reads 1 MiB) are bounded.
+            let write_started = std::time::Instant::now();
+            assert!(!super::write_via(
+                &["sh", "-c", "cat >/dev/null; sleep 30"],
+                "hi",
+                soon()
+            ));
+            let big = "x".repeat(1 << 20);
+            assert!(!super::write_via(&["sh", "-c", "sleep 30"], &big, soon()));
+            assert!(
+                write_started.elapsed() < std::time::Duration::from_secs(10),
+                "hung writers took {:?}",
+                write_started.elapsed()
+            );
+
+            // Hung readers (never answers; closes stdout and stays alive) are bounded.
+            let read_started = std::time::Instant::now();
+            assert_eq!(super::read_via(&["sh", "-c", "sleep 30"], soon()), None);
+            assert_eq!(
+                super::read_via(&["sh", "-c", "exec 1>&-; sleep 30"], soon()),
+                None
+            );
+            assert!(
+                read_started.elapsed() < std::time::Duration::from_secs(10),
+                "hung readers took {:?}",
+                read_started.elapsed()
+            );
+        }
+
+        /// Giving up on a hung writer or reader kills its process group so no
+        /// child stays holding the pipe (preventing late SIGPIPE), whereas a
+        /// writer that finishes cleanly keeps background selection servers alive.
+        #[test]
+        fn helper_process_group_kills_children_on_timeout_but_keeps_on_clean_exit() {
+            let dir = tempfile::tempdir().unwrap();
+
+            // Hung writer's child is killed on timeout.
+            let w_pidfile = dir.path().join("writer.pid");
+            let w_script = format!("sleep 30 <&0 & echo $! > '{}'; wait", w_pidfile.display());
+            let big = "x".repeat(1 << 20);
+            assert!(!super::write_via(&["sh", "-c", &w_script], &big, soon()));
+            let w_pid = std::fs::read_to_string(&w_pidfile).unwrap();
+            let w_pid = w_pid.trim();
+            assert!(
+                gone_soon(w_pid),
+                "the writer's child {w_pid} outlived the give-up"
+            );
+
+            // Hung reader's child is killed on timeout.
+            let r_pidfile = dir.path().join("reader.pid");
+            let r_script = format!("sleep 30 & echo $! > '{}'; wait", r_pidfile.display());
+            assert_eq!(super::read_via(&["sh", "-c", &r_script], soon()), None);
+            let r_pid = std::fs::read_to_string(&r_pidfile).unwrap();
+            let r_pid = r_pid.trim();
+            assert!(
+                gone_soon(r_pid),
+                "the reader's child {r_pid} outlived the give-up"
+            );
+
+            // Clean-exit writer keeps its background selection server running.
+            let k_pidfile = dir.path().join("kept.pid");
+            let k_script = format!(
+                "cat >/dev/null; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+                k_pidfile.display()
+            );
+            assert!(super::write_via(&["sh", "-c", &k_script], "kept", soon()));
+            let k_pid = std::fs::read_to_string(&k_pidfile).unwrap();
+            let k_pid = k_pid.trim();
+            assert!(!gone_soon(k_pid), "the selection server {k_pid} was killed");
+            let _ = std::process::Command::new("kill").arg(k_pid).status();
         }
     }
 }
@@ -856,60 +841,46 @@ mod tests {
         )
     }
 
+    /// `write_string` / `read_string` and the direct NSPasteboard FFI bridge
+    /// round-trip plain, overwritten, UTF-8/emoji/CJK, and multi-line payloads.
     #[test]
-    fn write_string_lands_text_on_nspasteboard_for_pbpaste_to_read() {
+    fn nspasteboard_round_trips_plain_overwrite_unicode_multiline_and_native() {
         let _g = lock_clipboard();
-        let sentinel = unique_sentinel("plain");
+        let payloads = [
+            ("plain", unique_sentinel("plain")),
+            ("overwrite-first", unique_sentinel("first")),
+            ("overwrite-second", unique_sentinel("second")),
+            (
+                "unicode",
+                format!("héllo · 世界 · 🦀 · {}", unique_sentinel("unicode")),
+            ),
+            (
+                "multiline",
+                format!("first\nsecond\nthird-{}", unique_sentinel("multiline")),
+            ),
+        ];
+        for (label, sentinel) in &payloads {
+            assert!(
+                write_string(sentinel),
+                "write_string must succeed on macOS via NSPasteboard ({label})"
+            );
+            assert_eq!(
+                read_string().as_deref(),
+                Some(sentinel.as_str()),
+                "NSPasteboard round-trip must preserve {label} payloads verbatim"
+            );
+        }
+
+        let native = unique_sentinel("native-direct");
         assert!(
-            write_string(&sentinel),
-            "write_string must succeed on macOS via NSPasteboard"
+            macos::write_string_native(&native),
+            "the NSPasteboard FFI bridge itself must succeed on macOS"
         );
-        let got = read_string().expect("read_string must surface clipboard text");
-        assert_eq!(
-            got, sentinel,
-            "what we just wrote with NSPasteboard.setString:forType: must be exactly what NSPasteboard.stringForType: returns next - if this ever drifts, Cmd+C in the croft terminal silently fails for the user"
-        );
+        assert_eq!(read_string().as_deref(), Some(native.as_str()));
     }
 
-    #[test]
-    fn write_string_overwrites_previous_clipboard_contents() {
-        let _g = lock_clipboard();
-        let first = unique_sentinel("first");
-        let second = unique_sentinel("second");
-        assert!(write_string(&first));
-        assert!(write_string(&second));
-        assert_eq!(
-            read_string().as_deref(),
-            Some(second.as_str()),
-            "the second copy must overwrite the first - clearContents+setString:forType: must not append"
-        );
-    }
-
-    #[test]
-    fn write_string_round_trips_unicode_payloads() {
-        let _g = lock_clipboard();
-        let sentinel = format!("héllo · 世界 · 🦀 · {}", unique_sentinel("unicode"));
-        assert!(write_string(&sentinel));
-        assert_eq!(
-            read_string().as_deref(),
-            Some(sentinel.as_str()),
-            "multi-byte UTF-8 must round-trip - the embedded shell happily produces emoji and CJK and the clipboard must not mangle them"
-        );
-    }
-
-    #[test]
-    fn write_string_round_trips_multi_line_payloads() {
-        let _g = lock_clipboard();
-        let body = "first\nsecond\nthird";
-        let sentinel = format!("{body}-{}", unique_sentinel("multiline"));
-        assert!(write_string(&sentinel));
-        let got = read_string().expect("clipboard read");
-        assert_eq!(
-            got, sentinel,
-            "newline-separated terminal selections must round-trip verbatim"
-        );
-    }
-
+    /// Payloads containing an embedded NUL byte return `false` without
+    /// panicking or clobbering prior clipboard contents.
     #[test]
     fn write_string_rejects_payloads_containing_a_nul_byte_without_panicking() {
         let _g = lock_clipboard();
@@ -925,17 +896,6 @@ mod tests {
             Some(baseline.as_str()),
             "a failed write must not clobber the previous clipboard contents"
         );
-    }
-
-    #[test]
-    fn macos_native_write_string_succeeds_directly() {
-        let _g = lock_clipboard();
-        let sentinel = unique_sentinel("native-direct");
-        assert!(
-            macos::write_string_native(&sentinel),
-            "the NSPasteboard FFI bridge itself must succeed on macOS - if this fails, pbcopy will be the production fallback and we'll know the bridge regressed"
-        );
-        assert_eq!(read_string().as_deref(), Some(sentinel.as_str()));
     }
 }
 
@@ -1007,26 +967,19 @@ mod other_os_backend_tests {
 mod osc52_tests {
     use super::*;
 
+    /// `osc52_copy_seq` wraps ASCII, empty, and UTF-8 payloads in the
+    /// `\x1b]52;c;<base64>\x07` envelope.
     #[test]
-    fn osc52_copy_seq_wraps_with_correct_envelope() {
-        let bytes = osc52_copy_seq("hello");
-        assert_eq!(bytes, b"\x1b]52;c;aGVsbG8=\x07");
-    }
-
-    #[test]
-    fn osc52_copy_seq_handles_empty() {
+    fn osc52_copy_seq_encodes_ascii_empty_and_unicode() {
+        assert_eq!(osc52_copy_seq("hello"), b"\x1b]52;c;aGVsbG8=\x07");
         assert_eq!(osc52_copy_seq(""), b"\x1b]52;c;\x07");
-    }
 
-    #[test]
-    fn osc52_copy_seq_handles_unicode() {
         let bytes = osc52_copy_seq("héllo");
         assert!(bytes.starts_with(b"\x1b]52;c;"));
         assert_eq!(*bytes.last().unwrap(), 0x07);
-        let body = &bytes[7..bytes.len() - 1];
         use base64::Engine;
         let decoded = base64::engine::general_purpose::STANDARD
-            .decode(body)
+            .decode(&bytes[7..bytes.len() - 1])
             .unwrap();
         assert_eq!(decoded, "héllo".as_bytes());
     }

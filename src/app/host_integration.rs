@@ -107,12 +107,18 @@ impl App {
         // buffer is far larger than any legal reply, which is why it is set
         // rather than tested.
         let reply = match crate::view_ipc::read_request(&stream, deadline) {
-            Ok(req) if req.probe => self.probe_view_path(&req.to_path()),
+            Ok(req) if req.probe => self.handle_probe_view_request(&req.to_path(), req.pane_uid),
             Ok(req) => {
-                let reply = self.apply_view_request(&req.to_path());
-                // `croft edit file:line[:col]` (#1606).
-                if let (crate::view_ipc::ViewReply::Ok, Some((row, col))) = (&reply, req.at) {
-                    self.place_caret_at(row, col);
+                let path = req.to_path();
+                let reply = self.apply_view_request(&path);
+                if matches!(reply, crate::view_ipc::ViewReply::Ok) {
+                    // `croft edit file:line[:col]` (#1606).
+                    if let Some((row, col)) = req.at {
+                        self.place_caret_at(row, col);
+                    }
+                    if req.wait {
+                        self.record_edit_wait_return_pane(&path, req.pane_uid);
+                    }
                 }
                 reply
             }
@@ -1266,17 +1272,115 @@ impl App {
         true
     }
 
+    /// Canonicalize `path` for `edit --wait` return-focus tracking (#1039).
+    fn edit_wait_key(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Remember that a terminal pane is waiting on `path` via `croft edit --wait`
+    /// so closing the tab returns focus to that pane (#1039).
+    pub(super) fn record_edit_wait_return_pane(&mut self, path: &Path, pane_uid: Option<u64>) {
+        let key = Self::edit_wait_key(path);
+        match self.edit_wait_return_pane.get_mut(&key) {
+            Some(existing) => {
+                if pane_uid.is_some() {
+                    *existing = pane_uid;
+                }
+            }
+            None => {
+                self.edit_wait_return_pane.insert(key, pane_uid);
+            }
+        }
+    }
+
+    /// Consume every `edit --wait` return-pane entry whose file no longer has
+    /// any open tab across any editor group, and if at least one finished,
+    /// reveal the waiting terminal pane, switch the bottom panel back to
+    /// Terminal, and return focus there (#1039).
+    ///
+    /// Shared by single-tab close (`close_tab_now`) and every bulk-close path
+    /// (`close_all_tabs`, `close_saved_tabs`, `close_other_tabs`,
+    /// `close_tabs_to_right`) so bulk closes both restore terminal focus and
+    /// never leave stale entries behind for later ordinary edits.
+    pub(super) fn return_focus_for_closed_edit_waits(&mut self) {
+        if self.edit_wait_return_pane.is_empty() {
+            return;
+        }
+        let closed_keys: Vec<PathBuf> = self
+            .edit_wait_return_pane
+            .keys()
+            .filter(|path| !self.is_view_path_open(path))
+            .cloned()
+            .collect();
+        if closed_keys.is_empty() {
+            return;
+        }
+        let mut live_pane_idx: Option<usize> = None;
+        let mut fallback_active = false;
+        for key in closed_keys {
+            match self.edit_wait_return_pane.remove(&key) {
+                Some(Some(uid)) => {
+                    if live_pane_idx.is_none() {
+                        live_pane_idx = self.terminals.iter().position(|t| t.uid() == uid);
+                    }
+                }
+                Some(None) => {
+                    fallback_active = true;
+                }
+                None => {}
+            }
+        }
+        let pane_idx = live_pane_idx.or_else(|| {
+            (fallback_active && !self.terminals.is_empty()).then_some(self.active_terminal)
+        });
+        if let Some(pane_idx) = pane_idx {
+            self.show_terminal = true;
+            self.reveal_terminal_pane(pane_idx);
+            self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+            self.focus_pane(Pane::Terminal);
+        }
+    }
+
+    /// Handle a `croft edit --wait` poll request: refresh return-pane tracking
+    /// while the path is still open, and consume any now-closed tracking
+    /// entries when the probe reports closure (e.g. after Save As moves the
+    /// tab to another path without closing it) (#1039).
+    pub(super) fn handle_probe_view_request(
+        &mut self,
+        path: &Path,
+        pane_uid: Option<u64>,
+    ) -> crate::view_ipc::ViewReply {
+        let reply = self.probe_view_path(path);
+        match &reply {
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_OPEN =>
+            {
+                self.record_edit_wait_return_pane(path, pane_uid);
+            }
+            crate::view_ipc::ViewReply::Err { message }
+                if message == crate::view_ipc::PROBE_CLOSED =>
+            {
+                self.return_focus_for_closed_edit_waits();
+            }
+            _ => {}
+        }
+        reply
+    }
+
+    /// Whether `path` is currently open in any tab of any editor group.
+    pub(super) fn is_view_path_open(&self, path: &Path) -> bool {
+        let canon = Self::edit_wait_key(path);
+        let is_it = |p: &Path| p == path || p.canonicalize().is_ok_and(|c| c == canon);
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .any(|t| t.path.as_deref().is_some_and(is_it))
+    }
+
     /// Answer `croft edit --wait`'s poll (#620): whether `path` is still open
     /// in any tab of any group. Opens nothing.
     pub(super) fn probe_view_path(&self, path: &Path) -> crate::view_ipc::ViewReply {
-        let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let is_it = |p: &Path| p == path || p.canonicalize().is_ok_and(|c| c == canon);
-        let open = self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-            .any(|t| t.path.as_deref().is_some_and(is_it));
-        if open {
+        if self.is_view_path_open(path) {
             crate::view_ipc::ViewReply::Err {
                 message: String::from(crate::view_ipc::PROBE_OPEN),
             }

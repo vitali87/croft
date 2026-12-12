@@ -33,174 +33,196 @@ fn offload_drop_runs_the_destructor_off_the_calling_thread() {
     );
 }
 
+/// Pure geometry, colour interpolation, modifier/key predicate, and index-shift
+/// helpers (`rect_contains`, `fallback_popup_rect`, `lerp_rgb`, `cmd_active`,
+/// `is_delete_node_key`, and `index_after_removals`).
 #[test]
-fn rect_contains_basic() {
+fn geometry_predicate_and_index_helpers() {
     let r = Rect {
         x: 5,
         y: 5,
         width: 10,
         height: 10,
     };
-    assert!(rect_contains(r, 5, 5));
-    assert!(rect_contains(r, 14, 14));
-    assert!(!rect_contains(r, 4, 5));
-    assert!(!rect_contains(r, 15, 5));
-    assert!(!rect_contains(r, 5, 15));
-}
+    for (label, rect, x, y, want) in [
+        ("top-left inside", r, 5, 5, true),
+        ("bottom-right inside", r, 14, 14, true),
+        ("left of rect", r, 4, 5, false),
+        ("past right edge", r, 15, 5, false),
+        ("past bottom edge", r, 5, 15, false),
+        (
+            "zero-sized rect is empty",
+            Rect::new(0, 0, 0, 0),
+            0,
+            0,
+            false,
+        ),
+    ] {
+        assert_eq!(rect_contains(rect, x, y), want, "{label}");
+    }
 
-#[test]
-fn rect_contains_zero_sized_is_empty() {
-    let r = Rect {
-        x: 0,
-        y: 0,
-        width: 0,
-        height: 0,
-    };
-    assert!(!rect_contains(r, 0, 0));
-}
+    // Zero-sized frames (host window mid-collapse) get no fallback popup;
+    // a real frame keeps the fallback popup strictly inside it.
+    for (label, frame, pct) in [
+        ("0x0 frame", Rect::new(0, 0, 0, 0), 100),
+        ("0-height frame", Rect::new(0, 0, 80, 0), 110),
+    ] {
+        let popup = fallback_popup_rect(frame, pct);
+        assert_eq!(popup.area(), 0, "{label}: {popup:?}");
+    }
+    let popup = fallback_popup_rect(Rect::new(2, 3, 30, 8), 110);
+    assert!(
+        popup.x >= 2 && popup.y >= 3 && popup.right() <= 32 && popup.bottom() <= 11,
+        "a real frame keeps the popup inside it: {popup:?}"
+    );
 
-#[test]
-fn lerp_rgb_hits_endpoints_exactly() {
     let a = (10u8, 20, 30);
     let b = (100u8, 200, 250);
     assert_eq!(lerp_rgb(a, b, 0.0), a);
     assert_eq!(lerp_rgb(a, b, 1.0), b);
     let mid = lerp_rgb(a, b, 0.5);
     assert!(mid.0 > a.0 && mid.0 < b.0);
-}
 
-#[test]
-fn ctrl_d_is_not_delete_node() {
     assert!(!is_delete_node_key(key(
         KeyCode::Char('d'),
         KeyModifiers::CONTROL
     )));
+    // Super is the command modifier on every platform, Termux or not.
+    assert!(cmd_active(KeyModifiers::SUPER, false));
+    assert!(cmd_active(KeyModifiers::SUPER, true));
+
+    // Stopped member index shifts past lower removals only, and disappears if removed itself.
+    let index_cases: &[(&str, usize, &[usize], Option<usize>)] = &[
+        ("no removals", 2, &[], Some(2)),
+        ("one lower removal", 2, &[0], Some(1)),
+        ("two lower removals", 3, &[0, 1], Some(1)),
+        ("removals above do not move it", 1, &[2, 3], Some(1)),
+        ("it ended itself", 2, &[0, 2], None),
+    ];
+    for &(label, idx, removed, want) in index_cases {
+        assert_eq!(index_after_removals(idx, removed), want, "{label}");
+    }
 }
 
+/// Terminal title building, OSC-0 title sequence escaping (including control
+/// byte stripping), and iTerm2 session background reset escape sequence.
 #[test]
-fn set_title_seq_wraps_with_osc0_and_bel() {
-    let bytes = set_title_seq("croft");
-    assert_eq!(bytes, b"\x1b]0;croft\x07");
-}
+fn terminal_title_and_session_escape_sequences() {
+    let title_cases: &[(&str, &str, &[u8])] = &[
+        ("basic ASCII", "croft", b"\x1b]0;croft\x07"),
+        ("empty title", "", b"\x1b]0;\x07"),
+        (
+            "unicode passthrough",
+            "croft  README.md",
+            "\x1b]0;croft  README.md\x07".as_bytes(),
+        ),
+        ("strips BEL", "evil\x07file", b"\x1b]0;evilfile\x07"),
+        ("strips ESC", "evil\x1bfile", b"\x1b]0;evilfile\x07"),
+        ("strips newline", "evil\nfile", b"\x1b]0;evilfile\x07"),
+    ];
+    for &(label, input, want) in title_cases {
+        assert_eq!(set_title_seq(input), want, "{label}");
+    }
 
-#[test]
-fn set_title_seq_handles_empty_title() {
-    let bytes = set_title_seq("");
-    assert_eq!(bytes, b"\x1b]0;\x07");
-}
+    assert_eq!(
+        build_title(std::path::Path::new("/Users/somebody/projects/croft")),
+        "croft  croft"
+    );
+    assert_eq!(build_title(std::path::Path::new("/")), "croft  /");
 
-#[test]
-fn set_title_seq_passes_through_unicode() {
-    let bytes = set_title_seq("croft  README.md");
-    assert_eq!(bytes, "\x1b]0;croft  README.md\x07".as_bytes());
-}
-
-#[test]
-fn set_title_seq_strips_control_bytes_that_would_break_the_escape() {
-    // BEL terminates the OSC, ESC starts a new sequence — both must be filtered.
-    let bytes = set_title_seq("evil\x07file");
-    assert_eq!(bytes, b"\x1b]0;evilfile\x07");
-    let bytes = set_title_seq("evil\x1bfile");
-    assert_eq!(bytes, b"\x1b]0;evilfile\x07");
-    let bytes = set_title_seq("evil\nfile");
-    assert_eq!(bytes, b"\x1b]0;evilfile\x07");
-}
-
-#[test]
-fn app_name_constant_is_croft() {
-    assert_eq!(APP_NAME, "croft");
-}
-
-#[test]
-fn reset_session_bg_seq_restores_profile_default() {
     // On exit we must revert iTerm2's session bg so the user's shell
     // doesn't keep croft's forced bg colour.
     assert_eq!(reset_session_bg_seq(), "\x1b]1337;SetColors=bg=default\x07");
 }
 
+/// Status bar workspace cap formatting and cell-width elision, high-contrast
+/// dim-tone preservation (#1548), and zero-allocation workspace-relative path
+/// shortening (#2062).
 #[test]
-fn workspace_cap_carries_the_brand_mark_and_the_folder_name() {
+fn status_bar_workspace_cap_tones_and_relative_paths() {
     let theme = crate::theme::Theme::default();
     let spans = workspace_cap_spans(theme, "proj");
     let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(text, " <> proj \u{e0b4}");
-    // The "<>" (the logo's stylised "o") carries the logo orange, on the
-    // selection tint the whole cap shares; the rounded end is drawn in it.
     let bracket = spans.iter().find(|s| s.content == "<>").unwrap();
     assert_eq!(bracket.style.fg, Some(BRAND_ORANGE));
     assert_eq!(bracket.style.bg, Some(theme.selection()));
     let cap = spans.iter().find(|s| s.content == PILL_CAP_R).unwrap();
     assert_eq!(cap.style.fg, Some(theme.selection()));
-}
 
-#[test]
-fn workspace_cap_elides_a_long_folder_name() {
+    // Long ASCII name elides to WORKSPACE_CAP_MAX characters with ellipsis.
     let long = "a-workspace-folder-name-far-too-long-for-the-bar";
-    let text: String = workspace_cap_spans(crate::theme::Theme::default(), long)
+    let long_text: String = workspace_cap_spans(theme, long)
         .iter()
         .map(|s| s.content.as_ref())
         .collect();
-    let name = text
+    let long_name = long_text
         .trim()
         .trim_start_matches("<> ")
         .trim_end_matches('\u{e0b4}');
-    assert_eq!(name.trim().chars().count(), WORKSPACE_CAP_MAX, "{text}");
-    assert!(name.trim().ends_with('\u{2026}'), "{text}");
-}
+    assert_eq!(
+        long_name.trim().chars().count(),
+        WORKSPACE_CAP_MAX,
+        "{long_text}"
+    );
+    assert!(long_name.trim().ends_with('\u{2026}'), "{long_text}");
 
-#[test]
-fn workspace_cap_elides_a_wide_name_by_the_cells_it_paints() {
-    // Thirty double-width chars: sixty cells, cut to fit the cap's
-    // WORKSPACE_CAP_MAX cells with the ellipsis, not its char count.
+    // Double-width chars elide by painted cell width rather than char count.
     let wide = "\u{9879}".repeat(30);
-    let spans = workspace_cap_spans(crate::theme::Theme::default(), &wide);
-    let name = spans
+    let wide_spans = workspace_cap_spans(theme, &wide);
+    let wide_name = wide_spans
         .iter()
         .find(|s| s.content.contains('\u{9879}'))
         .map(|s| s.content.trim().to_string())
         .unwrap();
-    assert!(name.ends_with('\u{2026}'), "{name}");
-    assert!(status_cells(&name) as usize <= WORKSPACE_CAP_MAX, "{name}");
-}
+    assert!(wide_name.ends_with('\u{2026}'), "{wide_name}");
+    assert!(
+        status_cells(&wide_name) as usize <= WORKSPACE_CAP_MAX,
+        "{wide_name}"
+    );
 
-#[test]
-fn high_contrast_themes_keep_the_status_bar_text_at_full_strength() {
-    // #1548: a high contrast theme resolves dim chrome text to its full
-    // foreground; the status bar's dim tone must not blend that back down.
+    // #1548: high-contrast themes keep status bar dim tone at full muted strength.
     let hc: Vec<_> = crate::theme::Theme::all()
         .iter()
         .filter(|t| t.high_contrast())
         .collect();
     assert!(!hc.is_empty(), "the bundled themes include high contrast");
-    for theme in hc {
-        let tones = StatusTones::new(*theme, status_bar_bg(*theme));
-        assert_eq!(tones.dim, tones.muted, "{}", theme.label());
+    for hc_theme in hc {
+        let tones = StatusTones::new(*hc_theme, status_bar_bg(*hc_theme));
+        assert_eq!(tones.dim, tones.muted, "{}", hc_theme.label());
     }
-}
 
-#[test]
-fn workspace_relative_shortens_paths_inside_the_workspace() {
+    // Workspace-relative shortening and zero-allocation borrowing (#2062).
     let root = std::path::Path::new("/home/me/proj");
-    assert_eq!(
-        workspace_relative("Saved /home/me/proj/src/main.rs", root),
-        "Saved src/main.rs"
-    );
-    // Quoted, and more than once.
-    assert_eq!(
-        workspace_relative("Moved '/home/me/proj/a.rs' to /home/me/proj/b/a.rs", root),
-        "Moved 'a.rs' to b/a.rs"
-    );
-    // The root alone, a sibling folder, and the root inside another path
-    // are all left as they are.
-    for kept in [
-        "Opened /home/me/proj",
-        "Saved /home/me/proj2/x.rs",
-        "Saved /mnt/home/me/proj/x.rs",
+    for (label, input, want) in [
+        (
+            "single workspace path",
+            "Saved /home/me/proj/src/main.rs",
+            "Saved src/main.rs",
+        ),
+        (
+            "quoted and repeated workspace paths",
+            "Moved '/home/me/proj/a.rs' to /home/me/proj/b/a.rs",
+            "Moved 'a.rs' to b/a.rs",
+        ),
+        (
+            "root alone unchanged",
+            "Opened /home/me/proj",
+            "Opened /home/me/proj",
+        ),
+        (
+            "sibling folder unchanged",
+            "Saved /home/me/proj2/x.rs",
+            "Saved /home/me/proj2/x.rs",
+        ),
+        (
+            "nested prefix unchanged",
+            "Saved /mnt/home/me/proj/x.rs",
+            "Saved /mnt/home/me/proj/x.rs",
+        ),
     ] {
-        assert_eq!(workspace_relative(kept, root), kept);
+        assert_eq!(workspace_relative(input, root), want, "{label}");
     }
-    // Steady-state status messages without the root path borrow without
-    // allocating on the heap (#2062).
     let (borrowed, made) = crate::alloc_count::allocations_in(|| workspace_relative("Ready", root));
     assert_eq!(borrowed, "Ready");
     assert_eq!(
@@ -216,36 +238,6 @@ fn no_stale_tcode_pill_literal_in_source() {
         !src.contains("\" tcode \""),
         "stale ` tcode ` pill literal still present in the app's source"
     );
-}
-
-#[test]
-fn build_title_uses_basename_and_app_name() {
-    let p = std::path::Path::new("/Users/somebody/projects/croft");
-    assert_eq!(build_title(p), "croft  croft");
-    let p = std::path::Path::new("/");
-    assert_eq!(build_title(p), "croft  /");
-}
-
-/// The gh client gives up on a call that hangs, even one that closed its
-/// stdout, at its limit (#2062, card 12 step 7).
-#[test]
-fn the_gh_client_gives_up_on_a_command_that_hangs() {
-    let started = std::time::Instant::now();
-    let dir = std::env::temp_dir();
-    let quick = crate::gh::Client::new("sh", &dir, std::time::Duration::from_millis(500));
-    assert!(matches!(
-        quick.run(&["-c", "sleep 30"]),
-        Err(crate::gh::Error::NoAnswer(_))
-    ));
-    assert!(matches!(
-        quick.run(&["-c", "exec 1>&-; sleep 30"]),
-        Err(crate::gh::Error::NoAnswer(_))
-    ));
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    let out = crate::gh::Client::new("sh", &dir, std::time::Duration::from_secs(10))
-        .run(&["-c", "printf 42"])
-        .unwrap();
-    assert_eq!(out, b"42");
 }
 
 /// Open `path` for writing as a hanging script and hold it open for `hold`,
@@ -267,19 +259,37 @@ fn busy_script(path: &std::path::Path, hold: std::time::Duration) -> std::thread
     })
 }
 
-/// #2422: waiting out a "Text file busy" program counts against the budget.
-/// A program busy past the budget is given up on at the budget, not after
-/// the retries run out, and one that comes free late gets only what is left
-/// of the budget to answer, not the whole budget again.
+/// The `gh` client enforces its timeout on hanging commands (including closed
+/// stdout, #2062) and counts "Text file busy" wait time against the same
+/// budget (#2422) while returning output cleanly when a command succeeds.
 #[test]
-fn the_gh_client_counts_a_busy_program_against_its_limit() {
+fn gh_client_enforces_timeout_on_hanging_and_busy_programs() {
     use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let dir = std::env::temp_dir();
+    let quick = crate::gh::Client::new("sh", &dir, Duration::from_millis(500));
+    assert!(matches!(
+        quick.run(&["-c", "sleep 30"]),
+        Err(crate::gh::Error::NoAnswer(_))
+    ));
+    assert!(matches!(
+        quick.run(&["-c", "exec 1>&-; sleep 30"]),
+        Err(crate::gh::Error::NoAnswer(_))
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let out = crate::gh::Client::new("sh", &dir, Duration::from_secs(10))
+        .run(&["-c", "printf 42"])
+        .unwrap();
+    assert_eq!(out, b"42");
+
+    // #2422: waiting out ETXTBSY counts against the client's budget.
     let tmp = tempfile::tempdir().unwrap();
+    let none: [&str; 0] = [];
 
     let always_busy = tmp.path().join("always-busy");
     let release = busy_script(&always_busy, Duration::from_secs(2));
     let started = Instant::now();
-    let none: [&str; 0] = [];
     assert!(
         crate::gh::Client::new(&always_busy, tmp.path(), Duration::from_millis(50))
             .run(&none)
@@ -308,18 +318,12 @@ fn the_gh_client_counts_a_busy_program_against_its_limit() {
     release.join().unwrap();
 }
 
+/// Runner path and cwd reuse guards: relative block-script directories are
+/// resolved against croft's cwd (#1630), and pane cwd reuse distinguishes
+/// moved-away shells (including descendants) from platforms that cannot
+/// observe cwd (#430).
 #[test]
-fn cmd_active_treats_super_as_command_everywhere() {
-    // Super is the command modifier on every platform, Termux or not.
-    assert!(cmd_active(KeyModifiers::SUPER, false));
-    assert!(cmd_active(KeyModifiers::SUPER, true));
-}
-
-/// #1630: with HOME unset or relative the cache is relative, but the typed
-/// line runs in the pane's directory, so the staged block's directory is
-/// made absolute (against croft's own directory) before it is named.
-#[test]
-fn a_relative_block_directory_is_made_absolute() {
+fn runner_block_dir_and_pane_cwd_reuse_guards() {
     let dir = super::absolute_block_dir(PathBuf::from(".cache/croft/blocks"));
     assert!(dir.is_absolute(), "{dir:?}");
     assert_eq!(
@@ -327,6 +331,43 @@ fn a_relative_block_directory_is_made_absolute() {
         std::env::current_dir().unwrap().join(".cache/croft/blocks")
     );
     assert!(super::block_script_dir().is_absolute());
+
+    let root = Path::new("/w/a");
+    for (label, observed, can_observe, want) in [
+        ("exact match", Some(Path::new("/w/a")), true, true),
+        (
+            "descendant rejected (#430)",
+            Some(Path::new("/w/a/sub")),
+            true,
+            false,
+        ),
+        ("sibling rejected", Some(Path::new("/w/b")), true, false),
+        ("unreadable when observable stays closed", None, true, false),
+        (
+            "unreadable when platform cannot observe allows reuse",
+            None,
+            false,
+            true,
+        ),
+        (
+            "different cwd still refused without capability",
+            Some(Path::new("/w/a/sub")),
+            false,
+            false,
+        ),
+    ] {
+        assert_eq!(cwd_matches(observed, root, can_observe), want, "{label}");
+    }
+
+    // Label half of the predicate on a live pane.
+    let tmp = tempfile::tempdir().unwrap();
+    let real_root = tmp.path().canonicalize().unwrap();
+    let app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(!pane_is_idle_at(
+        &app.terminals[0],
+        "Task: nonexistent",
+        &real_root
+    ));
 }
 
 /// A lock file croft cannot open is not another window (#337): the status
@@ -434,35 +475,16 @@ fn an_unopenable_host_lock_is_reported_as_such_and_re_announced_when_the_reason_
     assert!(b.pair.host_lock.is_some());
 }
 
-/// A zero-sized frame (a host window mid-collapse) has no cells at all:
-/// the fallback geometry used to floor each axis to one cell, handing
-/// back a 1×1 popup that sits outside the frame it was asked to fit.
-#[test]
-fn a_zero_sized_frame_gets_no_fallback_popup() {
-    let r = fallback_popup_rect(Rect::new(0, 0, 0, 0), 100);
-    assert_eq!(r.area(), 0, "no cells exist to draw into: {r:?}");
-    let r = fallback_popup_rect(Rect::new(0, 0, 80, 0), 110);
-    assert_eq!(r.area(), 0, "a zero-height frame cannot host rows: {r:?}");
-    let r = fallback_popup_rect(Rect::new(2, 3, 30, 8), 110);
-    assert!(
-        r.x >= 2 && r.y >= 3 && r.right() <= 32 && r.bottom() <= 11,
-        "a real frame keeps the popup inside it: {r:?}"
-    );
-}
-
-/// A check that warrants no hint does not spend the one-shot (#256).
-///
-/// The flag was set when a check STARTED, so any run under `on`, `off`, or
-/// an under-cap `auto` consumed the only hint opportunity and a later
-/// oversized `auto` run stayed silent forever. It is now set where the hint
-/// is received, which is the only point that knows one was warranted.
+/// Project-check size hint one-shot lifecycle (#256): a run warranting no hint
+/// leaves the one-shot unspent, and a later hint arriving in the same tick as
+/// a check result survives alongside the result instead of being overwritten.
 #[cfg(unix)]
 #[test]
-fn a_check_that_warrants_no_hint_does_not_spend_it() {
+fn project_check_size_hint_lifecycle_and_same_tick_result() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
 
-    // A run that produces no hint: the flag must stay unspent.
+    // A run that produces no hint leaves the one-shot unspent.
     app.queue_project_check_result_for_test(tmp.path(), "", "", true);
     app.sync_explorer_panels();
     assert!(
@@ -470,43 +492,11 @@ fn a_check_that_warrants_no_hint_does_not_spend_it() {
         "a check with no hint must not consume the one-shot"
     );
 
-    // A later run that DOES warrant one still gets it.
+    // Hint and result in flight before ONE `sync_explorer_panels` drain: the
+    // outcome leads, the one-shot hint survives alongside it, and is now spent.
     app.send_project_hint_for_test();
     app.queue_project_check_result_for_test(tmp.path(), "", "", true);
     app.sync_explorer_panels();
-    assert!(
-        app.status.contains("too large"),
-        "the hint the earlier run would have eaten still arrives: {:?}",
-        app.status
-    );
-    assert!(
-        app.project_check_hinted_for_test(),
-        "and NOW the one-shot is spent"
-    );
-}
-
-/// The size hint survives a result landing in the same tick (#256).
-///
-/// Both drains run in one `sync_explorer_panels` body with no paint
-/// between them, and the result sets `status` unconditionally. Writing the
-/// hint before it DESTROYED the hint rather than deprioritising it - and
-/// the hint is one-shot, so it never returned. The fast-failure path (an
-/// over-cap root with no compiler installed) is exactly where the checker
-/// finishes inside a single tick.
-#[cfg(unix)]
-#[test]
-fn the_size_hint_is_not_erased_by_a_result_in_the_same_tick() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    // Both messages in flight before ONE drain, which is the race. Driven
-    // through `sync_explorer_panels` rather than the direct-drain helper:
-    // the hint logic lives in that function, so calling `drain_project_check`
-    // itself would test a path the app never takes.
-    app.send_project_hint_for_test();
-    app.queue_project_check_result_for_test(tmp.path(), "", "", true);
-    app.sync_explorer_panels();
-
     assert!(
         app.status.contains("no problems"),
         "the outcome the user asked for still leads: {:?}",
@@ -517,55 +507,16 @@ fn the_size_hint_is_not_erased_by_a_result_in_the_same_tick() {
         "and the one-shot hint survives rather than being overwritten: {:?}",
         app.status
     );
+    assert!(
+        app.project_check_hinted_for_test(),
+        "and NOW the one-shot is spent"
+    );
 }
 
-/// #430: "moved away" and "unknowable" are different, and only the first
-/// is a reason to refuse.
-///
-/// Tested through the pure `cwd_matches` rather than through a live pane,
-/// so BOTH arms execute on every platform. The previous version of this
-/// test wrapped its headline assertion in `if kernel_shell_cwd().is_none()`
-/// — false on macOS and Linux, so the assertion never ran anywhere the
-/// suite runs, and reverting the fix would have left it green.
+/// Every raw-CUP post-draw overlay writer checks the screen bound, and nothing
+/// is emittable before the first frame has laid out `last_frame_area` (#513).
 #[test]
-fn an_unknowable_cwd_still_allows_reuse_but_a_wrong_one_does_not() {
-    let root = Path::new("/w/a");
-
-    // Read and equal: this command's pane.
-    assert!(cwd_matches(Some(Path::new("/w/a")), root, true));
-    // Read and different: the shell wandered off. A DESCENDANT is the
-    // #430 defect specifically — `starts_with` accepted it.
-    assert!(!cwd_matches(Some(Path::new("/w/a/sub")), root, true));
-    assert!(!cwd_matches(Some(Path::new("/w/b")), root, true));
-    // Unreadable where the platform CAN read one: the failure the guard
-    // exists for, so it stays closed.
-    assert!(!cwd_matches(None, root, true));
-    // Unreadable because the platform can never read one (Android): a
-    // closed guard would stack a new pane on every single run.
-    assert!(cwd_matches(None, root, false));
-    // And a platform that cannot observe still refuses a cwd it somehow
-    // did read and that differs — the capability is not a blanket pass.
-    assert!(!cwd_matches(Some(Path::new("/w/a/sub")), root, false));
-
-    // The label half of the predicate, on a real pane.
-    let tmp = tempfile::tempdir().unwrap();
-    let real_root = tmp.path().canonicalize().unwrap();
-    let app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(!pane_is_idle_at(
-        &app.terminals[0],
-        "Task: nonexistent",
-        &real_root
-    ));
-}
-
-/// Every raw-CUP writer in the post-draw block is guarded, not just the
-/// ones that had a reported failure (#513). The block's six writers share
-/// one hazard -- an absolute-CUP write ratatui cannot repair -- so a guard
-/// on some of them leaves the same class open at the others. This counts
-/// the call sites rather than exercising each, which is crude but is what
-/// catches a SEVENTH writer being added later without one.
-#[test]
-fn every_post_draw_overlay_writer_checks_the_screen_bound() {
+fn post_draw_overlay_screen_bound_guards() {
     let src = app_source();
     let guards = src.matches("app.overlay_fits_on_screen(").count();
     assert_eq!(
@@ -581,13 +532,7 @@ fn every_post_draw_overlay_writer_checks_the_screen_bound() {
         "the activity-bar writer keeps its own guard, which picks the icons \
          that go in its batch"
     );
-}
 
-/// Before any frame is drawn there is no screen to land on, so nothing is
-/// emittable (#513). Guards the window between startup and the first
-/// render, where `last_frame_area` is still zeroed.
-#[test]
-fn no_overlay_is_emittable_before_the_first_frame() {
     let tmp = tempfile::tempdir().unwrap();
     let app = App::new(tmp.path().to_path_buf()).unwrap();
     assert!(
@@ -617,18 +562,17 @@ fn an_in_memory_refusal_stops_blocking_once_its_window_has_passed() {
     );
 }
 
+/// The `croft view` IPC listener stays non-blocking on idle polls and enforces
+/// `MAX_REQUEST_BYTES` even when a terminating newline lands inside the chunk
+/// that crosses the cap.
 #[test]
-fn draining_an_idle_listener_reports_no_change_and_does_not_block() {
-    // Polled from the frame loop: a blocking accept here would freeze every
-    // redraw until somebody happened to run `croft view`.
+fn view_ipc_listener_nonblocking_idle_drain_and_request_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    seat_view_listener(&mut app, tmp.path());
-    // Asserted on the fd rather than only on elapsed time: if the mode is
-    // lost, `accept` blocks forever and a timing assertion is never reached,
-    // so the test would HANG instead of failing and read as a CI timeout
-    // rather than as this defect. Reading O_NONBLOCK turns that into a
-    // one-line failure that names the cause.
+    let sock = seat_view_listener(&mut app, tmp.path());
+
+    // Asserted on O_NONBLOCK directly so losing non-blocking mode fails fast
+    // instead of hanging in `accept`.
     let flags = {
         use std::os::unix::io::AsRawFd;
         let listener = app.view_listener.as_ref().unwrap();
@@ -645,29 +589,14 @@ fn draining_an_idle_listener_reports_no_change_and_does_not_block() {
         "the drain blocked for {:?}",
         started.elapsed()
     );
-}
 
-#[test]
-fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
-    // The cap was tested on the iteration AFTER the newline branch, so a
-    // request carrying its newline in the very chunk that crossed the limit
-    // was accepted and deserialised. The bound held for an unterminated flood
-    // and not for a terminated one - which is the shape a real client sends.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let sock = seat_view_listener(&mut app, tmp.path());
-
+    // Oversized terminated request whose newline lands inside the chunk that
+    // crosses `MAX_REQUEST_BYTES` must still be refused by the length cap.
     let sock2 = sock.clone();
     let flood = std::thread::spawn(move || {
         let Ok(mut c) = std::os::unix::net::UnixStream::connect(&sock2) else {
             return;
         };
-        // Just past the cap, and TERMINATED, so the newline lands INSIDE the
-        // chunk that crosses the limit. The size matters: overshoot by more
-        // than one 4096-byte chunk and the accumulate-path check fires on an
-        // earlier read, before the newline arrives, which the old ordering
-        // also refused - a fixture that big cannot tell the two apart. This is
-        // the only window where the newline branch runs first.
         let mut line = vec![b'x'; (crate::view_ipc::MAX_REQUEST_BYTES as usize) + 100];
         line.push(b'\n');
         let _ = std::io::Write::write_all(&mut c, &line);
@@ -678,9 +607,6 @@ fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
 
     let listener = app.view_listener.as_ref().unwrap();
     let stream = accept_when_ready(listener);
-    // The client thread sleeps before it writes, so this deadline is racing a
-    // scheduler, not the server. Load-scaled for the same reason every other
-    // spawn wait here is (CONTRIBUTING.md).
     let deadline = std::time::Instant::now()
         + crate::test_budget::spawn_budget(crate::test_budget::tests::VIEW_SERVER_DEADLINE_BASE);
     let (reply, opened) = app.answer_view_client(stream, deadline);
@@ -697,20 +623,133 @@ fn a_terminated_request_over_the_cap_is_refused_like_an_unterminated_one() {
     }
 }
 
-/// The stopped member's position once members that ended in the same poll
-/// are removed: shifted past removals below it, untouched by those above,
-/// and gone if it ended itself.
+/// #1039: closing a tab opened by `croft edit --wait` (such as a `git rebase -i`
+/// plan) returns focus to the terminal pane that launched it, instead of leaving
+/// focus in the empty editor area where typing creates an untitled buffer.
+#[cfg(unix)]
 #[test]
-fn index_after_removals_shifts_past_lower_removals_only() {
-    assert_eq!(index_after_removals(2, &[]), Some(2));
-    assert_eq!(index_after_removals(2, &[0]), Some(1));
-    assert_eq!(index_after_removals(3, &[0, 1]), Some(1));
+fn closing_edit_wait_tab_returns_focus_to_waiting_terminal_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = tmp.path().join("git-rebase-todo");
+    std::fs::write(&plan, "pick 1234567 first\n").unwrap();
+    let other = tmp.path().join("plain.txt");
+    std::fs::write(&other, "hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let pane_uid = app.terminals[0].uid();
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+
+    // Non-wait open leaves focus in the editor on close.
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.focus == Pane::Editor);
+
+    // Opening via `croft edit --wait` records the waiting pane; closing it
+    // switches the bottom panel back to Terminal (even if Problems was active)
+    // and focuses that terminal pane.
+    let reply = app.apply_view_request(&plan);
+    assert_eq!(reply, crate::view_ipc::ViewReply::Ok);
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    app.focus_pane(Pane::Editor);
+
+    app.close_tab_now(app.editor.active_index());
+    assert!(app.show_terminal, "waiting terminal should be visible");
     assert_eq!(
-        index_after_removals(1, &[2, 3]),
-        Some(1),
-        "removals above do not move it"
+        app.bottom_panel_tab,
+        BottomPanelTab::Terminal,
+        "closing edit --wait tab must switch the bottom panel back to Terminal"
     );
-    assert_eq!(index_after_removals(2, &[0, 2]), None, "it ended itself");
+    assert!(
+        app.focus == Pane::Terminal,
+        "closing edit --wait tab must return focus to the waiting terminal pane"
+    );
+    assert_eq!(app.terminals[app.active_terminal].uid(), pane_uid);
+
+    // Bulk closes (Close All Editors) must also return focus to the waiting
+    // terminal and consume the tracking entry so a later ordinary edit does
+    // not jump back to the terminal.
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    assert!(app.focus == Pane::Editor);
+    app.close_all_tabs();
+    assert!(app.show_terminal);
+    assert!(
+        app.focus == Pane::Terminal,
+        "Close All Editors must return focus to the waiting terminal pane"
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "Close All Editors must consume the edit --wait tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&plan).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "ordinary reopen+close after bulk close must not focus the terminal"
+    );
+
+    // Bulk-closing two edit --wait files where one waiting pane was already
+    // closed must still focus the surviving waiting pane instead of letting
+    // the closed pane shadow it.
+    let second = tmp.path().join("second-wait.txt");
+    std::fs::write(&second, "two\n").unwrap();
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(u64::MAX)); // closed pane uid
+    assert_eq!(
+        app.apply_view_request(&second),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&second, Some(pane_uid)); // live pane uid
+    app.focus_pane(Pane::Editor);
+    app.close_all_tabs();
+    assert!(
+        app.focus == Pane::Terminal && app.terminals[app.active_terminal].uid() == pane_uid,
+        "surviving waiting pane must still receive focus when another waiting pane is gone"
+    );
+    assert!(app.edit_wait_return_pane.is_empty());
+
+    // Moving an edit --wait tab via Save As stops matching the original path;
+    // when the waiter's probe receives PROBE_CLOSED, the tracking entry is
+    // consumed immediately so closing an unrelated tab later cannot jump focus.
+    let renamed = tmp.path().join("renamed.txt");
+    app.show_terminal = false;
+    assert_eq!(
+        app.apply_view_request(&plan),
+        crate::view_ipc::ViewReply::Ok
+    );
+    app.record_edit_wait_return_pane(&plan, Some(pane_uid));
+    app.save_as(&renamed).unwrap();
+    let probe = app.handle_probe_view_request(&plan, Some(pane_uid));
+    assert_eq!(
+        probe,
+        crate::view_ipc::ViewReply::Err {
+            message: String::from(crate::view_ipc::PROBE_CLOSED),
+        }
+    );
+    assert!(
+        app.edit_wait_return_pane.is_empty(),
+        "PROBE_CLOSED must consume the completed tracking entry"
+    );
+    app.show_terminal = false;
+    app.focus_pane(Pane::Editor);
+    app.editor.open_pinned(&other).unwrap();
+    app.close_tab_now(app.editor.active_index());
+    assert!(
+        app.focus == Pane::Editor,
+        "closing an unrelated tab after Save As + PROBE_CLOSED must not jump to terminal"
+    );
 }
 
 /// #856 guard: a run-at-cursor asked for while a run is in flight is
@@ -764,15 +803,69 @@ fn a_recorded_frame_masks_secrets_even_while_revealed() {
     assert!(text.contains("export KEY="), "{text}");
 }
 
-/// #694: Developer: Show Memory Usage opens a tab attributing memory to
-/// each subsystem, with the stored diagnostics counted per server. The tab
-/// is the rendered report, so typing into it changes nothing.
+/// #694: Developer: Show Memory Usage opens a read-only rendered report in the
+/// active theme, lists running language servers (with live RSS on Linux/macOS)
+/// even when holding zero diagnostics, and attributes subsystem memory and
+/// per-server diagnostics when present.
 #[test]
-fn show_memory_usage_opens_a_per_subsystem_report() {
+fn show_memory_usage_report_theme_diagnostics_and_running_servers() {
     use crate::lsp::manager::DiagnosticSeverity;
     use crate::widgets::command_palette::Command;
+
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let light = crate::theme::Theme::from_id("light");
+    assert_ne!(light.accent(), crate::theme::Theme::default().accent());
+    app.apply_theme(light);
+
+    let pid = std::process::id();
+    app.lsp
+        .manager
+        .as_ref()
+        .expect("LSP manager available")
+        .set_running_servers_for_test(vec![(String::from("rust-analyzer"), Some(pid))]);
+    app.run_command(Command::DeveloperShowMemoryUsage);
+    let md = app
+        .editor
+        .markdown_preview
+        .as_ref()
+        .expect("opens rendered");
+    let title = (md.lines.iter().flat_map(|l| &l.spans))
+        .find(|s| s.content.contains("croft memory usage"))
+        .expect("the title is built");
+    assert_eq!(
+        title.style.fg,
+        Some(light.accent()),
+        "the title wears the active theme's accent from the first frame"
+    );
+    let first_text = app.editor.lines.join("\n");
+    assert!(
+        first_text.contains("## Running language servers (1)"),
+        "running server section must count live servers:\n{first_text}"
+    );
+    assert!(
+        first_text.contains(&format!("`rust-analyzer` (pid {pid})")),
+        "running server must list name and PID:\n{first_text}"
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(
+            !first_text.contains("Process RSS: unavailable"),
+            "Process RSS must be reported on Linux and macOS:\n{first_text}"
+        );
+        assert!(
+            first_text.contains("RSS\n"),
+            "live server RSS must be reported on Linux and macOS:\n{first_text}"
+        );
+    }
+    assert!(
+        first_text.contains("## Language server diagnostics (0 servers)\n\nNone held."),
+        "zero diagnostics stays distinct from zero running servers:\n{first_text}"
+    );
+
+    // Close the first report, populate diagnostics, and reopen to verify
+    // subsystem sections, scrolling to diagnostics, and read-only preview input.
+    app.close_tab_now(app.editor.active_index());
     let mut by_server = std::collections::HashMap::new();
     by_server.insert(
         String::from("ruff"),
@@ -791,29 +884,25 @@ fn show_memory_usage_opens_a_per_subsystem_report() {
         assert!(text.contains(section), "{text}");
     }
     assert!(text.contains("`ruff`: 2 diagnostics in 1 files"), "{text}");
-
     assert!(
         app.editor.markdown_preview.is_some(),
         "the report opens rendered"
     );
     draw(&mut app, 120, 40);
-    // The server section is last: End scrolls the rendered report to it.
     app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
         .unwrap();
     draw(&mut app, 120, 40);
-    let shown = |app: &App| {
-        let md = app.editor.markdown_preview.as_ref().unwrap();
-        md.rows
-            .iter()
-            .map(|r| r.concat())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    assert!(
-        shown(&app).contains("ruff: 2 diagnostics in 1 files"),
-        "{}",
-        shown(&app)
-    );
+    let shown: String = app
+        .editor
+        .markdown_preview
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(shown.contains("ruff: 2 diagnostics in 1 files"), "{shown}");
     type_keys(&mut app, "zz");
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
@@ -827,133 +916,12 @@ fn show_memory_usage_opens_a_per_subsystem_report() {
     assert!(!app.editor.dirty, "nothing was edited");
 }
 
-/// #694: the rendered report wears the active theme from its first frame.
-/// Its tab is created with the default theme, and the preview bakes its
-/// colours when it is built.
+/// Background panic handling (#2077, #2609, #2616): only UI-thread panics end
+/// croft; background crashes report once, recovered tasks do not ask for a
+/// restart, stacked unrecovered+recovered crashes keep restart advice and name
+/// every thread, and tasks that claim their own crash keep the status line.
 #[test]
-fn show_memory_usage_renders_in_the_active_theme() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let light = crate::theme::Theme::from_id("light");
-    assert_ne!(light.accent(), crate::theme::Theme::default().accent());
-    app.apply_theme(light);
-    app.run_command(Command::DeveloperShowMemoryUsage);
-    let md = app
-        .editor
-        .markdown_preview
-        .as_ref()
-        .expect("opens rendered");
-    let title = (md.lines.iter().flat_map(|l| &l.spans))
-        .find(|s| s.content.contains("croft memory usage"))
-        .expect("the title is built");
-    assert_eq!(
-        title.style.fg,
-        Some(light.accent()),
-        "the title is in the theme's accent"
-    );
-}
-
-/// #694: a running language server (with PID and live RSS on Linux/macOS) is
-/// reported by Developer: Show Memory Usage even when it holds no diagnostics.
-#[test]
-fn show_memory_usage_lists_running_language_servers_even_without_diagnostics() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let pid = std::process::id();
-    app.lsp
-        .manager
-        .as_ref()
-        .expect("LSP manager available")
-        .set_running_servers_for_test(vec![(String::from("rust-analyzer"), Some(pid))]);
-    app.run_command(Command::DeveloperShowMemoryUsage);
-    let text = app.editor.lines.join("\n");
-    assert!(
-        text.contains("## Running language servers (1)"),
-        "running server section must count live servers:\n{text}"
-    );
-    assert!(
-        text.contains(&format!("`rust-analyzer` (pid {pid})")),
-        "running server must list name and PID:\n{text}"
-    );
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        assert!(
-            !text.contains("Process RSS: unavailable"),
-            "Process RSS must be reported on Linux and macOS:\n{text}"
-        );
-        assert!(
-            text.contains("RSS\n"),
-            "live server RSS must be reported on Linux and macOS:\n{text}"
-        );
-    }
-    assert!(
-        text.contains("## Language server diagnostics (0 servers)\n\nNone held."),
-        "zero diagnostics stays distinct from zero running servers:\n{text}"
-    );
-}
-
-/// #2609: the crash notice of a task croft recovers from (a job, stream or
-/// worker) says croft carried on, instead of asking for a restart the task
-/// does not need; the record's place is still named.
-#[test]
-fn a_recovered_tasks_crash_notice_does_not_ask_for_a_restart() {
-    let _slot = crash_slot_lock();
-    note_background_panic("check-project", true);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(app.poll_background_panic(), "the crash is shown");
-    assert!(
-        app.status.contains("(check-project)")
-            && app.status.contains("croft carried on")
-            && !app.status.contains("restart")
-            && app.status.contains("~/.cache/croft/panic.log"),
-        "{}",
-        app.status
-    );
-}
-
-/// #2616 review: crashes between two notices are all kept, and one croft
-/// did not recover from wins: its work is gone, so the notice still asks for
-/// a restart, and names every thread that crashed.
-#[test]
-fn an_unrecovered_crash_keeps_the_restart_advice_beside_a_recovered_one() {
-    let _slot = crash_slot_lock();
-    note_background_panic("pane-reader", false);
-    note_background_panic("check-project", true);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    assert!(app.poll_background_panic());
-    assert!(
-        app.status.contains("(pane-reader, check-project)") && app.status.contains("restart croft"),
-        "{}",
-        app.status
-    );
-}
-
-/// #2616 review: a task that says on the status line what its crash cost
-/// claims its notice, so the generic one never replaces that message on a
-/// later tick.
-#[test]
-fn a_task_that_says_what_its_crash_cost_keeps_the_status_line() {
-    let _slot = crash_slot_lock();
-    note_background_panic(crate::voice::THREAD, true);
-    claim_background_panic(crate::voice::THREAD);
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.status = String::from("the task's own message");
-    assert!(!app.poll_background_panic(), "nothing left to say");
-    assert_eq!(app.status, "the task's own message");
-}
-
-/// #2077: a crash in a background thread leaves croft's terminal as it is
-/// and says on the status bar what crashed. Only a crash on the thread that
-/// drives the screen ends croft, and only then does the panic hook reset the
-/// terminal. Every crash reset it, leaving a still-running croft off the
-/// alternate screen, with keys echoed and the mouse dead.
-#[test]
-fn a_background_crash_keeps_the_terminal_and_says_what_crashed() {
+fn background_panic_notices_recovery_stacking_claiming_and_ui_thread_guard() {
     let _slot = crash_slot_lock();
     let ui = std::thread::current().id();
     assert!(
@@ -983,4 +951,33 @@ fn a_background_crash_keeps_the_terminal_and_says_what_crashed() {
         app.status
     );
     assert!(!app.poll_background_panic(), "and shown once");
+
+    // #2609: a recovered task says croft carried on and never asks to restart.
+    note_background_panic("check-project", true);
+    assert!(app.poll_background_panic(), "the recovered crash is shown");
+    assert!(
+        app.status.contains("(check-project)")
+            && app.status.contains("croft carried on")
+            && !app.status.contains("restart")
+            && app.status.contains("~/.cache/croft/panic.log"),
+        "{}",
+        app.status
+    );
+
+    // #2616: stacked crashes keep every thread name; any unrecovered wins.
+    note_background_panic("pane-reader", false);
+    note_background_panic("check-project", true);
+    assert!(app.poll_background_panic());
+    assert!(
+        app.status.contains("(pane-reader, check-project)") && app.status.contains("restart croft"),
+        "{}",
+        app.status
+    );
+
+    // #2616: claiming a task's panic leaves its own status message intact.
+    note_background_panic(crate::voice::THREAD, true);
+    claim_background_panic(crate::voice::THREAD);
+    app.status = String::from("the task's own message");
+    assert!(!app.poll_background_panic(), "nothing left to say");
+    assert_eq!(app.status, "the task's own message");
 }

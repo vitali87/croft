@@ -3,6 +3,7 @@
 //! document.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// The names of the servers `registry` registers, per language.
 pub(super) fn registered_servers_of(
@@ -257,7 +258,7 @@ impl WorkerState {
     fn report_gave_up(&self, msg: &str) {
         log_file::log(&format!("lsp restart: {msg}"));
         crate::output::push("Language Servers", crate::output::OutputLevel::Error, msg);
-        let _ = self.progress_tx.send(ServerUpdate {
+        let _ = self.progress_tx.send_to_ui(ServerUpdate {
             server: "Language servers".into(),
             event: ServerEvent::Message {
                 level: lsp_types::MessageType::ERROR,
@@ -462,7 +463,7 @@ impl WorkerState {
             }
             for name in &names {
                 for pulled in [false, true] {
-                    let _ = self.diagnostics_tx.send(DiagnosticsUpdate {
+                    let _ = self.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
                         path: path.clone(),
                         server: name.clone(),
                         diagnostics: Vec::new(),

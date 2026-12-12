@@ -85,6 +85,15 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
                 capture_timeout: None,
             });
         }
+        Popup::RerunCommandConfirm => {
+            app.pending_rerun_command = Some(PendingRerunCommand {
+                pane_uid: app.terminals[0].uid(),
+                pane_name: String::from("zsh"),
+                cmd: String::from("ls"),
+                authenticated: true,
+                destructive: false,
+            });
+        }
         Popup::UnsavedConfirm => app.pending_unsaved = Some(UnsavedExit::Quit),
         Popup::LossySaveConfirm => {
             app.pending_lossy_save = Some(LossySave {
@@ -198,6 +207,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
         Popup::BroadcastConfirm => app.pending_broadcast_enable = false,
         Popup::TerminalPasteConfirm => app.pending_terminal_paste = None,
         Popup::RunBlockConfirm => app.pending_run_block = None,
+        Popup::RerunCommandConfirm => app.pending_rerun_command = None,
         Popup::UnsavedConfirm => app.pending_unsaved = None,
         Popup::LossySaveConfirm => app.pending_lossy_save = None,
         Popup::FileFinder => app.file_finder = None,
@@ -389,6 +399,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::BroadcastConfirm => "render_broadcast_confirm",
         Popup::TerminalPasteConfirm => "render_terminal_paste_confirm",
         Popup::RunBlockConfirm => "render_run_block_confirm",
+        Popup::RerunCommandConfirm => "render_rerun_command_confirm",
         Popup::UnsavedConfirm => "render_unsaved_confirm",
         Popup::LossySaveConfirm => "render_lossy_save_confirm",
         Popup::FileFinder => "render_file_finder",
@@ -477,41 +488,6 @@ fn wide_png() -> Vec<u8> {
     png
 }
 
-/// #2663: the terminal's Find bar opens at the top right of the pane, over
-/// a picture the terminal shows (`imgcat`). On iTerm2 croft sent the
-/// picture again over the bar; it now waits while the bar is drawn on it.
-#[test]
-fn a_terminal_picture_waits_for_the_find_bar_drawn_over_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Terminal);
-    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
-    app.cell_pixel = Some((8, 16));
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 45)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    // Clear the pane and print the picture at its third row, so its top
-    // rows are where the Find bar opens.
-    app.terminals[0].feed_bytes_for_test(b"\x1b[2J\x1b[3;1H");
-    app.terminals[0].push_image_for_test(wide_png());
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.terminal_image_payload().is_some(),
-        "staging: with nothing over it the picture is sent"
-    );
-    app.open_terminal_find();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.terminal_image_payload().is_none(),
-        "the Find bar is drawn over the picture, so the picture waits"
-    );
-    app.terminal_find = None;
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.terminal_image_payload().is_some(),
-        "and comes back once the bar closes"
-    );
-}
-
 /// A PDF opened in the tab of a picture shows nothing until its first page
 /// lands, never the picture it replaced under the PDF's name (#2829
 /// review): the bake had nothing to draw and kept the old one.
@@ -547,126 +523,143 @@ fn a_pdf_opened_over_a_picture_never_shows_the_old_picture() {
     );
 }
 
-/// #2663: a tooltip under the editor's title-bar buttons lands on an image
-/// open in the editor; the picture waits. One elsewhere leaves it alone.
+/// #2663, #2664: non-modal overlays drawn beside their owner (terminal Find
+/// bar, UI tooltips, editor tab tooltips) hold back a picture only when they
+/// paint over its cells, and `PictureCover` resets on a new frame.
 #[test]
-fn an_editor_picture_waits_only_for_a_tooltip_drawn_over_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = picture_app(tmp.path());
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 45)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let l = app
-        .editor_image_payload(0)
-        .map(|(_, l)| l.clone())
-        .expect("staging: the picture bakes");
-    // A tooltip in the side bar, nowhere near the picture.
-    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
-        String::from("New File"),
-        (8, 2),
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.editor_image_payload(0).is_some(),
-        "a tooltip that misses the picture must not hold it back"
-    );
-    // A tooltip under the title bar's buttons, over the picture's top rows.
-    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
-        String::from("Split Editor Right"),
-        (l.cell_x + l.cell_w - 20, l.cell_y.saturating_sub(2)),
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.editor_image_payload(0).is_none(),
-        "the tooltip is drawn over the picture, so the picture waits"
-    );
-}
-
-/// #2663: the sidebar pictures wait the same way: a tooltip over the Source
-/// Control illustration of a folder that is not a repository.
-#[test]
-fn the_source_control_illustration_waits_for_a_tooltip_drawn_over_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
-    app.cell_pixel = Some((10, 20));
-    app.show_tree = true;
-    app.sidebar_view = SidebarView::SourceControl;
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let hero = app.source_control.last_hero_area;
-    assert!(
-        hero.width > 0 && hero.height > 0,
-        "staging: the illustration has its place"
-    );
-    assert!(!app.picture_waits(crate::app::popups::PictureSpot::SourceControlHero));
-    // A one-line tooltip just above the illustration touches none of it.
-    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
-        String::from("Initialize Repository"),
-        (hero.x + 1, hero.y + 1),
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    let above = app.ui_tooltip_area.expect("the tooltip is drawn");
-    assert!(
-        above.y + 1 < hero.y + 1
-            || !app.picture_waits(crate::app::popups::PictureSpot::SourceControlHero),
-        "a tooltip that misses the illustration must not hold it back"
-    );
-    // One whose line lands inside it does.
-    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
-        String::from("Initialize Repository"),
-        (hero.x + 1, hero.y + hero.height - 1),
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    let over = app.ui_tooltip_area.expect("the tooltip is drawn");
-    assert!(
-        over.intersects(hero),
-        "staging: the tooltip {over:?} must land on the illustration {hero:?}"
-    );
-    assert!(app.picture_waits(crate::app::popups::PictureSpot::SourceControlHero));
-}
-
-/// The record itself: only a picture whose cells changed between the two
-/// notes counts as covered, and a new frame starts with none.
-#[test]
-fn only_a_picture_whose_cells_changed_counts_as_covered() {
+fn non_modal_overlays_hold_back_only_covered_pictures() {
     use crate::app::popups::PictureSpot;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
-    app.minimap.img_rect = Rect::new(30, 0, 4, 10);
-    app.source_control.last_hero_area = Rect::new(2, 2, 10, 4);
-    app.note_pictures_before_popups(&buf);
-    buf[(31, 3)].set_symbol("x");
-    app.note_pictures_after_popups(&buf);
-    assert!(app.picture_waits(PictureSpot::Minimap));
-    assert!(!app.picture_waits(PictureSpot::SourceControlHero));
-    app.picture_cover.start_frame();
-    assert!(!app.picture_waits(PictureSpot::Minimap));
-}
+    use crate::widgets::hover_popup::HoverPopup;
 
-/// Codex on #2664: the editor tab's tooltip was drawn with the editor,
-/// before the pictures' cells were noted, so over an image it counted as
-/// part of the picture and the picture was sent over it. It is now drawn
-/// with the other pop-ups.
-#[test]
-fn an_editor_picture_waits_for_a_tab_tooltip_drawn_over_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = picture_app(tmp.path());
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 45)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let l = app
-        .editor_image_payload(0)
-        .map(|(_, l)| l.clone())
-        .expect("staging: the picture bakes");
-    app.tab_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
-        String::from("pic.png  ~/project"),
-        (l.cell_x + 4, l.cell_y + 2),
-    ));
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        app.editor_image_payload(0).is_none(),
-        "the tab tooltip is drawn over the picture, so the picture waits"
-    );
+    // 1. Terminal picture yields to the terminal Find bar and returns on close.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.focus_pane(Pane::Terminal);
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
+        app.cell_pixel = Some((8, 16));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 45)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        // Clear the pane and print the picture at its third row, so its top
+        // rows are where the Find bar opens.
+        app.terminals[0].feed_bytes_for_test(b"\x1b[2J\x1b[3;1H");
+        app.terminals[0].push_image_for_test(wide_png());
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.terminal_image_payload().is_some(),
+            "staging: with nothing over it the picture is sent"
+        );
+        app.open_terminal_find();
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.terminal_image_payload().is_none(),
+            "the Find bar is drawn over the picture, so the picture waits"
+        );
+        app.terminal_find = None;
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.terminal_image_payload().is_some(),
+            "and comes back once the bar closes"
+        );
+    }
+
+    // 2. Editor picture: distant UI tooltip leaves it alone; overlapping UI
+    // tooltip or tab tooltip (#2664) holds it back.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = picture_app(tmp.path());
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 45)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let l = app
+            .editor_image_payload(0)
+            .map(|(_, l)| l.clone())
+            .expect("staging: the picture bakes");
+        app.ui_tooltip = Some(HoverPopup::new_compact(String::from("New File"), (8, 2)));
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.editor_image_payload(0).is_some(),
+            "a tooltip that misses the picture must not hold it back"
+        );
+        app.ui_tooltip = Some(HoverPopup::new_compact(
+            String::from("Split Editor Right"),
+            (l.cell_x + l.cell_w - 20, l.cell_y.saturating_sub(2)),
+        ));
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.editor_image_payload(0).is_none(),
+            "the tooltip is drawn over the picture, so the picture waits"
+        );
+        app.ui_tooltip = None;
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.editor_image_payload(0).is_some(),
+            "clearing the UI tooltip lets the picture emit again"
+        );
+        app.tab_tooltip = Some(HoverPopup::new_compact(
+            String::from("pic.png  ~/project"),
+            (l.cell_x + 4, l.cell_y + 2),
+        ));
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(
+            app.editor_image_payload(0).is_none(),
+            "the tab tooltip is drawn over the picture, so the picture waits"
+        );
+    }
+
+    // 3. Sidebar Source Control illustration: misses above, waits when hit.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::ITerm2;
+        app.cell_pixel = Some((10, 20));
+        app.show_tree = true;
+        app.sidebar_view = SidebarView::SourceControl;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let hero = app.source_control.last_hero_area;
+        assert!(
+            hero.width > 0 && hero.height > 0,
+            "staging: the illustration has its place"
+        );
+        assert!(!app.picture_waits(PictureSpot::SourceControlHero));
+        app.ui_tooltip = Some(HoverPopup::new_compact(
+            String::from("Initialize Repository"),
+            (hero.x + 1, hero.y + 1),
+        ));
+        term.draw(|f| app.render(f)).unwrap();
+        let above = app.ui_tooltip_area.expect("the tooltip is drawn");
+        assert!(
+            above.y + 1 < hero.y + 1 || !app.picture_waits(PictureSpot::SourceControlHero),
+            "a tooltip that misses the illustration must not hold it back"
+        );
+        app.ui_tooltip = Some(HoverPopup::new_compact(
+            String::from("Initialize Repository"),
+            (hero.x + 1, hero.y + hero.height - 1),
+        ));
+        term.draw(|f| app.render(f)).unwrap();
+        let over = app.ui_tooltip_area.expect("the tooltip is drawn");
+        assert!(
+            over.intersects(hero),
+            "staging: the tooltip {over:?} must land on the illustration {hero:?}"
+        );
+        assert!(app.picture_waits(PictureSpot::SourceControlHero));
+    }
+
+    // 4. Direct PictureCover record: only mutated spots wait, and start_frame clears.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
+        app.minimap.img_rect = Rect::new(30, 0, 4, 10);
+        app.source_control.last_hero_area = Rect::new(2, 2, 10, 4);
+        app.note_pictures_before_popups(&buf);
+        buf[(31, 3)].set_symbol("x");
+        app.note_pictures_after_popups(&buf);
+        assert!(app.picture_waits(PictureSpot::Minimap));
+        assert!(!app.picture_waits(PictureSpot::SourceControlHero));
+        app.picture_cover.start_frame();
+        assert!(!app.picture_waits(PictureSpot::Minimap));
+    }
 }
 
 /// An app with `notes.txt` open in the editor and a terminal running a
@@ -820,10 +813,12 @@ fn a_paste_lands_where_typing_does_under_every_popup() {
     );
 }
 
-/// An agent's proposal can arrive over any pop-up and takes the keys from
-/// it; a paste must not go into the pop-up underneath either (#2665).
+/// #2665: an agent's proposal arriving over any pop-up steals paste along with
+/// keys, a refusal reason accepts pasted text without its trailing newline,
+/// and an open right-click menu drops pastes without leaking to editor or shell.
 #[test]
-fn a_proposal_arriving_over_a_popup_takes_the_paste_as_it_takes_the_keys() {
+fn paste_under_stacked_approval_reason_and_context_menu() {
+    // 1. Stacked proposal over every other pop-up takes the paste as it takes keys.
     let mut wrong = Vec::new();
     for p in Popup::ALL.into_iter().filter(|&p| p != Popup::Approval) {
         let differs = paste_differs_from_typing(&[p, Popup::Approval], Pane::Editor);
@@ -836,33 +831,26 @@ fn a_proposal_arriving_over_a_popup_takes_the_paste_as_it_takes_the_keys() {
         "under a proposal, a paste went somewhere typing does not:\n{}",
         wrong.join("\n")
     );
-}
 
-/// The reason for refusing an agent's edit, once `r` has opened it, takes a
-/// paste as it takes typing, without the line break that would send it.
-#[test]
-fn a_paste_goes_into_the_reason_for_refusing_an_edit() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = paste_app(tmp.path(), Pane::Editor);
-    let _hook = open(&mut app, Popup::Approval);
-    app.approval_ui.as_mut().unwrap().reason = Some(String::from("not "));
-    app.handle_paste("this way\n");
-    assert_eq!(
-        app.approval_ui.as_ref().unwrap().reason.as_deref(),
-        Some("not this way")
-    );
-    assert_eq!(
-        app.editor.lines.join("\n"),
-        "keep",
-        "nothing reaches the file"
-    );
-}
+    // 2. Refusal reason field takes pasted text stripped of line breaks.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = paste_app(tmp.path(), Pane::Editor);
+        let _hook = open(&mut app, Popup::Approval);
+        app.approval_ui.as_mut().unwrap().reason = Some(String::from("not "));
+        app.handle_paste("this way\n");
+        assert_eq!(
+            app.approval_ui.as_ref().unwrap().reason.as_deref(),
+            Some("not this way")
+        );
+        assert_eq!(
+            app.editor.lines.join("\n"),
+            "keep",
+            "nothing reaches the file"
+        );
+    }
 
-/// A right-click menu is not one of the pop-ups drawn over the middle of
-/// the screen, but it takes every key while it is open, so a paste goes
-/// nowhere either: not into the file or the shell beside it (Codex, #2665).
-#[test]
-fn a_paste_with_a_right_click_menu_open_goes_nowhere() {
+    // 3. Context menu drops pastes over both editor and terminal.
     for behind in [Pane::Editor, Pane::Terminal] {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = paste_app(tmp.path(), behind);
@@ -884,30 +872,6 @@ fn a_paste_with_a_right_click_menu_open_goes_nowhere() {
         );
         assert!(app.context_menu.is_some(), "the menu stays open");
     }
-}
-
-/// #2678 review (Codex): Settings opens an input prompt over itself to edit
-/// a value, and the prompt has the keys while it is up. It has the mouse
-/// too: a click outside it closes it, as anywhere else, and Settings stays.
-#[test]
-fn a_click_outside_a_setting_value_prompt_closes_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let _hook = open(&mut app, Popup::SettingsEditor);
-    app.input_prompt = Some(crate::widgets::input_prompt::InputPrompt::new(
-        crate::widgets::input_prompt::InputPurpose::SettingValue {
-            key: String::from("tab_size"),
-        },
-        "tab size",
-        "new value",
-    ));
-    draw(&mut app, 160, 40);
-    left_click(&mut app, 0, 0);
-    assert!(
-        app.input_prompt.is_none(),
-        "the click outside closed the prompt"
-    );
-    assert!(app.settings_editor.is_some(), "Settings stays under it");
 }
 
 /// #2678 review (Greptile): a pop-up that opens mid-drag takes the release.
@@ -955,86 +919,18 @@ fn a_drag_a_popup_cuts_short_drops_nothing_later() {
     );
 }
 
-/// #2678 review (Greptile): the port toast is drawn under the pop-ups, so a
-/// click on one of its buttons while a pop-up is open lands on a button the
-/// pop-up may hide. It must not press it.
-#[test]
-fn a_toast_button_under_a_popup_is_not_pressed() {
-    let mut pressed = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.show_port_toast(3000, Some("node".into()));
-        draw(&mut app, 140, 50);
-        let dismiss = app
-            .port_toast
-            .as_ref()
-            .expect("the toast shows")
-            .buttons
-            .iter()
-            .find(|(_, a)| matches!(a, super::PortToastAction::Dismiss))
-            .map(|(r, _)| *r)
-            .expect("the toast has a dismiss button");
-        let _hook = open(&mut app, p);
-        left_click(&mut app, dismiss.x, dismiss.y);
-        if app.port_toast.is_none() {
-            pressed.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        pressed.is_empty(),
-        "a click pressed the toast's button under these pop-ups: {}",
-        pressed.join(", ")
-    );
-}
-
-/// #2678 review (CodeRabbit): the status bar and the layout icons are
-/// handled before the panes, and the New File box's rule to ignore the mouse
-/// came after them: a click on a layout icon under it toggled the panel. No
-/// pop-up lets a click reach them.
-#[test]
-fn a_layout_icon_under_a_popup_is_not_pressed() {
-    let mut pressed = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        draw(&mut app, 160, 40);
-        let icon = app.layout_icon_areas.toggle_panel;
-        assert!(icon.width > 0, "setup: the layout icons are drawn");
-        let shown = app.show_terminal;
-        let _hook = open(&mut app, p);
-        left_click(&mut app, icon.x, icon.y);
-        if app.show_terminal != shown {
-            pressed.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        pressed.is_empty(),
-        "a click toggled the panel under these pop-ups: {}",
-        pressed.join(", ")
-    );
-}
-
-/// The bug (#2674): only an agent's proposal, the two unsaved-changes
-/// prompts and the terminal paste question took the mouse. Under the other
-/// nine confirms, Settings and the startup warning, a click went to what
-/// they cover: it moved the editor's cursor and closed a tab. A pop-up
-/// either handles the mouse itself (a picker closes on a click outside it)
-/// or takes every mouse event; none lets one through.
+/// #2674, #2678, #2679: no pop-up lets a click reach what it covers — not
+/// the editor cursor, a tab close button, a port toast dismiss button, a
+/// layout toggle icon, or the history scrubber slider.
 #[test]
 fn a_click_behind_a_popup_never_reaches_what_it_covers() {
-    // Two files open, the first shown, then `p` opened over them. A picker
-    // closes on a click outside it, so each click gets a fresh setup: both
-    // land while the pop-up is open.
-    fn setup(
-        root: &Path,
-        p: Popup,
-    ) -> (
-        App,
-        Option<std::os::unix::net::UnixStream>,
-        (u16, u16),
-        (u16, u16),
-    ) {
+    struct EditorTargets {
+        app: App,
+        _hook: Option<std::os::unix::net::UnixStream>,
+        close_b: (u16, u16),
+        caret: (u16, u16),
+    }
+    fn setup_editor(root: &Path, p: Popup) -> EditorTargets {
         let a = root.join("a.txt");
         let b = root.join("b.txt");
         std::fs::write(&a, "alpha\nbeta\ngamma\n").unwrap();
@@ -1050,43 +946,108 @@ fn a_click_behind_a_popup_never_reaches_what_it_covers() {
         let caret = app.editor.cursor_screen_pos().expect("the editor's caret");
         let hook = open(&mut app, p);
         draw(&mut app, 160, 40);
-        (app, hook, (close_b, tab_row), caret)
+        EditorTargets {
+            app,
+            _hook: hook,
+            close_b: (close_b, tab_row),
+            caret,
+        }
     }
+
+    let scrub_repo = super::scrub_repo();
     let mut reached = Vec::new();
     for p in Popup::ALL {
         let mut what = Vec::new();
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _hook, _, (x, y)) = setup(tmp.path(), p);
-        // Two lines down and three along from the caret: "gamma", column 3.
-        left_click(&mut app, x + 3, y + 2);
-        if (app.editor.cursor_row, app.editor.cursor_col) != (0, 0) {
-            what.push("moved the cursor");
+
+        // 1. Editor text click must not move the cursor.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut t = setup_editor(tmp.path(), p);
+            left_click(&mut t.app, t.caret.0 + 3, t.caret.1 + 2);
+            if (t.app.editor.cursor_row, t.app.editor.cursor_col) != (0, 0) {
+                what.push("moved the cursor");
+            }
         }
-        let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _hook, (x, y), _) = setup(tmp.path(), p);
-        // The other tab's close button.
-        left_click(&mut app, x, y);
-        if app.editor.tab_count() != 2 {
-            what.push("closed a tab");
+
+        // 2. Editor tab close button must not close the tab.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut t = setup_editor(tmp.path(), p);
+            left_click(&mut t.app, t.close_b.0, t.close_b.1);
+            if t.app.editor.tab_count() != 2 {
+                what.push("closed a tab");
+            }
         }
+
+        // 3. Port toast dismiss button must not fire.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+            app.show_port_toast(3000, Some("node".into()));
+            draw(&mut app, 140, 50);
+            let dismiss = app
+                .port_toast
+                .as_ref()
+                .expect("the toast shows")
+                .buttons
+                .iter()
+                .find(|(_, a)| matches!(a, super::PortToastAction::Dismiss))
+                .map(|(r, _)| *r)
+                .expect("the toast has a dismiss button");
+            let _hook = open(&mut app, p);
+            left_click(&mut app, dismiss.x, dismiss.y);
+            if app.port_toast.is_none() {
+                what.push("dismissed port toast");
+            }
+        }
+
+        // 4. Layout icon button must not toggle the terminal panel.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+            draw(&mut app, 160, 40);
+            let icon = app.layout_icon_areas.toggle_panel;
+            assert!(icon.width > 0, "setup: the layout icons are drawn");
+            let shown = app.show_terminal;
+            let _hook = open(&mut app, p);
+            left_click(&mut app, icon.x, icon.y);
+            if app.show_terminal != shown {
+                what.push("toggled layout icon");
+            }
+        }
+
+        // 5. History scrubber slider must not seek behind the pop-up.
+        {
+            let mut app = App::new(scrub_repo.path().to_path_buf()).unwrap();
+            app.editor.open(&scrub_repo.path().join("a.txt")).unwrap();
+            app.scrub_history();
+            draw(&mut app, 120, 30);
+            let track = app.scrub.slider;
+            assert!(track.width > 10, "setup: the slider lays out");
+            let before = app.scrub.view.as_ref().map(|v| v.lines.clone());
+            let _hook = open(&mut app, p);
+            left_click(&mut app, track.x, track.y);
+            if app.scrub.view.as_ref().map(|v| v.lines.clone()) != before {
+                what.push("sought scrubber");
+            }
+        }
+
         if !what.is_empty() {
             reached.push(format!("{p:?} ({})", what.join(", ")));
         }
     }
     assert!(
         reached.is_empty(),
-        "a click went through these pop-ups to the editor behind: {}",
+        "a click went through these pop-ups to what they cover: {}",
         reached.join(", ")
     );
 }
 
-/// The eight pickers answer the mouse through one rule
-/// (`widgets::picker_rows::answer_mouse`), and each says only how it closes
-/// and what taking a row does. A left or a right press outside closes every
-/// one of them, and a left press on its top border, inside it but on no
-/// row, leaves it open.
+/// #2678: every picker closes on a left or right press outside and stays open
+/// on its border; a setting-value `InputPrompt` over Settings closes on a
+/// click outside while leaving Settings open underneath.
 #[test]
-fn every_picker_closes_on_a_press_outside_and_stays_open_on_its_border() {
+fn every_picker_and_setting_value_prompt_close_on_outside_click() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     const PICKERS: [Popup; 8] = [
         Popup::FileFinder,
@@ -1111,7 +1072,6 @@ fn every_picker_closes_on_a_press_outside_and_stays_open_on_its_border() {
             _ => unreachable!("{p:?} is no picker"),
         }
     }
-    // `p` open over a fresh app, drawn once so it knows where it is.
     fn opened(root: &Path, p: Popup) -> (App, Rect) {
         let mut app = App::new(root.to_path_buf()).unwrap();
         open(&mut app, p);
@@ -1134,7 +1094,6 @@ fn every_picker_closes_on_a_press_outside_and_stays_open_on_its_border() {
         for button in [MouseButton::Left, MouseButton::Right] {
             let tmp = tempfile::tempdir().unwrap();
             let (mut app, rect) = opened(tmp.path(), p);
-            // The bottom-right corner, which no picker reaches.
             let (x, y) = (159, 39);
             assert!(
                 !rect.contains(ratatui::layout::Position::new(x, y)),
@@ -1153,348 +1112,241 @@ fn every_picker_closes_on_a_press_outside_and_stays_open_on_its_border() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
 
-/// #2679: in Zen Mode, an Esc that closed one of the pop-ups the old short
-/// list left out (a confirm, Settings, the connect dialog, an agent's
-/// proposal, the startup warning) counted as an Esc that did nothing, so one
-/// more Esc left Zen Mode. Closing a pop-up is never half of Esc Esc.
-#[test]
-fn closing_a_popup_with_esc_is_not_half_of_zen_esc_esc() {
-    let mut left = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("a.txt");
-        std::fs::write(&file, "one\n").unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.editor.open(&file).unwrap();
-        app.focus_pane(Pane::Editor);
-        app.toggle_zen_mode();
-        assert!(app.zen_mode(), "setup: Zen Mode is on");
-        let _hook = open(&mut app, p);
-        app.focus = Pane::Editor;
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        if p.is_open(&app) {
-            // Esc does not close this one; nothing to count.
-            continue;
-        }
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        if !app.zen_mode() {
-            left.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        left.is_empty(),
-        "Esc closing these pop-ups counted toward Esc Esc and left Zen: {}",
-        left.join(", ")
-    );
-}
-
-/// #2679: Screencast Mode hides what is typed while the terminal has focus,
-/// since a shell may be reading a password. Typing goes to a pop-up open
-/// over the terminal instead, and it was hidden for the pop-ups the old
-/// short list left out. Only a field that is secret stays hidden.
-#[test]
-fn screencast_shows_typing_into_a_popup_over_the_terminal() {
-    let mut hidden = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.show_terminal = true;
-        app.focus_pane(Pane::Terminal);
-        assert!(
-            app.screencast_hides_typing(),
-            "setup: the shell's typing hides"
-        );
-        let _hook = open(&mut app, p);
-        app.focus = Pane::Terminal;
-        let secret = app
-            .connect_dialog
-            .as_ref()
-            .is_some_and(|d| d.input_is_secret());
-        if app.screencast_hides_typing() != secret {
-            hidden.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        hidden.is_empty(),
-        "typing into these pop-ups was hidden as if it went to the shell: {}",
-        hidden.join(", ")
-    );
-}
-
-/// #2679: auto-hide may collapse the sidebar only while no pop-up is open:
-/// many pop-ups are anchored over it or ask about something in it, such as
-/// Source Control's Discard Changes. It checked the old short list and the
-/// file and connect boxes, and collapsed under the rest.
-#[test]
-fn the_sidebar_never_auto_hides_under_a_popup() {
-    let mut collapsed = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.sidebar_auto_hide = true;
-        app.show_tree = true;
-        assert!(app.sidebar_auto_hide_allowed(), "setup: it would collapse");
-        let _hook = open(&mut app, p);
-        if app.sidebar_auto_hide_allowed() {
-            collapsed.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        collapsed.is_empty(),
-        "auto-hide could collapse the sidebar under these pop-ups: {}",
-        collapsed.join(", ")
-    );
-}
-
-/// #2679: while a pop-up has the keys, the editor drops the marks that say
-/// it has them (its tab's accent). It learned that from the old short list,
-/// so under a confirm, Settings or an agent's proposal it still looked as if
-/// typing would land in it.
-#[test]
-fn the_editor_never_looks_focused_under_a_popup() {
-    let mut focused = Vec::new();
-    for p in Popup::ALL {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("a.txt");
-        std::fs::write(&file, "one\n").unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.editor.open(&file).unwrap();
-        app.focus_pane(Pane::Editor);
-        draw(&mut app, 120, 40);
-        assert!(
-            !app.editor.overlay_has_keyboard,
-            "setup: the editor has the keys"
-        );
-        let _hook = open(&mut app, p);
-        draw(&mut app, 120, 40);
-        if !app.editor.overlay_has_keyboard {
-            focused.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        focused.is_empty(),
-        "the editor kept its focused look under these pop-ups: {}",
-        focused.join(", ")
-    );
-}
-
-/// #2679: the history scrubber's slider took a click under the file prompt
-/// and the connect dialog, which handle the mouse further down: a click
-/// there moved the file to another commit behind the pop-up.
-#[test]
-fn the_scrubber_never_seeks_under_a_popup() {
-    let mut sought = Vec::new();
-    for p in Popup::ALL {
-        let repo = super::scrub_repo();
-        let mut app = App::new(repo.path().to_path_buf()).unwrap();
-        app.editor.open(&repo.path().join("a.txt")).unwrap();
-        app.scrub_history();
-        draw(&mut app, 120, 30);
-        let track = app.scrub.slider;
-        assert!(track.width > 10, "setup: the slider lays out");
-        let before = app.scrub.view.as_ref().map(|v| v.lines.clone());
-        let _hook = open(&mut app, p);
-        left_click(&mut app, track.x, track.y);
-        if app.scrub.view.as_ref().map(|v| v.lines.clone()) != before {
-            sought.push(format!("{p:?}"));
-        }
-    }
-    assert!(
-        sought.is_empty(),
-        "a click on the slider moved the scrubber under these pop-ups: {}",
-        sought.join(", ")
-    );
-}
-
-#[test]
-fn the_message_card_keeps_the_whole_text_and_closes_on_escape() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    let text = "x".repeat(300);
-    app.show_error_card("Boom", &text);
-    assert_eq!(app.message_card.as_ref().unwrap().text, text);
-    // Typing goes nowhere; scroll keys keep it open; Escape closes it.
-    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE))
-        .unwrap();
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.message_card.is_some());
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.message_card.is_none());
-}
-
-#[test]
-fn keys_that_go_to_the_message_card_are_not_recorded_in_a_macro() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    app.focus = Pane::Editor;
-    app.start_macro_recording(None);
-    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
-        .unwrap();
-    app.show_error_card("Boom", &"x".repeat(300));
-    for c in ['j', 'j', 'c', 'q'] {
-        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
-            .unwrap();
-    }
-    assert!(app.message_card.is_none(), "q closed the card");
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
-        .unwrap();
-    let rec = app.macro_recording.as_ref().expect("still recording");
-    let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
-    assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
-}
-
-#[test]
-fn message_card_owns_keys_over_armed_shortcut_capture() {
-    use crate::widgets::command_palette::Command;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    app.keybindings_file = dir.path().join("keybindings.json");
-    let chord = key(
-        KeyCode::Char('k'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    );
-    app.shortcut_capture = Some(ShortcutCapture::Confirming {
-        cmd: Command::TransformUpper,
-        chord,
-        owners: vec![Command::ToggleLineComment],
-    });
-    app.show_error_card("Error", "something failed");
-
-    // Enter must close the card, not confirm the armed shortcut reassignment.
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.message_card.is_none(), "Enter closes the message card");
-    assert!(
-        matches!(
-            app.shortcut_capture,
-            Some(ShortcutCapture::Confirming { .. })
-        ),
-        "the shortcut conflict prompt stays armed while the card owns keys"
-    );
-    assert!(
-        !app.keybindings_file.exists(),
-        "closing the card must not write keybindings.json"
-    );
-
-    // Negative check: once the card is closed, a later Enter reaches the prompt.
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.shortcut_capture.is_none());
-    assert!(app.keybindings_file.exists());
-
-    // Recording mode is also protected while a message card is open.
-    let dir2 = tempfile::tempdir().unwrap();
-    let mut app2 = App::new(dir2.path().to_path_buf()).unwrap();
-    app2.keybindings_file = dir2.path().join("keybindings.json");
-    app2.shortcut_capture = Some(ShortcutCapture::Recording {
-        cmd: Command::TransformUpper,
-        since: std::time::Instant::now(),
-    });
-    app2.show_error_card("Error", "something failed");
-    app2.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
-        .unwrap();
-    assert!(app2.message_card.is_some());
-    assert!(matches!(
-        app2.shortcut_capture,
-        Some(ShortcutCapture::Recording { .. })
-    ));
-    app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app2.message_card.is_none());
-    assert!(matches!(
-        app2.shortcut_capture,
-        Some(ShortcutCapture::Recording { .. })
-    ));
-    assert!(!app2.keybindings_file.exists());
-}
-
-/// #2419: on Kitty-graphics terminals (e.g. Ghostty), inline images live on a
-/// layer above text cells, so holding back the next emit is not enough — the
-/// already-emitted Welcome logo must be evicted via `consume_popup_image_clear`
-/// when the Settings editor opens, stay suppressed while it is open, and re-arm
-/// when it closes.
-#[test]
-fn opening_and_closing_settings_editor_evicts_welcome_logo_on_kitty() {
+    // Settings editor + setting-value InputPrompt: outside click closes only the prompt.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let _hook = open(&mut app, Popup::SettingsEditor);
+    app.input_prompt = Some(crate::widgets::input_prompt::InputPrompt::new(
+        crate::widgets::input_prompt::InputPurpose::SettingValue {
+            key: String::from("tab_size"),
+        },
+        "tab size",
+        "new value",
+    ));
+    draw(&mut app, 160, 40);
+    left_click(&mut app, 0, 0);
+    assert!(
+        app.input_prompt.is_none(),
+        "the click outside closed the prompt"
+    );
+    assert!(app.settings_editor.is_some(), "Settings stays under it");
+}
+
+/// #2679: while any pop-up is open, Esc closing it never counts toward Zen
+/// Mode's Esc Esc, Screencast Mode reveals typing except into secret fields,
+/// sidebar auto-hide stays suspended, and the editor drops its focused accent.
+#[test]
+fn popups_own_focus_for_zen_screencast_autohide_and_editor_accent() {
+    let mut violations = Vec::new();
+    for p in Popup::ALL {
+        // 1. Auto-hide, editor focused accent, and Screencast visibility.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, "one\n").unwrap();
+            let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+            app.editor.open(&file).unwrap();
+            app.sidebar_auto_hide = true;
+            app.show_tree = true;
+            app.show_terminal = true;
+
+            app.focus_pane(Pane::Terminal);
+            assert!(
+                app.screencast_hides_typing(),
+                "setup: the shell's typing hides"
+            );
+            assert!(app.sidebar_auto_hide_allowed(), "setup: it would collapse");
+            app.focus_pane(Pane::Editor);
+            draw(&mut app, 120, 40);
+            assert!(
+                !app.editor.overlay_has_keyboard,
+                "setup: the editor has the keys"
+            );
+
+            let _hook = open(&mut app, p);
+            if app.sidebar_auto_hide_allowed() {
+                violations.push(format!("{p:?}: sidebar auto-hide stayed allowed"));
+            }
+            draw(&mut app, 120, 40);
+            if !app.editor.overlay_has_keyboard {
+                violations.push(format!("{p:?}: editor kept its focused look"));
+            }
+            app.focus = Pane::Terminal;
+            let secret = app
+                .connect_dialog
+                .as_ref()
+                .is_some_and(|d| d.input_is_secret());
+            if app.screencast_hides_typing() != secret {
+                violations.push(format!("{p:?}: screencast typing visibility wrong"));
+            }
+        }
+
+        // 2. Zen Mode Esc Esc never counts an Esc that closed a pop-up.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let file = tmp.path().join("a.txt");
+            std::fs::write(&file, "one\n").unwrap();
+            let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+            app.editor.open(&file).unwrap();
+            app.focus_pane(Pane::Editor);
+            app.toggle_zen_mode();
+            assert!(app.zen_mode(), "setup: Zen Mode is on");
+            let _hook = open(&mut app, p);
+            app.focus = Pane::Editor;
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+            if !p.is_open(&app) {
+                app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                    .unwrap();
+                if !app.zen_mode() {
+                    violations.push(format!("{p:?}: Esc closing pop-up left Zen Mode"));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "pop-up focus ownership violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// MessageCard preserves its full text, closes on Esc/q without leaking keys
+/// into an active macro recording, and owns keys ahead of armed shortcut
+/// capture (both `Confirming` and `Recording`).
+#[test]
+fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
+    use crate::widgets::command_palette::Command;
+
+    // 1. Full text preserved; typing/scroll keep card open; Esc closes it.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().to_path_buf()).unwrap();
+        let text = "x".repeat(300);
+        app.show_error_card("Boom", &text);
+        assert_eq!(app.message_card.as_ref().unwrap().text, text);
+        app.handle_key(key(KeyCode::Char('z'), KeyModifiers::NONE))
+            .unwrap();
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.message_card.is_some());
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.message_card.is_none());
+    }
+
+    // 2. Keys sent to the message card are excluded from macro recording.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().to_path_buf()).unwrap();
+        app.focus = Pane::Editor;
+        app.start_macro_recording(None);
+        app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+            .unwrap();
+        app.show_error_card("Boom", &"x".repeat(300));
+        for c in ['j', 'j', 'c', 'q'] {
+            app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert!(app.message_card.is_none(), "q closed the card");
+        app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+            .unwrap();
+        let rec = app.macro_recording.as_ref().expect("still recording");
+        let codes: Vec<_> = rec.recorded.key_events().iter().map(|k| k.code).collect();
+        assert_eq!(codes, vec![KeyCode::Char('a'), KeyCode::Char('b')]);
+    }
+
+    // 3. Armed shortcut capture (Confirming and Recording) yields to the card.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(dir.path().to_path_buf()).unwrap();
+        app.keybindings_file = dir.path().join("keybindings.json");
+        let chord = key(
+            KeyCode::Char('k'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        app.shortcut_capture = Some(ShortcutCapture::Confirming {
+            cmd: Command::TransformUpper,
+            chord,
+            owners: vec![Command::ToggleLineComment],
+        });
+        app.show_error_card("Error", "something failed");
+
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.message_card.is_none(), "Enter closes the message card");
+        assert!(
+            matches!(
+                app.shortcut_capture,
+                Some(ShortcutCapture::Confirming { .. })
+            ),
+            "the shortcut conflict prompt stays armed while the card owns keys"
+        );
+        assert!(
+            !app.keybindings_file.exists(),
+            "closing the card must not write keybindings.json"
+        );
+
+        // Once the card is closed, a later Enter reaches the prompt.
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.shortcut_capture.is_none());
+        assert!(app.keybindings_file.exists());
+
+        // Recording mode is also protected while a message card is open.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut app2 = App::new(dir2.path().to_path_buf()).unwrap();
+        app2.keybindings_file = dir2.path().join("keybindings.json");
+        app2.shortcut_capture = Some(ShortcutCapture::Recording {
+            cmd: Command::TransformUpper,
+            since: std::time::Instant::now(),
+        });
+        app2.show_error_card("Error", "something failed");
+        app2.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app2.message_card.is_some());
+        assert!(matches!(
+            app2.shortcut_capture,
+            Some(ShortcutCapture::Recording { .. })
+        ));
+        app2.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app2.message_card.is_none());
+        assert!(matches!(
+            app2.shortcut_capture,
+            Some(ShortcutCapture::Recording { .. })
+        ));
+        assert!(!app2.keybindings_file.exists());
+    }
+}
+
+/// A Kitty-protocol app with an emitted Welcome logo at `(x, y, w, h)`.
+fn kitty_welcome_app(root: &Path, cell_x: u16, cell_y: u16, cell_w: u16, cell_h: u16) -> App {
+    let mut app = App::new(root.to_path_buf()).unwrap();
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.cell_pixel = Some((8, 16));
     app.overlays.welcome.set_layout(WelcomeLayout {
-        cell_x: 40,
-        cell_y: 4,
-        cell_w: 20,
-        cell_h: 6,
+        cell_x,
+        cell_y,
+        cell_w,
+        cell_h,
     });
     app.overlays
         .welcome
         .set_image(String::from("kitty welcome logo"));
     app.mark_welcome_image_emitted();
-    assert!(
-        !app.consume_popup_image_clear(),
-        "steady state fires nothing"
-    );
-
-    // Open Settings editor through its real opener while the Welcome screen is up.
-    app.open_settings_editor();
-    assert!(app.settings_editor.is_some());
-    assert!(
-        app.consume_popup_image_clear(),
-        "opening Settings must arm Kitty eviction so the Welcome logo does not stay on top"
-    );
-    assert!(
-        !app.consume_popup_image_clear(),
-        "clear is one-shot so subsequent frames while Settings is open do not flicker"
-    );
-    // Main loop marks overlays dirty after evicting; Welcome must stay held back.
-    app.overlays.welcome.mark_dirty();
-    assert!(
-        app.welcome_image_emit_payload().is_none(),
-        "Welcome logo must stay suppressed while Settings editor is open"
-    );
-
-    // Closing Settings via Esc arms one clear and allows the Welcome logo to return.
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.settings_editor.is_none());
-    assert!(
-        app.consume_popup_image_clear(),
-        "closing Settings must arm clear/re-emit so the Welcome logo comes back"
-    );
-    assert!(!app.consume_popup_image_clear());
-    app.overlays.welcome.mark_dirty();
-    assert!(
-        app.welcome_image_emit_payload().is_some(),
-        "Welcome logo re-emits once Settings closes"
-    );
+    app
 }
 
-/// #2419: every modal in `Popup::ALL` (not only those that manually touch
-/// `popup_clear`) must evict an emitted Welcome logo on Kitty when opened,
-/// suppress re-emit while open, and re-arm on close.
+/// #2419: every modal in `Popup::ALL` (including Settings closed via Esc) and
+/// non-modal overlays covering the Welcome logo arm a one-shot Kitty eviction
+/// on cover, suppress re-emit while covered, and re-arm on close/uncover.
 #[test]
-fn every_popup_evicts_and_restores_welcome_logo_on_kitty() {
+fn every_popup_and_non_modal_overlay_evicts_and_restores_welcome_logo_on_kitty() {
     for p in Popup::ALL {
         let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
-        app.cell_pixel = Some((8, 16));
-        app.overlays.welcome.set_layout(WelcomeLayout {
-            cell_x: 40,
-            cell_y: 4,
-            cell_w: 20,
-            cell_h: 6,
-        });
-        app.overlays
-            .welcome
-            .set_image(String::from("kitty welcome logo"));
-        app.mark_welcome_image_emitted();
+        let mut app = kitty_welcome_app(tmp.path(), 40, 4, 20, 6);
         assert!(!app.consume_popup_image_clear(), "{p:?}: idle before open");
 
         let _hook = open(&mut app, p);
@@ -1512,7 +1364,13 @@ fn every_popup_evicts_and_restores_welcome_logo_on_kitty() {
             "{p:?} must keep the Welcome logo suppressed while open"
         );
 
-        close(&mut app, p);
+        if p == Popup::SettingsEditor {
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+            assert!(app.settings_editor.is_none(), "Esc closes Settings editor");
+        } else {
+            close(&mut app, p);
+        }
         assert!(
             app.consume_popup_image_clear(),
             "{p:?} must trigger clear on close so Welcome can re-emit"
@@ -1524,28 +1382,10 @@ fn every_popup_evicts_and_restores_welcome_logo_on_kitty() {
             "{p:?} closing must allow the Welcome logo to re-emit"
         );
     }
-}
 
-/// #2419: a non-modal overlay (context menu, tour caption, toast) that paints
-/// over the Welcome logo on Kitty also triggers a one-shot clear when it covers
-/// and again when it uncovers, without firing on steady-state frames.
-#[test]
-fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
+    // Non-modal overlay covering and uncovering the Welcome logo on Kitty.
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
-    app.cell_pixel = Some((8, 16));
-    app.overlays.welcome.set_layout(WelcomeLayout {
-        cell_x: 10,
-        cell_y: 4,
-        cell_w: 10,
-        cell_h: 4,
-    });
-    app.overlays
-        .welcome
-        .set_image(String::from("kitty welcome logo"));
-    app.mark_welcome_image_emitted();
-
+    let mut app = kitty_welcome_app(tmp.path(), 10, 4, 10, 4);
     let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
     app.picture_cover.start_frame();
     app.note_pictures_before_popups(&buf);
@@ -1562,7 +1402,6 @@ fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
     app.overlays.welcome.mark_dirty();
     assert!(app.welcome_image_emit_payload().is_none());
 
-    // Overlay disappears on the next frame.
     let clean = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 40, 20));
     app.picture_cover.start_frame();
     app.note_pictures_before_popups(&clean);
@@ -1573,4 +1412,78 @@ fn non_modal_overlay_covering_welcome_logo_arms_clear_on_kitty() {
     );
     assert!(!app.consume_popup_image_clear());
     assert!(app.welcome_image_emit_payload().is_some());
+}
+
+/// #966: clicking outside an open palette or picker closes it AND focuses the
+/// clicked pane (e.g. clicking the terminal from the Source Control commit box
+/// moves focus to the terminal so typing never lands in the commit box), while
+/// still never moving the editor caret or closing tabs behind the popup (#2674).
+#[test]
+fn clicking_outside_a_picker_closes_it_and_focuses_the_clicked_pane() {
+    const PICKERS: [Popup; 9] = [
+        Popup::FileFinder,
+        Popup::CommandPalette,
+        Popup::GoToSymbol,
+        Popup::WorkspaceSymbols,
+        Popup::ProcessPicker,
+        Popup::ZoxideJump,
+        Popup::BranchPicker,
+        Popup::InputPrompt,
+        Popup::ListPicker,
+    ];
+    for p in PICKERS {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.txt");
+        std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.editor.open_pinned(&file).unwrap();
+        app.set_sidebar_view(SidebarView::SourceControl);
+        app.source_control.status.in_repo = true;
+        app.focus_pane(Pane::Tree);
+        draw(&mut app, 160, 40);
+
+        let term_area = app.terminals[0].last_area;
+        assert!(
+            term_area.width > 4 && term_area.height > 2,
+            "terminal must be visible for {p:?}"
+        );
+        let term_x = term_area.x + term_area.width - 2;
+        let term_y = term_area.y + term_area.height - 2;
+
+        let _hook = open(&mut app, p);
+        draw(&mut app, 160, 40);
+        assert!(p.is_open(&app), "{p:?} should be open");
+
+        left_click(&mut app, term_x, term_y);
+        assert!(!p.is_open(&app), "{p:?} should close on outside click");
+        assert!(
+            app.focus == Pane::Terminal,
+            "{p:?}: clicking the terminal outside the picker must focus Terminal instead of keeping focus in Source Control"
+        );
+        app.handle_key(key(KeyCode::Char('l'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(
+            app.source_control.message.is_empty(),
+            "{p:?}: typing after clicking the terminal must not land in the Source Control commit box"
+        );
+
+        // And clicking the editor outside the picker focuses Editor without
+        // moving the editor caret.
+        let editor_area = app.editor.last_area;
+        let ed_x = editor_area.x + editor_area.width - 2;
+        let ed_y = editor_area.y + editor_area.height - 2;
+        let _hook = open(&mut app, p);
+        draw(&mut app, 160, 40);
+        left_click(&mut app, ed_x, ed_y);
+        assert!(!p.is_open(&app), "{p:?} should close on editor click");
+        assert!(
+            app.focus == Pane::Editor,
+            "{p:?}: clicking the editor outside the picker must focus Editor"
+        );
+        assert_eq!(
+            (app.editor.cursor_row, app.editor.cursor_col),
+            (0, 0),
+            "{p:?}: dismissing click must not move the editor caret"
+        );
+    }
 }

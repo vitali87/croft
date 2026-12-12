@@ -177,7 +177,12 @@ jobs:
 
   test:
     name: clippy + tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the ubuntu-26.04 image ubuntu-latest started
+    # rolling to (20261207) ships no Ubuntu archive in its apt sources, so
+    # `apt-get update` refreshes only packages.microsoft.com and the install
+    # step below cannot find zsh or poppler-utils on any runner it lands on.
+    # Move to 26.04 once that image installs them.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The suite's terminal tests drive /bin/zsh (the shim they exist to

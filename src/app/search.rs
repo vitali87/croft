@@ -191,6 +191,32 @@ impl App {
         self.search.progress = SearchProgress::Cancelled;
     }
 
+    /// Format a short path list for Replace All notices (`a.py, b.py and 2 more`).
+    pub(super) fn format_replace_all_paths(&self, paths: &[PathBuf]) -> String {
+        let names: Vec<String> = paths.iter().take(2).map(|p| self.status_path(p)).collect();
+        let more = paths.len().saturating_sub(names.len());
+        if more > 0 {
+            format!("{} and {more} more", names.join(", "))
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// Notice naming the dirty open files a pending Replace All will skip (#1052).
+    pub(super) fn replace_all_skip_notice(&self, skipped: usize) -> String {
+        match self.pending_replace_all_skipped.as_slice() {
+            [] => format!("{skipped} open file(s) with unsaved changes will be skipped."),
+            [one] => format!(
+                "{} has unsaved changes and will be skipped.",
+                self.status_path(one)
+            ),
+            many => format!(
+                "{skipped} open files with unsaved changes will be skipped: {}.",
+                self.format_replace_all_paths(many)
+            ),
+        }
+    }
+
     /// The Replace All confirmation modal (#123): counts up front, commits
     /// on Enter/Y, cancels on Esc/N — the discard-all popup's shape.
     pub(super) fn render_replace_all_confirm(&self, frame: &mut ratatui::Frame) {
@@ -202,12 +228,15 @@ impl App {
             "Replace {occurrences} occurrence(s) across {files} file(s) with \"{}\"?",
             self.search.replace
         );
-        // The prompt interpolates arbitrary user text: derive the height
-        // from its wrapped row count so the Enter/Esc hint can never fall
-        // below the border (#124 review).
+        let skip_line = (skipped > 0).then(|| self.replace_all_skip_notice(skipped));
+        // The prompt and skipped-file notice interpolate arbitrary user text:
+        // derive the height from their wrapped row counts so the Enter/Esc
+        // hint can never fall below the border (#124 review, #1052).
         let inner_w = width.saturating_sub(2);
         let prompt_rows = wrap_cells_variable_width(&prompt, inner_w, inner_w).len() as u16;
-        let skipped_rows = u16::from(skipped > 0);
+        let skipped_rows = skip_line.as_deref().map_or(0, |line| {
+            wrap_cells_variable_width(line, inner_w, inner_w).len() as u16
+        });
         let frame_spec = ConfirmFrame {
             title: " REPLACE ALL? ",
             accent: self.theme.ui(Color::Rgb(0xe7, 0xa7, 0x3c)),
@@ -221,10 +250,8 @@ impl App {
                 Line::from(""),
                 Line::from("Files are rewritten on disk."),
             ];
-            if skipped > 0 {
-                lines.push(Line::from(format!(
-                    "{skipped} open file(s) with unsaved changes will be skipped."
-                )));
+            if let Some(skip_line) = skip_line {
+                lines.push(Line::from(skip_line));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -441,19 +468,22 @@ impl App {
         // counting them made the modal overpromise.
         let dirty = self.dirty_open_paths();
         let (occurrences, files) = self.search.count_replacements(&dirty);
-        let skipped = self
+        let mut skipped_seen = std::collections::HashSet::new();
+        let skipped_paths: Vec<PathBuf> = self
             .search
             .hits
             .iter()
             .map(|h| &h.path)
-            .filter(|p| dirty.contains(*p))
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+            .filter(|p| dirty.contains(*p) && skipped_seen.insert((*p).clone()))
+            .cloned()
+            .collect();
+        let skipped = skipped_paths.len();
         if occurrences == 0 && skipped == 0 {
             self.status = String::from("Replace All: nothing to replace");
             return;
         }
         self.pending_replace_all = Some((occurrences, files, skipped));
+        self.pending_replace_all_skipped = skipped_paths;
     }
 
     /// Every path open with unsaved edits, across the active group and all
@@ -472,28 +502,50 @@ impl App {
     /// tab into conflict divergence, so those are skipped and named.
     pub(super) fn confirm_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
+        self.pending_replace_all_skipped.clear();
         let dirty = self.dirty_open_paths();
-        let (n, skipped, failed) = self.search.replace_all_skipping(&dirty);
-        let list = |paths: &[PathBuf]| {
-            let names: Vec<String> = paths.iter().take(2).map(|p| self.status_path(p)).collect();
-            let more = paths.len().saturating_sub(names.len());
-            if more > 0 {
-                format!("{} and {more} more", names.join(", "))
-            } else {
-                names.join(", ")
+        let report = self.search.replace_all_skipping(&dirty);
+        // Reload open clean tabs that Replace All just rewrote as an in-app
+        // change and refresh the watcher baseline so the delayed FS event does
+        // not overwrite the Replace All summary with "Reloaded ... (external
+        // change)" (#1052).
+        if !report.rewritten.is_empty() {
+            let rewritten_set: std::collections::HashSet<&Path> =
+                report.rewritten.iter().map(PathBuf::as_path).collect();
+            let guest = self.is_collab_guest();
+            let root = self.tree.root.clone();
+            let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
+            let mut reloaded = self
+                .editor
+                .reload_paths_after_internal_write(&rewritten_set, &skip);
+            for group in self.editor_layout.inactive_groups_mut() {
+                reloaded.extend(group.reload_paths_after_internal_write(&rewritten_set, &skip));
             }
-        };
-        let mut status = format!("Replace All: replaced {n} occurrence(s)");
-        if !skipped.is_empty() {
+            if !reloaded.is_empty() {
+                if let Some(active) = self.editor.path.as_ref()
+                    && reloaded.contains(active)
+                    && let Some(lens) = self.editor.coverage.as_mut()
+                {
+                    lens.stale = true;
+                }
+                self.refresh_git_status_debounced();
+                // Rebaseline only the files Replace All actually reloaded so an
+                // unrelated open tab's pending external change is never hidden
+                // on polling fallback (#1052).
+                self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
+            }
+        }
+        let mut status = format!("Replace All: replaced {} occurrence(s)", report.replaced);
+        if !report.skipped.is_empty() {
             status.push_str(&format!(
                 "; skipped {} (unsaved changes — save first)",
-                list(&skipped)
+                self.format_replace_all_paths(&report.skipped)
             ));
         }
-        if !failed.is_empty() {
+        if !report.failed.is_empty() {
             status.push_str(&format!(
                 "; could not rewrite {} (not UTF-8, or unwritable)",
-                list(&failed)
+                self.format_replace_all_paths(&report.failed)
             ));
         }
         self.status = status;
@@ -502,6 +554,7 @@ impl App {
 
     pub(super) fn cancel_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
+        self.pending_replace_all_skipped.clear();
         self.status = String::from("Replace All cancelled");
     }
 
@@ -755,6 +808,7 @@ impl App {
     }
 
     pub(super) fn open_file_finder(&mut self) {
+        self.dismiss_context_menu();
         if self.file_finder.is_some() {
             return;
         }
@@ -905,9 +959,24 @@ impl App {
                 Some(hint) => {
                     let row = hint.line.saturating_sub(1);
                     let col = hint.col.map_or(0, |c| c.saturating_sub(1));
-                    self.open_at(&path, row, col)
+                    if self.quick_open_preview {
+                        self.open_at(&path, row, col)
+                    } else {
+                        self.hover.popup = None;
+                        self.hover.diagnostic = None;
+                        self.editor.open_pinned(&path).map(|()| {
+                            self.sync_open_file_poll_mtime();
+                            self.place_caret_at(row, col);
+                        })
+                    }
                 }
-                None => self.editor.open_preview(&path),
+                None => {
+                    if self.quick_open_preview {
+                        self.editor.open_preview(&path)
+                    } else {
+                        self.editor.open_pinned(&path)
+                    }
+                }
             };
             match opened {
                 Ok(()) => {

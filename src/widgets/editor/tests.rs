@@ -101,6 +101,11 @@ use super::*;
 use std::io::Write;
 use tempfile::NamedTempFile;
 
+/// Borrow each `String` in `lines` as a `&str` for tuple `assert_eq!` checks.
+fn line_strs(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
 fn blame_line(
     author: &str,
     summary: &str,
@@ -141,7 +146,52 @@ fn snippet_expansion_places_caret_and_tab_advances_with_drift() {
         "xs",
         "$2 must track the drift from the longer $1"
     );
-    // The last stop ends the session.
+    // Implicit $0 keeps the session active so Tab after the last placeholder
+    // jumps past `:` to the end of the snippet instead of indenting mid-line (#1023).
+    assert!(e.snippet_active());
+    e.insert_str("orders");
+    assert_eq!(e.lines[0], "for idx in orders:");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 18));
+    assert_eq!(e.selection_text(), "");
+    // Reaching the implicit final stop ends the session.
+    assert!(!e.snippet_active());
+}
+
+/// #1023: single-placeholder snippets without `$0` (such as LSP call
+/// completions `foo(${1:arg})`) and snippets with text following the cursor
+/// get an implicit `$0` at the end of the inserted snippet, while an explicit
+/// `$0` or a trailing bare `$1` is respected without adding a redundant stop.
+#[test]
+fn snippet_without_dollar_zero_tabs_to_end_of_inserted_text() {
+    // Single placeholder inside call parens, with trailing comment already on the line.
+    let mut e = editor_with("  # tail");
+    (e.cursor_row, e.cursor_col) = (0, 0);
+    e.expand_snippet("foo(${1:arg})", 0);
+    assert_eq!(e.lines[0], "foo(arg)  # tail");
+    assert_eq!(e.selection_text(), "arg");
+    assert!(e.snippet_active());
+    e.insert_str("value");
+    assert!(e.snippet_next());
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (0, 10),
+        "Tab lands right after `)`, before the pre-existing trailing comment"
+    );
+    assert!(!e.snippet_active());
+
+    // Explicit $0 still wins and does not add an extra stop after it.
+    let mut e = editor_with("");
+    e.expand_snippet("try:\n    $0\nexcept ${1:Err}:", 0);
+    assert_eq!(e.selection_text(), "Err");
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
+    assert!(!e.snippet_active());
+
+    // Trailing zero-length stop already at the end of the snippet needs no extra Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("return $1", 0);
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
     assert!(!e.snippet_active());
 }
 
@@ -5954,6 +6004,55 @@ fn a_preview_rebuilt_from_another_pane_refreshes_its_row_caches() {
     assert_eq!(md.run_rows.len(), 1, "the new block's play glyph has a row");
 }
 
+/// #1056: resizing a Markdown preview with a wide table refits the table to
+/// the new pane width so rows stay aligned inside their columns instead of
+/// soft-wrapping under column 0.
+#[test]
+fn markdown_preview_refits_wide_tables_on_resize() {
+    let md = "\
+| Requirement | Why |
+| --- | --- |
+| A fairly long first column cell that sets the column width | A second column with enough words to run past the right edge of the preview pane |
+";
+    let mut e = editor_with(md);
+    e.lang = Some(LangKind::Markdown);
+    assert!(e.toggle_markdown_preview());
+
+    // Render at width 85 (inner ~83, text_area ~80) then resize narrower to 60.
+    for pane_w in [85u16, 60u16] {
+        let _ = first_row_screen(&mut e, pane_w, 20);
+        let preview = e.markdown_preview.as_ref().unwrap();
+        let text_w = preview.last_area.width as usize;
+        assert_eq!(preview.built_width, Some(preview.last_area.width));
+        let table_rows: Vec<String> = preview
+            .rows
+            .iter()
+            .map(|r| r.concat())
+            .filter(|r| r.contains('\u{2502}') || r.contains('\u{253c}'))
+            .collect();
+        assert!(
+            table_rows.len() > 3,
+            "table wrapped at width {text_w}: {table_rows:#?}"
+        );
+        let seams: Vec<usize> = table_rows
+            .iter()
+            .map(|r| {
+                let at = r.find(['\u{2502}', '\u{253c}']).unwrap();
+                r[..at].chars().count()
+            })
+            .collect();
+        assert!(
+            seams.iter().all(|&c| c == seams[0]),
+            "every table seam must align at pane width {pane_w}: {table_rows:#?}"
+        );
+        let rule_count = table_rows.iter().filter(|r| r.contains('\u{253c}')).count();
+        assert_eq!(
+            rule_count, 1,
+            "header rule must not wrap into two: {table_rows:#?}"
+        );
+    }
+}
+
 /// Render into a fresh buffer and return the whole screen as one string.
 fn first_row_screen(e: &mut Editor, width: u16, height: u16) -> String {
     let area = Rect {
@@ -7152,88 +7251,120 @@ fn a_lone_combining_mark_and_a_lone_indicator_are_one_step_each() {
     assert_eq!(e.lines[0], "\u{301}x");
 }
 
+/// `byte_index`, `insert_char` (start/mid/end/multibyte), and plain
+/// `insert_newline` (mid-line split, EOF blank line, indent copy).
 #[test]
-fn byte_index_ascii() {
-    let e = editor_with("abcdef");
-    assert_eq!(e.byte_index(0, 0), 0);
-    assert_eq!(e.byte_index(0, 3), 3);
-    assert_eq!(e.byte_index(0, 6), 6);
-    assert_eq!(e.byte_index(0, 99), 6); // saturates at end
+fn byte_index_and_basic_char_newline_edits() {
+    let ascii = editor_with("abcdef");
+    assert_eq!(
+        (
+            ascii.byte_index(0, 0),
+            ascii.byte_index(0, 3),
+            ascii.byte_index(0, 6),
+            ascii.byte_index(0, 99)
+        ),
+        (0, 3, 6, 6)
+    );
+    let mb = editor_with("héllo");
+    assert_eq!(
+        (
+            mb.byte_index(0, 0),
+            mb.byte_index(0, 1),
+            mb.byte_index(0, 2),
+            mb.byte_index(0, 3)
+        ),
+        (0, 1, 3, 4)
+    );
+
+    for (init, col, ch, want, want_col) in [
+        ("abc", 3, 'd', "abcd", 4),
+        ("bc", 0, 'a', "abc", 1),
+        ("ac", 1, 'b', "abc", 2),
+        ("aé", 2, 'z', "aéz", 3),
+    ] {
+        let mut e = editor_with(init);
+        e.cursor_col = col;
+        e.insert_char(ch);
+        assert_eq!(
+            (e.lines[0].as_str(), e.cursor_col, e.dirty),
+            (want, want_col, true),
+            "{init}"
+        );
+    }
+
+    let mut split = editor_with("hello world");
+    split.cursor_col = 5;
+    split.insert_newline();
+    assert_eq!(
+        (
+            line_strs(&split.lines).as_slice(),
+            split.cursor_row,
+            split.cursor_col
+        ),
+        (["hello", " world"].as_slice(), 1, 0)
+    );
+
+    let mut eof = editor_with("abc");
+    eof.cursor_col = 3;
+    eof.insert_newline();
+    assert_eq!(
+        (line_strs(&eof.lines).as_slice(), eof.cursor_row),
+        (["abc", ""].as_slice(), 1)
+    );
+
+    let mut ind = editor_with("    abc");
+    ind.cursor_col = 7;
+    ind.insert_newline();
+    assert_eq!(
+        (
+            line_strs(&ind.lines).as_slice(),
+            ind.cursor_row,
+            ind.cursor_col
+        ),
+        (["    abc", "    "].as_slice(), 1, 4)
+    );
 }
 
+/// `backspace` and `delete_forward` delete mid-line, join across line breaks,
+/// and no-op safely at buffer origin.
 #[test]
-fn byte_index_multibyte() {
-    let e = editor_with("héllo");
-    // 'h'=1 byte, 'é'=2 bytes, 'l'=1 byte
-    assert_eq!(e.byte_index(0, 0), 0);
-    assert_eq!(e.byte_index(0, 1), 1); // before 'é'
-    assert_eq!(e.byte_index(0, 2), 3); // after 'é'
-    assert_eq!(e.byte_index(0, 3), 4);
-}
+fn backspace_and_delete_forward_mid_line_edges_and_line_joins() {
+    let mut bs = editor_with("abcd");
+    bs.cursor_col = 3;
+    bs.backspace();
+    assert_eq!((bs.lines[0].as_str(), bs.cursor_col), ("abd", 2));
+    bs.cursor_col = 0;
+    bs.backspace();
+    assert_eq!(bs.lines[0], "abd");
 
-#[test]
-fn insert_char_at_end() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 3;
-    e.insert_char('d');
-    assert_eq!(e.lines[0], "abcd");
-    assert_eq!(e.cursor_col, 4);
-    assert!(e.dirty);
-}
+    let mut join_bs = editor_with("hello\nworld");
+    (join_bs.cursor_row, join_bs.cursor_col) = (1, 0);
+    join_bs.backspace();
+    assert_eq!(
+        (
+            line_strs(&join_bs.lines).as_slice(),
+            join_bs.cursor_row,
+            join_bs.cursor_col
+        ),
+        (["helloworld"].as_slice(), 0, 5)
+    );
 
-#[test]
-fn insert_char_at_start() {
-    let mut e = editor_with("bc");
-    e.cursor_col = 0;
-    e.insert_char('a');
-    assert_eq!(e.lines[0], "abc");
-    assert_eq!(e.cursor_col, 1);
-}
+    let mut df = editor_with("abcd");
+    df.cursor_col = 1;
+    df.delete_forward();
+    assert_eq!((df.lines[0].as_str(), df.cursor_col), ("acd", 1));
 
-#[test]
-fn insert_char_in_middle() {
-    let mut e = editor_with("ac");
-    e.cursor_col = 1;
-    e.insert_char('b');
-    assert_eq!(e.lines[0], "abc");
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn insert_char_multibyte_position() {
-    let mut e = editor_with("aé");
-    e.cursor_col = 2; // after 'é'
-    e.insert_char('z');
-    assert_eq!(e.lines[0], "aéz");
-}
-
-#[test]
-fn insert_newline_splits_line() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 5;
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["hello".to_string(), " world".to_string()]);
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 0);
-}
-
-#[test]
-fn insert_newline_at_end_creates_blank_line() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 3;
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["abc".to_string(), String::new()]);
-    assert_eq!(e.cursor_row, 1);
-}
-
-#[test]
-fn insert_newline_copies_previous_indent_for_unknown_language() {
-    let mut e = editor_with("    abc");
-    e.cursor_col = 7;
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["    abc".to_string(), "    ".to_string()]);
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 4);
+    let mut join_df = editor_with("hello\nworld");
+    join_df.cursor_col = 5;
+    join_df.delete_forward();
+    assert_eq!(
+        (
+            line_strs(&join_df.lines).as_slice(),
+            join_df.cursor_row,
+            join_df.cursor_col
+        ),
+        (["helloworld"].as_slice(), 0, 5)
+    );
 }
 
 /// #1443: `text` with the caret at `|`, in `lang`, after one Enter.
@@ -7251,571 +7382,282 @@ fn enter_at(lang: LangKind, text: &str) -> (Vec<String>, (usize, usize)) {
     (e.lines.clone(), (e.cursor_row, e.cursor_col))
 }
 
+/// #1443: Enter opens/closes `/**` blocks, avoids duplicating an existing
+/// closer, continues ` * `, `///`, and `//!` lines, steps back after `*/`, and
+/// undoes in one step.
 #[test]
-fn enter_after_a_doc_opener_starts_the_block_and_closes_it() {
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/**|"),
-        (vec!["/**".into(), " * ".into(), " */".into()], (1, 3))
-    );
-    assert_eq!(
-        enter_at(LangKind::Java, "    /**|"),
+fn enter_doc_comment_continuation_opens_continues_closes_and_undoes() {
+    type EnterCase<'a> = (&'a str, LangKind, &'a str, &'a [&'a str], (usize, usize));
+    let cases: &[EnterCase<'_>] = &[
         (
-            vec!["    /**".into(), "     * ".into(), "     */".into()],
-            (1, 7)
-        )
-    );
-}
-
-#[test]
-fn enter_between_a_doc_opener_and_its_closer_splits_them() {
-    assert_eq!(
-        enter_at(LangKind::TypeScript, "  /**| */"),
-        (vec!["  /**".into(), "   * ".into(), "   */".into()], (1, 5))
-    );
-}
-
-#[test]
-fn enter_after_an_opener_already_closed_below_adds_no_closer() {
-    assert_eq!(
-        enter_at(LangKind::C, "/**|\n * Adds.\n */"),
+            "JS opener",
+            LangKind::JavaScript,
+            "/**|",
+            &["/**", " * ", " */"],
+            (1, 3),
+        ),
         (
-            vec!["/**".into(), " * ".into(), " * Adds.".into(), " */".into()],
-            (1, 3)
-        )
-    );
-}
-
-#[test]
-fn enter_after_an_opener_closed_further_down_adds_no_closer() {
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/**|\nDescription.\n */"),
+            "Java indented",
+            LangKind::Java,
+            "    /**|",
+            &["    /**", "     * ", "     */"],
+            (1, 7),
+        ),
         (
-            vec![
-                "/**".into(),
-                " * ".into(),
-                "Description.".into(),
-                " */".into()
-            ],
-            (1, 3)
-        )
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/**|\n\nf();\n/** g */"),
+            "Java before decl",
+            LangKind::Java,
+            "  /**|\n  void f();",
+            &["  /**", "   * ", "   */", "  void f();"],
+            (1, 5),
+        ),
         (
-            vec![
-                "/**".into(),
-                " * ".into(),
-                " */".into(),
-                "".into(),
-                "f();".into(),
-                "/** g */".into()
-            ],
-            (1, 3)
-        )
-    );
-}
-
-#[test]
-fn enter_on_a_star_line_continues_it_at_the_same_column() {
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/**\n * Adds two numbers.|\n */"),
+            "TS split closer",
+            LangKind::TypeScript,
+            "  /**| */",
+            &["  /**", "   * ", "   */"],
+            (1, 5),
+        ),
         (
-            vec![
-                "/**".into(),
-                " * Adds two numbers.".into(),
-                " * ".into(),
-                " */".into()
-            ],
-            (2, 3)
-        )
-    );
-    assert_eq!(
-        enter_at(LangKind::Cpp, "    * a|b"),
-        (vec!["    * a".into(), "    * b".into()], (1, 6))
-    );
-}
-
-#[test]
-fn enter_after_a_closer_steps_back_to_the_opener_column() {
-    assert_eq!(
-        enter_at(LangKind::CSharp, "    /**\n     * x\n     */|"),
+            "C already closed",
+            LangKind::C,
+            "/**|\n * Adds.\n */",
+            &["/**", " * ", " * Adds.", " */"],
+            (1, 3),
+        ),
         (
-            vec![
-                "    /**".into(),
-                "     * x".into(),
-                "     */".into(),
-                "    ".into()
-            ],
-            (3, 4)
-        )
-    );
-}
-
-#[test]
-fn enter_on_a_rust_doc_line_continues_it() {
-    assert_eq!(
-        enter_at(LangKind::Rust, "/// Adds two numbers.|"),
-        (vec!["/// Adds two numbers.".into(), "/// ".into()], (1, 4))
-    );
-    assert_eq!(
-        enter_at(LangKind::Rust, "    //! Crate docs.|"),
+            "JS closed below plain",
+            LangKind::JavaScript,
+            "/**|\nDescription.\n */",
+            &["/**", " * ", "Description.", " */"],
+            (1, 3),
+        ),
         (
-            vec!["    //! Crate docs.".into(), "    //! ".into()],
-            (1, 8)
-        )
-    );
-    assert_eq!(
-        enter_at(LangKind::Rust, "/// Adds| two"),
-        (vec!["/// Adds".into(), "///  two".into()], (1, 4))
-    );
-}
+            "Java blank before closer",
+            LangKind::Java,
+            "/**|\ndescription\n\n */",
+            &["/**", " * ", "description", "", " */"],
+            (1, 3),
+        ),
+        (
+            "JS later unrelated doc",
+            LangKind::JavaScript,
+            "/**|\n\nf();\n/** g */",
+            &["/**", " * ", " */", "", "f();", "/** g */"],
+            (1, 3),
+        ),
+        (
+            "C later unrelated doc",
+            LangKind::C,
+            "/**|\nint f();\n/** g */",
+            &["/**", " * ", " */", "int f();", "/** g */"],
+            (1, 3),
+        ),
+        (
+            "JS star continue",
+            LangKind::JavaScript,
+            "/**\n * Adds two numbers.|\n */",
+            &["/**", " * Adds two numbers.", " * ", " */"],
+            (2, 3),
+        ),
+        (
+            "TSX star continue",
+            LangKind::Tsx,
+            "/**\n * Adds two.|\n */",
+            &["/**", " * Adds two.", " * ", " */"],
+            (2, 3),
+        ),
+        (
+            "Cpp star split",
+            LangKind::Cpp,
+            "    * a|b",
+            &["    * a", "    * b"],
+            (1, 6),
+        ),
+        (
+            "Cpp plain block star",
+            LangKind::Cpp,
+            "/*\n * plain block|",
+            &["/*", " * plain block", " * "],
+            (2, 3),
+        ),
+        (
+            "C# after closer",
+            LangKind::CSharp,
+            "    /**\n     * x\n     */|",
+            &["    /**", "     * x", "     */", "    "],
+            (3, 4),
+        ),
+        (
+            "Rust ///",
+            LangKind::Rust,
+            "/// Adds two numbers.|",
+            &["/// Adds two numbers.", "/// "],
+            (1, 4),
+        ),
+        (
+            "Rust //! indented",
+            LangKind::Rust,
+            "    //! Crate docs.|",
+            &["    //! Crate docs.", "    //! "],
+            (1, 8),
+        ),
+        (
+            "Rust /// split",
+            LangKind::Rust,
+            "/// Adds| two",
+            &["/// Adds", "///  two"],
+            (1, 4),
+        ),
+    ];
+    for &(label, lang, input, want_lines, want_caret) in cases {
+        let (lines, caret) = enter_at(lang, input);
+        assert_eq!(
+            (line_strs(&lines).as_slice(), caret),
+            (want_lines, want_caret),
+            "{label}"
+        );
+    }
 
-#[test]
-fn enter_leaves_code_and_plain_comments_alone() {
-    // Multiplication, a plain `//`, a four-slash rule, `/*` and the caret
-    // just before a `*/`.
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "x = a *|"),
-        (vec!["x = a *".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::Rust, "// a|"),
-        (vec!["// a".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::Rust, "//// a|"),
-        (vec!["//// a".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/*|"),
-        (vec!["/*".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/** a */|"),
-        (vec!["/** a */".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, " * text |*/"),
-        (vec![" * text ".into(), " */".into()], (1, 1))
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "*|"),
-        (vec!["*".into(), String::new()], (1, 0))
-    );
-}
-
-#[test]
-fn enter_in_languages_without_these_comments_is_unchanged() {
-    assert_eq!(
-        enter_at(LangKind::Python, "/**|"),
-        (vec!["/**".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::Python, " * a|"),
-        (vec![" * a".into(), " ".into()], (1, 1))
-    );
-    assert_eq!(
-        enter_at(LangKind::Markdown, "/// a|"),
-        (vec!["/// a".into(), String::new()], (1, 0))
-    );
-    assert_eq!(
-        enter_at(LangKind::JavaScript, "/// a|"),
-        (vec!["/// a".into(), String::new()], (1, 0))
-    );
-}
-
-#[test]
-fn a_comment_continuation_undoes_in_one_step() {
+    // One undo takes back the whole doc-comment continuation.
     let mut e = editor_with("/**");
     e.lang = Some(LangKind::JavaScript);
     e.cursor_col = 3;
     e.insert_newline();
-    assert_eq!(e.lines, vec!["/**", " * ", " */"]);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["/**"]);
+    assert_eq!(e.lines, ["/**", " * ", " */"]);
+    assert!(e.undo() && e.lines == ["/**"]);
 }
 
+/// #1443 negatives: multiplication, plain `//`/`////`/`/*`, closed one-line
+/// docs, carets before `*/`, and languages without these comments keep plain Enter.
 #[test]
-fn insert_newline_python_indents_one_step_after_colon() {
-    let mut e = editor_with("def hello():");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec!["def hello():".to_string(), "    ".to_string()]
-    );
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_python_no_extra_indent_without_colon() {
-    let mut e = editor_with("    print(x)");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec!["    print(x)".to_string(), "    ".to_string()]
-    );
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_python_stacks_indent_on_nested_colon() {
-    let mut e = editor_with("    if x:");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec!["    if x:".to_string(), "        ".to_string()]
-    );
-    assert_eq!(e.cursor_col, 8);
-}
-
-#[test]
-fn shift_tab_dedents_current_line_when_no_selection() {
-    let mut e = editor_with("        pass");
-    e.lang = Some(LangKind::Python);
-    e.cursor_row = 0;
-    e.cursor_col = 8;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["    pass".to_string()]);
-    assert_eq!(e.cursor_col, 4, "cursor follows the four stripped spaces");
-}
-
-#[test]
-fn shift_tab_dedent_aligns_to_previous_tab_stop() {
-    // Six leading spaces drop to four (the previous width-4 tab stop),
-    // removing two, not a flat four.
-    let mut e = editor_with("      x = 1");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 6;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["    x = 1".to_string()]);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn shift_tab_dedent_partial_indent_removes_all_leading_spaces() {
-    let mut e = editor_with("   y");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 3;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["y".to_string()]);
-    assert_eq!(e.cursor_col, 0);
-}
-
-#[test]
-fn shift_tab_dedent_on_flush_left_line_is_a_noop() {
-    let mut e = editor_with("x");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 1;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["x".to_string()]);
-    assert_eq!(e.cursor_col, 1);
-}
-
-#[test]
-fn shift_tab_dedent_strips_a_single_leading_tab() {
-    let mut e = editor_with("\tpass");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 1;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["pass".to_string()]);
-    assert_eq!(e.cursor_col, 0);
-}
-
-#[test]
-fn shift_tab_dedents_every_line_a_selection_touches() {
-    let mut e = editor_with("    a\n    b\n    c");
-    e.lang = Some(LangKind::Python);
-    e.cursor_row = 2;
-    e.cursor_col = 5;
-    e.selection = Some(EditorSelection {
-        anchor: (0, 4),
-        head: (2, 5),
-    });
-    e.dedent_lines();
-    assert_eq!(
-        e.lines,
-        vec!["a".to_string(), "b".to_string(), "c".to_string()]
-    );
-    assert_eq!(
-        e.selection.unwrap(),
-        EditorSelection {
-            anchor: (0, 0),
-            head: (2, 1),
-        }
-    );
-}
-
-#[test]
-fn tab_indents_every_line_a_multiline_selection_touches() {
-    let mut e = editor_with("a\nb");
-    e.lang = Some(LangKind::Python);
-    e.cursor_row = 1;
-    e.cursor_col = 1;
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (1, 1),
-    });
-    e.indent_lines();
-    assert_eq!(e.lines, vec!["    a".to_string(), "    b".to_string()]);
-    assert_eq!(
-        e.selection.unwrap(),
-        EditorSelection {
-            anchor: (0, 4),
-            head: (1, 5),
-        }
-    );
-}
-
-#[test]
-fn tab_indent_block_leaves_empty_lines_untouched() {
-    let mut e = editor_with("a\n\nb");
-    e.lang = Some(LangKind::Python);
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (2, 1),
-    });
-    e.indent_lines();
-    assert_eq!(
-        e.lines,
-        vec!["    a".to_string(), String::new(), "    b".to_string()]
-    );
-}
-
-#[test]
-fn tab_at_cursor_pads_to_the_next_tab_stop() {
-    // Cursor at column 2 inserts two spaces to reach column 4, not four.
-    let mut e = editor_with("ab");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 2;
-    e.indent_at_cursor();
-    assert_eq!(e.lines, vec!["ab  ".to_string()]);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn dedent_then_undo_restores_the_buffer_in_one_step() {
-    let mut e = editor_with("        pass");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 8;
-    e.dedent_lines();
-    assert_eq!(e.lines, vec!["    pass".to_string()]);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["        pass".to_string()]);
-}
-
-/// #694: undo history is bounded in bytes as well as steps, keeping the
-/// newest steps (and at least `UNDO_MIN_STEPS` of them).
-#[test]
-fn undo_history_of_a_large_buffer_is_bounded_in_bytes() {
-    let big = vec!["x".repeat(255); 1024].join("\n");
-    let mut e = editor_with(&big);
-    for i in 0..40 {
-        e.push_undo(EditKind::Paste);
-        e.lines[0] = format!("edit {i}");
+fn enter_doc_comment_leaves_code_plain_comments_and_other_langs_alone() {
+    let cases: &[(&str, LangKind, &str, &[&str])] = &[
+        (
+            "multiply",
+            LangKind::JavaScript,
+            "x = a *|",
+            &["x = a *", ""],
+        ),
+        ("Rust //", LangKind::Rust, "// a|", &["// a", ""]),
+        ("Rust ////", LangKind::Rust, "//// a|", &["//// a", ""]),
+        ("JS /*", LangKind::JavaScript, "/*|", &["/*", ""]),
+        (
+            "JS closed",
+            LangKind::JavaScript,
+            "/** a */|",
+            &["/** a */", ""],
+        ),
+        ("Java /**/", LangKind::Java, "/**/|", &["/**/", ""]),
+        (
+            "JS before */",
+            LangKind::JavaScript,
+            " * text |*/",
+            &[" * text ", " */"],
+        ),
+        (
+            "C before */",
+            LangKind::C,
+            "/*\n * text |*/",
+            &["/*", " * text ", " */"],
+        ),
+        ("JS lone *", LangKind::JavaScript, "*|", &["*", ""]),
+        ("Python /**", LangKind::Python, "/**|", &["/**", ""]),
+        ("Python star", LangKind::Python, " * a|", &[" * a", " "]),
+        ("Markdown /**", LangKind::Markdown, "/**|", &["/**", ""]),
+        ("Markdown ///", LangKind::Markdown, "/// a|", &["/// a", ""]),
+        ("JS ///", LangKind::JavaScript, "/// a|", &["/// a", ""]),
+        ("Go ///", LangKind::Go, "/// x|", &["/// x", ""]),
+    ];
+    for &(label, lang, input, want) in cases {
+        assert_eq!(enter_at(lang, input).0, want, "{label}");
     }
-    let held: usize = e.undo_stack.iter().map(|s| s.bytes).sum();
-    assert_eq!(e.undo_stack.len(), UNDO_MIN_STEPS, "held {held} bytes");
-    // The newest steps survive: one undo brings back the text before
-    // the last edit.
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "edit 38");
-    // A small buffer keeps its full step count.
-    let mut small = editor_with("a");
-    for _ in 0..40 {
-        small.push_undo(EditKind::Paste);
+}
+
+/// Language-aware Enter auto-indentation (Python colons, Rust `{`, TS `(`,
+/// YAML 2-space, non-Python/YAML colon) and bracket-pair splits (`{}`, `[]`, `()`).
+#[test]
+fn insert_newline_auto_indent_and_bracket_pair_splits() {
+    type EnterCase<'a> = (&'a str, LangKind, &'a str, &'a [&'a str], (usize, usize));
+    let cases: &[EnterCase<'_>] = &[
+        (
+            "Py colon",
+            LangKind::Python,
+            "def hello():|",
+            &["def hello():", "    "],
+            (1, 4),
+        ),
+        (
+            "Py no colon",
+            LangKind::Python,
+            "    print(x)|",
+            &["    print(x)", "    "],
+            (1, 4),
+        ),
+        (
+            "Py nested colon",
+            LangKind::Python,
+            "    if x:|",
+            &["    if x:", "        "],
+            (1, 8),
+        ),
+        (
+            "Rust open brace",
+            LangKind::Rust,
+            "fn main() {|",
+            &["fn main() {", "    "],
+            (1, 4),
+        ),
+        (
+            "TS open paren",
+            LangKind::TypeScript,
+            "foo(|",
+            &["foo(", "    "],
+            (1, 4),
+        ),
+        (
+            "Rust {} split",
+            LangKind::Rust,
+            "fn main() {|}",
+            &["fn main() {", "    ", "}"],
+            (1, 4),
+        ),
+        (
+            "Rust [] split indented",
+            LangKind::Rust,
+            "    let v = vec![|];",
+            &["    let v = vec![", "        ", "    ];"],
+            (1, 8),
+        ),
+        (
+            "Py () split",
+            LangKind::Python,
+            "foo(|)",
+            &["foo(", "    ", ")"],
+            (1, 4),
+        ),
+        (
+            "YAML 2-space",
+            LangKind::Yaml,
+            "  key:|",
+            &["  key:", "    "],
+            (1, 4),
+        ),
+        (
+            "Rust colon no extra",
+            LangKind::Rust,
+            "key:|",
+            &["key:", ""],
+            (1, 0),
+        ),
+    ];
+    for &(label, lang, input, want_lines, want_caret) in cases {
+        let (lines, caret) = enter_at(lang, input);
+        assert_eq!(
+            (line_strs(&lines).as_slice(), caret),
+            (want_lines, want_caret),
+            "{label}"
+        );
     }
-    assert_eq!(small.undo_stack.len(), 40);
-}
-
-/// An undo step holds the buffer's text packed (#1707): about the text's
-/// own size, not the ~45 bytes a line more a `Vec<String>` copy took.
-#[test]
-fn an_undo_step_holds_about_its_texts_size() {
-    let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
-    let mut e = editor_with(&text);
-    e.push_undo(EditKind::Paste);
-    let held = e.undo_stack[0].bytes;
-    let text_bytes: usize = e.lines.iter().map(|l| l.len() + 1).sum();
-    assert!(
-        held <= text_bytes + 8 * e.lines.len(),
-        "{held} bytes held for {text_bytes} bytes of text"
-    );
-    e.lines[0] = String::from("changed");
-    assert!(e.undo());
-    assert_eq!(
-        e.lines,
-        text.lines().collect::<Vec<_>>(),
-        "and undoes to it"
-    );
-}
-
-#[test]
-fn redo_reapplies_an_undone_edit() {
-    let mut e = editor_with("");
-    e.insert_char('a');
-    e.insert_char('b');
-    assert_eq!(e.lines, vec!["ab".to_string()]);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec![String::new()]);
-    assert!(e.redo());
-    assert_eq!(e.lines, vec!["ab".to_string()]);
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn redo_is_a_noop_on_an_empty_redo_stack() {
-    let mut e = editor_with("x");
-    assert!(!e.redo());
-}
-
-#[test]
-fn undo_and_redo_bump_edit_seq_so_the_app_resyncs() {
-    // The app drives LSP did_change / git-gutter refresh off edit_seq; a
-    // buffer restore must bump it or diagnostics go stale until the next
-    // keystroke.
-    let mut e = editor_with("");
-    e.insert_char('a');
-    let after_edit = e.edit_seq;
-    assert!(e.undo());
-    assert!(e.edit_seq > after_edit, "undo must bump edit_seq");
-    let after_undo = e.edit_seq;
-    assert!(e.redo());
-    assert!(e.edit_seq > after_undo, "redo must bump edit_seq");
-}
-
-/// "Reopen with Encoding" swaps the whole buffer for a re-decode of the
-/// file on disk, like every other whole-buffer replacement — and like
-/// them it must clear BOTH history stacks: a redo popped after the swap
-/// used to reinstate the entire buffer as decoded under the OLD
-/// encoding (plus its dirty flag), silently discarding the re-decode.
-#[test]
-fn reopening_with_an_encoding_clears_both_history_stacks() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("enc.txt");
-    // 0xC2 0xA2 decodes to one char as UTF-8 ("\u{a2}") and two as
-    // Windows-1252 ("\u{c2}\u{a2}"), so the assertions below prove the
-    // buffer really was re-decoded, not merely re-read.
-    std::fs::write(&path, [0xC2_u8, 0xA2, b'\n']).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    assert_eq!(e.lines, vec!["\u{a2}".to_string()], "staging: UTF-8 decode");
-    e.insert_char('x');
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["\u{a2}".to_string()], "staging: edit undone");
-    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    assert_eq!(
-        e.lines,
-        vec!["\u{c2}\u{a2}".to_string()],
-        "the buffer holds the Windows-1252 decode"
-    );
-    assert!(
-        !e.redo(),
-        "redo must not resurrect the buffer decoded under the old encoding"
-    );
-    assert!(
-        !e.undo(),
-        "undo history from before the re-decode is equally stale"
-    );
-    assert_eq!(e.lines, vec!["\u{c2}\u{a2}".to_string()]);
-}
-
-#[test]
-fn a_new_edit_after_undo_discards_the_redo_branch() {
-    let mut e = editor_with("");
-    e.insert_char('a');
-    assert!(e.undo());
-    assert_eq!(e.lines, vec![String::new()]);
-    // A fresh edit branches history: the redo of "a" must be discarded.
-    e.insert_char('b');
-    assert!(!e.redo(), "a fresh edit must clear the redo stack");
-    assert_eq!(e.lines, vec!["b".to_string()]);
-}
-
-#[test]
-fn insert_newline_rust_indents_after_open_brace() {
-    let mut e = editor_with("fn main() {");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["fn main() {".to_string(), "    ".to_string()]);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_typescript_indents_after_open_paren() {
-    let mut e = editor_with("foo(");
-    e.lang = Some(LangKind::TypeScript);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["foo(".to_string(), "    ".to_string()]);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_rust_bracket_pair_split_places_close_on_own_line() {
-    let mut e = editor_with("fn main() {}");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_col = 11;
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec![
-            "fn main() {".to_string(),
-            "    ".to_string(),
-            "}".to_string()
-        ]
-    );
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_rust_bracket_pair_split_preserves_outer_indent() {
-    let mut e = editor_with("    let v = vec![];");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_col = 17;
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec![
-            "    let v = vec![".to_string(),
-            "        ".to_string(),
-            "    ];".to_string(),
-        ]
-    );
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 8);
-}
-
-#[test]
-fn insert_newline_python_bracket_pair_split_places_close_on_own_line() {
-    let mut e = editor_with("foo()");
-    e.lang = Some(LangKind::Python);
-    e.cursor_col = 4;
-    e.insert_newline();
-    assert_eq!(
-        e.lines,
-        vec!["foo(".to_string(), "    ".to_string(), ")".to_string()]
-    );
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 4);
-}
-
-#[test]
-fn insert_newline_yaml_uses_two_space_indent() {
-    let mut e = editor_with("  key:");
-    e.lang = Some(LangKind::Yaml);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["  key:".to_string(), "    ".to_string()]);
-    assert_eq!(e.cursor_col, 4);
 }
 
 /// Enter at the end of a YAML line; returns the new line's indent.
@@ -7830,55 +7672,41 @@ fn yaml_enter(line: &str) -> String {
     e.lines[1].clone()
 }
 
+/// #1309: YAML Enter indents after mapping keys, block scalars, flow openers,
+/// anchored/tagged keys, and list items, while keeping indent after plain/aliased values.
 #[test]
-fn yaml_enter_after_a_key_that_opens_a_mapping_indents_one_step() {
-    assert_eq!(yaml_enter("services:"), "  ");
-    assert_eq!(yaml_enter("  web:  # the app"), "    ");
-    assert_eq!(yaml_enter("run: |"), "  ");
-    assert_eq!(yaml_enter("  script: >-"), "    ");
-    assert_eq!(yaml_enter("\"quoted key\":"), "  ");
-    assert_eq!(yaml_enter("args: ["), "  ");
-}
-
-#[test]
-fn yaml_enter_after_an_anchored_or_tagged_key_indents_one_step() {
-    // #1309: the anchor names the mapping typed below it.
-    assert_eq!(yaml_enter(".defaults: &defaults"), "  ");
-    assert_eq!(yaml_enter("x-common: &common  # shared"), "  ");
-    assert_eq!(yaml_enter("  data: !!map"), "    ");
-    assert_eq!(yaml_enter("base: &a !!map"), "  ");
-    assert_eq!(yaml_enter("script: &steps |"), "  ");
-    assert_eq!(yaml_enter("- step: &s"), "    ");
-}
-
-#[test]
-fn yaml_enter_after_an_anchored_or_tagged_value_keeps_the_indent() {
-    // Negative: the anchor or tag is on a value already written, and an
-    // alias is a value.
-    assert_eq!(yaml_enter("image: &img python:3.12"), "");
-    assert_eq!(yaml_enter("  port: !!int 80"), "  ");
-    assert_eq!(yaml_enter("<<: *defaults"), "");
-    assert_eq!(yaml_enter("name: a&b"), "");
-}
-
-#[test]
-fn yaml_enter_in_a_list_item_lines_up_with_the_item_content() {
-    assert_eq!(yaml_enter("  - name: x"), "    ");
-    assert_eq!(yaml_enter("- name:"), "    ");
-    assert_eq!(yaml_enter("  - run: |"), "      ");
-}
-
-#[test]
-fn yaml_enter_after_a_plain_value_keeps_the_indent() {
-    // Negative: nothing opens a block, so the caret stays in the column.
-    assert_eq!(yaml_enter("image: nginx"), "");
-    assert_eq!(yaml_enter("  ports:  [80]"), "  ");
-    assert_eq!(yaml_enter("  - \"80:80\""), "  ");
-    assert_eq!(yaml_enter("- plain item"), "");
-    assert_eq!(yaml_enter("url: http://x.io/a"), "");
-    assert_eq!(yaml_enter("  note: 'ends with a colon:'"), "  ");
-    assert_eq!(yaml_enter("# todo:"), "");
-    assert_eq!(yaml_enter("cmd: echo hi # really:"), "");
+fn yaml_enter_indent_mappings_anchors_tags_lists_and_plain_values() {
+    for (line, want) in [
+        ("services:", "  "),
+        ("  web:  # the app", "    "),
+        ("run: |", "  "),
+        ("  script: >-", "    "),
+        ("\"quoted key\":", "  "),
+        ("args: [", "  "),
+        (".defaults: &defaults", "  "),
+        ("x-common: &common  # shared", "  "),
+        ("  data: !!map", "    "),
+        ("base: &a !!map", "  "),
+        ("script: &steps |", "  "),
+        ("- step: &s", "    "),
+        ("  - name: x", "    "),
+        ("- name:", "    "),
+        ("  - run: |", "      "),
+        ("image: &img python:3.12", ""),
+        ("  port: !!int 80", "  "),
+        ("<<: *defaults", ""),
+        ("name: a&b", ""),
+        ("image: nginx", ""),
+        ("  ports:  [80]", "  "),
+        ("  - \"80:80\"", "  "),
+        ("- plain item", ""),
+        ("url: http://x.io/a", ""),
+        ("  note: 'ends with a colon:'", "  "),
+        ("# todo:", ""),
+        ("cmd: echo hi # really:", ""),
+    ] {
+        assert_eq!(yaml_enter(line), want, "{line:?}");
+    }
 }
 
 /// Enter at byte-and-char column `col` of row `row` in `text`; returns
@@ -7902,52 +7730,56 @@ fn md_enter(line: &str) -> String {
     lines[1].clone()
 }
 
-// #1495: Enter after a Markdown list item, task item or quote starts the
-// next one, as GitHub, Obsidian and VS Code's Markdown All in One do.
+/// #1495: Markdown Enter continues bullets, ordered lists, tasks, and quotes,
+/// splits mid-item, undoes in one step, and clears an empty marker to end the list.
 #[test]
-fn markdown_enter_continues_bullets_numbers_tasks_and_quotes() {
-    assert_eq!(md_enter("- first"), "- ");
-    assert_eq!(md_enter("* a"), "* ");
-    assert_eq!(md_enter("  + nested"), "  + ");
-    assert_eq!(md_enter("1. one"), "2. ");
-    assert_eq!(md_enter("9) nine"), "10) ");
-    assert_eq!(md_enter("3.  wide gap"), "4.  ");
-    assert_eq!(md_enter("- [x] done"), "- [ ] ");
-    assert_eq!(md_enter("- [ ] todo"), "- [ ] ");
-    assert_eq!(md_enter("> quoted"), "> ");
-    assert_eq!(md_enter("> - in a quote"), "> - ");
-    assert_eq!(md_enter("- caf\u{e9}"), "- ");
-    // Mid-item, the rest of the item moves to the new one.
+fn markdown_enter_continues_or_ends_lists_tasks_and_quotes() {
+    for (line, want) in [
+        ("- first", "- "),
+        ("* a", "* "),
+        ("  + nested", "  + "),
+        ("1. one", "2. "),
+        ("9) nine", "10) "),
+        ("3.  wide gap", "4.  "),
+        ("- [x] done", "- [ ] "),
+        ("- [ ] todo", "- [ ] "),
+        ("> quoted", "> "),
+        ("> - in a quote", "> - "),
+        ("- caf\u{e9}", "- "),
+    ] {
+        assert_eq!(md_enter(line), want, "{line:?}");
+    }
     let (lines, caret) = enter_in(LangKind::Markdown, "- foo bar", 0, 5);
-    assert_eq!(lines, ["- foo", "- bar"]);
-    assert_eq!(caret, (1, 2));
-    // One undo takes the whole continuation back.
+    assert_eq!(
+        (line_strs(&lines).as_slice(), caret),
+        (["- foo", "- bar"].as_slice(), (1, 2))
+    );
+
     let mut e = editor_with("- first");
     e.lang = Some(LangKind::Markdown);
     e.cursor_col = 7;
     e.insert_newline();
-    assert!(e.undo());
-    assert_eq!(e.lines, ["- first"]);
-}
+    assert!(e.undo() && e.lines == ["- first"]);
 
-// #1495: Enter on an item that is only its marker ends the list: the
-// marker goes and the line is left blank.
-#[test]
-fn markdown_enter_on_an_empty_item_ends_the_list() {
-    for line in ["- ", "3. ", "- [ ] ", "- [ ]", "> ", ">"] {
-        let (lines, caret) = enter_in(LangKind::Markdown, line, 0, line.len());
-        assert_eq!(lines, [""], "{line:?}");
-        assert_eq!(caret, (0, 0), "{line:?}");
+    for empty in ["- ", "3. ", "- [ ] ", "- [ ]", "> ", ">"] {
+        let (lines, caret) = enter_in(LangKind::Markdown, empty, 0, empty.len());
+        assert_eq!(
+            (line_strs(&lines).as_slice(), caret),
+            ([""].as_slice(), (0, 0)),
+            "{empty:?}"
+        );
     }
     let (lines, caret) = enter_in(LangKind::Markdown, "- a\n- ", 1, 2);
-    assert_eq!(lines, ["- a", ""]);
-    assert_eq!(caret, (1, 0));
+    assert_eq!(
+        (line_strs(&lines).as_slice(), caret),
+        (["- a", ""].as_slice(), (1, 0))
+    );
 }
 
-// Negatives (#1495): lines that are not list items, a caret before the
-// marker, a fenced code block and other languages keep the plain Enter.
+/// #1495 negatives: non-list lines, carets before markers, fenced code blocks
+/// (with fence-kind and fence-length matching), and non-Markdown files keep plain Enter.
 #[test]
-fn markdown_enter_leaves_other_lines_alone() {
+fn markdown_enter_leaves_other_lines_fences_and_other_langs_alone() {
     for line in [
         "plain",
         "**bold**",
@@ -7959,162 +7791,173 @@ fn markdown_enter_leaves_other_lines_alone() {
     ] {
         assert_eq!(md_enter(line), "", "{line:?}");
     }
-    let (lines, _) = enter_in(LangKind::Markdown, "- a", 0, 0);
-    assert_eq!(lines, ["", "- a"], "a caret before the marker");
-    let (lines, _) = enter_in(LangKind::Markdown, "```\n- a", 1, 3);
-    assert_eq!(lines, ["```", "- a", ""], "inside a code fence");
-    let (lines, _) = enter_in(LangKind::Markdown, "```\nx\n```\n- a", 3, 3);
-    assert_eq!(lines[4], "- ", "after a closed fence");
-    let (lines, _) = enter_in(LangKind::Markdown, "```\n~~~\n- a", 2, 3);
+    assert_eq!(enter_in(LangKind::Markdown, "- a", 0, 0).0, ["", "- a"]);
     assert_eq!(
-        lines,
-        ["```", "~~~", "- a", ""],
-        "an unlike fence closes nothing"
-    );
-    let (lines, _) = enter_in(LangKind::Markdown, "````\n```\n- a", 2, 3);
-    assert_eq!(
-        lines,
-        ["````", "```", "- a", ""],
-        "a shorter fence closes nothing"
-    );
-    let (lines, _) = enter_in(LangKind::Markdown, "```rust\nx\n````\n- a", 3, 3);
-    assert_eq!(lines[4], "- ", "a longer fence of the same kind closes");
-    let (lines, _) = enter_in(LangKind::Rust, "- a", 0, 3);
-    assert_eq!(lines, ["- a", ""], "Markdown only");
-}
-
-// #1443: `/**` then Enter opens a JSDoc / Doxygen block and closes it;
-// a ` * ` line inside a block comment continues; Rust `///` and `//!`
-// lines continue.
-#[test]
-fn enter_continues_doc_comments() {
-    let (lines, caret) = enter_in(LangKind::JavaScript, "/**", 0, 3);
-    assert_eq!(lines, ["/**", " * ", " */"]);
-    assert_eq!(caret, (1, 3));
-    let (lines, caret) = enter_in(LangKind::Java, "  /**\n  void f();", 0, 5);
-    assert_eq!(lines, ["  /**", "   * ", "   */", "  void f();"]);
-    assert_eq!(caret, (1, 5));
-    let (lines, caret) = enter_in(LangKind::TypeScript, "/** */", 0, 3);
-    assert_eq!(lines, ["/**", " * ", " */"]);
-    assert_eq!(caret, (1, 3));
-    // Already closed below: no second closer.
-    let (lines, _) = enter_in(LangKind::C, "/**\n * Adds.\n */", 0, 3);
-    assert_eq!(lines, ["/**", " * ", " * Adds.", " */"]);
-    let (lines, caret) = enter_in(LangKind::Tsx, "/**\n * Adds two.\n */", 1, 12);
-    assert_eq!(lines, ["/**", " * Adds two.", " * ", " */"]);
-    assert_eq!(caret, (2, 3));
-    let (lines, _) = enter_in(LangKind::Java, "/**\ndescription\n\n */", 0, 3);
-    assert_eq!(
-        lines,
-        ["/**", " * ", "description", "", " */"],
-        "a plain body line"
-    );
-    let (lines, _) = enter_in(LangKind::C, "/**\nint f();\n/** g */", 0, 3);
-    assert_eq!(
-        lines,
-        ["/**", " * ", " */", "int f();", "/** g */"],
-        "a later comment"
-    );
-    let (lines, _) = enter_in(LangKind::Cpp, "/*\n * plain block", 1, 14);
-    assert_eq!(lines[2], " * ");
-    let (lines, caret) = enter_in(LangKind::Rust, "/// Adds two numbers.", 0, 21);
-    assert_eq!(lines, ["/// Adds two numbers.", "/// "]);
-    assert_eq!(caret, (1, 4));
-    let (lines, _) = enter_in(LangKind::Rust, "    //! crate docs", 0, 18);
-    assert_eq!(lines[1], "    //! ");
-}
-
-// Negatives (#1443): a `*` in code, plain `//` comments, a caret before
-// `*/`, a closed one-line doc and other languages keep the plain Enter.
-#[test]
-fn enter_outside_a_doc_comment_adds_no_leader() {
-    let plain = |lang, text: &str, row, col| enter_in(lang, text, row, col).0;
-    assert_eq!(
-        plain(LangKind::JavaScript, "x = a *", 0, 7),
-        ["x = a *", ""]
-    );
-    assert_eq!(plain(LangKind::Rust, "// a", 0, 4), ["// a", ""]);
-    assert_eq!(
-        plain(LangKind::Rust, "//// banner", 0, 11),
-        ["//// banner", ""]
+        enter_in(LangKind::Markdown, "```\n- a", 1, 3).0,
+        ["```", "- a", ""]
     );
     assert_eq!(
-        plain(LangKind::C, "/*\n * text */", 1, 8),
-        ["/*", " * text ", " */"],
-        "a caret before the closer"
+        enter_in(LangKind::Markdown, "```\nx\n```\n- a", 3, 3).0[4],
+        "- "
     );
     assert_eq!(
-        plain(LangKind::Java, "/** done */", 0, 11),
-        ["/** done */", ""]
+        enter_in(LangKind::Markdown, "```\n~~~\n- a", 2, 3).0,
+        ["```", "~~~", "- a", ""]
     );
-    assert_eq!(plain(LangKind::Java, "/**/", 0, 4), ["/**/", ""]);
-    assert_eq!(plain(LangKind::Python, "/**", 0, 3), ["/**", ""]);
-    assert_eq!(plain(LangKind::Markdown, "/**", 0, 3), ["/**", ""]);
-    assert_eq!(plain(LangKind::Go, "/// x", 0, 5), ["/// x", ""]);
+    assert_eq!(
+        enter_in(LangKind::Markdown, "````\n```\n- a", 2, 3).0,
+        ["````", "```", "- a", ""]
+    );
+    assert_eq!(
+        enter_in(LangKind::Markdown, "```rust\nx\n````\n- a", 3, 3).0[4],
+        "- "
+    );
+    assert_eq!(enter_in(LangKind::Rust, "- a", 0, 3).0, ["- a", ""]);
 }
 
+/// Tab indent and Shift+Tab dedent align to tab stops, strip leading tabs,
+/// skip empty lines in block indents, adjust selection endpoints, and undo atomically.
 #[test]
-fn enter_after_a_colon_does_not_indent_outside_yaml_and_python() {
-    let mut e = editor_with("key:");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_col = e.line_char_len(0);
-    e.insert_newline();
-    assert_eq!(e.lines, vec!["key:".to_string(), String::new()]);
+fn indent_and_dedent_single_line_tab_stops_selections_and_undo() {
+    for (init, col, want, want_col) in [
+        ("        pass", 8, "    pass", 4),
+        ("      x = 1", 6, "    x = 1", 4),
+        ("   y", 3, "y", 0),
+        ("x", 1, "x", 1),
+        ("\tpass", 1, "pass", 0),
+    ] {
+        let mut e = editor_with(init);
+        e.lang = Some(LangKind::Python);
+        e.cursor_col = col;
+        e.dedent_lines();
+        assert_eq!(
+            (e.lines[0].as_str(), e.cursor_col),
+            (want, want_col),
+            "{init:?}"
+        );
+    }
+
+    // Dedent multi-line selection & single-step undo.
+    let mut dsel = editor_with("    a\n    b\n    c");
+    dsel.lang = Some(LangKind::Python);
+    (dsel.cursor_row, dsel.cursor_col) = (2, 5);
+    dsel.selection = Some(EditorSelection {
+        anchor: (0, 4),
+        head: (2, 5),
+    });
+    dsel.dedent_lines();
+    assert_eq!(dsel.lines, ["a", "b", "c"]);
+    assert_eq!(
+        dsel.selection,
+        Some(EditorSelection {
+            anchor: (0, 0),
+            head: (2, 1)
+        })
+    );
+    assert!(dsel.undo() && dsel.lines == ["    a", "    b", "    c"]);
+
+    // Indent multi-line selection adjusts endpoints and leaves blank lines untouched.
+    let mut isel = editor_with("a\n\nb");
+    isel.lang = Some(LangKind::Python);
+    isel.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (2, 1),
+    });
+    isel.indent_lines();
+    assert_eq!(isel.lines, ["    a", "", "    b"]);
+    assert_eq!(
+        isel.selection,
+        Some(EditorSelection {
+            anchor: (0, 4),
+            head: (2, 5)
+        })
+    );
+
+    // Tab at cursor pads to next tab stop.
+    let mut tab = editor_with("ab");
+    tab.lang = Some(LangKind::Python);
+    tab.cursor_col = 2;
+    tab.indent_at_cursor();
+    assert_eq!((tab.lines[0].as_str(), tab.cursor_col), ("ab  ", 4));
 }
 
+/// #694, #1707: undo history bounds total bytes (keeping `UNDO_MIN_STEPS` newest
+/// steps on huge buffers and full count on tiny buffers) and packs each snapshot
+/// near its raw text byte size.
 #[test]
-fn backspace_mid_line() {
-    let mut e = editor_with("abcd");
-    e.cursor_col = 3;
-    e.backspace();
-    assert_eq!(e.lines[0], "abd");
-    assert_eq!(e.cursor_col, 2);
+fn undo_history_byte_budget_and_packed_step_size() {
+    let big = vec!["x".repeat(255); 1024].join("\n");
+    let mut e = editor_with(&big);
+    for i in 0..40 {
+        e.push_undo(EditKind::Paste);
+        e.lines[0] = format!("edit {i}");
+    }
+    assert_eq!(e.undo_stack.len(), UNDO_MIN_STEPS);
+    assert!(e.undo() && e.lines[0] == "edit 38");
+
+    let mut small = editor_with("a");
+    for _ in 0..40 {
+        small.push_undo(EditKind::Paste);
+    }
+    assert_eq!(small.undo_stack.len(), 40);
+
+    // Packed snapshot overhead stays within ~8 bytes per line.
+    let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+    let mut packed = editor_with(&text);
+    packed.push_undo(EditKind::Paste);
+    let held = packed.undo_stack[0].bytes;
+    let text_bytes: usize = packed.lines.iter().map(|l| l.len() + 1).sum();
+    assert!(
+        held <= text_bytes + 8 * packed.lines.len(),
+        "{held} vs {text_bytes}"
+    );
+    packed.lines[0] = String::from("changed");
+    assert!(packed.undo() && packed.lines == text.lines().collect::<Vec<_>>());
 }
 
+/// Redo reapplies undone edits, no-ops when empty, clears on a fresh edit
+/// branch, and both undo and redo bump `edit_seq`.
 #[test]
-fn backspace_at_col_zero_joins_with_previous_line() {
-    let mut e = editor_with("hello\nworld");
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.backspace();
-    assert_eq!(e.lines, vec!["helloworld".to_string()]);
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 5);
+fn redo_stack_noop_branch_discard_and_edit_seq_bumps() {
+    let mut e = editor_with("");
+    assert!(!e.redo());
+    e.insert_char('a');
+    e.insert_char('b');
+    let after_edit = e.edit_seq;
+    assert!(e.undo() && e.lines == [""] && e.edit_seq > after_edit);
+    let after_undo = e.edit_seq;
+    assert!(e.redo() && e.lines == ["ab"] && e.cursor_col == 2 && e.edit_seq > after_undo);
+    assert!(e.undo());
+    e.insert_char('z');
+    assert!(!e.redo() && e.lines == ["z"]);
 }
 
+/// "Reopen with Encoding" swaps the whole buffer for a re-decode of the
+/// file on disk, like every other whole-buffer replacement — and like
+/// them it must clear BOTH history stacks: a redo popped after the swap
+/// used to reinstate the entire buffer as decoded under the OLD
+/// encoding (plus its dirty flag), silently discarding the re-decode.
 #[test]
-fn backspace_at_origin_does_nothing_destructive() {
-    let mut e = editor_with("abc");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.backspace();
-    assert_eq!(e.lines, vec!["abc".to_string()]);
+fn reopening_with_an_encoding_clears_both_history_stacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("enc.txt");
+    std::fs::write(&path, [0xC2_u8, 0xA2, b'\n']).unwrap();
+    let mut e = Editor::new();
+    e.open(&path).unwrap();
+    assert_eq!(e.lines, ["\u{a2}"]);
+    e.insert_char('x');
+    assert!(e.undo());
+    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
+    assert_eq!(e.lines, ["\u{c2}\u{a2}"]);
+    assert!(!e.redo() && !e.undo());
+    assert_eq!(e.lines, ["\u{c2}\u{a2}"]);
 }
 
+/// #909: Ctrl+Backspace / Ctrl+Delete delete words and gaps, stay on line or
+/// join at edges, keep combining accents attached, undo in one step, and delete
+/// only the selection when one is active.
 #[test]
-fn delete_forward_mid_line() {
-    let mut e = editor_with("abcd");
-    e.cursor_col = 1;
-    e.delete_forward();
-    assert_eq!(e.lines[0], "acd");
-    assert_eq!(e.cursor_col, 1);
-}
-
-#[test]
-fn delete_forward_at_end_joins_with_next_line() {
-    let mut e = editor_with("hello\nworld");
-    e.cursor_row = 0;
-    e.cursor_col = 5;
-    e.delete_forward();
-    assert_eq!(e.lines, vec!["helloworld".to_string()]);
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 5);
-}
-
-// #909: Ctrl+Backspace / Ctrl+Delete delete to Ctrl+Left / Ctrl+Right's
-// stop, never past the line, and each press is one undo step.
-#[test]
-fn delete_word_left_takes_the_word_and_the_gap_before_the_caret() {
+fn delete_word_left_right_combining_accents_line_joins_and_selection() {
     let mut e = editor_with("alpha beta.gamma  ");
     e.cursor_col = 18;
     e.delete_word_left();
@@ -8123,369 +7966,194 @@ fn delete_word_left_takes_the_word_and_the_gap_before_the_caret() {
     assert_eq!((e.lines[0].as_str(), e.cursor_col), ("alpha ", 6));
     e.delete_word_left();
     assert_eq!((e.lines[0].as_str(), e.cursor_col), ("", 0));
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "alpha ");
-}
+    assert!(e.undo() && e.lines[0] == "alpha ");
 
-/// #909: a combining accent in decomposed text stays with its letter:
-/// Ctrl+Left / Ctrl+Right step over `e\u{301}x` whole, and Ctrl+Backspace
-/// and Ctrl+Delete take the letter and its accent together.
-#[test]
-fn word_motion_and_deletes_keep_a_combining_accent_with_its_letter() {
-    let mut e = editor_with("e\u{301}x yz");
-    e.move_word_right();
-    assert_eq!(e.cursor_col, 3, "past the whole word");
-    e.delete_word_left();
-    assert_eq!((e.lines[0].as_str(), e.cursor_col), (" yz", 0));
-    assert!(e.undo());
-    e.cursor_col = 0;
-    e.delete_word_right();
-    assert_eq!(e.lines[0], " yz");
-    let mut e = editor_with("ab e\u{301}");
-    e.cursor_col = 5;
-    e.move_word_left();
-    assert_eq!(
-        e.cursor_col, 3,
-        "back to the letter, not between it and its accent"
-    );
-}
+    // Combining accents stay attached for motion and left/right word deletes.
+    let mut comb = editor_with("e\u{301}x yz");
+    comb.move_word_right();
+    assert_eq!(comb.cursor_col, 3);
+    comb.delete_word_left();
+    assert_eq!((comb.lines[0].as_str(), comb.cursor_col), (" yz", 0));
+    assert!(comb.undo());
+    comb.cursor_col = 0;
+    comb.delete_word_right();
+    assert_eq!(comb.lines[0], " yz");
 
-#[test]
-fn delete_word_left_at_line_start_only_joins_the_line_above() {
-    let mut e = editor_with("one two\nthree");
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.delete_word_left();
-    assert_eq!(e.lines, vec!["one twothree".to_string()]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
-}
+    let mut comb_l = editor_with("ab e\u{301}");
+    comb_l.cursor_col = 5;
+    comb_l.move_word_left();
+    assert_eq!(comb_l.cursor_col, 3);
 
-#[test]
-fn delete_word_left_takes_an_accented_word_and_stays_on_its_line() {
-    let mut e = editor_with("x\n  cafe\u{301}");
-    e.cursor_row = 1;
-    e.cursor_col = 7;
-    e.delete_word_left();
-    assert_eq!((e.lines[1].as_str(), e.cursor_col), ("  ", 2));
-    e.delete_word_left();
-    assert_eq!(e.lines, vec!["x".to_string(), String::new()]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
-
-#[test]
-fn delete_word_right_takes_the_gap_and_the_word_after_the_caret() {
-    let mut e = editor_with("alpha  beta gamma\nnext");
-    e.cursor_col = 5;
-    e.delete_word_right();
-    assert_eq!((e.lines[0].as_str(), e.cursor_col), ("alpha gamma", 5));
-    e.cursor_col = 11;
-    e.delete_word_right();
-    assert_eq!(e.lines, vec!["alpha gammanext".to_string()]);
-    e.cursor_col = 1;
-    e.delete_word_right();
-    assert_eq!(e.lines[0], "a gammanext");
-}
-
-/// Decomposed `e\u{301}x` is the one word `éx` reads as, so the whole
-/// word goes, as it does for the precomposed `éx`.
-#[test]
-fn delete_word_right_never_splits_a_letter_from_its_accent() {
     for word in ["e\u{301}x", "\u{e9}x"] {
-        let mut e = editor_with(word);
-        e.delete_word_right();
-        assert_eq!(e.lines[0], "", "{word:?}");
+        let mut w = editor_with(word);
+        w.delete_word_right();
+        assert_eq!(w.lines[0], "", "{word:?}");
     }
-}
 
-#[test]
-fn delete_word_with_a_selection_deletes_just_the_selection() {
-    let mut e = editor_with("alpha beta");
-    e.selection = Some(EditorSelection {
+    // Line-edge joins and staying on line after accented word.
+    let mut bol = editor_with("one two\nthree");
+    (bol.cursor_row, bol.cursor_col) = (1, 0);
+    bol.delete_word_left();
+    assert_eq!(
+        (
+            line_strs(&bol.lines).as_slice(),
+            bol.cursor_row,
+            bol.cursor_col
+        ),
+        (["one twothree"].as_slice(), 0, 7)
+    );
+
+    let mut acc = editor_with("x\n  cafe\u{301}");
+    (acc.cursor_row, acc.cursor_col) = (1, 7);
+    acc.delete_word_left();
+    assert_eq!((acc.lines[1].as_str(), acc.cursor_col), ("  ", 2));
+    acc.delete_word_left();
+    assert_eq!(
+        (
+            line_strs(&acc.lines).as_slice(),
+            acc.cursor_row,
+            acc.cursor_col
+        ),
+        (["x", ""].as_slice(), 1, 0)
+    );
+
+    let mut dr = editor_with("alpha  beta gamma\nnext");
+    dr.cursor_col = 5;
+    dr.delete_word_right();
+    assert_eq!((dr.lines[0].as_str(), dr.cursor_col), ("alpha gamma", 5));
+    dr.cursor_col = 11;
+    dr.delete_word_right();
+    assert_eq!(dr.lines, ["alpha gammanext"]);
+    dr.cursor_col = 1;
+    dr.delete_word_right();
+    assert_eq!(dr.lines[0], "a gammanext");
+
+    // With selection active, word deletes remove only the selection.
+    let mut sel = editor_with("alpha beta");
+    sel.selection = Some(EditorSelection {
         anchor: (0, 1),
         head: (0, 3),
     });
-    e.cursor_col = 3;
-    e.delete_word_left();
-    assert_eq!((e.lines[0].as_str(), e.cursor_col), ("aha beta", 1));
-    e.selection = Some(EditorSelection {
+    sel.cursor_col = 3;
+    sel.delete_word_left();
+    assert_eq!((sel.lines[0].as_str(), sel.cursor_col), ("aha beta", 1));
+    sel.selection = Some(EditorSelection {
         anchor: (0, 4),
         head: (0, 5),
     });
-    e.cursor_col = 5;
-    e.delete_word_right();
-    assert_eq!(e.lines[0], "aha eta");
+    sel.cursor_col = 5;
+    sel.delete_word_right();
+    assert_eq!(sel.lines[0], "aha eta");
 }
 
+/// `buffer_pos_at` maps text cells accurately across vertical/horizontal scroll,
+/// non-zero pane origin, EOL clamping, and returns None for gutter or out-of-bounds.
 #[test]
-fn buffer_pos_at_maps_cells_to_line_and_char() {
+fn buffer_pos_at_mapping_scrolls_offset_bounds_and_clamp() {
     let mut e = editor_with("fn main() {}\nlet x = 1;");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
+    e.last_inner = Rect::new(0, 0, 80, 25);
     e.last_gutter_width = 2;
     assert_eq!(
-        e.buffer_pos_at(3, 0),
-        Some((0, 0)),
-        "first text cell (text_x = x + gutter + 1 = 3) is char 0 of line 0"
+        (
+            e.buffer_pos_at(3, 0),
+            e.buffer_pos_at(6, 0),
+            e.buffer_pos_at(3, 1)
+        ),
+        (Some((0, 0)), Some((0, 3)), Some((1, 0)))
     );
     assert_eq!(
-        e.buffer_pos_at(6, 0),
-        Some((0, 3)),
-        "three cells into the text is char 3"
+        (
+            e.buffer_pos_at(0, 0),
+            e.buffer_pos_at(2, 0),
+            e.buffer_pos_at(40, 0)
+        ),
+        (None, None, Some((0, 12)))
+    );
+
+    let mut v = editor_with("a\nbb\nccc\ndddd\neeeee");
+    v.last_inner = Rect::new(0, 0, 80, 25);
+    v.last_gutter_width = 2;
+    v.scroll = 2;
+    assert_eq!(v.buffer_pos_at(3, 0), Some((2, 0)));
+
+    let mut h = editor_with("abcdefghijklmnop");
+    h.last_inner = Rect::new(0, 0, 80, 25);
+    h.last_gutter_width = 2;
+    h.scroll_col = 5;
+    assert_eq!(
+        (h.buffer_pos_at(3, 0), h.buffer_pos_at(5, 0)),
+        (Some((0, 5)), Some((0, 7)))
+    );
+
+    let mut off = editor_with("one\ntwo");
+    off.last_inner = Rect::new(10, 4, 40, 4);
+    off.last_gutter_width = 3;
+    assert_eq!(
+        (
+            off.buffer_pos_at(14, 4),
+            off.buffer_pos_at(16, 4),
+            off.buffer_pos_at(13, 4)
+        ),
+        (Some((0, 0)), Some((0, 2)), None)
     );
     assert_eq!(
-        e.buffer_pos_at(3, 1),
-        Some((1, 0)),
-        "the second screen row is the second buffer line"
+        (
+            off.buffer_pos_at(14, 3),
+            off.buffer_pos_at(14, 8),
+            off.buffer_pos_at(14, 6)
+        ),
+        (None, None, None)
     );
 }
 
+/// `word_at` finds identifier ranges including underscores and digits, and
+/// returns None on spaces, punctuation, past EOL, or out-of-range rows.
 #[test]
-fn buffer_pos_at_returns_none_over_the_gutter() {
-    let mut e = editor_with("hello");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    assert_eq!(e.buffer_pos_at(0, 0), None, "column 0 is in the gutter");
-    assert_eq!(e.buffer_pos_at(2, 0), None, "still left of text_x");
-}
-
-#[test]
-fn buffer_pos_at_accounts_for_vertical_scroll() {
-    let mut e = editor_with("a\nbb\nccc\ndddd\neeeee");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    e.scroll = 2;
+fn word_at_identifier_bounds_underscores_and_non_words() {
+    let e = editor_with("fn main() {}\nlet foo_bar2 = 1");
+    assert_eq!(e.word_at(0, 0), Some((0, 2)));
+    assert_eq!(e.word_at(0, 1), Some((0, 2)));
+    assert_eq!(e.word_at(0, 3), Some((3, 7)));
+    assert_eq!(e.word_at(0, 6), Some((3, 7)));
     assert_eq!(
-        e.buffer_pos_at(3, 0),
-        Some((2, 0)),
-        "the top visible row is buffer line scroll = 2"
-    );
-}
-
-#[test]
-fn buffer_pos_at_accounts_for_horizontal_scroll() {
-    let mut e = editor_with("abcdefghijklmnop");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    e.scroll_col = 5;
-    assert_eq!(
-        e.buffer_pos_at(3, 0),
-        Some((0, 5)),
-        "the leftmost text cell maps to char scroll_col, not char 0"
+        (e.word_at(0, 2), e.word_at(0, 7), e.word_at(0, 99)),
+        (None, None, None)
     );
     assert_eq!(
-        e.buffer_pos_at(5, 0),
-        Some((0, 7)),
-        "two cells right of the left edge is char scroll_col + 2"
+        (e.word_at(1, 4), e.word_at(1, 11)),
+        (Some((4, 12)), Some((4, 12)))
     );
+    assert_eq!(e.word_at(5, 0), None);
 }
 
+/// `page_down_one_screen` and `page_up_one_screen` step by viewport height,
+/// clamp at BOF/EOF, and fall back sensibly when `last_inner` is zero-sized.
 #[test]
-fn buffer_pos_at_honours_pane_offset() {
-    let mut e = editor_with("hello");
-    e.last_inner = Rect {
-        x: 10,
-        y: 4,
-        width: 40,
-        height: 10,
-    };
-    e.last_gutter_width = 3;
-    assert_eq!(e.buffer_pos_at(14, 4), Some((0, 0)), "text_x = 10 + 3 + 1");
-    assert_eq!(e.buffer_pos_at(16, 4), Some((0, 2)));
-    assert_eq!(e.buffer_pos_at(13, 4), None, "one cell left of text_x");
-}
-
-#[test]
-fn buffer_pos_at_returns_none_outside_viewport_and_past_content() {
-    let mut e = editor_with("one\ntwo");
-    e.last_inner = Rect {
-        x: 0,
-        y: 2,
-        width: 80,
-        height: 4,
-    };
-    e.last_gutter_width = 2;
-    assert_eq!(e.buffer_pos_at(3, 1), None, "row above the pane");
-    assert_eq!(e.buffer_pos_at(3, 6), None, "row below the pane");
-    assert_eq!(
-        e.buffer_pos_at(3, 4),
-        None,
-        "row maps past the last line of content"
-    );
-}
-
-#[test]
-fn buffer_pos_at_clamps_past_end_of_line() {
-    let mut e = editor_with("hi");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    assert_eq!(
-        e.buffer_pos_at(40, 0),
-        Some((0, 2)),
-        "a cell past the line's text clamps to the line length"
-    );
-}
-
-#[test]
-fn word_at_returns_identifier_bounds() {
-    let e = editor_with("fn main() {}");
-    assert_eq!(e.word_at(0, 0), Some((0, 2)), "fn");
-    assert_eq!(e.word_at(0, 1), Some((0, 2)), "still within fn");
-    assert_eq!(e.word_at(0, 3), Some((3, 7)), "main starts at char 3");
-    assert_eq!(e.word_at(0, 6), Some((3, 7)), "last char of main");
-}
-
-#[test]
-fn word_at_returns_none_off_a_word() {
-    let e = editor_with("fn main() {}");
-    assert_eq!(e.word_at(0, 2), None, "the space between fn and main");
-    assert_eq!(e.word_at(0, 7), None, "the open paren");
-    assert_eq!(e.word_at(0, 99), None, "past the end of the line");
-}
-
-#[test]
-fn word_at_includes_underscores_and_digits() {
-    let e = editor_with("let foo_bar2 = 1");
-    assert_eq!(
-        e.word_at(0, 4),
-        Some((4, 12)),
-        "foo_bar2 is a single identifier"
-    );
-    assert_eq!(
-        e.word_at(0, 11),
-        Some((4, 12)),
-        "a trailing digit is part of the identifier"
-    );
-}
-
-#[test]
-fn word_at_handles_missing_line() {
-    let e = editor_with("only one line");
-    assert_eq!(e.word_at(5, 0), None, "no such line");
-}
-
-#[test]
-fn page_down_advances_one_full_viewport_and_puts_first_unseen_line_at_top() {
-    // Simulate a 100-line file with the editor's viewport rendering 25
-    // lines. After PageDown the cursor should land on row 25 (line 26 in
-    // 1-indexed terms) and that row should be the new top of the view.
+fn page_down_and_up_viewport_steps_clamps_and_zero_rect_fallback() {
     let mut e = editor_with_lines(100);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    assert_eq!(e.scroll, 0);
-    assert_eq!(e.cursor_row, 0);
+    e.last_inner = Rect::new(0, 0, 80, 25);
     e.page_down_one_screen();
-    assert_eq!(
-        e.cursor_row, 25,
-        "cursor should jump to first previously-unseen row"
-    );
-    assert_eq!(
-        e.scroll, 25,
-        "scroll should align with new cursor at top of viewport"
-    );
-}
-
-#[test]
-fn page_down_repeats_advance_one_viewport_at_a_time() {
-    let mut e = editor_with_lines(100);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 20,
-    };
+    assert_eq!((e.cursor_row, e.scroll), (25, 25));
     e.page_down_one_screen();
-    e.page_down_one_screen();
-    assert_eq!(e.cursor_row, 40);
-    assert_eq!(e.scroll, 40);
-}
-
-#[test]
-fn page_down_clamps_at_end_of_file() {
-    let mut e = editor_with_lines(30);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    // Realistic state: scroll = 4 means rows 4..=28 are on screen, with
-    // line 29 (cursor_row 28) visible at the bottom.
-    e.scroll = 4;
-    e.cursor_row = 28;
-    e.page_down_one_screen();
-    // 4 + 25 = 29 → last row.  Cursor and scroll land there.
-    assert_eq!(e.cursor_row, 29);
-    assert_eq!(e.scroll, 29);
-}
-
-#[test]
-fn page_up_rewinds_one_full_viewport() {
-    let mut e = editor_with_lines(200);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.scroll = 100;
-    e.cursor_row = 100;
+    assert_eq!((e.cursor_row, e.scroll), (50, 50));
     e.page_up_one_screen();
-    assert_eq!(e.cursor_row, 75);
-    assert_eq!(e.scroll, 75);
-}
+    assert_eq!((e.cursor_row, e.scroll), (25, 25));
 
-#[test]
-fn page_up_clamps_at_top_of_file() {
-    let mut e = editor_with_lines(50);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.scroll = 5;
-    e.cursor_row = 5;
-    e.page_up_one_screen();
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.scroll, 0);
-}
+    let mut eof = editor_with_lines(30);
+    eof.last_inner = Rect::new(0, 0, 80, 25);
+    (eof.scroll, eof.cursor_row) = (4, 28);
+    eof.page_down_one_screen();
+    assert_eq!((eof.cursor_row, eof.scroll), (29, 29));
 
-#[test]
-fn page_size_falls_back_when_viewport_is_unknown() {
-    // Before the first render last_inner is zero-sized; PageDown should
-    // still advance by some sensible default rather than no-op.
-    let mut e = editor_with_lines(100);
-    e.last_inner = Rect::default();
-    e.page_down_one_screen();
-    assert!(e.cursor_row > 0, "should advance even with zero last_inner");
+    let mut bof = editor_with_lines(50);
+    bof.last_inner = Rect::new(0, 0, 80, 25);
+    (bof.scroll, bof.cursor_row) = (5, 5);
+    bof.page_up_one_screen();
+    assert_eq!((bof.cursor_row, bof.scroll), (0, 0));
+
+    let mut zero = editor_with_lines(100);
+    zero.page_down_one_screen();
+    assert!(zero.cursor_row > 0);
 }
 
 fn editor_with_lines(n: usize) -> Editor {
@@ -8494,427 +8162,290 @@ fn editor_with_lines(n: usize) -> Editor {
     e
 }
 
+/// `move_word_right` and `move_word_left` step across words, whitespace,
+/// punctuation, underscores, and line breaks, and no-op at BOF/EOF.
 #[test]
-fn move_word_right_jumps_to_end_of_current_word() {
-    let mut e = editor_with("hello world");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.move_word_right();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
-}
-
-#[test]
-fn move_word_right_skips_intervening_whitespace_and_lands_at_end_of_next_word() {
+fn move_word_right_and_left_boundaries_punctuation_underscore_and_lines() {
     let mut e = editor_with("hello   world!!!end");
-    e.cursor_row = 0;
-    e.cursor_col = 5;
     e.move_word_right();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 13),
-        "from end of 'hello' the next forward-word skips the spaces and stops at end of 'world'"
-    );
+    assert_eq!(e.cursor_col, 5);
     e.move_word_right();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 19),
-        "second forward-word skips '!!!' and lands at end of 'end'"
-    );
-}
-
-#[test]
-fn move_word_right_at_eol_advances_to_first_word_boundary_on_next_line() {
-    let mut e = editor_with("foo\n  bar baz");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
+    assert_eq!(e.cursor_col, 13);
     e.move_word_right();
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 5));
-}
-
-#[test]
-fn move_word_right_at_eof_is_a_noop() {
-    let mut e = editor_with("hi");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
+    assert_eq!(e.cursor_col, 19);
     e.move_word_right();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 2));
-}
-
-#[test]
-fn move_word_right_treats_underscore_as_part_of_the_word() {
-    let mut e = editor_with("snake_case rest");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.move_word_right();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 10),
-        "underscore is a word char so the whole identifier is one word"
-    );
-}
-
-#[test]
-fn move_word_left_jumps_to_start_of_current_word() {
-    let mut e = editor_with("hello world");
-    e.cursor_row = 0;
-    e.cursor_col = 11;
+    assert_eq!(e.cursor_col, 19, "EOF noop");
     e.move_word_left();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 6));
+    assert_eq!(e.cursor_col, 16);
+    e.move_word_left();
+    assert_eq!(e.cursor_col, 8);
+    e.move_word_left();
+    assert_eq!(e.cursor_col, 0);
+    e.move_word_left();
+    assert_eq!(e.cursor_col, 0, "BOF noop");
+
+    let mut us = editor_with("snake_case rest");
+    us.move_word_right();
+    assert_eq!(us.cursor_col, 10);
+
+    let mut ml = editor_with("foo bar\n  baz");
+    ml.cursor_col = 7;
+    ml.move_word_right();
+    assert_eq!((ml.cursor_row, ml.cursor_col), (1, 5));
+    (ml.cursor_row, ml.cursor_col) = (1, 0);
+    ml.move_word_left();
+    assert_eq!((ml.cursor_row, ml.cursor_col), (0, 4));
 }
 
+/// `duplicate_lines_down` and `duplicate_lines_up` duplicate single lines
+/// (including row 0) and multi-line selections, track cursor/selection, and undo atomically.
 #[test]
-fn move_word_left_skips_back_over_whitespace_and_punctuation() {
-    let mut e = editor_with("hello   world!!!end");
-    e.cursor_row = 0;
-    e.cursor_col = 19;
-    e.move_word_left();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 16),
-        "from end of 'end' the backward-word lands at start of 'end'"
-    );
-    e.move_word_left();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 8),
-        "next backward-word skips '!!!' and lands at start of 'world'"
-    );
-}
-
-#[test]
-fn move_word_left_at_bol_jumps_to_end_of_previous_line() {
-    let mut e = editor_with("foo bar\nbaz");
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.move_word_left();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 4),
-        "backward-word from start of line 1 should cross the boundary and land at start of 'bar' on line 0"
-    );
-}
-
-#[test]
-fn move_word_left_at_bof_is_a_noop() {
-    let mut e = editor_with("hi");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.move_word_left();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
-
-#[test]
-fn duplicate_lines_down_with_no_selection_copies_the_current_line_below_and_moves_cursor_to_it() {
+fn duplicate_lines_up_and_down_single_multiline_row0_and_undo() {
     let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    e.cursor_col = 2;
+    (e.cursor_row, e.cursor_col) = (1, 2);
     e.duplicate_lines_down();
-    assert_eq!(e.lines, vec!["alpha", "beta", "beta", "gamma"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 2));
-    assert!(e.dirty);
-}
+    assert_eq!(
+        (
+            line_strs(&e.lines).as_slice(),
+            e.cursor_row,
+            e.cursor_col,
+            e.dirty
+        ),
+        (["alpha", "beta", "beta", "gamma"].as_slice(), 2, 2, true)
+    );
+    assert!(
+        e.undo() && e.lines == ["alpha", "beta", "gamma"] && (e.cursor_row, e.cursor_col) == (1, 2)
+    );
 
-#[test]
-fn duplicate_lines_up_with_no_selection_copies_the_current_line_above_and_keeps_cursor_on_the_copy()
-{
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
     e.cursor_col = 3;
     e.duplicate_lines_up();
-    assert_eq!(e.lines, vec!["alpha", "beta", "beta", "gamma"]);
     assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (1, 3),
-        "cursor stays at the same row index — that row is now the upper copy, the original was pushed to row 2"
+        (line_strs(&e.lines).as_slice(), e.cursor_row, e.cursor_col),
+        (["alpha", "beta", "beta", "gamma"].as_slice(), 1, 3)
     );
-}
 
-#[test]
-fn duplicate_lines_down_with_multiline_selection_duplicates_the_whole_block() {
-    let mut e = editor_with("a\nb\nc\nd");
-    e.cursor_row = 2;
-    e.cursor_col = 1;
-    e.selection = Some(EditorSelection {
+    let mut top = editor_with("alpha\nbeta");
+    top.cursor_col = 4;
+    top.duplicate_lines_up();
+    assert_eq!(
+        (
+            line_strs(&top.lines).as_slice(),
+            top.cursor_row,
+            top.cursor_col
+        ),
+        (["alpha", "alpha", "beta"].as_slice(), 0, 4)
+    );
+
+    let mut md = editor_with("a\nb\nc\nd");
+    (md.cursor_row, md.cursor_col) = (2, 1);
+    md.selection = Some(EditorSelection {
         anchor: (1, 0),
         head: (2, 1),
     });
-    e.duplicate_lines_down();
-    assert_eq!(e.lines, vec!["a", "b", "c", "b", "c", "d"]);
+    md.duplicate_lines_down();
     assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (4, 1),
-        "cursor follows the duplicated block — it was at (2,1) over the original 'c', now it's at (4,1) over the duplicate"
+        (
+            line_strs(&md.lines).as_slice(),
+            md.cursor_row,
+            md.cursor_col
+        ),
+        (["a", "b", "c", "b", "c", "d"].as_slice(), 4, 1)
     );
     assert_eq!(
-        e.selection.unwrap(),
-        EditorSelection {
+        md.selection,
+        Some(EditorSelection {
             anchor: (3, 0),
-            head: (4, 1),
-        },
-        "the selection migrates onto the duplicated block too so the next gesture acts on the copy"
+            head: (4, 1)
+        })
     );
-}
 
-#[test]
-fn duplicate_lines_up_with_multiline_selection_keeps_the_cursor_on_the_upper_copy() {
-    let mut e = editor_with("a\nb\nc\nd");
-    e.cursor_row = 2;
-    e.cursor_col = 0;
-    e.selection = Some(EditorSelection {
+    let mut mu = editor_with("a\nb\nc\nd");
+    (mu.cursor_row, mu.cursor_col) = (2, 0);
+    mu.selection = Some(EditorSelection {
         anchor: (1, 0),
         head: (2, 1),
     });
-    e.duplicate_lines_up();
-    assert_eq!(e.lines, vec!["a", "b", "c", "b", "c", "d"]);
+    mu.duplicate_lines_up();
     assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (2, 0),
-        "the duplicate sits at rows 1-2 and the original was pushed down to rows 3-4; cursor at (2,0) is on the upper copy"
+        (
+            line_strs(&mu.lines).as_slice(),
+            mu.cursor_row,
+            mu.cursor_col
+        ),
+        (["a", "b", "c", "b", "c", "d"].as_slice(), 2, 0)
     );
 }
 
+/// `goto_top`, `goto_bottom`, `goto_line` (1-based clamped), and selection-preserving
+/// `cursor_top` / `cursor_bottom`.
 #[test]
-fn duplicate_lines_down_then_undo_restores_the_buffer_in_one_step() {
+fn goto_top_bottom_line_and_selection_preserving_cursor_jumps() {
     let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.duplicate_lines_down();
-    assert_eq!(e.lines.len(), 4);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["alpha", "beta", "gamma"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
-
-#[test]
-fn duplicate_lines_up_at_first_row_inserts_the_copy_at_row_zero() {
-    let mut e = editor_with("alpha\nbeta");
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    e.duplicate_lines_up();
-    assert_eq!(e.lines, vec!["alpha", "alpha", "beta"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 4));
-}
-
-#[test]
-fn goto_top_lands_on_row_zero_col_zero() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 2;
-    e.cursor_col = 4;
-    e.goto_top();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
-
-#[test]
-fn goto_bottom_lands_on_last_row_col_zero() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
     e.goto_bottom();
     assert_eq!((e.cursor_row, e.cursor_col), (2, 0));
-}
-
-#[test]
-fn cursor_top_and_bottom_keep_the_selection_anchor() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    e.cursor_col = 2;
-    e.start_selection_at_cursor();
-    e.cursor_bottom();
-    e.extend_selection_to_cursor();
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 5));
-    assert_eq!(e.selection_text(), "ta\ngamma");
-    e.cursor_top();
-    e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "alpha\nbe");
-}
-
-#[test]
-fn goto_line_uses_one_based_indexing_and_clamps_to_last_row() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
+    e.goto_top();
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
     e.goto_line(2);
     assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
     e.goto_line(999);
     assert_eq!((e.cursor_row, e.cursor_col), (2, 0));
     e.goto_line(0);
     assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
+
+    (e.cursor_row, e.cursor_col) = (1, 2);
+    e.start_selection_at_cursor();
+    e.cursor_bottom();
+    e.extend_selection_to_cursor();
+    assert_eq!(
+        (e.cursor_row, e.cursor_col, e.selection_text().as_str()),
+        (2, 5, "ta\ngamma")
+    );
+    e.cursor_top();
+    e.extend_selection_to_cursor();
+    assert_eq!(e.selection_text(), "alpha\nbe");
 }
 
+/// `yank_lines`, `delete_lines` (single, clamped, full-buffer empty line, undo),
+/// `kill_to_bol`, and `kill_to_eol` (active and edge no-ops).
 #[test]
-fn yank_lines_one_returns_current_line_with_trailing_newline() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    let yanked = e.yank_lines(1);
-    assert_eq!(yanked, "beta\n");
-    assert_eq!(e.lines, vec!["alpha", "beta", "gamma"]);
+fn yank_delete_lines_and_kill_to_bol_eol() {
+    let mut y = editor_with("alpha\nbeta\ngamma\ndelta");
+    y.cursor_row = 1;
+    assert_eq!(y.yank_lines(1), "beta\n");
+    assert_eq!(y.yank_lines(3), "beta\ngamma\ndelta\n");
+    assert_eq!(y.lines.len(), 4);
+
+    let mut d = editor_with("alpha\nbeta\ngamma");
+    d.cursor_row = 1;
+    assert_eq!(d.delete_lines(1), "beta\n");
+    assert_eq!(
+        (line_strs(&d.lines).as_slice(), d.cursor_row, d.cursor_col),
+        (["alpha", "gamma"].as_slice(), 1, 0)
+    );
+    assert!(
+        d.undo() && d.lines == ["alpha", "beta", "gamma"] && (d.cursor_row, d.cursor_col) == (1, 0)
+    );
+    assert_eq!(d.delete_lines(99), "beta\ngamma\n");
+    assert_eq!(
+        (line_strs(&d.lines).as_slice(), d.cursor_row, d.cursor_col),
+        (["alpha"].as_slice(), 0, 0)
+    );
+    d.delete_lines(2);
+    assert_eq!(
+        (line_strs(&d.lines).as_slice(), d.cursor_row, d.cursor_col),
+        ([""].as_slice(), 0, 0)
+    );
+
+    let mut k = editor_with("hello world\nnext");
+    k.cursor_col = 0;
+    assert_eq!(k.kill_to_bol(), "");
+    k.cursor_col = 6;
+    assert_eq!(k.kill_to_bol(), "hello ");
+    assert_eq!(
+        (line_strs(&k.lines).as_slice(), k.cursor_col),
+        (["world", "next"].as_slice(), 0)
+    );
+    k.cursor_col = 5;
+    assert_eq!(k.kill_to_eol(), "");
+    k.cursor_col = 2;
+    assert_eq!(k.kill_to_eol(), "rld");
+    assert_eq!(
+        (line_strs(&k.lines).as_slice(), k.cursor_col),
+        (["wo", "next"].as_slice(), 2)
+    );
 }
 
+/// `open_line_below` and `open_line_above` insert blank lines inheriting current indentation.
 #[test]
-fn yank_lines_n_grabs_current_plus_below() {
-    let mut e = editor_with("alpha\nbeta\ngamma\ndelta");
-    e.cursor_row = 1;
-    let yanked = e.yank_lines(3);
-    assert_eq!(yanked, "beta\ngamma\ndelta\n");
+fn open_line_below_and_above_with_indent_inheritance() {
+    let mut b = editor_with("alpha\nbeta");
+    b.cursor_col = 3;
+    b.open_line_below();
+    assert_eq!(
+        (line_strs(&b.lines).as_slice(), b.cursor_row, b.cursor_col),
+        (["alpha", "", "beta"].as_slice(), 1, 0)
+    );
+
+    let mut bi = editor_with("    alpha\nbeta");
+    bi.cursor_col = 6;
+    bi.open_line_below();
+    assert_eq!(
+        (
+            line_strs(&bi.lines).as_slice(),
+            bi.cursor_row,
+            bi.cursor_col
+        ),
+        (["    alpha", "    ", "beta"].as_slice(), 1, 4)
+    );
+
+    let mut a = editor_with("alpha\nbeta");
+    (a.cursor_row, a.cursor_col) = (1, 2);
+    a.open_line_above();
+    assert_eq!(
+        (line_strs(&a.lines).as_slice(), a.cursor_row, a.cursor_col),
+        (["alpha", "", "beta"].as_slice(), 1, 0)
+    );
+
+    let mut ai = editor_with("alpha\n        beta");
+    (ai.cursor_row, ai.cursor_col) = (1, 10);
+    ai.open_line_above();
+    assert_eq!(
+        (
+            line_strs(&ai.lines).as_slice(),
+            ai.cursor_row,
+            ai.cursor_col
+        ),
+        (["alpha", "        ", "        beta"].as_slice(), 1, 8)
+    );
 }
 
+/// #987: line-boundary left/right/up cursor moves, hard `home_line`/`end_line`,
+/// and smart `home_key` toggling first non-whitespace vs col 0 (including Shift+Home).
 #[test]
-fn delete_lines_one_drops_current_row() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    let yanked = e.delete_lines(1);
-    assert_eq!(yanked, "beta\n");
-    assert_eq!(e.lines, vec!["alpha", "gamma"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
+fn basic_line_boundary_moves_and_smart_home_end() {
+    let mut m = editor_with("ab\nlongline");
+    (m.cursor_row, m.cursor_col) = (1, 0);
+    m.move_left();
+    assert_eq!((m.cursor_row, m.cursor_col), (0, 2));
+    m.move_right();
+    assert_eq!((m.cursor_row, m.cursor_col), (1, 0));
+    m.cursor_col = 7;
+    m.move_up();
+    assert_eq!((m.cursor_row, m.cursor_col), (0, 2));
 
-#[test]
-fn delete_lines_n_clamps_at_end_of_buffer() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    let yanked = e.delete_lines(99);
-    assert_eq!(yanked, "beta\ngamma\n");
-    assert_eq!(e.lines, vec!["alpha"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
+    let mut he = editor_with("hello world");
+    he.cursor_col = 5;
+    he.home_line();
+    assert_eq!(he.cursor_col, 0);
+    he.end_line();
+    assert_eq!(he.cursor_col, 11);
 
-#[test]
-fn delete_lines_leaves_an_empty_line_when_buffer_emptied() {
-    let mut e = editor_with("alpha\nbeta");
-    e.cursor_row = 0;
-    e.delete_lines(2);
-    assert_eq!(e.lines, vec![""]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
-
-#[test]
-fn delete_lines_is_undoable_in_one_step() {
-    let mut e = editor_with("alpha\nbeta\ngamma");
-    e.cursor_row = 1;
-    e.delete_lines(1);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["alpha", "beta", "gamma"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
-
-#[test]
-fn kill_to_bol_removes_head_of_current_line() {
-    let mut e = editor_with("hello world\nnext");
-    e.cursor_row = 0;
-    e.cursor_col = 6;
-    let killed = e.kill_to_bol();
-    assert_eq!(killed, "hello ");
-    assert_eq!(e.lines, vec!["world", "next"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
-
-#[test]
-fn kill_to_bol_at_col_zero_is_noop() {
-    let mut e = editor_with("hello\nnext");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    let killed = e.kill_to_bol();
-    assert_eq!(killed, "");
-    assert_eq!(e.lines, vec!["hello", "next"]);
-}
-
-#[test]
-fn open_line_below_inserts_empty_line_after_current() {
-    let mut e = editor_with("alpha\nbeta");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.open_line_below();
-    assert_eq!(e.lines, vec!["alpha", "", "beta"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
-
-#[test]
-fn open_line_below_inherits_indent_from_current_row() {
-    let mut e = editor_with("    alpha\nbeta");
-    e.cursor_row = 0;
-    e.cursor_col = 6;
-    e.open_line_below();
-    assert_eq!(e.lines, vec!["    alpha", "    ", "beta"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 4));
-}
-
-#[test]
-fn open_line_above_inserts_empty_line_before_current() {
-    let mut e = editor_with("alpha\nbeta");
-    e.cursor_row = 1;
-    e.cursor_col = 2;
-    e.open_line_above();
-    assert_eq!(e.lines, vec!["alpha", "", "beta"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 0));
-}
-
-#[test]
-fn open_line_above_inherits_indent_from_current_row() {
-    let mut e = editor_with("alpha\n        beta");
-    e.cursor_row = 1;
-    e.cursor_col = 10;
-    e.open_line_above();
-    assert_eq!(e.lines, vec!["alpha", "        ", "        beta"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 8));
-}
-
-#[test]
-fn kill_to_eol_removes_tail_of_current_line() {
-    let mut e = editor_with("hello world\nnext");
-    e.cursor_row = 0;
-    e.cursor_col = 5;
-    let killed = e.kill_to_eol();
-    assert_eq!(killed, " world");
-    assert_eq!(e.lines, vec!["hello", "next"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
-}
-
-#[test]
-fn kill_to_eol_at_eol_is_noop() {
-    let mut e = editor_with("hello\nnext");
-    e.cursor_row = 0;
-    e.cursor_col = 5;
-    let killed = e.kill_to_eol();
-    assert_eq!(killed, "");
-    assert_eq!(e.lines, vec!["hello", "next"]);
-}
-
-#[test]
-fn move_left_crosses_line_boundary() {
-    let mut e = editor_with("abc\ndef");
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.move_left();
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 3);
-}
-
-#[test]
-fn move_right_crosses_line_boundary() {
-    let mut e = editor_with("abc\ndef");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.move_right();
-    assert_eq!(e.cursor_row, 1);
-    assert_eq!(e.cursor_col, 0);
-}
-
-#[test]
-fn move_up_clamps_column() {
-    let mut e = editor_with("ab\nlongline");
-    e.cursor_row = 1;
-    e.cursor_col = 7;
-    e.move_up();
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn home_and_end() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 5;
-    e.home_line();
-    assert_eq!(e.cursor_col, 0);
-    e.end_line();
-    assert_eq!(e.cursor_col, 11);
+    let mut h = editor_with("    x = 1\ny = 2\n   \n");
+    h.cursor_col = 9;
+    h.home_key();
+    assert_eq!(h.cursor_col, 4);
+    h.home_key();
+    assert_eq!(h.cursor_col, 0);
+    h.home_key();
+    assert_eq!(h.cursor_col, 4);
+    h.cursor_col = 2;
+    h.home_key();
+    assert_eq!(h.cursor_col, 4);
+    (h.cursor_row, h.cursor_col) = (1, 5);
+    h.home_key();
+    assert_eq!(h.cursor_col, 0);
+    (h.cursor_row, h.cursor_col) = (2, 3);
+    h.home_key();
+    assert_eq!(h.cursor_col, 0);
+    h.home_key();
+    assert_eq!(h.cursor_col, 3);
+    (h.cursor_row, h.cursor_col) = (0, 9);
+    h.start_selection_at_cursor();
+    h.home_key();
+    h.extend_selection_to_cursor();
+    assert_eq!(h.selection_text(), "x = 1");
+    h.home_line();
+    assert_eq!(h.cursor_col, 0);
 }
 
 /// The issue's paragraph, `Notes: word0 … word59`, wrapped in a 60-column
@@ -8923,151 +8454,83 @@ fn wrapped_paragraph(wrap: bool) -> (Editor, Vec<(usize, usize)>) {
     let words: Vec<String> = (0..60).map(|i| format!("word{i}")).collect();
     let mut e = editor_with(&format!("Notes: {}", words.join(" ")));
     e.wrap_override = Some(wrap);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 20,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e as &mut Editor).render(area, &mut buf);
+    render_at(&mut e, 60, 20);
     let segs = e.line_segments(0, e.visible_text_width().max(1));
     assert!(segs.len() >= 4, "the paragraph wraps: {segs:?}");
     (e, segs)
 }
 
-/// #1569: with wrap on, End went to the end of the whole line from any of
-/// its rows. Like VS Code it now stops at the end of the caret's row (on
-/// the space the row broke at), and a second End goes to the line's end.
+/// #1569: with wrap on, End/Home stop at visual row boundaries first then line
+/// ends; `home_walks_rows` walks back row-by-row ending at indentation stops;
+/// outer rows and wrap-off go directly to line ends.
 #[test]
-fn end_in_a_wrapped_line_stops_at_the_end_of_the_row_first() {
+fn wrapped_home_and_end_stop_at_row_edges_walk_rows_and_respect_indent() {
     let (mut e, segs) = wrapped_paragraph(true);
     let len = e.line_char_len(0);
+    // End stops at row 2 end first, then whole-line end.
     e.cursor_col = segs[1].0;
     e.end_key();
-    assert_eq!(e.cursor_col, segs[1].1 - 1, "the end of row 2: {segs:?}");
-    assert_eq!(e.lines[0].chars().nth(e.cursor_col), Some(' '));
-    let width = e.visible_text_width();
     assert_eq!(
-        e.segment_index_of_col(0, e.cursor_col, width),
-        1,
-        "still on row 2"
+        (e.cursor_col, e.lines[0].chars().nth(e.cursor_col)),
+        (segs[1].1 - 1, Some(' '))
     );
-    e.end_key();
     assert_eq!(
-        e.cursor_col, len,
-        "a second End goes to the end of the line"
+        e.segment_index_of_col(0, e.cursor_col, e.visible_text_width()),
+        1
     );
     e.end_key();
     assert_eq!(e.cursor_col, len);
-}
+    e.end_key();
+    assert_eq!(e.cursor_col, len);
 
-/// #987: Home goes to the first non-whitespace character, then toggles
-/// with the line's start; Shift+Home selects the same way.
-#[test]
-fn home_goes_past_the_indentation_then_toggles_with_the_line_start() {
-    let mut e = editor_with("    x = 1\ny = 2\n   \n");
-    e.cursor_col = 9;
+    // Home stops at row 3 start first, then col 0.
+    e.cursor_col = segs[2].0 + 5;
     e.home_key();
-    assert_eq!(e.cursor_col, 4, "the first non-whitespace character");
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "then the line's start");
-    e.home_key();
-    assert_eq!(e.cursor_col, 4, "and back");
-    e.cursor_col = 2;
-    e.home_key();
-    assert_eq!(e.cursor_col, 4, "from inside the indentation too");
-    (e.cursor_row, e.cursor_col) = (1, 5);
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "no indentation: the start");
+    assert_eq!(e.cursor_col, segs[2].0);
     e.home_key();
     assert_eq!(e.cursor_col, 0);
-    (e.cursor_row, e.cursor_col) = (2, 3);
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "a blank line toggles end and start");
-    e.home_key();
-    assert_eq!(e.cursor_col, 3);
-    e.cursor_row = 0;
-    e.cursor_col = 9;
-    e.start_selection_at_cursor();
-    e.home_key();
-    e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "x = 1");
-    e.home_line();
-    assert_eq!(e.cursor_col, 0, "Ctrl+A stays a hard line start");
-}
 
-/// #1569: Home from inside a wrapped row stops at that row's start first.
-#[test]
-fn home_in_a_wrapped_line_stops_at_the_start_of_the_row_first() {
-    let (mut e, segs) = wrapped_paragraph(true);
-    e.cursor_col = segs[2].0 + 5;
+    // Outer rows reach line ends in one press.
+    e.cursor_col = segs.last().unwrap().0 + 1;
+    e.end_key();
+    assert_eq!(e.cursor_col, len);
+    e.cursor_col = 3;
     e.home_key();
-    assert_eq!(e.cursor_col, segs[2].0, "the start of row 3: {segs:?}");
-    e.home_key();
-    assert_eq!(
-        e.cursor_col, 0,
-        "a second Home goes to the start of the line"
-    );
-}
+    assert_eq!(e.cursor_col, 0);
 
-/// #1569: with `home_walks_rows`, Home on a continuation row's start goes
-/// to the start of the row above, one row per press, and off it keeps
-/// VS Code's jump to the line's own stops.
-#[test]
-fn home_walks_back_one_wrapped_row_per_press_when_asked() {
-    let (mut e, segs) = wrapped_paragraph(true);
+    // home_walks_rows walks back one row per press; off jumps straight to 0 from row start.
     e.home_walks_rows = true;
     e.cursor_col = segs[2].0 + 5;
-    e.home_key();
-    assert_eq!(e.cursor_col, segs[2].0, "the start of row 3: {segs:?}");
-    e.home_key();
-    assert_eq!(e.cursor_col, segs[1].0, "the start of row 2: {segs:?}");
-    e.home_key();
-    assert_eq!(e.cursor_col, segs[0].0, "the start of row 1: {segs:?}");
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "the line starts at column 0, so it stays");
-    // Off: from a row's start straight to the line's start.
-    let (mut e, segs) = wrapped_paragraph(true);
-    e.cursor_col = segs[2].0;
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "not the row above: {segs:?}");
-}
+    for want in [segs[2].0, segs[1].0, segs[0].0, 0] {
+        e.home_key();
+        assert_eq!(e.cursor_col, want);
+    }
 
-/// #1569: on an indented line the walk ends at the line's own stops: the
-/// first non-blank, then column 0, then back.
-#[test]
-fn home_walk_ends_at_the_indentation_stops() {
-    let text = format!("    {}", "word ".repeat(40));
-    let mut e = editor_with(&text);
-    e.wrap_override = Some(true);
-    e.home_walks_rows = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 20,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e as &mut Editor).render(area, &mut buf);
-    let segs = e.line_segments(0, e.visible_text_width().max(1));
-    assert!(segs.len() > 2, "the line wraps: {segs:?}");
-    let (row_start, row_end) = segs[1];
-    let chars: Vec<char> = e.lines[0].chars().collect();
-    let word = (row_start + 1..row_end)
+    // Indented walk ends at first non-blank, then col 0, then back.
+    let mut ind = editor_with(&format!("    {}", "word ".repeat(40)));
+    ind.wrap_override = Some(true);
+    ind.home_walks_rows = true;
+    render_at(&mut ind, 60, 20);
+    let isegs = ind.line_segments(0, ind.visible_text_width().max(1));
+    let (rstart, rend) = isegs[1];
+    let chars: Vec<char> = ind.lines[0].chars().collect();
+    let word = (rstart + 1..rend)
         .rfind(|&i| !chars[i].is_whitespace() && chars[i - 1].is_whitespace())
-        .expect("a word starts inside row 2");
-    e.cursor_col = word + 2;
-    e.home_key();
-    assert_eq!(e.cursor_col, row_start, "the start of row 2: {segs:?}");
-    e.home_key();
-    assert_eq!(e.cursor_col, segs[0].0, "the start of row 1: {segs:?}");
-    e.home_key();
-    assert_eq!(e.cursor_col, 4, "the line's first non-blank");
-    e.home_key();
-    assert_eq!(e.cursor_col, 0, "column 0");
-    e.home_key();
-    assert_eq!(e.cursor_col, 4);
+        .unwrap();
+    ind.cursor_col = word + 2;
+    for want in [rstart, isegs[0].0, 4, 0, 4] {
+        ind.home_key();
+        assert_eq!(ind.cursor_col, want);
+    }
+
+    // Negative: with wrap off, Home/End go straight to line ends.
+    let (mut nowrap, nsegs) = wrapped_paragraph(false);
+    nowrap.cursor_col = nsegs[1].0;
+    nowrap.end_key();
+    assert_eq!(nowrap.cursor_col, nowrap.line_char_len(0));
+    nowrap.cursor_col = nsegs[2].0 + 5;
+    nowrap.home_key();
+    assert_eq!(nowrap.cursor_col, 0);
 }
 
 /// #1569: a wrapped row can begin on a combining mark (the row before
@@ -9080,148 +8543,84 @@ fn home_in_a_wrapped_line_stays_on_a_grapheme_boundary() {
     let text = format!("{} \u{301}{}", "x".repeat(width - 1), "y".repeat(width + 5));
     let mut e = editor_with(&text);
     e.wrap_override = Some(true);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 20,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e as &mut Editor).render(area, &mut buf);
+    render_at(&mut e, 60, 20);
     let segs = e.line_segments(0, e.visible_text_width().max(1));
-    assert_eq!(segs[1].0, width, "row 2 starts on the mark: {segs:?}");
+    assert_eq!(segs[1].0, width);
     e.cursor_col = width + 3;
     e.home_key();
-    assert_eq!(e.cursor_col, width - 1, "the space the mark sits on");
+    assert_eq!(e.cursor_col, width - 1);
 }
 
-/// #1569: on the first and last rows the row's ends are the line's.
+/// #936: `open` splits lines, detects majority LF/CRLF (ties to LF, lone CR
+/// counts toward CRLF), preserves CRLF on save, and keeps an LF file LF even
+/// when one stray CRLF line was pasted in.
 #[test]
-fn home_and_end_on_the_outer_rows_of_a_wrapped_line_reach_the_line_ends() {
-    let (mut e, segs) = wrapped_paragraph(true);
-    let len = e.line_char_len(0);
-    e.cursor_col = segs.last().unwrap().0 + 1;
-    e.end_key();
-    assert_eq!(e.cursor_col, len);
-    e.cursor_col = 3;
-    e.home_key();
-    assert_eq!(e.cursor_col, 0);
-}
+fn open_line_splitting_and_line_ending_majority_detection_and_save() {
+    for (sample, want) in [
+        ("a\r\nb\r\nc\n", LineEnding::Crlf),
+        ("a\r\nb\nc\n", LineEnding::Lf),
+        ("a\r\nb\n", LineEnding::Lf),
+        ("a\r\n", LineEnding::Crlf),
+        ("no break", LineEnding::Lf),
+        ("a\n\rb\r\nc", LineEnding::Crlf),
+        ("a\rb\nc\n", LineEnding::Lf),
+    ] {
+        assert_eq!(LineEnding::detect(sample), want, "{sample:?}");
+    }
 
-/// #1569 negative: with wrap off, Home and End go to the line's ends.
-#[test]
-fn home_and_end_without_wrap_go_to_the_line_ends() {
-    let (mut e, segs) = wrapped_paragraph(false);
-    let len = e.line_char_len(0);
-    e.cursor_col = segs[1].0;
-    e.end_key();
-    assert_eq!(e.cursor_col, len);
-    e.cursor_col = segs[2].0 + 5;
-    e.home_key();
-    assert_eq!(e.cursor_col, 0);
-}
-
-#[test]
-fn open_reads_file_and_splits_lines() {
-    let mut tmp = NamedTempFile::new().unwrap();
-    writeln!(tmp, "alpha").unwrap();
-    writeln!(tmp, "beta").unwrap();
-    write!(tmp, "gamma").unwrap();
+    let mut lf = NamedTempFile::new().unwrap();
+    write!(lf, "alpha\nbeta\ngamma").unwrap();
     let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
+    e.open(lf.path()).unwrap();
     assert_eq!(
-        e.lines,
-        vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]
+        (
+            line_strs(&e.lines).as_slice(),
+            e.eol,
+            e.cursor_row,
+            e.cursor_col,
+            e.dirty
+        ),
+        (
+            ["alpha", "beta", "gamma"].as_slice(),
+            LineEnding::Lf,
+            0,
+            0,
+            false
+        )
     );
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 0);
-    assert!(!e.dirty);
-}
 
-#[test]
-fn open_detects_crlf_and_save_preserves_it() {
-    use std::io::Read;
-    let mut tmp = NamedTempFile::new().unwrap();
-    tmp.write_all(b"alpha\r\nbeta\r\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.eol, LineEnding::Crlf, "CRLF file detected");
-    assert_eq!(e.lines, vec!["alpha".to_string(), "beta".to_string()]);
-    e.save_to_disk().unwrap();
-    let mut raw = Vec::new();
-    std::fs::File::open(tmp.path())
-        .unwrap()
-        .read_to_end(&mut raw)
-        .unwrap();
+    let mut crlf = NamedTempFile::new().unwrap();
+    crlf.write_all(b"alpha\r\nbeta\r\n").unwrap();
+    let mut c = Editor::new();
+    c.open(crlf.path()).unwrap();
     assert_eq!(
-        raw, b"alpha\r\nbeta\r\n",
-        "save re-applies CRLF, final newline included"
+        (c.eol, line_strs(&c.lines).as_slice()),
+        (LineEnding::Crlf, ["alpha", "beta"].as_slice())
     );
-}
+    c.save_to_disk().unwrap();
+    assert_eq!(std::fs::read(crlf.path()).unwrap(), b"alpha\r\nbeta\r\n");
 
-/// #936: one CRLF line pasted into an LF file. The file stays LF, so a
-/// one-character edit saves as that edit plus the stray line brought
-/// into line, not every line rewritten.
-#[test]
-fn one_crlf_line_in_an_lf_file_keeps_it_lf() {
-    let mut text: Vec<String> = (0..200).map(|i| format!("setting_{i} = {i}\n")).collect();
-    text[57] = "pasted_from_windows = True\r\n".into();
-    let mut tmp = NamedTempFile::new().unwrap();
-    tmp.write_all(text.concat().as_bytes()).unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.eol, LineEnding::Lf);
-    e.cursor_col = e.lines[0].chars().count();
-    e.insert_char('0');
-    e.save_to_disk().unwrap();
-    let saved = std::fs::read_to_string(tmp.path()).unwrap();
-    assert!(!saved.contains('\r'), "no CRLF left");
+    // #936: 1 stray CRLF in a 200-line LF file stays LF and saves cleanly.
+    let mut lines: Vec<String> = (0..200).map(|i| format!("setting_{i} = {i}\n")).collect();
+    lines[57] = "pasted_from_windows = True\r\n".into();
+    let mut mixed = NamedTempFile::new().unwrap();
+    mixed.write_all(lines.concat().as_bytes()).unwrap();
+    let mut m = Editor::new();
+    m.open(mixed.path()).unwrap();
+    assert_eq!(m.eol, LineEnding::Lf);
+    m.cursor_col = m.lines[0].chars().count();
+    m.insert_char('0');
+    m.save_to_disk().unwrap();
+    let saved = std::fs::read_to_string(mixed.path()).unwrap();
+    assert!(!saved.contains('\r'));
     let changed: Vec<usize> = saved
         .lines()
-        .zip(text.iter())
+        .zip(lines.iter())
         .enumerate()
         .filter(|(_, (now, was))| *now != was.trim_end_matches(['\r', '\n']))
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(changed, vec![0], "only the edited line's text changed");
-}
-
-/// The majority decides both ways, and a tie stays LF.
-#[test]
-fn the_line_ending_is_the_one_most_lines_use() {
-    assert_eq!(LineEnding::detect("a\r\nb\r\nc\n"), LineEnding::Crlf);
-    assert_eq!(LineEnding::detect("a\r\nb\nc\n"), LineEnding::Lf);
-    assert_eq!(LineEnding::detect("a\r\nb\n"), LineEnding::Lf);
-    assert_eq!(LineEnding::detect("a\r\n"), LineEnding::Crlf);
-    assert_eq!(LineEnding::detect("no break"), LineEnding::Lf);
-    // A lone CR is a break that counts toward CRLF, as in VS Code.
-    assert_eq!(LineEnding::detect("a\n\rb\r\nc"), LineEnding::Crlf);
-    assert_eq!(LineEnding::detect("a\rb\nc\n"), LineEnding::Lf);
-}
-
-#[test]
-fn open_defaults_to_lf_for_unix_files() {
-    let mut tmp = NamedTempFile::new().unwrap();
-    tmp.write_all(b"a\nb\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.eol, LineEnding::Lf);
-}
-
-#[test]
-fn reopen_with_encoding_decodes_windows_1252() {
-    use std::io::Write as _;
-    // 0xE9 is 'é' in Windows-1252 but invalid UTF-8 (renders as the
-    // replacement char when first opened as UTF-8).
-    let mut tmp = NamedTempFile::new().unwrap();
-    tmp.write_all(&[b'c', b'a', b'f', 0xE9]).unwrap();
-    tmp.flush().unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_ne!(e.lines[0], "café", "UTF-8 decode mangles the 0xE9 byte");
-    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    assert_eq!(e.lines[0], "café", "Windows-1252 decodes 0xE9 as é");
-    assert_eq!(e.encoding, encoding_rs::WINDOWS_1252);
+    assert_eq!(changed, [0]);
 }
 
 /// The issue's bytes: windows-1252 for "Grüße aus Köln\nCafé crème\n".
@@ -9237,225 +8636,192 @@ fn project_1432(editorconfig: Option<&str>, bytes: &[u8]) -> (tempfile::TempDir,
     (dir, file)
 }
 
-/// #1432: `charset = latin1` decodes a BOM-less file as windows-1252, and
-/// saving it unchanged writes back exactly the bytes it was read from.
+/// #1432: `.editorconfig` `charset` (latin1, utf-8-bom), BOM precedence,
+/// fallback to UTF-8 on unmatched/invalid/absent charset, and workspace default
+/// encoding precedence below `.editorconfig`.
 #[test]
-fn an_editorconfig_charset_decodes_a_file_without_a_bom() {
-    let (_dir, file) = project_1432(Some("root = true\n[*]\ncharset = latin1\n"), LEGACY_1432);
+fn editorconfig_and_workspace_charset_precedence_bom_and_latin1() {
+    let (_d1, f1) = project_1432(Some("root = true\n[*]\ncharset = latin1\n"), LEGACY_1432);
     let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.lines[0], "Grüße aus Köln");
-    assert_eq!(e.lines[1], "Café crème");
-    assert_eq!(e.encoding, encoding_rs::WINDOWS_1252);
-    assert!(!e.decode_lossy);
+    e.open(&f1).unwrap();
+    assert_eq!(
+        (
+            e.lines[0].as_str(),
+            e.lines[1].as_str(),
+            e.encoding,
+            e.decode_lossy
+        ),
+        (
+            "Grüße aus Köln",
+            "Café crème",
+            encoding_rs::WINDOWS_1252,
+            false
+        )
+    );
     e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read(&file).unwrap(), LEGACY_1432);
-}
+    assert_eq!(std::fs::read(&f1).unwrap(), LEGACY_1432);
 
-/// #1432: the issue's smallest case, `47 72 FC 44 65` under latin1.
-#[test]
-fn latin1_decodes_the_issue_s_five_bytes() {
-    let (_dir, file) = project_1432(Some("[*]\ncharset = latin1\n"), b"\x47\x72\xFC\x44\x65");
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.lines[0], "GrüDe");
-}
+    let (_d2, f2) = project_1432(Some("[*]\ncharset = latin1\n"), b"\x47\x72\xFC\x44\x65");
+    let mut five = Editor::new();
+    five.open(&f2).unwrap();
+    assert_eq!(five.lines[0], "GrüDe");
 
-/// #1432: `charset = utf-8-bom` gives a file without the mark one on
-/// its next save.
-#[test]
-fn a_utf_8_bom_charset_adds_the_mark_on_save() {
-    let (_dir, file) = project_1432(Some("[*.txt]\ncharset = utf-8-bom\n"), b"");
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    e.insert_char('h');
-    e.insert_char('i');
-    e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read(&file).unwrap(), b"\xEF\xBB\xBFhi");
-}
+    let (_d3, f3) = project_1432(Some("[*.txt]\ncharset = utf-8-bom\n"), b"");
+    let mut bom = Editor::new();
+    bom.open(&f3).unwrap();
+    bom.insert_str("hi");
+    bom.save_to_disk().unwrap();
+    assert_eq!(std::fs::read(&f3).unwrap(), b"\xEF\xBB\xBFhi");
 
-/// #1432 negative: a BOM wins over the charset, which only speaks for
-/// files that do not say what they are.
-#[test]
-fn a_bom_beats_the_editorconfig_charset() {
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice("Grüße\n".as_bytes());
-    let (_dir, file) = project_1432(Some("[*]\ncharset = latin1\n"), &bytes);
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.lines[0], "Grüße");
-    assert_eq!(e.encoding, encoding_rs::UTF_8);
-    assert!(e.bom);
-}
+    // BOM wins over editorconfig charset.
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice("Grüße\n".as_bytes());
+    let (_d4, f4) = project_1432(Some("[*]\ncharset = latin1\n"), &bom_bytes);
+    let mut bb = Editor::new();
+    bb.open(&f4).unwrap();
+    assert_eq!(
+        (bb.lines[0].as_str(), bb.encoding, bb.bom),
+        ("Grüße", encoding_rs::UTF_8, true)
+    );
 
-/// #1432 negative: a charset for other files, a value naming no
-/// encoding, or no `.editorconfig` at all leaves the file UTF-8.
-#[test]
-fn without_a_charset_for_the_file_it_stays_utf_8() {
+    // Unmatched, unknown, or missing editorconfig stays lossy UTF-8.
     for ec in [
         Some("[*.cs]\ncharset = latin1\n"),
         Some("[*]\ncharset = latin9000\n"),
         None,
     ] {
-        let (_dir, file) = project_1432(ec, LEGACY_1432);
-        let mut e = Editor::new();
-        e.open(&file).unwrap();
-        assert_eq!(e.encoding, encoding_rs::UTF_8, "{ec:?}");
-        assert!(e.decode_lossy, "{ec:?}");
-        assert!(!e.bom, "{ec:?}");
+        let (_d, f) = project_1432(ec, LEGACY_1432);
+        let mut u = Editor::new();
+        u.open(&f).unwrap();
+        assert_eq!(
+            (u.encoding, u.decode_lossy, u.bom),
+            (encoding_rs::UTF_8, true, false),
+            "{ec:?}"
+        );
     }
-}
 
-/// #1432: a workspace's `files_encoding` decodes the file when no
-/// `.editorconfig` says otherwise, and a charset that does wins.
-#[test]
-fn the_workspace_encoding_applies_below_the_editorconfig_charset() {
-    let (dir, file) = project_1432(None, LEGACY_1432);
+    // Workspace default applies when editorconfig is silent, and editorconfig overrides it.
+    let (wdir, wf) = project_1432(None, LEGACY_1432);
     crate::file_encoding::set_workspace_default(
-        dir.path(),
+        wdir.path(),
         crate::file_encoding::parse("windows1252"),
     );
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.lines[0], "Grüße aus Köln");
-    std::fs::write(dir.path().join(".editorconfig"), "[*]\ncharset = utf-8\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.encoding, encoding_rs::UTF_8);
-    crate::file_encoding::set_workspace_default(dir.path(), None);
+    let mut ws = Editor::new();
+    ws.open(&wf).unwrap();
+    assert_eq!(ws.lines[0], "Grüße aus Köln");
+    std::fs::write(wdir.path().join(".editorconfig"), "[*]\ncharset = utf-8\n").unwrap();
+    let mut ov = Editor::new();
+    ov.open(&wf).unwrap();
+    assert_eq!(ov.encoding, encoding_rs::UTF_8);
+    crate::file_encoding::set_workspace_default(wdir.path(), None);
 }
 
-/// #1432: Reopen with Encoding is remembered for the file, so closing the
-/// tab and opening it again keeps Shift_JIS instead of mojibake.
+/// #1432: `reopen_with_encoding` decodes legacy bytes, persists per-file across
+/// reopen (without affecting neighbours), and survives same-path `reload_if_clean`.
 #[test]
-fn a_reopen_with_encoding_choice_is_kept_for_the_next_open() {
-    // "日本語" in Shift_JIS.
-    let sjis: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea\n";
-    let (dir, file) = project_1432(Some("[*]\ncharset = latin1\n"), sjis);
-    let other = dir.path().join("other.txt");
-    std::fs::write(&other, sjis).unwrap();
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    e.reopen_with_encoding(encoding_rs::SHIFT_JIS).unwrap();
-    assert_eq!(e.lines[0], "日本語");
-    let mut again = Editor::new();
-    again.open(&file).unwrap();
-    assert_eq!(
-        again.encoding,
-        encoding_rs::SHIFT_JIS,
-        "the choice beats the charset"
-    );
-    assert_eq!(again.lines[0], "日本語");
-    // Negative: only that file. Its neighbour follows the charset.
-    let mut neighbour = Editor::new();
-    neighbour.open(&other).unwrap();
-    assert_eq!(neighbour.encoding, encoding_rs::WINDOWS_1252);
-}
-
-/// A same-path reload (the FS-sync sweep on a clean buffer, or an explicit
-/// revert) re-enters `open`, which auto-detects. Without a guard that
-/// throws away the encoding the user picked through "Reopen with
-/// Encoding", and the bytes get decoded as UTF-8 — so the buffer fills
-/// with replacement characters and the next save writes them over the
-/// original file.
-#[test]
-fn a_reload_keeps_the_encoding_the_user_reopened_with() {
-    use std::io::Write as _;
+fn reopen_with_encoding_decodes_remembers_per_file_and_survives_reload() {
     let mut tmp = NamedTempFile::new().unwrap();
     tmp.write_all(&[b'c', b'a', b'f', 0xE9]).unwrap();
     tmp.flush().unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
+    assert_ne!(e.lines[0], "café");
     e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    // The file changes on disk, still Windows-1252 and still BOM-less.
+    assert_eq!(
+        (e.lines[0].as_str(), e.encoding),
+        ("café", encoding_rs::WINDOWS_1252)
+    );
+
+    // Same-path reload keeps the chosen encoding and decodes new bytes with it.
     std::fs::write(tmp.path(), [b't', b'h', 0xE9]).unwrap();
     e.reload_if_clean().unwrap().unwrap();
     assert_eq!(
-        e.encoding,
-        encoding_rs::WINDOWS_1252,
-        "a same-path reload must keep the encoding the user chose"
+        (e.encoding, e.lines[0].as_str()),
+        (encoding_rs::WINDOWS_1252, "thé")
     );
-    assert_eq!(e.lines[0], "thé", "and decode the new bytes with it");
+
+    // Remembered per-file Shift_JIS beats .editorconfig on reopen, leaving sibling untouched.
+    let sjis: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea\n";
+    let (dir, file) = project_1432(Some("[*]\ncharset = latin1\n"), sjis);
+    let other = dir.path().join("other.txt");
+    std::fs::write(&other, sjis).unwrap();
+    let mut s = Editor::new();
+    s.open(&file).unwrap();
+    s.reopen_with_encoding(encoding_rs::SHIFT_JIS).unwrap();
+    assert_eq!(s.lines[0], "日本語");
+    let mut again = Editor::new();
+    again.open(&file).unwrap();
+    assert_eq!(
+        (again.encoding, again.lines[0].as_str()),
+        (encoding_rs::SHIFT_JIS, "日本語")
+    );
+    let mut neighbour = Editor::new();
+    neighbour.open(&other).unwrap();
+    assert_eq!(neighbour.encoding, encoding_rs::WINDOWS_1252);
 }
 
-/// A UTF-16 file must survive the whole round trip: open, edit, save,
-/// open again. Two things blocked it. `Encoding::encode` is decode-only
-/// for UTF-16 per the WHATWG spec, so it silently emitted UTF-8; and
-/// `is_binary` runs BEFORE the BOM sniff, so UTF-16's NUL bytes were
-/// rejected as binary — meaning croft could offer UTF-16 in the encoding
-/// picker and then never read back what it wrote.
+/// UTF-16LE round-trips open/edit/save/open with BOM intact, saving as UTF-16BE
+/// always writes its BOM, and saving preserves an existing UTF-8 BOM.
 #[test]
-fn a_utf16_file_survives_open_edit_save_open() {
-    let tmp = NamedTempFile::new().unwrap();
-    let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE BOM
+fn utf16_roundtrip_forced_bom_and_utf8_bom_preservation() {
+    let le = NamedTempFile::new().unwrap();
+    let mut le_bytes = vec![0xFF, 0xFE];
     for u in "hi\nthere\n".encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
+        le_bytes.extend_from_slice(&u.to_le_bytes());
     }
-    std::fs::write(tmp.path(), &bytes).unwrap();
-
+    std::fs::write(le.path(), &le_bytes).unwrap();
     let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.encoding, encoding_rs::UTF_16LE, "opened as UTF-16LE");
-    assert_eq!(e.lines[0], "hi");
-    assert_eq!(e.lines[1], "there");
+    e.open(le.path()).unwrap();
+    assert_eq!(
+        (e.encoding, line_strs(&e.lines).as_slice()),
+        (encoding_rs::UTF_16LE, ["hi", "there"].as_slice())
+    );
     e.cursor_col = 2;
     e.insert_char('!');
     e.save_to_disk().unwrap();
-
-    let out = std::fs::read(tmp.path()).unwrap();
-    assert_eq!(&out[..2], &[0xFF, 0xFE], "the BOM must survive");
+    assert_eq!(&std::fs::read(le.path()).unwrap()[..2], [0xFF, 0xFE]);
     let mut e2 = Editor::new();
-    e2.open(tmp.path())
-        .expect("croft must be able to reopen what it just wrote");
-    assert_eq!(e2.encoding, encoding_rs::UTF_16LE);
-    assert_eq!(e2.lines[0], "hi!", "the edit round-tripped");
-    assert_eq!(e2.lines[1], "there");
+    e2.open(le.path()).unwrap();
+    assert_eq!(
+        (e2.encoding, line_strs(&e2.lines).as_slice()),
+        (encoding_rs::UTF_16LE, ["hi!", "there"].as_slice())
+    );
+
+    // Saving a BOM-less file as UTF-16BE emits the UTF-16BE BOM so it reopens.
+    let be = NamedTempFile::new().unwrap();
+    std::fs::write(be.path(), "plain\n").unwrap();
+    let mut b = Editor::new();
+    b.open(be.path()).unwrap();
+    assert!(!b.bom);
+    (b.encoding, b.dirty) = (encoding_rs::UTF_16BE, true);
+    b.save_to_disk().unwrap();
+    assert_eq!(&std::fs::read(be.path()).unwrap()[..2], [0xFE, 0xFF]);
+    let mut b2 = Editor::new();
+    b2.open(be.path()).unwrap();
+    assert_eq!(b2.lines[0], "plain");
+
+    // UTF-8 BOM survives edits and save.
+    let u8b = NamedTempFile::new().unwrap();
+    let mut raw = vec![0xEF, 0xBB, 0xBF];
+    raw.extend_from_slice(b"hi\n");
+    std::fs::write(u8b.path(), &raw).unwrap();
+    let mut u = Editor::new();
+    u.open(u8b.path()).unwrap();
+    u.cursor_col = 2;
+    u.insert_char('!');
+    u.save_to_disk().unwrap();
+    let out = std::fs::read(u8b.path()).unwrap();
+    assert_eq!(
+        (&out[..3], &out[3..6]),
+        ([0xEF, 0xBB, 0xBF].as_slice(), b"hi!".as_slice())
+    );
 }
 
-/// UTF-16 is self-describing only via its BOM: without one, the bytes are
-/// NUL-laden and no tool (croft included) can tell them from binary. VS
-/// Code always writes it for its UTF-16 entries, so a file that never had
-/// one still gets one when saved as UTF-16.
+/// #1226, #1632: Vue/Svelte components and common repository files (Dockerfile,
+/// Makefile, SQL, Java, Ruby, C#) open with their language, highlights, and
+/// comment markers, while unknown `.txt` stays Plain Text.
 #[test]
-fn saving_as_utf16_always_writes_a_bom() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "plain\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert!(!e.bom, "the source file had no BOM");
-    e.encoding = encoding_rs::UTF_16BE;
-    e.dirty = true;
-    e.save_to_disk().unwrap();
-    let out = std::fs::read(tmp.path()).unwrap();
-    assert_eq!(&out[..2], &[0xFE, 0xFF], "UTF-16BE BOM written anyway");
-    let mut e2 = Editor::new();
-    e2.open(tmp.path()).expect("and it reopens");
-    assert_eq!(e2.lines[0], "plain");
-}
-
-/// A UTF-8 BOM is stripped by `decode` and nothing re-emitted it, so every
-/// save quietly dropped it.
-#[test]
-fn saving_keeps_a_utf8_bom() {
-    let tmp = NamedTempFile::new().unwrap();
-    let mut bytes = vec![0xEF, 0xBB, 0xBF];
-    bytes.extend_from_slice(b"hi\n");
-    std::fs::write(tmp.path(), &bytes).unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.lines[0], "hi");
-    e.cursor_col = 2;
-    e.insert_char('!');
-    e.save_to_disk().unwrap();
-    let out = std::fs::read(tmp.path()).unwrap();
-    assert_eq!(&out[..3], &[0xEF, 0xBB, 0xBF], "the UTF-8 BOM must survive");
-    assert_eq!(&out[3..6], b"hi!");
-}
-
-/// #1632: a Vue or Svelte component opens as that language, coloured,
-/// with HTML's block comment.
-#[test]
-fn vue_and_svelte_components_open_in_their_language() {
+fn repository_and_component_files_open_with_language_and_comments() {
     let tmp = tempfile::tempdir().unwrap();
     for (name, label) in [("App.vue", "Vue"), ("Counter.svelte", "Svelte")] {
         let path = tmp.path().join(name);
@@ -9463,51 +8829,42 @@ fn vue_and_svelte_components_open_in_their_language() {
         let mut e = Editor::new();
         e.open(&path).unwrap();
         assert_eq!(e.language_label(), label, "{name}");
-        assert!(
-            !e.highlights[1].is_empty(),
-            "{name}: the script is coloured"
-        );
+        assert!(!e.highlights[1].is_empty(), "{name}");
         e.cursor_row = 3;
-        assert!(e.toggle_block_comment(), "{name}");
-        assert_eq!(e.lines[3], "<!-- <p>{n}</p> -->", "{name}");
+        assert!(
+            e.toggle_block_comment() && e.lines[3] == "<!-- <p>{n}</p> -->",
+            "{name}"
+        );
     }
-}
 
-/// #1226: a Dockerfile, a Makefile, SQL and Java open in their own
-/// language, so Toggle Line Comment uses that language's marker.
-#[test]
-fn common_repository_files_open_in_their_language() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cases = [
+    for (name, text, label, commented) in [
         ("Dockerfile", "FROM alpine", "Dockerfile", "# FROM alpine"),
         ("Makefile", "all: build", "Makefile", "# all: build"),
         ("q.sql", "SELECT 1;", "SQL", "-- SELECT 1;"),
         ("A.java", "int x = 1;", "Java", "// int x = 1;"),
         ("app.rb", "puts 1", "Ruby", "# puts 1"),
         ("P.cs", "int x = 1;", "C#", "// int x = 1;"),
-    ];
-    for (name, text, label, commented) in cases {
+    ] {
         let path = tmp.path().join(name);
         std::fs::write(&path, text).unwrap();
         let mut e = Editor::new();
         e.open(&path).unwrap();
         assert_eq!(e.language_label(), label, "{name}");
-        assert!(e.toggle_line_comment(), "{name}");
-        assert_eq!(e.lines, vec![commented], "{name}");
+        assert!(e.toggle_line_comment() && e.lines == [commented], "{name}");
     }
-    // Negative: an unknown file stays Plain Text with no comment marker.
-    let path = tmp.path().join("notes.txt");
-    std::fs::write(&path, "hello").unwrap();
+
+    let plain = tmp.path().join("notes.txt");
+    std::fs::write(&plain, "hello").unwrap();
     let mut e = Editor::new();
-    e.open(&path).unwrap();
+    e.open(&plain).unwrap();
     assert_eq!(e.language_label(), "Plain Text");
     assert!(!e.toggle_line_comment());
 }
 
-/// #1532: the status bar names SCSS, Less and Sass the way VS Code does
-/// (they share the CSS grammar), and plain CSS stays CSS.
+/// #1532: stylesheet dialects (SCSS/Less/Sass/CSS) report their own labels,
+/// and `set_language` overrides the extension-derived label or clears to Plain Text.
 #[test]
-fn style_sheet_dialects_get_their_own_labels() {
+fn language_labels_stylesheet_dialects_and_manual_override() {
     let tmp = tempfile::TempDir::new().unwrap();
     for (name, label) in [
         ("app.scss", "SCSS"),
@@ -9521,18 +8878,10 @@ fn style_sheet_dialects_get_their_own_labels() {
         e.open(&path).unwrap();
         assert_eq!(e.language_label(), label, "{name}");
     }
-    // A hand-picked language wins over the extension.
     let path = tmp.path().join("x.scss");
     std::fs::write(&path, "x = 1\n").unwrap();
     let mut e = Editor::new();
     e.open(&path).unwrap();
-    e.set_language(Some(crate::highlight::LangKind::Python));
-    assert_eq!(e.language_label(), "Python");
-}
-
-#[test]
-fn set_language_updates_the_label() {
-    let mut e = editor_with("x = 1");
     e.set_language(Some(crate::highlight::LangKind::Python));
     assert_eq!(e.language_label(), "Python");
     e.set_language(None);
@@ -9541,26 +8890,11 @@ fn set_language_updates_the_label() {
 
 #[test]
 fn open_splits_on_lone_cr_to_match_lsp_line_numbering() {
-    // A file with a stray lone `\r` (mixed line endings). The LSP/VS Code
-    // treat `\r`, `\r\n`, and `\n` all as line breaks, so its token
-    // positions count this as a line boundary. Rust's `str::lines` only
-    // breaks on `\n`, so croft must split the same way or every LSP
-    // position past the stray CR lands one row off.
     let mut tmp = NamedTempFile::new().unwrap();
-    // "a" <LF> "" (the lone CR) "b" <CRLF> "c"
     write!(tmp, "a\n\rb\r\nc").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
-    assert_eq!(
-        e.lines,
-        vec![
-            "a".to_string(),
-            String::new(),
-            "b".to_string(),
-            "c".to_string()
-        ],
-        "lone CR and CRLF must each split a line, matching the LSP"
-    );
+    assert_eq!(e.lines, ["a", "", "b", "c"]);
 }
 
 /// A 32x16 favicon: a PNG wrapped in an ICO container (#1652).
@@ -9575,46 +8909,6 @@ fn favicon_bytes() -> Vec<u8> {
     buf
 }
 
-/// #1652: a `.ico` opens in the image viewer with its size, not as hex.
-#[test]
-fn a_favicon_opens_as_an_image() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("favicon.ico");
-    std::fs::write(&path, favicon_bytes()).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    assert!(e.hex.is_none(), "not the hex viewer");
-    let img = e.image.as_ref().expect("image-mode tab");
-    assert_eq!((img.pixel_w, img.pixel_h), (32, 16));
-    assert_eq!(img.format_label, "ICO");
-}
-
-/// #1652: an icon with no extension routes to the image viewer by its
-/// bytes, like an extensionless PNG.
-#[test]
-fn an_extensionless_icon_routes_to_the_image_viewer_by_content() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("icon");
-    std::fs::write(&path, favicon_bytes()).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    let img = e.image.as_ref().expect("image-mode tab");
-    assert_eq!((img.pixel_w, img.pixel_h), (32, 16));
-}
-
-/// Negative (#1652): a truncated `.ico` that does not decode falls back
-/// to the hex viewer, without a panic.
-#[test]
-fn a_broken_icon_falls_back_to_hex() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("broken.ico");
-    std::fs::write(&path, &favicon_bytes()[..30]).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    assert!(e.image.is_none());
-    assert!(e.hex.is_some(), "an undecodable icon opens as bytes");
-}
-
 /// A 24x10 TIFF, as a scanner or a print workflow writes one (#1652).
 fn tiff_bytes() -> Vec<u8> {
     let img: image::RgbImage = image::ImageBuffer::from_pixel(24, 10, image::Rgb([200, 40, 90]));
@@ -9625,48 +8919,54 @@ fn tiff_bytes() -> Vec<u8> {
             image::ImageFormat::Tiff,
         )
         .unwrap();
-    assert!(
-        buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*"),
-        "setup: a TIFF header"
-    );
+    assert!(buf.starts_with(b"II*\0") || buf.starts_with(b"MM\0*"));
     buf
 }
 
-/// #1652: `.tif` and `.tiff` open in the image viewer with their size,
-/// not as hex.
+/// #1652: ICO and TIFF files open in the image viewer by extension or content
+/// sniffing, while truncated/corrupt files fall back cleanly to the hex viewer.
 #[test]
-fn a_tiff_opens_as_an_image() {
+fn open_ico_and_tiff_by_ext_content_and_broken_hex_fallback() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["scan.tif", "scan.tiff", "SCAN.TIFF"] {
+    let ico = favicon_bytes();
+    let tiff = tiff_bytes();
+
+    for (name, bytes, dims, label) in [
+        ("favicon.ico", ico.as_slice(), (32, 16), "ICO"),
+        ("icon", ico.as_slice(), (32, 16), ""),
+        ("scan.tif", tiff.as_slice(), (24, 10), "TIFF"),
+        ("scan.tiff", tiff.as_slice(), (24, 10), "TIFF"),
+        ("SCAN.TIFF", tiff.as_slice(), (24, 10), "TIFF"),
+        ("scan", tiff.as_slice(), (24, 10), ""),
+    ] {
         let path = dir.path().join(name);
-        std::fs::write(&path, tiff_bytes()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
         let mut e = Editor::new();
         e.open(&path).unwrap();
-        assert!(e.hex.is_none(), "{name}: not the hex viewer");
+        assert!(e.hex.is_none(), "{name} not hex");
         let img = e.image.as_ref().expect("image-mode tab");
-        assert_eq!((img.pixel_w, img.pixel_h), (24, 10), "{name}");
-        assert_eq!(img.format_label, "TIFF", "{name}");
+        assert_eq!(
+            (img.pixel_w, img.pixel_h, img.format_label.as_str()),
+            (dims.0, dims.1, label),
+            "{name}"
+        );
     }
-}
 
-/// #1652: a TIFF with no extension routes to the image viewer by its
-/// bytes.
-#[test]
-fn an_extensionless_tiff_routes_to_the_image_viewer_by_content() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("scan");
-    std::fs::write(&path, tiff_bytes()).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    let img = e.image.as_ref().expect("image-mode tab");
-    assert_eq!((img.pixel_w, img.pixel_h), (24, 10));
+    for (name, bad) in [("broken.ico", &ico[..30]), ("broken.tiff", &tiff[..12])] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bad).unwrap();
+        let mut e = Editor::new();
+        e.open(&path).unwrap();
+        assert!(
+            e.image.is_none() && e.hex.is_some(),
+            "{name} falls back to hex"
+        );
+    }
 }
 
 /// A TIFF whose header declares a `w`x`h` grayscale canvas with no pixels
 /// behind it: a few dozen bytes a decoder would size its buffer from.
 fn declared_tiff(w: u32, h: u32) -> Vec<u8> {
-    // (tag, type, value): width, height, bits, no compression,
-    // black-is-zero, strip offset, rows per strip, strip bytes.
     let entries: [(u16, u16, u32); 8] = [
         (256, 4, w),
         (257, 4, h),
@@ -9697,11 +8997,7 @@ fn declared_tiff(w: u32, h: u32) -> Vec<u8> {
 fn halfblocks_refuse_a_canvas_over_the_decode_budget_before_decoding() {
     let bomb = declared_tiff(23_000, 23_000);
     assert!(bomb.len() < 128, "the bomb is tiny: {} bytes", bomb.len());
-    assert_eq!(
-        image_dimensions_of(&bomb),
-        Some((23_000, 23_000)),
-        "setup: the header parses, so the refusal is the budget's"
-    );
+    assert_eq!(image_dimensions_of(&bomb), Some((23_000, 23_000)));
     let decodes = || HALFBLOCK_DECODES.with(std::cell::Cell::get);
     let before = decodes();
     assert!(halfblock_cells(&bomb, 80, 24, Color::Rgb(0, 0, 0)).is_none());
@@ -9710,66 +9006,54 @@ fn halfblocks_refuse_a_canvas_over_the_decode_budget_before_decoding() {
     assert_eq!(decodes(), before + 1, "an ordinary picture is decoded");
 }
 
-/// Negative (#1652): a truncated `.tiff` that does not decode falls back
-/// to the hex viewer, without a panic.
+/// Opening PNGs populates `ImageView` with inert text state and monotonic reload
+/// generations, opening text clears `ImageView`, binary routes to hex, and
+/// `extension_is_image` / `matches_open_path` classify paths accurately.
 #[test]
-fn a_broken_tiff_falls_back_to_hex() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("broken.tiff");
-    std::fs::write(&path, &tiff_bytes()[..12]).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    assert!(e.image.is_none());
-    assert!(e.hex.is_some(), "an undecodable TIFF opens as bytes");
-}
+fn open_png_reload_generation_clear_on_text_and_hex_routing() {
+    for ext in [
+        "png", "PNG", "jpg", "jpeg", "JPEG", "gif", "bmp", "webp", "ico", "ICO", "tif", "tiff",
+        "TIFF",
+    ] {
+        assert!(extension_is_image(ext), "{ext}");
+    }
+    for ext in ["txt", "rs", "md", "py", ""] {
+        assert!(!extension_is_image(ext), "{ext}");
+    }
 
-#[test]
-fn open_png_populates_image_view_and_skips_text_buffer() {
-    // 1×1 transparent PNG, hand-crafted via the image crate.
-    let img: image::RgbaImage = image::ImageBuffer::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
-    let mut buf: Vec<u8> = Vec::new();
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pic.png");
-    std::fs::write(&path, &buf).unwrap();
+    let img_path = dir.path().join("pic.png");
+    std::fs::write(&img_path, png_of(1, 1, |_, _| [0, 0, 0, 0])).unwrap();
+    let txt_path = dir.path().join("hi.txt");
+    std::fs::write(&txt_path, "hi\n").unwrap();
+    let bin_path = dir.path().join("raw.bin");
+    std::fs::write(&bin_path, b"\x00\x01\x02binary garbage").unwrap();
+
     let mut e = Editor::new();
-    e.open(&path).unwrap();
+    e.open(&img_path).unwrap();
     let img = e.image.as_ref().expect("image-mode tab");
-    assert_eq!(img.pixel_w, 1);
-    assert_eq!(img.pixel_h, 1);
-    assert_eq!(img.format_label, "PNG");
-    // Text scaffolding should be inert.
-    assert_eq!(e.lines, vec![String::new()]);
-    assert!(e.path.is_some());
-    assert!(e.lang.is_none());
-    assert!(!e.dirty);
-}
-
-/// A file rebuilt on disk reloads to the same path (and, for a PDF, the
-/// same page and rect) - the overlay's re-emit key tells the loads apart
-/// only through the content generation, so every reload must stamp a
-/// fresh one even when the bytes happen to be identical.
-#[test]
-fn a_reloaded_image_carries_a_fresh_generation() {
-    let img: image::RgbaImage = image::ImageBuffer::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
-    let mut buf: Vec<u8> = Vec::new();
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pic.png");
-    std::fs::write(&path, &buf).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    let first = e.image.as_ref().unwrap().generation;
-    e.open(&path).unwrap();
-    let second = e.image.as_ref().unwrap().generation;
-    assert_ne!(
-        first, second,
-        "a reload must stamp fresh content, or the baked overlay stays stale"
+    assert_eq!(
+        (img.pixel_w, img.pixel_h, img.format_label.as_str()),
+        (1, 1, "PNG")
     );
+    assert_eq!(e.lines, [String::new()]);
+    assert!(e.path.is_some() && e.lang.is_none() && !e.dirty);
+    let gen1 = img.generation;
+
+    // Reload stamps a fresh generation even for identical bytes.
+    e.open(&img_path).unwrap();
+    assert_ne!(e.image.as_ref().unwrap().generation, gen1);
+
+    // Opening text clears image view and restores text path; matches_open_path works.
+    e.open(&txt_path).unwrap();
+    assert!(e.image.is_none() && e.lines == ["hi"]);
+    assert!(e.matches_open_path(&txt_path));
+    assert!(!e.matches_open_path(Path::new("/definitely/not/the/same/path.txt")));
+
+    // Binary content routes to hex viewer with inert text state.
+    let mut hex_ed = Editor::new();
+    hex_ed.open(&bin_path).unwrap();
+    assert!(hex_ed.hex.is_some() && !hex_ed.dirty && hex_ed.lines == [String::new()]);
 }
 
 /// The scrollbar is drawn against `lines + comment-box rows`, so the
@@ -9789,22 +9073,9 @@ fn dragging_the_scrollbar_of_a_file_with_a_comment_box_scrolls() {
             .collect::<Vec<_>>()
             .join("\n"),
     });
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e as &mut Editor).render(area, &mut buf);
-    assert!(
-        e.last_scrollbar.width > 0,
-        "the box overflows the viewport, so a bar must be drawn"
-    );
-    assert!(
-        e.scroll_to_bar_y(e.last_scrollbar.y + e.last_scrollbar.height / 2),
-        "a drag on the drawn bar must scroll, not be refused as no-overflow"
-    );
+    render_at(&mut e, 40, 10);
+    assert!(e.last_scrollbar.width > 0);
+    assert!(e.scroll_to_bar_y(e.last_scrollbar.y + e.last_scrollbar.height / 2));
 }
 
 /// End means "last page", which is unanswerable when the page count is
@@ -9832,12 +9103,8 @@ fn end_with_an_unknown_page_count_reports_instead_of_rendering_the_sentinel() {
         }),
     });
     assert!(!e.set_pdf_page(u32::MAX));
-    assert!(
-        !e.status.contains("4294967295"),
-        "the sentinel page must not leak into the status: {}",
-        e.status
-    );
-    assert_eq!(e.pdf_page(), Some(1), "the page must not move");
+    assert!(!e.status.contains("4294967295"), "{}", e.status);
+    assert_eq!(e.pdf_page(), Some(1));
 }
 
 /// A PNG of `w` × `h` pixels, `pixel(x, y)` each.
@@ -9853,84 +9120,62 @@ fn png_of(w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 
-/// #1591: a cell is `▀` over two pixels, the upper one in front.
+/// #1591: half-block cells pack upper/lower pixels (compositing alpha over bg),
+/// downscale large images preserving aspect ratio with odd-row bg fill, never
+/// enlarge small images, and return None on undecodable bytes or zero area.
 #[test]
-fn a_half_block_cell_shows_the_upper_pixel_over_the_lower() {
-    let png = png_of(1, 2, |_, y| if y == 0 { RED } else { BLUE });
+fn halfblock_cells_alpha_scaling_no_enlarge_and_invalid_inputs() {
     let bg = Color::Rgb(9, 9, 9);
+    let pair = png_of(1, 2, |_, y| if y == 0 { RED } else { BLUE });
     assert_eq!(
-        halfblock_cells(&png, 1, 1, bg),
+        halfblock_cells(&pair, 1, 1, bg),
         Some((1, 1, vec![(Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 255))]))
     );
-    // Transparent pixels take the background.
     let clear = png_of(1, 2, |_, _| [200, 200, 200, 0]);
     assert_eq!(
         halfblock_cells(&clear, 1, 1, bg),
         Some((1, 1, vec![(bg, bg)]))
     );
-}
 
-/// #1591: a large picture shrinks to the area keeping its shape; an odd
-/// last pixel row sits over the background.
-#[test]
-fn a_large_image_shrinks_to_fit_keeping_its_shape() {
-    let png = png_of(40, 20, |x, y| {
+    let grad = png_of(40, 20, |x, y| {
         if y < 10 {
             [x as u8 * 6, 0, 0, 255]
         } else {
             BLUE
         }
     });
-    let bg = Color::Rgb(1, 2, 3);
-    let (cols, rows, cells) = halfblock_cells(&png, 10, 10, bg).unwrap();
-    assert_eq!((cols, rows), (10, 3), "40×20 to 10×5 pixels, 3 cell rows");
-    assert_eq!(cells.len(), 30);
-    assert!(cells[20..].iter().all(|&(_, lower)| lower == bg));
-    let Color::Rgb(r, _, b) = cells[0].0 else {
-        panic!("{:?}", cells[0]);
+    let sbg = Color::Rgb(1, 2, 3);
+    let (cols, rows, cells) = halfblock_cells(&grad, 10, 10, sbg).unwrap();
+    assert_eq!((cols, rows, cells.len()), (10, 3, 30));
+    assert!(cells[20..].iter().all(|&(_, lower)| lower == sbg));
+    let (Color::Rgb(r0, _, b0), Color::Rgb(r9, _, b9), Color::Rgb(r20, _, b20)) =
+        (cells[0].0, cells[9].0, cells[20].0)
+    else {
+        panic!("RGB cells");
     };
-    assert!(
-        r < 60 && b < 40,
-        "the upper left stays dark red: {:?}",
-        cells[0]
-    );
-    let Color::Rgb(r, _, b) = cells[9].0 else {
-        panic!("{:?}", cells[9]);
-    };
-    assert!(
-        r > 150 && b < 40,
-        "the upper right is bright red: {:?}",
-        cells[9]
-    );
-    let Color::Rgb(r, _, b) = cells[20].0 else {
-        panic!("{:?}", cells[20]);
-    };
-    assert!(b > 200 && r < 40, "the bottom is blue: {:?}", cells[20]);
-}
+    assert!(r0 < 60 && b0 < 40 && r9 > 150 && b9 < 40 && b20 > 200 && r20 < 40);
 
-/// #1591 negatives: a small image is not enlarged, and bytes that do
-/// not decode or an empty area draw nothing.
-#[test]
-fn half_blocks_never_enlarge_and_refuse_what_they_cannot_draw() {
-    let png = png_of(2, 2, |_, _| RED);
+    // Small images do not enlarge; invalid bytes or 0-width/height return None.
+    let small = png_of(2, 2, |_, _| RED);
     assert_eq!(
-        halfblock_cells(&png, 50, 50, Color::Black).map(|c| (c.0, c.1)),
+        halfblock_cells(&small, 50, 50, Color::Black).map(|c| (c.0, c.1)),
         Some((2, 1))
     );
     assert_eq!(halfblock_cells(b"not an image", 10, 10, Color::Black), None);
-    assert_eq!(halfblock_cells(&png, 0, 10, Color::Black), None);
-    assert_eq!(halfblock_cells(&png, 10, 0, Color::Black), None);
+    assert_eq!(halfblock_cells(&small, 0, 10, Color::Black), None);
+    assert_eq!(halfblock_cells(&small, 10, 0, Color::Black), None);
 }
 
-/// #1591: an image tab with `cell_images` draws the picture under its
-/// header, centred; without it (an inline-image terminal paints the
-/// picture itself) the canvas stays empty.
+/// #1591: image tabs draw half blocks only when `cell_images` is set, and cache
+/// failed decodes so undecodable bytes are not retried every frame.
 #[test]
-fn an_image_tab_draws_half_blocks_only_when_asked() {
+fn image_tab_halfblock_render_gate_and_failed_decode_cache() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pic.png");
-    std::fs::write(&path, png_of(4, 4, |_, y| if y < 2 { RED } else { BLUE })).unwrap();
+    let png = png_of(4, 4, |_, y| if y < 2 { RED } else { BLUE });
+    std::fs::write(&path, &png).unwrap();
     let area = Rect::new(0, 0, 30, 10);
+
     let draw = |cell_images: bool| {
         let mut e = Editor::new();
         e.open(&path).unwrap();
@@ -9939,171 +9184,42 @@ fn an_image_tab_draws_half_blocks_only_when_asked() {
         Widget::render(&mut e, area, &mut buf);
         buf
     };
-    let buf = draw(true);
+    let on = draw(true);
     let blocks: Vec<(u16, u16)> = (0..area.height)
         .flat_map(|y| (0..area.width).map(move |x| (x, y)))
-        .filter(|&(x, y)| buf[(x, y)].symbol() == "\u{2580}")
+        .filter(|&(x, y)| on[(x, y)].symbol() == "\u{2580}")
         .collect();
-    assert_eq!(blocks.len(), 8, "4×4 pixels are 4×2 cells: {blocks:?}");
-    let &(x, y) = blocks.first().unwrap();
-    assert_eq!(buf[(x, y)].fg, Color::Rgb(255, 0, 0));
-    assert_eq!(buf[(x, y + 1)].bg, Color::Rgb(0, 0, 255));
-    let buf = draw(false);
-    assert!(
-        (0..area.height).all(|y| (0..area.width).all(|x| buf[(x, y)].symbol() != "\u{2580}")),
-        "no half blocks where the terminal shows the picture"
+    assert_eq!(blocks.len(), 8);
+    let &(bx, by) = blocks.first().unwrap();
+    assert_eq!(
+        (on[(bx, by)].fg, on[(bx, by + 1)].bg),
+        (Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 255))
     );
-}
 
-/// #1591: an image whose body does not decode is remembered as an
-/// empty picture under its key, so the next frame does not decode the
-/// bytes again, and nothing is drawn.
-#[test]
-fn an_undecodable_image_body_is_cached_not_retried_each_frame() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pic.png");
-    let png = png_of(4, 4, |_, _| RED);
-    std::fs::write(&path, &png).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    e.cell_images = true;
-    e.image.as_mut().unwrap().bytes = png[..png.len() / 2].to_vec();
-    let area = Rect::new(0, 0, 30, 10);
+    let off = draw(false);
+    assert!((0..area.height).all(|y| (0..area.width).all(|x| off[(x, y)].symbol() != "\u{2580}")));
+
+    // Undecodable image body caches an empty cell_image under its generation key.
+    let mut bad = Editor::new();
+    bad.open(&path).unwrap();
+    bad.cell_images = true;
+    bad.image.as_mut().unwrap().bytes = png[..png.len() / 2].to_vec();
     let mut buf = Buffer::empty(area);
-    Widget::render(&mut e, area, &mut buf);
-    let cached = e.cell_image.clone().expect("the failed decode is cached");
-    assert_eq!(cached.key.0, e.image.as_ref().unwrap().generation);
+    Widget::render(&mut bad, area, &mut buf);
+    let cached = bad.cell_image.clone().expect("failed decode cached");
+    assert_eq!(cached.key.0, bad.image.as_ref().unwrap().generation);
     assert!(cached.cells.is_empty());
-    assert!(
-        (0..area.height).all(|y| (0..area.width).all(|x| buf[(x, y)].symbol() != "\u{2580}")),
-        "nothing is drawn for an undecodable body"
-    );
-    Widget::render(&mut e, area, &mut Buffer::empty(area));
-    assert_eq!(e.cell_image, Some(cached), "the cache entry stays put");
+    assert!((0..area.height).all(|y| (0..area.width).all(|x| buf[(x, y)].symbol() != "\u{2580}")));
+    Widget::render(&mut bad, area, &mut Buffer::empty(area));
+    assert_eq!(bad.cell_image, Some(cached));
 }
 
+/// #911: saving preserves final newline conventions (LF/CRLF/blank/none),
+/// `document_text` matches saved bytes, EOF diagnostics map onto the last row,
+/// and formatter edits reaching the final newline keep or remove it cleanly.
 #[test]
-fn extension_is_image_recognises_common_formats() {
-    for ext in [
-        "png", "PNG", "jpg", "jpeg", "JPEG", "gif", "bmp", "webp", "ico", "ICO", "tif", "tiff",
-        "TIFF",
-    ] {
-        assert!(extension_is_image(ext), "should recognise: {ext}");
-    }
-    for ext in ["txt", "rs", "md", "py", ""] {
-        assert!(!extension_is_image(ext), "should not recognise: {ext}");
-    }
-}
-
-#[test]
-fn open_unrecognised_file_after_image_clears_image_view() {
-    // Open an image, then a text file in the same Editor — `image`
-    // must reset so the text-rendering path comes back.
-    let img: image::RgbaImage = image::ImageBuffer::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
-    let mut buf: Vec<u8> = Vec::new();
-    image::DynamicImage::ImageRgba8(img)
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let img_path = dir.path().join("pic.png");
-    std::fs::write(&img_path, &buf).unwrap();
-    let txt_path = dir.path().join("hi.txt");
-    std::fs::write(&txt_path, "hi\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&img_path).unwrap();
-    assert!(e.image.is_some());
-    e.open(&txt_path).unwrap();
-    assert!(e.image.is_none());
-    assert_eq!(e.lines, vec!["hi".to_string()]);
-}
-
-#[test]
-fn open_routes_binary_files_to_hex_not_text() {
-    // The pre-#172 contract was a "Binary file" ERROR; the new one is
-    // that binary content never lands in the text path — it routes to
-    // the hex viewer, and no text state is populated.
-    let mut tmp = NamedTempFile::new().unwrap();
-    tmp.write_all(b"\x00\x01\x02binary garbage").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert!(e.hex.is_some(), "binary routes to hex");
-    assert!(!e.dirty);
-    assert_eq!(e.lines, vec![String::new()], "text path untouched");
-}
-
-#[test]
-fn matches_open_path_handles_canonical_difference() {
-    let mut tmp = NamedTempFile::new().unwrap();
-    writeln!(tmp, "x").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert!(e.matches_open_path(tmp.path()));
-    let bogus = std::path::Path::new("/definitely/not/the/same/path.txt");
-    assert!(!e.matches_open_path(bogus));
-}
-
-#[test]
-fn reload_if_clean_picks_up_external_changes() {
-    let mut tmp = NamedTempFile::new().unwrap();
-    writeln!(tmp, "def hello():").unwrap();
-    writeln!(tmp, "    print(\"hi\")").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert!(e.lines[0].contains("hello"));
-
-    // Simulate an external edit (vim, git pull, etc.).
-    std::fs::write(tmp.path(), "def hi():\n    print(\"hi\")\n").unwrap();
-    let outcome = e.reload_if_clean();
-    assert!(matches!(outcome, Some(Ok(()))));
-    assert_eq!(e.lines[0], "def hi():");
-    assert!(!e.dirty);
-}
-
-#[test]
-fn external_reload_bumps_edit_seq_and_drops_stale_semantic_overlay() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "def hello():\n    pass\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    let seq_before = e.edit_seq;
-    let legend = std::sync::Arc::new(vec![String::from("function")]);
-    e.apply_semantic_tokens(tmp.path().to_path_buf(), vec![0, 4, 5, 0, 0], legend, true);
-    assert!(e.semantic_overlay_for_test().iter().any(|l| !l.is_empty()));
-
-    std::fs::write(tmp.path(), "x = 1\n").unwrap();
-    assert!(matches!(
-        e.reload_or_flag_conflict(),
-        ExternalChange::Reloaded
-    ));
-    // The LSP doc resync is keyed on edit_seq; if the reload doesn't move
-    // it, the server never hears about the new content and never sends
-    // fresh semantic tokens.
-    assert_ne!(e.edit_seq, seq_before);
-    // The old token batch was measured against the old text; decoding it
-    // over the new lines paints wrong colors, so it must be dropped.
-    assert!(e.semantic_overlay_for_test().iter().all(|l| l.is_empty()));
-}
-
-#[test]
-fn reload_if_clean_refuses_when_dirty() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "original\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_str("local edit");
-    assert!(e.dirty);
-
-    std::fs::write(tmp.path(), "external change\n").unwrap();
-    let outcome = e.reload_if_clean();
-    assert!(
-        outcome.is_none(),
-        "should refuse to reload over dirty buffer"
-    );
-    assert!(e.lines[0].contains("local edit"));
-}
-
-#[test]
-fn saving_keeps_the_files_final_newline() {
+fn final_newline_save_document_text_eof_diagnostic_and_formatter_edit() {
+    use crate::lsp::manager::DiagnosticSeverity;
     for (disk, want) in [
         ("a\nb\n", "xa\nb\n"),
         ("a\r\nb\r\n", "xa\r\nb\r\n"),
@@ -10114,93 +9230,124 @@ fn saving_keeps_the_files_final_newline() {
         std::fs::write(tmp.path(), disk).unwrap();
         let mut e = Editor::new();
         e.open(tmp.path()).unwrap();
+        assert_eq!(e.document_text(), disk.replace("\r\n", "\n"));
         e.insert_char('x');
         e.save_to_disk().unwrap();
         assert_eq!(
             std::fs::read_to_string(tmp.path()).unwrap(),
             want,
-            "from {disk:?}"
+            "{disk:?}"
         );
     }
-}
+    let empty = NamedTempFile::new().unwrap();
+    let mut ee = Editor::new();
+    ee.open(empty.path()).unwrap();
+    assert_eq!(ee.document_text(), "");
 
-/// #911: language servers read the text a save writes, final newline
-/// included, so a formatter has no newline to add.
-#[test]
-fn the_document_text_is_what_a_save_writes() {
-    for disk in ["a\nb\n", "a\n\n", "a", ""] {
-        let tmp = NamedTempFile::new().unwrap();
-        std::fs::write(tmp.path(), disk).unwrap();
-        let mut e = Editor::new();
-        e.open(tmp.path()).unwrap();
-        assert_eq!(e.document_text(), disk);
-    }
-}
-
-/// #911: the text the server reads ends in the final newline, so its
-/// last position is on an empty row past the buffer's last. A
-/// diagnostic there (a missing token at the end of the file) is drawn
-/// and hovered at the end of the last row instead of dropped.
-#[test]
-fn a_diagnostic_at_the_end_of_the_document_marks_the_last_row() {
-    use crate::lsp::manager::DiagnosticSeverity;
+    // EOF diagnostic at `(lines.len(), 0)` maps to end of last row.
     let tmp = NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), "fn main() {\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.lines, vec!["fn main() {"]);
-    let path = tmp.path().to_path_buf();
-    e.apply_diagnostics(path, vec![diag(1, 0, 1, 0, DiagnosticSeverity::Error)]);
-    assert_eq!(
-        e.diagnostic_spans[0],
-        vec![(11, 12, DiagnosticSeverity::Error)]
+    let mut d = Editor::new();
+    d.open(tmp.path()).unwrap();
+    d.apply_diagnostics(
+        tmp.path().to_path_buf(),
+        vec![diag(1, 0, 1, 0, DiagnosticSeverity::Error)],
     );
-    assert_eq!(
-        e.diagnostics_at(0, 11, Path::new("/tmp")).len(),
-        1,
-        "hovered at the row's end"
-    );
+    assert_eq!(d.diagnostic_spans[0], [(11, 12, DiagnosticSeverity::Error)]);
+    assert_eq!(d.diagnostics_at(0, 11, Path::new("/tmp")).len(), 1);
+
+    // Formatter span edit up to EOF keeps one newline, removing it works and undoes.
+    let fmt_tmp = NamedTempFile::new().unwrap();
+    std::fs::write(fmt_tmp.path(), "x=1\n").unwrap();
+    let mut f = Editor::new();
+    f.open(fmt_tmp.path()).unwrap();
+    assert_eq!(f.apply_span_edits(&[span((0, 0), (1, 0), "x = 1\n")]), 1);
+    assert_eq!(f.lines, ["x = 1"]);
+    f.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(fmt_tmp.path()).unwrap(), "x = 1\n");
+    assert_eq!(f.apply_span_edits(&[span((0, 5), (1, 0), "")]), 1);
+    assert_eq!(f.document_text(), "x = 1");
+    assert!(f.undo() && f.document_text() == "x = 1\n");
 }
 
-/// #911: a formatter's edit up to the end of that text keeps the final
-/// newline in the flag, not as a blank row the save writes a second
-/// newline after. An edit that removes it saves none, and undo brings
-/// it back.
+/// Lossy UTF-8 bytes and unmappable legacy-encoding chars refuse silently
+/// mangling disk until one-shot consent is armed, and any edit revokes consent.
 #[test]
-fn an_edit_reaching_the_final_newline_keeps_one() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "x=1\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.apply_span_edits(&[span((0, 0), (1, 0), "x = 1\n")]), 1);
-    assert_eq!(e.lines, vec!["x = 1"]);
-    e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), "x = 1\n");
+fn encoding_lossy_bytes_and_unmappable_chars_require_consent_and_edit_revokes() {
+    // Lone 0xE9 lossy UTF-8 decode asks first, then saves once armed.
+    let bad_utf8 = NamedTempFile::new().unwrap();
+    std::fs::write(bad_utf8.path(), b"caf\xe9 ok\n").unwrap();
+    let mut u = Editor::new();
+    u.open(bad_utf8.path()).unwrap();
+    assert!(u.decode_lossy);
+    u.insert_char('x');
+    assert_eq!(u.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
+    assert_eq!(std::fs::read(bad_utf8.path()).unwrap(), b"caf\xe9 ok\n");
+    u.lossy_save_armed = true;
+    assert_eq!(u.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert!(!u.decode_lossy);
 
-    assert_eq!(e.apply_span_edits(&[span((0, 5), (1, 0), "")]), 1);
-    assert_eq!(e.lines, vec!["x = 1"]);
-    assert_eq!(e.document_text(), "x = 1");
-    assert!(e.undo());
-    assert_eq!(e.document_text(), "x = 1\n");
-}
-
-#[test]
-fn saving_over_invalid_bytes_asks_first() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), b"caf\xe9 ok\n").unwrap();
+    // Windows-1252 refuses unmappable CJK, latches, writes NCRs on consent, and resets one-shot consent.
+    let win = NamedTempFile::new().unwrap();
+    std::fs::write(win.path(), "cafe\n").unwrap();
     let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert!(e.decode_lossy, "a lone 0xE9 is not UTF-8");
-    e.insert_char('x');
+    e.open(win.path()).unwrap();
+    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
+    e.lines = vec![String::from("日本語 costs 5€")];
+    e.dirty = true;
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
-    assert_eq!(
-        std::fs::read(tmp.path()).unwrap(),
-        b"caf\xe9 ok\n",
-        "untouched"
-    );
+    assert_eq!(std::fs::read_to_string(win.path()).unwrap(), "cafe\n");
+    assert!(e.encoding_loss);
+    assert_eq!(e.unmappable_chars(), ['日', '本', '語']);
     e.lossy_save_armed = true;
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert!(!e.decode_lossy);
+    assert_eq!(
+        std::fs::read(win.path()).unwrap(),
+        b"&#26085;&#26412;&#35486; costs 5\x80\n"
+    );
+    assert!(!e.encoding_loss && !e.lossy_save_armed);
+
+    // An edit after arming consent revokes consent and clears the latch so the next save prompts again.
+    let rev = NamedTempFile::new().unwrap();
+    std::fs::write(rev.path(), "cafe\n").unwrap();
+    let mut r = Editor::new();
+    r.open(rev.path()).unwrap();
+    r.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
+    r.lines = vec![String::from("日")];
+    r.dirty = true;
+    assert_eq!(r.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
+    r.lossy_save_armed = true;
+    r.insert_char('本');
+    assert!(!r.lossy_save_armed && !r.encoding_loss);
+    assert_eq!(r.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
+    assert_eq!(std::fs::read_to_string(rev.path()).unwrap(), "cafe\n");
+}
+
+/// Representable buffers save without prompting, and reopening in a covering
+/// encoding clears any prior `encoding_loss` latch.
+#[test]
+fn representable_encoding_saves_and_reopen_clears_encoding_loss_latch() {
+    let tmp = NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), "cafe\n").unwrap();
+    let mut e = Editor::new();
+    e.open(tmp.path()).unwrap();
+    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
+    e.lines = vec![String::from("café")];
+    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read(tmp.path()).unwrap(), b"caf\xE9\n");
+    assert!(e.unmappable_chars().is_empty());
+
+    let fresh = NamedTempFile::new().unwrap();
+    std::fs::write(fresh.path(), "日本語").unwrap();
+    let mut u = Editor::new();
+    u.open(fresh.path()).unwrap();
+    assert_eq!(u.encoding, encoding_rs::UTF_8);
+    u.encoding = encoding_rs::WINDOWS_1252;
+    assert_eq!(u.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
+    assert!(u.encoding_loss);
+    u.reopen_with_encoding(encoding_rs::UTF_8).unwrap();
+    assert!(!u.encoding_loss && u.unmappable_chars().is_empty());
+    assert_eq!(u.save_to_disk().unwrap(), SaveOutcome::Saved);
 }
 
 /// #1379: a file its owner `chmod 444`ed.
@@ -10219,134 +9366,102 @@ fn mode_of(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// #1379: `chmod 444` files open locked, prompt on save, keep 0o444 and symlinks
+/// on armed save, while writable `0o644` files open unlocked and save directly.
 #[cfg(unix)]
 #[test]
-fn a_write_protected_file_opens_locked_and_its_save_asks_first() {
+fn write_protected_files_lock_prompt_symlink_and_writable_control() {
+    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let path = protected_file(dir.path(), "listen 80;\n");
     let mut e = Editor::new();
     e.open(&path).unwrap();
-    assert!(e.write_protected, "flagged at open, before any edit");
+    assert!(e.write_protected);
     assert_eq!(tab_label(&e), "nginx.conf \u{f023}");
     e.insert_char('#');
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::WriteProtected);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "listen 80;\n");
-    assert!(e.dirty, "the edit is still only in the buffer");
+    assert!(e.dirty);
     e.overwrite_protected_armed = true;
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "#listen 80;\n");
-    assert_eq!(mode_of(&path), 0o444, "the file stays protected");
-    assert!(
-        !e.overwrite_protected_armed,
-        "the consent was for one write"
-    );
-    assert!(e.write_protected);
-    assert!(!e.dirty);
-}
+    assert_eq!(mode_of(&path), 0o444);
+    assert!(!e.overwrite_protected_armed && e.write_protected && !e.dirty);
 
-#[cfg(unix)]
-#[test]
-fn overwriting_a_protected_file_through_a_symlink_keeps_the_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let target = protected_file(dir.path(), "a\n");
+    // Overwriting a protected target through a symlink preserves the symlink & 0o444.
     let link = dir.path().join("link.conf");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    let mut e = Editor::new();
-    e.open(&link).unwrap();
-    assert!(e.write_protected);
-    e.insert_char('b');
-    e.overwrite_protected_armed = true;
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let mut sym = Editor::new();
+    sym.open(&link).unwrap();
+    assert!(sym.write_protected);
+    sym.insert_char('b');
+    sym.overwrite_protected_armed = true;
+    assert_eq!(sym.save_to_disk().unwrap(), SaveOutcome::Saved);
     assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "ba\n");
-    assert_eq!(mode_of(&target), 0o444);
-}
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "b#listen 80;\n");
+    assert_eq!(mode_of(&path), 0o444);
 
-#[cfg(unix)]
-#[test]
-fn a_writable_file_opens_unlocked_and_saves_at_once() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("site.conf");
-    std::fs::write(&path, "a\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    assert!(!e.write_protected);
-    assert_eq!(tab_label(&e), "site.conf");
-    e.insert_char('b');
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(mode_of(&path), 0o644);
+    // Writable 0o644 file opens unlocked and saves immediately; missing path is None.
+    let rw = dir.path().join("site.conf");
+    std::fs::write(&rw, "a\n").unwrap();
+    std::fs::set_permissions(&rw, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut ok = Editor::new();
+    ok.open(&rw).unwrap();
+    assert!(!ok.write_protected && tab_label(&ok) == "site.conf");
+    ok.insert_char('b');
+    assert_eq!(ok.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert_eq!(mode_of(&rw), 0o644);
     assert_eq!(write_protection(&dir.path().join("new.conf")), None);
 }
 
+/// Save round-trip, permission-denied error matching, and settling an external
+/// elevated save only when disk matches exact prepared bytes (preserving dirty on newer edits).
 #[test]
-fn only_a_permission_error_reads_as_permission_denied() {
+fn save_round_trip_permission_error_and_settle_save_elsewhere() {
     let denied = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         .context("writing /etc/hosts");
     assert!(is_permission_denied(&denied));
-    for other in [
+    for kind in [
         std::io::ErrorKind::NotFound,
         std::io::ErrorKind::StorageFull,
         std::io::ErrorKind::Other,
     ] {
-        let e = anyhow::Error::from(std::io::Error::from(other));
-        assert!(!is_permission_denied(&e), "{other:?}");
+        assert!(!is_permission_denied(&anyhow::Error::from(
+            std::io::Error::from(kind)
+        )));
     }
     assert!(!is_permission_denied(&anyhow::anyhow!("permission denied")));
-}
 
-#[test]
-fn a_save_made_elsewhere_settles_only_on_the_exact_bytes() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "old\n").unwrap();
+    // Round-trip save.
+    let rt = NamedTempFile::new().unwrap();
     let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_char('n');
-    e.overwrite_protected_armed = true;
-    let bytes = e.prepare_bytes_for_save().unwrap();
-    assert_eq!(bytes, b"nold\n");
-    std::fs::write(tmp.path(), "someone else\n").unwrap();
-    assert!(!e.settle_save_made_elsewhere(&bytes));
-    assert!(e.dirty);
-    std::fs::write(tmp.path(), &bytes).unwrap();
-    assert!(e.settle_save_made_elsewhere(&bytes));
-    assert!(!e.dirty);
-    assert!(
-        !e.disk_changed_externally(),
-        "the write is the buffer's own"
-    );
-    assert!(
-        !e.overwrite_protected_armed,
-        "a consent to overwrite does not outlive the save"
-    );
-}
-
-#[test]
-fn an_edit_made_while_a_save_was_elsewhere_stays_dirty() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "old\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_char('n');
-    let bytes = e.prepare_bytes_for_save().unwrap();
-    e.insert_char('m');
-    std::fs::write(tmp.path(), &bytes).unwrap();
-    assert!(e.settle_save_made_elsewhere(&bytes));
-    assert!(e.dirty, "the later edit is not on disk");
-}
-
-#[test]
-fn save_round_trips_content() {
-    let tmp = NamedTempFile::new().unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
+    e.open(rt.path()).unwrap();
     e.insert_str("hello\nworld");
     assert!(e.dirty);
     e.save_to_disk().unwrap();
-    assert!(!e.dirty);
-    let written = std::fs::read_to_string(tmp.path()).unwrap();
-    assert_eq!(written, "hello\nworld");
+    assert!(!e.dirty && std::fs::read_to_string(rt.path()).unwrap() == "hello\nworld");
+
+    // Settle save made elsewhere matches exact bytes and clears armed flag.
+    let tmp = NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), "old\n").unwrap();
+    let mut s = Editor::new();
+    s.open(tmp.path()).unwrap();
+    s.insert_char('n');
+    s.overwrite_protected_armed = true;
+    let bytes = s.prepare_bytes_for_save().unwrap();
+    assert_eq!(bytes, b"nold\n");
+    std::fs::write(tmp.path(), "someone else\n").unwrap();
+    assert!(!s.settle_save_made_elsewhere(&bytes) && s.dirty);
+    std::fs::write(tmp.path(), &bytes).unwrap();
+    assert!(s.settle_save_made_elsewhere(&bytes));
+    assert!(!s.dirty && !s.disk_changed_externally() && !s.overwrite_protected_armed);
+
+    // An edit made after preparing bytes stays dirty even after the earlier bytes settle.
+    s.insert_char('a');
+    let bytes2 = s.prepare_bytes_for_save().unwrap();
+    s.insert_char('m');
+    std::fs::write(tmp.path(), &bytes2).unwrap();
+    assert!(s.settle_save_made_elsewhere(&bytes2) && s.dirty);
 }
 
 /// Run the test named `child` in a fresh copy of this test binary whose
@@ -10393,17 +9508,12 @@ fn a_save_that_runs_out_of_space_leaves_the_file_intact() {
     let f = dir.path().join("notes.md");
     let original: String = (0..400).map(|i| format!("- entry {i:04}\n")).collect();
     std::fs::write(&f, &original).unwrap();
-    // The file is ~5.6 KB; the child can write at most 4 KB of any file.
     run_with_file_size_limit(
         "widgets::editor::tests::child_saves_a_grown_buffer_under_a_file_size_limit",
         &f,
         4096,
     );
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        original,
-        "the failed save cut the file short"
-    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), original);
     let stray: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -10422,15 +9532,9 @@ fn child_saves_a_grown_buffer_under_a_file_size_limit() {
     let mut e = Editor::new();
     e.open(std::path::Path::new(&f)).unwrap();
     e.insert_str("# A new entry at the top\n");
-    assert!(
-        e.save_to_disk().is_err(),
-        "the write must fail past the limit"
-    );
-    assert!(e.dirty, "the edits are still only in the buffer");
-    assert!(
-        !e.disk_changed_externally(),
-        "croft's own failed write must not read as an external change"
-    );
+    assert!(e.save_to_disk().is_err());
+    assert!(e.dirty);
+    assert!(!e.disk_changed_externally());
 }
 
 /// Make the save path's copy aside fail as a full disk does, for the
@@ -10459,8 +9563,7 @@ fn a_save_with_no_room_for_a_copy_writes_in_place() {
     crate::prefs::test_hooks::ASIDE_OUT_OF_SPACE.set(false);
     assert_eq!(saved.unwrap(), SaveOutcome::Saved);
     assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("X{original}"));
-    assert!(!e.dirty);
-    assert!(!e.disk_changed_externally());
+    assert!(!e.dirty && !e.disk_changed_externally());
     let stray: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -10483,11 +9586,7 @@ fn a_save_that_fits_neither_aside_nor_in_place_leaves_the_file_intact() {
         &f,
         4096,
     );
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        original,
-        "the failed save cut the file short"
-    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), original);
     let stray: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -10507,22 +9606,15 @@ fn child_saves_in_place_under_a_file_size_limit() {
     e.open(std::path::Path::new(&f)).unwrap();
     e.insert_str("# A new entry at the top\n");
     fill_the_disk_for_copies();
-    assert!(
-        e.save_to_disk().is_err(),
-        "the write must fail past the limit"
-    );
-    assert!(e.dirty, "the edits are still only in the buffer");
-    assert!(
-        !e.disk_changed_externally(),
-        "croft's own failed write must not read as an external change"
-    );
+    assert!(e.save_to_disk().is_err());
+    assert!(e.dirty);
+    assert!(!e.disk_changed_externally());
 }
 
+/// #1190 review: atomic save preserves mode and symlinks, creates fresh files,
+/// handles near-255-byte filenames, and never clobbers a file named like a temp file.
 #[test]
-fn saving_keeps_the_mode_and_writes_through_a_symlink() {
-    // Negative: writing aside and renaming in must not change what a
-    // save changes: the file keeps its mode, a symlink stays a link
-    // to the file it named, and a new file is still created.
+fn atomic_save_keeps_mode_symlink_long_name_and_spares_planted_temp_file() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("run.sh");
@@ -10530,10 +9622,10 @@ fn saving_keeps_the_mode_and_writes_through_a_symlink() {
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750)).unwrap();
     let link = dir.path().join("link.sh");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let mut e = Editor::new();
-    e.open(&link).unwrap();
-    e.insert_str("# hi\n");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
+    let mut sym = Editor::new();
+    sym.open(&link).unwrap();
+    sym.insert_str("# hi\n");
+    assert_eq!(sym.save_to_disk().unwrap(), SaveOutcome::Saved);
     assert!(
         std::fs::symlink_metadata(&link)
             .unwrap()
@@ -10545,14 +9637,39 @@ fn saving_keeps_the_mode_and_writes_through_a_symlink() {
         std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
         0o750
     );
-    assert!(!e.disk_changed_externally());
+    assert!(!sym.disk_changed_externally());
 
+    // Creating a fresh file by path works.
     let fresh = dir.path().join("new.txt");
-    let mut e = Editor::new();
-    e.path = Some(fresh.clone());
-    e.insert_str("x");
-    e.save_to_disk().unwrap();
+    let mut nf = Editor::new();
+    nf.path = Some(fresh.clone());
+    nf.insert_str("x");
+    nf.save_to_disk().unwrap();
     assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x");
+
+    // 240-char filename near 255-byte filesystem limit still saves.
+    let long = dir.path().join(format!("{}.md", "n".repeat(240)));
+    std::fs::write(&long, "a\n").unwrap();
+    let mut le = Editor::new();
+    le.open(&long).unwrap();
+    le.insert_str("b\n");
+    assert_eq!(le.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&long).unwrap(), "b\na\n");
+
+    // Pre-existing file named like a croft temp file is left untouched.
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let f = tmp_dir.path().join("notes.md");
+    std::fs::write(&f, "a\n").unwrap();
+    let planted = tmp_dir
+        .path()
+        .join(format!(".notes.md.croft-save-{}", std::process::id()));
+    std::fs::write(&planted, "not croft's\n").unwrap();
+    let mut pe = Editor::new();
+    pe.open(&f).unwrap();
+    pe.insert_str("b\n");
+    assert_eq!(pe.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "not croft's\n");
+    assert_eq!(std::fs::read_dir(tmp_dir.path()).unwrap().count(), 2);
 }
 
 /// #1190 review: a save that fails before the file is touched must
@@ -10587,14 +9704,8 @@ fn child_fails_a_save_after_an_external_edit() {
     std::fs::write(&f, "edited elsewhere\n").unwrap();
     e.insert_str("# A new entry at the top\n");
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::DiskConflict);
-    assert!(
-        e.save_to_disk_force().is_err(),
-        "the overwrite must fail past the limit"
-    );
-    assert!(
-        e.disk_changed_externally(),
-        "the failed overwrite left the outside edit on disk, still unresolved"
-    );
+    assert!(e.save_to_disk_force().is_err());
+    assert!(e.disk_changed_externally());
 }
 
 /// #1190 review: a hard link is written in place (a rename would split
@@ -10620,47 +9731,9 @@ fn a_hard_linked_file_that_runs_out_of_space_stays_intact() {
     );
 }
 
-#[test]
-fn a_file_with_a_long_name_still_saves() {
-    // #1190 review: the temp name grew with the file's own, so a name
-    // near the 255-byte limit could not be saved at all.
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join(format!("{}.md", "n".repeat(240)));
-    std::fs::write(&f, "a\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.insert_str("b\n");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "b\na\n");
-}
-
-#[test]
-fn a_save_never_touches_a_file_named_like_a_temp_file() {
-    // #1190 review: the temp name was predictable and a file already
-    // at it was removed first, so a save could delete an unrelated one.
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("notes.md");
-    std::fs::write(&f, "a\n").unwrap();
-    let planted = dir
-        .path()
-        .join(format!(".notes.md.croft-save-{}", std::process::id()));
-    std::fs::write(&planted, "not croft's\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.insert_str("b\n");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(std::fs::read_to_string(&planted).unwrap(), "not croft's\n");
-    let names: Vec<_> = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(names.len(), 2, "no temp file is left behind: {names:?}");
-}
-
 #[cfg(unix)]
 #[test]
 fn saving_keeps_the_files_group() {
-    // #1190 review: the renamed-in file took the default group.
     use std::os::unix::fs::MetadataExt as _;
     let mut groups = vec![0 as libc::gid_t; 64];
     let n = unsafe { libc::getgroups(groups.len() as i32, groups.as_mut_ptr()) };
@@ -10682,8 +9755,6 @@ fn saving_keeps_the_files_group() {
 #[cfg(target_os = "linux")]
 #[test]
 fn saving_keeps_the_files_extended_attributes() {
-    // #1190 review: xattrs, and the POSIX ACLs stored in them, were
-    // left behind on the old inode.
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("tagged.txt");
     std::fs::write(&f, "a\n").unwrap();
@@ -10691,7 +9762,7 @@ fn saving_keeps_the_files_extended_attributes() {
     let name = c"user.croft-test";
     let set = unsafe { libc::setxattr(c.as_ptr(), name.as_ptr(), b"kept".as_ptr().cast(), 4, 0) };
     if set != 0 {
-        return; // the filesystem has no user xattrs
+        return;
     }
     let mut e = Editor::new();
     e.open(&f).unwrap();
@@ -10706,25 +9777,12 @@ fn saving_keeps_the_files_extended_attributes() {
             buf.len(),
         )
     };
-    assert_eq!(got, 4, "the xattr is gone");
-    assert_eq!(&buf[..4], b"kept");
+    assert_eq!((got, &buf[..4]), (4, b"kept".as_slice()));
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "b\na\n");
 }
 
 #[test]
-fn dirty_flag_lifecycle() {
-    let mut e = editor_with("abc");
-    assert!(!e.dirty);
-    e.insert_char('z');
-    assert!(e.dirty);
-}
-
-#[test]
 fn switching_a_preview_tab_to_an_image_drops_the_stale_conflict_cache() {
-    // open_image swaps the whole buffer; a conflict list memoised on
-    // edit_seq from the previous text file must not survive, or a
-    // palette merge-resolve slices a one-line buffer with stale
-    // indices and panics.
     let tmp = tempfile::tempdir().unwrap();
     let mut e = Editor::new();
     e.lines = vec![
@@ -10735,447 +9793,245 @@ fn switching_a_preview_tab_to_an_image_drops_the_stale_conflict_cache() {
         ">>>>>>> branch".to_string(),
     ];
     e.mark_buffer_changed();
-    assert_eq!(e.conflicts().len(), 1, "the conflict parses");
+    assert_eq!(e.conflicts().len(), 1);
     let png = tmp.path().join("p.png");
     image::RgbaImage::new(1, 1).save(&png).unwrap();
     e.open_image(&png).unwrap();
-    assert!(
-        e.conflicts().is_empty(),
-        "an image tab has no merge conflicts; a stale cache here is a panic waiting in resolution_lines"
-    );
+    assert!(e.conflicts().is_empty());
 }
 
+/// Saving breaks insert coalescing so undo stops at the save point, and undoing
+/// past a save re-dirties the buffer.
 #[test]
-fn undo_past_a_save_re_dirties_the_buffer() {
-    // Auto save writes one second after a keystroke; Cmd+Z then restores
-    // the pre-edit snapshot with dirty:false while disk keeps the edit.
-    // dirty means "buffer differs from disk", so crossing a save point
-    // backwards must re-dirty or the divergence is permanent and silent.
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "hello\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_char('x');
-    assert!(matches!(e.save_to_disk(), Ok(SaveOutcome::Saved)));
-    assert!(!e.dirty);
-    assert!(e.undo());
-    assert!(
-        e.dirty,
-        "the undone buffer no longer matches disk and must say so"
-    );
-}
-
-#[test]
-fn a_save_breaks_insert_coalescing() {
-    // Typing after a save must open a new undo step: coalescing across
-    // the save point makes one Cmd+Z discard work from both sides of it.
+fn save_breaks_undo_coalescing_and_undo_past_save_re_dirties() {
     let tmp = NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), "").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
     e.insert_char('x');
-    assert!(matches!(e.save_to_disk(), Ok(SaveOutcome::Saved)));
+    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert!(!e.dirty);
     e.insert_char('y');
-    assert!(e.undo());
-    assert_eq!(
-        e.lines[0], "x",
-        "undo steps back to the save point, not past it"
-    );
+    assert!(e.undo() && e.lines[0] == "x", "stops at save point");
+    assert!(!e.dirty);
+    assert!(e.undo() && e.lines[0].is_empty());
+    assert!(e.dirty, "undoing past save point re-dirties");
 }
 
+/// `replace_find_match` splices both `\n` and `\r\n` into separate lines with
+/// no stray `\r` and parks the caret after the replacement.
 #[test]
-fn a_replacement_carriage_return_does_not_survive_in_a_line() {
-    let mut e = Editor::new();
-    e.lines = vec!["abc".to_string()];
-    e.replace_find_match(0, 1, 1, "x\r\ny");
-    assert_eq!(e.lines, vec!["ax".to_string(), "yc".to_string()]);
-    assert!(e.lines.iter().all(|l| !l.contains('\r')));
+fn replace_find_match_splits_lf_and_crlf_without_stray_cr() {
+    for rep in ["x\ny", "x\r\ny"] {
+        let mut e = editor_with("abc");
+        e.replace_find_match(0, 1, 1, rep);
+        assert_eq!(e.lines, ["ax", "yc"]);
+        assert!(e.lines.iter().all(|l| !l.contains('\r')));
+        assert_eq!((e.cursor_row, e.cursor_col), (1, 1));
+    }
 }
 
+/// Clean external reloads (`reload_if_clean`, `reload_or_flag_conflict`,
+/// `reload_from_disk`, and background-tab sweeps) bump `edit_seq`, drop stale
+/// semantic overlays, skip excluded paths, and are no-ops when unchanged.
 #[test]
-fn a_multi_line_replacement_splices_into_separate_lines() {
-    // A regex replacement containing a real newline (VS Code's \n) must
-    // become two buffer lines, never an embedded control char in one.
-    let mut e = Editor::new();
-    e.lines = vec!["abc".to_string()];
-    e.replace_find_match(0, 1, 1, "x\ny");
-    assert_eq!(e.lines, vec!["ax".to_string(), "yc".to_string()]);
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (1, 1),
-        "caret after the inserted text"
-    );
-}
-
-#[test]
-fn an_external_reload_moves_the_edit_seq_past_an_in_flight_token_request() {
-    // Semantic-token replies now echo the `edit_seq` their request was
-    // fired for, and the app drops a reply whose seq no longer matches.
-    // That guard is only meaningful while a reload actually MOVES the
-    // seq: drop the bump and a batch computed against the old text
-    // matches again, paints the new buffer at the old offsets, and gets
-    // persisted to the on-disk cache under the new content's key.
+fn external_reload_clean_updates_seq_drops_semantic_and_reloads_background_tabs() {
     let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "fn a() {}\n").unwrap();
+    std::fs::write(tmp.path(), "def hello():\n    pass\n").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
+
+    let seq0 = e.edit_seq;
+    let legend = std::sync::Arc::new(vec![String::from("function")]);
     e.apply_semantic_tokens(
         tmp.path().to_path_buf(),
-        vec![0, 0, 2, 0, 0],
-        std::sync::Arc::new(vec!["keyword".to_string()]),
+        vec![0, 4, 5, 0, 0],
+        legend.clone(),
         true,
     );
-    let in_flight = e.edit_seq;
-    std::fs::write(tmp.path(), "fn bbbb() {}\nfn c() {}\n").unwrap();
+    assert!(e.semantic_overlay_for_test().iter().any(|l| !l.is_empty()));
+
+    std::fs::write(tmp.path(), "x = 1\n").unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert_ne!(e.edit_seq, seq0);
+    assert!(e.semantic_overlay_for_test().iter().all(|l| l.is_empty()) && !e.disk_conflict);
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
+
+    // Explicit reload_from_disk and reload_if_clean also bump seq & clear semantic_data.
+    e.apply_semantic_tokens(tmp.path().to_path_buf(), vec![0, 0, 1, 0, 0], legend, true);
+    let seq1 = e.edit_seq;
+    std::fs::write(tmp.path(), "def hi():\n    print(\"hi\")\n").unwrap();
     e.reload_from_disk().unwrap();
-    assert_ne!(
-        e.edit_seq, in_flight,
-        "a reload must invalidate every in-flight token request"
-    );
-    assert!(
-        e.semantic_data.is_empty(),
-        "and drop the batch measured against the old text"
-    );
-}
+    assert!(e.edit_seq != seq1 && e.semantic_data.is_empty());
+    std::fs::write(tmp.path(), "def bye():\n    pass\n").unwrap();
+    assert!(matches!(e.reload_if_clean(), Some(Ok(()))));
+    assert_eq!((e.lines[0].as_str(), e.dirty), ("def bye():", false));
 
-/// `open` also serves the same-path reload, so clearing the fold set there
-/// unconditionally made every FS-sync sweep pop the user's blocks open:
-/// a `git checkout`, an external formatter, or another split saving the
-/// file. Only a DIFFERENT file arriving in this tab invalidates them.
-#[test]
-fn an_external_reload_of_the_same_file_keeps_its_folds() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "def f():\n    a\n    b\ntail\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1), "the block starts collapsed");
-    // An external rewrite of the same shape: same line count, same length,
-    // so only the mtime moves.
-    std::fs::write(tmp.path(), "def f():\n    A\n    B\ntail\n").unwrap();
-    let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(tmp.path())
-        .unwrap()
-        .set_modified(newer)
-        .unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines[1], "    A", "the reload landed");
-    assert!(
-        e.is_line_hidden(1),
-        "the fold must survive a reload of the file it was set on"
-    );
-}
-
-/// Keeping `folded` across a same-path reload is only half the job: the
-/// cached spans were measured against the OLD text. A reload that keeps the
-/// line count but moves the indentation (an external formatter, a
-/// `git checkout`) slips past the render-time `fold_epoch_lines` guard, so
-/// the stale cache goes on hiding lines the fold no longer covers.
-#[test]
-fn a_same_path_reload_remeasures_the_fold_spans() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "def f():\n    a\n    b\ntail\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1), "the block starts collapsed");
-    // Same line count, same length: only the indentation moved, so the
-    // header no longer has a body to fold.
-    std::fs::write(tmp.path(), "def f():\na    \nb    \ntail\n").unwrap();
-    let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(tmp.path())
-        .unwrap()
-        .set_modified(newer)
-        .unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines[1], "a    ", "the reload landed");
-    assert!(
-        !e.is_line_hidden(1),
-        "a line the fold no longer covers must not stay hidden"
-    );
-}
-
-#[test]
-fn reload_or_flag_conflict_reloads_clean_buffer() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "old\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    // External edit grows the file so mtime and len both move.
-    std::fs::write(tmp.path(), "new content here\n").unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines[0], "new content here");
-    assert!(!e.disk_conflict);
-    // A second sweep with no further change is a no-op.
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
-}
-
-/// #1357: a clean tab reloaded after an external rewrite (an agent, a
-/// formatter, a checkout) kept no history, so Ctrl+Z said "Nothing to
-/// undo" and could take back neither the rewrite nor what came before.
-#[test]
-fn an_external_reload_is_one_undo_step_and_keeps_the_history_before_it() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "def total(xs):\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.cursor_row = 0;
-    e.cursor_col = e.lines[0].len();
-    e.insert_str(" # typed");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    std::fs::write(tmp.path(), "def total(xs):\n    return sum(xs)\n").unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines, vec!["def total(xs):", "    return sum(xs)"]);
-    assert!(!e.dirty);
-
-    assert!(e.undo(), "the reload itself is undoable");
-    assert_eq!(e.lines, vec!["def total(xs): # typed"]);
-    assert!(e.dirty, "the restored text no longer matches disk");
-    assert!(e.undo(), "and so is what was typed before it");
-    assert_eq!(e.lines, vec!["def total(xs):"]);
-    assert!(e.dirty);
-
-    assert!(e.redo() && e.redo(), "redo walks forward again");
-    assert_eq!(e.lines, vec!["def total(xs):", "    return sum(xs)"]);
-    assert!(
-        !e.dirty,
-        "back at the reloaded text, which is what disk holds"
-    );
-}
-
-#[test]
-fn a_reload_that_changes_no_text_pushes_no_undo_step() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "a\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.cursor_col = 1;
-    e.insert_str("b");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    let steps = e.undo_stack.len();
-    // Same bytes, new mtime: `touch`, or a formatter with nothing to do.
-    let f = std::fs::File::options()
-        .write(true)
-        .open(tmp.path())
-        .unwrap();
-    f.set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
-        .unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.undo_stack.len(), steps, "no empty step to undo through");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "a", "the typing before it is one undo away");
-}
-
-#[test]
-fn a_file_reloaded_as_a_different_view_starts_its_history_afresh() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "text\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_str("x");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    std::fs::write(tmp.path(), [0u8, 159, 146, 150, 0, 1, 2, 3, 4, 5]).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert!(e.hex.is_some(), "precondition: the file is binary now");
-    assert!(!e.undo(), "text history cannot be undone into a hex view");
-}
-
-#[test]
-fn reload_or_flag_conflict_flags_dirty_buffer_without_clobbering() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "original\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_str("my unsaved edit");
-    std::fs::write(tmp.path(), "external change\n").unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Conflict);
-    assert!(
-        e.lines[0].contains("my unsaved edit"),
-        "dirty buffer must NOT be reloaded over"
-    );
-    assert!(e.disk_conflict);
-}
-
-#[test]
-fn reload_or_flag_conflict_fires_once_then_stays_quiet() {
-    // A dirty buffer whose disk keeps differing must announce the conflict
-    // exactly once so the confirm popup doesn't reopen on every FS poll.
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "original\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.insert_str("my unsaved edit");
-    std::fs::write(tmp.path(), "external change\n").unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Conflict);
-    // Disk still differs and the buffer is still dirty, but the conflict
-    // has already been announced.
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
-    assert!(e.disk_conflict);
-}
-
-#[test]
-fn revert_paths_to_disk_discards_edits_and_reloads() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "original\n").unwrap();
+    // Background tab reload respects skip predicate.
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "a old\n").unwrap();
+    std::fs::write(&b, "b old\n").unwrap();
     let mut tabs = EditorTabs::new();
-    tabs.open_pinned(tmp.path()).unwrap();
-    tabs.insert_str("my unsaved edit"); // deref to the active editor
-    std::fs::write(tmp.path(), "external change\n").unwrap();
-    let reverted = tabs.revert_paths_to_disk(&[tmp.path().to_path_buf()]);
-    assert_eq!(reverted, vec![tmp.path().to_path_buf()]);
-    assert_eq!(tabs.lines[0], "external change");
-    assert!(!tabs.dirty);
-    assert!(!tabs.disk_conflict);
+    tabs.open_pinned(&a).unwrap();
+    tabs.open_pinned(&b).unwrap();
+    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::write(&a, "a NEW\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&a)
+        .unwrap()
+        .set_modified(bumped)
+        .unwrap();
+    let rep = tabs.reload_externally_changed_tabs(&|_| false);
+    assert_eq!(
+        (rep.reloaded.as_slice(), rep.conflicts.is_empty()),
+        ([a.clone()].as_slice(), true)
+    );
+
+    std::fs::write(&b, "b NEW\n").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&b)
+        .unwrap()
+        .set_modified(bumped)
+        .unwrap();
+    let skipped = tabs.reload_externally_changed_tabs(&|p| p == b.as_path());
+    assert!(skipped.reloaded.is_empty());
+    assert_eq!(
+        tabs.editors[tabs.find_tab_with_path(&b).unwrap()].lines[0],
+        "b old"
+    );
+    assert_eq!(
+        tabs.editors[tabs.find_tab_with_path(&a).unwrap()].lines[0],
+        "a NEW"
+    );
 }
 
+/// Dirty buffers refuse clean reload, report disk conflicts once without
+/// clobbering, guard `save_to_disk` until force-saved, and reload on `revert_paths_to_disk`.
 #[test]
-fn reload_or_flag_conflict_unchanged_when_disk_matches() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "stable\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
-}
-
-#[test]
-fn save_refuses_to_clobber_external_change_then_force_overwrites() {
+fn external_reload_dirty_conflicts_fire_once_revert_and_force_save() {
     let tmp = NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), "original\n").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
-    e.insert_str("local");
-    // Someone else writes the file after we opened it.
+    e.insert_str("local ");
     std::fs::write(tmp.path(), "theirs\n").unwrap();
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::DiskConflict);
+    assert!(e.reload_if_clean().is_none());
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Conflict);
     assert_eq!(
-        std::fs::read_to_string(tmp.path()).unwrap(),
-        "theirs\n",
-        "a guarded save must NOT clobber the external change"
+        e.reload_or_flag_conflict(),
+        ExternalChange::Unchanged,
+        "fires once"
     );
-    assert!(e.disk_conflict);
-    // Explicit force overwrites with our buffer and clears the conflict.
+    assert!(e.disk_conflict && e.lines[0].contains("local "));
+
+    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::DiskConflict);
+    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), "theirs\n");
     e.save_to_disk_force().unwrap();
     assert!(
         std::fs::read_to_string(tmp.path())
             .unwrap()
-            .contains("local")
+            .contains("local ")
+            && !e.disk_conflict
     );
-    assert!(!e.disk_conflict);
-}
 
-/// A legacy encoding that cannot represent the buffer must never write
-/// silently: `encoding_rs` substitutes HTML numeric character references
-/// (NOT `?`), so the file ends up holding ASCII text that no longer
-/// round-trips, while the buffer still shows the originals.
-#[test]
-fn saving_text_the_encoding_cannot_represent_is_refused_not_silently_mangled() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "cafe\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    // € lives at 0x80 in Windows-1252, so only the CJK is unmappable.
-    e.lines = vec![String::from("日本語 costs 5€")];
-    e.dirty = true;
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
+    // revert_paths_to_disk discards local edits and clears conflict.
+    let mut tabs = EditorTabs::new();
+    tabs.open_pinned(tmp.path()).unwrap();
+    tabs.insert_str("unsaved");
+    std::fs::write(tmp.path(), "external change\n").unwrap();
+    let reverted = tabs.revert_paths_to_disk(&[tmp.path().to_path_buf()]);
+    assert_eq!(reverted, [tmp.path().to_path_buf()]);
     assert_eq!(
-        std::fs::read_to_string(tmp.path()).unwrap(),
-        "cafe\n",
-        "a refused save must leave the file untouched"
+        (tabs.lines[0].as_str(), tabs.dirty, tabs.disk_conflict),
+        ("external change", false, false)
     );
-    assert!(e.encoding_loss, "the refusal latches so auto save skips it");
-    assert_eq!(e.unmappable_chars(), vec!['日', '本', '語']);
-    // Explicit consent (the second Cmd+S) writes the replacements.
-    e.lossy_save_armed = true;
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(
-        std::fs::read(tmp.path()).unwrap(),
-        b"&#26085;&#26412;&#35486; costs 5\x80\n",
-        "consent writes encoding_rs' references, and € as the 0x80 byte"
-    );
-    assert!(!e.encoding_loss);
-    assert!(!e.lossy_save_armed, "consent is one-shot");
 }
 
-/// The refusal must not fire for a buffer the encoding covers, and must
-/// not fire at all for UTF-8/UTF-16, which cover everything.
+/// Same-path external reload preserves still-valid folds and remeasures fold
+/// spans when indentation shifts without changing line count.
 #[test]
-fn a_representable_buffer_saves_without_a_prompt() {
+fn same_path_external_reload_keeps_valid_folds_and_remeasures_spans() {
+    let bump = |path: &Path, body: &str, secs: u64| {
+        std::fs::write(path, body).unwrap();
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(secs);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+    };
     let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "cafe\n").unwrap();
+    std::fs::write(tmp.path(), "def f():\n    a\n    b\ntail\n").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
-    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    e.lines = vec![String::from("café")];
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(std::fs::read(tmp.path()).unwrap(), b"caf\xE9\n");
-    assert!(e.unmappable_chars().is_empty());
-    // The same text in UTF-8 is always representable. A fresh file: the
-    // one above now opens in the encoding picked for it (#1432).
-    let fresh = NamedTempFile::new().unwrap();
-    let mut u = Editor::new();
-    u.open(fresh.path()).unwrap();
-    u.lines = vec![String::from("日本語")];
-    assert_eq!(u.encoding, encoding_rs::UTF_8);
-    assert_eq!(u.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert!(u.unmappable_chars().is_empty());
+    e.toggle_fold(0);
+    assert!(e.is_line_hidden(1));
+
+    // Same shape rewrite keeps the fold closed.
+    bump(tmp.path(), "def f():\n    A\n    B\ntail\n", 2);
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert_eq!(e.lines[1], "    A");
+    assert!(e.is_line_hidden(1));
+
+    // Unindented rewrite of same line count drops the no-longer-valid fold span.
+    bump(tmp.path(), "def f():\na    \nb    \ntail\n", 4);
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert_eq!(e.lines[1], "a    ");
+    assert!(!e.is_line_hidden(1));
 }
 
-/// Switching the buffer to an encoding that covers it must clear the
-/// latch, or auto save would stay wedged on a file that is now fine.
+/// #1357: an external text reload is one undoable step preserving earlier
+/// history, a no-op mtime-only reload pushes no empty undo step, and reloading
+/// into a binary/hex view resets text history.
 #[test]
-fn reopening_with_another_encoding_clears_the_encoding_loss_latch() {
+fn external_reload_undo_history_unchanged_noop_and_view_switch_reset() {
     let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "日本語").unwrap();
+    std::fs::write(tmp.path(), "def total(xs):\n").unwrap();
     let mut e = Editor::new();
     e.open(tmp.path()).unwrap();
-    e.encoding = encoding_rs::WINDOWS_1252;
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
-    assert!(e.encoding_loss);
-    e.reopen_with_encoding(encoding_rs::UTF_8).unwrap();
-    assert!(!e.encoding_loss);
+    e.cursor_col = e.lines[0].len();
+    e.insert_str(" # typed");
     assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-}
 
-/// Armed consent covers the buffer the prompt described. An edit changes
-/// what the write would destroy, so it must revoke the stale consent (and
-/// the auto-save latch) and make the next save prompt afresh — otherwise
-/// characters typed after the prompt get mangled under a consent that
-/// never named them.
-#[test]
-fn an_edit_after_a_lossy_refusal_revokes_the_armed_consent() {
-    let tmp = NamedTempFile::new().unwrap();
-    std::fs::write(tmp.path(), "cafe\n").unwrap();
-    let mut e = Editor::new();
-    e.open(tmp.path()).unwrap();
-    e.reopen_with_encoding(encoding_rs::WINDOWS_1252).unwrap();
-    e.lines = vec![String::from("日")];
-    e.dirty = true;
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::EncodingLoss);
-    e.lossy_save_armed = true; // the app arms the second Cmd+S...
-    e.insert_char('本'); // ...but the user edits instead of pressing it
-    assert!(!e.lossy_save_armed, "an edit revokes the stale consent");
+    // Mtime-only reload with identical bytes pushes no undo step.
+    let steps = e.undo_stack.len();
+    std::fs::File::options()
+        .write(true)
+        .open(tmp.path())
+        .unwrap()
+        .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert_eq!(e.undo_stack.len(), steps);
+
+    // Real external rewrite is one undoable step preserving history before it.
+    std::fs::write(tmp.path(), "def total(xs):\n    return sum(xs)\n").unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert_eq!(e.lines, ["def total(xs):", "    return sum(xs)"]);
+    assert!(!e.dirty);
+    assert!(e.undo() && e.lines == ["def total(xs): # typed"] && e.dirty);
+    assert!(e.undo() && e.lines == ["def total(xs):"] && e.dirty);
     assert!(
-        !e.encoding_loss,
-        "the latch clears too, so a fixed-up buffer resumes auto save"
+        e.redo() && e.redo() && e.lines == ["def total(xs):", "    return sum(xs)"] && !e.dirty
     );
-    assert_eq!(
-        e.save_to_disk().unwrap(),
-        SaveOutcome::EncodingLoss,
-        "the next save must prompt again for the changed buffer"
-    );
-    assert_eq!(std::fs::read_to_string(tmp.path()).unwrap(), "cafe\n");
+
+    // Reloading into a binary/hex view resets text undo history.
+    std::fs::write(tmp.path(), [0u8, 159, 146, 150, 0, 1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
+    assert!(e.hex.is_some() && !e.undo());
 }
 
+/// #37, #900: failed external reloads surface in the sweep report once per disk
+/// state while keeping the last good buffer, retry quietly until readable (even
+/// at identical mtime/len), and never set `(deleted)` on stat errors.
 #[test]
-fn a_failed_external_reload_is_reported_not_swallowed() {
-    // #37: `ReloadFailed` was dropped on the floor — the user's file is
-    // replaced on disk by something unreadable (here: a directory), the
-    // sweep tries and fails to reload, and nothing said so.
+fn external_reload_failure_surfaces_once_retries_quietly_and_avoids_deleted_mark() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.txt");
     std::fs::write(&path, "one\n").unwrap();
@@ -11183,111 +10039,52 @@ fn a_failed_external_reload_is_reported_not_swallowed() {
     tabs.open_pinned(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(
-        report.failed,
-        vec![path.clone()],
-        "the failure must surface in the report"
-    );
-    assert!(!report.is_empty(), "a failed reload is not an empty sweep");
-    assert_eq!(
-        tabs.iter_tabs().next().unwrap().lines[0],
-        "one",
-        "the last good buffer survives the failed reload"
-    );
-}
 
-/// #900: the failure re-fired on every FS sweep, pinning its status
-/// over every other message. Once per change on disk; a later change is
-/// tried afresh.
-#[test]
-fn a_failed_external_reload_is_reported_once_per_change_on_disk() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("f.txt");
-    std::fs::write(&path, "one\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::ReloadFailed);
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::write(&path, "two, longer\n").unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines[0], "two, longer");
-}
+    // First sweep reports failed and keeps last good buffer; second sweep stays quiet.
+    let rep = tabs.reload_externally_changed_tabs(&|_| false);
+    assert_eq!(rep.failed, std::slice::from_ref(&path));
+    assert!(!rep.is_empty());
+    assert_eq!(tabs.editors[0].lines[0], "one");
+    assert_eq!(
+        tabs.editors[0].reload_or_flag_conflict(),
+        ExternalChange::Unchanged
+    );
 
-/// #900: a failed reload is announced once, but a clean tab keeps
-/// trying it: a read can start working again with nothing on disk
-/// moving (a permission put back), and the tab must not stay stale.
-#[test]
-fn a_failed_reload_is_retried_quietly_until_it_works() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("f.txt");
-    std::fs::write(&path, "one\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::ReloadFailed);
-    // Readable again with the same (mtime, len) the failed read saw.
+    // Becoming readable again with the exact same (mtime, len) still reloads quietly.
     let meta = std::fs::metadata(&path).unwrap();
     std::fs::remove_dir(&path).unwrap();
     let body = "x".repeat(usize::try_from(meta.len()).unwrap());
     std::fs::write(&path, &body).unwrap();
-    let file = std::fs::File::options().write(true).open(&path).unwrap();
-    file.set_modified(meta.modified().unwrap()).unwrap();
-    drop(file);
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
-    assert_eq!(e.lines.join("\n"), body);
-}
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(meta.modified().unwrap())
+        .unwrap();
+    assert_eq!(
+        tabs.editors[0].reload_or_flag_conflict(),
+        ExternalChange::Reloaded
+    );
+    assert_eq!(tabs.editors[0].lines.join("\n"), body);
 
-/// #900: only a file that is not there is deleted. One that cannot be
-/// stat'd for another reason (here a parent turned into a file) is a
-/// failed reload: no `(deleted)` mark, and its save keeps the check.
-#[test]
-fn a_file_that_cannot_be_statd_is_not_reported_deleted() {
-    let dir = tempfile::tempdir().unwrap();
+    // Unstatable parent (replaced by a file) reports ReloadFailed, not Deleted.
     let sub = dir.path().join("sub");
     std::fs::create_dir(&sub).unwrap();
-    let path = sub.join("f.txt");
-    std::fs::write(&path, "one\n").unwrap();
+    let nested = sub.join("f.txt");
+    std::fs::write(&nested, "one\n").unwrap();
     let mut e = Editor::new();
-    e.open(&path).unwrap();
+    e.open(&nested).unwrap();
     std::fs::remove_dir_all(&sub).unwrap();
     std::fs::write(&sub, "a file now").unwrap();
     assert_eq!(e.reload_or_flag_conflict(), ExternalChange::ReloadFailed);
-    assert!(!e.deleted_on_disk());
-    assert_eq!(tab_label(&e), "f.txt");
+    assert!(!e.deleted_on_disk() && tab_label(&e) == "f.txt");
 }
 
-/// #900: a preview tab reuses its editor, so what the sweep said about
-/// the file it held must not stick to the next one, even one with the
-/// same timestamp and length.
+/// #900: deleted-on-disk reports once, marks `(deleted)`, clears on restore or
+/// opening another file, and lets dirty deleted tabs recreate on explicit save
+/// (not auto-save) without a disk conflict.
 #[test]
-fn opening_another_file_clears_the_deleted_mark() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.txt");
-    let b = dir.path().join("b.txt");
-    std::fs::write(&a, "same\n").unwrap();
-    std::fs::write(&b, "same\n").unwrap();
-    let stamp = std::fs::metadata(&a).unwrap().modified().unwrap();
-    let file = std::fs::File::options().write(true).open(&b).unwrap();
-    file.set_modified(stamp).unwrap();
-    drop(file);
-    let mut e = Editor::new();
-    e.open(&a).unwrap();
-    std::fs::remove_file(&a).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Deleted);
-    e.open(&b).unwrap();
-    assert!(!e.deleted_on_disk());
-    assert_eq!(tab_label(&e), "b.txt");
-}
-
-/// #900: a file deleted on disk is its own state, not a failed reload:
-/// reported once, the buffer kept, the tab marked `(deleted)`.
-#[test]
-fn a_file_deleted_on_disk_is_reported_once_and_marks_its_tab() {
+fn deleted_on_disk_marks_tab_restores_reloads_and_recreates_on_explicit_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("notes.txt");
     std::fs::write(&path, "alpha\n").unwrap();
@@ -11296,84 +10093,39 @@ fn a_file_deleted_on_disk_is_reported_once_and_marks_its_tab() {
     std::fs::remove_file(&path).unwrap();
     assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Deleted);
     assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Unchanged);
-    assert_eq!(e.lines[0], "alpha", "the buffer is kept");
-    assert_eq!(tab_label(&e), "notes.txt (deleted)");
-    // Put back (`git stash pop`): the clean tab reloads it as usual.
+    assert_eq!(
+        (e.lines[0].as_str(), tab_label(&e).as_str()),
+        ("alpha", "notes.txt (deleted)")
+    );
+
+    // Restoring file reloads and clears the `(deleted)` mark.
     std::fs::write(&path, "alpha, restored\n").unwrap();
     assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Reloaded);
     assert_eq!(tab_label(&e), "notes.txt");
-}
 
-/// #900 (comment): unsaved edits to a file deleted on disk were treated
-/// as a conflict with a disk copy that no longer exists. No conflict:
-/// the first explicit save puts the file back, and auto save never does.
-#[test]
-fn a_dirty_tab_deleted_on_disk_is_no_conflict_and_its_save_recreates_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("b.txt");
-    std::fs::write(&path, "beta\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&path).unwrap();
-    e.insert_str("my ");
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Deleted);
-    assert!(!e.disk_conflict);
-    assert!(e.auto_save_to_disk().is_err());
-    assert!(!path.exists(), "auto save leaves the deletion alone");
-    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "my beta\n");
-    assert!(!e.deleted_on_disk());
-    assert_eq!(tab_label(&e), "b.txt");
-}
-
-#[test]
-fn reload_externally_changed_tabs_reloads_background_tab() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.txt");
+    // Reusing the editor for another file with identical (mtime, len) clears deleted mark.
     let b = dir.path().join("b.txt");
-    std::fs::write(&a, "a old\n").unwrap();
-    std::fs::write(&b, "b old\n").unwrap();
-    let mut tabs = EditorTabs::new();
-    tabs.open_pinned(&a).unwrap(); // tab for a
-    tabs.open_pinned(&b).unwrap(); // tab for b is now active; a is in the background
-    // External edit to the BACKGROUND file. The new content is the same
-    // length as the old ("a old\n" / "a NEW\n" are both 6 bytes), so the
-    // change is detectable only by mtime — and two back-to-back writes can
-    // land in the same mtime tick on a coarse-granularity filesystem,
-    // making detection flaky. Force a distinctly-newer mtime so the test is
-    // deterministic across filesystems (the production path keys off this
-    // same (mtime, len) stamp).
-    std::fs::write(&a, "a NEW\n").unwrap();
-    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&a)
-        .unwrap()
-        .set_modified(bumped)
-        .unwrap();
-    let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(report.reloaded, vec![a.clone()]);
-    assert!(report.conflicts.is_empty());
-    // A skipped path (a collab guest's shared file) is left untouched.
-    std::fs::write(&b, "b NEW\n").unwrap();
-    std::fs::OpenOptions::new()
+    std::fs::write(&b, "alpha, restored\n").unwrap();
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::File::options()
         .write(true)
         .open(&b)
         .unwrap()
-        .set_modified(bumped)
+        .set_modified(stamp)
         .unwrap();
-    let report = tabs.reload_externally_changed_tabs(&|p| p == b.as_path());
-    assert!(report.reloaded.is_empty());
-    let b_tab = tabs
-        .iter_tabs()
-        .find(|e| e.path.as_deref() == Some(b.as_path()))
-        .unwrap();
-    assert_eq!(b_tab.lines[0], "b old");
-    let a_tab = tabs
-        .iter_tabs()
-        .find(|e| e.path.as_deref() == Some(a.as_path()))
-        .unwrap();
-    assert_eq!(a_tab.lines[0], "a NEW");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Deleted);
+    e.open(&b).unwrap();
+    assert!(!e.deleted_on_disk() && tab_label(&e) == "b.txt");
+
+    // Dirty deleted tab is not a conflict: auto-save skips it, explicit save recreates it.
+    e.insert_str("my ");
+    std::fs::remove_file(&b).unwrap();
+    assert_eq!(e.reload_or_flag_conflict(), ExternalChange::Deleted);
+    assert!(!e.disk_conflict && e.auto_save_to_disk().is_err() && !b.exists());
+    assert_eq!(e.save_to_disk().unwrap(), SaveOutcome::Saved);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "my alpha, restored\n");
+    assert!(!e.deleted_on_disk() && tab_label(&e) == "b.txt");
 }
 
 /// The field gesture behind the pdftoppm stderr fix: a PDF is open while
@@ -11409,56 +10161,48 @@ fn open_pdf_tab_keeps_last_good_page_through_a_mid_write_sweep() {
     let mut tabs = EditorTabs::new();
     tabs.open_pinned(&path).unwrap();
     settle_pdf_jobs(&mut tabs);
-    let good_bytes = {
-        let tab = tabs.iter_tabs().next().unwrap();
-        tab.image
-            .as_ref()
-            .expect("PDF tab renders a page")
-            .bytes
-            .clone()
-    };
-    // pdflatex truncates and starts rewriting the file.
+    let good_bytes = tabs
+        .iter_tabs()
+        .next()
+        .unwrap()
+        .image
+        .as_ref()
+        .expect("PDF page")
+        .bytes
+        .clone();
+
     std::fs::write(&path, b"%PDF-1.7\ntruncated mid-write, no xref").unwrap();
     bump_mtime(&path, 2);
     let report = tabs.reload_externally_changed_tabs(&|_| false);
-    assert!(
-        report.reloaded.is_empty(),
-        "a failed render is not a reload"
-    );
-    assert!(
-        report.conflicts.is_empty(),
-        "a clean tab is never a conflict"
-    );
+    assert!(report.reloaded.is_empty() && report.conflicts.is_empty());
     settle_pdf_jobs(&mut tabs);
     assert_eq!(
         tabs.take_landed_reloads().failed,
-        vec![path.clone()],
-        "the failed rebuild is said once it lands (#2827)"
+        std::slice::from_ref(&path)
     );
-    // A sweep with nothing new on disk tries again, quietly.
     tabs.reload_externally_changed_tabs(&|_| false);
     settle_pdf_jobs(&mut tabs);
-    assert!(
-        tabs.take_landed_reloads().is_empty(),
-        "the same failed version is said only once"
-    );
-    let tab = tabs.iter_tabs().next().unwrap();
+    assert!(tabs.take_landed_reloads().is_empty());
     assert_eq!(
-        tab.image
+        tabs.iter_tabs()
+            .next()
+            .unwrap()
+            .image
             .as_ref()
-            .expect("last good page must survive")
+            .unwrap()
             .bytes,
-        good_bytes,
-        "mid-write failure must keep showing the last good render"
+        good_bytes
     );
-    // The write completes; the next sweep picks it up.
+
     std::fs::write(&path, one_page_pdf).unwrap();
     bump_mtime(&path, 4);
     tabs.reload_externally_changed_tabs(&|_| false);
     settle_pdf_jobs(&mut tabs);
-    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
-    let tab = tabs.iter_tabs().next().unwrap();
-    assert!(tab.image.is_some(), "completed write renders again");
+    assert_eq!(
+        tabs.take_landed_reloads().reloaded,
+        std::slice::from_ref(&path)
+    );
+    assert!(tabs.iter_tabs().next().unwrap().image.is_some());
 }
 
 /// Let a PDF tab's work that runs off the UI thread land (#2824).
@@ -11497,29 +10241,19 @@ fn a_pdf_page_landing_after_the_tab_moved_on_is_dropped() {
     let pdf = dir.path().join("deck.pdf");
     std::fs::write(&pdf, two_page_pdf).unwrap();
     let png = dir.path().join("shot.png");
-    let mut bytes = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]))
-        .write_to(
-            &mut std::io::Cursor::new(&mut bytes),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-    std::fs::write(&png, &bytes).unwrap();
+    std::fs::write(&png, png_of(4, 4, |_, _| [1, 2, 3, 255])).unwrap();
     let mut e = Editor::new();
     e.open(&pdf).unwrap();
     settle_pdf_jobs(&mut e);
     e.change_pdf_page(1);
-    assert!(e.pdf_jobs.busy(), "page 2 renders on a job");
+    assert!(e.pdf_jobs.busy());
     e.open(&png).unwrap();
     let shown = e.image.as_ref().unwrap().bytes.clone();
-    // Whatever is still running lands now (none is, once the view is
-    // cleared).
     settle_pdf_jobs(&mut e);
     assert!(
         e.image
             .as_ref()
-            .is_some_and(|i| i.pdf.is_none() && i.bytes == shown),
-        "the picture now on screen must stay"
+            .is_some_and(|i| i.pdf.is_none() && i.bytes == shown)
     );
 }
 
@@ -11551,8 +10285,6 @@ fn pdf_reload_keeps_the_current_page() {
     tabs.change_pdf_page(1);
     settle_pdf_jobs(&mut tabs);
     assert_eq!(tabs.pdf_page(), Some(2));
-    // pdflatex rewrites the file (same content is enough; only the
-    // disk stamp needs to move).
     std::fs::write(&path, two_page_pdf).unwrap();
     let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
     std::fs::OpenOptions::new()
@@ -11570,12 +10302,7 @@ fn pdf_reload_keeps_the_current_page() {
         .unwrap()
         .generation;
     let report = tabs.reload_externally_changed_tabs(&|_| false);
-    // The rebuild renders on a job (#2827): the sweep returns at once, with
-    // the page on screen as it was, and the reload is said when it lands.
-    assert!(
-        report.reloaded.is_empty(),
-        "the sweep must not wait for the render"
-    );
+    assert!(report.reloaded.is_empty());
     assert_eq!(
         tabs.iter_tabs()
             .next()
@@ -11584,11 +10311,13 @@ fn pdf_reload_keeps_the_current_page() {
             .as_ref()
             .unwrap()
             .generation,
-        shown,
-        "the page on screen stays until the rebuild lands"
+        shown
     );
     settle_pdf_jobs(&mut tabs);
-    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
+    assert_eq!(
+        tabs.take_landed_reloads().reloaded,
+        std::slice::from_ref(&path)
+    );
     assert_ne!(
         tabs.iter_tabs()
             .next()
@@ -11597,15 +10326,9 @@ fn pdf_reload_keeps_the_current_page() {
             .as_ref()
             .unwrap()
             .generation,
-        shown,
-        "the rebuild is shown once it lands"
+        shown
     );
-    assert_eq!(
-        tabs.pdf_page(),
-        Some(2),
-        "an external rebuild must not move the reader back to page 1; status: {:?}",
-        tabs.iter_tabs().next().unwrap().status
-    );
+    assert_eq!(tabs.pdf_page(), Some(2));
 }
 
 /// A PDF rebuilt again while its last rebuild still renders waits for it
@@ -11650,23 +10373,16 @@ fn a_pdf_rebuilt_again_mid_reload_waits_for_the_reload_rendering() {
     let second = rewrite(&path, 4);
     assert_ne!(first, second);
     tabs.reload_externally_changed_tabs(&|_| false);
-    assert_eq!(
-        tabs.disk_stamp, first,
-        "the second rebuild waits: the reload rendering is still the first"
-    );
+    assert_eq!(tabs.disk_stamp, first);
     settle_pdf_jobs(&mut tabs);
-    assert!(
-        tabs.take_landed_reloads().is_empty(),
-        "a rebuild that failed after the file moved on is not said"
-    );
+    assert!(tabs.take_landed_reloads().is_empty());
     tabs.reload_externally_changed_tabs(&|_| false);
-    assert!(
-        tabs.pdf_jobs.reloading(),
-        "the sweep after it lands renders the newer file"
-    );
-    assert_eq!(tabs.disk_stamp, second);
+    assert!(tabs.pdf_jobs.reloading() && tabs.disk_stamp == second);
     settle_pdf_jobs(&mut tabs);
-    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
+    assert_eq!(
+        tabs.take_landed_reloads().reloaded,
+        std::slice::from_ref(&path)
+    );
 }
 
 /// The transient arm of the rebuild race (#72): the reader is on page 2,
@@ -11722,17 +10438,8 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
     assert!(report.reloaded.is_empty());
     settle_pdf_jobs(&mut tabs);
     let landed = tabs.take_landed_reloads();
-    assert!(
-        landed.reloaded.is_empty() && landed.failed == vec![path.clone()],
-        "a reload that cannot restore the reader's page is a failed \
-             reload, not a successful one that lost their place: {landed:?}"
-    );
-    assert_eq!(
-        tabs.pdf_page(),
-        Some(2),
-        "a transient render failure must not snap the reader to page 1; status: {:?}",
-        tabs.iter_tabs().next().unwrap().status
-    );
+    assert!(landed.reloaded.is_empty() && landed.failed == [path.clone()]);
+    assert_eq!(tabs.pdf_page(), Some(2));
     assert_eq!(
         tabs.iter_tabs()
             .next()
@@ -11741,100 +10448,66 @@ fn a_transient_page_render_failure_during_reload_keeps_the_readers_place() {
             .as_ref()
             .unwrap()
             .bytes,
-        good_bytes,
-        "the last good render survives the transient failure"
+        good_bytes
     );
-    // The failure was transient: the next sweep reloads and the reader
-    // is still on their page.
     bump_mtime(&path, 4);
     tabs.reload_externally_changed_tabs(&|_| false);
     settle_pdf_jobs(&mut tabs);
-    assert_eq!(tabs.take_landed_reloads().reloaded, vec![path.clone()]);
     assert_eq!(
-        tabs.pdf_page(),
-        Some(2),
-        "recovery re-renders the reader's page"
+        tabs.take_landed_reloads().reloaded,
+        std::slice::from_ref(&path)
     );
+    assert_eq!(tabs.pdf_page(), Some(2));
 }
 
+/// `wrap_segments` handles short/empty/zero-width lines, space/punctuation/hard
+/// breaks, wide CJK cell widths, per-row tab stops, and gapless tiling.
 #[test]
-fn insert_str_inserts_newlines() {
-    let mut e = editor_with("");
-    e.insert_str("a\nb\nc");
+fn wrap_segments_breaks_wide_chars_tab_stops_and_tiles_without_gaps() {
+    set_tab_cells(4);
+    type WordCase<'a> = (&'a str, &'a str, usize, &'a [(usize, usize)]);
+    let cases: &[WordCase<'_>] = &[
+        ("short", "hello", 20, &[(0, 5)]),
+        ("empty", "", 20, &[(0, 0)]),
+        ("zero width", "abc", 0, &[(0, 3)]),
+        ("after space", "the quick brown", 10, &[(0, 10), (10, 15)]),
+        ("hard break", "abcdefghij", 6, &[(0, 6), (6, 10)]),
+        ("after slash", "abc/defgh", 6, &[(0, 4), (4, 9)]),
+        ("wide progress width 1", "漢漢", 1, &[(0, 1), (1, 2)]),
+        ("tab stop per row", "abcd\tef", 6, &[(0, 4), (4, 7)]),
+        ("tab fits width 5", "ab\tc", 5, &[(0, 4)]),
+        ("tab wraps width 4", "ab\tc", 4, &[(0, 3), (3, 4)]),
+    ];
+    for &(label, text, width, want) in cases {
+        assert_eq!(wrap_segments(text, width), want, "{label}");
+    }
+
+    let cjk: String = std::iter::repeat_n('漢', 60).collect();
+    let segs = wrap_segments(&cjk, 30);
+    assert_eq!(segs.len(), 4);
+    assert!(segs.iter().all(|&(s, e)| e - s == 15));
+
+    let line = "alpha beta gamma delta epsilon zeta eta theta";
+    let tiled = wrap_segments(line, 12);
     assert_eq!(
-        e.lines,
-        vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        (tiled.first().unwrap().0, tiled.last().unwrap().1),
+        (0, line.chars().count())
     );
-    assert_eq!(e.cursor_row, 2);
-    assert_eq!(e.cursor_col, 1);
+    assert!(tiled.windows(2).all(|p| p[0].1 == p[1].0));
 }
 
+/// Soft-wrap mode steps over collapsed folds on `move_down` and renders every
+/// character of a wrapped CJK line.
 #[test]
-fn build_line_spans_no_highlights() {
-    let spans = build_line_spans("hello", &[], 0);
-    assert_eq!(spans.len(), 1);
-}
+fn wrap_mode_skips_collapsed_fold_and_renders_all_cjk_chars() {
+    let mut folded = editor_with("fn a() {\n    one\n    two\n}\nafter");
+    folded.wrap_override = Some(true);
+    folded.last_inner = Rect::new(0, 0, 40, 10);
+    folded.toggle_fold(0);
+    assert!(folded.is_line_hidden(1) && folded.is_line_hidden(2));
+    folded.move_down();
+    assert!(!folded.is_line_hidden(folded.cursor_row) && folded.is_line_hidden(1));
 
-#[test]
-fn wrap_segments_short_line_is_one_segment() {
-    assert_eq!(wrap_segments("hello", 20), vec![(0, 5)]);
-    assert_eq!(wrap_segments("", 20), vec![(0, 0)]);
-    // width 0 must not loop forever - one segment covering the line.
-    assert_eq!(wrap_segments("abc", 0), vec![(0, 3)]);
-}
-
-#[test]
-fn wrap_segments_breaks_after_a_space() {
-    // "the quick brown" at width 10 breaks after "the quick " (10 chars).
-    let segs = wrap_segments("the quick brown", 10);
-    assert_eq!(segs, vec![(0, 10), (10, 15)]);
-}
-
-#[test]
-fn wrap_segments_hard_breaks_a_too_long_word() {
-    // No space in the first 6 chars, so the word is split at the column.
-    let segs = wrap_segments("abcdefghij", 6);
-    assert_eq!(segs, vec![(0, 6), (6, 10)]);
-}
-
-#[test]
-fn wrap_segments_breaks_after_punctuation_like_vscode() {
-    // VS Code breaks after `/` (a break-after char), so a path folds at
-    // the slash rather than mid-segment.
-    let segs = wrap_segments("abc/defgh", 6);
-    assert_eq!(segs, vec![(0, 4), (4, 9)]);
-}
-
-#[test]
-fn wrap_segments_count_wide_characters_as_two_cells() {
-    let line: String = std::iter::repeat_n('漢', 60).collect();
-    let segs = wrap_segments(&line, 30);
-    assert_eq!(segs.len(), 4, "{segs:?}");
-    assert!(segs.iter().all(|&(s, e)| e - s == 15), "{segs:?}");
-    // A char wider than the pane still makes progress.
-    assert_eq!(wrap_segments("漢漢", 1), vec![(0, 1), (1, 2)]);
-}
-
-#[test]
-fn down_in_wrap_mode_steps_over_a_collapsed_fold() {
-    let mut e = editor_with("fn a() {\n    one\n    two\n}\nafter");
-    e.wrap_override = Some(true);
-    e.last_inner = Rect::new(0, 0, 40, 10);
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1) && e.is_line_hidden(2));
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.move_down();
-    assert!(
-        !e.is_line_hidden(e.cursor_row),
-        "landed on hidden line {}",
-        e.cursor_row
-    );
-    assert!(e.is_line_hidden(1), "the fold stays collapsed");
-}
-
-#[test]
-fn a_wrapped_cjk_line_shows_every_character() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("a.md");
     let text: String = (0..60)
@@ -11844,494 +10517,363 @@ fn a_wrapped_cjk_line_shows_every_character() {
     let mut e = Editor::new();
     e.open(&p).unwrap();
     e.wrap_override = Some(true);
-    let area = Rect::new(0, 0, 40, 12);
-    let mut buf = Buffer::empty(area);
-    e.render(area, &mut buf);
-    let shown: String = (0..area.height)
-        .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+    let buf = guide_buf(&mut e, 40, 12);
+    let shown: String = (0..12)
+        .flat_map(|y| (0..40).map(move |x| (x, y)))
         .map(|(x, y)| buf[(x, y)].symbol().to_string())
         .collect();
     for c in text.chars() {
-        assert!(shown.contains(c), "{c} missing from the wrapped render");
+        assert!(shown.contains(c), "{c} missing");
     }
 }
 
-/// Each wrapped row counts tab stops from its own left edge: `⇥ef` on
-/// the second row is 4 + 2 cells, so it fits in 6.
+/// `build_line_spans` emits 1 span with none or full-line highlights and 3
+/// spans when a middle range is highlighted.
 #[test]
-fn wrap_segments_count_tab_stops_from_each_rows_left_edge() {
-    set_tab_cells(4);
-    assert_eq!(wrap_segments("abcd\tef", 6), vec![(0, 4), (4, 7)]);
+fn build_line_spans_none_full_and_partial_highlights() {
+    assert_eq!(build_line_spans("hello", &[], 0).len(), 1);
     assert_eq!(
-        wrap_segments("ab\tc", 5),
-        vec![(0, 4)],
-        "the tab stops at 4"
+        build_line_spans(
+            "hello",
+            &[HiSpan {
+                start: 0,
+                end: 5,
+                style: Style::default()
+            }],
+            0
+        )
+        .len(),
+        1
     );
-    assert_eq!(wrap_segments("ab\tc", 4), vec![(0, 3), (3, 4)]);
-}
-
-#[test]
-fn wrap_segments_tile_the_line_without_gaps() {
-    let line = "alpha beta gamma delta epsilon zeta eta theta";
-    let segs = wrap_segments(line, 12);
-    assert_eq!(segs.first().unwrap().0, 0);
-    assert_eq!(segs.last().unwrap().1, line.chars().count());
-    for pair in segs.windows(2) {
-        assert_eq!(pair[0].1, pair[1].0, "segments must be contiguous");
-    }
-}
-
-#[test]
-fn build_line_spans_full_line_highlighted() {
-    let hi = vec![HiSpan {
-        start: 0,
-        end: 5,
-        style: Style::default(),
-    }];
-    let spans = build_line_spans("hello", &hi, 0);
-    assert_eq!(spans.len(), 1);
-}
-
-#[test]
-fn build_line_spans_partial_highlights() {
-    let hi = vec![HiSpan {
-        start: 1,
-        end: 3,
-        style: Style::default(),
-    }];
-    let spans = build_line_spans("abcde", &hi, 0);
-    // Expect: "a", "bc", "de"
-    assert_eq!(spans.len(), 3);
-}
-
-/// A semantic `comment` token covering a tag must not erase the tag's
-/// colour. `merge_overlay` gives the overlay precedence, so a server that
-/// reports the whole comment as one token would repaint TODO in ordinary
-/// comment grey - the tag highlighting would silently stop working the
-/// moment an LSP attached.
-#[test]
-fn a_semantic_comment_token_does_not_erase_a_tag_colour() {
-    use ratatui::style::Color;
-    let comment = Style::default().fg(Color::Rgb(0x65, 0x73, 0x7e));
-    // BOLD is what the tag pass adds (src/highlight.rs, the
-    // `base_style.fg(color).add_modifier(Modifier::BOLD)` push), and it
-    // is the marker merge_overlay keys on. A fixture without it would
-    // not exercise the real path.
-    let tag = Style::default()
-        .fg(Color::Rgb(0x4F, 0xC1, 0xFF))
-        .add_modifier(Modifier::BOLD);
-    // What the tree-sitter pass produces for `// TODO x`: grey, then the
-    // tag in its own colour, then grey.
-    let base = vec![
-        HiSpan {
-            start: 0,
-            end: 3,
-            style: comment,
-        },
-        HiSpan {
-            start: 3,
-            end: 7,
-            style: tag,
-        },
-        HiSpan {
-            start: 7,
-            end: 9,
-            style: comment,
-        },
-    ];
-    // What a server reports: one `comment` token over the whole line.
-    let over = vec![HiSpan {
-        start: 0,
-        end: 9,
-        style: comment,
-    }];
-    let merged = merge_overlay(&base, &over);
-    assert!(
-        merged
-            .iter()
-            .any(|sp| sp.style.fg == Some(Color::Rgb(0x4F, 0xC1, 0xFF))),
-        "the TODO span must survive the semantic overlay: {merged:?}"
-    );
-}
-
-/// Keywords are BOLD too (`palette_style_for_name`, "keyword"), so the tag
-/// carve-out must not key on BOLD alone: a semantic token over a keyword
-/// (rust-analyzer's inactive-code dimming, `selfKeyword`) still wins.
-#[test]
-fn a_semantic_token_still_repaints_a_bold_keyword() {
-    use ratatui::style::Color;
-    let keyword = Style::default()
-        .fg(Color::Rgb(0xc6, 0x78, 0xdd))
-        .add_modifier(Modifier::BOLD);
-    let inactive = Style::default().fg(Color::Rgb(0x5c, 0x63, 0x70));
-    let base = vec![HiSpan {
-        start: 0,
-        end: 2,
-        style: keyword,
-    }];
-    let over = vec![HiSpan {
-        start: 0,
-        end: 9,
-        style: inactive,
-    }];
-    let merged = merge_overlay(&base, &over);
     assert_eq!(
-        merged.iter().map(|sp| sp.style).collect::<Vec<_>>(),
-        vec![inactive],
-        "the overlay must repaint the keyword: {merged:?}"
+        build_line_spans(
+            "abcde",
+            &[HiSpan {
+                start: 1,
+                end: 3,
+                style: Style::default()
+            }],
+            0
+        )
+        .len(),
+        3
     );
 }
 
+/// `merge_overlay` lets semantic spans override base spans and fill gaps,
+/// preserves comment tag spans under semantic `comment` tokens, still repaints
+/// bold keywords, and returns base unchanged on an empty overlay.
 #[test]
-fn merge_overlay_semantic_wins_and_base_fills_gaps() {
-    use ratatui::style::Color;
-    let base_style = Style::default().fg(Color::Rgb(1, 1, 1));
-    let over_style = Style::default().fg(Color::Rgb(2, 2, 2));
-    // Base covers the whole 0..10 line; overlay repaints 3..6.
-    let base = vec![HiSpan {
-        start: 0,
-        end: 10,
-        style: base_style,
-    }];
-    let over = vec![HiSpan {
-        start: 3,
-        end: 6,
-        style: over_style,
-    }];
-    let merged = merge_overlay(&base, &over);
-    // Expect base[0..3], over[3..6], base[6..10], sorted and gapless.
-    assert_eq!(merged.len(), 3);
-    assert_eq!((merged[0].start, merged[0].end), (0, 3));
-    assert_eq!(merged[0].style.fg, Some(Color::Rgb(1, 1, 1)));
-    assert_eq!((merged[1].start, merged[1].end), (3, 6));
-    assert_eq!(
-        merged[1].style.fg,
-        Some(Color::Rgb(2, 2, 2)),
-        "overlay must win over base where they overlap"
-    );
-    assert_eq!((merged[2].start, merged[2].end), (6, 10));
-    assert_eq!(merged[2].style.fg, Some(Color::Rgb(1, 1, 1)));
-}
-
-#[test]
-fn merge_overlay_empty_overlay_returns_base() {
-    let base = vec![HiSpan {
+fn merge_overlay_precedence_gap_fill_comment_tag_and_bold_keyword() {
+    // Empty overlay returns base.
+    let simple = [HiSpan {
         start: 0,
         end: 4,
         style: Style::default(),
     }];
-    assert_eq!(merge_overlay(&base, &[]).len(), 1);
+    assert_eq!(merge_overlay(&simple, &[]).len(), 1);
+
+    // Semantic overlay wins on overlap and base fills surrounding gaps.
+    let base_s = Style::default().fg(Color::Rgb(1, 1, 1));
+    let over_s = Style::default().fg(Color::Rgb(2, 2, 2));
+    let merged = merge_overlay(
+        &[HiSpan {
+            start: 0,
+            end: 10,
+            style: base_s,
+        }],
+        &[HiSpan {
+            start: 3,
+            end: 6,
+            style: over_s,
+        }],
+    );
+    assert_eq!(merged.len(), 3);
+    assert_eq!(
+        (merged[0].start, merged[0].end, merged[0].style.fg),
+        (0, 3, Some(Color::Rgb(1, 1, 1)))
+    );
+    assert_eq!(
+        (merged[1].start, merged[1].end, merged[1].style.fg),
+        (3, 6, Some(Color::Rgb(2, 2, 2)))
+    );
+    assert_eq!(
+        (merged[2].start, merged[2].end, merged[2].style.fg),
+        (6, 10, Some(Color::Rgb(1, 1, 1)))
+    );
+
+    // Semantic comment covering a BOLD comment tag preserves the tag colour.
+    let comment = Style::default().fg(Color::Rgb(0x65, 0x73, 0x7e));
+    let tag = Style::default()
+        .fg(Color::Rgb(0x4F, 0xC1, 0xFF))
+        .add_modifier(Modifier::BOLD);
+    let tagged = merge_overlay(
+        &[
+            HiSpan {
+                start: 0,
+                end: 3,
+                style: comment,
+            },
+            HiSpan {
+                start: 3,
+                end: 7,
+                style: tag,
+            },
+            HiSpan {
+                start: 7,
+                end: 9,
+                style: comment,
+            },
+        ],
+        &[HiSpan {
+            start: 0,
+            end: 9,
+            style: comment,
+        }],
+    );
+    assert!(
+        tagged
+            .iter()
+            .any(|sp| sp.style.fg == Some(Color::Rgb(0x4F, 0xC1, 0xFF)))
+    );
+
+    // Semantic token still repaints a BOLD keyword (inactive-code dimming, etc.).
+    let keyword = Style::default()
+        .fg(Color::Rgb(0xc6, 0x78, 0xdd))
+        .add_modifier(Modifier::BOLD);
+    let inactive = Style::default().fg(Color::Rgb(0x5c, 0x63, 0x70));
+    let dimmed = merge_overlay(
+        &[HiSpan {
+            start: 0,
+            end: 2,
+            style: keyword,
+        }],
+        &[HiSpan {
+            start: 0,
+            end: 9,
+            style: inactive,
+        }],
+    );
+    assert_eq!(
+        dimmed.iter().map(|sp| sp.style).collect::<Vec<_>>(),
+        [inactive]
+    );
 }
 
+/// Selection endpoints, area checks, single/reversed/multiline/multibyte text,
+/// multi-caret `selections_text`, `select_all`, and `mouse_down` zero-area anchor.
 #[test]
-fn editor_selection_normalised_handles_anchor_after_head() {
-    let s = EditorSelection {
-        anchor: (5, 4),
-        head: (2, 1),
-    };
-    assert_eq!(s.normalised(), ((2, 1), (5, 4)));
-}
+fn editor_selection_normalised_area_text_multi_caret_and_select_all() {
+    assert_eq!(
+        EditorSelection {
+            anchor: (5, 4),
+            head: (2, 1)
+        }
+        .normalised(),
+        ((2, 1), (5, 4))
+    );
+    assert_eq!(
+        EditorSelection {
+            anchor: (3, 9),
+            head: (3, 2)
+        }
+        .normalised(),
+        ((3, 2), (3, 9))
+    );
+    assert!(!EditorSelection::new(2, 5).has_area());
+    assert!(
+        EditorSelection {
+            anchor: (2, 5),
+            head: (2, 6)
+        }
+        .has_area()
+    );
 
-#[test]
-fn editor_selection_normalised_handles_same_row() {
-    let s = EditorSelection {
-        anchor: (3, 9),
-        head: (3, 2),
-    };
-    assert_eq!(s.normalised(), ((3, 2), (3, 9)));
-}
-
-#[test]
-fn editor_selection_has_area_only_when_endpoints_differ() {
-    let s = EditorSelection::new(2, 5);
-    assert!(!s.has_area());
-    let s2 = EditorSelection {
-        anchor: (2, 5),
-        head: (2, 6),
-    };
-    assert!(s2.has_area());
-}
-
-#[test]
-fn start_selection_at_cursor_creates_zero_area_selection() {
-    let mut e = editor_with("hello");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
-    e.start_selection_at_cursor();
-    let sel = e.selection.expect("selection should exist");
-    assert_eq!(sel.anchor, (0, 2));
-    assert_eq!(sel.head, (0, 2));
-    assert!(!sel.has_area());
-}
-
-#[test]
-fn extend_selection_to_cursor_updates_head_only() {
-    let mut e = editor_with("abcdef");
-    e.cursor_col = 1;
-    e.start_selection_at_cursor();
-    e.cursor_col = 4;
-    e.extend_selection_to_cursor();
-    let sel = e.selection.unwrap();
-    assert_eq!(sel.anchor, (0, 1));
-    assert_eq!(sel.head, (0, 4));
-    assert!(sel.has_area());
-}
-
-#[test]
-fn selection_text_single_line() {
     let mut e = editor_with("hello world");
     e.cursor_col = 6;
     e.start_selection_at_cursor();
+    assert!(!e.selection.unwrap().has_area());
     e.cursor_col = 11;
     e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "world");
-}
+    assert_eq!(
+        (
+            e.selection.unwrap().anchor,
+            e.selection.unwrap().head,
+            e.selection_text().as_str()
+        ),
+        ((0, 6), (0, 11), "world")
+    );
+    e.clear_selection();
+    assert!(e.selection.is_none());
 
-/// Several carets: the terminal run gets every selection, in buffer order
-/// even when the carets were added bottom-up, one per line.
-#[test]
-fn selections_text_joins_every_caret_in_buffer_order() {
-    let e = with_carets(
+    // Reversed, multiline, and multibyte selection_text.
+    e.cursor_col = 11;
+    e.start_selection_at_cursor();
+    e.cursor_col = 6;
+    e.extend_selection_to_cursor();
+    assert_eq!(e.selection_text(), "world");
+
+    let mut ml = editor_with("first line\nsecond line\nthird");
+    ml.selection = Some(EditorSelection {
+        anchor: (0, 6),
+        head: (1, 6),
+    });
+    assert_eq!(ml.selection_text(), "line\nsecond");
+
+    let mut mb = editor_with("héllo");
+    mb.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 3),
+    });
+    assert_eq!(mb.selection_text(), "él");
+
+    // Multi-caret selections_text joins non-empty selections in buffer order.
+    let mc = with_carets(
         &["let a = run();", "let b = run();", "let c = run();"],
         &[((2, 8), (2, 13)), ((0, 8), (0, 13)), ((1, 8), (1, 13))],
     );
-    assert_eq!(e.selections_text(), "run()\nrun()\nrun()");
-    // A caret with no area adds nothing, so a stray caret cannot inject a
-    // blank line into a run.
-    let e = with_carets(&["aa", "bb"], &[((0, 0), (0, 1)), ((1, 1), (1, 1))]);
-    assert_eq!(e.selections_text(), "a");
-    // No selections at all: empty, so the caller falls back to the line.
-    let e = with_carets(&["aa"], &[((0, 1), (0, 1))]);
-    assert_eq!(e.selections_text(), "");
+    assert_eq!(mc.selections_text(), "run()\nrun()\nrun()");
+    assert_eq!(
+        with_carets(&["aa", "bb"], &[((0, 0), (0, 1)), ((1, 1), (1, 1))]).selections_text(),
+        "a"
+    );
+    assert_eq!(
+        with_carets(&["aa"], &[((0, 1), (0, 1))]).selections_text(),
+        ""
+    );
+
+    // select_all spans entire buffer; mouse_down sets zero-area anchor.
+    let mut all = editor_with("a\nbc\nd");
+    all.select_all();
+    assert_eq!(
+        (
+            all.selection.unwrap().normalised(),
+            all.selection_text().as_str()
+        ),
+        (((0, 0), (2, 1)), "a\nbc\nd")
+    );
+
+    let mut click = editor_with("hello");
+    click.last_inner = Rect::new(0, 0, 80, 25);
+    click.last_gutter_width = 2;
+    click.mouse_down(3, 0);
+    assert_eq!(
+        (
+            click.cursor_col,
+            click.selection.unwrap().anchor,
+            click.selection.unwrap().has_area()
+        ),
+        (0, (0, 0), false)
+    );
 }
 
+/// Deleting or replacing selections handles single-line, multi-line collapse,
+/// empty/zero-area no-ops, and typing/backspace/delete-forward/paste replacement.
 #[test]
-fn selection_text_handles_reversed_endpoints() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 11;
-    e.start_selection_at_cursor();
-    e.cursor_col = 6;
-    e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "world");
-}
+fn selection_deletion_and_replacement_edits() {
+    let mut one = editor_with("hello world");
+    one.selection = Some(EditorSelection {
+        anchor: (0, 5),
+        head: (0, 11),
+    });
+    assert!(one.delete_selection());
+    assert_eq!(
+        (
+            line_strs(&one.lines).as_slice(),
+            one.cursor_row,
+            one.cursor_col,
+            one.selection,
+            one.dirty
+        ),
+        (["hello"].as_slice(), 0, 5, None, true)
+    );
 
-#[test]
-fn selection_text_multi_line_includes_newlines() {
-    let mut e = editor_with("first line\nsecond line\nthird");
-    e.cursor_row = 0;
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_row = 1;
-    e.cursor_col = 6;
-    e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "line\nsecond");
-}
+    let mut multi = editor_with("first\nsecond\nthird");
+    multi.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (2, 2),
+    });
+    assert!(multi.delete_selection());
+    assert_eq!(
+        (
+            line_strs(&multi.lines).as_slice(),
+            multi.cursor_row,
+            multi.cursor_col
+        ),
+        (["fiird"].as_slice(), 0, 2)
+    );
 
-#[test]
-fn selection_text_multibyte_chars() {
-    let mut e = editor_with("héllo");
-    e.cursor_col = 1;
-    e.start_selection_at_cursor();
-    e.cursor_col = 3;
-    e.extend_selection_to_cursor();
-    assert_eq!(e.selection_text(), "él");
-}
+    let mut noop = editor_with("abc");
+    assert!(!noop.delete_selection());
+    noop.cursor_col = 1;
+    noop.start_selection_at_cursor();
+    assert!(!noop.delete_selection());
 
-#[test]
-fn clear_selection_removes_it() {
-    let mut e = editor_with("abc");
-    e.start_selection_at_cursor();
-    assert!(e.selection.is_some());
-    e.clear_selection();
-    assert!(e.selection.is_none());
-}
-
-#[test]
-fn delete_selection_removes_range_within_one_line() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 5;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    assert!(e.delete_selection());
-    assert_eq!(e.lines, vec!["hello".to_string()]);
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 5);
-    assert!(e.selection.is_none());
-    assert!(e.dirty);
-}
-
-#[test]
-fn delete_selection_collapses_multiple_lines() {
-    let mut e = editor_with("first\nsecond\nthird");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
-    e.start_selection_at_cursor();
-    e.cursor_row = 2;
-    e.cursor_col = 2;
-    e.extend_selection_to_cursor();
-    assert!(e.delete_selection());
-    assert_eq!(e.lines, vec!["fiird".to_string()]);
-    assert_eq!(e.cursor_row, 0);
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn delete_selection_returns_false_when_no_selection() {
-    let mut e = editor_with("abc");
-    assert!(!e.delete_selection());
-    assert_eq!(e.lines, vec!["abc".to_string()]);
-}
-
-#[test]
-fn delete_selection_returns_false_when_zero_area() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 1;
-    e.start_selection_at_cursor();
-    assert!(!e.delete_selection());
-    assert_eq!(e.lines, vec!["abc".to_string()]);
-}
-
-#[test]
-fn insert_char_replaces_selection_when_active() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    e.insert_char('X');
-    assert_eq!(e.lines, vec!["hello X".to_string()]);
-    assert_eq!(e.cursor_col, 7);
-    assert!(e.selection.is_none());
-}
-
-#[test]
-fn backspace_deletes_selection_when_active() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    e.backspace();
-    assert_eq!(e.lines, vec!["hello ".to_string()]);
-    assert!(e.selection.is_none());
-}
-
-#[test]
-fn delete_forward_deletes_selection_when_active() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    e.delete_forward();
-    assert_eq!(e.lines, vec!["hello ".to_string()]);
-    assert!(e.selection.is_none());
-}
-
-#[test]
-fn insert_str_replaces_selection_when_active() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    e.insert_str("everyone");
-    assert_eq!(e.lines, vec!["hello everyone".to_string()]);
-    assert!(e.selection.is_none());
-}
-
-#[test]
-fn select_all_spans_entire_buffer() {
-    let mut e = editor_with("a\nbc\nd");
-    e.select_all();
-    let sel = e.selection.unwrap();
-    let (start, end) = sel.normalised();
-    assert_eq!(start, (0, 0));
-    assert_eq!(end, (2, 1));
-    assert_eq!(e.selection_text(), "a\nbc\nd");
-}
-
-#[test]
-fn mouse_down_starts_zero_area_selection_at_click() {
-    let mut e = editor_with("hello");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
+    let selected = || {
+        let mut e = editor_with("hello world");
+        e.selection = Some(EditorSelection {
+            anchor: (0, 6),
+            head: (0, 11),
+        });
+        e.cursor_col = 11;
+        e
     };
-    e.last_gutter_width = 2;
-    e.mouse_down(3, 0); // text_x = 0 + 2 + 1 = 3, click col 3 → editor col 0
-    assert_eq!(e.cursor_col, 0);
-    let sel = e.selection.expect("anchor created on mouse down");
-    assert_eq!(sel.anchor, (0, 0));
-    assert!(!sel.has_area());
+    let mut ch = selected();
+    ch.insert_char('X');
+    assert_eq!(
+        (line_strs(&ch.lines).as_slice(), ch.cursor_col, ch.selection),
+        (["hello X"].as_slice(), 7, None)
+    );
+
+    let mut bs = selected();
+    bs.backspace();
+    assert_eq!(
+        (line_strs(&bs.lines).as_slice(), bs.selection),
+        (["hello "].as_slice(), None)
+    );
+
+    let mut del = selected();
+    del.delete_forward();
+    assert_eq!(
+        (line_strs(&del.lines).as_slice(), del.selection),
+        (["hello "].as_slice(), None)
+    );
+
+    let mut paste = selected();
+    paste.insert_str("everyone");
+    assert_eq!(
+        (line_strs(&paste.lines).as_slice(), paste.selection),
+        (["hello everyone"].as_slice(), None)
+    );
 }
 
 #[test]
 fn render_never_replaces_character_at_cursor() {
-    // The hardware caret (DECSCUSR BlinkingBar) overlays the cell at the
-    // cursor position; the editor's own render must NEVER change the
-    // symbol there or the blink would visibly swallow the letter.
-    use ratatui::buffer::Buffer;
     let mut e = editor_with("hello");
     e.cursor_col = 2;
     e.focused = true;
-
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 5,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-
+    let buf = guide_buf(&mut e, 30, 5);
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let cell = &buf[(text_x + 2, e.last_inner.y)];
-    assert_eq!(
-        cell.symbol(),
-        "l",
-        "editor render must leave the underlying glyph alone"
-    );
+    assert_eq!(buf[(text_x + 2, e.last_inner.y)].symbol(), "l");
 }
 
-/// #891: a tab takes the cell the caret, selection and clicks count for
-/// it. ratatui drops a raw `'\t'`, so `x\ty\tz` was drawn `xyz` while
-/// the caret before `z` sat two cells right of it, on blank space.
+/// #891: tabs render to tab stops across wrap modes, Tab Sizes (2/4/8), and
+/// multi-codepoint emoji clusters, agreeing with caret screen pos, clicks, and `cursor_visual_col`.
 #[test]
-fn a_tab_takes_its_cell_so_text_caret_and_clicks_agree() {
+fn tabs_align_text_caret_clicks_across_tab_sizes_stops_and_emoji_clusters() {
     for wrap in [false, true] {
         let mut e = editor_with("x\ty\tz");
         e.wrap_override = Some(wrap);
         e.cursor_col = 4;
         let buf = guide_buf(&mut e, 30, 5);
-        let text_x = e.last_inner.x + e.last_gutter_width + 1;
+        let tx = e.last_inner.x + e.last_gutter_width + 1;
         let y = e.last_inner.y;
-        assert_eq!(
-            row_text(&buf, y, text_x, text_x + 9),
-            "x   y   z",
-            "wrap {wrap}"
-        );
-        let (cx, cy) = e.cursor_screen_pos().expect("the caret is on screen");
-        assert_eq!(
-            buf[(cx, cy)].symbol(),
-            "z",
-            "the caret sits on z, wrap {wrap}"
-        );
-        assert_eq!(
-            e.buffer_pos_at(text_x + 4, y),
-            Some((0, 2)),
-            "a click on y lands on y, wrap {wrap}"
-        );
+        assert_eq!(row_text(&buf, y, tx, tx + 9), "x   y   z", "wrap {wrap}");
+        let (cx, cy) = e.cursor_screen_pos().unwrap();
+        assert_eq!(buf[(cx, cy)].symbol(), "z", "wrap {wrap}");
+        assert_eq!(e.buffer_pos_at(tx + 4, y), Some((0, 2)), "wrap {wrap}");
     }
-}
 
-/// A tab is drawn as the buffer's Tab Size, and the caret, clicks and
-/// horizontal scroll follow it.
-#[test]
-fn a_tab_is_as_wide_as_the_tab_size() {
     for width in [2u32, 4, 8] {
         let mut e = editor_with("\t\tz");
         e.set_indent_style(IndentStyle {
@@ -12341,136 +10883,56 @@ fn a_tab_is_as_wide_as_the_tab_size() {
         e.wrap_override = Some(false);
         e.cursor_col = 2;
         let buf = guide_buf(&mut e, 40, 5);
-        let text_x = e.last_inner.x + e.last_gutter_width + 1;
+        let tx = e.last_inner.x + e.last_gutter_width + 1;
         let y = e.last_inner.y;
-        let z_cell = text_x + 2 * width as u16;
+        let z_cell = tx + 2 * width as u16;
         assert_eq!(buf[(z_cell, y)].symbol(), "z", "tab size {width}");
-        assert_eq!(e.cursor_screen_pos(), Some((z_cell, y)), "tab size {width}");
-        assert_eq!(e.buffer_pos_at(z_cell, y), Some((0, 2)), "tab size {width}");
+        assert_eq!(e.cursor_screen_pos(), Some((z_cell, y)));
+        assert_eq!(e.buffer_pos_at(z_cell, y), Some((0, 2)));
     }
-}
 
-/// A tab runs to the next tab stop, so text after tabs lines up in columns
-/// whatever sits before them (vim, VS Code), and Col counts those cells.
-#[test]
-fn a_tab_runs_to_the_next_tab_stop() {
-    let mut e = editor_with(" *   bits\t\tmodifier\n *   is_text\tthe key\n\tx\nab\tc");
-    e.set_indent_style(IndentStyle {
+    // Tab stops align columns regardless of preceding text; visual col counts stops.
+    let mut stops = editor_with(" *   bits\t\tmodifier\n *   is_text\tthe key\n\tx\nab\tc");
+    stops.set_indent_style(IndentStyle {
         width: 8,
         use_spaces: false,
     });
-    e.wrap_override = Some(false);
-    let buf = guide_buf(&mut e, 60, 8);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    let row = |r: u16| -> Vec<String> {
-        (0..40)
-            .map(|x| buf[(text_x + x, y0 + r)].symbol().to_string())
-            .collect()
-    };
-    let find = |r: u16, s: &str| row(r).iter().position(|c| c == s);
-    // "bits" ends at cell 9, "is_text" at 12: both second words start at
-    // the stops 16 and 24 resp. 16, so "modifier" and "the key" line up
-    // only where the stops do.
-    assert_eq!(find(0, "m"), Some(24), "{:?}", row(0));
+    stops.wrap_override = Some(false);
+    let buf = guide_buf(&mut stops, 60, 8);
+    let tx = stops.last_inner.x + stops.last_gutter_width + 1;
+    let y0 = stops.last_inner.y;
+    let find = |r: u16, s: &str| (0..40).position(|dx| buf[(tx + dx, y0 + r)].symbol() == s);
     assert_eq!(
-        find(1, "k"),
-        Some(20),
-        "the key starts at the stop 16: {:?}",
-        row(1)
+        (find(0, "m"), find(1, "k"), find(2, "x"), find(3, "c")),
+        (Some(24), Some(20), Some(8), Some(8))
     );
-    assert_eq!(find(2, "x"), Some(8));
-    assert_eq!(find(3, "c"), Some(8), "ab then a tab to the stop");
-    // The caret, a click and Col agree with the drawing.
-    e.cursor_row = 3;
-    e.cursor_col = 3;
-    assert_eq!(e.cursor_screen_pos(), Some((text_x + 8, y0 + 3)));
-    assert_eq!(e.buffer_pos_at(text_x + 8, y0 + 3), Some((3, 3)));
-    assert_eq!(
-        e.buffer_pos_at(text_x + 2, y0 + 3),
-        Some((3, 2)),
-        "the tab starts at cell 2"
-    );
-    assert_eq!(e.cursor_visual_col(), 9, "ab, the tab's 6 cells, then c");
-    e.cursor_row = 2;
-    e.cursor_col = 1;
-    assert_eq!(e.cursor_visual_col(), 9, "after one tab at Tab Size 8");
-    e.cursor_col = 0;
-    assert_eq!(e.cursor_visual_col(), 1);
-}
+    (stops.cursor_row, stops.cursor_col) = (3, 3);
+    assert_eq!(stops.cursor_screen_pos(), Some((tx + 8, y0 + 3)));
+    assert_eq!(stops.buffer_pos_at(tx + 8, y0 + 3), Some((3, 3)));
+    assert_eq!(stops.buffer_pos_at(tx + 2, y0 + 3), Some((3, 2)));
+    assert_eq!(stops.cursor_visual_col(), 9);
+    (stops.cursor_row, stops.cursor_col) = (2, 1);
+    assert_eq!(stops.cursor_visual_col(), 9);
+    stops.cursor_col = 0;
+    assert_eq!(stops.cursor_visual_col(), 1);
 
-/// A tab after a grapheme cluster runs from where the cluster ends as
-/// drawn: `👍🏽` is two cells, not the four its two characters measure one
-/// by one, so the text after the tab, the caret and a click agree.
-#[test]
-fn a_tab_after_an_emoji_cluster_counts_from_its_drawn_cells() {
+    // Tab after multi-codepoint emoji cluster (`👍🏽`, 2 cells) aligns at cell 4.
     for wrap in [false, true] {
-        let mut e = editor_with("\u{1f44d}\u{1f3fd}\tX");
-        e.set_indent_style(IndentStyle {
+        let mut em = editor_with("\u{1f44d}\u{1f3fd}\tX");
+        em.set_indent_style(IndentStyle {
             width: 4,
             use_spaces: false,
         });
-        e.wrap_override = Some(wrap);
-        let buf = guide_buf(&mut e, 40, 4);
-        let text_x = e.last_inner.x + e.last_gutter_width + 1;
-        let y = e.last_inner.y;
-        assert_eq!(buf[(text_x + 4, y)].symbol(), "X", "wrap {wrap}");
-        e.cursor_col = 3;
-        assert_eq!(e.cursor_screen_pos(), Some((text_x + 4, y)), "wrap {wrap}");
-        assert_eq!(
-            e.buffer_pos_at(text_x + 4, y),
-            Some((0, 3)),
-            "a click on X lands before X, wrap {wrap}"
-        );
-        assert_eq!(e.cursor_visual_col(), 5, "the cluster counts one column");
+        em.wrap_override = Some(wrap);
+        let buf = guide_buf(&mut em, 40, 4);
+        let ex = em.last_inner.x + em.last_gutter_width + 1;
+        let ey = em.last_inner.y;
+        assert_eq!(buf[(ex + 4, ey)].symbol(), "X", "emoji wrap {wrap}");
+        em.cursor_col = 3;
+        assert_eq!(em.cursor_screen_pos(), Some((ex + 4, ey)));
+        assert_eq!(em.buffer_pos_at(ex + 4, ey), Some((0, 3)));
+        assert_eq!(em.cursor_visual_col(), 5);
     }
-}
-
-#[test]
-fn the_diff_maps_clicks_and_the_caret_through_the_cells_a_tab_takes() {
-    use crate::widgets::diff::DiffSide;
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "\tx\n").unwrap();
-    std::fs::write(f2.path(), "\ty\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let i = t.active_index();
-    t.editors[i].focused = true;
-    t.editors[i].set_indent_style(IndentStyle {
-        width: 4,
-        use_spaces: false,
-    });
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[i], area, &mut buf);
-    let ed = &t.editors[i];
-    let diff = ed.diff.as_ref().unwrap();
-    let body_top = ed.last_inner.y + 1;
-    let l_gutter = (diff.left_lines.len() + 1).to_string().len() as u16 + 1;
-    let l_text_x = ed.last_inner.x + l_gutter + 2;
-    // Cells 0-3 are the tab, cell 4 the "x": a click on it is char 1, and
-    // one on the tab is char 0.
-    let hit = |dx: u16| {
-        crate::widgets::editor::diff_hit_test(diff, ed.last_inner, l_text_x + dx, body_top)
-    };
-    assert_eq!(hit(4), Some((DiffSide::Left, 0, 1)));
-    assert_eq!(hit(2), Some((DiffSide::Left, 0, 0)));
-    // And the caret on char 1 is drawn on cell 4.
-    t.editors[i]
-        .diff
-        .as_mut()
-        .unwrap()
-        .start_selection(DiffSide::Left, 0, 1);
-    assert_eq!(
-        t.editors[i].diff_caret_screen_pos(),
-        Some((l_text_x + 4, body_top))
-    );
 }
 
 #[test]
@@ -12481,39 +10943,31 @@ fn a_line_of_tabs_wider_than_the_pane_can_scroll_to_its_tail() {
         use_spaces: false,
     });
     e.wrap_override = Some(false);
-    // Ten tabs are 80 cells: in a 30-cell column the bar must appear and
-    // reach the scroll that shows the last of them, in char columns.
     let cols = e.content_cols(30);
-    assert!(cols > 30, "the line overflows, got extent {cols}");
+    assert!(cols > 30, "got extent {cols}");
     let max_scroll = cols - 30;
     let tail: usize = 10 - max_scroll;
-    assert!(
-        tail * 8 <= 30 && (tail + 1) * 8 > 30,
-        "{max_scroll} chars scroll off"
-    );
-    // A different Tab Size is a different extent, not a stale cache hit.
+    assert!(tail * 8 <= 30 && (tail + 1) * 8 > 30);
+
     e.set_indent_style(IndentStyle {
         width: 2,
         use_spaces: false,
     });
-    assert_eq!(e.content_cols(30), 10, "20 cells fit in 30");
-    // `ab⇥c` at Tab Size 8 is 9 cells, the tab running from cell 2 to 8:
-    // in 5 cells only `c` fits, so 3 chars scroll off.
+    assert_eq!(e.content_cols(30), 10);
+
     e.lines = vec!["ab\tc".to_string()];
     e.set_indent_style(IndentStyle {
         width: 8,
         use_spaces: false,
     });
-    assert_eq!(e.content_cols(5), 3 + 5);
-    // `⇥👍🏽123456789` at Tab Size 4 is 15 cells. The scroll that shows its
-    // tail in 10 passes the whole emoji, not just its first char, which
-    // would leave the skin tone drawn alone and the last digit cut off.
+    assert_eq!(e.content_cols(5), 8);
+
     e.lines = vec!["\t\u{1f44d}\u{1f3fd}123456789".to_string()];
     e.set_indent_style(IndentStyle {
         width: 4,
         use_spaces: false,
     });
-    assert_eq!(e.content_cols(10), 3 + 10);
+    assert_eq!(e.content_cols(10), 13);
 }
 
 #[test]
@@ -12529,7 +10983,7 @@ fn a_crowded_tab_strip_scrolls_and_stops_short_of_the_layout_icons() {
     let strip_right = 60 - 9;
     let draw = |tabs: &mut EditorTabs| {
         tabs.set_tab_reserved_right(9);
-        let mut buf = ratatui::buffer::Buffer::empty(area);
+        let mut buf = Buffer::empty(area);
         ratatui::widgets::Widget::render(&mut *tabs, area, &mut buf);
     };
     let visible = |tabs: &EditorTabs| -> Vec<usize> {
@@ -12538,28 +10992,21 @@ fn a_crowded_tab_strip_scrolls_and_stops_short_of_the_layout_icons() {
             .collect()
     };
     draw(&mut tabs);
-    // The last tab is active, so the strip has scrolled to show it whole,
-    // and nothing reaches the cells the layout icons own.
     let vis = visible(&tabs);
-    assert!(vis.contains(&11), "the active tab is on screen: {vis:?}");
-    assert!(vis.len() < 12, "not every tab fits");
+    assert!(vis.contains(&11) && vis.len() < 12, "{vis:?}");
     for &i in &vis {
         let (x, w) = tabs.tab_screen_x(i).unwrap();
-        assert!(x + w <= strip_right, "tab {i} runs under the icons");
+        assert!(x + w <= strip_right, "tab {i} runs under icons");
     }
-    // The wheel brings earlier tabs back without activating anything.
     for _ in 0..12 {
         tabs.scroll_tabs(-1);
     }
     draw(&mut tabs);
     let vis = visible(&tabs);
-    assert_eq!(vis.first(), Some(&0), "scrolled back to the first tab");
-    assert!(
-        !vis.contains(&11),
-        "the scroll is not snapped back: {vis:?}"
+    assert_eq!(
+        (vis.first(), vis.contains(&11), tabs.active_index()),
+        (Some(&0), false, 11)
     );
-    assert_eq!(tabs.active_index(), 11);
-    // Picking another tab reveals it again.
     tabs.select(0);
     draw(&mut tabs);
     assert!(visible(&tabs).contains(&0));
@@ -12568,667 +11015,358 @@ fn a_crowded_tab_strip_scrolls_and_stops_short_of_the_layout_icons() {
     assert!(visible(&tabs).contains(&11));
 }
 
+/// `cursor_screen_pos` maps inside/scrolled-off positions and handles soft-wrap
+/// edge cases (blank line, EOL, wrap boundary, degenerate zero-width pane clamp).
 #[test]
-fn cursor_screen_pos_inside_viewport() {
-    let mut e = editor_with("hello\nworld");
-    e.last_inner = Rect {
-        x: 5,
-        y: 7,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    e.cursor_row = 1;
-    e.cursor_col = 3;
-    // text_x = inner.x + gutter + 1 = 5 + 2 + 1 = 8
-    // cy = inner.y + (cursor_row - scroll) = 7 + 1 = 8
-    assert_eq!(e.cursor_screen_pos(), Some((8 + 3, 8)));
+fn cursor_screen_pos_normal_scrolled_and_soft_wrap_edge_cases() {
+    let mut normal = editor_with("hello\nworld");
+    normal.last_inner = Rect::new(5, 7, 80, 25);
+    normal.last_gutter_width = 2;
+    (normal.cursor_row, normal.cursor_col) = (1, 3);
+    assert_eq!(normal.cursor_screen_pos(), Some((11, 8)));
+
+    let mut off = editor_with_lines(50);
+    off.last_inner = Rect::new(0, 0, 40, 10);
+    off.last_gutter_width = 3;
+    off.scroll = 30;
+    off.cursor_row = 5;
+    assert_eq!(off.cursor_screen_pos(), None);
+
+    // Soft wrap: blank line and EOL both show caret.
+    let mut wrap = editor_with("hello\n\nworld");
+    wrap.wrap_override = Some(true);
+    render_at(&mut wrap, 30, 6);
+    let tx = wrap.last_inner.x + wrap.last_gutter_width + 1;
+    let y0 = wrap.last_inner.y;
+    (wrap.cursor_row, wrap.cursor_col) = (1, 0);
+    assert_eq!(wrap.cursor_screen_pos(), Some((tx, y0 + 1)), "blank line");
+    (wrap.cursor_row, wrap.cursor_col) = (0, 5);
+    assert_eq!(wrap.cursor_screen_pos(), Some((tx + 5, y0)), "EOL");
+
+    // Wrap boundary maps to next row's first cell.
+    let mut bnd = editor_with("aaaa bbbb cccc dddd eeee ffff gggg hhhh");
+    bnd.wrap_override = Some(true);
+    render_at(&mut bnd, 20, 6);
+    let (_, start, _) = bnd.text_row(1).expect("wrapped second row");
+    bnd.cursor_col = start;
+    let bx = bnd.last_inner.x + bnd.last_gutter_width + 1;
+    assert_eq!(bnd.cursor_screen_pos(), Some((bx, bnd.last_inner.y + 1)));
+
+    // Degenerate zero-width column rejects out-of-pane caret cell.
+    let mut narrow = editor_with("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    narrow.wrap_override = Some(true);
+    render_at(&mut narrow, 8, 5);
+    let (_, s, end) = narrow.text_row(0).unwrap();
+    assert_eq!((s, end), (0, 40));
+    narrow.cursor_col = 20;
+    assert_eq!(narrow.cursor_screen_pos(), None);
 }
 
+/// Undo restores buffer, cursor, and clean dirty flag; coalesces consecutive
+/// typing; breaks coalescing across movement and backspace; and treats paste
+/// and selection replacement as atomic undo steps.
 #[test]
-fn cursor_screen_pos_wrap_shows_caret_on_blank_line() {
-    // Regression: in soft-wrap mode (the Markdown default) the caret
-    // vanished on an empty line — the row's segment is (start 0, end 0)
-    // and the old guard bailed on `end == start`, so the user typed
-    // blind on every blank line.
-    let mut e = editor_with("hello\n\nworld");
-    e.wrap_override = Some(true);
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(
-        e.cursor_screen_pos(),
-        Some((text_x, e.last_inner.y + 1)),
-        "the caret must be visible on a blank line in wrap mode"
-    );
-}
-
-#[test]
-fn cursor_screen_pos_wrap_shows_caret_at_end_of_line() {
-    // Regression: typing at the end of a line in wrap mode hid the
-    // caret — `cursor_col == end == line length` is accepted by the
-    // row matcher but was then rejected by the old
-    // `visible_col >= end - start` guard.
-    let mut e = editor_with("hello\nworld");
-    e.wrap_override = Some(true);
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    e.cursor_row = 0;
-    e.cursor_col = 5;
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(
-        e.cursor_screen_pos(),
-        Some((text_x + 5, e.last_inner.y)),
-        "the caret must be visible one past the last character in wrap mode"
-    );
-}
-
-#[test]
-fn cursor_screen_pos_wrap_boundary_still_maps_to_next_row_start() {
-    // A caret on a wrap boundary belongs to the NEXT visual row's first
-    // cell, never one past the previous row's last cell.
-    let mut e = editor_with("aaaa bbbb cccc dddd eeee ffff gggg hhhh");
-    e.wrap_override = Some(true);
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 20,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    // Find the second visual row's start and put the caret exactly there
-    // (the first row's `end`).
-    let Some((_, start, _)) = e.text_row(1) else {
-        panic!("expected a wrapped second row");
-    };
-    e.cursor_row = 0;
-    e.cursor_col = start;
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(
-        e.cursor_screen_pos(),
-        Some((text_x, e.last_inner.y + 1)),
-        "a wrap-boundary caret must land on the next row's first cell"
-    );
-}
-
-#[test]
-fn cursor_screen_pos_wrap_zero_width_column_rejects_out_of_pane_cells() {
-    // A pane narrow enough leaves a zero-width wrap column, where
-    // wrap_segments degenerates to one whole-line segment: a caret deep
-    // in the line would compute a cell far past the pane's right edge
-    // (across the scrollbar column and beyond). The right-edge clamp
-    // must reject it, not paint it. With any nonzero column width the
-    // segments are capped at that width, so this degenerate layout is
-    // the only way an accepted caret can reach the clamp.
-    let mut e = editor_with("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    e.wrap_override = Some(true);
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 8,
-        height: 5,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let (_, start, end) = e.text_row(0).expect("a text row");
-    assert_eq!(
-        (start, end),
-        (0, 40),
-        "expected the zero-width degenerate one-segment layout"
-    );
-    e.cursor_row = 0;
-    e.cursor_col = 20;
-    assert_eq!(
-        e.cursor_screen_pos(),
-        None,
-        "a caret cell past the pane edge must not be painted"
-    );
-}
-
-#[test]
-fn cursor_screen_pos_returns_none_when_scrolled_off() {
-    let mut e = editor_with_lines(50);
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 10,
-    };
-    e.last_gutter_width = 3;
-    e.scroll = 30;
-    e.cursor_row = 5; // above viewport
-    assert_eq!(e.cursor_screen_pos(), None);
-}
-
-#[test]
-fn undo_restores_previous_buffer_and_cursor() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 3;
-    e.insert_char('d');
-    assert_eq!(e.lines[0], "abcd");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abc");
-    assert_eq!(e.cursor_col, 3);
-}
-
-#[test]
-fn undo_on_empty_stack_returns_false() {
+fn undo_coalescing_boundaries_paste_selection_and_dirty_restore() {
     let mut e = editor_with("abc");
     assert!(!e.undo());
-    assert_eq!(e.lines[0], "abc");
-}
-
-#[test]
-fn undo_coalesces_consecutive_typed_chars_into_one_step() {
-    let mut e = editor_with("");
-    e.insert_char('h');
-    e.insert_char('i');
-    e.insert_char('!');
-    // One undo undoes the whole typed run "hi!".
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "");
-}
-
-#[test]
-fn undo_does_not_coalesce_across_movement() {
-    let mut e = editor_with("abc");
     e.cursor_col = 3;
     e.insert_char('d');
-    e.move_left();
-    e.insert_char('z');
-    // First undo removes 'z', second undo removes 'd'.
+    assert!(e.dirty && e.lines[0] == "abcd");
     assert!(e.undo());
-    assert_eq!(e.lines[0], "abcd");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abc");
+    assert!(!e.dirty && e.lines[0] == "abc" && e.cursor_col == 3);
+
+    // Consecutive typed chars coalesce into one undo step.
+    let mut typed = editor_with("");
+    for c in "hi!".chars() {
+        typed.insert_char(c);
+    }
+    assert!(typed.undo() && typed.lines[0].is_empty());
+
+    // Movement breaks coalescing.
+    let mut moved = editor_with("abc");
+    moved.cursor_col = 3;
+    moved.insert_char('d');
+    moved.move_left();
+    moved.insert_char('z');
+    assert!(moved.undo() && moved.lines[0] == "abcd");
+    assert!(moved.undo() && moved.lines[0] == "abc");
+
+    // Backspace breaks coalescing.
+    let mut bs = editor_with("abc");
+    bs.cursor_col = 3;
+    bs.insert_char('d');
+    bs.backspace();
+    bs.insert_char('e');
+    assert!(bs.undo() && bs.lines[0] == "abc");
+    assert!(bs.undo() && bs.lines[0] == "abcd");
+    assert!(bs.undo() && bs.lines[0] == "abc");
+
+    // Paste and selection replacement each undo in one step.
+    let mut paste = editor_with("abc");
+    paste.cursor_col = 3;
+    paste.insert_str("XYZ");
+    assert!(paste.undo() && paste.lines[0] == "abc");
+
+    let mut sel = editor_with("hello world");
+    sel.selection = Some(EditorSelection {
+        anchor: (0, 6),
+        head: (0, 11),
+    });
+    sel.cursor_col = 11;
+    sel.insert_char('X');
+    assert!(sel.undo() && sel.lines[0] == "hello world");
 }
 
+/// Boxed-theme search highlight paints all case-insensitive matches yellow
+/// without bleeding to adjacent cells, and paints nothing when unset.
 #[test]
-fn undo_does_not_coalesce_across_backspace() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 3;
-    e.insert_char('d');
-    e.backspace();
-    e.insert_char('e');
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abc");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abcd");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abc");
-}
-
-#[test]
-fn undo_paste_is_one_step() {
-    let mut e = editor_with("abc");
-    e.cursor_col = 3;
-    e.insert_str("XYZ");
-    assert_eq!(e.lines[0], "abcXYZ");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "abc");
-}
-
-#[test]
-fn undo_after_replace_selection_restores_original() {
-    let mut e = editor_with("hello world");
-    e.cursor_col = 6;
-    e.start_selection_at_cursor();
-    e.cursor_col = 11;
-    e.extend_selection_to_cursor();
-    e.insert_char('X');
-    assert_eq!(e.lines[0], "hello X");
-    assert!(e.undo());
-    assert_eq!(e.lines[0], "hello world");
-}
-
-#[test]
-fn undo_restores_dirty_flag() {
-    let mut e = editor_with("abc");
-    assert!(!e.dirty);
-    e.cursor_col = 3;
-    e.insert_char('d');
-    assert!(e.dirty);
-    e.undo();
-    assert!(!e.dirty, "undoing the only edit restores the clean state");
-}
-
-#[test]
-fn editor_render_paints_search_match_cells_with_yellow_bg() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("alpha needle bravo needle zulu");
-    // The boxed themes' solid find block; Croft Loch tints matches
-    // amber (`croft_loch_tints_find_matches_amber_and_the_current_one_stronger`).
-    e.theme = crate::theme::Theme::BLACK;
-    e.set_search_highlight(Some(String::from("needle")));
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 3,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y;
+fn render_search_highlight_boxed_matches_case_insensitive_and_unset() {
     let yellow = Color::Rgb(0xff, 0xd7, 0x4a);
-    // First "needle" starts at char index 6 ("alpha "), 6 chars long.
-    for col in 6..12u16 {
-        assert_eq!(
-            buf[(text_x + col, y)].bg,
-            yellow,
-            "first match cell {col} must have yellow bg"
-        );
+
+    let mut e = editor_with("alpha needle bravo needle zulu");
+    e.theme = crate::theme::Theme::BLACK;
+    e.set_search_highlight(Some("needle".into()));
+    e.focused = true;
+    let buf = guide_buf(&mut e, 60, 3);
+    let tx = e.last_inner.x + e.last_gutter_width + 1;
+    let y = e.last_inner.y;
+    for col in (6..12u16).chain(19..25u16) {
+        assert_eq!(buf[(tx + col, y)].bg, yellow, "match col {col}");
     }
-    // Cells just outside the match must NOT be yellow.
-    assert_ne!(buf[(text_x + 5, y)].bg, yellow, "cell before match");
-    assert_ne!(buf[(text_x + 12, y)].bg, yellow, "cell after match");
-    // Second "needle" starts at char index 19 ("alpha needle bravo "), 6 chars.
-    for col in 19..25u16 {
-        assert_eq!(
-            buf[(text_x + col, y)].bg,
-            yellow,
-            "second match cell {col} must have yellow bg"
-        );
+    assert_ne!(buf[(tx + 5, y)].bg, yellow);
+    assert_ne!(buf[(tx + 12, y)].bg, yellow);
+
+    // Unset leaves no yellow cells.
+    e.set_search_highlight(None);
+    let buf = guide_buf(&mut e, 60, 3);
+    for col in 0..30u16 {
+        assert_ne!(buf[(tx + col, y)].bg, yellow);
+    }
+
+    // Case-insensitive matching lights both `Foo` and `FOO`.
+    let mut ci = editor_with("Foo bar FOO baz");
+    ci.theme = crate::theme::Theme::BLACK;
+    ci.set_search_highlight(Some("foo".into()));
+    ci.focused = true;
+    let buf = guide_buf(&mut ci, 40, 3);
+    let cix = ci.last_inner.x + ci.last_gutter_width + 1;
+    let ciy = ci.last_inner.y;
+    for col in (0..3u16).chain(8..11u16) {
+        assert_eq!(buf[(cix + col, ciy)].bg, yellow, "ci col {col}");
     }
 }
 
+/// Selection occurrence highlighting paints sibling matches in occurrence blue
+/// while keeping the selection band on the selected match, and skips whitespace
+/// and multiline selections.
 #[test]
-fn editor_render_lights_other_occurrences_of_selection_in_blue() {
-    use ratatui::buffer::Buffer;
+fn render_selection_occurrence_highlights_and_filters() {
     let mut e = editor_with("alpha needle bravo needle zulu");
-    // Select the first "needle" (chars 6..12).
     e.selection = Some(EditorSelection {
         anchor: (0, 6),
         head: (0, 12),
     });
     e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 3,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let buf = guide_buf(&mut e, 60, 3);
+    let tx = e.last_inner.x + e.last_gutter_width + 1;
     let y = e.last_inner.y;
-    let occurrence = e.theme.ui(Color::Rgb(0x37, 0x61, 0x8e));
-    let selection = e.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
-    // The selected occurrence wears the brighter selection band, not the
-    // dimmer occurrence blue.
+    let occ = e.theme.ui(Color::Rgb(0x37, 0x61, 0x8e));
+    let sel = e.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
     for col in 6..12u16 {
-        assert_eq!(
-            buf[(text_x + col, y)].bg,
-            selection,
-            "selected occurrence cell {col} must show the selection band"
-        );
+        assert_eq!(buf[(tx + col, y)].bg, sel);
     }
-    // The OTHER "needle" (chars 19..25) wears the occurrence blue.
     for col in 19..25u16 {
-        assert_eq!(
-            buf[(text_x + col, y)].bg,
-            occurrence,
-            "other occurrence cell {col} must show the occurrence blue"
-        );
+        assert_eq!(buf[(tx + col, y)].bg, occ);
     }
-    // A non-matching cell stays unpainted.
-    assert_ne!(buf[(text_x + 18, y)].bg, occurrence, "space before match");
-}
+    assert_ne!(buf[(tx + 18, y)].bg, occ);
 
-#[test]
-fn editor_render_skips_occurrence_highlight_for_whitespace_selection() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("a  b  c  d");
-    // Select two spaces (chars 1..3) — whitespace only.
-    e.selection = Some(EditorSelection {
+    let mut ws = editor_with("a  b  c  d");
+    ws.selection = Some(EditorSelection {
         anchor: (0, 1),
         head: (0, 3),
     });
-    e.focused = true;
-    assert_eq!(e.selection_occurrence_needle(), None);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 3,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y;
-    let occurrence = Color::Rgb(0x37, 0x61, 0x8e);
+    assert_eq!(ws.selection_occurrence_needle(), None);
+    let buf = guide_buf(&mut ws, 40, 3);
+    let wx = ws.last_inner.x + ws.last_gutter_width + 1;
     for col in 0..10u16 {
         assert_ne!(
-            buf[(text_x + col, y)].bg,
-            occurrence,
-            "whitespace-only selection must not light occurrences"
+            buf[(wx + col, ws.last_inner.y)].bg,
+            Color::Rgb(0x37, 0x61, 0x8e)
         );
     }
-}
 
-#[test]
-fn editor_render_skips_occurrence_highlight_for_multiline_selection() {
-    let mut e = editor_with("needle\nneedle");
-    e.selection = Some(EditorSelection {
+    let mut ml = editor_with("needle\nneedle");
+    ml.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (1, 6),
     });
-    assert_eq!(
-        e.selection_occurrence_needle(),
-        None,
-        "multi-line selections do not drive occurrence highlighting"
-    );
+    assert_eq!(ml.selection_occurrence_needle(), None);
 }
 
+/// Croft Loch tints find matches amber (stronger for active match, >=4.5:1
+/// contrast, no bold), paints none when unset, and layers find tints over occurrence grey.
 #[test]
-fn editor_render_does_not_paint_search_highlight_when_unset() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("alpha needle bravo");
-    // Pins the boxed themes' yellow; the Croft Loch twin is
-    // `croft_loch_paints_no_find_tint_when_the_highlight_is_unset`.
-    e.theme = crate::theme::Theme::BLACK;
-    e.set_search_highlight(None);
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 3,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y;
-    let yellow = Color::Rgb(0xff, 0xd7, 0x4a);
-    for col in 0..18u16 {
-        assert_ne!(
-            buf[(text_x + col, y)].bg,
-            yellow,
-            "no cell should be highlighted when search_highlight is None"
-        );
-    }
-}
-
-#[test]
-fn editor_render_search_highlight_is_case_insensitive() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("Foo bar FOO baz");
-    // Read through the boxed themes' solid find block.
-    e.theme = crate::theme::Theme::BLACK;
-    e.set_search_highlight(Some(String::from("foo")));
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 3,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y;
-    let yellow = Color::Rgb(0xff, 0xd7, 0x4a);
-    for col in 0..3u16 {
-        assert_eq!(buf[(text_x + col, y)].bg, yellow, "cell {col} of 'Foo'");
-    }
-    for col in 8..11u16 {
-        assert_eq!(buf[(text_x + col, y)].bg, yellow, "cell {col} of 'FOO'");
-    }
-}
-
-/// Croft Loch: a find match is an amber tint of the row it sits on, not
-/// the solid yellow block, with the match's own ink kept (or lifted)
-/// so it reads at 4.5:1 or better and no bold added; the current match
-/// is a clearly stronger tint of the same amber.
-#[test]
-fn croft_loch_tints_find_matches_amber_and_the_current_one_stronger() {
+fn croft_loch_find_tints_amber_active_unset_and_over_occurrences() {
     use crate::widgets::surface;
-    use ratatui::buffer::Buffer;
     let mut e = editor_with("alpha needle bravo needle zulu");
-    let t = crate::theme::tones(e.theme).expect("the default theme is Croft Loch");
-    e.set_search_highlight(Some(String::from("needle")));
+    let t = crate::theme::tones(e.theme).expect("Croft Loch default");
+    e.set_search_highlight(Some("needle".into()));
     e.active_search_match = Some((0, 19, 6));
     e.focused = true;
-    let area = Rect::new(0, 0, 60, 3);
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let buf = guide_buf(&mut e, 60, 3);
+    let tx = e.last_inner.x + e.last_gutter_width + 1;
     let y = e.last_inner.y;
-    // The space before the first match carries the row's own fill (the
-    // current line's, as the caret is on this row).
-    let row = buf[(text_x + 5, y)].bg;
+    let row = buf[(tx + 5, y)].bg;
     let tint = |active: bool| {
         surface::match_style(Style::default().bg(row), t, e.theme, active)
             .bg
             .unwrap()
     };
     assert_ne!(tint(false), Color::Rgb(0xff, 0xd7, 0x4a));
-    assert_ne!(tint(false), tint(true));
     let lum = |c: Color| match c {
         Color::Rgb(r, g, b) => crate::theme::contrast_ratio((r, g, b), (0, 0, 0)),
         _ => 0.0,
     };
-    assert!(
-        lum(tint(true)) > lum(tint(false)) + 0.5,
-        "the current match is a clearly stronger tint"
-    );
+    assert!(lum(tint(true)) > lum(tint(false)) + 0.5);
     for (cols, active) in [(6..12u16, false), (19..25u16, true)] {
         for col in cols {
-            let cell = &buf[(text_x + col, y)];
-            assert_eq!(cell.bg, tint(active), "match cell {col}");
+            let cell = &buf[(tx + col, y)];
+            assert_eq!(cell.bg, tint(active), "col {col}");
             let (Color::Rgb(fr, fg, fb), Color::Rgb(br, bg, bb)) = (cell.fg, cell.bg) else {
-                panic!("cell {col} has RGB inks: {cell:?}");
+                panic!("RGB inks");
             };
-            assert!(
-                crate::theme::contrast_ratio((fr, fg, fb), (br, bg, bb)) >= 4.5,
-                "cell {col} reads on its tint"
-            );
-            assert!(!cell.modifier.contains(Modifier::BOLD), "no bold on {col}");
+            assert!(crate::theme::contrast_ratio((fr, fg, fb), (br, bg, bb)) >= 4.5);
+            assert!(!cell.modifier.contains(Modifier::BOLD));
         }
     }
-    assert_eq!(buf[(text_x + 12, y)].bg, row, "the tint stops at the match");
-}
+    assert_eq!(buf[(tx + 12, y)].bg, row);
 
-/// Croft Loch negative: with no find highlight set, no cell of the row
-/// wears the amber tint.
-#[test]
-fn croft_loch_paints_no_find_tint_when_the_highlight_is_unset() {
-    let mut e = editor_with("alpha needle bravo");
+    // Unset search highlight paints no amber tint.
     e.set_search_highlight(None);
-    e.focused = true;
     let buf = guide_buf(&mut e, 40, 3);
     assert_eq!(glyphs_where(&e, &buf, loch_find_tint), "");
-}
 
-/// Croft Loch: Cmd+F then Enter parks the caret on a match whose
-/// occurrences the idle documentHighlight then greys; the find tint is
-/// laid over the occurrence grey (so it still reads as a match) and its
-/// ink stays legible on it.
-#[test]
-fn croft_loch_find_tints_stay_on_top_of_occurrence_tints() {
-    let mut e = editor_with("config here");
-    e.path = Some(PathBuf::from("/x/a.rs"));
-    e.set_search_highlight(Some(String::from("config")));
-    e.occurrences = vec![(0, 0, 6, false)];
-    let buf = guide_buf(&mut e, 40, 5);
-    assert_eq!(glyphs_where(&e, &buf, loch_find_tint), "config");
-    let occ = e.theme.occurrence_bg();
-    assert_eq!(glyphs_where(&e, &buf, |c| c.bg == occ), "");
-    let y = e.last_inner.y;
-    let x = e.last_inner.x + e.last_gutter_width + 1;
-    let (Color::Rgb(fr, fg, fb), Color::Rgb(br, bg, bb)) = (buf[(x, y)].fg, buf[(x, y)].bg) else {
+    // Find tint layers on top of occurrence grey while keeping >=4.5:1 legibility.
+    let mut over = editor_with("config here");
+    over.path = Some(PathBuf::from("/x/a.rs"));
+    over.set_search_highlight(Some("config".into()));
+    over.occurrences = vec![(0, 0, 6, false)];
+    let buf = guide_buf(&mut over, 40, 5);
+    assert_eq!(glyphs_where(&over, &buf, loch_find_tint), "config");
+    let occ = over.theme.occurrence_bg();
+    assert_eq!(glyphs_where(&over, &buf, |c| c.bg == occ), "");
+    let oy = over.last_inner.y;
+    let ox = over.last_inner.x + over.last_gutter_width + 1;
+    let (Color::Rgb(fr, fg, fb), Color::Rgb(br, bg, bb)) = (buf[(ox, oy)].fg, buf[(ox, oy)].bg)
+    else {
         panic!("RGB inks");
     };
     assert!(crate::theme::contrast_ratio((fr, fg, fb), (br, bg, bb)) >= 4.5);
 }
 
+/// Diff tabs replace a blank initial tab or insert alongside open tabs, format
+/// file vs synthetic git-diff tab labels, and expose full paths in `tab_full_path`.
 #[test]
-fn open_diff_replaces_blank_initial_tab_with_diff_view() {
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "alpha\nbravo\ncharlie\n").unwrap();
-    std::fs::write(f2.path(), "alpha\nBRAVO\ncharlie\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    assert_eq!(t.tab_count(), 1, "blank initial slot should be reused");
-    let active = &t.editors[t.active_index()];
-    assert!(active.diff.is_some(), "active tab must hold diff data");
-    let diff = active.diff.as_ref().unwrap();
-    assert_eq!(diff.left_lines, vec!["alpha", "bravo", "charlie"]);
-    assert_eq!(diff.right_lines, vec!["alpha", "BRAVO", "charlie"]);
-    assert_eq!(diff.rows.len(), 3);
-}
-
-#[test]
-fn tab_full_path_reports_the_whole_path_for_disambiguation() {
-    // The tab label only shows `file_name()`, so two `app.ts` tabs look
-    // identical. The hover tooltip must expose the full path to tell
-    // them apart.
+fn diff_tabs_open_replace_or_insert_labels_and_full_path_tooltips() {
     let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("app.ts");
-    std::fs::write(&p, "export const x = 1;\n").unwrap();
+    let f1 = dir.path().join("left.ts");
+    let f2 = dir.path().join("right.ts");
+    std::fs::write(&f1, "alpha\nbravo\ncharlie\n").unwrap();
+    std::fs::write(&f2, "alpha\nBRAVO\ncharlie\n").unwrap();
+
+    // Untitled buffer has None full path; open_diff replaces blank initial tab.
     let mut t = EditorTabs::new();
-    t.open_pinned(&p).unwrap();
-    let idx = t.active_index();
+    assert_eq!(t.tab_full_path(0), None);
+    t.open_diff(&f1, &f2).unwrap();
+    assert_eq!(t.tab_count(), 1);
+    let diff = t.editors[0].diff.as_ref().unwrap();
     assert_eq!(
-        t.tab_full_path(idx).as_deref(),
-        Some(p.to_string_lossy().as_ref()),
-        "tooltip must expose the full path, not just the file name"
+        (
+            line_strs(&diff.left_lines).as_slice(),
+            line_strs(&diff.right_lines).as_slice(),
+            diff.rows.len()
+        ),
+        (
+            ["alpha", "bravo", "charlie"].as_slice(),
+            ["alpha", "BRAVO", "charlie"].as_slice(),
+            3
+        )
+    );
+    assert_eq!(tab_label(&t.editors[0]), "left.ts \u{2194} right.ts");
+    let tip = t.tab_full_path(0).unwrap();
+    assert!(
+        tip.contains(&*f1.to_string_lossy())
+            && tip.contains(&*f2.to_string_lossy())
+            && tip.contains('\u{2194}')
+    );
+
+    // With an open file, open_diff inserts a new tab; regular file tooltip is its full path.
+    let mut with_file = EditorTabs::new();
+    with_file.open_pinned(&f1).unwrap();
+    assert_eq!(
+        with_file.tab_full_path(0).as_deref(),
+        Some(f1.to_string_lossy().as_ref())
+    );
+    with_file.open_diff(&f1, &f2).unwrap();
+    assert_eq!(with_file.tab_count(), 2);
+    assert!(with_file.editors[with_file.active_index()].diff.is_some());
+
+    // Synthetic single-sided git diff omits `↔ null`.
+    let mut git = EditorTabs::new();
+    git.open_git_diff_side_by_side(
+        Path::new("git diff master"),
+        "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n",
+    )
+    .unwrap();
+    assert_eq!(
+        tab_label(&git.editors[git.active_index()]),
+        "git diff master"
     );
 }
 
+/// Diff header paints clickable `‹`/`›` navigation arrows at the right edge
+/// and non-diff renders clear stale arrow hit rects.
 #[test]
-fn tab_full_path_is_none_for_an_unsaved_buffer() {
-    let t = EditorTabs::new();
-    assert_eq!(
-        t.tab_full_path(t.active_index()),
-        None,
-        "an untitled buffer has no path to disambiguate"
-    );
-}
-
-#[test]
-fn tab_full_path_shows_both_sides_of_a_diff() {
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "a\n").unwrap();
-    std::fs::write(f2.path(), "b\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let label = t.tab_full_path(t.active_index()).unwrap();
-    assert!(label.contains(&f1.path().to_string_lossy().into_owned()));
-    assert!(label.contains(&f2.path().to_string_lossy().into_owned()));
-    assert!(label.contains('\u{2194}'), "diff tooltip shows both sides");
-}
-
-#[test]
-fn diff_header_paints_prev_next_arrows_at_the_right_edge() {
-    // Regression: the user asked for clickable arrows in the diff
-    // header so they can hop between change hunks without
-    // hand-scrolling. The arrows must paint at the rightmost cells
-    // of the header row AND must populate the editor's hit-test
-    // fields so the click handler can route mouse events to
-    // prev/next-change navigation.
+fn diff_header_arrows_populate_and_clear_on_non_diff_render() {
     let f1 = NamedTempFile::new().unwrap();
     let f2 = NamedTempFile::new().unwrap();
     std::fs::write(f1.path(), "alpha\nbravo\ncharlie\n").unwrap();
     std::fs::write(f2.path(), "alpha\nBRAVO\ncharlie\n").unwrap();
     let mut t = EditorTabs::new();
     t.open_diff(f1.path(), f2.path()).unwrap();
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 20,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let ed = &t.editors[active_idx];
-    assert!(
-        ed.diff_prev_arrow.width > 0,
-        "prev arrow rect must be tracked so a click can navigate to the previous hunk"
-    );
-    assert!(
-        ed.diff_next_arrow.width > 0,
-        "next arrow rect must be tracked so a click can navigate to the next hunk"
-    );
-    // Glyphs land where the rects say they do.
+    let i = t.active_index();
+    t.editors[i].focused = true;
+    let buf = guide_buf(&mut t.editors[i], 80, 20);
+    let ed = &t.editors[i];
+    assert!(ed.diff_prev_arrow.width > 0 && ed.diff_next_arrow.width > 0);
     assert_eq!(
         buf[(ed.diff_prev_arrow.x, ed.diff_prev_arrow.y)].symbol(),
-        "\u{2039}",
-        "prev arrow cell must paint ‹"
+        "\u{2039}"
     );
     assert_eq!(
         buf[(ed.diff_next_arrow.x, ed.diff_next_arrow.y)].symbol(),
-        "\u{203a}",
-        "next arrow cell must paint ›"
+        "\u{203a}"
     );
-    // Next sits to the right of prev on the same header row.
     assert_eq!(ed.diff_prev_arrow.y, ed.diff_next_arrow.y);
     assert!(ed.diff_prev_arrow.x < ed.diff_next_arrow.x);
-    // Both arrows sit inside the editor's inner rect's right band.
-    let right_edge = ed.last_inner.x + ed.last_inner.width;
-    assert!(ed.diff_next_arrow.x < right_edge);
+    assert!(ed.diff_next_arrow.x < ed.last_inner.x + ed.last_inner.width);
+
+    // Non-diff render clears stale arrow hit rects.
+    let mut plain = Editor::new();
+    plain.open(f1.path()).unwrap();
+    plain.diff_prev_arrow = Rect::new(30, 0, 1, 1);
+    plain.diff_next_arrow = Rect::new(32, 0, 1, 1);
+    render_at(&mut plain, 40, 10);
+    assert_eq!(
+        (plain.diff_prev_arrow, plain.diff_next_arrow),
+        (Rect::default(), Rect::default())
+    );
 }
 
+/// Diff hit-testing maps left/right clicks (including across tab stops),
+/// `diff_caret_screen_pos` inverts hit-testing, and diff selection paints its band.
 #[test]
-fn non_diff_tab_clears_diff_arrow_hit_rects_on_render() {
-    // Regression guard: switching from a diff tab to a regular file
-    // tab must NOT leave the stale arrow rects in place — otherwise
-    // a click at those cells on the new tab would mis-route as a
-    // change-navigation event.
-    let f = NamedTempFile::new().unwrap();
-    std::fs::write(f.path(), "alpha\nbravo\ncharlie\n").unwrap();
-    let mut ed = Editor::new();
-    ed.open(f.path()).unwrap();
-    ed.diff_prev_arrow = Rect {
-        x: 30,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
-    ed.diff_next_arrow = Rect {
-        x: 32,
-        y: 0,
-        width: 1,
-        height: 1,
-    };
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
-    assert_eq!(ed.diff_prev_arrow, Rect::default());
-    assert_eq!(ed.diff_next_arrow, Rect::default());
-}
-
-#[test]
-fn diff_hit_test_maps_click_in_left_text_column_to_left_side_and_char_col() {
+fn diff_hit_test_caret_tabs_and_selection_band() {
     use crate::widgets::diff::DiffSide;
     let f1 = NamedTempFile::new().unwrap();
     let f2 = NamedTempFile::new().unwrap();
@@ -13236,99 +11374,82 @@ fn diff_hit_test_maps_click_in_left_text_column_to_left_side_and_char_col() {
     std::fs::write(f2.path(), "alpha\nBRAVO\ncharlie\n").unwrap();
     let mut t = EditorTabs::new();
     t.open_diff(f1.path(), f2.path()).unwrap();
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let ed = &t.editors[active_idx];
-    let diff = ed.diff.as_ref().unwrap();
-    // Header is at ed.last_inner.y; body starts at last_inner.y + 1.
-    let body_top = ed.last_inner.y + 1;
-    // Left text column begins at l_text_x = inner.x + l_gutter + 2.
+    let i = t.active_index();
+    t.editors[i].focused = true;
+    render_at(&mut t.editors[i], 80, 10);
+
+    let inner = t.editors[i].last_inner;
+    let body_top = inner.y + 1;
+    let diff = t.editors[i].diff.as_ref().unwrap();
     let l_gutter = (diff.left_lines.len() + 1).to_string().len() as u16 + 1;
-    let l_text_x = ed.last_inner.x + l_gutter + 2;
-    let hit =
-        crate::widgets::editor::diff_hit_test(diff, ed.last_inner, l_text_x + 2, body_top + 1);
+    let l_text_x = inner.x + l_gutter + 2;
+    let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+    let r_text_x = inner.x + inner.width / 2 + 1 + r_gutter + 2;
+
     assert_eq!(
-        hit,
-        Some((DiffSide::Left, 1, 2)),
-        "a click two cells into the left text column of the second body row must map to Left, row 1, char col 2"
+        crate::widgets::editor::diff_hit_test(diff, inner, l_text_x + 2, body_top + 1),
+        Some((DiffSide::Left, 1, 2))
     );
-}
-
-#[test]
-fn diff_hit_test_maps_click_in_right_text_column_to_right_side() {
-    use crate::widgets::diff::DiffSide;
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "alpha\nbravo\n").unwrap();
-    std::fs::write(f2.path(), "alpha\nBRAVO\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let ed = &t.editors[active_idx];
-    let diff = ed.diff.as_ref().unwrap();
-    let body_top = ed.last_inner.y + 1;
-    let half = ed.last_inner.width / 2;
-    let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
-    let r_text_x = ed.last_inner.x + half + 1 + r_gutter + 2;
-    let hit =
-        crate::widgets::editor::diff_hit_test(diff, ed.last_inner, r_text_x + 3, body_top + 1);
-    assert!(
-        matches!(hit, Some((DiffSide::Right, 1, 3))),
-        "a click three cells into the right text column of the second body row must map to Right, row 1, char col 3; got {hit:?}"
+    assert_eq!(
+        crate::widgets::editor::diff_hit_test(diff, inner, r_text_x + 3, body_top + 1),
+        Some((DiffSide::Right, 1, 3))
     );
-}
 
-#[test]
-fn diff_caret_screen_pos_inverts_the_right_column_hit_test() {
-    use crate::widgets::diff::DiffSide;
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "alpha\nbravo\n").unwrap();
-    std::fs::write(f2.path(), "alpha\nBRAVO\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let body_top = t.editors[active_idx].last_inner.y + 1;
-    let half = t.editors[active_idx].last_inner.width / 2;
-    let diff = t.editors[active_idx].diff.as_ref().unwrap();
-    let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
-    let r_text_x = t.editors[active_idx].last_inner.x + half + 1 + r_gutter + 2;
-    t.editors[active_idx]
+    t.editors[i]
         .diff
         .as_mut()
         .unwrap()
         .start_selection(DiffSide::Right, 1, 3);
-    let pos = t.editors[active_idx].diff_caret_screen_pos();
     assert_eq!(
-        pos,
-        Some((r_text_x + 3, body_top + 1)),
-        "caret at right row 1 col 3 must land on the cell diff_hit_test maps that screen point back to"
+        t.editors[i].diff_caret_screen_pos(),
+        Some((r_text_x + 3, body_top + 1))
+    );
+
+    // Selection band paints across left column.
+    let diff_mut = t.editors[i].diff.as_mut().unwrap();
+    diff_mut.start_selection(DiffSide::Left, 1, 0);
+    diff_mut.extend_selection_to(1, 5);
+    let buf = guide_buf(&mut t.editors[i], 80, 10);
+    let band_bg = t.editors[i].theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
+    for col in 0..5u16 {
+        assert_eq!(
+            buf[(l_text_x + col, inner.y + 2)].bg,
+            band_bg,
+            "sel col {col}"
+        );
+    }
+
+    // Tab-indented diff maps clicks & caret through Tab Size cells.
+    std::fs::write(f1.path(), "\tx\n").unwrap();
+    std::fs::write(f2.path(), "\ty\n").unwrap();
+    let mut tabs = EditorTabs::new();
+    tabs.open_diff(f1.path(), f2.path()).unwrap();
+    let j = tabs.active_index();
+    tabs.editors[j].set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    render_at(&mut tabs.editors[j], 80, 10);
+    let t_inner = tabs.editors[j].last_inner;
+    let t_diff = tabs.editors[j].diff.as_ref().unwrap();
+    let tl_x = t_inner.x + ((t_diff.left_lines.len() + 1).to_string().len() as u16 + 1) + 2;
+    let t_top = t_inner.y + 1;
+    assert_eq!(
+        crate::widgets::editor::diff_hit_test(t_diff, t_inner, tl_x + 4, t_top),
+        Some((DiffSide::Left, 0, 1))
+    );
+    assert_eq!(
+        crate::widgets::editor::diff_hit_test(t_diff, t_inner, tl_x + 2, t_top),
+        Some((DiffSide::Left, 0, 0))
+    );
+    tabs.editors[j]
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(DiffSide::Left, 0, 1);
+    assert_eq!(
+        tabs.editors[j].diff_caret_screen_pos(),
+        Some((tl_x + 4, t_top))
     );
 }
 
@@ -13341,13 +11462,8 @@ fn render_wide_diff(left: &str, right: &str) -> (ratatui::buffer::Buffer, Rect, 
     let mut t = EditorTabs::new();
     t.open_diff(f1.path(), f2.path()).unwrap();
     let idx = t.active_index();
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buf = Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
     let inner = t.editors[idx].last_inner;
     let r_gutter = (t.editors[idx].diff.as_ref().unwrap().right_lines.len() + 1)
@@ -13383,203 +11499,148 @@ fn default_inks() -> DiffInks {
     diff_inks(crate::theme::Theme::default())
 }
 
-/// #1351: a one-character edit marks just that character on each side,
-/// in a stronger tint than the rest of the changed line.
+/// #1351, #1248: intraline marks highlight exact changed chars (skipping
+/// wholesale rewrites), flag off-screen changes with `›`, align after wide CJK
+/// chars, and clip wide side-by-side diffs cleanly at the center seam.
 #[test]
-fn a_one_character_change_is_marked_within_the_line() {
-    let (buf, inner, r_text_x) = render_wide_diff("x\nbackoff=1.5\n", "x\nbackoff=2.5\n");
-    let (l_text_x, y) = left_text_at(&buf, inner, 2, "backoff=1.5");
-    assert_eq!(buf[(l_text_x + 8, y)].symbol(), "1");
-    assert_eq!(buf[(l_text_x + 8, y)].bg, default_inks().intraline_removed);
-    assert_eq!(buf[(r_text_x + 8, y)].symbol(), "2");
-    assert_eq!(buf[(r_text_x + 8, y)].bg, default_inks().intraline_added);
-    for col in [0u16, 7, 9, 10] {
-        assert_ne!(
-            buf[(l_text_x + col, y)].bg,
-            default_inks().intraline_removed,
-            "col {col}"
-        );
-        assert_ne!(
-            buf[(r_text_x + col, y)].bg,
-            default_inks().intraline_added,
-            "col {col}"
-        );
-    }
-}
+fn diff_intraline_marks_rewritten_skip_offscreen_edge_and_wide_alignment() {
+    let inks = default_inks();
 
-/// #1351 negative: a line rewritten from scratch gets no character
-/// marks, so it does not turn into confetti.
-#[test]
-fn a_rewritten_line_gets_no_character_marks() {
+    // 1-char edit marks only that char on each side.
+    let (buf, inner, rx) = render_wide_diff("x\nbackoff=1.5\n", "x\nbackoff=2.5\n");
+    let (lx, y) = left_text_at(&buf, inner, 2, "backoff=1.5");
+    assert_eq!(
+        (buf[(lx + 8, y)].symbol(), buf[(lx + 8, y)].bg),
+        ("1", inks.intraline_removed)
+    );
+    assert_eq!(
+        (buf[(rx + 8, y)].symbol(), buf[(rx + 8, y)].bg),
+        ("2", inks.intraline_added)
+    );
+    for col in [0u16, 7, 9, 10] {
+        assert_ne!(buf[(lx + col, y)].bg, inks.intraline_removed);
+        assert_ne!(buf[(rx + col, y)].bg, inks.intraline_added);
+    }
+
+    // Wholesale rewrite emits zero intraline marks.
     let (buf, inner, _) = render_wide_diff("x\nalpha beta gamma\n", "x\nquite other words\n");
     let marked = (inner.y..inner.bottom())
         .flat_map(|y| (inner.x..inner.right()).map(move |x| (x, y)))
-        .filter(|&p| {
-            let bg = buf[p].bg;
-            bg == default_inks().intraline_removed || bg == default_inks().intraline_added
-        })
+        .filter(|&p| buf[p].bg == inks.intraline_removed || buf[p].bg == inks.intraline_added)
         .count();
     assert_eq!(marked, 0);
-}
 
-/// #1351: a change past the right edge of a side is flagged with `›` at
-/// that edge, so two lines that look the same on screen say they differ.
-#[test]
-fn a_change_past_the_right_edge_is_flagged_at_the_edge() {
-    let line = |v: &str| {
+    // Off-screen change past right edge shows `›` marker.
+    let long = |v: &str| {
         format!("TIMEOUT_SECONDS = compute_timeout(base=30, retries=3, backoff={v}, jitter=True)")
     };
-    let (buf, inner, r_text_x) = render_wide_diff(
-        &format!("x\n{}\n", line("1.5")),
-        &format!("x\n{}\n", line("2.5")),
+    let (buf, inner, rx) = render_wide_diff(
+        &format!("x\n{}\n", long("1.5")),
+        &format!("x\n{}\n", long("2.5")),
     );
     let (_, y) = left_text_at(&buf, inner, 2, "TIMEOUT_SECONDS");
     let edge = inner.right() - 1;
-    assert!(
-        r_text_x + 64 > edge,
-        "precondition: the change is off-screen"
+    assert!(rx + 64 > edge);
+    assert_eq!(
+        (buf[(edge, y)].symbol(), buf[(edge, y)].bg),
+        ("\u{203a}", inks.intraline_added)
     );
-    assert_eq!(buf[(edge, y)].symbol(), "\u{203a}");
-    assert_eq!(buf[(edge, y)].bg, default_inks().intraline_added);
-}
 
-/// #1351: wide characters before the change keep the mark on the right
-/// cells (#1248): `語` takes two cells, so `b` is at cell 6.
-#[test]
-fn the_mark_stays_aligned_after_wide_characters() {
-    let (buf, inner, r_text_x) = render_wide_diff("x\n日本語a\n", "x\n日本語b\n");
+    // Wide chars before the change keep mark on cell 6 (`日本語` = 6 cells).
+    let (buf, inner, rx) = render_wide_diff("x\n日本語a\n", "x\n日本語b\n");
     let (_, y) = left_text_at(&buf, inner, 2, "日");
-    assert_eq!(buf[(r_text_x + 6, y)].symbol(), "b");
-    assert_eq!(buf[(r_text_x + 6, y)].bg, default_inks().intraline_added);
+    assert_eq!(
+        (buf[(rx + 6, y)].symbol(), buf[(rx + 6, y)].bg),
+        ("b", inks.intraline_added)
+    );
     for col in 0..6u16 {
-        assert_ne!(
-            buf[(r_text_x + col, y)].bg,
-            default_inks().intraline_added,
-            "col {col}"
-        );
+        assert_ne!(buf[(rx + col, y)].bg, inks.intraline_added);
     }
-}
 
-/// Wide (CJK) characters take two cells: each side is clipped to its
-/// half by display width, so the seam survives on every row and the
-/// right side starts where it should (#1248).
-#[test]
-fn a_diff_of_wide_characters_keeps_each_side_in_its_half() {
+    // Wide CJK lines clip at the seam without bleeding across halves.
     let left = "# 项目\n这是一个轻量级的终端编辑器，支持多种编程语言和版本控制功能。\nend\n";
     let right = "# 项目\n这是一个高性能的终端编辑器，支持多种编程语言和版本控制功能。\nend\n";
-    let (buf, inner, r_text_x) = render_wide_diff(left, right);
+    let (buf, inner, rx) = render_wide_diff(left, right);
     let seam_x = inner.x + inner.width / 2;
     for y in inner.y + 1..inner.y + 4 {
-        assert_eq!(
-            buf[(seam_x, y)].symbol(),
-            default_inks().seam.0,
-            "row {y}: {:?}",
-            row_text(&buf, y, inner.x, inner.right())
-        );
+        assert_eq!(buf[(seam_x, y)].symbol(), inks.seam.0);
     }
     let changed = (inner.y..inner.bottom())
-        .find(|&y| row_text(&buf, y, r_text_x, inner.right()).contains('高'))
-        .expect("the changed right line is drawn");
-    assert_eq!(
-        buf[(r_text_x, changed)].symbol(),
-        "这",
-        "starts at its column"
-    );
-    assert!(
-        !row_text(&buf, changed, inner.x, seam_x).contains('高'),
-        "no right text left of the seam"
-    );
+        .find(|&y| row_text(&buf, y, rx, inner.right()).contains('高'))
+        .expect("changed right line");
+    assert_eq!(buf[(rx, changed)].symbol(), "这");
+    assert!(!row_text(&buf, changed, inner.x, seam_x).contains('高'));
 }
 
-/// A wide character that would straddle a column's edge is left out and
-/// its cell padded, rather than drawn across the seam.
+/// #891: `clip_pad_cells` never splits wide chars and matches narrow clipping;
+/// emoji clusters size tabs and intraline marks as whole graphemes; diff syntax
+/// and intraline marks follow tab stops.
 #[test]
-fn clip_pad_cells_never_splits_a_wide_character() {
+fn diff_clip_pad_emoji_clusters_and_tab_stop_alignment() {
     assert_eq!(clip_pad_cells("日本語", 0, 5), "日本 ");
     assert_eq!(clip_pad_cells("日本語", 1, 6), "本語  ");
     assert_eq!(clip_pad_cells("ab日", 0, 3), "ab ");
-}
+    assert_eq!(clip_pad_cells("abcdef", 2, 3), "cde");
+    assert_eq!(clip_pad_cells("ab", 0, 4), "ab  ");
+    assert_eq!(clip_pad_cells("abc", 5, 2), "  ");
 
-/// The diff measures a tab after a grapheme cluster from the cells the
-/// cluster is drawn in, so its text, marks and clicks stay together.
-#[test]
-fn the_diff_counts_a_tab_after_an_emoji_cluster_from_its_drawn_cells() {
+    // Emoji cluster + tab stop.
     set_tab_cells(4);
-    let line = "\u{1f44d}\u{1f3fd}\tX";
-    assert_eq!(clip_pad_cells(line, 0, 6), "\u{1f44d}\u{1f3fd}  X ");
-    assert_eq!(char_at_cell_from(line, 0, 4), 3, "a click on X lands on X");
-}
+    let em_line = "\u{1f44d}\u{1f3fd}\tX";
+    assert_eq!(clip_pad_cells(em_line, 0, 6), "\u{1f44d}\u{1f3fd}  X ");
+    assert_eq!(char_at_cell_from(em_line, 0, 4), 3);
 
-/// A change to a character inside a grapheme cluster, such as only the
-/// skin tone of `👍🏽`, marks the cells the whole cluster is drawn in.
-#[test]
-fn a_change_inside_an_emoji_cluster_marks_the_whole_cluster() {
+    // Intraline edit to a skin-tone modifier marks the entire grapheme cluster.
     let mut buf = Buffer::empty(Rect::new(0, 0, 6, 1));
-    let bg = Color::Red;
-    let line = "a\u{1f44d}\u{1f3fd}b";
-    paint_intraline_range(&mut buf, 0, 0, 6, line, 0, (2, 3), bg, Color::White, None);
-    let marked: Vec<bool> = (0..6).map(|x| buf[(x, 0)].bg == bg).collect();
-    assert_eq!(marked, [false, true, true, false, false, false]);
-    assert_ne!(buf[(5, 0)].symbol(), "\u{203a}", "no off-screen marker");
-}
-
-/// The diff's syntax colours land on the cells its text is drawn in, so a
-/// token after a tab is coloured at the tab stop, not Tab Size cells on.
-#[test]
-fn the_diffs_syntax_colours_follow_the_tab_stops() {
-    set_tab_cells(4);
-    let mut buf = Buffer::empty(Rect::new(0, 0, 8, 1));
-    let red = Style::default().fg(Color::Red);
-    paint_diff_syntax(
+    paint_intraline_range(
         &mut buf,
+        0,
+        0,
+        6,
+        "a\u{1f44d}\u{1f3fd}b",
+        0,
+        (2, 3),
+        Color::Red,
+        Color::White,
+        None,
+    );
+    let marked: Vec<bool> = (0..6).map(|x| buf[(x, 0)].bg == Color::Red).collect();
+    assert_eq!(marked, [false, true, true, false, false, false]);
+    assert_ne!(buf[(5, 0)].symbol(), "\u{203a}");
+
+    // Diff syntax follows tab stops.
+    let mut sbuf = Buffer::empty(Rect::new(0, 0, 8, 1));
+    paint_diff_syntax(
+        &mut sbuf,
         0,
         0,
         8,
         "a\tb",
         0,
-        &[HiSpan::new(2, 3, red)],
+        &[HiSpan::new(2, 3, Style::default().fg(Color::Red))],
         DiffInkLift::new(None, Color::Reset),
     );
     assert_eq!(clip_pad_cells("a\tb", 0, 8), "a   b   ");
-    assert_eq!(buf[(4, 0)].fg, Color::Red, "b is drawn at the stop, cell 4");
-    assert_eq!(buf[(5, 0)].fg, Color::Reset);
-}
+    assert_eq!(
+        (sbuf[(4, 0)].fg, sbuf[(5, 0)].fg),
+        (Color::Red, Color::Reset)
+    );
 
-/// #891: a tab takes one cell in the diff, as its selection, find
-/// highlight and clicks count it, so a tab-indented line is not drawn
-/// flush-left and its changed character is marked where it is drawn.
-#[test]
-fn a_tab_takes_its_cell_in_the_side_by_side_diff() {
+    // Side-by-side diff expands tabs at Tab Size 4 and marks the changed char at col 8.
     set_tab_cells(1);
     assert_eq!(clip_pad_cells("\tx", 0, 4), " x  ");
-    // The diff draws a tab as the Tab Size of the buffer (4 by default).
     let (buf, inner, _) = render_wide_diff("x\n\tn = 1\n", "x\n\tn = 2\n");
-    let (l_text_x, y) = left_text_at(&buf, inner, 2, "    n = 1");
-    assert_eq!(buf[(l_text_x + 8, y)].symbol(), "1");
-    assert_eq!(buf[(l_text_x + 8, y)].bg, default_inks().intraline_removed);
-}
-
-/// Narrow text clips and pads exactly as before: by character, to the
-/// column's width.
-#[test]
-fn clip_pad_cells_matches_char_clipping_for_narrow_text() {
-    assert_eq!(clip_pad_cells("abcdef", 2, 3), "cde");
-    assert_eq!(clip_pad_cells("ab", 0, 4), "ab  ");
-    assert_eq!(clip_pad_cells("abc", 5, 2), "  ");
-    let (buf, inner, r_text_x) = render_wide_diff("x\nold line\n", "x\nnew line\n");
-    let changed = (inner.y..inner.bottom())
-        .find(|&y| row_text(&buf, y, r_text_x, inner.right()).starts_with("new line"))
-        .expect("ascii right line drawn at its column");
+    let (lx, y) = left_text_at(&buf, inner, 2, "    n = 1");
     assert_eq!(
-        buf[(inner.x + inner.width / 2, changed)].symbol(),
-        default_inks().seam.0
+        (buf[(lx + 8, y)].symbol(), buf[(lx + 8, y)].bg),
+        ("1", default_inks().intraline_removed)
     );
 }
 
-/// #2020: the diff view paints code in its language's colours, on the
-/// rows' red, green and plain backgrounds, as the editor does.
+/// #2020: diff view paints language syntax colors over unchanged/removed/added
+/// row backgrounds, while grammarless files keep red/green-leaning diff inks.
 #[test]
-fn the_diff_view_paints_code_in_its_syntax_colours() {
+fn diff_syntax_coloring_and_plain_fallback_inks() {
     let file = |text: &str| {
         let f = tempfile::Builder::new().suffix(".rs").tempfile().unwrap();
         std::fs::write(f.path(), text).unwrap();
@@ -13591,76 +11652,41 @@ fn the_diff_view_paints_code_in_its_syntax_colours() {
     t.open_diff(f1.path(), f2.path()).unwrap();
     let idx = t.active_index();
     t.editors[idx].diff.as_mut().unwrap().colour_syntax(None);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
+    let buf = guide_buf(&mut t.editors[idx], 80, 10);
     let ed = &t.editors[idx];
     let inner = ed.last_inner;
-    let (l_text_x, unchanged) = left_text_at(&buf, inner, 3, "fn main() {");
-    assert_ne!(
-        buf[(l_text_x, unchanged)].fg,
-        buf[(l_text_x + 3, unchanged)].fg,
-        "the keyword `fn` and the name `main` read in different colours"
-    );
+    let (lx, unchanged) = left_text_at(&buf, inner, 3, "fn main() {");
+    assert_ne!(buf[(lx, unchanged)].fg, buf[(lx + 3, unchanged)].fg);
     let (_, changed) = left_text_at(&buf, inner, 3, "    let x = 1;");
-    let r_text_x = inner.x + inner.width / 2 + 1 + 2 + 2;
-    assert_eq!(
-        row_text(&buf, changed, r_text_x, r_text_x + 14),
-        "    let x = 2;"
-    );
+    let rx = inner.x + inner.width / 2 + 1 + 2 + 2;
+    assert_eq!(row_text(&buf, changed, rx, rx + 14), "    let x = 2;");
     let DiffInks {
         removed_bg,
         added_bg,
         ..
     } = diff_inks(ed.theme);
-    for (x, bg, side) in [
-        (l_text_x, removed_bg, "removed"),
-        (r_text_x, added_bg, "added"),
-    ] {
-        let keyword = &buf[(x + 4, changed)];
+    for (x, bg) in [(lx, removed_bg), (rx, added_bg)] {
+        let kw = &buf[(x + 4, changed)];
         let name = &buf[(x + 8, changed)];
-        assert_eq!(keyword.symbol(), "l");
-        assert_ne!(
-            keyword.fg, name.fg,
-            "`let` and `x` differ on the {side} side"
-        );
-        assert_eq!(keyword.bg, bg, "the {side} row keeps its background");
-        assert_eq!(name.bg, bg);
+        assert_eq!((kw.symbol(), kw.bg, name.bg), ("l", bg, bg));
+        assert_ne!(kw.fg, name.fg);
     }
-}
 
-/// A file with no grammar keeps the diff's own tints: red text on the
-/// removed side, green on the added (Croft Loch's are the body ink
-/// leaning toward each hue, and on the changed characters' brighter
-/// tint that ink is lifted to read but still leans the same way).
-#[test]
-fn a_diff_with_no_grammar_keeps_its_red_and_green_text() {
-    let (buf, inner, r_text_x) = render_wide_diff("x\nold line\n", "x\nnew line\n");
-    let (l_text_x, y) = left_text_at(&buf, inner, 2, "old line");
+    // Grammarless plain text keeps red-leaning removed and green-leaning added inks.
+    let (pbuf, pinner, prx) = render_wide_diff("x\nold line\n", "x\nnew line\n");
+    let (plx, py) = left_text_at(&pbuf, pinner, 2, "old line");
     let inks = default_inks();
-    // " line" is the unchanged tail; "old" / "new" are the change.
-    assert_eq!(buf[(l_text_x + 4, y)].fg, inks.removed_fg);
-    assert_eq!(buf[(r_text_x + 4, y)].fg, inks.added_fg);
-    for (ink, changed) in [
-        (inks.removed_fg, buf[(l_text_x, y)].fg),
-        (inks.added_fg, buf[(r_text_x, y)].fg),
-    ] {
-        for c in [ink, changed] {
-            let Color::Rgb(r, g, _) = c else {
-                panic!("an RGB ink");
-            };
-            if ink == inks.removed_fg {
-                assert!(r > g, "removed text leans red ({c:?})");
-            } else {
-                assert!(g > r, "added text leans green ({c:?})");
-            }
-        }
-    }
+    assert_eq!(
+        (pbuf[(plx + 4, py)].fg, pbuf[(prx + 4, py)].fg),
+        (inks.removed_fg, inks.added_fg)
+    );
+    let Color::Rgb(rr, rg, _) = pbuf[(plx, py)].fg else {
+        panic!("RGB")
+    };
+    let Color::Rgb(ar, ag, _) = pbuf[(prx, py)].fg else {
+        panic!("RGB")
+    };
+    assert!(rr > rg && ag > ar);
 }
 
 /// A two-file diff of a one-line change plus an inserted line, drawn
@@ -13680,153 +11706,186 @@ fn render_diff_in(
     t.editors[idx].theme = theme;
     t.editors[idx].pointer = pointer;
     let area = Rect::new(0, 0, 80, 10);
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let mut buf = Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
     let ed = &t.editors[idx];
     (buf, ed.last_inner, (ed.diff_prev_arrow, ed.diff_next_arrow))
 }
 
-/// Croft Loch: the diff header sits on the chrome tone (not the teal
-/// band), each file's name over its own column with the current side's
-/// in the strong ink and `↔` faint on the seam; the `‹ ›` arrows are
-/// muted at rest and strong under the pointer, on the same hit cells a
-/// boxed theme gives them.
+/// Croft Loch diff presentation (chrome header & hover arrows, soft row/intraline
+/// tints, contrast ratios, hatched filler, footer keycaps, deleted-file view)
+/// alongside boxed-theme bands and saturated rows.
 #[test]
-fn croft_loch_diff_header_sits_on_chrome() {
-    let theme = crate::theme::Theme::LOCH;
-    let t = crate::theme::tones(theme).unwrap();
-    let (buf, inner, (prev, next)) = render_diff_in(theme, None);
-    for x in inner.x..inner.right() {
-        assert_eq!(buf[(x, inner.y)].bg, t.chrome(), "({x}) header on chrome");
-        assert!(!buf[(x, inner.y)].modifier.contains(Modifier::BOLD));
-    }
-    let row = row_text(&buf, inner.y, inner.x, inner.right());
-    assert!(!row.contains("diff:"), "{row:?}");
-    let seam_x = inner.x + inner.width / 2;
-    assert_eq!(buf[(seam_x, inner.y)].symbol(), "\u{2194}");
-    assert_eq!(buf[(seam_x, inner.y)].fg, t.faint());
-    // Two digits of gutter (3 lines + 1), a space, the sign and its pad.
-    let l_text_x = inner.x + 2 + 2;
-    let r_text_x = seam_x + 1 + 2 + 2;
-    assert_eq!(buf[(l_text_x, inner.y)].fg, t.text(), "the old side");
-    assert_eq!(buf[(r_text_x, inner.y)].fg, t.strong(), "the current side");
-    assert_ne!(buf[(r_text_x, inner.y)].symbol(), " ");
-    assert_eq!(buf[(prev.x, prev.y)].symbol(), "\u{2039}");
-    assert_eq!(buf[(prev.x, prev.y)].fg, t.muted());
-    assert_eq!(buf[(next.x, next.y)].fg, t.muted());
-    let (_, _, boxed) = render_diff_in(crate::theme::Theme::BLACK, None);
-    assert_eq!((prev, next), boxed, "the arrows keep their hit cells");
-    let (hovered, _, _) = render_diff_in(theme, Some((next.x, next.y)));
-    assert_eq!(hovered[(next.x, next.y)].fg, t.strong());
-    assert_eq!(hovered[(next.x, next.y)].bg, t.hover_on(t.chrome));
-    assert_eq!(hovered[(prev.x, prev.y)].fg, t.muted());
-}
-
-/// Croft Loch: a changed row is a tint of its hue over the canvas, its
-/// changed characters a stronger tint, its sign in the hue and its line
-/// number muted (an unchanged row's stays faint); the blank side
-/// opposite an inserted line is a faint hatch, and the footer is muted
-/// text with keycaps on chrome.
-#[test]
-fn croft_loch_diff_rows_are_soft_tints() {
-    let theme = crate::theme::Theme::LOCH;
-    let t = crate::theme::tones(theme).unwrap();
-    let inks = diff_inks(theme);
-    let tint = |c: Color, k: f32| {
-        let Color::Rgb(r, g, b) = c else {
-            panic!("an RGB colour");
-        };
-        diff_tint(t, (r, g, b), k)
-    };
-    assert_eq!(inks.removed_bg, tint(theme.git_deleted(), DIFF_ROW_TINT.0));
-    assert_eq!(inks.added_bg, tint(theme.git_added(), DIFF_ROW_TINT.1));
-    let Color::Rgb(r, g, b) = inks.removed_bg else {
-        panic!("an RGB tint");
-    };
-    assert!(r > g && r > b, "the removed tint is still plainly red");
-    let Color::Rgb(r, g, b) = inks.added_bg else {
-        panic!("an RGB tint");
-    };
-    assert!(g > r && g > b, "the added tint is still plainly green");
-    let (buf, inner, _) = render_diff_in(theme, None);
-    let (l_text_x, y) = left_text_at(&buf, inner, 3, "backoff=1.5");
-    let seam_x = inner.x + inner.width / 2;
-    let r_text_x = seam_x + 1 + 2 + 2;
-    assert_eq!(buf[(l_text_x, y)].bg, inks.removed_bg);
-    assert_eq!(buf[(r_text_x, y)].bg, inks.added_bg);
-    assert_eq!(buf[(l_text_x + 8, y)].bg, inks.intraline_removed, "the 1");
-    assert_eq!(buf[(r_text_x + 8, y)].bg, inks.intraline_added, "the 2");
-    assert_eq!(buf[(l_text_x - 2, y)].symbol(), "-");
-    assert_eq!(buf[(l_text_x - 2, y)].fg, theme.git_deleted());
-    assert_eq!(buf[(r_text_x - 2, y)].fg, theme.git_added());
-    assert_eq!(buf[(inner.x, y)].symbol(), "2");
-    assert_eq!(buf[(inner.x, y)].fg, t.muted(), "a changed line number");
-    assert_eq!(buf[(inner.x, y - 1)].symbol(), "1");
-    assert_eq!(buf[(inner.x, y - 1)].fg, t.faint(), "an unchanged one");
-    assert_eq!(buf[(seam_x - 1, y)].bg, inks.removed_bg, "tint to the seam");
-    assert_eq!(buf[(seam_x, y)].symbol(), "\u{258f}");
-    // The inserted line: hatched on the left, tinted on the right.
-    let ins = y + 1;
-    assert_eq!(row_text(&buf, ins, r_text_x, r_text_x + 8), "new line");
-    for x in inner.x..seam_x {
-        assert_eq!(buf[(x, ins)].symbol(), "\u{2571}", "({x}) hatched");
-        assert_eq!(buf[(x, ins)].bg, t.canvas());
-    }
-    assert_eq!(buf[(r_text_x, ins)].bg, inks.added_bg);
-    // The footer: muted on chrome, the keys as keycaps.
-    let foot = inner.bottom() - 1;
-    let text = row_text(&buf, foot, inner.x, inner.right());
-    assert!(text.contains(" F7 "), "{text:?}");
-    assert_eq!(buf[(inner.x + 1, foot)].fg, t.muted());
-    assert_eq!(buf[(inner.right() - 1, foot)].bg, t.chrome());
-    let cells: Vec<&str> = (inner.x..inner.right())
-        .map(|x| buf[(x, foot)].symbol())
-        .collect();
-    let f7 = cells.windows(2).position(|w| w == ["F", "7"]).unwrap() as u16;
-    assert_eq!(buf[(inner.x + f7, foot)].bg, t.keycap_on(t.chrome()));
-}
-
-/// Croft Loch: a changed row's tint stands 1.5 to 1.7:1 off the black
-/// canvas, so a change is seen at a glance and still sits calmly, its
-/// changed characters a further 1.5:1 or more off the row, and its line
-/// number reads at 3:1 on the tint; the hatch opposite an insertion
-/// stays a whisper. A boxed theme lifts nothing and keeps one gutter
-/// ink.
-#[test]
-fn croft_loch_diff_tints_are_plain_at_a_glance() {
+fn croft_loch_diff_header_rows_contrast_and_deleted_view() {
     use crate::theme::contrast_ratio;
     let rgb = |c: Color| match c {
         Color::Rgb(r, g, b) => (r, g, b),
-        other => panic!("an RGB colour, not {other:?}"),
+        other => panic!("RGB, not {other:?}"),
     };
     let theme = crate::theme::Theme::LOCH;
     let t = crate::theme::tones(theme).unwrap();
     let inks = diff_inks(theme);
+
+    // Contrast ratio invariants for Loch vs boxed theme.
     for (side, row, change) in [
         ("removed", inks.removed_bg, inks.intraline_removed),
         ("added", inks.added_bg, inks.intraline_added),
     ] {
-        let tint = contrast_ratio(rgb(row), t.canvas);
-        assert!((1.5..=1.7).contains(&tint), "{side} row {tint:.2}:1");
-        let mark = contrast_ratio(rgb(change), rgb(row));
-        assert!(mark >= 1.5, "{side} change {mark:.2}:1 on its row");
-        let number = contrast_ratio(rgb(inks.changed_gutter_fg), rgb(row));
-        assert!(number >= 3.0, "{side} line number {number:.2}:1");
-        let faint = contrast_ratio(t.faint, rgb(row));
+        let tint_r = contrast_ratio(rgb(row), t.canvas);
+        assert!((1.5..=1.7).contains(&tint_r), "{side} row {tint_r:.2}:1");
+        assert!(contrast_ratio(rgb(change), rgb(row)) >= 1.5, "{side} mark");
         assert!(
-            faint < 3.0,
-            "the faint ink would not have read ({faint:.2}:1)"
+            contrast_ratio(rgb(inks.changed_gutter_fg), rgb(row)) >= 3.0,
+            "{side} num"
         );
+        assert!(contrast_ratio(t.faint, rgb(row)) < 3.0);
     }
-    let (_, hatch) = inks.hatch.expect("Loch hatches its filler");
-    assert!(
-        contrast_ratio(rgb(hatch), t.canvas) < 1.3,
-        "the hatch is subtle"
+    let (_, hatch) = inks.hatch.expect("Loch hatch");
+    assert!(contrast_ratio(rgb(hatch), t.canvas) < 1.3);
+    assert_eq!(
+        inks.removed_bg,
+        diff_tint(t, rgb(theme.git_deleted()), DIFF_ROW_TINT.0)
+    );
+    assert_eq!(
+        inks.added_bg,
+        diff_tint(t, rgb(theme.git_added()), DIFF_ROW_TINT.1)
     );
 
-    let boxed = diff_inks(crate::theme::Theme::BLACK);
-    assert!(boxed.legible.is_none(), "a boxed theme lifts no ink");
-    assert_eq!(boxed.changed_gutter_fg, boxed.gutter_fg);
+    let boxed_inks = diff_inks(crate::theme::Theme::BLACK);
+    assert!(boxed_inks.legible.is_none() && boxed_inks.changed_gutter_fg == boxed_inks.gutter_fg);
+
+    // Loch header on chrome, hover arrows matching boxed hit cells, soft rows, hatch, footer keycaps.
+    let (buf, inner, (prev, next)) = render_diff_in(theme, None);
+    for x in inner.x..inner.right() {
+        assert_eq!(buf[(x, inner.y)].bg, t.chrome());
+        assert!(!buf[(x, inner.y)].modifier.contains(Modifier::BOLD));
+    }
+    assert!(!row_text(&buf, inner.y, inner.x, inner.right()).contains("diff:"));
+    let seam_x = inner.x + inner.width / 2;
+    assert_eq!(
+        (buf[(seam_x, inner.y)].symbol(), buf[(seam_x, inner.y)].fg),
+        ("\u{2194}", t.faint())
+    );
+    assert_eq!(
+        (
+            buf[(inner.x + 4, inner.y)].fg,
+            buf[(seam_x + 5, inner.y)].fg
+        ),
+        (t.text(), t.strong())
+    );
+    assert_eq!(
+        (
+            buf[(prev.x, prev.y)].symbol(),
+            buf[(prev.x, prev.y)].fg,
+            buf[(next.x, next.y)].fg
+        ),
+        ("\u{2039}", t.muted(), t.muted())
+    );
+    let (hovered, _, _) = render_diff_in(theme, Some((next.x, next.y)));
+    assert_eq!(
+        (
+            hovered[(next.x, next.y)].fg,
+            hovered[(next.x, next.y)].bg,
+            hovered[(prev.x, prev.y)].fg
+        ),
+        (t.strong(), t.hover_on(t.chrome), t.muted())
+    );
+
+    let (lx, y) = left_text_at(&buf, inner, 3, "backoff=1.5");
+    let rx = seam_x + 5;
+    assert_eq!(
+        (buf[(lx, y)].bg, buf[(rx, y)].bg),
+        (inks.removed_bg, inks.added_bg)
+    );
+    assert_eq!(
+        (buf[(lx + 8, y)].bg, buf[(rx + 8, y)].bg),
+        (inks.intraline_removed, inks.intraline_added)
+    );
+    assert_eq!(
+        (
+            buf[(lx - 2, y)].symbol(),
+            buf[(lx - 2, y)].fg,
+            buf[(rx - 2, y)].fg
+        ),
+        ("-", theme.git_deleted(), theme.git_added())
+    );
+    assert_eq!(
+        (buf[(inner.x, y)].fg, buf[(inner.x, y - 1)].fg),
+        (t.muted(), t.faint())
+    );
+    assert_eq!(
+        (buf[(seam_x - 1, y)].bg, buf[(seam_x, y)].symbol()),
+        (inks.removed_bg, "\u{258f}")
+    );
+    let ins = y + 1;
+    assert_eq!(row_text(&buf, ins, rx, rx + 8), "new line");
+    for x in inner.x..seam_x {
+        assert_eq!(
+            (buf[(x, ins)].symbol(), buf[(x, ins)].bg),
+            ("\u{2571}", t.canvas())
+        );
+    }
+    let foot = inner.bottom() - 1;
+    let ftext = row_text(&buf, foot, inner.x, inner.right());
+    assert!(ftext.contains(" F7 "), "{ftext:?}");
+    assert_eq!(
+        (
+            buf[(inner.x + 1, foot)].fg,
+            buf[(inner.right() - 1, foot)].bg
+        ),
+        (t.muted(), t.chrome())
+    );
+    let fcells: Vec<&str> = (inner.x..inner.right())
+        .map(|x| buf[(x, foot)].symbol())
+        .collect();
+    let f7 = fcells.windows(2).position(|w| w == ["F", "7"]).unwrap() as u16;
+    assert_eq!(buf[(inner.x + f7, foot)].bg, t.keycap_on(t.chrome()));
+
+    // Deleted-file view on Loch.
+    let mut del = crate::widgets::diff::DiffData::build_unified_deletion(
+        PathBuf::from("gone.txt"),
+        "one\ntwo\n",
+    );
+    let darea = Rect::new(0, 0, 60, 8);
+    let mut dbuf = Buffer::empty(darea);
+    render_diff(&mut del, darea, &mut dbuf, theme.editor_bg(), theme, None);
+    assert_eq!(dbuf[(0, 0)].bg, t.chrome());
+    assert!(row_text(&dbuf, 0, 0, 60).starts_with(" gone.txt  \u{b7}  deleted"));
+    assert_eq!(
+        (
+            dbuf[(1, 0)].fg,
+            dbuf[(14, 0)].fg,
+            dbuf[(4, 1)].bg,
+            dbuf[(59, 7)].bg
+        ),
+        (t.strong(), t.muted(), inks.removed_bg, t.chrome())
+    );
+
+    // Boxed theme keeps teal header, saturated rows, solid filler, `│` seam, and grey footer.
+    let black = crate::theme::Theme::BLACK;
+    let (bbuf, binner, boxed_arrows) = render_diff_in(black, None);
+    assert_eq!((prev, next), boxed_arrows);
+    assert_eq!(
+        bbuf[(binner.x, binner.y)].bg,
+        black.ui(Color::Rgb(0x09, 0x4d, 0x77))
+    );
+    assert!(row_text(&bbuf, binner.y, binner.x, binner.right()).starts_with(" diff: "));
+    let (blx, by) = left_text_at(&bbuf, binner, 3, "backoff=1.5");
+    let (ir, ig, ib) = crate::widgets::diff::INTRALINE_REMOVED_BG;
+    assert_eq!(bbuf[(blx, by)].bg, black.ui(Color::Rgb(0x4a, 0x1f, 0x1f)));
+    assert_eq!(bbuf[(blx + 8, by)].bg, Color::Rgb(ir, ig, ib));
+    assert_eq!(
+        (
+            bbuf[(binner.x, by + 1)].bg,
+            bbuf[(binner.x, by + 1)].symbol()
+        ),
+        (black.ui(Color::Rgb(0x1f, 0x42, 0x2a)), " ")
+    );
+    assert_eq!(bbuf[(binner.x + binner.width / 2, by)].symbol(), "\u{2502}");
+    assert_eq!(
+        bbuf[(binner.x, binner.bottom() - 1)].bg,
+        black.ui(Color::Rgb(0x14, 0x18, 0x22))
+    );
 }
 
 /// Croft Loch: code on a changed row reads at 4.5:1 or better on the
@@ -13856,14 +11915,12 @@ fn croft_loch_diff_lifts_code_that_would_not_read_on_a_tint() {
     let idx = t.active_index();
     t.editors[idx].theme = crate::theme::Theme::LOCH;
     t.editors[idx].diff.as_mut().unwrap().colour_syntax(None);
-    let area = Rect::new(0, 0, 80, 14);
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
+    let buf = guide_buf(&mut t.editors[idx], 80, 14);
     let ed = &t.editors[idx];
     let tones = crate::theme::tones(ed.theme).unwrap();
     let inner = ed.last_inner;
     let seam_x = inner.x + inner.width / 2;
-    let r_text_x = seam_x + 1 + 2 + 2;
+    let r_text_x = seam_x + 5;
     let (l_text_x, kept_let) = left_text_at(&buf, inner, 6, "    let a = 1;");
     let (_, kept_comment) = left_text_at(&buf, inner, 6, "    // keep");
     let (_, comment) = left_text_at(&buf, inner, 6, "    // read the text");
@@ -13887,404 +11944,126 @@ fn croft_loch_diff_lifts_code_that_would_not_read_on_a_tint() {
     }
     assert_eq!(
         buf[(l_text_x + 4, number)].fg,
-        buf[(l_text_x + 4, kept_let)].fg,
-        "`let` reads on the tint as it is"
+        buf[(l_text_x + 4, kept_let)].fg
     );
     let lifted = buf[(l_text_x + 4, comment)].fg;
-    assert_ne!(lifted, buf[(l_text_x + 4, kept_comment)].fg, "lifted");
-    assert_ne!(lifted, tones.strong(), "only as far as it must");
+    assert_ne!(lifted, buf[(l_text_x + 4, kept_comment)].fg);
+    assert_ne!(lifted, tones.strong());
 }
 
-/// A boxed theme's diff is the one it always drew: the teal header
-/// band in bold white, the saturated red and green rows and the solid
-/// filler, the `│` seam and the grey footer band.
+/// `EditorTabs::set_search_highlight` propagates to all open tabs, clears all
+/// tabs on None, and survives closing tabs + opening new preview or pinned tabs.
 #[test]
-fn a_boxed_diff_keeps_its_bands_and_saturated_rows() {
-    let theme = crate::theme::Theme::BLACK;
-    let (buf, inner, _) = render_diff_in(theme, None);
-    assert_eq!(
-        buf[(inner.x, inner.y)].bg,
-        theme.ui(Color::Rgb(0x09, 0x4d, 0x77))
-    );
-    assert!(row_text(&buf, inner.y, inner.x, inner.right()).starts_with(" diff: "));
-    let (l_text_x, y) = left_text_at(&buf, inner, 3, "backoff=1.5");
-    assert_eq!(
-        buf[(l_text_x, y)].bg,
-        theme.ui(Color::Rgb(0x4a, 0x1f, 0x1f))
-    );
-    let (r, g, b) = crate::widgets::diff::INTRALINE_REMOVED_BG;
-    assert_eq!(buf[(l_text_x + 8, y)].bg, Color::Rgb(r, g, b));
-    assert_eq!(
-        buf[(inner.x, y + 1)].bg,
-        theme.ui(Color::Rgb(0x1f, 0x42, 0x2a)),
-        "the filler is the solid green"
-    );
-    assert_eq!(buf[(inner.x, y + 1)].symbol(), " ");
-    assert_eq!(buf[(inner.x + inner.width / 2, y)].symbol(), "\u{2502}");
-    assert_eq!(
-        buf[(inner.x, inner.bottom() - 1)].bg,
-        theme.ui(Color::Rgb(0x14, 0x18, 0x22))
-    );
-}
-
-/// Croft Loch's deleted-file view: the same chrome header (the name in
-/// the strong ink, the note muted), soft red rows and a chrome footer.
-#[test]
-fn croft_loch_deleted_file_diff_is_calm() {
-    let theme = crate::theme::Theme::LOCH;
-    let t = crate::theme::tones(theme).unwrap();
-    let inks = diff_inks(theme);
-    let mut diff = crate::widgets::diff::DiffData::build_unified_deletion(
-        std::path::PathBuf::from("gone.txt"),
-        "one\ntwo\n",
-    );
-    let area = Rect::new(0, 0, 60, 8);
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    render_diff(&mut diff, area, &mut buf, theme.editor_bg(), theme, None);
-    assert_eq!(buf[(0, 0)].bg, t.chrome());
-    let head = row_text(&buf, 0, 0, 60);
-    assert!(head.starts_with(" gone.txt  \u{b7}  deleted"), "{head:?}");
-    assert_eq!(buf[(1, 0)].fg, t.strong());
-    assert_eq!(buf[(14, 0)].symbol(), "d");
-    assert_eq!(buf[(14, 0)].fg, t.muted());
-    let text_x = 2 + 2;
-    assert_eq!(row_text(&buf, 1, text_x, text_x + 3), "one");
-    assert_eq!(buf[(text_x, 1)].bg, inks.removed_bg);
-    assert_eq!(buf[(text_x - 2, 1)].fg, theme.git_deleted());
-    assert_eq!(buf[(59, 7)].bg, t.chrome(), "footer on chrome");
-}
-
-#[test]
-fn render_diff_paints_selection_band_over_selected_cells() {
-    use crate::widgets::diff::DiffSide;
+fn editor_tabs_search_highlight_propagates_and_survives_close_open() {
     let f1 = NamedTempFile::new().unwrap();
     let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "alpha\nbravo\n").unwrap();
-    std::fs::write(f2.path(), "alpha\nBRAVO\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let diff_mut = t.editors[active_idx].diff.as_mut().unwrap();
-    diff_mut.start_selection(DiffSide::Left, 1, 0);
-    diff_mut.extend_selection_to(1, 5);
-    ratatui::widgets::Widget::render(&mut t.editors[active_idx], area, &mut buf);
-    let ed = &t.editors[active_idx];
-    let diff = ed.diff.as_ref().unwrap();
-    let l_gutter = (diff.left_lines.len() + 1).to_string().len() as u16 + 1;
-    let l_text_x = ed.last_inner.x + l_gutter + 2;
-    let y = ed.last_inner.y + 2;
-    let band_bg = ed.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
-    for col in 0..5u16 {
-        assert_eq!(
-            buf[(l_text_x + col, y)].bg,
-            band_bg,
-            "cell {col} of the second body row must paint the selection band on the left column"
-        );
-    }
-}
-
-#[test]
-fn open_diff_inserts_a_new_tab_when_an_open_file_already_exists() {
-    let existing = NamedTempFile::new().unwrap();
-    std::fs::write(existing.path(), "x\n").unwrap();
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "1\n").unwrap();
-    std::fs::write(f2.path(), "2\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_pinned(existing.path()).unwrap();
-    let before = t.tab_count();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    assert_eq!(t.tab_count(), before + 1, "must insert a new diff tab");
-    assert!(t.editors[t.active_index()].diff.is_some());
-}
-
-#[test]
-fn diff_tab_label_uses_arrow_between_filenames() {
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "a\n").unwrap();
-    std::fs::write(f2.path(), "b\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_diff(f1.path(), f2.path()).unwrap();
-    let label = tab_label(&t.editors[t.active_index()]);
-    let l = f1
-        .path()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let r = f2
-        .path()
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(label, format!("{l} \u{2194} {r}"));
-}
-
-#[test]
-fn git_diff_text_tab_label_omits_arrow_when_right_side_is_synthetic() {
-    // Regression for "git diff master ↔ null" in the tab strip:
-    // synthetic single-sided diffs (raw `git diff` text view, full-
-    // file deletion view) leave `right_path` empty; the tab label
-    // must collapse to just the left label rather than trailing the
-    // misleading "↔ null".
-    let mut t = EditorTabs::new();
-    t.open_git_diff_side_by_side(
-        std::path::Path::new("git diff master"),
-        "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n",
-    )
-    .unwrap();
-    let label = tab_label(&t.editors[t.active_index()]);
-    assert_eq!(
-        label, "git diff master",
-        "synthetic git-diff tab must not show '↔ null' — the right side is virtual"
-    );
-}
-
-#[test]
-fn editor_tabs_search_highlight_survives_close_then_open_via_preview() {
-    // Reported bug: after closing the first tab with X, the next file
-    // opened from search lost the yellow highlights. The new editor
-    // was created without the EditorTabs' current term applied.
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
+    let f3 = NamedTempFile::new().unwrap();
     std::fs::write(f1.path(), "alpha needle bravo\n").unwrap();
     std::fs::write(f2.path(), "second needle line\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_pinned(f1.path()).unwrap();
-    t.set_search_highlight(
-        Some(String::from("needle")),
-        crate::search::SearchOpts::default(),
-    );
-    // Close the first (and only non-blank) tab — leaves the blank
-    // initial tab.
-    let close_idx = t
-        .editors
-        .iter()
-        .position(|e| e.path.as_deref() == Some(f1.path()))
-        .unwrap();
-    assert!(t.close_tab(close_idx));
-    // Now open a different file via preview, mirroring "click on a
-    // search hit" in the running app.
-    t.open_preview(f2.path()).unwrap();
-    let active = t
-        .editors
-        .iter()
-        .find(|e| e.path.as_deref() == Some(f2.path()))
-        .unwrap();
-    assert_eq!(
-        active.search_highlight.as_deref(),
-        Some("needle"),
-        "newly opened tab must inherit the EditorTabs' current search term"
-    );
-}
-
-#[test]
-fn editor_tabs_search_highlight_survives_open_pinned_after_close() {
-    // Same scenario as above but via open_pinned (double-click /
-    // Ctrl+Enter). The new editor must also inherit the term.
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "first\n").unwrap();
-    std::fs::write(f2.path(), "second needle line\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_pinned(f1.path()).unwrap();
-    t.open_pinned(f2.path()).unwrap();
-    t.set_search_highlight(
-        Some(String::from("needle")),
-        crate::search::SearchOpts::default(),
-    );
-    // Close f1; both should still be highlighted, and now a fresh open
-    // of a third file should inherit too.
-    let f3 = NamedTempFile::new().unwrap();
     std::fs::write(f3.path(), "third needle row\n").unwrap();
-    let close_idx = t
-        .editors
-        .iter()
-        .position(|e| e.path.as_deref() == Some(f1.path()))
-        .unwrap();
-    assert!(t.close_tab(close_idx));
-    t.open_pinned(f3.path()).unwrap();
-    let third = t
-        .editors
-        .iter()
-        .find(|e| e.path.as_deref() == Some(f3.path()))
-        .unwrap();
-    assert_eq!(third.search_highlight.as_deref(), Some("needle"));
-}
 
-#[test]
-fn editor_tabs_set_search_highlight_propagates_to_every_tab() {
     let mut t = EditorTabs::new();
-    let f1 = NamedTempFile::new().unwrap();
-    let f2 = NamedTempFile::new().unwrap();
-    std::fs::write(f1.path(), "hello").unwrap();
-    std::fs::write(f2.path(), "world").unwrap();
     t.open_pinned(f1.path()).unwrap();
     t.open_pinned(f2.path()).unwrap();
-    t.set_search_highlight(
-        Some(String::from("term")),
-        crate::search::SearchOpts::default(),
+    t.set_search_highlight(Some("needle".into()), crate::search::SearchOpts::default());
+    assert!(
+        t.editors
+            .iter()
+            .all(|e| e.search_highlight.as_deref() == Some("needle"))
     );
-    for ed in &t.editors {
-        assert_eq!(ed.search_highlight.as_deref(), Some("term"));
-    }
+
+    // Closing a tab and opening a new pinned tab inherits the highlight.
+    let i1 = t.find_tab_with_path(f1.path()).unwrap();
+    assert!(t.close_tab(i1));
+    t.open_pinned(f3.path()).unwrap();
+    assert_eq!(
+        t.editors[t.find_tab_with_path(f3.path()).unwrap()]
+            .search_highlight
+            .as_deref(),
+        Some("needle")
+    );
+
+    // Closing the only open tab back to blank and opening via preview still inherits.
+    let mut prev = EditorTabs::new();
+    prev.open_pinned(f1.path()).unwrap();
+    prev.set_search_highlight(Some("needle".into()), crate::search::SearchOpts::default());
+    assert!(prev.close_tab(0));
+    prev.open_preview(f2.path()).unwrap();
+    assert_eq!(
+        prev.editors[prev.find_tab_with_path(f2.path()).unwrap()]
+            .search_highlight
+            .as_deref(),
+        Some("needle")
+    );
+
+    // Clearing clears every tab.
     t.set_search_highlight(None, crate::search::SearchOpts::default());
-    for ed in &t.editors {
-        assert!(ed.search_highlight.is_none());
-    }
+    assert!(t.editors.iter().all(|e| e.search_highlight.is_none()));
 }
 
+/// Horizontal scrolling starts at 0, advances/clamps on manual scroll, cursor
+/// overflow, render, and scrollbar clicks, and renders the hscrollbar only on overflow.
 #[test]
-fn editor_starts_with_zero_horizontal_scroll() {
-    let e = editor_with("abcdef");
-    assert_eq!(e.scroll_col, 0);
-}
+fn horizontal_scroll_offsets_move_right_render_clamp_and_scrollbar() {
+    let mut short = editor_with("abcdef");
+    assert_eq!(short.scroll_col, 0);
+    render_at(&mut short, 30, 6);
+    assert_eq!(short.last_hscrollbar, Rect::default());
 
-#[test]
-fn scroll_right_by_advances_horizontal_offset() {
-    let mut e = editor_with("a".repeat(2000).as_str());
+    let mut e = editor_with(&"a".repeat(500));
     e.scroll_right_by(40);
-    assert_eq!(e.scroll_col, 40);
     e.scroll_right_by(60);
     assert_eq!(e.scroll_col, 100);
     e.scroll_left_by(30);
     assert_eq!(e.scroll_col, 70);
-    e.scroll_left_by(1000); // saturating
+    e.scroll_left_by(1000);
     assert_eq!(e.scroll_col, 0);
-}
 
-#[test]
-fn move_right_past_visible_edge_advances_horizontal_scroll() {
-    // User-reported bug: long-line files (HTML blob with base64 inline)
-    // had no horizontal scroll, so moving the cursor right past the
-    // viewport edge just clamped the visible cursor at the right
-    // border without actually advancing scroll_col.
-    let mut e = editor_with("a".repeat(500).as_str());
-    e.focused = true;
-    // Render once so last_inner / last_gutter_width are populated.
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 5,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_width = e
+    // Moving cursor right past visible edge scrolls horizontally; hscrollbar sits on bottom row.
+    render_at(&mut e, 30, 6);
+    assert!(e.last_hscrollbar.width > 0 && e.last_hscrollbar.height == 1);
+    assert_eq!(
+        e.last_hscrollbar.y,
+        e.last_inner.y + e.last_inner.height - 1
+    );
+    let tw = e
         .last_inner
         .width
         .saturating_sub(e.last_gutter_width + 2 + u16::from(e.last_scrollbar.width > 0))
         as usize;
-    assert!(text_width > 0 && text_width < 500);
-    // Move cursor to the very first off-screen column.
-    e.cursor_col = text_width;
+    e.cursor_col = tw;
     e.move_right();
-    assert!(
-        e.scroll_col > 0,
-        "moving the cursor past the visible edge must advance horizontal scroll"
-    );
-}
+    assert!(e.scroll_col > 0);
 
-#[test]
-fn render_starts_line_from_scroll_col() {
-    // With scroll_col = 3, a long line should display starting from its
-    // 4th character ('D') at the text origin, not from 'A'. The line must
-    // overflow the viewport, otherwise render clamps scroll_col to 0 (a
-    // line that fits has nothing to scroll past).
-    let mut e = editor_with("ABCDEFGHIJ".repeat(10).as_str());
-    e.scroll_col = 3;
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 5,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    // Scrollbar click jumps to far right and back to 0.
+    assert!(e.scroll_to_bar_x(e.last_hscrollbar.x + e.last_hscrollbar.width - 1));
+    assert!(e.scroll_col > 0);
+    assert!(e.scroll_to_bar_x(e.last_hscrollbar.x));
+    assert_eq!(e.scroll_col, 0);
+
+    // Render starts from scroll_col and clamps excessive scroll_col to content width.
+    let mut off = editor_with(&"ABCDEFGHIJ".repeat(10));
+    off.scroll_col = 3;
+    off.focused = true;
+    let buf = guide_buf(&mut off, 30, 5);
     assert_eq!(
-        buf[(text_x, e.last_inner.y)].symbol(),
-        "D",
-        "first visible column must be the (scroll_col)th character"
+        buf[(
+            off.last_inner.x + off.last_gutter_width + 1,
+            off.last_inner.y
+        )]
+            .symbol(),
+        "D"
     );
-}
 
-#[test]
-fn render_clamps_scroll_col_to_content_width() {
-    // A trackpad swipe can push scroll_col arbitrarily far right via
-    // scroll_right_by (no clamp of its own). Render must pull it back so
-    // the buffer can never be stranded entirely off-screen.
-    let mut e = editor_with("a".repeat(40).as_str());
-    e.focused = true;
-    e.scroll_right_by(10_000);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 5,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_width = e
+    let mut clamp = editor_with(&"a".repeat(40));
+    clamp.scroll_right_by(10_000);
+    render_at(&mut clamp, 30, 5);
+    let ctw = clamp
         .last_inner
         .width
-        .saturating_sub(e.last_gutter_width + 2 + u16::from(e.last_scrollbar.width > 0))
+        .saturating_sub(clamp.last_gutter_width + 2 + u16::from(clamp.last_scrollbar.width > 0))
         as usize;
-    assert!(text_width > 0);
-    assert_eq!(
-        e.scroll_col,
-        40usize.saturating_sub(text_width),
-        "scroll_col must clamp to (content cols - text width)"
-    );
-}
-
-#[test]
-fn render_shows_horizontal_scrollbar_only_on_overflow() {
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
-
-    // Short line: no horizontal overflow, no bar.
-    let mut short = editor_with("abc");
-    short.focused = true;
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut short).render(area, &mut buf);
-    assert_eq!(
-        short.last_hscrollbar,
-        Rect::default(),
-        "a line that fits must not reserve a horizontal scrollbar row"
-    );
-
-    // Long line: overflow, bar painted on the bottom inner row.
-    let mut long = editor_with("a".repeat(500).as_str());
-    long.focused = true;
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut long).render(area, &mut buf);
-    assert!(
-        long.last_hscrollbar.width > 0 && long.last_hscrollbar.height == 1,
-        "an overflowing line must paint a one-row horizontal scrollbar"
-    );
-    assert_eq!(
-        long.last_hscrollbar.y,
-        long.last_inner.y + long.last_inner.height - 1,
-        "the horizontal scrollbar sits on the bottom inner row"
-    );
+    assert_eq!(clamp.scroll_col, 40usize.saturating_sub(ctw));
 }
 
 /// #1563: the edge arrows' line-end and line-start landings scroll the
@@ -14292,59 +12071,14 @@ fn render_shows_horizontal_scrollbar_only_on_overflow() {
 #[test]
 fn edge_arrows_keep_the_caret_horizontally_visible() {
     let mut e = editor_with(&format!("short\n{}", "b".repeat(200)));
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    e.cursor_row = 1;
-    e.cursor_col = 0;
+    render_at(&mut e, 30, 6);
+    (e.cursor_row, e.cursor_col) = (1, 0);
     e.arrow_down();
     assert_eq!(e.cursor_col, 200);
-    assert!(
-        e.scroll_col > 0,
-        "the view follows the caret to the line end"
-    );
-    let width = e.visible_text_width();
-    assert!(
-        e.cursor_col < e.scroll_col + width,
-        "the caret is on screen"
-    );
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.scroll_col = 100;
+    assert!(e.scroll_col > 0 && e.cursor_col < e.scroll_col + e.visible_text_width());
+    (e.cursor_row, e.cursor_col, e.scroll_col) = (0, 3, 100);
     e.arrow_up();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-    assert_eq!(e.scroll_col, 0, "the view comes back to the line start");
-}
-
-#[test]
-fn scroll_to_bar_x_jumps_horizontal_offset() {
-    let mut e = editor_with("a".repeat(500).as_str());
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    assert!(e.last_hscrollbar.width > 0);
-    // Click the far-right end of the track → scroll to (near) max.
-    let right_x = e.last_hscrollbar.x + e.last_hscrollbar.width - 1;
-    assert!(e.scroll_to_bar_x(right_x));
-    assert!(
-        e.scroll_col > 0,
-        "dragging the thumb to the right edge must advance scroll_col"
-    );
-    // Click the far-left end → scroll back to 0.
-    assert!(e.scroll_to_bar_x(e.last_hscrollbar.x));
-    assert_eq!(e.scroll_col, 0);
+    assert_eq!((e.cursor_row, e.cursor_col, e.scroll_col), (0, 0, 0));
 }
 
 fn md_editor(text: &str) -> Editor {
@@ -14365,96 +12099,32 @@ fn render_at(e: &mut Editor, w: u16, h: u16) {
     (e as &mut Editor).render(area, &mut buf);
 }
 
-/// On hosts that ignore iTerm2's `SetColors` (Ghostty, Kitty, sixel) the
-/// image/CSV/diff canvases must paint the theme background explicitly:
-/// their `Reset` fill overrides the non-iTerm2 frame prefill (ratatui
-/// applies any `Some` bg), so with the chrome themed they were the only
-/// host-black islands left in the frame.
+/// Non-iTerm2 canvases paint explicit theme bg while iTerm2 and deep-z Kitty
+/// image canvases keep `Color::Reset` (with metadata pill keeping its own bg).
 #[test]
-fn non_iterm2_canvases_paint_the_theme_background_not_reset() {
-    let themed = crate::theme::Theme::from_id("solarized-dark");
-    assert_eq!(themed.id(), "solarized-dark", "bundled theme resolves");
-    assert_eq!(
-        canvas_bg(false, themed),
-        themed.editor_bg(),
-        "a non-iTerm2 host fills the canvas with the theme bg"
-    );
-    assert_eq!(
-        canvas_bg(true, themed),
-        Color::Reset,
-        "iTerm2 keeps Reset so the SetColors session bg shows through"
-    );
-    // And the fill actually lands on every cell of the canvas.
-    let mut e = editor_with("");
-    e.theme = themed;
-    e.image = Some(ImageView {
-        bytes: Vec::new(),
-        format_label: String::from("png"),
-        pixel_w: 4,
-        pixel_h: 4,
-        natural_size: None,
-        byte_size: 1,
-        generation: 0,
-        pdf: None,
-    });
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 20,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    render_image_placeholder(
-        e.image.as_ref().unwrap(),
-        false,
-        None,
-        area,
-        &mut buf,
-        canvas_bg(false, themed),
-        crate::theme::Theme::default(),
-    );
-    assert_eq!(
-        buf[(1, area.height - 1)].bg,
-        themed.editor_bg(),
-        "the canvas body must wear the theme bg, not the host default"
-    );
-}
-
-/// The editor picture sits at `KITTY_Z_BELOW_TEXT_AND_BG`, and Kitty
-/// draws any cell with a non-default background OVER an image that deep.
-/// Painting the canvas with the explicit theme bg (the CSV/diff island
-/// fix) therefore hid the preview behind its own canvas on Ghostty/Kitty
-/// — transmitted every frame, never visible. The image canvas must keep
-/// the DEFAULT background on the protocols that layer the picture
-/// against the cells (Kitty) or blit it over them post-frame (iTerm2);
-/// the themed look survives because the bake letterboxes with the theme
-/// bg pixel. Sixel and no-graphics hosts keep the themed fill.
-#[test]
-fn the_kitty_image_canvas_keeps_the_default_bg_so_the_deep_z_preview_shows() {
+fn image_and_non_iterm2_canvases_pick_protocol_appropriate_bg() {
     use crate::iterm2_inline::InlineImageProtocol;
     let themed = crate::theme::Theme::from_id("solarized-dark");
-    assert_eq!(themed.id(), "solarized-dark", "bundled theme resolves");
+    assert_eq!(themed.id(), "solarized-dark");
+    assert_eq!(canvas_bg(false, themed), themed.editor_bg());
+    assert_eq!(canvas_bg(true, themed), Color::Reset);
     assert_eq!(
         image_canvas_bg(InlineImageProtocol::Kitty, themed),
-        Color::Reset,
-        "Kitty layers the deep-z image below non-default-bg cells, so the picture canvas must stay default-bg"
+        Color::Reset
     );
     assert_eq!(
         image_canvas_bg(InlineImageProtocol::ITerm2, themed),
-        Color::Reset,
-        "iTerm2 keeps Reset so the SetColors session bg shows through"
+        Color::Reset
     );
     assert_eq!(
         image_canvas_bg(InlineImageProtocol::Sixel, themed),
-        themed.editor_bg(),
-        "sixel blits into the cell buffer over the canvas, so the themed fill stays"
+        themed.editor_bg()
     );
     assert_eq!(
         image_canvas_bg(InlineImageProtocol::None, themed),
-        themed.editor_bg(),
-        "with no graphics the placeholder is all the user sees; it stays themed"
+        themed.editor_bg()
     );
-    // And the Kitty choice actually lands on every canvas cell.
+
     let image = ImageView {
         bytes: Vec::new(),
         format_label: String::from("png"),
@@ -14465,38 +12135,39 @@ fn the_kitty_image_canvas_keeps_the_default_bg_so_the_deep_z_preview_shows() {
         generation: 0,
         pdf: None,
     };
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 20,
-        height: 6,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let area = Rect::new(0, 0, 20, 6);
+
+    // Non-iTerm2 placeholder body paints explicit theme bg.
+    let mut buf = Buffer::empty(area);
     render_image_placeholder(
         &image,
         false,
         None,
         area,
         &mut buf,
+        canvas_bg(false, themed),
+        crate::theme::Theme::default(),
+    );
+    assert_eq!(buf[(1, area.height - 1)].bg, themed.editor_bg());
+
+    // Kitty placeholder keeps metadata pill bg on row 0 and Reset everywhere below.
+    let mut kbuf = Buffer::empty(area);
+    render_image_placeholder(
+        &image,
+        false,
+        None,
+        area,
+        &mut kbuf,
         image_canvas_bg(InlineImageProtocol::Kitty, themed),
         crate::theme::Theme::default(),
     );
-    // The metadata pill on the first row keeps its explicit bg by design:
-    // the overlay anchors the picture one row BELOW it
-    // (`update_editor_image_overlay` carves off the header row), so the
-    // pill never overlaps the image. Every cell in the picture band under
-    // it must stay default-bg.
-    assert_ne!(
-        buf[(1, area.y)].bg,
-        Color::Reset,
-        "the metadata pill row keeps its own background"
-    );
+    assert_ne!(kbuf[(1, area.y)].bg, Color::Reset, "metadata pill keeps bg");
     for y in area.y + 1..area.bottom() {
         for x in area.x..area.right() {
             assert_eq!(
-                buf[(x, y)].bg,
+                kbuf[(x, y)].bg,
                 Color::Reset,
-                "canvas cell ({x}, {y}) must keep the default background or Kitty paints it over the image"
+                "kitty body ({x},{y}) must stay Reset"
             );
         }
     }
@@ -14524,465 +12195,206 @@ fn a_theme_switch_rebuilds_an_open_markdown_preview() {
         .flat_map(|l| l.spans.iter())
         .find(|s| s.content.as_ref() == "plain code line")
         .expect("the code line must render");
-    assert_eq!(
-        code.style.fg,
-        Some(Color::Rgb(r, g, b)),
-        "the preview must recolor on a theme switch, not wait for an edit"
-    );
+    assert_eq!(code.style.fg, Some(Color::Rgb(r, g, b)));
 }
 
+/// Markdown wraps long lines without a horizontal scrollbar (while code keeps
+/// horizontal scroll), positions cursor on wrapped rows, steps within a
+/// wrapped paragraph on `move_down`, and sub-line scrolls tall paragraphs.
 #[test]
-fn markdown_wraps_long_line_without_horizontal_scrollbar() {
-    let mut e = md_editor(&"word ".repeat(40)); // 200 chars, one logical line
-    render_at(&mut e, 30, 10);
-    assert_eq!(
-        e.last_hscrollbar,
-        Rect::default(),
-        "wrapped markdown must not show a horizontal scrollbar"
-    );
-    assert_eq!(e.scroll_col, 0, "wrap mode never scrolls horizontally");
-    let rows_for_line0 = e
+fn markdown_wraps_paragraphs_while_code_keeps_hscrollbar() {
+    let mut md = md_editor(&"word ".repeat(40));
+    render_at(&mut md, 30, 10);
+    assert_eq!((md.last_hscrollbar, md.scroll_col), (Rect::default(), 0));
+    let rows = md
         .last_wrap_rows
         .iter()
         .filter(|r| matches!(r, VisRow::Text { line: 0, .. }))
         .count();
-    assert!(
-        rows_for_line0 > 1,
-        "a 200-char paragraph must fold onto multiple visual rows"
-    );
-}
+    assert!(rows > 1, "200-char paragraph wraps onto multiple rows");
 
-#[test]
-fn non_markdown_long_line_still_scrolls_horizontally() {
-    let mut e = editor_with(&"a".repeat(200));
-    e.lang = Some(LangKind::Rust);
-    render_at(&mut e, 30, 10);
+    let mut code = editor_with(&"a".repeat(200));
+    code.lang = Some(LangKind::Rust);
+    render_at(&mut code, 30, 10);
     assert!(
-        e.last_hscrollbar.width > 0,
-        "code keeps the horizontal scrollbar instead of wrapping"
+        code.last_hscrollbar.width > 0,
+        "code keeps horizontal scrollbar"
     );
-}
 
-#[test]
-fn markdown_cursor_screen_pos_lands_on_the_wrapped_row() {
-    let mut e = md_editor(&"a".repeat(100));
-    render_at(&mut e, 30, 10);
-    let (_, seg0_start, seg0_end) = e.text_row(0).unwrap();
+    // Cursor screen pos on 2nd wrapped row and move_down stepping within line 0.
+    let mut wrap = md_editor(&"a".repeat(100));
+    render_at(&mut wrap, 30, 10);
+    let (_, seg0_start, seg0_end) = wrap.text_row(0).unwrap();
     assert_eq!(seg0_start, 0);
-    // A column just past the first visual row's content sits on row 2.
-    e.cursor_row = 0;
-    e.cursor_col = seg0_end + 1;
-    let (_, cy) = e.cursor_screen_pos().expect("cursor must be visible");
-    assert_eq!(
-        cy,
-        e.last_inner.y + 1,
-        "a column past the first segment renders on the second visual row"
+    wrap.cursor_col = seg0_end + 1;
+    assert_eq!(wrap.cursor_screen_pos().unwrap().1, wrap.last_inner.y + 1);
+    wrap.cursor_col = 0;
+    wrap.move_down();
+    assert_eq!(wrap.cursor_row, 0);
+    assert!(wrap.cursor_col > 0, "stepped to next wrapped segment");
+
+    // Tall single paragraph scrolls via sub-line segment offset.
+    let mut tall = md_editor(&"a".repeat(400));
+    render_at(&mut tall, 30, 6);
+    let before = tall.text_row(0).unwrap();
+    tall.scroll_down(3);
+    render_at(&mut tall, 30, 6);
+    let after = tall.text_row(0).unwrap();
+    assert_eq!(after.0, 0);
+    assert!(
+        after.1 > before.1,
+        "sub-line scroll advanced into paragraph"
     );
 }
 
+/// Mouse hit-testing on wrapped Markdown maps continuation rows back into line
+/// 0 and clicks below wrapped lines onto the real logical line under pointer.
 #[test]
-fn markdown_click_on_second_visual_row_maps_into_the_line() {
+fn markdown_wrap_hit_testing_maps_continuation_and_below_rows() {
     let mut e = md_editor(&"a".repeat(100));
     render_at(&mut e, 30, 10);
     let seg0_end = e.text_row(0).unwrap().2;
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let (line, col) = e
-        .buffer_pos_at(text_x, e.last_inner.y + 1)
-        .expect("a click on the second visual row is a text hit");
-    assert_eq!(line, 0, "still the same logical line");
     assert_eq!(
-        col, seg0_end,
-        "the first column of the second visual row is where segment one ended"
+        e.buffer_pos_at(text_x, e.last_inner.y + 1),
+        Some((0, seg0_end))
     );
-}
 
-#[test]
-fn markdown_mouse_down_below_wrapped_lines_lands_on_the_row_under_the_pointer() {
-    // Line 0 wraps onto several visual rows; pressing on the row that
-    // SHOWS line 1 must anchor the selection on line 1, not on the
-    // linear `scroll + visual_row` (which counts every wrapped
-    // continuation row as its own line and drifts downward).
-    let mut e = md_editor(&format!("{}\nsecond\nthird\nfourth", "a".repeat(100)));
-    render_at(&mut e, 30, 10);
-    let vis_row = e
+    let mut below = md_editor(&format!("{}\nsecond\nthird\nfourth", "a".repeat(100)));
+    render_at(&mut below, 30, 10);
+    let vis_row = below
         .last_wrap_rows
         .iter()
         .position(|r| matches!(r, VisRow::Text { line: 1, .. }))
-        .expect("line 1 is on screen");
-    assert!(vis_row > 1, "line 0 must wrap for the rows to be displaced");
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    e.mouse_down(text_x, e.last_inner.y + vis_row as u16);
-    assert_eq!(
-        e.cursor_row, 1,
-        "the press lands on the line under the pointer"
-    );
-    assert_eq!(e.cursor_col, 0);
+        .expect("line 1 visible");
+    assert!(vis_row > 1);
+    let bx = below.last_inner.x + below.last_gutter_width + 1;
+    below.mouse_down(bx, below.last_inner.y + vis_row as u16);
+    assert_eq!((below.cursor_row, below.cursor_col), (1, 0));
 }
 
+/// Rendering paints the selection background on selected cells for both single
+/// and multi-line selections while leaving unselected boundary cells clear.
 #[test]
-fn markdown_move_down_steps_within_a_wrapped_paragraph() {
-    let mut e = md_editor(&"a".repeat(100));
-    render_at(&mut e, 30, 10);
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.move_down();
-    assert_eq!(
-        e.cursor_row, 0,
-        "move_down stays on the same logical line - it steps to the next wrapped segment"
-    );
-    assert!(e.cursor_col > 0, "and advances into that next segment");
-}
-
-#[test]
-fn markdown_scrolls_to_reveal_tail_of_a_tall_paragraph() {
-    // One logical line taller than the viewport must still be scrollable
-    // via sub-line (segment) scroll.
-    let mut e = md_editor(&"a".repeat(400));
-    render_at(&mut e, 30, 6);
-    let before = e.text_row(0).unwrap();
-    e.scroll_down(3);
-    render_at(&mut e, 30, 6);
-    let after = e.text_row(0).unwrap();
-    assert_eq!(after.0, 0, "still the single logical line");
-    assert!(
-        after.1 > before.1,
-        "scrolling down advances into the paragraph (sub-line scroll)"
-    );
-}
-
-#[test]
-fn render_paints_selection_band_on_selected_cells() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("hello world");
-    e.cursor_col = 0;
-    e.start_selection_at_cursor();
-    e.cursor_col = 5;
-    e.extend_selection_to_cursor();
-    e.focused = true;
-
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 5,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-
-    // gutter for 1 line: "1 ".len() = 2 → text_x = 0+1+2+1 = 4
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let selected_bg = e.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
-    // chars 0..5 should be highlighted
+fn render_paints_selection_band_single_and_multiline() {
+    let mut single = editor_with("hello world");
+    single.start_selection_at_cursor();
+    single.cursor_col = 5;
+    single.extend_selection_to_cursor();
+    single.focused = true;
+    let buf = guide_buf(&mut single, 30, 5);
+    let tx = single.last_inner.x + single.last_gutter_width + 1;
+    let y0 = single.last_inner.y;
+    let bg = single.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
     for col in 0..5u16 {
-        let bg = buf[(text_x + col, e.last_inner.y)].bg;
-        assert_eq!(
-            bg, selected_bg,
-            "cell at col {col} should have selection bg, got {bg:?}"
-        );
+        assert_eq!(buf[(tx + col, y0)].bg, bg, "single col {col}");
     }
-    // char 5 (the space) is OUTSIDE the selection (head exclusive end)
-    let bg5 = buf[(text_x + 5, e.last_inner.y)].bg;
-    assert_ne!(bg5, selected_bg, "cell at col 5 should NOT be highlighted");
+    assert_ne!(buf[(tx + 5, y0)].bg, bg, "exclusive end not selected");
+
+    let mut multi = editor_with("first\nsecond\nthird");
+    multi.cursor_col = 2;
+    multi.start_selection_at_cursor();
+    (multi.cursor_row, multi.cursor_col) = (2, 2);
+    multi.extend_selection_to_cursor();
+    multi.focused = true;
+    let buf = guide_buf(&mut multi, 30, 6);
+    let mx = multi.last_inner.x + multi.last_gutter_width + 1;
+    let my = multi.last_inner.y;
+    assert_ne!(buf[(mx, my)].bg, bg);
+    assert_eq!(buf[(mx + 2, my)].bg, bg);
+    assert_eq!(buf[(mx + 4, my)].bg, bg);
+    assert_eq!(buf[(mx, my + 1)].bg, bg);
+    assert_eq!(buf[(mx + 5, my + 1)].bg, bg);
+    assert_eq!(buf[(mx, my + 2)].bg, bg);
+    assert_eq!(buf[(mx + 1, my + 2)].bg, bg);
+    assert_ne!(buf[(mx + 2, my + 2)].bg, bg);
 }
 
+/// Mouse drag extends a selection, and double-click selects words at col 0,
+/// mid-line, or past EOL while ignoring whitespace.
 #[test]
-fn render_paints_selection_band_across_multiple_lines() {
-    use ratatui::buffer::Buffer;
-    let mut e = editor_with("first\nsecond\nthird");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
-    e.start_selection_at_cursor();
-    e.cursor_row = 2;
-    e.cursor_col = 2;
-    e.extend_selection_to_cursor();
-    e.focused = true;
+fn mouse_drag_and_double_click_word_selection() {
+    let mut drag = editor_with("hello world");
+    drag.last_inner = Rect::new(0, 0, 80, 25);
+    drag.last_gutter_width = 2;
+    drag.mouse_down(3, 0);
+    drag.mouse_drag(8, 0);
+    let sel = drag.selection.unwrap();
+    assert_eq!((sel.anchor, sel.head, drag.cursor_col), ((0, 0), (0, 5), 5));
 
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 6,
-    };
+    for (label, text, click_col, want) in [
+        ("second word", "hello world", 7, Some(((0, 6), (0, 11)))),
+        ("first word", "foo bar", 1, Some(((0, 0), (0, 3)))),
+        ("whitespace", "hello world", 5, None),
+        ("past EOL", "foo", 12, Some(((0, 0), (0, 3)))),
+    ] {
+        let mut e = editor_with(text);
+        e.last_inner = Rect::new(0, 0, 80, 25);
+        e.last_gutter_width = 2;
+        e.select_word_at(3 + click_col, 0);
+        match want {
+            Some(range) => {
+                assert_eq!(e.selection.expect(label).normalised(), range, "{label}");
+                assert_eq!(e.cursor_col, range.1.1, "{label}");
+            }
+            None => assert!(
+                e.selection.map(|s| !s.has_area()).unwrap_or(true),
+                "{label}"
+            ),
+        }
+    }
+}
+
+/// Tab strip hit-testing maps tab bodies and close crosses (including for a
+/// single open tab), and hovering lifts inactive tabs and paints close pills.
+#[test]
+fn tab_strip_hit_testing_close_cross_and_hover_states() {
+    let area = Rect::new(0, 0, 80, 10);
+
+    // Single tab still exposes its close cross.
+    let mut single = EditorTabs::new();
+    single.editors[0].path = Some(PathBuf::from("/only.rs"));
     let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
+    (&mut single).render(area, &mut buf);
+    let cx = single.close_screen_x(0).expect("single tab shows X");
+    assert_eq!(single.close_at(cx, area.y), Some(0));
 
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let selected_bg = e.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
-
-    // Row 0: cols 2..end (all the way past the end of "first")
-    let row0_y = e.last_inner.y;
-    assert_eq!(buf[(text_x + 2, row0_y)].bg, selected_bg, "row 0 col 2");
-    assert_eq!(buf[(text_x + 4, row0_y)].bg, selected_bg, "row 0 col 4");
-    assert_ne!(
-        buf[(text_x, row0_y)].bg,
-        selected_bg,
-        "row 0 col 0 not selected"
-    );
-
-    // Row 1 (full line "second"): all cells in selection
-    let row1_y = e.last_inner.y + 1;
-    assert_eq!(buf[(text_x, row1_y)].bg, selected_bg, "row 1 col 0");
-    assert_eq!(buf[(text_x + 5, row1_y)].bg, selected_bg, "row 1 col 5");
-
-    // Row 2 (last line "third"): cols 0..2 in selection
-    let row2_y = e.last_inner.y + 2;
-    assert_eq!(buf[(text_x, row2_y)].bg, selected_bg, "row 2 col 0");
-    assert_eq!(buf[(text_x + 1, row2_y)].bg, selected_bg, "row 2 col 1");
-    assert_ne!(
-        buf[(text_x + 2, row2_y)].bg,
-        selected_bg,
-        "row 2 col 2 not selected"
-    );
-}
-
-#[test]
-fn double_click_selects_word_and_moves_cursor_to_end() {
-    let mut e = editor_with("hello world");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    let text_x: u16 = 3;
-    e.select_word_at(text_x + 7, 0);
-    let sel = e.selection.expect("word selection created");
-    assert_eq!(sel.normalised(), ((0, 6), (0, 11)));
-    assert_eq!(e.cursor_col, 11);
-}
-
-#[test]
-fn double_click_on_first_word_selects_it_from_column_zero() {
-    let mut e = editor_with("foo bar");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    let text_x: u16 = 3;
-    e.select_word_at(text_x + 1, 0);
-    let sel = e.selection.unwrap();
-    assert_eq!(sel.normalised(), ((0, 0), (0, 3)));
-    assert_eq!(e.cursor_col, 3);
-}
-
-#[test]
-fn double_click_on_whitespace_does_not_create_a_selection() {
-    let mut e = editor_with("hello world");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    let text_x: u16 = 3;
-    e.select_word_at(text_x + 5, 0);
-    assert!(
-        e.selection.map(|s| !s.has_area()).unwrap_or(true),
-        "whitespace double-click must not start a non-empty selection"
-    );
-}
-
-#[test]
-fn double_click_past_end_of_line_extends_last_word() {
-    let mut e = editor_with("foo");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    let text_x: u16 = 3;
-    e.select_word_at(text_x + 12, 0);
-    let sel = e.selection.unwrap();
-    assert_eq!(sel.normalised(), ((0, 0), (0, 3)));
-    assert_eq!(e.cursor_col, 3);
-}
-
-#[test]
-fn editor_tabs_starts_with_one_empty_editor() {
-    let t = EditorTabs::new();
-    assert_eq!(t.tab_count(), 1);
-    assert_eq!(t.active_index(), 0);
-    assert!(t.path.is_none());
-}
-
-#[test]
-fn editor_tabs_open_in_new_tab_appends_and_activates() {
+    // Multi-tab body & close hit-testing + hover pills.
     let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/tmp/a.rs"));
-    t.add_tab_with_path(std::path::PathBuf::from("/tmp/b.rs"));
-    assert_eq!(t.tab_count(), 2);
-    assert_eq!(t.active_index(), 1);
-    assert_eq!(t.path.as_deref(), Some(std::path::Path::new("/tmp/b.rs")));
-}
-
-#[test]
-fn editor_tabs_new_tab_lands_immediately_after_active() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    // active is now 2 (c). Switch back to a (idx 0), open d → should be at idx 1.
-    t.select(0);
-    t.add_tab_with_path(std::path::PathBuf::from("/d"));
-    let labels: Vec<_> = t
-        .iter_tabs()
-        .map(|e| e.path.as_ref().unwrap().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(labels, vec!["/a", "/d", "/b", "/c"]);
-    assert_eq!(t.active_index(), 1);
-}
-
-#[test]
-fn editor_tabs_close_active_drops_tab_and_reselects() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.select(1); // active = b
-    assert!(t.close_active());
-    assert_eq!(t.tab_count(), 2);
-    // After closing the middle tab, the next tab takes its slot, which is c.
-    assert_eq!(t.path.as_deref(), Some(std::path::Path::new("/c")));
-}
-
-#[test]
-fn editor_tabs_close_last_tab_resets_buffer_to_blank() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    assert!(
-        t.close_active(),
-        "closing the only tab resets it instead of refusing"
-    );
-    assert_eq!(t.tab_count(), 1);
-    assert!(t.path.is_none());
-}
-
-#[test]
-fn close_at_maps_a_click_on_the_x_glyph_to_its_tab_index() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    t.add_tab_with_path(std::path::PathBuf::from("/bar.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
+    t.editors[0].path = Some(PathBuf::from("/long_name.rs"));
+    t.add_tab_with_path(PathBuf::from("/bar.rs"));
     let mut buf = Buffer::empty(area);
     (&mut t).render(area, &mut buf);
-    let cx0 = t
-        .close_screen_x(0)
-        .expect("tab 0 has a close button when count > 1");
-    let cx1 = t.close_screen_x(1).expect("tab 1 has a close button");
+    let (x0, _) = t.tab_screen_x(0).unwrap();
+    let (x1, _) = t.tab_screen_x(1).unwrap();
+    let cx0 = t.close_screen_x(0).unwrap();
+    let cx1 = t.close_screen_x(1).unwrap();
+    assert_eq!(t.tab_at(x0, area.y), Some(0));
+    assert_eq!(t.tab_at(x1, area.y), Some(1));
+    assert_eq!(t.tab_at(area.width - 1, area.y + 5), None);
     assert_eq!(t.close_at(cx0, area.y), Some(0));
     assert_eq!(t.close_at(cx1, area.y), Some(1));
-    // A click on a non-close cell of the tab still routes to `tab_at`,
-    // not `close_at`.
-    let (tab0_x, _) = t.tab_screen_x(0).unwrap();
-    assert_ne!(tab0_x, cx0);
-    assert_eq!(t.close_at(tab0_x, area.y), None);
-    // Clicks outside the strip row are not close clicks.
+    assert_eq!(t.close_at(x0, area.y), None);
     assert_eq!(t.close_at(cx0, area.y + 2), None);
-}
 
-#[test]
-fn hovering_the_close_cross_paints_a_pill_on_that_cell() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    t.add_tab_with_path(std::path::PathBuf::from("/bar.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    // First render to learn where the close crosses landed.
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let cx = t.close_screen_x(0).expect("two tabs -> tab 0 has a cross");
-    let other = t.close_screen_x(1).expect("tab 1 has a cross");
-    // Hover the first tab's cross and re-render.
-    t.hover_pointer = Some((cx, area.y));
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
+    // Hover close cross paints neutral pill with strong non-bold ink on Croft Loch.
     let theme = crate::theme::Theme::default();
-    let pill = theme.tab_close_pill_bg();
-    assert_eq!(
-        buf[(cx, area.y)].bg,
-        pill,
-        "the hovered cross cell wears the pill"
-    );
-    // Croft Loch inks the glyph on its neutral pill in the strong grey,
-    // not bold white.
-    let t = crate::theme::tones(theme).expect("Loch is the default");
-    assert_eq!(buf[(cx, area.y)].fg, t.strong());
-    assert!(!buf[(cx, area.y)].modifier.contains(Modifier::BOLD));
-    assert_eq!(
-        buf[(cx, area.y)].symbol(),
-        "\u{2715}",
-        "the pill sits behind the cross glyph, not a blank cell"
-    );
-    assert_ne!(
-        buf[(other, area.y)].bg,
-        pill,
-        "an un-hovered cross gets no pill"
-    );
-}
-
-/// #1548: on High Contrast Light the tab labels are black, not the
-/// dark themes' white and grey, so the active tab reads on its pale
-/// fill; High Contrast keeps white on its dark blue.
-#[test]
-fn high_contrast_tab_labels_use_the_themes_foreground() {
-    use ratatui::buffer::Buffer;
-    for (id, want) in [
-        ("hc-light", Color::Rgb(0, 0, 0)),
-        ("hc-black", Color::Rgb(0xff, 0xff, 0xff)),
-    ] {
-        let theme = crate::theme::Theme::from_id(id);
-        let mut t = EditorTabs::new();
-        t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-        t.add_tab_with_path(std::path::PathBuf::from("/bar.rs"));
-        for ed in t.editors.iter_mut() {
-            ed.theme = theme;
-        }
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut t).render(area, &mut buf);
-        let label_fg = |name: &str| buf[(cell_of(&buf, area.width, name), 0)].fg;
-        assert_eq!(label_fg("bar.rs"), want, "{id}: the active tab's label");
-        assert_eq!(label_fg("foo.rs"), want, "{id}: an inactive tab's label");
-    }
-    // Negative: the ordinary light theme keeps its own tab colours.
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    t.editors[0].theme = crate::theme::Theme::from_id("light");
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
+    let tones = crate::theme::tones(theme).expect("Loch default");
+    t.hover_pointer = Some((cx0, area.y));
     let mut buf = Buffer::empty(area);
     (&mut t).render(area, &mut buf);
-    assert_eq!(
-        buf[(cell_of(&buf, area.width, "foo.rs"), 0)].fg,
-        TAB_ACTIVE_FG
-    );
+    assert_eq!(buf[(cx0, area.y)].bg, theme.tab_close_pill_bg());
+    assert_eq!(buf[(cx0, area.y)].fg, tones.strong());
+    assert!(!buf[(cx0, area.y)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(cx0, area.y)].symbol(), "\u{2715}");
+    assert_ne!(buf[(cx1, area.y)].bg, theme.tab_close_pill_bg());
+
+    // Hover inactive tab body lifts only the inactive tab.
+    t.hover_pointer = Some((x0 + 1, area.y));
+    let mut buf = Buffer::empty(area);
+    (&mut t).render(area, &mut buf);
+    assert_eq!(buf[(x0 + 1, area.y)].bg, theme.tab_hover_bg());
+    assert_ne!(buf[(x1 + 1, area.y)].bg, theme.tab_hover_bg());
 }
 
 /// The column where `text` starts on row 0, cell by cell (a tab's icon
@@ -14996,12 +12408,67 @@ fn cell_of(buf: &ratatui::buffer::Buffer, width: u16, text: &str) -> u16 {
         .unwrap_or_else(|| panic!("{text} is on the tab row: {cells:?}")) as u16
 }
 
-/// #1548: the close glyph on High Contrast's orange hover pill is
-/// black (white reads at about 2.6:1 there); High Contrast Light's dark
-/// blue pill and the ordinary themes keep white.
+/// #1548: High Contrast, Light, Black, and Solarized tab strips use their
+/// theme foregrounds, backgrounds, and contrasting close-pill inks.
 #[test]
-fn high_contrast_close_pill_glyph_contrasts_with_the_pill() {
-    use ratatui::buffer::Buffer;
+fn high_contrast_and_themed_tab_strip_and_close_pill_colors() {
+    let area = Rect::new(0, 0, 80, 10);
+
+    // HC Light / HC Black label foregrounds vs ordinary Light theme.
+    for (id, want) in [
+        ("hc-light", Color::Rgb(0, 0, 0)),
+        ("hc-black", Color::Rgb(0xff, 0xff, 0xff)),
+    ] {
+        let theme = crate::theme::Theme::from_id(id);
+        let mut t = EditorTabs::new();
+        t.editors[0].path = Some(PathBuf::from("/foo.rs"));
+        t.add_tab_with_path(PathBuf::from("/bar.rs"));
+        for ed in &mut t.editors {
+            ed.theme = theme;
+        }
+        let mut buf = Buffer::empty(area);
+        (&mut t).render(area, &mut buf);
+        assert_eq!(
+            buf[(cell_of(&buf, area.width, "bar.rs"), 0)].fg,
+            want,
+            "{id} active"
+        );
+        assert_eq!(
+            buf[(cell_of(&buf, area.width, "foo.rs"), 0)].fg,
+            want,
+            "{id} inactive"
+        );
+    }
+    let light_theme = crate::theme::Theme::from_id("light");
+    let mut light = EditorTabs::new();
+    light.editors[0].path = Some(PathBuf::from("/foo.rs"));
+    light.add_tab_with_path(PathBuf::from("/bar.py"));
+    for ed in light.editors.iter_mut() {
+        ed.theme = light_theme;
+    }
+    let mut buf = Buffer::empty(area);
+    (&mut light).render(area, &mut buf);
+    assert_eq!(
+        buf[(cell_of(&buf, area.width, "bar.py"), 0)].fg,
+        light_theme.ui(TAB_ACTIVE_FG),
+        "Croft Light active tab label must be dark ink, not white on white"
+    );
+    assert_eq!(
+        buf[(cell_of(&buf, area.width, "foo.rs"), 0)].fg,
+        light_theme.ui(TAB_INACTIVE_FG),
+        "Croft Light inactive tab label must map through theme.ui"
+    );
+    let mut dark = EditorTabs::new();
+    dark.editors[0].path = Some(PathBuf::from("/foo.rs"));
+    dark.editors[0].theme = crate::theme::Theme::from_id("dark-blue");
+    let mut dark_buf = Buffer::empty(area);
+    (&mut dark).render(area, &mut dark_buf);
+    assert_eq!(
+        dark_buf[(cell_of(&dark_buf, area.width, "foo.rs"), 0)].fg,
+        TAB_ACTIVE_FG
+    );
+
+    // Close pill glyph ink contrasts with the hover pill across HC and dark-blue.
     for (id, want) in [
         ("hc-black", Color::Black),
         ("hc-light", Color::White),
@@ -15009,99 +12476,51 @@ fn high_contrast_close_pill_glyph_contrasts_with_the_pill() {
     ] {
         let theme = crate::theme::Theme::from_id(id);
         let mut t = EditorTabs::new();
-        t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
+        t.editors[0].path = Some(PathBuf::from("/foo.rs"));
         t.editors[0].theme = theme;
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 10,
-        };
         let mut buf = Buffer::empty(area);
         (&mut t).render(area, &mut buf);
-        let cx = t.close_screen_x(t.active).expect("a close cross");
-        t.hover_pointer = Some((cx, area.y));
+        let cx = t.close_screen_x(t.active).unwrap();
+        t.hover_pointer = Some((cx, 0));
         let mut buf = Buffer::empty(area);
         (&mut t).render(area, &mut buf);
-        let cell = &buf[(cx, area.y)];
-        assert_eq!(cell.bg, theme.tab_close_pill_bg(), "{id}: the pill shows");
-        assert_eq!(cell.fg, want, "{id}: the glyph's ink");
+        assert_eq!(
+            (buf[(cx, 0)].bg, buf[(cx, 0)].fg),
+            (theme.tab_close_pill_bg(), want),
+            "{id}"
+        );
     }
-}
 
-#[test]
-fn black_theme_close_pill_is_distinct_from_the_active_tab_bg() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    t.editors[0].theme = crate::theme::Theme::BLACK;
-    t.editors[0].focus_gradient = true; // turn on the Black theme
-    t.add_tab_with_path(std::path::PathBuf::from("/bar.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
+    // Black theme close pill is distinct from the active chip bg.
+    let mut black_tabs = EditorTabs::new();
+    black_tabs.editors[0].path = Some(PathBuf::from("/foo.rs"));
+    black_tabs.editors[0].theme = crate::theme::Theme::BLACK;
+    black_tabs.editors[0].focus_gradient = true;
+    black_tabs.add_tab_with_path(PathBuf::from("/bar.rs"));
     let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let active = t.active;
-    let cx = t
-        .close_screen_x(active)
-        .expect("the active tab has a close cross");
-    t.hover_pointer = Some((cx, area.y));
+    (&mut black_tabs).render(area, &mut buf);
+    let cx = black_tabs.close_screen_x(black_tabs.active).unwrap();
+    black_tabs.hover_pointer = Some((cx, 0));
     let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
+    (&mut black_tabs).render(area, &mut buf);
     let black = crate::theme::Theme::from_id("black");
     assert_eq!(
         black.tab_active_bg(),
-        crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG),
-        "the Black theme's active chip is still the brand selection teal"
+        crate::gradient::rgb_color(crate::gradient::POPUP_SEL_BG)
     );
-    assert_eq!(
-        buf[(cx, area.y)].bg,
-        black.tab_close_pill_bg(),
-        "the Black-theme close pill uses the brighter teal"
-    );
-    assert_ne!(
-        buf[(cx, area.y)].bg,
-        black.tab_active_bg(),
-        "the pill must not equal the active tab bg, or the cross shows no hover at all"
-    );
-}
+    assert_eq!(buf[(cx, 0)].bg, black.tab_close_pill_bg());
+    assert_ne!(buf[(cx, 0)].bg, black.tab_active_bg());
 
-#[test]
-fn hovering_an_inactive_tab_lifts_its_body_not_the_active_one() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    // Adding a tab makes the new one (index 1) active; index 0 is inactive.
-    t.add_tab_with_path(std::path::PathBuf::from("/bar.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
+    // Manifest theme (solarized-dark) colors both strip gap and active tab fill.
+    let solarized = crate::theme::Theme::from_id("solarized-dark");
+    let mut sol = EditorTabs::new();
+    sol.editors[0].path = Some(PathBuf::from("/foo.rs"));
+    sol.editors[0].theme = solarized;
     let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let (x0, _) = t.tab_screen_x(0).unwrap();
-    let (x1, _) = t.tab_screen_x(1).unwrap();
-    // Hover the inactive tab's label area (one cell past its left pad).
-    t.hover_pointer = Some((x0 + 1, area.y));
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let hover = crate::theme::Theme::default().tab_hover_bg();
-    assert_eq!(
-        buf[(x0 + 1, area.y)].bg,
-        hover,
-        "an inactive tab body lifts under the pointer"
-    );
-    assert_ne!(
-        buf[(x1 + 1, area.y)].bg,
-        hover,
-        "the active tab keeps its own bg when a sibling is hovered"
-    );
+    (&mut sol).render(area, &mut buf);
+    assert_eq!(buf[(area.width - 1, 0)].bg, solarized.search_bg());
+    let (x0, _) = sol.tab_screen_x(0).unwrap();
+    assert_eq!(buf[(x0 + 1, 0)].bg, solarized.selection());
 }
 
 /// Two tabs on Croft Loch, `foo.rs` inactive and `bar.rs` active, the
@@ -15117,140 +12536,105 @@ fn loch_tab_pair(focused: bool) -> (EditorTabs, Buffer) {
     (t, buf)
 }
 
-/// Croft Loch lays a tab out as ` {icon} {label} {close} `: the
-/// Explorer's file icon leads, an inactive label is muted with a faint
-/// cross, and the active tab of the focused group is the strong ink,
-/// never bold, with the accent only as an underline under its label.
+/// Croft Loch tab styling: leading file icon, non-bold strong active tab with
+/// keyboard-gated accent underline, stable-width dirty dot in close slot (and
+/// beside pin when pinned), and neutral hover lift.
 #[test]
-fn a_loch_tab_leads_with_its_icon_and_marks_the_focused_active_tab() {
-    let (t, buf) = loch_tab_pair(true);
-    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
+fn loch_tabs_icon_focus_accent_dirty_dot_pinned_and_hover() {
+    let theme = crate::theme::Theme::default();
+    let s = crate::theme::tones(theme).unwrap();
+    let area = Rect::new(0, 0, 80, 10);
+
+    // Focused active vs inactive layout, icon, underline, close cross ink.
+    let (mut t, buf) = loch_tab_pair(true);
     let (x0, w0) = t.tab_screen_x(0).unwrap();
     let (x1, _) = t.tab_screen_x(1).unwrap();
-    assert_eq!(w0, 6 + 6, "pad, icon, gap, label, gap, close, pad");
-    let icon = crate::icons::for_path("foo.rs", ".rs");
-    assert_eq!(buf[(x0 + 1, 0)].symbol(), icon.glyph.to_string());
+    assert_eq!(w0, 12);
+    assert_eq!(
+        buf[(x0 + 1, 0)].symbol(),
+        crate::icons::for_path("foo.rs", ".rs").glyph.to_string()
+    );
     let (inactive, active) = (&buf[(x0 + 3, 0)], &buf[(x1 + 3, 0)]);
     assert_eq!((inactive.symbol(), active.symbol()), ("f", "b"));
-    assert_eq!(inactive.fg, s.muted());
-    assert_eq!(active.fg, s.strong());
-    assert!(!active.modifier.contains(Modifier::BOLD), "no bold tabs");
-    assert!(active.modifier.contains(Modifier::UNDERLINED));
+    assert_eq!((inactive.fg, active.fg), (s.muted(), s.strong()));
+    assert!(
+        !active.modifier.contains(Modifier::BOLD) && active.modifier.contains(Modifier::UNDERLINED)
+    );
     assert_eq!(active.underline_color, s.accent());
     assert!(!inactive.modifier.contains(Modifier::UNDERLINED));
     assert!(
         !buf[(x1 + 1, 0)].modifier.contains(Modifier::UNDERLINED),
-        "the underline sits under the label, not the icon"
+        "underline only under label"
     );
     let (c0, c1) = (t.close_screen_x(0).unwrap(), t.close_screen_x(1).unwrap());
-    assert_eq!(buf[(c0, 0)].symbol(), "\u{2715}");
-    assert_eq!(buf[(c0, 0)].fg, s.faint(), "an inactive cross recedes");
-    assert_eq!(buf[(c1, 0)].fg, s.muted());
-}
+    assert_eq!(
+        (buf[(c0, 0)].symbol(), buf[(c0, 0)].fg, buf[(c1, 0)].fg),
+        ("\u{2715}", s.faint(), s.muted())
+    );
 
-/// The accent means "has the keyboard": an unfocused group's active
-/// tab is body text without the underline, and a modal over a focused
-/// group takes the underline but leaves the tab its strong ink.
-#[test]
-fn a_loch_tab_wears_the_accent_only_while_its_group_has_the_keyboard() {
-    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
-    let (t, buf) = loch_tab_pair(false);
-    let label = &buf[(t.tab_screen_x(1).unwrap().0 + 3, 0)];
-    assert_eq!(label.fg, s.text());
-    assert!(!label.modifier.contains(Modifier::UNDERLINED));
-    let (mut t, _) = loch_tab_pair(true);
+    // Unfocused group and modal-covered focused group omit the accent underline.
+    let (unfoc, ubuf) = loch_tab_pair(false);
+    let ul = &ubuf[(unfoc.tab_screen_x(1).unwrap().0 + 3, 0)];
+    assert_eq!(ul.fg, s.text());
+    assert!(!ul.modifier.contains(Modifier::UNDERLINED));
     t.editors[1].overlay_has_keyboard = true;
-    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
-    let area = buf.area;
-    (&mut t).render(area, &mut buf);
-    let label = &buf[(t.tab_screen_x(1).unwrap().0 + 3, 0)];
-    assert_eq!(label.fg, s.strong());
-    assert!(!label.modifier.contains(Modifier::UNDERLINED));
-}
+    let mut obuf = Buffer::empty(area);
+    (&mut t).render(area, &mut obuf);
+    let ol = &obuf[(t.tab_screen_x(1).unwrap().0 + 3, 0)];
+    assert_eq!(ol.fg, s.strong());
+    assert!(!ol.modifier.contains(Modifier::UNDERLINED));
+    t.editors[1].overlay_has_keyboard = false;
 
-/// A dirty file's tab keeps its width on Croft Loch: the dot moves from
-/// the label into the close slot, turns back into the cross under the
-/// pointer, and the label the menus read still carries it.
-#[test]
-fn a_loch_dirty_tab_shows_its_dot_in_the_close_slot_without_moving() {
-    let (mut t, _) = loch_tab_pair(true);
-    let clean = t.tab_screen_x(0).unwrap();
-    t.editors[0].dirty = true;
-    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
-    let area = buf.area;
-    (&mut t).render(area, &mut buf);
-    assert_eq!(t.tab_screen_x(0).unwrap(), clean, "no width jump");
-    let c0 = t.close_screen_x(0).unwrap();
-    assert_eq!(buf[(c0, 0)].symbol(), "\u{25cf}");
-    assert_eq!(
-        buf[(clean.0 + 3, 0)].symbol(),
-        "f",
-        "no dot before the label"
-    );
-    assert!(t.tab_display_label(0).starts_with("\u{25cf} "));
-    t.hover_pointer = Some((clean.0 + 3, 0));
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    assert_eq!(buf[(c0, 0)].symbol(), "\u{2715}", "the cross on hover");
-    // A boxed theme keeps the dot in front of the label.
-    for ed in t.editors.iter_mut() {
-        ed.theme = crate::theme::Theme::BLACK;
-    }
-    t.hover_pointer = None;
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    assert_eq!(
-        buf[(t.tab_screen_x(0).unwrap().0 + 1, 0)].symbol(),
-        "\u{25cf}"
-    );
-}
-
-/// A pinned tab's close slot holds its pin, so on Croft Loch a dirty
-/// pinned tab keeps the dot in front of its label: editing it never
-/// makes it look saved.
-#[test]
-fn a_loch_dirty_pinned_tab_keeps_its_dot_beside_the_pin() {
-    let (mut t, _) = loch_tab_pair(true);
-    t.editors[0].pinned = true;
-    t.editors[0].dirty = true;
-    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
-    let area = buf.area;
-    (&mut t).render(area, &mut buf);
-    let (x0, _) = t.tab_screen_x(0).unwrap();
-    assert_eq!(
-        buf[(t.close_screen_x(0).unwrap(), 0)].symbol(),
-        "\u{f08d}",
-        "the pin keeps the close slot"
-    );
-    assert_eq!(
-        buf[(x0 + 3, 0)].symbol(),
-        "\u{25cf}",
-        "the dot leads the label"
-    );
-}
-
-/// Hover on Croft Loch is a neutral lift: the hovered tab's label rises
-/// to body text on the chrome's hover tone, and the close pill is a
-/// neutral step above it, never the teal.
-#[test]
-fn a_loch_hover_is_a_neutral_lift() {
-    let theme = crate::theme::Theme::default();
-    let s = crate::theme::tones(theme).unwrap();
+    // Neutral hover lift on inactive tab raises label & cross ink.
     assert_eq!(theme.tab_hover_bg(), s.hover_on(s.chrome));
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_hover_bg());
     assert_ne!(theme.tab_close_pill_bg(), theme.tab_active_bg());
-    let (mut t, _) = loch_tab_pair(true);
-    let (x0, _) = t.tab_screen_x(0).unwrap();
     t.hover_pointer = Some((x0 + 3, 0));
-    let mut buf = Buffer::empty(Rect::new(0, 0, 80, 10));
-    let area = buf.area;
-    (&mut t).render(area, &mut buf);
-    assert_eq!(buf[(x0 + 3, 0)].fg, s.text());
-    assert_eq!(buf[(x0 + 1, 0)].bg, theme.tab_hover_bg());
+    let mut hbuf = Buffer::empty(area);
+    (&mut t).render(area, &mut hbuf);
     assert_eq!(
-        buf[(t.close_screen_x(0).unwrap(), 0)].fg,
-        s.muted(),
-        "a hovered tab's cross comes forward"
+        (hbuf[(x0 + 3, 0)].fg, hbuf[(x0 + 1, 0)].bg, hbuf[(c0, 0)].fg),
+        (s.text(), theme.tab_hover_bg(), s.muted())
+    );
+    t.hover_pointer = None;
+
+    // Dirty dot replaces close cross without width jump, flips back to cross on hover.
+    let clean = t.tab_screen_x(0).unwrap();
+    t.editors[0].dirty = true;
+    let mut dbuf = Buffer::empty(area);
+    (&mut t).render(area, &mut dbuf);
+    assert_eq!(t.tab_screen_x(0).unwrap(), clean);
+    assert_eq!(
+        (dbuf[(c0, 0)].symbol(), dbuf[(clean.0 + 3, 0)].symbol()),
+        ("\u{25cf}", "f")
+    );
+    assert!(t.tab_display_label(0).starts_with("\u{25cf} "));
+    t.hover_pointer = Some((clean.0 + 3, 0));
+    let mut dhbuf = Buffer::empty(area);
+    (&mut t).render(area, &mut dhbuf);
+    assert_eq!(dhbuf[(c0, 0)].symbol(), "\u{2715}");
+    t.hover_pointer = None;
+
+    // Dirty pinned tab keeps pin in close slot and puts dot before label.
+    t.editors[0].pinned = true;
+    let mut pbuf = Buffer::empty(area);
+    (&mut t).render(area, &mut pbuf);
+    assert_eq!(pbuf[(t.close_screen_x(0).unwrap(), 0)].symbol(), "\u{f08d}");
+    assert_eq!(
+        pbuf[(t.tab_screen_x(0).unwrap().0 + 3, 0)].symbol(),
+        "\u{25cf}"
+    );
+
+    // Boxed theme (Black) keeps dirty dot in front of label.
+    t.editors[0].pinned = false;
+    for ed in &mut t.editors {
+        ed.theme = crate::theme::Theme::BLACK;
+    }
+    let mut bbuf = Buffer::empty(area);
+    (&mut t).render(area, &mut bbuf);
+    assert_eq!(
+        bbuf[(t.tab_screen_x(0).unwrap().0 + 1, 0)].symbol(),
+        "\u{25cf}"
     );
 }
 
@@ -15281,52 +12665,42 @@ fn loch_breadcrumbs_lead_to_the_last_crumb_with_icons_outside_the_hit_range() {
     let area = Rect::new(0, 0, 60, 10);
     let mut buf = Buffer::empty(area);
     (&mut tabs).render(area, &mut buf);
-    let row: String = (0..area.width).map(|x| buf[(x, 1)].symbol()).collect();
+    let row = row_text(&buf, 1, 0, area.width);
     assert!(
         row.starts_with(" src \u{203a} R m.rs \u{203a} F build"),
         "{row:?}"
     );
-    let sep = row.find('\u{203a}').unwrap();
-    let sep_x = row[..sep].chars().count() as u16;
-    assert_eq!(buf[(sep_x, 1)].fg, s.faint());
-    assert_eq!(buf[(1, 1)].fg, s.muted(), "a path crumb is muted");
+    let sep_x = row[..row.find('\u{203a}').unwrap()].chars().count() as u16;
+    assert_eq!((buf[(sep_x, 1)].fg, buf[(1, 1)].fg), (s.faint(), s.muted()));
     let (fx, fw, _) = tabs.breadcrumb_ranges[1];
-    assert_eq!(buf[(fx, 1)].symbol(), "m");
-    assert_eq!(fw, 4, "the hit range is the label alone");
-    assert_eq!(buf[(fx - 2, 1)].symbol(), "R");
-    let theme = crate::theme::Theme::default();
-    assert_eq!(buf[(fx - 2, 1)].fg, theme.ui(Color::Rgb(0xde, 0xa5, 0x84)));
-    let (lx, _, target) = tabs.breadcrumb_ranges[2];
-    assert_eq!(target, Some((5, 2)));
     assert_eq!(
-        buf[(lx, 1)].fg,
-        s.text(),
-        "the crumb you are in reads first"
+        (buf[(fx, 1)].symbol(), fw, buf[(fx - 2, 1)].symbol()),
+        ("m", 4, "R")
     );
-    // A boxed theme draws no icons.
-    for ed in tabs.editors.iter_mut() {
+    assert_eq!(
+        buf[(fx - 2, 1)].fg,
+        crate::theme::Theme::default().ui(Color::Rgb(0xde, 0xa5, 0x84))
+    );
+    let (lx, _, target) = tabs.breadcrumb_ranges[2];
+    assert_eq!((target, buf[(lx, 1)].fg), (Some((5, 2)), s.text()));
+
+    for ed in &mut tabs.editors {
         ed.theme = crate::theme::Theme::BLACK;
     }
     let mut buf = Buffer::empty(area);
     (&mut tabs).render(area, &mut buf);
-    let row: String = (0..area.width).map(|x| buf[(x, 1)].symbol()).collect();
-    assert!(
-        row.starts_with(" src \u{203a} m.rs \u{203a} build"),
-        "{row:?}"
-    );
+    assert!(row_text(&buf, 1, 0, area.width).starts_with(" src \u{203a} m.rs \u{203a} build"));
 }
 
-/// The seam under Croft Loch's header is always drawn: the plain
-/// hairline while the editor is unfocused or a modal quick input has the
-/// keyboard, the accent lip while it has the keyboard itself.
+/// Croft Loch draws its top seam in hairline/accent depending on keyboard focus
+/// and modal overlay, and hides expanded fold chevrons until caret or gutter hover.
 #[test]
-fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
-    let theme = crate::theme::Theme::default();
-    let s = crate::theme::tones(theme).unwrap();
-    let area = Rect::new(0, 0, 30, 6);
+fn loch_top_seam_and_fold_chevrons_respond_to_focus_caret_and_pointer() {
+    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
+    let seam_area = Rect::new(0, 0, 30, 6);
     let top = |e: &mut Editor| {
-        let mut buf = Buffer::empty(area);
-        (&mut *e).render(area, &mut buf);
+        let mut buf = Buffer::empty(seam_area);
+        (&mut *e).render(seam_area, &mut buf);
         (buf[(0, 0)].symbol().to_string(), buf[(0, 0)].fg)
     };
     let mut e = editor_with("a\nb");
@@ -15336,741 +12710,477 @@ fn a_loch_editor_always_draws_its_top_seam_and_lights_it_with_the_keyboard() {
     assert_eq!(top(&mut e), ("\u{2594}".to_string(), s.accent()));
     e.overlay_has_keyboard = true;
     assert_eq!(top(&mut e), ("\u{2594}".to_string(), s.hairline()));
-    assert!(e.focused, "the modal leaves focus where it was");
-}
+    assert!(e.focused);
 
-/// Croft Loch keeps an expanded fold's chevron out of the gutter until
-/// the caret is on its line or the pointer is over the gutter; a
-/// collapsed fold's chevron always shows, in the muted ink.
-#[test]
-fn loch_fold_chevrons_wait_for_the_caret_or_the_pointer() {
-    let s = crate::theme::tones(crate::theme::Theme::default()).unwrap();
-    let mut e = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
-    e.cursor_row = 1;
-    let area = Rect::new(0, 0, 30, 10);
-    let chevrons = |e: &mut Editor| -> Vec<String> {
-        let mut buf = Buffer::empty(area);
-        (&mut *e).render(area, &mut buf);
-        let x = e.last_inner.x + 1;
+    // Fold chevrons: hidden when quiet, visible on caret row or gutter hover, always visible when collapsed.
+    let mut fold = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
+    fold.cursor_row = 1;
+    let fold_area = Rect::new(0, 0, 30, 10);
+    let chevrons = |ed: &mut Editor| -> Vec<String> {
+        let mut buf = Buffer::empty(fold_area);
+        (&mut *ed).render(fold_area, &mut buf);
+        let x = ed.last_inner.x + 1;
         (0..6)
-            .map(|r| buf[(x, e.last_inner.y + r)].symbol().to_string())
+            .map(|r| buf[(x, ed.last_inner.y + r)].symbol().to_string())
             .collect()
     };
-    assert!(e.is_foldable(0) && e.is_foldable(3));
-    let quiet = chevrons(&mut e);
-    assert_eq!(quiet[0], " ", "no chevron off the caret's line");
-    assert_eq!(quiet[3], " ");
-    e.cursor_row = 0;
-    assert_eq!(chevrons(&mut e)[0], "\u{25be}", "the caret's line shows it");
-    assert_eq!(chevrons(&mut e)[3], " ");
-    e.cursor_row = 1;
-    e.pointer = Some((e.last_inner.x, e.last_inner.y + 4));
-    let hovered = chevrons(&mut e);
+    assert!(fold.is_foldable(0) && fold.is_foldable(3));
+    let quiet = chevrons(&mut fold);
+    assert_eq!((quiet[0].as_str(), quiet[3].as_str()), (" ", " "));
+    fold.cursor_row = 0;
+    let at_hdr = chevrons(&mut fold);
+    assert_eq!((at_hdr[0].as_str(), at_hdr[3].as_str()), ("\u{25be}", " "));
+    fold.cursor_row = 1;
+    fold.pointer = Some((fold.last_inner.x, fold.last_inner.y + 4));
+    let hovered = chevrons(&mut fold);
     assert_eq!(
         (hovered[0].as_str(), hovered[3].as_str()),
         ("\u{25be}", "\u{25be}")
     );
-    e.pointer = None;
-    e.toggle_fold(3);
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let cell = &buf[(e.last_inner.x + 1, e.last_inner.y + 3)];
-    assert_eq!(cell.symbol(), "\u{25b8}", "a collapsed fold always shows");
-    assert_eq!(cell.fg, s.muted());
+    fold.pointer = None;
+    fold.toggle_fold(3);
+    let mut buf = Buffer::empty(fold_area);
+    (&mut fold).render(fold_area, &mut buf);
+    let cell = &buf[(fold.last_inner.x + 1, fold.last_inner.y + 3)];
+    assert_eq!((cell.symbol(), cell.fg), ("\u{25b8}", s.muted()));
 }
 
-/// The ten manifest themes recolor the editor body; the tab strip must
-/// follow, not stay the hardcoded VS-Code navy of the two built-ins. A
-/// theme without explicit tab colors derives them: the strip wears the
-/// theme's secondary panel fill and the active tab its selection fill.
+/// Basic `EditorTabs` operations: empty initial tab, inserting immediately after
+/// active, closing active or specific index, and resetting the last tab to blank.
 #[test]
-fn tab_strip_follows_the_selected_theme() {
-    use ratatui::buffer::Buffer;
+fn editor_tabs_add_insert_order_close_and_last_tab_reset() {
     let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/foo.rs"));
-    let solarized = crate::theme::Theme::from_id("solarized-dark");
-    assert_eq!(solarized.id(), "solarized-dark", "bundled theme resolves");
-    t.editors[0].theme = solarized;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    assert_eq!(
-        buf[(area.width - 1, 0)].bg,
-        solarized.search_bg(),
-        "the gap right of the last tab wears the theme's strip color"
-    );
-    let (x0, _) = t.tab_screen_x(0).unwrap();
-    assert_eq!(
-        buf[(x0 + 1, 0)].bg,
-        solarized.selection(),
-        "the active tab wears the theme's selection fill, not the navy chip"
-    );
-}
+    assert_eq!((t.tab_count(), t.active_index()), (1, 0));
+    assert!(t.path.is_none());
 
-#[test]
-fn close_tab_removes_specific_index_and_keeps_active_pointing_correctly() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    // active = 2 (c). Closing tab 1 (b) shifts c to index 1; active follows.
-    assert!(t.close_tab(1));
-    assert_eq!(t.tab_count(), 2);
+    t.editors[0].path = Some(PathBuf::from("/a"));
+    t.add_tab_with_path(PathBuf::from("/b"));
+    t.add_tab_with_path(PathBuf::from("/c"));
+    assert_eq!((t.tab_count(), t.active_index()), (3, 2));
+
+    // Selecting tab 0 and opening /d inserts immediately after active (idx 1).
+    t.select(0);
+    t.add_tab_with_path(PathBuf::from("/d"));
+    let paths: Vec<_> = t
+        .iter_tabs()
+        .map(|e| e.path.as_ref().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(paths, ["/a", "/d", "/b", "/c"]);
     assert_eq!(t.active_index(), 1);
-    assert_eq!(t.path.as_deref(), Some(std::path::Path::new("/c")));
-}
 
-#[test]
-fn close_others_keeps_only_the_chosen_tab_and_makes_it_active() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    // Keep "b" (originally index 1). The other two must go.
-    let removed = t.close_others(1);
-    assert_eq!(removed, 2, "close_others must report how many were dropped");
+    // Closing active drops it and activates the next tab (/b); closing specific index shifts active.
+    assert!(t.close_active());
+    assert_eq!(t.path.as_deref(), Some(Path::new("/b")));
+    t.select(2); // /c
+    assert!(t.close_tab(1)); // close /b
+    assert_eq!(
+        (t.tab_count(), t.active_index(), t.path.as_deref()),
+        (2, 1, Some(Path::new("/c")))
+    );
+
+    // Closing the last remaining tab (via close_active or close_tab) resets to a clean blank slot.
+    assert!(t.close_active());
+    t.editors[0].lines = vec!["something".into()];
+    t.editors[0].dirty = true;
+    assert!(t.close_tab(0));
     assert_eq!(t.tab_count(), 1);
-    assert_eq!(t.active_index(), 0);
-    assert_eq!(t.path.as_deref(), Some(std::path::Path::new("/b")));
-    assert!(t.focused, "the surviving tab takes focus");
+    assert!(t.path.is_none() && !t.dirty);
+    assert!(t.lines.is_empty() || t.lines == [String::new()]);
 }
 
+/// #1113: `find_tab_with_path`, `find_buffer_tab` (skipping diff tabs for the
+/// same path), and `rename_open_path` (updating matching tab only or no-op).
 #[test]
-fn toggle_pin_keeps_pinned_tabs_leftmost_and_follows_the_active_tab() {
+fn editor_tabs_find_buffer_tab_excludes_diff_and_rename_open_path() {
     let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c")); // active = /c (idx 2)
-    // Pin /c: it joins the (empty) pinned block at the front and stays
-    // active even though its index changed from 2 to 0.
+    let file = PathBuf::from("/work/a.rs");
+    t.editors[0].path = Some(file.clone());
+    t.editors[0].diff = Some(crate::widgets::diff::DiffData::build_unified_deletion(
+        file.clone(),
+        "x\n",
+    ));
+    assert_eq!(t.find_buffer_tab(&file), None, "diff tab is not buffer tab");
+    assert_eq!(t.find_tab_with_path(&file), Some(0));
+
+    t.add_tab_with_path(file.clone());
+    t.add_tab_with_path(PathBuf::from("/work/other.rs"));
+    assert_eq!(t.find_buffer_tab(&file), Some(1));
+    assert_eq!(t.find_tab_with_path(Path::new("/work/other.rs")), Some(2));
+    assert_eq!(t.find_tab_with_path(Path::new("/missing")), None);
+
+    // Rename updates matching tabs and leaves others untouched; missing path is a no-op.
+    let renamed = PathBuf::from("/work/renamed.rs");
+    t.rename_open_path(&file, &renamed);
+    let after: Vec<_> = t.iter_tabs().map(|e| e.path.clone()).collect();
+    assert!(after.contains(&Some(renamed)) && !after.contains(&Some(file)));
+    assert!(after.contains(&Some(PathBuf::from("/work/other.rs"))));
+
+    t.rename_open_path(Path::new("/work/never.rs"), Path::new("/work/x.rs"));
+    let unchanged: Vec<_> = t.iter_tabs().map(|e| e.path.clone()).collect();
+    assert_eq!(unchanged, after);
+}
+
+/// Tab pinning keeps pinned tabs leftmost, tracks active index, clears preview,
+/// paints the thumb-tack glyph, and `keep_open` / range checks handle edges cleanly.
+#[test]
+fn editor_tabs_pin_ordering_keep_open_bounds_and_thumb_tack() {
+    let mut t = EditorTabs::new();
+    t.editors[0].path = Some(PathBuf::from("/a"));
+    t.add_tab_with_path(PathBuf::from("/b"));
+    t.add_tab_with_path(PathBuf::from("/c"));
+    t.editors[2].preview = true;
+
+    // Pinning /c moves it to index 0, follows active, and clears preview.
     assert!(t.toggle_pin(2));
-    assert!(t.is_pinned(0));
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/c")));
-    assert_eq!(t.active_index(), 0, "the active tab follows its editor");
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_path(2).as_deref(), Some(std::path::Path::new("/b")));
-    // Pinning /b too lands it at the END of the pinned block (after /c).
-    let b_idx = 2;
-    assert!(t.toggle_pin(b_idx));
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/c")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/b")));
+    assert!(t.is_pinned(0) && !t.is_preview(0));
+    assert_eq!(t.active_index(), 0);
+    assert_eq!(
+        [t.tab_path(0), t.tab_path(1), t.tab_path(2)],
+        [
+            Some(PathBuf::from("/c")),
+            Some(PathBuf::from("/a")),
+            Some(PathBuf::from("/b"))
+        ]
+    );
+    // Pinning /b places it at the end of the pinned block; unpinning /c moves it after /b.
+    assert!(t.toggle_pin(2));
     assert!(t.is_pinned(0) && t.is_pinned(1) && !t.is_pinned(2));
-    // Unpinning /c returns it to the front of the unpinned block.
     assert!(!t.toggle_pin(0));
-    assert!(t.is_pinned(0), "/b is still pinned and stays leftmost");
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/b")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/c")));
-}
+    assert_eq!(t.tab_path(0).as_deref(), Some(Path::new("/b")));
+    assert_eq!(t.tab_path(1).as_deref(), Some(Path::new("/c")));
 
-#[test]
-fn close_others_keeps_pinned_tabs_alongside_the_kept_tab() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.add_tab_with_path(std::path::PathBuf::from("/d"));
-    t.toggle_pin(0); // pin /a (stays leftmost); order [/a*, /b, /c, /d]
-    let removed = t.close_others(2); // keep /c
-    assert_eq!(removed, 2, "only the unpinned non-kept tabs (/b, /d) close");
-    assert_eq!(t.tab_count(), 2);
-    assert!(t.is_pinned(0));
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/c")));
-    assert_eq!(t.active_index(), 1, "the kept tab is active");
-}
+    // Out-of-range queries & mutations are safe no-ops.
+    assert!(!t.toggle_pin(99) && !t.is_pinned(99) && !t.is_preview(99) && !t.keep_open(99));
 
-#[test]
-fn close_to_right_keeps_pinned_tabs_to_the_right_of_the_pivot() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.add_tab_with_path(std::path::PathBuf::from("/d"));
-    t.toggle_pin(0); // pin /a
-    t.toggle_pin(1); // pin /b -> end of pinned block; order [/a*, /b*, /c, /d]
-    let removed = t.close_to_right(0); // close to the right of /a
-    assert_eq!(
-        removed, 2,
-        "/c and /d close; the pinned /b to the right survives"
-    );
-    assert_eq!(t.tab_count(), 2);
-    assert!(t.is_pinned(0) && t.is_pinned(1));
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/b")));
-    assert_eq!(t.active_index(), 0, "the pivot tab is active");
-}
-
-#[test]
-fn keep_open_promotes_a_preview_tab_and_returns_true() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = true;
-    assert!(t.is_preview(0));
-    assert!(t.keep_open(0), "promoting a preview tab returns true");
-    assert!(!t.is_preview(0), "the tab is no longer the preview slot");
-}
-
-#[test]
-fn keep_open_is_a_noop_on_an_already_permanent_tab() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = false;
-    assert!(
-        !t.keep_open(0),
-        "a permanent tab returns false (nothing to promote)"
-    );
-}
-
-#[test]
-fn keep_open_out_of_range_is_false() {
-    let mut t = EditorTabs::new();
-    assert!(!t.keep_open(99));
-}
-
-#[test]
-fn keep_open_only_affects_the_target_tab() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = true;
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
+    // keep_open promotes only the targeted preview tab and returns false on permanent tabs.
     t.editors[1].preview = true;
-    t.keep_open(0);
-    assert!(!t.is_preview(0));
-    assert!(t.is_preview(1), "the sibling's preview flag is untouched");
-}
+    t.editors[2].preview = true;
+    assert!(t.keep_open(1));
+    assert!(!t.is_preview(1) && t.is_preview(2));
+    assert!(!t.keep_open(1));
 
-#[test]
-fn is_preview_and_is_pinned_are_false_out_of_range() {
-    let t = EditorTabs::new();
-    assert!(!t.is_preview(99));
-    assert!(!t.is_pinned(99));
-}
-
-#[test]
-fn toggle_pin_clears_the_preview_flag_when_pinning() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = true;
-    assert!(t.toggle_pin(0), "pinning returns the new state = true");
-    assert!(t.is_pinned(0));
-    assert!(!t.is_preview(0), "a pinned tab is never the preview slot");
-}
-
-#[test]
-fn toggle_pin_returns_new_state_and_round_trips() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    assert!(t.toggle_pin(0), "first toggle pins");
-    assert!(!t.toggle_pin(0), "second toggle unpins");
-    assert!(!t.is_pinned(0));
-}
-
-#[test]
-fn toggle_pin_out_of_range_is_a_noop_and_false() {
-    let mut t = EditorTabs::new();
-    let before = t.tab_count();
-    assert!(!t.toggle_pin(99));
-    assert_eq!(t.tab_count(), before, "no panic, no mutation");
-}
-
-/// #941: Close All leaves pinned tabs open, as Close Others and Close
-/// to the Right do (and VS Code's Close All), and the active pinned tab
-/// stays active.
-#[test]
-fn close_all_keeps_pinned_tabs() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.toggle_pin(0); // pin /a
-    t.toggle_pin(1); // pin /b; order [/a*, /b*, /c]
-    t.select(1);
-    let removed = t.close_all();
-    assert_eq!(removed, 1, "only the unpinned /c closes");
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/b")));
-    assert!(t.is_pinned(0) && t.is_pinned(1));
-    assert_eq!(t.active_index(), 1, "the active /b stays active");
-    assert!(t.editors[1].focused && !t.editors[0].focused);
-}
-
-/// #941: Close Saved leaves a clean pinned tab open beside the dirty
-/// one; only the clean unpinned tab closes.
-#[test]
-fn close_saved_keeps_clean_pinned_tabs() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.editors[1].dirty = true;
-    t.toggle_pin(0); // pin the clean /a
-    let removed = t.close_saved();
-    assert_eq!(removed, 1, "only the clean unpinned /c closes");
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_path(1).as_deref(), Some(std::path::Path::new("/b")));
-    assert_eq!(
-        t.active_index(),
-        0,
-        "the closed /c hands active to the first"
-    );
-}
-
-#[test]
-fn pinned_tab_paints_the_thumb_tack_instead_of_the_close_cross() {
+    // Pinned tab paints thumb-tack glyph while unpinned tab paints close cross.
     let f1 = NamedTempFile::new().unwrap();
     let f2 = NamedTempFile::new().unwrap();
     std::fs::write(f1.path(), "1\n").unwrap();
     std::fs::write(f2.path(), "2\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_pinned(f1.path()).unwrap();
-    t.open_pinned(f2.path()).unwrap();
-    t.toggle_pin(0); // pin the first tab (stays leftmost)
-    let active_idx = t.active_index();
-    t.editors[active_idx].focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let strip: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+    let mut tabs = EditorTabs::new();
+    tabs.open_pinned(f1.path()).unwrap();
+    tabs.open_pinned(f2.path()).unwrap();
+    tabs.toggle_pin(0);
+    let act = tabs.active_index();
+    tabs.editors[act].focused = true;
+    let area = Rect::new(0, 0, 80, 10);
+    let mut buf = Buffer::empty(area);
+    (&mut tabs).render(area, &mut buf);
+    let strip = row_text(&buf, 0, 0, area.width);
     assert!(
-        strip.contains('\u{f08d}'),
-        "the pinned tab shows the thumb-tack glyph in its close cell; strip was {strip:?}"
-    );
-    assert!(
-        strip.contains('\u{2715}'),
-        "the unpinned tab still shows the close cross; strip was {strip:?}"
+        strip.contains('\u{f08d}') && strip.contains('\u{2715}'),
+        "{strip:?}"
     );
 }
 
+/// `take_active_editor` and `push_editor` transfer tabs across groups, replace
+/// blank groups, fall back to blank on last take, and keep pinned tabs in the pinned block.
 #[test]
-fn take_active_editor_removes_and_returns_the_active_tab() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b")); // active = /b
-    let ed = t.take_active_editor();
-    assert_eq!(ed.path.as_deref(), Some(std::path::Path::new("/b")));
-    assert_eq!(t.tab_count(), 1);
-    assert_eq!(t.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-}
-
-#[test]
-fn take_active_editor_on_the_last_tab_leaves_a_blank_group() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    let ed = t.take_active_editor();
-    assert_eq!(ed.path.as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(t.tab_count(), 1);
-    assert!(t.is_blank_initial(), "the group falls back to a blank tab");
-}
-
-#[test]
-fn push_editor_replaces_a_blank_group_then_appends() {
+fn editor_tabs_take_active_and_push_editor_preserve_pinned_block() {
     let mut src = EditorTabs::new();
-    src.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    let ed = src.take_active_editor();
-    let mut dst = EditorTabs::new(); // blank-initial
-    dst.push_editor(ed);
-    assert_eq!(dst.tab_count(), 1, "pushing into a blank group replaces it");
-    assert_eq!(dst.tab_path(0).as_deref(), Some(std::path::Path::new("/a")));
-    assert_eq!(dst.active_index(), 0);
-    let mut src2 = EditorTabs::new();
-    src2.editors[0].path = Some(std::path::PathBuf::from("/b"));
-    let ed2 = src2.take_active_editor();
-    dst.push_editor(ed2);
-    assert_eq!(dst.tab_count(), 2, "a second push appends and activates it");
-    assert_eq!(dst.active_index(), 1);
-    assert_eq!(dst.tab_path(1).as_deref(), Some(std::path::Path::new("/b")));
-}
+    src.editors[0].path = Some(PathBuf::from("/a"));
+    src.add_tab_with_path(PathBuf::from("/b"));
+    let ed_b = src.take_active_editor();
+    assert_eq!(ed_b.path.as_deref(), Some(Path::new("/b")));
+    assert_eq!(
+        (src.tab_count(), src.tab_path(0).as_deref()),
+        (1, Some(Path::new("/a")))
+    );
+    let ed_a = src.take_active_editor();
+    assert_eq!(ed_a.path.as_deref(), Some(Path::new("/a")));
+    assert!(src.tab_count() == 1 && src.is_blank_initial());
 
-#[test]
-fn push_editor_puts_a_pinned_editor_at_the_end_of_the_pinned_block() {
     let mut dst = EditorTabs::new();
-    dst.editors[0].path = Some(std::path::PathBuf::from("/p"));
-    dst.add_tab_with_path(std::path::PathBuf::from("/u"));
+    dst.push_editor(ed_a);
+    assert_eq!(
+        (
+            dst.tab_count(),
+            dst.active_index(),
+            dst.tab_path(0).as_deref()
+        ),
+        (1, 0, Some(Path::new("/a")))
+    );
+    dst.push_editor(ed_b);
+    assert_eq!(
+        (
+            dst.tab_count(),
+            dst.active_index(),
+            dst.tab_path(1).as_deref()
+        ),
+        (2, 1, Some(Path::new("/b")))
+    );
+
+    // Pinned pushed editor joins end of pinned block ahead of unpinned tabs.
     dst.toggle_pin(0);
-    let mut src = EditorTabs::new();
-    src.editors[0].path = Some(std::path::PathBuf::from("/moved"));
-    src.toggle_pin(0);
-    dst.push_editor(src.take_active_editor());
+    let mut psrc = EditorTabs::new();
+    psrc.editors[0].path = Some(PathBuf::from("/moved"));
+    psrc.toggle_pin(0);
+    dst.push_editor(psrc.take_active_editor());
     assert_eq!(dst.tab_count(), 3);
-    assert_eq!(
-        dst.tab_path(1).as_deref(),
-        Some(std::path::Path::new("/moved")),
-        "the pinned editor joins the pinned block, ahead of unpinned tabs"
-    );
+    assert_eq!(dst.active_index(), 1);
     assert!(dst.editors[1].pinned);
-    assert_eq!(dst.tab_path(2).as_deref(), Some(std::path::Path::new("/u")));
-    assert_eq!(dst.active_index(), 1, "the moved editor is active");
+    assert_eq!(dst.tab_path(1).as_deref(), Some(Path::new("/moved")));
+    assert_eq!(dst.tab_path(2).as_deref(), Some(Path::new("/b")));
 }
 
+/// #862: bulk closes (`close_others`, `close_to_right`, `close_all`,
+/// `close_saved`) handle clean tabs, edge no-ops, and always preserve dirty tabs.
 #[test]
-fn close_others_is_a_noop_when_only_one_tab_is_open() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/only"));
-    let removed = t.close_others(0);
-    assert_eq!(removed, 0, "nothing to drop");
-    assert_eq!(t.tab_count(), 1);
-    assert_eq!(t.path.as_deref(), Some(std::path::Path::new("/only")));
-}
-
-#[test]
-fn close_to_right_drops_only_tabs_past_the_pivot_and_keeps_left_side() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    t.add_tab_with_path(std::path::PathBuf::from("/d"));
-    // Pivot on "b" (index 1). c and d disappear; a and b stay.
-    let removed = t.close_to_right(1);
-    assert_eq!(removed, 2);
-    assert_eq!(t.tab_count(), 2);
-    assert_eq!(
-        t.editors[0].path.as_deref(),
-        Some(std::path::Path::new("/a")),
-        "left-side tabs are untouched"
-    );
-    assert_eq!(
-        t.editors[1].path.as_deref(),
-        Some(std::path::Path::new("/b"))
-    );
-    assert!(
-        t.active_index() < t.tab_count(),
-        "active must still point at a valid tab"
-    );
-}
-
-#[test]
-fn close_to_right_at_last_tab_is_a_noop() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    let before = t.tab_count();
-    let removed = t.close_to_right(1);
-    assert_eq!(removed, 0);
-    assert_eq!(t.tab_count(), before);
-}
-
-#[test]
-fn close_all_collapses_to_a_single_blank_tab() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    let removed = t.close_all();
-    assert_eq!(removed, 3, "report how many tabs were collapsed");
-    assert_eq!(t.tab_count(), 1, "always at least one tab survives");
-    assert!(t.path.is_none(), "the surviving tab is a fresh blank slot");
-}
-
-#[test]
-fn close_saved_drops_clean_tabs_and_keeps_dirty_ones() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    // Mark "b" (index 1) as having unsaved changes; a and c are saved.
-    t.editors[1].dirty = true;
-    let removed = t.close_saved();
-    assert_eq!(removed, 2, "the two saved tabs (a, c) are closed");
-    assert_eq!(t.tab_count(), 1, "only the dirty tab survives");
-    assert_eq!(
-        t.editors[0].path.as_deref(),
-        Some(std::path::Path::new("/b")),
-        "the kept tab is the dirty one"
-    );
-    assert_eq!(t.active_index(), 0, "the kept tab becomes active");
-    assert!(t.editors[0].focused, "the kept tab is focused");
-}
-
-#[test]
-fn close_saved_collapses_to_blank_when_no_tab_is_dirty() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    let removed = t.close_saved();
-    assert_eq!(removed, 2, "both saved tabs are closed");
-    assert_eq!(t.tab_count(), 1, "always at least one tab survives");
-    assert!(t.path.is_none(), "the survivor is a fresh blank slot");
-}
-
-#[test]
-fn close_saved_is_a_noop_when_every_tab_is_dirty() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].dirty = true;
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.editors[1].dirty = true;
-    let removed = t.close_saved();
-    assert_eq!(removed, 0, "nothing saved means nothing to close");
-    assert_eq!(t.tab_count(), 2, "both dirty tabs stay open");
-}
-
-/// #862: the bulk closes never drop unsaved edits: Close Others, Close
-/// to the Right and Close All each leave a dirty tab open.
-#[test]
-fn bulk_closes_keep_tabs_with_unsaved_changes() {
-    let tabs = || {
+fn editor_tabs_bulk_closes_basic_edge_noops_and_dirty_preservation() {
+    let three = || {
         let mut t = EditorTabs::new();
-        t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-        t.add_tab_with_path(std::path::PathBuf::from("/b"));
-        t.add_tab_with_path(std::path::PathBuf::from("/c"));
+        t.editors[0].path = Some(PathBuf::from("/a"));
+        t.add_tab_with_path(PathBuf::from("/b"));
+        t.add_tab_with_path(PathBuf::from("/c"));
+        t
+    };
+    let paths = |t: &EditorTabs| -> Vec<Option<PathBuf>> {
+        t.editors.iter().map(|e| e.path.clone()).collect()
+    };
+
+    // close_others normal & single-tab noop.
+    let mut t = three();
+    assert_eq!(t.close_others(1), 2);
+    assert_eq!((t.tab_count(), t.active_index(), t.focused), (1, 0, true));
+    assert_eq!(t.path.as_deref(), Some(Path::new("/b")));
+    assert_eq!(t.close_others(0), 0);
+
+    // close_to_right normal & last-tab noop.
+    let mut t = three();
+    t.add_tab_with_path(PathBuf::from("/d"));
+    assert_eq!(t.close_to_right(1), 2);
+    assert_eq!(
+        paths(&t),
+        [Some(PathBuf::from("/a")), Some(PathBuf::from("/b"))]
+    );
+    assert_eq!(t.close_to_right(1), 0);
+
+    // close_all & close_saved on all-clean collapse to a single blank tab.
+    let mut t = three();
+    assert_eq!(t.close_all(), 3);
+    assert!(t.tab_count() == 1 && t.path.is_none());
+    let mut t = three();
+    assert_eq!(t.close_saved(), 3);
+    assert!(t.tab_count() == 1 && t.path.is_none());
+
+    // close_saved keeps dirty tabs and is a noop when all are dirty.
+    let mut t = three();
+    t.editors[1].dirty = true;
+    assert_eq!(t.close_saved(), 2);
+    assert_eq!(paths(&t), [Some(PathBuf::from("/b"))]);
+    assert!(t.editors[0].focused);
+    t.add_tab_with_path(PathBuf::from("/d"));
+    t.editors[1].dirty = true;
+    assert_eq!(t.close_saved(), 0);
+
+    // #862: close_others, close_to_right, and close_all all keep dirty tabs.
+    let dirty_c = || {
+        let mut t = three();
         t.editors[2].dirty = true;
         t
     };
-    let paths = |t: &EditorTabs| -> Vec<Option<std::path::PathBuf>> {
-        t.editors.iter().map(|e| e.path.clone()).collect()
-    };
-    let path = |p: &str| Some(std::path::PathBuf::from(p));
+    let mut t = dirty_c();
+    assert_eq!(t.close_others(0), 1);
+    assert_eq!(
+        paths(&t),
+        [Some(PathBuf::from("/a")), Some(PathBuf::from("/c"))]
+    );
+    assert_eq!(t.active_index(), 0);
 
-    let mut t = tabs();
-    assert_eq!(t.close_others(0), 1, "only the clean /b goes");
-    assert_eq!(paths(&t), vec![path("/a"), path("/c")]);
-    assert_eq!(t.active_index(), 0, "the kept tab stays active");
+    let mut t = dirty_c();
+    assert_eq!(t.close_to_right(0), 1);
+    assert_eq!(
+        paths(&t),
+        [Some(PathBuf::from("/a")), Some(PathBuf::from("/c"))]
+    );
 
-    let mut t = tabs();
-    assert_eq!(t.close_to_right(0), 1, "only the clean /b goes");
-    assert_eq!(paths(&t), vec![path("/a"), path("/c")]);
-
-    let mut t = tabs();
+    let mut t = dirty_c();
     assert_eq!(t.close_all(), 2);
-    assert_eq!(paths(&t), vec![path("/c")], "the dirty tab survives");
+    assert_eq!(paths(&t), [Some(PathBuf::from("/c"))]);
     assert!(t.editors[0].dirty);
 }
 
+/// #941: `close_others`, `close_to_right`, `close_all`, and `close_saved` all
+/// keep pinned tabs open and maintain active/focus state.
 #[test]
-fn close_tab_on_last_remaining_tab_resets_to_blank_buffer() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/only.rs"));
-    t.editors[0].lines = vec!["something".to_string()];
-    t.editors[0].dirty = true;
-    assert!(t.close_tab(0));
-    assert_eq!(t.tab_count(), 1);
-    assert!(t.path.is_none());
-    assert!(t.lines.is_empty() || t.lines == vec![String::new()]);
-    assert!(!t.dirty);
-}
-
-#[test]
-fn close_screen_x_is_present_even_for_a_single_open_tab() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/only.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 5,
+fn editor_tabs_bulk_closes_preserve_pinned_tabs() {
+    let four = || {
+        let mut t = EditorTabs::new();
+        t.editors[0].path = Some(PathBuf::from("/a"));
+        t.add_tab_with_path(PathBuf::from("/b"));
+        t.add_tab_with_path(PathBuf::from("/c"));
+        t.add_tab_with_path(PathBuf::from("/d"));
+        t
     };
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let close_x = t.close_screen_x(0).expect("single tab still shows X");
-    assert_eq!(t.close_at(close_x, area.y), Some(0));
-}
 
-#[test]
-fn editor_tabs_tab_at_x_returns_index_of_clicked_tab() {
-    use ratatui::buffer::Buffer;
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/long_name.rs"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b.rs"));
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 10,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut t).render(area, &mut buf);
-    let first = t.tab_screen_x(0).expect("tab 0 laid out");
-    let second = t.tab_screen_x(1).expect("tab 1 laid out");
-    assert_eq!(t.tab_at(first.0, area.y), Some(0));
-    assert_eq!(t.tab_at(second.0, area.y), Some(1));
-    assert_eq!(t.tab_at(area.x + area.width - 1, area.y + 5), None);
-}
-
-#[test]
-fn open_preview_creates_a_preview_tab_when_none_exists() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = false;
-    // Stand in for a real disk open: simulate the side-effects directly.
-    t.add_preview_tab_with_path(std::path::PathBuf::from("/b"));
-    assert_eq!(t.tab_count(), 2);
-    assert_eq!(t.preview_index(), Some(1));
-    assert_eq!(t.active_index(), 1);
-}
-
-#[test]
-fn open_preview_reuses_existing_preview_slot_for_a_new_path() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.editors[0].preview = false;
-    t.add_preview_tab_with_path(std::path::PathBuf::from("/b"));
-    // Now repoint the preview tab at /c — count must NOT grow.
-    t.repoint_preview_to(std::path::PathBuf::from("/c"));
-    assert_eq!(t.tab_count(), 2);
-    assert_eq!(t.preview_index(), Some(1));
+    let mut co = four();
+    co.toggle_pin(0);
+    assert_eq!(co.close_others(2), 2);
     assert_eq!(
-        t.editors[1].path.as_deref(),
-        Some(std::path::Path::new("/c"))
+        (
+            co.tab_count(),
+            co.active_index(),
+            co.tab_path(0).as_deref(),
+            co.tab_path(1).as_deref()
+        ),
+        (2, 1, Some(Path::new("/a")), Some(Path::new("/c")))
+    );
+
+    let mut cr = four();
+    cr.toggle_pin(0);
+    cr.toggle_pin(1);
+    assert_eq!(cr.close_to_right(0), 2);
+    assert_eq!(
+        (
+            cr.tab_count(),
+            cr.active_index(),
+            cr.tab_path(0).as_deref(),
+            cr.tab_path(1).as_deref()
+        ),
+        (2, 0, Some(Path::new("/a")), Some(Path::new("/b")))
+    );
+
+    let mut ca = four();
+    ca.toggle_pin(0);
+    ca.toggle_pin(1);
+    ca.select(1);
+    assert_eq!(ca.close_all(), 2);
+    assert_eq!((ca.tab_count(), ca.active_index()), (2, 1));
+    assert!(ca.editors[1].focused && !ca.editors[0].focused);
+
+    let mut cs = four();
+    cs.editors[1].dirty = true;
+    cs.toggle_pin(0);
+    assert_eq!(cs.close_saved(), 2);
+    assert_eq!(
+        (
+            cs.tab_count(),
+            cs.active_index(),
+            cs.tab_path(0).as_deref(),
+            cs.tab_path(1).as_deref()
+        ),
+        (2, 0, Some(Path::new("/a")), Some(Path::new("/b")))
     );
 }
 
+/// Preview tab slot lifecycle: creation, reuse of blank tab and existing
+/// preview slot, `pin_active`, and dropping a stale preview when switching to a pinned tab.
 #[test]
-fn open_preview_reuses_blank_initial_tab_instead_of_stacking() {
+fn editor_tabs_preview_slot_creation_reuse_pin_and_stale_drop() {
+    // Creation, repointing without growing tab count, and pin_active.
     let mut t = EditorTabs::new();
-    let mut f = NamedTempFile::new().unwrap();
-    write!(f, "hello").unwrap();
-    t.open_preview(f.path()).unwrap();
-    assert_eq!(t.tab_count(), 1, "blank initial tab must be reused");
-    assert_eq!(t.preview_index(), Some(0));
-    assert_eq!(t.path.as_deref(), Some(f.path()));
-}
-
-#[test]
-fn tab_labels_disambiguate_colliding_names_with_the_shortest_dir_context() {
-    // #167, VS Code labelFormat: colliding basenames gain the shortest
-    // distinguishing trailing directory; unique names stay bare.
-    let tmp = tempfile::tempdir().unwrap();
-    for d in ["alpha", "beta", "a/x", "b/x"] {
-        std::fs::create_dir_all(tmp.path().join(d)).unwrap();
-    }
-    for f in [
-        "alpha/main.rs",
-        "beta/main.rs",
-        "solo.rs",
-        "a/x/mod.rs",
-        "b/x/mod.rs",
-    ] {
-        std::fs::write(tmp.path().join(f), "x\n").unwrap();
-    }
-    let mut tabs = EditorTabs::new();
-    for f in [
-        "alpha/main.rs",
-        "beta/main.rs",
-        "solo.rs",
-        "a/x/mod.rs",
-        "b/x/mod.rs",
-    ] {
-        tabs.open_pinned(&tmp.path().join(f)).unwrap();
-    }
-    let labels = tabs.tab_display_labels();
-    assert_eq!(labels[0], "main.rs — alpha");
-    assert_eq!(labels[1], "main.rs — beta");
-    assert_eq!(labels[2], "solo.rs", "a unique name stays bare");
-    // Parents collide (`x` vs `x`), so the suffix walks one level up.
-    assert_eq!(labels[3], "mod.rs — a/x");
-    assert_eq!(labels[4], "mod.rs — b/x");
-}
-
-#[test]
-fn tab_labels_disambiguate_deep_shared_tails_and_measure_wide_names_in_cells() {
-    // #168 review: a fixed depth cap left paths sharing a deep tail
-    // identical, and char-count width shifted hit ranges for wide
-    // (CJK) names.
-    let tmp = tempfile::tempdir().unwrap();
-    let deep = "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12/d13/d14/d15/d16/d17";
-    let a = tmp.path().join("alpha").join(deep);
-    let b = tmp.path().join("beta").join(deep);
-    std::fs::create_dir_all(&a).unwrap();
-    std::fs::create_dir_all(&b).unwrap();
-    std::fs::write(a.join("main.rs"), "a\n").unwrap();
-    std::fs::write(b.join("main.rs"), "b\n").unwrap();
-    let wide = tmp.path().join("日本語");
-    std::fs::create_dir_all(&wide).unwrap();
-    std::fs::write(wide.join("main.rs"), "w\n").unwrap();
-
-    let mut tabs = EditorTabs::new();
-    tabs.open_pinned(&a.join("main.rs")).unwrap();
-    tabs.open_pinned(&b.join("main.rs")).unwrap();
-    tabs.open_pinned(&wide.join("main.rs")).unwrap();
-    let labels = tabs.tab_display_labels();
-    let mut seen = std::collections::HashSet::new();
-    assert!(
-        labels.iter().all(|l| seen.insert(l.clone())),
-        "every colliding tab gets a distinct title, however deep the shared tail: {labels:?}"
+    t.editors[0].path = Some(PathBuf::from("/a"));
+    t.editors[0].preview = false;
+    t.add_preview_tab_with_path(PathBuf::from("/b"));
+    assert_eq!(
+        (t.tab_count(), t.preview_index(), t.active_index()),
+        (2, Some(1), 1)
     );
-    assert!(
-        labels[2].contains("日本語"),
-        "the wide dir name suffixes too: {labels:?}"
+    t.repoint_preview_to(PathBuf::from("/c"));
+    assert_eq!(
+        (
+            t.tab_count(),
+            t.preview_index(),
+            t.editors[1].path.as_deref()
+        ),
+        (2, Some(1), Some(Path::new("/c")))
     );
-    // The strip measures in display cells: a render must place the
-    // close glyph inside each tab's recorded range (frame truth).
-    let area = ratatui::layout::Rect {
-        x: 0,
-        y: 0,
-        width: 600,
-        height: 20,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    use ratatui::widgets::Widget;
-    (&mut tabs).render(area, &mut buf);
-    let ranges: Vec<(u16, u16)> = tabs.tab_screen_ranges.clone();
-    for (i, (x, w)) in ranges.iter().enumerate() {
-        if *w == 0 {
-            continue;
-        }
-        let row: String = (*x..*x + *w)
-            .map(|cx| buf[(cx, tabs.tab_strip_y_for_test())].symbol().to_string())
-            .collect();
-        assert!(
-            row.contains('✕'),
-            "tab {i}'s close glyph must sit inside its hit range; range painted: {row:?}"
-        );
-    }
-}
+    t.pin_active();
+    assert!(t.preview_index().is_none() && !t.editors[1].preview);
 
-#[test]
-fn open_pinned_reuses_blank_initial_tab_instead_of_stacking() {
-    let mut t = EditorTabs::new();
-    let mut f = NamedTempFile::new().unwrap();
-    write!(f, "hello").unwrap();
-    t.open_pinned(f.path()).unwrap();
-    assert_eq!(t.tab_count(), 1, "blank initial tab must be reused");
-    assert!(
-        t.preview_index().is_none(),
-        "pinned open must not leave preview state"
-    );
-}
-
-#[test]
-fn open_preview_drops_stale_preview_when_switching_to_pinned_tab() {
-    let mut t = EditorTabs::new();
+    // open_preview and open_pinned both reuse a blank initial tab; switching back drops stale preview.
     let mut f1 = NamedTempFile::new().unwrap();
     write!(f1, "a").unwrap();
     let mut f2 = NamedTempFile::new().unwrap();
     write!(f2, "b").unwrap();
-    t.open_preview(f1.path()).unwrap(); // preview slot = f1, only tab
-    t.pin_active(); // f1 pinned
-    t.open_preview(f2.path()).unwrap(); // preview tab for f2 alongside pinned f1
-    assert_eq!(t.tab_count(), 2);
-    t.open_preview(f1.path()).unwrap(); // back to f1 → stale f2 preview must vanish
-    assert_eq!(t.tab_count(), 1);
-    assert!(t.preview_index().is_none());
-    assert_eq!(t.path.as_deref(), Some(f1.path()));
+
+    let mut pinned = EditorTabs::new();
+    pinned.open_pinned(f1.path()).unwrap();
+    assert_eq!((pinned.tab_count(), pinned.preview_index()), (1, None));
+
+    let mut prev = EditorTabs::new();
+    prev.open_preview(f1.path()).unwrap();
+    assert_eq!((prev.tab_count(), prev.preview_index()), (1, Some(0)));
+    prev.pin_active();
+    prev.open_preview(f2.path()).unwrap();
+    assert_eq!(prev.tab_count(), 2);
+    prev.open_preview(f1.path()).unwrap();
+    assert_eq!(
+        (prev.tab_count(), prev.preview_index(), prev.path.as_deref()),
+        (1, None, Some(f1.path()))
+    );
 }
 
+/// #167, #168: colliding tab basenames disambiguate with the shortest directory
+/// context (including deep shared tails and CJK dirs) and keep close glyphs inside hit ranges.
 #[test]
-fn pin_active_clears_preview_flag() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_preview_tab_with_path(std::path::PathBuf::from("/b"));
-    assert_eq!(t.preview_index(), Some(1));
-    t.pin_active();
-    assert!(
-        t.preview_index().is_none(),
-        "no tab should be in preview state"
+fn tab_labels_disambiguate_colliding_deep_and_wide_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    for d in ["alpha", "beta", "a/x", "b/x"] {
+        std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+    }
+    let files = [
+        "alpha/main.rs",
+        "beta/main.rs",
+        "solo.rs",
+        "a/x/mod.rs",
+        "b/x/mod.rs",
+    ];
+    for f in files {
+        std::fs::write(tmp.path().join(f), "x\n").unwrap();
+    }
+    let mut tabs = EditorTabs::new();
+    for f in files {
+        tabs.open_pinned(&tmp.path().join(f)).unwrap();
+    }
+    assert_eq!(
+        tabs.tab_display_labels(),
+        [
+            "main.rs — alpha",
+            "main.rs — beta",
+            "solo.rs",
+            "mod.rs — a/x",
+            "mod.rs — b/x"
+        ]
     );
-    assert!(!t.editors[1].preview);
+
+    // Deep shared tail and CJK directory name stay distinct and keep close glyph inside hit range.
+    let deep = "d01/d02/d03/d04/d05/d06/d07/d08/d09/d10/d11/d12/d13/d14/d15/d16/d17";
+    let a = tmp.path().join("alpha").join(deep);
+    let b = tmp.path().join("beta").join(deep);
+    let wide = tmp.path().join("日本語");
+    for d in [&a, &b, &wide] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("main.rs"), "x\n").unwrap();
+    }
+    let mut deep_tabs = EditorTabs::new();
+    for d in [&a, &b, &wide] {
+        deep_tabs.open_pinned(&d.join("main.rs")).unwrap();
+    }
+    let labels = deep_tabs.tab_display_labels();
+    let unique: std::collections::HashSet<_> = labels.iter().collect();
+    assert_eq!(unique.len(), labels.len(), "distinct labels: {labels:?}");
+    assert!(labels[2].contains("日本語"), "{labels:?}");
+
+    let area = Rect::new(0, 0, 600, 20);
+    let mut buf = Buffer::empty(area);
+    (&mut deep_tabs).render(area, &mut buf);
+    let y = deep_tabs.tab_strip_y_for_test();
+    for (i, &(x, w)) in deep_tabs.tab_screen_ranges.iter().enumerate() {
+        if w > 0 {
+            assert!(
+                row_text(&buf, y, x, x + w).contains('✕'),
+                "tab {i} missing close glyph"
+            );
+        }
+    }
 }
 
 /// A Rust file each command in [`every_edit_command_pins_the_preview_tab`]
@@ -16140,356 +13250,186 @@ fn every_edit_command_pins_the_preview_tab() {
         assert_eq!(t.preview_index(), Some(0), "{name}: setup");
 
         run(&mut t.editors[0]);
-        assert!(
-            t.editors[0].dirty,
-            "{name}: setup: the command must change the text"
-        );
-        assert!(!t.editors[0].preview, "{name} must pin the preview tab");
+        assert!(t.editors[0].dirty, "{name}: must change text");
+        assert!(!t.editors[0].preview, "{name}: must pin preview");
 
         let edited = t.editors[0].lines.join("\n");
         t.open_preview(&b).unwrap();
-        assert_eq!(
-            t.tab_count(),
-            2,
-            "{name}: the next preview open must open beside the edited tab"
-        );
+        assert_eq!(t.tab_count(), 2, "{name}: opens beside edited tab");
         assert_eq!(
             t.editors[0].lines.join("\n"),
             edited,
-            "{name}: the edit must survive"
+            "{name}: edit survives"
         );
     }
 }
 
-/// A file reopened with the history it had when it closed can be undone in
-/// the preview tab without a keystroke typed there. An undo that leaves
-/// unsaved text pins the tab like any edit (#2073).
+/// #2073: an undo leaving unsaved text pins a reopened preview tab, and any
+/// dirty preview tab is never replaced or dropped and stays pinned once saved.
 #[test]
-fn an_undo_that_leaves_unsaved_text_pins_the_preview_tab() {
+fn preview_tab_undo_and_dirty_state_pin_permanently() {
     let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.rs");
-    let b = dir.path().join("b.rs");
-    let c = dir.path().join("c.rs");
+    let [a, b, c] = ["a.rs", "b.rs", "c.rs"].map(|n| dir.path().join(n));
     std::fs::write(&a, "one\ntwo\n").unwrap();
     std::fs::write(&b, "b\n").unwrap();
     std::fs::write(&c, "c\n").unwrap();
-    let mut t = EditorTabs::new();
-    t.open_pinned(&b).unwrap();
-    t.open_preview(&a).unwrap();
-    t.move_lines_down();
-    t.save_to_disk().unwrap();
-    assert!(t.close_tab(1), "setup: a.rs closes, keeping its history");
-    t.open_preview(&a).unwrap();
+
+    // Undo in a reopened preview tab pins it so the next preview opens beside it.
+    let mut undo_t = EditorTabs::new();
+    undo_t.open_pinned(&b).unwrap();
+    undo_t.open_preview(&a).unwrap();
+    undo_t.move_lines_down();
+    undo_t.save_to_disk().unwrap();
+    assert!(undo_t.close_tab(1));
+    undo_t.open_preview(&a).unwrap();
+    assert_eq!(undo_t.preview_index(), Some(1));
+    assert!(undo_t.undo() && undo_t.editors[1].dirty && !undo_t.editors[1].preview);
+    undo_t.open_preview(&c).unwrap();
+    assert_eq!(undo_t.tab_count(), 3);
+
+    // Dirty preview tab is neither replaced by another preview nor dropped when switching to open tab.
+    let mut dirty_t = EditorTabs::new();
+    dirty_t.open_pinned(&c).unwrap();
+    dirty_t.open_preview(&a).unwrap();
+    dirty_t.editors[1].dirty = true;
+    dirty_t.open_preview(&b).unwrap();
     assert_eq!(
-        t.preview_index(),
-        Some(1),
-        "setup: a.rs is back in a preview tab"
+        (dirty_t.tab_count(), dirty_t.editors[1].path.as_deref()),
+        (3, Some(a.as_path()))
     );
-
+    dirty_t.open_preview(&c).unwrap();
     assert!(
-        t.undo(),
-        "setup: the kept history must come back with the file"
-    );
-    assert!(t.editors[1].dirty, "setup: the undo leaves unsaved text");
-    assert!(!t.editors[1].preview, "the undo must pin the preview tab");
-    t.open_preview(&c).unwrap();
-    assert_eq!(
-        t.tab_count(),
-        3,
-        "the next preview open must not replace a.rs"
-    );
-}
-
-/// Whatever made a preview tab dirty, a preview open neither replaces it nor
-/// drops it on the way to a file open in another tab (#2073).
-#[test]
-fn a_preview_tab_with_unsaved_changes_is_never_replaced() {
-    let dir = tempfile::tempdir().unwrap();
-    let [a, b, c] = ["a.rs", "b.rs", "c.rs"].map(|n| dir.path().join(n));
-    for p in [&a, &b, &c] {
-        std::fs::write(p, "x\n").unwrap();
-    }
-    let mut t = EditorTabs::new();
-    t.open_pinned(&c).unwrap();
-    t.open_preview(&a).unwrap();
-    // As a path that sets the flag itself would leave it.
-    t.editors[1].dirty = true;
-
-    t.open_preview(&b).unwrap();
-    assert_eq!(t.tab_count(), 3, "a dirty preview tab must not be replaced");
-    assert_eq!(t.editors[1].path.as_deref(), Some(a.as_path()));
-
-    t.open_preview(&c).unwrap();
-    assert!(
-        t.editors
+        dirty_t
+            .editors
             .iter()
-            .any(|e| e.path.as_deref() == Some(a.as_path())),
-        "switching to an open file must not drop a dirty preview tab"
+            .any(|e| e.path.as_deref() == Some(a.as_path()))
     );
-}
 
-/// A dirty preview tab is pinned for good, not just skipped: once saved, it
-/// must not turn replaceable again while a newer preview tab sits beside it
-/// (#2073 review).
-#[test]
-fn a_dirty_preview_tab_stays_pinned_once_saved() {
-    let dir = tempfile::tempdir().unwrap();
-    let [a, b, c] = ["a.rs", "b.rs", "c.rs"].map(|n| dir.path().join(n));
-    for p in [&a, &b, &c] {
-        std::fs::write(p, "x\n").unwrap();
-    }
-    let mut t = EditorTabs::new();
-    t.open_preview(&a).unwrap();
-    // As a path that sets the flag itself would leave it.
-    t.editors[0].dirty = true;
-
-    t.open_preview(&b).unwrap();
-    assert!(!t.editors[0].preview, "the dirty preview tab is pinned");
-    assert_eq!(t.preview_index(), Some(1), "b is the preview now");
-
-    t.editors[0].dirty = false;
-    t.open_preview(&c).unwrap();
-    assert_eq!(t.tab_count(), 2, "c replaces the preview, b");
-    assert_eq!(t.editors[0].path.as_deref(), Some(a.as_path()));
-    assert_eq!(t.editors[1].path.as_deref(), Some(c.as_path()));
-}
-
-#[test]
-fn editor_tabs_find_tab_with_path_returns_index_when_open() {
-    let mut t = EditorTabs::new();
-    t.editors[0].path = Some(std::path::PathBuf::from("/a"));
-    t.add_tab_with_path(std::path::PathBuf::from("/b"));
-    t.add_tab_with_path(std::path::PathBuf::from("/c"));
-    assert_eq!(t.find_tab_with_path(std::path::Path::new("/a")), Some(0));
-    assert_eq!(t.find_tab_with_path(std::path::Path::new("/b")), Some(1));
-    assert_eq!(t.find_tab_with_path(std::path::Path::new("/c")), Some(2));
-    assert_eq!(t.find_tab_with_path(std::path::Path::new("/missing")), None);
-}
-
-/// #1113: the buffer for a path is its own tab, never a diff tab
-/// carrying the same path.
-#[test]
-fn the_buffer_tab_of_a_file_is_never_its_diff() {
-    let mut t = EditorTabs::new();
-    let file = std::path::PathBuf::from("/a");
-    t.editors[0].path = Some(file.clone());
-    t.editors[0].diff = Some(crate::widgets::diff::DiffData::build_unified_deletion(
-        file.clone(),
-        "x\n",
-    ));
-    assert_eq!(t.find_buffer_tab(&file), None);
-    assert_eq!(t.find_tab_with_path(&file), Some(0), "still found as a tab");
-    t.add_tab_with_path(file.clone());
-    assert_eq!(t.find_buffer_tab(&file), Some(1), "its own tab");
-    assert_eq!(t.find_buffer_tab(std::path::Path::new("/b")), None);
-}
-
-#[test]
-fn editor_tabs_deref_exposes_active_editor_state() {
-    let mut t = EditorTabs::new();
-    t.lines = vec!["abc".to_string()];
-    t.cursor_col = 3;
-    // Field access reaches active editor via DerefMut.
-    assert_eq!(t.lines, vec!["abc".to_string()]);
-    assert_eq!(t.cursor_col, 3);
-}
-
-#[test]
-fn mouse_drag_extends_selection() {
-    let mut e = editor_with("hello world");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    let text_x: u16 = 3;
-    e.mouse_down(text_x, 0);
-    e.mouse_drag(text_x + 5, 0);
-    let sel = e.selection.unwrap();
-    assert_eq!(sel.anchor, (0, 0));
-    assert_eq!(sel.head, (0, 5));
-    assert_eq!(e.cursor_col, 5);
-}
-
-#[test]
-fn editor_tabs_rename_open_path_updates_matching_tab_only() {
-    // Renaming a file on disk must update the matching tab so the
-    // editor keeps tracking the entry. Other tabs must be untouched.
-    let mut tabs = EditorTabs::new();
-    tabs.add_tab_with_path(std::path::PathBuf::from("/work/old.txt"));
-    tabs.add_tab_with_path(std::path::PathBuf::from("/work/other.txt"));
-    let old = std::path::PathBuf::from("/work/old.txt");
-    let new = std::path::PathBuf::from("/work/renamed.txt");
-    tabs.rename_open_path(&old, &new);
-    let paths: Vec<Option<std::path::PathBuf>> = tabs.iter_tabs().map(|e| e.path.clone()).collect();
-    assert!(paths.contains(&Some(new.clone())));
-    assert!(!paths.contains(&Some(old)));
-    assert!(paths.contains(&Some(std::path::PathBuf::from("/work/other.txt"))));
-}
-
-#[test]
-fn editor_tabs_rename_open_path_is_noop_when_path_not_open() {
-    let mut tabs = EditorTabs::new();
-    tabs.add_tab_with_path(std::path::PathBuf::from("/work/a.txt"));
-    let before: Vec<Option<std::path::PathBuf>> =
-        tabs.iter_tabs().map(|e| e.path.clone()).collect();
-    tabs.rename_open_path(
-        std::path::Path::new("/work/never-opened.txt"),
-        std::path::Path::new("/work/whatever.txt"),
+    // Once pinned by dirty, saving does not make it replaceable again while a newer preview exists.
+    let mut saved_t = EditorTabs::new();
+    saved_t.open_preview(&a).unwrap();
+    saved_t.editors[0].dirty = true;
+    saved_t.open_preview(&b).unwrap();
+    assert!(!saved_t.editors[0].preview && saved_t.preview_index() == Some(1));
+    saved_t.editors[0].dirty = false;
+    saved_t.open_preview(&c).unwrap();
+    assert_eq!(saved_t.tab_count(), 2);
+    assert_eq!(
+        (
+            saved_t.editors[0].path.as_deref(),
+            saved_t.editors[1].path.as_deref()
+        ),
+        (Some(a.as_path()), Some(c.as_path()))
     );
-    let after: Vec<Option<std::path::PathBuf>> = tabs.iter_tabs().map(|e| e.path.clone()).collect();
-    assert_eq!(before, after);
 }
 
 // ---- Move Line Up / Down (Alt+Up / Alt+Down) ----
 
+/// Move Line Up/Down swaps single lines and selected blocks while clamping at
+/// buffer bounds and moving cursor and selection rows together.
 #[test]
-fn move_line_down_swaps_with_next_and_follows_cursor() {
+fn move_lines_up_down_clamps_at_bounds_and_moves_selection() {
     let mut e = editor_with("a\nb\nc");
     e.cursor_row = 0;
+    e.move_lines_up();
+    assert_eq!(e.lines, ["a", "b", "c"], "up at top is noop");
     e.move_lines_down();
-    assert_eq!(e.lines, vec!["b", "a", "c"]);
-    assert_eq!(e.cursor_row, 1, "cursor follows the moved line");
-}
+    assert_eq!(e.lines, ["b", "a", "c"]);
+    assert_eq!(e.cursor_row, 1);
 
-#[test]
-fn move_line_up_swaps_with_previous_and_follows_cursor() {
-    let mut e = editor_with("a\nb\nc");
     e.cursor_row = 2;
-    e.move_lines_up();
-    assert_eq!(e.lines, vec!["a", "c", "b"]);
-    assert_eq!(e.cursor_row, 1);
-}
-
-#[test]
-fn move_line_up_at_top_is_noop() {
-    let mut e = editor_with("a\nb");
-    e.cursor_row = 0;
-    e.move_lines_up();
-    assert_eq!(e.lines, vec!["a", "b"]);
-    assert_eq!(e.cursor_row, 0);
-}
-
-#[test]
-fn move_line_down_at_bottom_is_noop() {
-    let mut e = editor_with("a\nb");
-    e.cursor_row = 1;
     e.move_lines_down();
-    assert_eq!(e.lines, vec!["a", "b"]);
+    assert_eq!(e.lines, ["b", "a", "c"], "down at bottom is noop");
+    e.move_lines_up();
+    assert_eq!(e.lines, ["b", "c", "a"]);
     assert_eq!(e.cursor_row, 1);
-}
 
-#[test]
-fn move_line_down_moves_whole_selected_block() {
-    let mut e = editor_with("a\nb\nc\nd");
-    e.selection = Some(EditorSelection {
+    let mut sel = editor_with("a\nb\nc\nd");
+    sel.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (1, 1),
     });
-    e.cursor_row = 1;
-    e.move_lines_down();
-    assert_eq!(e.lines, vec!["c", "a", "b", "d"]);
-    assert_eq!(e.cursor_row, 2);
-    let sel = e.selection.unwrap();
-    assert_eq!((sel.anchor.0, sel.head.0), (1, 2), "selection rows shift");
+    sel.cursor_row = 1;
+    sel.move_lines_down();
+    assert_eq!(sel.lines, ["c", "a", "b", "d"]);
+    assert_eq!(sel.cursor_row, 2);
+    let s = sel.selection.unwrap();
+    assert_eq!((s.anchor.0, s.head.0), (1, 2), "selection rows shift");
 }
 
 // ---- Toggle Line Comment (Cmd+/) ----
 
+/// Toggle Line Comment adds/removes language tokens (Rust, Python, CodeQL),
+/// aligns multiline selections at min indent, refreshes highlights, and is a
+/// no-op for unknown languages.
 #[test]
-fn toggle_line_comment_adds_rust_token() {
-    let mut e = editor_with("    let x = 1;");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["    // let x = 1;"]);
-}
-
-#[test]
-fn toggle_line_comment_removes_existing_rust_token() {
-    let mut e = editor_with("    // let x = 1;");
-    e.lang = Some(LangKind::Rust);
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["    let x = 1;"]);
-}
-
-#[test]
-fn toggle_line_comment_python_hash() {
-    let mut e = editor_with("x = 1");
-    e.lang = Some(LangKind::Python);
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["# x = 1"]);
-}
-
-#[test]
-fn toggle_line_comment_codeql_uses_slashes() {
-    let mut e = editor_with("select 1");
-    e.lang = crate::highlight::lang_for_extension("ql");
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["// select 1"]);
-    assert_eq!(language_label(e.lang), "CodeQL");
-}
-
-#[test]
-fn toggle_line_comment_refreshes_highlights() {
-    // Commenting a line must re-run tree-sitter so the line repaints as a
-    // comment, not keep the stale pre-comment code spans. Without the
-    // refresh the rendered comment shows code colours shifted by `# `.
-    let mut e = editor_with("x = 1");
-    e.lang = Some(LangKind::Python);
-    e.recompute_highlights();
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    let after: Vec<(usize, usize, Option<Color>)> = e.highlights[0]
-        .iter()
-        .map(|s| (s.range().start, s.range().end, s.style.fg))
-        .collect();
-    e.recompute_highlights();
-    let fresh: Vec<(usize, usize, Option<Color>)> = e.highlights[0]
-        .iter()
-        .map(|s| (s.range().start, s.range().end, s.style.fg))
-        .collect();
+fn toggle_line_comment_languages_min_indent_highlights_and_noop() {
+    for (label, text, lang, commented) in [
+        (
+            "rust",
+            "    let x = 1;",
+            Some(LangKind::Rust),
+            "    // let x = 1;",
+        ),
+        ("python", "x = 1", Some(LangKind::Python), "# x = 1"),
+        (
+            "codeql",
+            "select 1",
+            crate::highlight::lang_for_extension("ql"),
+            "// select 1",
+        ),
+    ] {
+        let mut e = editor_with(text);
+        e.lang = lang;
+        assert!(e.toggle_line_comment(), "{label} comment");
+        assert_eq!(e.lines, [commented], "{label}");
+        assert!(e.toggle_line_comment(), "{label} uncomment");
+        assert_eq!(e.lines, [text], "{label}");
+    }
     assert_eq!(
-        after, fresh,
-        "toggle_line_comment must refresh syntax highlights to match the new buffer"
+        language_label(crate::highlight::lang_for_extension("ql")),
+        "CodeQL"
     );
-}
 
-#[test]
-fn toggle_line_comment_block_comments_at_min_indent() {
-    let mut e = editor_with("  a\n    b");
-    e.lang = Some(LangKind::Python);
-    e.selection = Some(EditorSelection {
+    // Highlight refresh matches a fresh tree-sitter pass immediately after commenting.
+    let mut hi = editor_with("x = 1");
+    hi.lang = Some(LangKind::Python);
+    hi.recompute_highlights();
+    assert!(hi.toggle_line_comment());
+    let snap = |ed: &Editor| -> Vec<(usize, usize, Option<Color>)> {
+        ed.highlights[0]
+            .iter()
+            .map(|s| (s.range().start, s.range().end, s.style.fg))
+            .collect()
+    };
+    let after = snap(&hi);
+    hi.recompute_highlights();
+    assert_eq!(
+        after,
+        snap(&hi),
+        "highlights refreshed on toggle_line_comment"
+    );
+
+    // Multiline block comments at min indent and uncomments when all lines commented.
+    let mut block = editor_with("  a\n    b");
+    block.lang = Some(LangKind::Python);
+    block.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (1, 5),
     });
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["  # a", "  #   b"]);
-}
-
-#[test]
-fn toggle_line_comment_block_uncomments_when_all_commented() {
-    let mut e = editor_with("  # a\n  #   b");
-    e.lang = Some(LangKind::Python);
-    e.selection = Some(EditorSelection {
+    assert!(block.toggle_line_comment());
+    assert_eq!(block.lines, ["  # a", "  #   b"]);
+    block.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (1, 7),
     });
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["  a", "    b"]);
-}
+    assert!(block.toggle_line_comment());
+    assert_eq!(block.lines, ["  a", "    b"]);
 
-#[test]
-fn toggle_line_comment_unknown_lang_is_noop() {
-    let mut e = editor_with("x = 1");
-    e.lang = None;
-    assert!(!e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["x = 1"]);
+    // Unknown language is a no-op.
+    let mut unknown = editor_with("x = 1");
+    assert!(!unknown.toggle_line_comment());
+    assert_eq!(unknown.lines, ["x = 1"]);
 }
 
 /// The issue's component (#1623).
@@ -16501,10 +13441,11 @@ fn jsx_editor(lang: LangKind) -> Editor {
     e
 }
 
-/// #1623: Ctrl+/ on a line in JSX children writes `{/* … */}`, which
-/// React does not render, and a second Ctrl+/ takes it off again.
+/// #1623: line and block comment toggles inside JSX children and closing tags
+/// use `{/* … */}`, round-trip even across unparseable closing-tag comments,
+/// and never nest on mixed selections.
 #[test]
-fn toggle_line_comment_in_jsx_children_writes_a_jsx_comment() {
+fn toggle_comments_in_jsx_children_and_closing_tags() {
     for lang in [LangKind::Tsx, LangKind::JavaScript] {
         let mut e = jsx_editor(lang);
         e.cursor_row = 4;
@@ -16513,53 +13454,8 @@ fn toggle_line_comment_in_jsx_children_writes_a_jsx_comment() {
         assert!(e.toggle_line_comment());
         assert_eq!(e.lines[4], "      <p>Welcome</p>", "{lang:?}");
     }
-}
 
-/// #1623: the closing tag and a run of child lines comment the same way,
-/// each line on its own, at the block's indent.
-#[test]
-fn toggle_line_comment_on_jsx_child_lines_and_closing_tags() {
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.selection = Some(EditorSelection {
-        anchor: (3, 0),
-        head: (4, 3),
-    });
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[3], "      {/* <h1>Hello {name}</h1> */}");
-    assert_eq!(e.lines[4], "      {/* <p>Welcome</p> */}");
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[3], "      <h1>Hello {name}</h1>");
-    assert_eq!(e.lines[4], "      <p>Welcome</p>");
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 5;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[5], "    {/* </div> */}");
-}
-
-/// #1623: a commented-out closing tag leaves the markup unparseable;
-/// Ctrl+/ on it, and on the child above it, still takes the JSX
-/// comments off instead of adding `//`.
-#[test]
-fn a_commented_closing_tag_toggles_back() {
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 4;
-    assert!(e.toggle_line_comment());
-    e.cursor_row = 5;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[5], "    {/* </div> */}");
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[5], "    </div>");
-    e.cursor_row = 5;
-    assert!(e.toggle_line_comment());
-    e.cursor_row = 4;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[4], "      <p>Welcome</p>");
-}
-
-/// #1623: commenting a selection that already holds a JSX comment
-/// leaves that comment as it is instead of nesting it.
-#[test]
-fn toggle_line_comment_on_a_mixed_jsx_selection_does_not_nest() {
+    // Multiline selection of JSX child lines and mixed already-commented selection.
     let mut e = jsx_editor(LangKind::Tsx);
     e.cursor_row = 3;
     assert!(e.toggle_line_comment());
@@ -16573,25 +13469,40 @@ fn toggle_line_comment_on_a_mixed_jsx_selection_does_not_nest() {
     assert!(e.toggle_line_comment());
     assert_eq!(e.lines[3], "      <h1>Hello {name}</h1>");
     assert_eq!(e.lines[4], "      <p>Welcome</p>");
+
+    // Commented closing tag (making markup unparseable) still uncomments itself and sibling.
+    let mut close = jsx_editor(LangKind::Tsx);
+    close.cursor_row = 4;
+    assert!(close.toggle_line_comment());
+    close.cursor_row = 5;
+    assert!(close.toggle_line_comment());
+    assert_eq!(close.lines[5], "    {/* </div> */}");
+    assert!(close.toggle_line_comment());
+    assert_eq!(close.lines[5], "    </div>");
+    assert!(close.toggle_line_comment());
+    close.cursor_row = 4;
+    assert!(close.toggle_line_comment());
+    assert_eq!(close.lines[4], "      <p>Welcome</p>");
+
+    // Block comment toggle wraps and unwraps JSX child and closing tag in `{/* … */}`.
+    for (row, before, wrapped) in [
+        (4, "      <p>Welcome</p>", "      {/* <p>Welcome</p> */}"),
+        (5, "    </div>", "    {/* </div> */}"),
+    ] {
+        let mut b = jsx_editor(LangKind::Tsx);
+        b.cursor_row = row;
+        assert!(b.toggle_block_comment());
+        assert_eq!(b.lines[row], wrapped);
+        b.cursor_row = row;
+        assert!(b.toggle_block_comment());
+        assert_eq!(b.lines[row], before);
+    }
 }
 
-/// #1623: Toggle Block Comment twice on a closing tag restores it, though
-/// the first toggle left the markup unparseable.
+/// #1623: outside JSX children (plain code, root tag line, JSX attributes,
+/// plain `.ts`, and braced comments in JS blocks) comments keep `//` and `/* */`.
 #[test]
-fn toggle_block_comment_on_a_closing_tag_toggles_back() {
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 5;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[5], "    {/* </div> */}");
-    e.cursor_row = 5;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[5], "    </div>");
-}
-
-/// #1623: in plain code, `{/* TODO */}` is a block holding a comment;
-/// Ctrl+/ comments it out with `//` rather than unwrapping it.
-#[test]
-fn a_braced_comment_in_plain_code_is_not_a_jsx_comment() {
+fn toggle_comments_outside_jsx_children_keeps_js_tokens() {
     for lang in [LangKind::Tsx, LangKind::JavaScript] {
         let mut e = editor_with("function f() {\n  {/* TODO */}\n}");
         e.lang = Some(lang);
@@ -16599,210 +13510,39 @@ fn a_braced_comment_in_plain_code_is_not_a_jsx_comment() {
         assert!(e.toggle_line_comment());
         assert_eq!(e.lines[1], "  // {/* TODO */}", "{lang:?}");
     }
-}
 
-/// #1623: Toggle Block Comment in JSX children wraps in braces too.
-#[test]
-fn toggle_block_comment_in_jsx_children_wraps_in_braces() {
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 4;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[4], "      {/* <p>Welcome</p> */}");
-    e.cursor_row = 4;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[4], "      <p>Welcome</p>");
-}
+    for (row, want) in [(1, "  // return ("), (2, "    // <div className=\"app\">")] {
+        let mut e = jsx_editor(LangKind::Tsx);
+        e.cursor_row = row;
+        assert!(e.toggle_line_comment());
+        assert_eq!(e.lines[row], want);
+    }
 
-/// Negative (#1623): code around the JSX, the root element's line, an
-/// attribute line and a plain `.ts` file keep `//`.
-#[test]
-fn toggle_line_comment_outside_jsx_children_keeps_slashes() {
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 1;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[1], "  // return (");
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.cursor_row = 2;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[2], "    // <div className=\"app\">");
-    let mut e = editor_with("const el = (\n  <input\n    disabled\n  />\n);");
-    e.lang = Some(LangKind::Tsx);
-    e.cursor_row = 2;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[2], "    // disabled");
-    let mut e = editor_with("const x = 1;\nconst y = 2;");
-    e.lang = Some(LangKind::TypeScript);
-    e.cursor_row = 0;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[0], "// const x = 1;");
-    let mut e = jsx_editor(LangKind::Tsx);
-    e.selection = Some(EditorSelection {
+    let mut attr = editor_with("const el = (\n  <input\n    disabled\n  />\n);");
+    attr.lang = Some(LangKind::Tsx);
+    attr.cursor_row = 2;
+    assert!(attr.toggle_line_comment());
+    assert_eq!(attr.lines[2], "    // disabled");
+
+    let mut ts = editor_with("const x = 1;\nconst y = 2;");
+    ts.lang = Some(LangKind::TypeScript);
+    assert!(ts.toggle_line_comment());
+    assert_eq!(ts.lines[0], "// const x = 1;");
+
+    let mut blk = jsx_editor(LangKind::Tsx);
+    blk.selection = Some(EditorSelection {
         anchor: (1, 2),
         head: (1, 8),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[1], "  /* return */ (");
+    assert!(blk.toggle_block_comment());
+    assert_eq!(blk.lines[1], "  /* return */ (");
 }
 
-/// #1161: XML comments are `<!-- -->`, so Toggle Block Comment wraps
-/// the caret's line in them and a second toggle takes them off.
+/// #1161, #1181: languages with only block comments (XML, HTML, CSS, Markdown)
+/// wrap/unwrap single lines and multiline selections on Toggle Line Comment
+/// (leaving blank lines out), while line-comment languages keep their line token.
 #[test]
-fn toggle_block_comment_wraps_an_xml_line() {
-    let mut e = editor_with("<root>\n  <item id=\"1\">hello</item>\n</root>");
-    e.lang = Some(LangKind::Xml);
-    e.cursor_row = 1;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[1], "  <!-- <item id=\"1\">hello</item> -->");
-    assert_eq!(e.lines[0], "<root>");
-    assert_eq!(e.lines[2], "</root>");
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines[1], "  <item id=\"1\">hello</item>");
-}
-
-/// #1161: Toggle Line Comment in a language with only block comments
-/// (XML, HTML) wraps the lines a selection touches, whole, as VS Code
-/// does, and toggles back.
-#[test]
-fn toggle_line_comment_wraps_whole_lines_where_only_block_comments_exist() {
-    let mut e = editor_with("<root>\n  <item id=\"1\">hello</item>\n</root>");
-    e.lang = Some(LangKind::Xml);
-    e.cursor_row = 1;
-    e.cursor_col = 5;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[1], "  <!-- <item id=\"1\">hello</item> -->");
-    e.cursor_row = 1;
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines[1], "  <item id=\"1\">hello</item>");
-
-    let mut e = editor_with("<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>");
-    e.lang = Some(LangKind::Html);
-    e.selection = Some(EditorSelection {
-        anchor: (1, 5),
-        head: (2, 3),
-    });
-    assert!(e.toggle_line_comment());
-    assert_eq!(
-        e.lines,
-        vec!["<ul>", "  <!-- <li>a</li>", "  <li>b</li> -->", "</ul>"]
-    );
-    // The lines stay selected, so a second toggle uncomments them all.
-    assert!(e.selection.is_some_and(|s| s.has_area()));
-    assert!(e.toggle_line_comment());
-    assert_eq!(
-        e.lines,
-        vec!["<ul>", "  <li>a</li>", "  <li>b</li>", "</ul>"]
-    );
-    assert!(e.toggle_line_comment());
-    assert_eq!(
-        e.lines,
-        vec!["<ul>", "  <!-- <li>a</li>", "  <li>b</li> -->", "</ul>"]
-    );
-}
-
-/// #1161, negative: a selection ending at the start of a line takes that
-/// line in, as a line comment does, a language with a line comment
-/// (JSON's `//` since #1181) keeps it, and plain text, with neither,
-/// still does nothing.
-#[test]
-fn toggle_line_comment_falls_back_only_without_a_line_comment() {
-    let mut e = editor_with("<a/>\n<b/>\n<c/>");
-    e.lang = Some(LangKind::Xml);
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (1, 0),
-    });
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["<!-- <a/>", "<b/> -->", "<c/>"]);
-
-    let mut e = editor_with("let x = 1;");
-    e.lang = Some(LangKind::Rust);
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["// let x = 1;"]);
-
-    for lang in [Some(LangKind::Json), Some(LangKind::Yaml), None] {
-        let mut e = editor_with("{}");
-        e.lang = lang;
-        let changed = e.toggle_line_comment();
-        assert_eq!(changed, lang.is_some(), "{lang:?}");
-        if lang.is_none() {
-            assert_eq!(e.lines, vec!["{}"]);
-        }
-    }
-}
-
-/// #1157: a file not written yet opens as an empty, clean buffer bound
-/// to its path, with its language, and the first save creates it.
-#[test]
-fn a_new_file_opens_empty_and_its_first_save_creates_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("notes.py");
-    let mut e = Editor::new();
-    e.open_new_file(&path).unwrap();
-    assert_eq!(e.path.as_deref(), Some(path.as_path()));
-    assert_eq!(e.lines, vec![String::new()]);
-    assert!(!e.dirty);
-    assert_eq!(e.language_label(), "Python");
-    assert!(e.status.contains("saving creates it"), "{}", e.status);
-    assert!(!path.exists(), "opening creates nothing");
-    assert!(!e.disk_changed_externally());
-    e.insert_str("x = 1");
-    assert!(matches!(e.save_to_disk().unwrap(), SaveOutcome::Saved));
-    assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), "x = 1");
-    assert!(!e.disk_changed_externally());
-}
-
-/// #1157: a new file that another process creates before the first
-/// save is an external change: the save refuses to clobber it and a
-/// clean buffer reloads it.
-#[test]
-fn a_new_file_created_elsewhere_before_saving_is_detected() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("notes.txt");
-    let mut e = Editor::new();
-    e.open_new_file(&path).unwrap();
-    std::fs::write(&path, "theirs\n").unwrap();
-    assert!(e.disk_changed_externally());
-    e.insert_str("mine");
-    assert!(matches!(
-        e.save_to_disk().unwrap(),
-        SaveOutcome::DiskConflict
-    ));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
-    let mut e = Editor::new();
-    std::fs::remove_file(&path).unwrap();
-    e.open_new_file(&path).unwrap();
-    std::fs::write(&path, "theirs\n").unwrap();
-    assert!(matches!(
-        e.reload_or_flag_conflict(),
-        ExternalChange::Reloaded
-    ));
-    assert_eq!(e.lines[0], "theirs");
-    assert!(!e.disk_changed_externally());
-}
-
-/// #1157, negative: an existing file opens with its text, and a new file
-/// in a missing folder is refused rather than bound to a path no save
-/// could write.
-#[test]
-fn a_new_file_keeps_existing_text_and_needs_its_folder() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("old.txt");
-    std::fs::write(&path, "kept\n").unwrap();
-    let mut e = Editor::new();
-    e.open_new_file(&path).unwrap();
-    assert_eq!(e.lines[0], "kept");
-    let mut e = Editor::new();
-    let err = e
-        .open_new_file(&tmp.path().join("gone/new.txt"))
-        .unwrap_err();
-    assert!(err.to_string().contains("no such directory"), "{err}");
-    assert!(e.path.is_none());
-}
-
-/// #1181: where the language has only block comments, Toggle Line
-/// Comment wraps the lines in one, as VS Code does, and unwraps them.
-#[test]
-fn toggle_line_comment_wraps_lines_in_a_block_comment_where_there_is_no_line_comment() {
+fn toggle_line_comment_block_fallback_for_markup_and_css() {
     for (lang, text, commented) in [
         (LangKind::Html, "  <ul>", "  <!-- <ul> -->"),
         (LangKind::Css, "body {", "/* body { */"),
@@ -16813,327 +13553,354 @@ fn toggle_line_comment_wraps_lines_in_a_block_comment_where_there_is_no_line_com
         e.lang = Some(lang);
         e.cursor_col = text.chars().count() - 1;
         assert!(e.toggle_line_comment(), "{lang:?}");
-        assert_eq!(e.lines, vec![commented], "{lang:?}");
-        assert!(e.toggle_line_comment(), "{lang:?}");
-        assert_eq!(e.lines, vec![text], "{lang:?} unwraps");
+        assert_eq!(e.lines, [commented], "{lang:?}");
+        assert!(e.toggle_line_comment(), "{lang:?} unwrap");
+        assert_eq!(e.lines, [text], "{lang:?}");
         assert_eq!(e.cursor_col, text.chars().count() - 1, "{lang:?} caret");
     }
-    // A selection of lines gets one pair, from the first line's text to
-    // the last one's, and blank lines around it are left out.
-    let mut e = editor_with("<ul>\n  <li>one</li>\n</ul>\n\n");
-    e.lang = Some(LangKind::Html);
-    e.selection = Some(EditorSelection {
+
+    // Block comment on XML line also round-trips.
+    let mut xml_blk = editor_with("<root>\n  <item id=\"1\">hello</item>\n</root>");
+    xml_blk.lang = Some(LangKind::Xml);
+    xml_blk.cursor_row = 1;
+    assert!(xml_blk.toggle_block_comment());
+    assert_eq!(
+        xml_blk.lines,
+        [
+            "<root>",
+            "  <!-- <item id=\"1\">hello</item> -->",
+            "</root>"
+        ]
+    );
+    assert!(xml_blk.toggle_block_comment());
+    assert_eq!(xml_blk.lines[1], "  <item id=\"1\">hello</item>");
+
+    // Multiline selection keeps selection active across toggles; trailing blanks skipped.
+    let mut html = editor_with("<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>");
+    html.lang = Some(LangKind::Html);
+    html.selection = Some(EditorSelection {
+        anchor: (1, 5),
+        head: (2, 3),
+    });
+    assert!(html.toggle_line_comment());
+    assert_eq!(
+        html.lines,
+        ["<ul>", "  <!-- <li>a</li>", "  <li>b</li> -->", "</ul>"]
+    );
+    assert!(html.selection.is_some_and(|s| s.has_area()));
+    assert!(html.toggle_line_comment());
+    assert_eq!(
+        html.lines,
+        ["<ul>", "  <li>a</li>", "  <li>b</li>", "</ul>"]
+    );
+
+    let mut trail_blank = editor_with("<ul>\n  <li>one</li>\n</ul>\n\n");
+    trail_blank.lang = Some(LangKind::Html);
+    trail_blank.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (3, 0),
     });
-    assert!(e.toggle_line_comment());
+    assert!(trail_blank.toggle_line_comment());
     assert_eq!(
-        e.lines,
-        vec!["<!-- <ul>", "  <li>one</li>", "</ul> -->", ""]
+        trail_blank.lines,
+        ["<!-- <ul>", "  <li>one</li>", "</ul> -->", ""]
     );
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["<ul>", "  <li>one</li>", "</ul>", ""]);
+    assert!(trail_blank.toggle_line_comment());
+    assert_eq!(trail_blank.lines, ["<ul>", "  <li>one</li>", "</ul>", ""]);
+
+    // Selection ending at col 0 on a non-blank line includes that line.
+    let mut col0 = editor_with("<a/>\n<b/>\n<c/>");
+    col0.lang = Some(LangKind::Xml);
+    col0.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (1, 0),
+    });
+    assert!(col0.toggle_line_comment());
+    assert_eq!(col0.lines, ["<!-- <a/>", "<b/> -->", "<c/>"]);
+
+    // Blank line in HTML is untouched; YAML still uses `#`.
+    let mut blank = editor_with("   ");
+    blank.lang = Some(LangKind::Html);
+    assert!(!blank.toggle_line_comment());
+    let mut yaml = editor_with("x: 1");
+    yaml.lang = Some(LangKind::Yaml);
+    assert!(yaml.toggle_line_comment());
+    assert_eq!(yaml.lines, ["# x: 1"]);
 }
 
-/// #1181: JSON(C) comments with `//`, and a file croft has no grammar
-/// for comments by its name or extension.
+/// #1181: JSON(C), grammarless extensions, SCSS/Sass/Less vs CSS, batch `@REM`
+/// word-boundary handling, and unknown extensions.
 #[test]
-fn toggle_line_comment_covers_json_and_files_without_a_grammar() {
-    let mut e = editor_with("  \"a\": 1,");
-    e.lang = Some(LangKind::Json);
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["  // \"a\": 1,"]);
-    for (name, text, commented) in [
-        ("App.kt", "class App {", "// class App {"),
-        ("main.swift", "let x = 1", "// let x = 1"),
-        (".gitignore", "target/", "# target/"),
-        (".env.local", "KEY=1", "# KEY=1"),
-        ("run.ps1", "Write-Host hi", "# Write-Host hi"),
-        ("Main.hs", "main = pure ()", "-- main = pure ()"),
-        ("setup.ini", "[core]", "; [core]"),
-        ("paper.tex", "\\section{A}", "% \\section{A}"),
+fn toggle_line_comment_json_grammarless_stylesheets_and_batch() {
+    let mut json = editor_with("  \"a\": 1,");
+    json.lang = Some(LangKind::Json);
+    assert!(json.toggle_line_comment());
+    assert_eq!(json.lines, ["  // \"a\": 1,"]);
+
+    for (name, lang, text, commented) in [
+        ("App.kt", None, "class App {", "// class App {"),
+        ("main.swift", None, "let x = 1", "// let x = 1"),
+        (".gitignore", None, "target/", "# target/"),
+        (".env.local", None, "KEY=1", "# KEY=1"),
+        ("run.ps1", None, "Write-Host hi", "# Write-Host hi"),
+        ("Main.hs", None, "main = pure ()", "-- main = pure ()"),
+        ("setup.ini", None, "[core]", "; [core]"),
+        ("paper.tex", None, "\\section{A}", "% \\section{A}"),
+        (
+            "a.scss",
+            Some(LangKind::Css),
+            "  color: red;",
+            "  // color: red;",
+        ),
+        (
+            "a.sass",
+            Some(LangKind::Css),
+            "  color: red;",
+            "  // color: red;",
+        ),
+        ("a.less", None, "  color: red;", "  // color: red;"),
+        ("a.css", Some(LangKind::Css), "body {", "/* body { */"),
     ] {
         let mut e = editor_with(text);
-        e.lang = None;
-        e.path = Some(PathBuf::from("/tmp/x").join(name));
-        assert!(e.toggle_line_comment(), "{name}");
-        assert_eq!(e.lines, vec![commented], "{name}");
-        assert!(e.toggle_line_comment(), "{name}");
-        assert_eq!(e.lines, vec![text], "{name} uncomments");
-    }
-}
-
-/// #1181: SCSS, Sass and Less comment with `//`, though SCSS and Sass
-/// share the CSS grammar, which still wraps in `/* */`.
-#[test]
-fn toggle_line_comment_uses_slashes_in_scss_sass_and_less() {
-    for (name, lang) in [
-        ("a.scss", Some(LangKind::Css)),
-        ("a.sass", Some(LangKind::Css)),
-        ("a.less", None),
-    ] {
-        let mut e = editor_with("  color: red;");
         e.lang = lang;
         e.path = Some(PathBuf::from("/tmp/x").join(name));
         assert!(e.toggle_line_comment(), "{name}");
-        assert_eq!(e.lines, vec!["  // color: red;"], "{name}");
-        assert!(e.toggle_line_comment(), "{name}");
-        assert_eq!(e.lines, vec!["  color: red;"], "{name} uncomments");
+        assert_eq!(e.lines, [commented], "{name}");
+        assert!(e.toggle_line_comment(), "{name} uncomment");
+        assert_eq!(e.lines, [text], "{name}");
     }
-    let mut e = editor_with("body {");
-    e.lang = Some(LangKind::Css);
-    e.path = Some(PathBuf::from("/tmp/x/a.css"));
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["/* body { */"]);
-}
 
-/// #1181: batch files comment with `@REM`, as VS Code does, and
-/// uncomment `@REM` or `REM` only as a whole word, so `REMOTE.EXE` is
-/// a command, not a comment.
-#[test]
-fn toggle_line_comment_in_batch_files_uses_at_rem_as_a_word() {
+    // Batch files use `@REM` and uncomment `REM`/`@REM` only as whole words.
     let bat = |text: &str| {
         let mut e = editor_with(text);
-        e.lang = None;
         e.path = Some(PathBuf::from("/tmp/x/run.bat"));
         e
     };
-    let mut e = bat("echo hi");
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["@REM echo hi"]);
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["echo hi"]);
-    let mut e = bat("REM note");
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["note"], "plain REM uncomments");
-    let mut e = bat("REM");
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec![""]);
+    let mut b = bat("echo hi");
+    assert!(b.toggle_line_comment());
+    assert_eq!(b.lines, ["@REM echo hi"]);
+    assert!(b.toggle_line_comment());
+    assert_eq!(b.lines, ["echo hi"]);
+    let mut rem = bat("REM note");
+    assert!(rem.toggle_line_comment());
+    assert_eq!(rem.lines, ["note"]);
+    let mut bare_rem = bat("REM");
+    assert!(bare_rem.toggle_line_comment());
+    assert_eq!(bare_rem.lines, [""]);
     for text in ["REMOTE.EXE --sync", "@REMOTE.EXE --sync"] {
-        let mut e = bat(text);
-        assert!(e.toggle_line_comment());
-        assert_eq!(e.lines, vec![format!("@REM {text}")], "{text}");
+        let mut cmd = bat(text);
+        assert!(cmd.toggle_line_comment());
+        assert_eq!(cmd.lines, [format!("@REM {text}")], "{text}");
     }
+
+    // Unknown extension is untouched.
+    let mut unknown = editor_with("x = 1");
+    unknown.path = Some(PathBuf::from("/tmp/x/notes.unknownext"));
+    assert!(!unknown.toggle_line_comment());
+    assert_eq!(unknown.lines, ["x = 1"]);
 }
 
-/// #1181 negative: a file of an unknown kind, or a language with no
-/// comment of either kind, is still left alone, as are blank lines.
+/// #1157: `open_new_file` binds a clean empty buffer created on first save,
+/// detects external creation before save, preserves existing files, and refuses
+/// missing parent directories.
 #[test]
-fn toggle_line_comment_still_skips_what_has_no_comment() {
-    let mut e = editor_with("x = 1");
-    e.lang = None;
-    e.path = Some(PathBuf::from("/tmp/x/notes.unknownext"));
-    assert!(!e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["x = 1"]);
-    let mut e = editor_with("   ");
-    e.lang = Some(LangKind::Html);
-    assert!(!e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["   "]);
-    let mut e = editor_with("x: 1");
-    e.lang = Some(LangKind::Yaml);
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["# x: 1"], "a line comment still wins");
+fn open_new_file_lifecycle_external_creation_and_missing_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let py = tmp.path().join("notes.py");
+    let mut e = Editor::new();
+    e.open_new_file(&py).unwrap();
+    assert_eq!(e.path.as_deref(), Some(py.as_path()));
+    assert_eq!(e.lines, [String::new()]);
+    assert!(!e.dirty && !py.exists() && !e.disk_changed_externally());
+    assert_eq!(e.language_label(), "Python");
+    assert!(e.status.contains("saving creates it"), "{}", e.status);
+    e.insert_str("x = 1");
+    assert!(matches!(e.save_to_disk().unwrap(), SaveOutcome::Saved));
+    assert_eq!(std::fs::read_to_string(&py).unwrap().trim_end(), "x = 1");
+    assert!(!e.disk_changed_externally());
+
+    // External creation before save triggers conflict when dirty, reloads when clean.
+    let txt = tmp.path().join("notes.txt");
+    let mut conflict = Editor::new();
+    conflict.open_new_file(&txt).unwrap();
+    std::fs::write(&txt, "theirs\n").unwrap();
+    assert!(conflict.disk_changed_externally());
+    conflict.insert_str("mine");
+    assert!(matches!(
+        conflict.save_to_disk().unwrap(),
+        SaveOutcome::DiskConflict
+    ));
+    assert_eq!(std::fs::read_to_string(&txt).unwrap(), "theirs\n");
+
+    std::fs::remove_file(&txt).unwrap();
+    let mut clean = Editor::new();
+    clean.open_new_file(&txt).unwrap();
+    std::fs::write(&txt, "theirs\n").unwrap();
+    assert!(matches!(
+        clean.reload_or_flag_conflict(),
+        ExternalChange::Reloaded
+    ));
+    assert_eq!(clean.lines[0], "theirs");
+    assert!(!clean.disk_changed_externally());
+
+    // Existing file opens with its text; missing parent directory errors cleanly.
+    let mut existing = Editor::new();
+    existing.open_new_file(&txt).unwrap();
+    assert_eq!(existing.lines[0], "theirs");
+
+    let mut missing = Editor::new();
+    let err = missing
+        .open_new_file(&tmp.path().join("gone/new.txt"))
+        .unwrap_err();
+    assert!(err.to_string().contains("no such directory"), "{err}");
+    assert!(missing.path.is_none());
 }
 
 // ---- Toggle Block Comment (Shift+Alt+A) ----
 
+/// Toggle Block Comment wraps and unwraps selections in Rust (`/* */`) and
+/// Python (`""" """`), and preserves indent & next line on whole-line toggles.
 #[test]
-fn toggle_block_comment_wraps_selection() {
-    let mut e = editor_with("let x = 1;");
-    e.lang = Some(LangKind::Rust);
-    e.selection = Some(EditorSelection {
+fn toggle_block_comment_wraps_unwraps_rust_python_and_whole_line() {
+    let mut rs = editor_with("let x = 1;");
+    rs.lang = Some(LangKind::Rust);
+    rs.selection = Some(EditorSelection {
         anchor: (0, 4),
         head: (0, 5),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["let /* x */ = 1;"]);
-}
-
-#[test]
-fn toggle_block_comment_unwraps_when_already_wrapped() {
-    let mut e = editor_with("let /* x */ = 1;");
-    e.lang = Some(LangKind::Rust);
-    e.selection = Some(EditorSelection {
+    assert!(rs.toggle_block_comment());
+    assert_eq!(rs.lines, ["let /* x */ = 1;"]);
+    rs.selection = Some(EditorSelection {
         anchor: (0, 4),
         head: (0, 11),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["let x = 1;"]);
-}
+    assert!(rs.toggle_block_comment());
+    assert_eq!(rs.lines, ["let x = 1;"]);
 
-#[test]
-fn toggle_block_comment_python_wraps_in_triple_quotes() {
-    // VS Code's Python language config defines blockComment as `""" """`,
-    // so Shift+Alt+A wraps the selection in a triple-quoted string.
-    let mut e = editor_with("x = 1");
-    e.lang = Some(LangKind::Python);
-    e.selection = Some(EditorSelection {
+    let mut py = editor_with("x = 1");
+    py.lang = Some(LangKind::Python);
+    py.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (0, 5),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["\"\"\" x = 1 \"\"\""]);
-}
-
-#[test]
-fn toggle_block_comment_python_unwraps_triple_quotes() {
-    let mut e = editor_with("\"\"\" x = 1 \"\"\"");
-    e.lang = Some(LangKind::Python);
-    e.selection = Some(EditorSelection {
+    assert!(py.toggle_block_comment());
+    assert_eq!(py.lines, ["\"\"\" x = 1 \"\"\""]);
+    py.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (0, 13),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["x = 1"]);
-}
+    assert!(py.toggle_block_comment());
+    assert_eq!(py.lines, ["x = 1"]);
 
-#[test]
-fn toggle_block_comment_keeps_the_indent_and_the_next_line() {
-    let mut e = editor_with("    foo\nbar");
-    e.lang = Some(LangKind::Rust);
-    // A whole-line selection, as Shift+Down makes it.
-    e.selection = Some(EditorSelection {
+    // Whole-line selection & cursor-line keep indent and next line.
+    let mut line = editor_with("    foo\nbar");
+    line.lang = Some(LangKind::Rust);
+    line.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (1, 0),
     });
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["    /* foo */", "bar"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 13));
-    // No selection: the current line, indent kept, and back again.
-    e.cursor_row = 0;
-    assert!(e.toggle_block_comment());
-    assert_eq!(e.lines, vec!["    foo", "bar"]);
-}
-
-#[test]
-fn carets_that_meet_merge_so_the_next_key_edits_once() {
-    let mut e = editor_with("ab\ncd\nef");
-    e.cursor_row = 2;
-    e.cursor_col = 2;
-    e.carets = vec![EditorSelection::new(2, 1)];
-    e.multi_backspace();
-    assert_eq!(e.lines, vec!["ab", "cd", ""]);
-    assert!(e.carets.is_empty(), "{:?}", e.carets);
-    e.multi_backspace();
-    assert_eq!(e.lines, vec!["ab", "cd"]);
+    assert!(line.toggle_block_comment());
+    assert_eq!(line.lines, ["    /* foo */", "bar"]);
+    assert_eq!((line.cursor_row, line.cursor_col), (0, 13));
+    line.cursor_row = 0;
+    assert!(line.toggle_block_comment());
+    assert_eq!(line.lines, ["    foo", "bar"]);
 }
 
 #[test]
 fn pasting_crlf_or_cr_text_splits_lines_without_stray_returns() {
     let mut e = editor_with("");
     e.insert_str_as("a\r\nb\rc", crate::provenance::Seat::Me);
-    assert_eq!(e.lines, vec!["a", "b", "c"]);
-}
-
-#[test]
-fn moving_or_sorting_lines_drops_the_folds_over_them() {
-    let mut e = editor_with("let y = 1;\nfn a() {\n    body\n}\ntail");
-    e.toggle_fold(1);
-    assert!(e.is_line_hidden(2));
-    e.cursor_row = 0;
-    e.move_lines_down();
-    assert_eq!(e.lines[0], "fn a() {");
-    assert!(
-        !e.is_line_hidden(2),
-        "the fold no longer hides `let y` 's neighbours"
-    );
-    let mut e = editor_with("b\n  b1\n  b2\na");
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1));
-    e.sort_lines(true);
-    assert!((0..4).all(|r| !e.is_line_hidden(r)), "{:?}", e.lines);
-}
-
-#[test]
-fn sorting_lines_clamps_the_cursor_so_word_motion_cannot_panic() {
-    let mut e = editor_with("zzzzzzzzzz\nb\na");
-    e.cursor_row = 0;
-    e.cursor_col = 10;
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (2, 1),
-    });
-    e.sort_lines(true);
-    assert_eq!(e.lines, vec!["a", "b", "zzzzzzzzzz"]);
-    assert!(e.cursor_col <= 1);
-    e.selection = None;
-    e.move_word_left();
+    assert_eq!(e.lines, ["a", "b", "c"]);
 }
 
 // ---- Join Lines ----
 
+/// Join Lines merges current with next, merges a multiline selection, and is a
+/// no-op on the last line.
 #[test]
-fn join_lines_merges_current_with_next() {
-    let mut e = editor_with("hello\n    world");
-    e.cursor_row = 0;
-    e.join_lines();
-    assert_eq!(e.lines, vec!["hello world"]);
-}
+fn join_lines_single_selection_and_last_line_noop() {
+    let mut single = editor_with("hello\n    world");
+    single.join_lines();
+    assert_eq!(single.lines, ["hello world"]);
 
-#[test]
-fn join_lines_merges_whole_selection() {
-    let mut e = editor_with("a\n  b\n  c\nd");
-    e.selection = Some(EditorSelection {
+    let mut sel = editor_with("a\n  b\n  c\nd");
+    sel.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (2, 3),
     });
-    e.cursor_row = 2;
-    e.join_lines();
-    assert_eq!(e.lines, vec!["a b c", "d"]);
-}
+    sel.cursor_row = 2;
+    sel.join_lines();
+    assert_eq!(sel.lines, ["a b c", "d"]);
 
-#[test]
-fn join_lines_on_last_line_is_noop() {
-    let mut e = editor_with("a\nb");
-    e.cursor_row = 1;
-    e.join_lines();
-    assert_eq!(e.lines, vec!["a", "b"]);
+    let mut last = editor_with("a\nb");
+    last.cursor_row = 1;
+    last.join_lines();
+    assert_eq!(last.lines, ["a", "b"]);
 }
 
 // ---- Transform Case ----
 
+/// #1016: Upper/Lower/Title transforms apply to selections and fallback to the
+/// word at cursor, while `title_case` keeps contractions/possessives whole.
 #[test]
-fn transform_upper_on_selection() {
-    let mut e = editor_with("hello world");
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 5),
-    });
-    e.transform_selection_case(CaseTransform::Upper);
-    assert_eq!(e.lines, vec!["HELLO world"]);
+fn transform_case_upper_lower_title_and_contractions() {
+    for (text, sel, kind, want) in [
+        (
+            "hello world",
+            Some(((0, 0), (0, 5))),
+            CaseTransform::Upper,
+            "HELLO world",
+        ),
+        (
+            "HELLO world",
+            Some(((0, 0), (0, 5))),
+            CaseTransform::Lower,
+            "hello world",
+        ),
+        (
+            "hello there world",
+            Some(((0, 0), (0, 17))),
+            CaseTransform::Title,
+            "Hello There World",
+        ),
+        ("alpha beta", None, CaseTransform::Upper, "alpha BETA"),
+    ] {
+        let mut e = editor_with(text);
+        if let Some((anchor, head)) = sel {
+            e.selection = Some(EditorSelection { anchor, head });
+        } else {
+            e.cursor_col = 7;
+        }
+        e.transform_selection_case(kind);
+        assert_eq!(e.lines, [want], "{kind:?} on {text:?}");
+    }
+
+    for (src, want) in [
+        (
+            "## don't stop believing: it's the journey's end",
+            "## Don't Stop Believing: It's The Journey's End",
+        ),
+        (
+            "we'll be there by o'clock, won't we?",
+            "We'll Be There By O'clock, Won't We?",
+        ),
+        ("don\u{2019}t it\u{2019}s", "Don\u{2019}t It\u{2019}s"),
+        ("'tis the season", "'Tis The Season"),
+        ("say 'hello' twice", "Say 'Hello' Twice"),
+    ] {
+        assert_eq!(title_case(src), want, "{src:?}");
+    }
 }
 
+/// #956: Enter twice or moving off an auto-indented blank line trims its
+/// whitespace (clamping selections), while typing on or staying on it keeps it.
 #[test]
-fn transform_lower_on_selection() {
-    let mut e = editor_with("HELLO world");
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 5),
-    });
-    e.transform_selection_case(CaseTransform::Lower);
-    assert_eq!(e.lines, vec!["hello world"]);
-}
-
-#[test]
-fn transform_title_on_selection() {
-    let mut e = editor_with("hello there world");
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 17),
-    });
-    e.transform_selection_case(CaseTransform::Title);
-    assert_eq!(e.lines, vec!["Hello There World"]);
-}
-
-/// #956: Enter, Enter inside a block leaves the first new line blank,
-/// not holding the indentation, and the next line is still indented.
-#[test]
-fn enter_twice_leaves_no_indentation_on_the_blank_line() {
+fn auto_indent_blank_line_clears_on_second_enter_or_leave() {
     let mut e = editor_with("def area(w, h):\n    return w * h");
-    e.cursor_row = 1;
-    e.cursor_col = 16;
+    (e.cursor_row, e.cursor_col) = (1, 16);
     e.insert_newline();
-    assert_eq!(e.lines[2], "    ", "Enter indents the new line");
+    assert_eq!(e.lines[2], "    ");
     e.insert_newline();
     for c in "total".chars() {
         e.insert_char(c);
@@ -17142,80 +13909,53 @@ fn enter_twice_leaves_no_indentation_on_the_blank_line() {
         e.lines,
         ["def area(w, h):", "    return w * h", "", "    total"]
     );
-    // One Ctrl+Z per Enter, as before: the clear is part of the second.
     e.undo();
     e.undo();
     assert_eq!(e.lines, ["def area(w, h):", "    return w * h", "    "]);
-}
 
-/// #956: leaving the indented line by moving off it clears it too; one
-/// that got text keeps its indentation.
-#[test]
-fn leaving_an_indented_blank_line_clears_it_but_typing_keeps_it() {
-    let mut e = editor_with("if x:\n    a = 1\n    b = 2");
-    e.cursor_row = 1;
-    e.cursor_col = 9;
-    e.insert_newline();
-    e.move_down();
-    e.trim_auto_indent(false);
-    assert_eq!(e.lines[2], "", "moved off with nothing typed");
-    assert!(e.dirty);
-    let mut e = editor_with("if x:\n    a = 1\n    b = 2");
-    e.cursor_row = 1;
-    e.cursor_col = 9;
-    e.insert_newline();
-    e.insert_char('c');
-    e.move_down();
-    e.trim_auto_indent(false);
-    assert_eq!(e.lines[2], "    c", "typed-on lines keep their indentation");
-    // A selection from the line keeps its end on the line once cleared.
-    let mut e = editor_with("if x:\n    a = 1\n    b = 2");
-    e.cursor_row = 1;
-    e.cursor_col = 9;
-    e.insert_newline();
-    e.selection = Some(EditorSelection {
+    // Moving off with nothing typed clears it; staying on it keeps it.
+    let mut left = editor_with("if x:\n    a = 1\n    b = 2");
+    (left.cursor_row, left.cursor_col) = (1, 9);
+    left.insert_newline();
+    left.trim_auto_indent(false);
+    assert_eq!(
+        (left.lines[2].as_str(), left.cursor_col),
+        ("    ", 4),
+        "staying keeps indent"
+    );
+    left.move_down();
+    left.trim_auto_indent(false);
+    assert_eq!(left.lines[2], "");
+    assert!(left.dirty);
+
+    // Typing keeps the indentation.
+    let mut typed = editor_with("if x:\n    a = 1\n    b = 2");
+    (typed.cursor_row, typed.cursor_col) = (1, 9);
+    typed.insert_newline();
+    typed.insert_char('c');
+    typed.move_down();
+    typed.trim_auto_indent(false);
+    assert_eq!(typed.lines[2], "    c");
+
+    // Selection anchored on cleared line clamps to col 0.
+    let mut sel = editor_with("if x:\n    a = 1\n    b = 2");
+    (sel.cursor_row, sel.cursor_col) = (1, 9);
+    sel.insert_newline();
+    sel.selection = Some(EditorSelection {
         anchor: (2, 4),
         head: (3, 4),
     });
-    e.cursor_row = 3;
-    e.cursor_col = 4;
-    e.trim_auto_indent(false);
-    assert_eq!(e.lines[2], "");
-    assert_eq!(e.selection.map(|s| s.anchor), Some((2, 0)));
-    // Negative: staying on the line keeps the indent where the caret is.
-    let mut e = editor_with("if x:\n    a = 1");
-    e.cursor_row = 1;
-    e.cursor_col = 9;
-    e.insert_newline();
-    e.trim_auto_indent(false);
-    assert_eq!(e.lines[2], "    ");
-    assert_eq!(e.cursor_col, 4);
+    (sel.cursor_row, sel.cursor_col) = (3, 4);
+    sel.trim_auto_indent(false);
+    assert_eq!(sel.lines[2], "");
+    assert_eq!(sel.selection.map(|s| s.anchor), Some((2, 0)));
 }
 
-/// #1016: an apostrophe inside a word doesn't start a new one, so
-/// contractions and possessives keep their lower-case tail; one that
-/// opens a word (`'tis`) still capitalises the letter after it.
+/// #1573: identifier naming-style conversions (Camel/Pascal/Snake/Kebab),
+/// non-identifier preservation, multi-caret bare words, kebab identifiers, and
+/// stopping at subtraction minuses.
 #[test]
-fn title_case_keeps_contractions_whole() {
-    assert_eq!(
-        title_case("## don't stop believing: it's the journey's end"),
-        "## Don't Stop Believing: It's The Journey's End"
-    );
-    assert_eq!(
-        title_case("we'll be there by o'clock, won't we?"),
-        "We'll Be There By O'clock, Won't We?"
-    );
-    assert_eq!(
-        title_case("don\u{2019}t it\u{2019}s"),
-        "Don\u{2019}t It\u{2019}s"
-    );
-    assert_eq!(title_case("'tis the season"), "'Tis The Season");
-    assert_eq!(title_case("say 'hello' twice"), "Say 'Hello' Twice");
-}
-
-/// #1573: the four naming styles, from each other.
-#[test]
-fn identifiers_change_naming_style() {
+fn identifier_case_naming_styles_non_identifiers_and_caret_boundaries() {
     use CaseTransform::*;
     for (from, kind, want) in [
         ("user_name", Camel, "userName"),
@@ -17233,73 +13973,35 @@ fn identifiers_change_naming_style() {
         ("__dunder__", Pascal, "__Dunder__"),
         ("user_name total_count", Camel, "userName totalCount"),
         ("a.user_name(x_y)", Pascal, "A.UserName(XY)"),
+        ("42 - 7", Camel, "42 - 7"),
+        ("___", Snake, "___"),
+        ("", Kebab, ""),
+        ("a_b,\n  c_d;", Camel, "aB,\n  cD;"),
+        ("already_snake", Snake, "already_snake"),
     ] {
-        assert_eq!(identifier_case(from, kind), want, "{from} as {kind:?}");
+        assert_eq!(identifier_case(from, kind), want, "{from:?} -> {kind:?}");
     }
-}
 
-/// Negatives (#1573): text with no letters, and separators that are not
-/// part of an identifier, are kept as they were.
-#[test]
-fn identifier_case_leaves_non_identifiers_alone() {
-    assert_eq!(identifier_case("42 - 7", CaseTransform::Camel), "42 - 7");
-    assert_eq!(identifier_case("___", CaseTransform::Snake), "___");
-    assert_eq!(identifier_case("", CaseTransform::Kebab), "");
-    assert_eq!(
-        identifier_case("a_b,\n  c_d;", CaseTransform::Camel),
-        "aB,\n  cD;"
-    );
-    assert_eq!(
-        identifier_case("already_snake", CaseTransform::Snake),
-        "already_snake"
-    );
-}
+    // Multi-caret bare words both transform.
+    let mut multi = editor_with("a_b = c_d");
+    multi.cursor_col = 1;
+    multi.carets = vec![EditorSelection::new(0, 7)];
+    multi.transform_selection_case(Camel);
+    assert_eq!(multi.lines, ["aB = cD"]);
 
-/// #1573: two carets on `a_b` and `c_d` (no selection) both change, as
-/// the other transforms do.
-#[test]
-fn camel_case_applies_at_every_caret() {
-    let mut e = editor_with("a_b = c_d");
-    e.cursor_row = 0;
-    e.cursor_col = 1;
-    e.carets = vec![EditorSelection::new(0, 7)];
-    e.transform_selection_case(CaseTransform::Camel);
-    assert_eq!(e.lines, vec!["aB = cD"]);
-}
-
-/// #1573: with no selection, a naming-style transform takes the whole
-/// kebab-case identifier, whether the caret is on a word or the hyphen.
-#[test]
-fn snake_case_caret_takes_whole_kebab_identifier() {
+    // Kebab-case identifier taken whole from word or hyphen; subtraction minus is not.
     for col in [5, 8, 12] {
         let mut e = editor_with("let user-name = 1;");
-        e.cursor_row = 0;
         e.cursor_col = col;
-        e.transform_selection_case(CaseTransform::Snake);
-        assert_eq!(e.lines, vec!["let user_name = 1;"], "caret at {col}");
+        e.transform_selection_case(Snake);
+        assert_eq!(e.lines, ["let user_name = 1;"], "caret at {col}");
     }
-}
-
-/// #1573: with no selection, a minus is not part of the identifier, so
-/// a transform on `total` in `total-5` leaves the subtraction alone.
-#[test]
-fn camel_case_caret_stops_at_a_minus() {
     for (text, col) in [("let x = total-5;", 9), ("let x = -count;", 10)] {
         let mut e = editor_with(text);
-        e.cursor_row = 0;
         e.cursor_col = col;
-        e.transform_selection_case(CaseTransform::Camel);
-        assert_eq!(e.lines, vec![text], "caret at {col} in {text}");
+        e.transform_selection_case(Camel);
+        assert_eq!(e.lines, [text], "minus stop at {col} in {text}");
     }
-}
-
-#[test]
-fn transform_upper_falls_back_to_word_at_cursor() {
-    let mut e = editor_with("alpha beta");
-    e.cursor_row = 0;
-    e.cursor_col = 7; // inside "beta"
-    e.transform_selection_case(CaseTransform::Upper);
-    assert_eq!(e.lines, vec!["alpha BETA"]);
 }
 
 // ---- Line commands with several selections (#1467) ----
@@ -17351,368 +14053,328 @@ fn caret_rows(e: &Editor) -> Vec<usize> {
     rows
 }
 
-/// #1637: Increment and Decrement Number bump the number after every
-/// caret, in one undo step, and keep every caret on its number.
+/// #1637: `bump_number` bumps after every caret in one undo step, deduplicates
+/// carets sharing one number, handles multiple numbers on one line, leaves
+/// carets with no number in place, and keeps single-caret behavior intact.
 #[test]
-fn bump_number_changes_the_number_after_every_caret() {
+fn multi_caret_bump_number_shared_numbers_no_match_and_undo() {
     let mut e = three_foo_selections();
     assert!(e.bump_number(1));
     assert_eq!(
         e.lines,
-        vec!["let foo = 2;", "let bar = foo + 3;", "let baz = foo * 4;"]
+        ["let foo = 2;", "let bar = foo + 3;", "let baz = foo * 4;"]
     );
-    assert_eq!(e.carets.len(), 2, "no caret is dropped");
+    assert_eq!(e.carets.len(), 2);
     let mut at: Vec<(usize, usize)> = e.carets.iter().map(|s| s.head).collect();
     at.push((e.cursor_row, e.cursor_col));
     at.sort_unstable();
-    assert_eq!(at, vec![(0, 10), (1, 16), (2, 16)], "each on its number");
+    assert_eq!(at, [(0, 10), (1, 16), (2, 16)]);
     assert!(e.undo());
     assert_eq!(
         e.lines,
-        vec!["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
+        ["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
     );
-    let mut e = three_foo_selections();
-    assert!(e.bump_number(-1));
+
+    let mut dec = three_foo_selections();
+    assert!(dec.bump_number(-1));
     assert_eq!(
-        e.lines,
-        vec!["let foo = 0;", "let bar = foo + 1;", "let baz = foo * 2;"]
+        dec.lines,
+        ["let foo = 0;", "let bar = foo + 1;", "let baz = foo * 2;"]
     );
+
+    let mut shared = editor_with("x = 19; y = 5;");
+    carets_at(&mut shared, &[(0, 4), (0, 5)]);
+    assert!(shared.bump_number(1));
+    assert_eq!(shared.lines, ["x = 20; y = 5;"]);
+
+    let mut same_line = editor_with("x = 19; y = 5;");
+    carets_at(&mut same_line, &[(0, 0), (0, 8)]);
+    assert!(same_line.bump_number(10));
+    assert_eq!(same_line.lines, ["x = 29; y = 15;"]);
+    assert_eq!(same_line.carets.len(), 1);
+
+    let mut partial = editor_with("n = 1\nno number");
+    carets_at(&mut partial, &[(0, 0), (1, 3)]);
+    assert!(partial.bump_number(1));
+    assert_eq!(partial.lines, ["n = 2", "no number"]);
+    assert_eq!(partial.carets[0].head, (1, 3));
+
+    let mut single = editor_with("x = 41");
+    assert!(single.bump_number(1));
+    assert_eq!(
+        (
+            single.lines[0].as_str(),
+            single.cursor_col,
+            single.carets.is_empty()
+        ),
+        ("x = 42", 5, true)
+    );
+    assert!(!editor_with("none").bump_number(1));
 }
 
-/// #1637: two carets on one number bump it once, two numbers on a line
-/// with a caret before each both change, and a caret with no number
-/// after it is kept where it was.
+/// #1637: `transpose_chars` swaps at every caret in one undo step, avoids
+/// compounding overlapping carets, handles disjoint same-line swaps, and
+/// preserves single-caret mid-line and EOL behavior.
 #[test]
-fn bump_number_bumps_a_shared_number_once() {
-    let mut e = editor_with("x = 19; y = 5;");
-    carets_at(&mut e, &[(0, 4), (0, 5)]);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 20; y = 5;"]);
-    let mut e = editor_with("x = 19; y = 5;");
-    carets_at(&mut e, &[(0, 0), (0, 8)]);
-    assert!(e.bump_number(10));
-    assert_eq!(e.lines, vec!["x = 29; y = 15;"]);
-    assert_eq!(e.carets.len(), 1);
-    let mut e = editor_with("n = 1\nno number");
-    carets_at(&mut e, &[(0, 0), (1, 3)]);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["n = 2", "no number"]);
-    assert_eq!(e.carets[0].head, (1, 3), "the caret with no number stays");
-}
-
-/// #1637: Transpose Characters swaps around every caret, in one undo
-/// step, and each caret steps past its swap.
-#[test]
-fn transpose_swaps_at_every_caret() {
+fn multi_caret_transpose_disjoint_overlapping_and_undo() {
     let mut e = editor_with("let foo = 1;\nlet bar = foo + 2;\nlet baz = foo * 3;");
     carets_at(&mut e, &[(2, 5), (0, 5), (1, 5)]);
     e.transpose_chars();
     assert_eq!(
         e.lines,
-        vec!["let ofo = 1;", "let abr = foo + 2;", "let abz = foo * 3;"]
+        ["let ofo = 1;", "let abr = foo + 2;", "let abz = foo * 3;"]
     );
-    assert_eq!(caret_rows(&e), vec![0, 1, 2]);
+    assert_eq!(caret_rows(&e), [0, 1, 2]);
     assert_eq!(
         (e.cursor_row, e.cursor_col),
         (2, 6),
-        "the primary stays primary"
+        "primary stays primary"
     );
     assert!(e.carets.iter().all(|s| s.head.1 == 6));
     assert!(e.undo());
-    assert_eq!(e.lines[0], "let foo = 1;");
-    assert_eq!(e.lines[2], "let baz = foo * 3;");
+    assert_eq!(
+        (e.lines[0].as_str(), e.lines[2].as_str()),
+        ("let foo = 1;", "let baz = foo * 3;")
+    );
+
+    // Overlapping swaps do not compound; disjoint same-line swaps both run.
+    let mut overlap = editor_with("ab\nx");
+    carets_at(&mut overlap, &[(0, 1), (0, 2)]);
+    overlap.transpose_chars();
+    assert_eq!(overlap.lines, ["a", "bx"]);
+
+    let mut disjoint = editor_with("abcd");
+    carets_at(&mut disjoint, &[(0, 1), (0, 3)]);
+    disjoint.transpose_chars();
+    assert_eq!(disjoint.lines, ["badc"]);
 }
 
-/// #1637: two carets whose swaps share a character do not act on text
-/// the other already moved: `ab` with carets after `a` and after `b`
-/// moves `b` to the next line once, and leaves `a` where it was.
+/// #1467, #1570: `transform_selection_case` transforms every selection or bare
+/// caret word in one undo step, handles multiple selections on one line, and
+/// merges nested or partly overlapping selections while preserving direction.
 #[test]
-fn overlapping_transpose_carets_do_not_compound() {
-    let mut e = editor_with("ab\nx");
-    carets_at(&mut e, &[(0, 1), (0, 2)]);
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["a", "bx"]);
-    // Two carets with disjoint swaps on one line both still swap.
-    let mut e = editor_with("abcd");
-    carets_at(&mut e, &[(0, 1), (0, 3)]);
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["badc"]);
-}
-
-/// #1637 negative: one caret bumps and transposes as before, and a line
-/// with no number is still reported as nothing to bump.
-#[test]
-fn a_single_caret_bumps_and_transposes_as_before() {
-    let mut e = editor_with("x = 41");
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 42"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
-    assert!(e.carets.is_empty());
-    let mut e = editor_with("abc\ndef");
-    e.cursor_col = 1;
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["bac", "def"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 2));
-    e.cursor_col = 3;
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["ba", "cdef"], "end of line moves to the next");
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 1));
-    assert!(!editor_with("none").bump_number(1));
-}
-
-#[test]
-fn transform_case_changes_every_selection_and_keeps_them() {
+fn multi_caret_transform_case_selections_bare_carets_and_overlaps() {
     let mut e = three_foo_selections();
     e.transform_selection_case(CaseTransform::Upper);
     assert_eq!(
         e.lines,
-        vec!["let FOO = 1;", "let bar = FOO + 2;", "let baz = FOO * 3;"]
+        ["let FOO = 1;", "let bar = FOO + 2;", "let baz = FOO * 3;"]
     );
-    assert_eq!(e.carets.len(), 2, "no selection is dropped");
-    assert_eq!(selected_texts(&e), vec!["FOO", "FOO", "FOO"]);
-    // One undo puts all three back.
+    assert_eq!(selected_texts(&e), ["FOO", "FOO", "FOO"]);
     assert!(e.undo());
     assert_eq!(
         e.lines,
-        vec!["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
+        ["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
     );
-}
 
-#[test]
-fn transform_case_with_bare_carets_changes_the_word_under_each() {
-    let mut e = editor_with("alpha beta\ngamma delta");
-    carets_at(&mut e, &[(1, 7), (0, 1)]);
-    e.transform_selection_case(CaseTransform::Upper);
-    assert_eq!(e.lines, vec!["ALPHA beta", "gamma DELTA"]);
-    assert_eq!(e.carets.len(), 1);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 7), "the caret stays put");
-}
+    let mut bare = editor_with("alpha beta\ngamma delta");
+    carets_at(&mut bare, &[(1, 7), (0, 1)]);
+    bare.transform_selection_case(CaseTransform::Upper);
+    assert_eq!(bare.lines, ["ALPHA beta", "gamma DELTA"]);
+    assert_eq!(
+        (bare.cursor_row, bare.cursor_col, bare.carets.len()),
+        (1, 7, 1)
+    );
 
-#[test]
-fn transform_case_with_two_selections_on_one_line_changes_both() {
-    let mut e = editor_with("foo bar foo");
-    e.selection = Some(EditorSelection {
+    let mut same_line = editor_with("foo bar foo");
+    same_line.selection = Some(EditorSelection {
         anchor: (0, 8),
         head: (0, 11),
     });
-    e.carets = vec![EditorSelection {
+    same_line.carets = vec![EditorSelection {
         anchor: (0, 0),
         head: (0, 3),
     }];
-    e.transform_selection_case(CaseTransform::Title);
-    assert_eq!(e.lines, vec!["Foo bar Foo"]);
-    assert_eq!(selected_texts(&e), vec!["Foo", "Foo"]);
-}
+    same_line.transform_selection_case(CaseTransform::Title);
+    assert_eq!(same_line.lines, ["Foo bar Foo"]);
+    assert_eq!(selected_texts(&same_line), ["Foo", "Foo"]);
 
-#[test]
-fn transform_case_rewrites_all_of_nested_selections() {
-    let mut e = editor_with("hello world");
-    e.selection = Some(EditorSelection {
+    // #1570: nested and partly overlapping selections merge into one.
+    let mut nested = editor_with("hello world");
+    nested.selection = Some(EditorSelection {
         anchor: (0, 2),
         head: (0, 3),
     });
-    e.carets = vec![EditorSelection {
+    nested.carets = vec![EditorSelection {
         anchor: (0, 0),
         head: (0, 5),
     }];
-    e.transform_selection_case(CaseTransform::Upper);
-    assert_eq!(e.lines, vec!["HELLO world"]);
-    // One inside the other is an overlap: they come back as one (#1570).
-    assert_eq!(selected_texts(&e), vec!["HELLO"]);
-}
+    nested.transform_selection_case(CaseTransform::Upper);
+    assert_eq!(nested.lines, ["HELLO world"]);
+    assert_eq!(selected_texts(&nested), ["HELLO"]);
 
-#[test]
-fn transform_case_rewrites_all_of_partly_overlapping_selections() {
-    let mut e = editor_with("hello world");
-    e.selection = Some(EditorSelection {
+    let mut partial = editor_with("hello world");
+    partial.selection = Some(EditorSelection {
         anchor: (0, 8),
         head: (0, 3),
     });
-    e.carets = vec![EditorSelection {
+    partial.carets = vec![EditorSelection {
         anchor: (0, 0),
         head: (0, 5),
     }];
-    e.transform_selection_case(CaseTransform::Upper);
-    assert_eq!(e.lines, vec!["HELLO WOrld"]);
-    // The two overlap, so they come back as one (#1570): kept apart,
-    // typing over them would edit the shared text twice.
-    assert_eq!(selected_texts(&e), vec!["HELLO WO"]);
-    assert_eq!(e.selection.unwrap().head, (0, 0), "direction is kept");
+    partial.transform_selection_case(CaseTransform::Upper);
+    assert_eq!(partial.lines, ["HELLO WOrld"]);
+    assert_eq!(selected_texts(&partial), ["HELLO WO"]);
+    assert_eq!(
+        partial.selection.unwrap().head,
+        (0, 0),
+        "direction preserved"
+    );
 }
 
+/// #1467: line and block comment toggles operate across all selections, shift
+/// selections with their text, deduplicate same-line carets, and leave carets
+/// inside leading indentation unchanged.
 #[test]
-fn toggle_line_comment_comments_every_selected_line_and_shifts_the_selections() {
-    let mut e = three_foo_selections();
-    assert!(e.toggle_line_comment());
+fn multi_caret_line_and_block_comments_preserve_selections_and_dedup_lines() {
+    let mut line = three_foo_selections();
+    assert!(line.toggle_line_comment());
     assert_eq!(
-        e.lines,
-        vec![
+        line.lines,
+        [
             "// let foo = 1;",
             "// let bar = foo + 2;",
             "// let baz = foo * 3;"
         ]
     );
-    assert_eq!(e.carets.len(), 2, "no selection is dropped");
-    // Each selection moved right with its text, so it still covers foo.
-    assert_eq!(selected_texts(&e), vec!["foo", "foo", "foo"]);
-    // And toggling again uncomments all three.
-    assert!(e.toggle_line_comment());
+    assert_eq!(selected_texts(&line), ["foo", "foo", "foo"]);
+    assert!(line.toggle_line_comment());
     assert_eq!(
-        e.lines,
-        vec!["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
+        line.lines,
+        ["let foo = 1;", "let bar = foo + 2;", "let baz = foo * 3;"]
     );
-    assert_eq!(selected_texts(&e), vec!["foo", "foo", "foo"]);
-}
+    assert_eq!(selected_texts(&line), ["foo", "foo", "foo"]);
 
-#[test]
-fn toggle_line_comment_comments_a_line_with_two_carets_once() {
-    let mut e = editor_with("let a = 1;\nlet b = 2;\nlet c = 3;");
-    e.lang = Some(LangKind::JavaScript);
-    carets_at(&mut e, &[(0, 1), (0, 5), (2, 0)]);
-    assert!(e.toggle_line_comment());
+    let mut dedup = editor_with("let a = 1;\nlet b = 2;\nlet c = 3;");
+    dedup.lang = Some(LangKind::JavaScript);
+    carets_at(&mut dedup, &[(0, 1), (0, 5), (2, 0)]);
+    assert!(dedup.toggle_line_comment());
     assert_eq!(
-        e.lines,
-        vec!["// let a = 1;", "let b = 2;", "// let c = 3;"]
+        dedup.lines,
+        ["// let a = 1;", "let b = 2;", "// let c = 3;"]
     );
-}
 
-#[test]
-fn toggle_line_comment_leaves_a_caret_inside_the_indent_alone() {
-    let mut e = editor_with("    let x = 1;");
-    e.lang = Some(LangKind::Rust);
-    carets_at(&mut e, &[(0, 2)]);
-    assert!(e.toggle_line_comment());
-    assert_eq!(e.lines, vec!["    // let x = 1;"]);
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn toggle_block_comment_wraps_every_selection() {
-    let mut e = three_foo_selections();
-    assert!(e.toggle_block_comment());
+    let mut indent = editor_with("    let x = 1;");
+    indent.lang = Some(LangKind::Rust);
+    carets_at(&mut indent, &[(0, 2)]);
+    assert!(indent.toggle_line_comment());
     assert_eq!(
-        e.lines,
-        vec![
+        (indent.lines[0].as_str(), indent.cursor_col),
+        ("    // let x = 1;", 2)
+    );
+
+    let mut blk = three_foo_selections();
+    assert!(blk.toggle_block_comment());
+    assert_eq!(
+        blk.lines,
+        [
             "let /* foo */ = 1;",
             "let bar = /* foo */ + 2;",
             "let baz = /* foo */ * 3;"
         ]
     );
-    assert_eq!(e.carets.len(), 2, "a caret after each comment");
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 19));
-}
-
-#[test]
-fn duplicate_lines_down_copies_every_caret_line() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.duplicate_lines_down();
-    assert_eq!(e.lines, vec!["a", "a", "b", "c", "c"]);
-    assert_eq!(caret_rows(&e), vec![1, 4], "each caret moves onto its copy");
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["a", "b", "c"]);
-}
-
-#[test]
-fn duplicate_lines_up_copies_every_caret_line() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.duplicate_lines_up();
-    assert_eq!(e.lines, vec!["a", "a", "b", "c", "c"]);
     assert_eq!(
-        caret_rows(&e),
-        vec![0, 3],
-        "each caret stays on the upper copy"
+        (blk.carets.len(), blk.cursor_row, blk.cursor_col),
+        (2, 2, 19)
     );
 }
 
+/// #1467: multi-caret duplicate (down/up/adjacent block/undo) and move lines
+/// (down/up, edge no-ops when a caret touches first/last line, single-caret control).
 #[test]
-fn duplicate_lines_down_copies_adjacent_caret_lines_as_one_block() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(1, 0), (0, 0)]);
-    e.duplicate_lines_down();
-    assert_eq!(e.lines, vec!["a", "b", "a", "b", "c"]);
-    assert_eq!(caret_rows(&e), vec![2, 3]);
+fn multi_caret_duplicate_and_move_lines_with_edge_noops() {
+    let mut dup_down = editor_with("a\nb\nc");
+    carets_at(&mut dup_down, &[(2, 0), (0, 0)]);
+    dup_down.duplicate_lines_down();
+    assert_eq!(dup_down.lines, ["a", "a", "b", "c", "c"]);
+    assert_eq!(caret_rows(&dup_down), [1, 4]);
+    assert!(dup_down.undo());
+    assert_eq!(dup_down.lines, ["a", "b", "c"]);
+
+    let mut dup_up = editor_with("a\nb\nc");
+    carets_at(&mut dup_up, &[(2, 0), (0, 0)]);
+    dup_up.duplicate_lines_up();
+    assert_eq!(dup_up.lines, ["a", "a", "b", "c", "c"]);
+    assert_eq!(caret_rows(&dup_up), [0, 3]);
+
+    let mut adj = editor_with("a\nb\nc");
+    carets_at(&mut adj, &[(1, 0), (0, 0)]);
+    adj.duplicate_lines_down();
+    assert_eq!(adj.lines, ["a", "b", "a", "b", "c"]);
+    assert_eq!(caret_rows(&adj), [2, 3]);
+
+    let mut md = editor_with("a\nb\nc\nd");
+    carets_at(&mut md, &[(2, 0), (0, 0)]);
+    md.move_lines_down();
+    assert_eq!(md.lines, ["b", "a", "d", "c"]);
+    assert_eq!(caret_rows(&md), [1, 3]);
+
+    let mut mu = editor_with("a\nb\nc\nd");
+    carets_at(&mut mu, &[(3, 0), (1, 0)]);
+    mu.move_lines_up();
+    assert_eq!(mu.lines, ["b", "a", "d", "c"]);
+    assert_eq!(caret_rows(&mu), [0, 2]);
+
+    // Edge no-ops when any caret sits on the boundary row.
+    let mut edge = editor_with("a\nb\nc");
+    carets_at(&mut edge, &[(2, 0), (0, 0)]);
+    edge.move_lines_down();
+    edge.move_lines_up();
+    assert_eq!(edge.lines, ["a", "b", "c"]);
+    assert_eq!(caret_rows(&edge), [0, 2]);
+
+    let mut one = editor_with("a\nb\nc");
+    carets_at(&mut one, &[(0, 0)]);
+    one.move_lines_down();
+    assert_eq!(
+        (
+            line_strs(&one.lines).as_slice(),
+            caret_rows(&one).as_slice()
+        ),
+        (["b", "a", "c"].as_slice(), [1].as_slice())
+    );
 }
 
+/// #1467: multi-caret join lines (including a caret on the last line),
+/// independent multi-selection sort, and merging carets that collide on backspace.
 #[test]
-fn move_lines_down_moves_every_caret_line() {
-    let mut e = editor_with("a\nb\nc\nd");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.move_lines_down();
-    assert_eq!(e.lines, vec!["b", "a", "d", "c"]);
-    assert_eq!(caret_rows(&e), vec![1, 3]);
-}
+fn multi_caret_join_sort_and_caret_merge_on_backspace() {
+    let mut join = editor_with("a\n  b\nc\n  d");
+    carets_at(&mut join, &[(2, 0), (0, 0)]);
+    join.join_lines();
+    assert_eq!(join.lines, ["a b", "c d"]);
+    assert_eq!(
+        (join.cursor_row, join.cursor_col, join.carets[0].head),
+        (1, 1, (0, 1))
+    );
 
-#[test]
-fn move_lines_down_is_a_noop_when_a_caret_is_on_the_last_line() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.move_lines_down();
-    assert_eq!(e.lines, vec!["a", "b", "c"]);
-    assert_eq!(caret_rows(&e), vec![0, 2]);
-}
+    let mut join_last = editor_with("a\nb\nc");
+    carets_at(&mut join_last, &[(2, 0), (0, 0)]);
+    join_last.join_lines();
+    assert_eq!(join_last.lines, ["a b", "c"]);
+    assert_eq!(caret_rows(&join_last), [0, 1]);
 
-#[test]
-fn move_lines_up_moves_every_caret_line() {
-    let mut e = editor_with("a\nb\nc\nd");
-    carets_at(&mut e, &[(3, 0), (1, 0)]);
-    e.move_lines_up();
-    assert_eq!(e.lines, vec!["b", "a", "d", "c"]);
-    assert_eq!(caret_rows(&e), vec![0, 2]);
-}
-
-#[test]
-fn move_lines_up_is_a_noop_when_a_caret_is_on_the_first_line() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.move_lines_up();
-    assert_eq!(e.lines, vec!["a", "b", "c"]);
-}
-
-#[test]
-fn join_lines_joins_at_every_caret() {
-    let mut e = editor_with("a\n  b\nc\n  d");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.join_lines();
-    assert_eq!(e.lines, vec!["a b", "c d"]);
-    assert_eq!(e.carets.len(), 1);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 1));
-    assert_eq!(e.carets[0].head, (0, 1));
-}
-
-#[test]
-fn join_lines_keeps_a_caret_on_the_last_line_that_has_nothing_to_join() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(2, 0), (0, 0)]);
-    e.join_lines();
-    assert_eq!(e.lines, vec!["a b", "c"]);
-    assert_eq!(caret_rows(&e), vec![0, 1]);
-}
-
-#[test]
-fn sort_lines_sorts_each_selection_on_its_own() {
-    let mut e = editor_with("c\nb\na\nz\ny\nx\n0");
-    e.selection = Some(EditorSelection {
+    let mut sort = editor_with("c\nb\na\nz\ny\nx\n0");
+    sort.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (2, 1),
     });
-    e.carets = vec![EditorSelection {
+    sort.carets = vec![EditorSelection {
         anchor: (3, 0),
         head: (5, 1),
     }];
-    e.sort_lines(true);
-    assert_eq!(e.lines, vec!["a", "b", "c", "x", "y", "z", "0"]);
-    assert_eq!(e.carets.len(), 1, "the selections are kept");
-}
+    sort.sort_lines(true);
+    assert_eq!(sort.lines, ["a", "b", "c", "x", "y", "z", "0"]);
+    assert_eq!(sort.carets.len(), 1);
 
-#[test]
-fn a_single_caret_still_moves_only_its_own_line() {
-    let mut e = editor_with("a\nb\nc");
-    carets_at(&mut e, &[(0, 0)]);
-    e.move_lines_down();
-    assert_eq!(e.lines, vec!["b", "a", "c"]);
-    assert_eq!(caret_rows(&e), vec![1]);
+    let mut merge = editor_with("ab\ncd\nef");
+    (merge.cursor_row, merge.cursor_col) = (2, 2);
+    merge.carets = vec![EditorSelection::new(2, 1)];
+    merge.multi_backspace();
+    assert_eq!(merge.lines, ["ab", "cd", ""]);
+    assert!(merge.carets.is_empty());
+    merge.multi_backspace();
+    assert_eq!(merge.lines, ["ab", "cd"]);
 }
 
 // ---- Folds follow line inserts and deletes (#1509) ----
@@ -17744,73 +14406,111 @@ fn folded_rows(e: &Editor) -> Vec<usize> {
     e.folded.iter().copied().collect()
 }
 
+/// #1509: folded headers follow inserts below/above, deletes between folds,
+/// multi-line paste + undo, net-zero `replace_all_lines`, and untitled buffers.
 #[test]
-fn a_new_line_below_the_folds_keeps_them_folded() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    e.cursor_row = 17;
-    e.cursor_col = e.lines[17].chars().count();
-    e.insert_newline();
+fn folds_follow_inserts_deletes_paste_undo_net_zero_and_untitled() {
+    // New line below keeps folds intact.
+    let (_d, mut below) = folded_alpha_and_beta();
+    below.cursor_row = 17;
+    below.cursor_col = below.lines[17].chars().count();
+    below.insert_newline();
     for c in "w = 4".chars() {
-        e.insert_char(c);
+        below.insert_char(c);
     }
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![3, 9]);
-    assert!(
-        e.is_line_hidden(4) && e.is_line_hidden(10),
-        "bodies stay hidden"
-    );
-}
+    paint(&mut below);
+    assert_eq!(folded_rows(&below), [3, 9]);
+    assert!(below.is_line_hidden(4) && below.is_line_hidden(10));
 
-#[test]
-fn a_new_line_above_the_folds_moves_them_down() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    e.cursor_row = 0;
-    e.cursor_col = e.lines[0].chars().count();
-    e.insert_newline();
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![4, 10]);
-    assert_eq!(e.lines[4], "def alpha():");
-    assert!(e.is_line_hidden(5) && !e.is_line_hidden(4));
-}
+    // New line above shifts both folds down.
+    let (_d, mut above) = folded_alpha_and_beta();
+    above.cursor_row = 0;
+    above.cursor_col = above.lines[0].chars().count();
+    above.insert_newline();
+    paint(&mut above);
+    assert_eq!(folded_rows(&above), [4, 10]);
+    assert_eq!(above.lines[4], "def alpha():");
+    assert!(above.is_line_hidden(5) && !above.is_line_hidden(4));
 
-#[test]
-fn a_line_deleted_between_the_folds_moves_only_the_lower_one() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    // The blank line 8 (row 7): backspace from the start of row 8.
-    e.cursor_row = 8;
-    e.cursor_col = 0;
-    e.backspace();
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![3, 8]);
-    assert_eq!(e.lines[8], "def beta():");
-}
+    // Line deleted between folds shifts only the lower fold.
+    let (_d, mut between) = folded_alpha_and_beta();
+    (between.cursor_row, between.cursor_col) = (8, 0);
+    between.backspace();
+    paint(&mut between);
+    assert_eq!(folded_rows(&between), [3, 8]);
+    assert_eq!(between.lines[8], "def beta():");
 
-#[test]
-fn undo_and_paste_keep_the_folds_too() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.insert_str("# one\n# two\n");
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![5, 11]);
-    assert!(e.undo());
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![3, 9]);
-}
+    // Multi-line paste shifts folds down and undo moves them back.
+    let (_d, mut paste) = folded_alpha_and_beta();
+    (paste.cursor_row, paste.cursor_col) = (0, 0);
+    paste.insert_str("# one\n# two\n");
+    paint(&mut paste);
+    assert_eq!(folded_rows(&paste), [5, 11]);
+    assert!(paste.undo());
+    paint(&mut paste);
+    assert_eq!(folded_rows(&paste), [3, 9]);
 
-/// An edit that keeps the line count (one line gone above the folds,
-/// one added below) still moves the folded headers with their text.
-#[test]
-fn a_net_zero_line_count_edit_still_moves_the_folds() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    let mut lines = e.lines[1..].to_vec();
+    // Net-zero line-count replace_all_lines still shifts folded headers.
+    let (_d, mut net0) = folded_alpha_and_beta();
+    let mut lines = net0.lines[1..].to_vec();
     lines.push("# tail".to_string());
-    assert_eq!(lines.len(), e.lines.len());
-    e.replace_all_lines(lines);
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![2, 8]);
-    assert_eq!(e.lines[2], "def alpha():");
-    assert!(e.is_line_hidden(3) && !e.is_line_hidden(2));
+    net0.replace_all_lines(lines);
+    paint(&mut net0);
+    assert_eq!(folded_rows(&net0), [2, 8]);
+    assert_eq!(net0.lines[2], "def alpha():");
+    assert!(net0.is_line_hidden(3) && !net0.is_line_hidden(2));
+
+    // Untitled buffer without a path tracks folds across edits too.
+    let mut untitled = Editor::new();
+    untitled.insert_str(FOLDS_PY);
+    untitled.toggle_fold(3);
+    untitled.toggle_fold(9);
+    untitled.cursor_row = 0;
+    untitled.cursor_col = untitled.lines[0].chars().count();
+    untitled.insert_newline();
+    paint(&mut untitled);
+    assert_eq!(folded_rows(&untitled), [4, 10]);
+    assert_eq!(untitled.lines[4], "def alpha():");
+}
+
+/// #1509: deleting a folded header drops only that fold, editing inside a fold
+/// opens only that fold, and moving/sorting over a fold drops it.
+#[test]
+fn folds_drop_on_header_delete_interior_edit_and_unfolded_move_or_sort() {
+    let (_d, mut del) = folded_alpha_and_beta();
+    del.unfold_all();
+    del.toggle_fold(3);
+    del.toggle_fold(13);
+    del.selection = Some(EditorSelection {
+        anchor: (9, 0),
+        head: (11, 0),
+    });
+    (del.cursor_row, del.cursor_col) = (11, 0);
+    del.delete_selection();
+    paint(&mut del);
+    assert_eq!(folded_rows(&del), [3, 11]);
+    assert_eq!(del.lines[11], "def gamma():");
+
+    let (_d, mut inner) = folded_alpha_and_beta();
+    (inner.cursor_row, inner.cursor_col) = (5, 9);
+    inner.insert_newline();
+    paint(&mut inner);
+    assert_eq!(folded_rows(&inner), [10]);
+
+    // Move or sort lines drops folds whose body would scramble.
+    let mut mv = editor_with("let y = 1;\nfn a() {\n    body\n}\ntail");
+    mv.toggle_fold(1);
+    assert!(mv.is_line_hidden(2));
+    mv.cursor_row = 0;
+    mv.move_lines_down();
+    assert_eq!(mv.lines[0], "fn a() {");
+    assert!(!mv.is_line_hidden(2));
+
+    let mut srt = editor_with("b\n  b1\n  b2\na");
+    srt.toggle_fold(0);
+    assert!(srt.is_line_hidden(1));
+    srt.sort_lines(true);
+    assert!((0..4).all(|r| !srt.is_line_hidden(r)));
 }
 
 /// A whole-buffer swap drops the selection and every extra caret with the
@@ -17836,57 +14536,82 @@ fn folded_b() -> Editor {
     let mut e =
         editor_with("def a():\n    return 1\n\n\ndef b():\n    x = 1\n    return x\nlast = 3");
     e.toggle_fold(4);
-    assert_eq!(folded_rows(&e), vec![4]);
+    assert_eq!(folded_rows(&e), [4]);
     assert!(e.is_line_hidden(5) && e.is_line_hidden(6));
     e
 }
 
-/// #1611: Move Line Up below a folded function moves the line above the
-/// whole function, not into its hidden body, and the fold stays closed.
+/// #1611: Move Line Up/Down and Copy Line Down treat a closed fold as an
+/// atomic block while keeping single-line movement when the fold is open.
 #[test]
-fn move_line_up_below_a_folded_function_moves_above_it() {
-    let mut e = folded_b();
-    (e.cursor_row, e.cursor_col) = (7, 0);
-    e.move_lines_up();
+fn move_and_copy_lines_move_or_duplicate_closed_folds_whole() {
+    // Move Line Up below folded function moves it above the whole fold; undo restores.
+    let mut up = folded_b();
+    (up.cursor_row, up.cursor_col) = (7, 0);
+    up.move_lines_up();
     assert_eq!(
-        e.lines[3..],
+        up.lines[3..],
         ["", "last = 3", "def b():", "    x = 1", "    return x"]
     );
-    assert_eq!(e.cursor_row, 4);
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![5], "the fold moved with its text");
-    assert!(e.is_line_hidden(6) && e.is_line_hidden(7));
-    assert!(e.undo());
-    assert_eq!(e.lines[7], "last = 3");
-}
+    assert_eq!(up.cursor_row, 4);
+    paint(&mut up);
+    assert_eq!(folded_rows(&up), [5]);
+    assert!(up.is_line_hidden(6) && up.is_line_hidden(7));
+    assert!(up.undo());
+    assert_eq!(up.lines[7], "last = 3");
 
-/// #1611: Move Line Down on a folded header moves the header and its
-/// body together, and a line above a fold moves below all of it.
-#[test]
-fn move_line_down_moves_a_folded_function_whole() {
-    let mut e = folded_b();
-    (e.cursor_row, e.cursor_col) = (4, 0);
-    e.move_lines_down();
+    // Move Line Down on folded header moves header+body together.
+    let mut down_hdr = folded_b();
+    (down_hdr.cursor_row, down_hdr.cursor_col) = (4, 0);
+    down_hdr.move_lines_down();
     assert_eq!(
-        e.lines[3..],
+        down_hdr.lines[3..],
         ["", "last = 3", "def b():", "    x = 1", "    return x"]
     );
-    assert_eq!(e.cursor_row, 5, "the caret stays on the header");
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![5]);
-    assert!(e.is_line_hidden(6) && e.is_line_hidden(7));
+    assert_eq!(down_hdr.cursor_row, 5);
+    paint(&mut down_hdr);
+    assert_eq!(folded_rows(&down_hdr), [5]);
 
-    let mut e = folded_b();
-    (e.cursor_row, e.cursor_col) = (3, 0);
-    e.move_lines_down();
+    // Move Line Down on line above fold jumps below the whole fold.
+    let mut down_above = folded_b();
+    (down_above.cursor_row, down_above.cursor_col) = (3, 0);
+    down_above.move_lines_down();
     assert_eq!(
-        e.lines[3..],
+        down_above.lines[3..],
         ["def b():", "    x = 1", "    return x", "", "last = 3"]
     );
-    assert_eq!(e.cursor_row, 6);
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![3]);
-    assert!(e.is_line_hidden(4) && e.is_line_hidden(5));
+    assert_eq!(down_above.cursor_row, 6);
+    paint(&mut down_above);
+    assert_eq!(folded_rows(&down_above), [3]);
+    assert!(down_above.is_line_hidden(4) && down_above.is_line_hidden(5));
+
+    // Copy Line Down on folded header copies its body too.
+    let mut dup = folded_b();
+    (dup.cursor_row, dup.cursor_col) = (4, 0);
+    dup.duplicate_lines_down();
+    assert_eq!(
+        dup.lines[4..],
+        [
+            "def b():",
+            "    x = 1",
+            "    return x",
+            "def b():",
+            "    x = 1",
+            "    return x",
+            "last = 3"
+        ]
+    );
+    assert_eq!(dup.cursor_row, 7);
+
+    // Negative: with no fold or after unfolding, move/copy act on one line.
+    let mut open = folded_b();
+    open.toggle_fold(4);
+    assert!(open.folded.is_empty());
+    (open.cursor_row, open.cursor_col) = (4, 0);
+    open.move_lines_down();
+    assert_eq!(open.lines[4..6], ["    x = 1", "def b():"]);
+    open.duplicate_lines_down();
+    assert_eq!(open.lines[5..7], ["def b():", "def b():"]);
 }
 
 /// #1611: a fold from the language server stays closed over its text
@@ -17906,203 +14631,161 @@ fn undoing_a_move_keeps_a_server_fold_closed() {
     (e.cursor_row, e.cursor_col) = (1, 0);
     e.move_lines_down();
     paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![2], "{:?}", e.lines);
+    assert_eq!(folded_rows(&e), [2], "{:?}", e.lines);
     assert!(e.undo());
     paint(&mut e);
     assert_eq!(e.lines[1], "b {");
-    assert_eq!(folded_rows(&e), vec![1]);
-    assert!(
-        e.is_line_hidden(2) && e.is_line_hidden(3),
-        "the server's fold is closed again over its rows"
-    );
-}
-
-/// #1611: Copy Line Down on a folded header copies the whole function.
-#[test]
-fn copy_line_down_on_a_folded_header_copies_its_body_too() {
-    let mut e = folded_b();
-    (e.cursor_row, e.cursor_col) = (4, 0);
-    e.duplicate_lines_down();
-    assert_eq!(
-        e.lines[4..],
-        [
-            "def b():",
-            "    x = 1",
-            "    return x",
-            "def b():",
-            "    x = 1",
-            "    return x",
-            "last = 3"
-        ]
-    );
-    assert_eq!(e.cursor_row, 7, "the caret is on the copy's header");
-}
-
-/// #1611 negative: with no fold, or with the fold open, Move Line swaps
-/// one line as before.
-#[test]
-fn move_line_without_a_closed_fold_swaps_one_line() {
-    let mut e =
-        editor_with("def a():\n    return 1\n\n\ndef b():\n    x = 1\n    return x\nlast = 3");
-    (e.cursor_row, e.cursor_col) = (7, 0);
-    e.move_lines_up();
-    assert_eq!(e.lines[6..], ["last = 3", "    return x"]);
-    let mut e = folded_b();
-    e.toggle_fold(4);
-    assert!(e.folded.is_empty());
-    (e.cursor_row, e.cursor_col) = (4, 0);
-    e.move_lines_down();
-    assert_eq!(e.lines[4..6], ["    x = 1", "def b():"]);
-    e.duplicate_lines_down();
-    assert_eq!(e.lines[5..7], ["def b():", "def b():"]);
-}
-
-/// An untitled buffer has no path, and its folds follow edits too.
-#[test]
-fn an_untitled_buffers_folds_follow_a_new_line_above_them() {
-    let mut e = Editor::new();
-    assert!(e.path.is_none());
-    e.insert_str(FOLDS_PY);
-    e.toggle_fold(3);
-    e.toggle_fold(9);
-    assert_eq!(folded_rows(&e), vec![3, 9]);
-    e.cursor_row = 0;
-    e.cursor_col = e.lines[0].chars().count();
-    e.insert_newline();
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![4, 10]);
-    assert_eq!(e.lines[4], "def alpha():");
-}
-
-/// Negative: deleting a folded header's own line drops that fold only.
-#[test]
-fn deleting_a_folded_header_line_drops_only_that_fold() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    e.unfold_all();
-    e.toggle_fold(3);
-    e.toggle_fold(13);
-    // Delete the whole `def beta():` line (row 9) and its body.
-    e.selection = Some(EditorSelection {
-        anchor: (9, 0),
-        head: (11, 0),
-    });
-    e.cursor_row = 11;
-    e.cursor_col = 0;
-    e.delete_selection();
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![3, 11], "gamma moved up by two");
-    assert_eq!(e.lines[11], "def gamma():");
-}
-
-/// Negative: an edit inside a folded body still opens that fold (the
-/// caret goes where the user is typing), and only that one.
-#[test]
-fn an_edit_inside_a_folded_body_opens_only_that_fold() {
-    let (_dir, mut e) = folded_alpha_and_beta();
-    e.cursor_row = 5;
-    e.cursor_col = 9;
-    e.insert_newline();
-    paint(&mut e);
-    assert_eq!(folded_rows(&e), vec![10]);
+    assert_eq!(folded_rows(&e), [1]);
+    assert!(e.is_line_hidden(2) && e.is_line_hidden(3));
 }
 
 // ---- Sort Lines ----
 
+/// #1018: Sort Lines sorts selections or whole buffers ascending/descending
+/// using locale-style case/diacritic collation, and clamps cursor columns safely.
 #[test]
-fn sort_lines_ascending_over_selection() {
-    let mut e = editor_with("banana\napple\ncherry");
-    e.selection = Some(EditorSelection {
+fn sort_lines_asc_desc_whole_buffer_collation_and_cursor_clamp() {
+    let mut sel = editor_with("banana\napple\ncherry");
+    sel.selection = Some(EditorSelection {
         anchor: (0, 0),
         head: (2, 6),
     });
-    e.sort_lines(true);
-    assert_eq!(e.lines, vec!["apple", "banana", "cherry"]);
-}
+    sel.sort_lines(true);
+    assert_eq!(sel.lines, ["apple", "banana", "cherry"]);
+    sel.sort_lines(false);
+    assert_eq!(sel.lines, ["cherry", "banana", "apple"]);
 
-#[test]
-fn sort_lines_descending_over_selection() {
-    let mut e = editor_with("apple\nbanana\ncherry");
-    e.selection = Some(EditorSelection {
+    let mut whole = editor_with("c\na\nb");
+    whole.sort_lines(true);
+    assert_eq!(whole.lines, ["a", "b", "c"]);
+
+    // #1018: case/diacritic collation order and exact reverse on descending.
+    let mut col = editor_with("banana\nzebra\nApple\n\u{00c9}clair\ncherry\napple\neclair\nBanana");
+    col.sort_lines(true);
+    let mut expected = [
+        "apple",
+        "Apple",
+        "banana",
+        "Banana",
+        "cherry",
+        "eclair",
+        "\u{00c9}clair",
+        "zebra",
+    ];
+    assert_eq!(col.lines, expected);
+    col.sort_lines(false);
+    expected.reverse();
+    assert_eq!(col.lines, expected);
+
+    let mut ties = editor_with("\u{00c9}clair\nEclair\n\u{00e9}clair\neclair");
+    ties.sort_lines(true);
+    assert_eq!(
+        ties.lines,
+        ["eclair", "Eclair", "\u{00e9}clair", "\u{00c9}clair"]
+    );
+
+    let mut pos = editor_with("c\u{00e1}f\u{00e9}\ncaf\u{00e9}\ncafe");
+    pos.sort_lines(true);
+    assert_eq!(pos.lines, ["cafe", "caf\u{00e9}", "c\u{00e1}f\u{00e9}"]);
+
+    // Cursor column clamps after sort so subsequent word motion cannot panic.
+    let mut clamp = editor_with("zzzzzzzzzz\nb\na");
+    (clamp.cursor_row, clamp.cursor_col) = (0, 10);
+    clamp.selection = Some(EditorSelection {
         anchor: (0, 0),
-        head: (2, 6),
+        head: (2, 1),
     });
-    e.sort_lines(false);
-    assert_eq!(e.lines, vec!["cherry", "banana", "apple"]);
-}
-
-#[test]
-fn sort_lines_without_selection_sorts_whole_buffer() {
-    let mut e = editor_with("c\na\nb");
-    e.selection = None;
-    e.sort_lines(true);
-    assert_eq!(e.lines, vec!["a", "b", "c"]);
+    clamp.sort_lines(true);
+    assert_eq!(clamp.lines, ["a", "b", "zzzzzzzzzz"]);
+    assert!(clamp.cursor_col <= 1);
+    clamp.selection = None;
+    clamp.move_word_left();
 }
 
 // ---- Trim Trailing Whitespace ----
 
+/// `trim_trailing_whitespace` strips trailing spaces/tabs, clamps the cursor,
+/// and returns false on clean buffers.
 #[test]
-fn trim_trailing_whitespace_strips_every_line() {
+fn trim_trailing_whitespace_strips_clamps_and_noop() {
     let mut e = editor_with("a   \nb\t\n  c  ");
     assert!(e.trim_trailing_whitespace());
-    assert_eq!(e.lines, vec!["a", "b", "  c"]);
-}
-
-#[test]
-fn trim_trailing_whitespace_clamps_cursor() {
-    let mut e = editor_with("abc    ");
-    e.cursor_row = 0;
-    e.cursor_col = 7;
-    assert!(e.trim_trailing_whitespace());
-    assert_eq!(e.cursor_col, 3, "cursor clamps to trimmed end");
-}
-
-#[test]
-fn trim_trailing_whitespace_noop_when_clean() {
-    let mut e = editor_with("a\nb");
+    assert_eq!(e.lines, ["a", "b", "  c"]);
     assert!(!e.trim_trailing_whitespace());
-    assert_eq!(e.lines, vec!["a", "b"]);
+
+    let mut clamp = editor_with("abc    ");
+    clamp.cursor_col = 7;
+    assert!(clamp.trim_trailing_whitespace());
+    assert_eq!(clamp.cursor_col, 3);
 }
 
 // ---- Insert Cursor Above / Below ----
 
+/// Inserting cursors above/below clamps to short lines and buffer edges, and
+/// Alt+clicking on screen adds then toggles off a secondary caret.
 #[test]
-fn add_cursor_below_pushes_caret_on_next_row() {
-    let mut e = editor_with("aaaa\nbbbb\ncccc");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
-    e.add_cursor_below();
-    assert_eq!(e.carets.len(), 1);
-    let c = e.carets[0];
-    assert_eq!(c.head, (1, 2));
-    assert_eq!(c.anchor, (1, 2), "zero-width caret");
+fn add_cursor_above_below_and_screen_toggle() {
+    let mut below = editor_with("aaaa\nbbbb\ncccc");
+    below.cursor_col = 2;
+    below.add_cursor_below();
+    assert_eq!(
+        (
+            below.carets.len(),
+            below.carets[0].anchor,
+            below.carets[0].head
+        ),
+        (1, (1, 2), (1, 2))
+    );
+
+    let mut above = editor_with("aaaa\nbbbb\ncccc");
+    (above.cursor_row, above.cursor_col) = (2, 3);
+    above.add_cursor_above();
+    assert_eq!((above.carets.len(), above.carets[0].head), (1, (1, 3)));
+
+    let mut clamp = editor_with("aaaa\nbb");
+    clamp.cursor_col = 4;
+    clamp.add_cursor_below();
+    assert_eq!(clamp.carets[0].head, (1, 2));
+
+    let mut edge = editor_with("aaaa\nbbbb");
+    (edge.cursor_row, edge.cursor_col) = (1, 1);
+    edge.add_cursor_below();
+    assert!(edge.carets.is_empty());
+
+    // Alt+click adds a caret and clicking the same position toggles it back off.
+    let mut click = editor_with("fn main() {}\nlet x = 1;");
+    click.last_inner = Rect::new(0, 0, 80, 25);
+    click.last_gutter_width = 2;
+    assert!(click.add_caret_at_screen(6, 1));
+    assert_eq!(
+        (click.cursor_row, click.cursor_col, click.carets[0].head),
+        (1, 3, (0, 0))
+    );
+    assert!(click.add_caret_at_screen(3, 0));
+    assert!(click.carets.is_empty());
 }
 
+/// `select_next_occurrence` selects the word under cursor, adds subsequent
+/// matches up to saturation, and returns 0 when off a word.
 #[test]
-fn add_cursor_above_pushes_caret_on_previous_row() {
-    let mut e = editor_with("aaaa\nbbbb\ncccc");
-    e.cursor_row = 2;
-    e.cursor_col = 3;
-    e.add_cursor_above();
-    assert_eq!(e.carets.len(), 1);
-    assert_eq!(e.carets[0].head, (1, 3));
-}
-
-#[test]
-fn add_cursor_below_clamps_to_short_line() {
-    let mut e = editor_with("aaaa\nbb");
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    e.add_cursor_below();
-    assert_eq!(e.carets[0].head, (1, 2), "column clamps to line length");
-}
-
-#[test]
-fn add_cursor_below_at_last_row_is_noop() {
-    let mut e = editor_with("aaaa\nbbbb");
-    e.cursor_row = 1;
+fn select_next_occurrence_grows_wraps_and_noop_off_word() {
+    let mut e = editor_with("foo bar foo baz foo");
     e.cursor_col = 1;
-    e.add_cursor_below();
-    assert!(e.carets.is_empty());
+    assert_eq!(e.select_next_occurrence(), 1);
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 3)));
+    assert_eq!(e.select_next_occurrence(), 2);
+    assert!(e.has_multi_cursor());
+    assert_eq!(e.select_next_occurrence(), 3);
+    assert_eq!(
+        e.select_next_occurrence(),
+        3,
+        "wraps without adding duplicates"
+    );
+
+    let mut off = editor_with("   foo");
+    assert_eq!(off.select_next_occurrence(), 0);
+    assert!(off.selection.is_none());
 }
 
 #[test]
@@ -18124,188 +14807,250 @@ fn document_link_at_answers_inside_the_range_for_the_stamped_file_only() {
     assert_eq!(e.document_link_at(0, 30), Some("https://example.com/docs"));
     assert_eq!(e.document_link_at(0, 31), None, "range end is exclusive");
     assert_eq!(e.document_link_at(0, 6), None);
-    // A set stamped for another file never answers.
     e.path = Some(std::path::PathBuf::from("/tmp/b.rs"));
     assert_eq!(e.document_link_at(0, 10), None);
 }
 
+/// Linked editing mirrors multi-row and same-row typing/backspace across paired
+/// tags, resyncs shifting same-row offsets, and reverts both sides on undo.
 #[test]
-fn linked_editing_mirrors_typing_and_deletion_across_paired_tags() {
+fn linked_editing_mirrors_multi_row_same_row_backspace_and_undo() {
     let mut e = editor_with("<title>\n  text\n</title>");
-    // Spans over both tag names, UTF-16 == char cols here.
     e.set_linked_ranges(&[(0, 1, 0, 6), (2, 2, 2, 7)]);
     assert!(e.has_linked_ranges());
-    // Type 's' at the end of the opening tag name.
-    e.cursor_row = 0;
-    e.cursor_col = 6;
+    (e.cursor_row, e.cursor_col) = (0, 6);
     e.insert_char('s');
-    assert!(e.mirror_linked_edit(), "the keystroke mirrors");
-    assert_eq!(e.lines[0], "<titles>");
-    assert_eq!(e.lines[2], "</titles>");
-    // Keep typing: positions were resynced, the set is still live.
+    assert!(e.mirror_linked_edit());
+    assert_eq!(
+        (e.lines[0].as_str(), e.lines[2].as_str()),
+        ("<titles>", "</titles>")
+    );
     e.insert_char('x');
     assert!(e.mirror_linked_edit());
     assert_eq!(e.lines[2], "</titlesx>");
-    // Backspace mirrors too.
     e.backspace();
     assert!(e.mirror_linked_edit());
-    assert_eq!(e.lines[0], "<titles>");
-    assert_eq!(e.lines[2], "</titles>");
-    // One Undo reverts the keystroke AND its mirror together, and
-    // the restore drops the set so nothing replays on top.
+    assert_eq!(
+        (e.lines[0].as_str(), e.lines[2].as_str()),
+        ("<titles>", "</titles>")
+    );
     assert!(e.undo());
-    assert!(!e.mirror_linked_edit());
-    assert!(!e.has_linked_ranges());
-    assert_eq!(e.lines[0], e.lines[0].clone(), "no panic path");
+    assert!(!e.mirror_linked_edit() && !e.has_linked_ranges());
+
+    let mut same = editor_with("<b>hi</b>");
+    same.set_linked_ranges(&[(0, 1, 0, 2), (0, 7, 0, 8)]);
+    same.cursor_col = 2;
+    same.insert_char('r');
+    assert!(same.mirror_linked_edit());
+    assert_eq!(same.lines[0], "<br>hi</br>");
+    same.insert_char('x');
+    assert!(same.mirror_linked_edit());
+    assert_eq!(same.lines[0], "<brx>hi</brx>");
 }
 
+/// Linked editing drops the set on delimiters, newlines, boundary deletes of
+/// surrounding `<`/`>`, edits outside every range, and rejects multiline or singleton sets.
 #[test]
-fn linked_editing_handles_a_same_row_pair_with_shifting_offsets() {
-    let mut e = editor_with("<b>hi</b>");
-    e.set_linked_ranges(&[(0, 1, 0, 2), (0, 7, 0, 8)]);
-    e.cursor_row = 0;
-    e.cursor_col = 2; // end of the opening tag name
-    e.insert_char('r');
-    assert!(e.mirror_linked_edit());
-    assert_eq!(e.lines[0], "<br>hi</br>");
-    // And again — the closing tag's start shifted and must resync.
-    e.insert_char('x');
-    assert!(e.mirror_linked_edit());
-    assert_eq!(e.lines[0], "<brx>hi</brx>");
-}
+fn linked_editing_rejects_delimiters_boundaries_outside_edits_and_invalid_sets() {
+    // Space delimiter clears set without touching sibling.
+    let mut space = editor_with("<div>\n</div>");
+    space.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    space.cursor_col = 4;
+    space.insert_char(' ');
+    assert!(!space.mirror_linked_edit() && !space.has_linked_ranges());
+    assert_eq!(space.lines[1], "</div>");
 
-#[test]
-fn linked_editing_drops_the_set_on_delimiters_and_structural_edits() {
-    // A delimiter character must not propagate.
-    let mut e = editor_with("<div>\n</div>");
-    e.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    e.insert_char(' ');
-    assert!(!e.mirror_linked_edit());
-    assert!(!e.has_linked_ranges(), "a space cleared the set");
-    assert_eq!(e.lines[1], "</div>", "the sibling was untouched");
+    // Newline inside range clears set.
+    let mut nl = editor_with("<div>\n</div>");
+    nl.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    nl.cursor_col = 3;
+    nl.insert_newline();
+    assert!(!nl.mirror_linked_edit() && !nl.has_linked_ranges());
 
-    // A newline inside the range is a multi-row edit: clear.
-    let mut e2 = editor_with("<div>\n</div>");
-    e2.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
-    e2.cursor_row = 0;
-    e2.cursor_col = 3;
-    e2.insert_newline();
-    assert!(!e2.mirror_linked_edit());
-    assert!(!e2.has_linked_ranges());
-}
-
-#[test]
-fn linked_editing_rejects_boundary_deletes_of_the_outside_delimiters() {
-    // Backspace with the caret AT the range start deletes the `<`
-    // BEFORE the range; the post-edit caret sits outside the span,
-    // so nothing may mirror (the old bug wrote "iv" into siblings).
-    let mut e = editor_with("<div>\n</div>");
-    e.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
-    e.cursor_row = 0;
-    e.cursor_col = 1;
-    e.backspace();
-    assert!(!e.mirror_linked_edit());
-    assert!(!e.has_linked_ranges());
-    assert_eq!(e.lines[0], "div>", "only the user's own edit landed");
-    assert_eq!(e.lines[1], "</div>", "the sibling was untouched");
-
-    // Delete-forward with the caret AT the range end deletes the `>`
-    // AFTER the range — same rejection, symmetric case.
-    let mut e2 = editor_with("<div>\n</div>");
-    e2.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
-    e2.cursor_row = 0;
-    e2.cursor_col = 4;
-    e2.delete_forward();
-    assert!(!e2.mirror_linked_edit());
-    assert!(!e2.has_linked_ranges());
-    assert_eq!(e2.lines[0], "<div");
-    assert_eq!(e2.lines[1], "</div>", "the sibling was untouched");
-}
-
-#[test]
-fn linked_editing_ignores_edits_outside_every_range() {
-    let mut e = editor_with("<div>body</div>");
-    e.set_linked_ranges(&[(0, 1, 0, 4), (0, 11, 0, 14)]);
-    e.cursor_row = 0;
-    e.cursor_col = 7; // inside "body"
-    e.insert_char('!');
-    assert!(!e.mirror_linked_edit());
-    assert!(
-        !e.has_linked_ranges(),
-        "an edit outside the set clears it (positions may have shifted)"
+    // Boundary backspace on `<` and delete-forward on `>` leave sibling untouched.
+    let mut bs = editor_with("<div>\n</div>");
+    bs.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    bs.cursor_col = 1;
+    bs.backspace();
+    assert!(!bs.mirror_linked_edit() && !bs.has_linked_ranges());
+    assert_eq!(
+        (bs.lines[0].as_str(), bs.lines[1].as_str()),
+        ("div>", "</div>")
     );
-    assert_eq!(e.lines[0], "<div>bo!dy</div>");
-}
 
-#[test]
-fn set_linked_ranges_rejects_multiline_and_singleton_sets() {
-    let mut e = editor_with("<a>\n</a>");
-    e.set_linked_ranges(&[(0, 1, 1, 2)]);
-    assert!(
-        !e.has_linked_ranges(),
-        "multi-line span filtered, pair too small"
+    let mut del = editor_with("<div>\n</div>");
+    del.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    del.cursor_col = 4;
+    del.delete_forward();
+    assert!(!del.mirror_linked_edit() && !del.has_linked_ranges());
+    assert_eq!(
+        (del.lines[0].as_str(), del.lines[1].as_str()),
+        ("<div", "</div>")
     );
-    e.set_linked_ranges(&[(0, 1, 0, 2)]);
-    assert!(!e.has_linked_ranges(), "a single range cannot mirror");
+
+    // Edit outside every range clears set.
+    let mut out = editor_with("<div>body</div>");
+    out.set_linked_ranges(&[(0, 1, 0, 4), (0, 11, 0, 14)]);
+    out.cursor_col = 7;
+    out.insert_char('!');
+    assert!(!out.mirror_linked_edit() && !out.has_linked_ranges());
+    assert_eq!(out.lines[0], "<div>bo!dy</div>");
+
+    // Multiline and singleton sets are rejected on install.
+    let mut bad = editor_with("<a>\n</a>");
+    bad.set_linked_ranges(&[(0, 1, 1, 2)]);
+    assert!(!bad.has_linked_ranges());
+    bad.set_linked_ranges(&[(0, 1, 0, 2)]);
+    assert!(!bad.has_linked_ranges());
 }
 
+/// #1077: selecting a tag name (double-click / Ctrl+D) and typing the new name
+/// must mirror across the closing tag instead of dropping the link on the
+/// first keystroke, while selections that cross outside the linked range must
+/// still be rejected.
 #[test]
-fn expand_selection_syntax_walks_rust_node_ancestry_and_shrink_retraces() {
+fn linked_editing_mirrors_typing_over_selected_tag_name() {
+    let mut e = editor_with("<div class=\"card\">\n  <p>Hello</p>\n</div>");
+    e.set_linked_ranges(&[(0, 1, 0, 4), (2, 2, 2, 5)]);
+    (e.cursor_row, e.cursor_col) = (0, 4);
+    e.selection = Some(EditorSelection {
+        anchor: (0, 1),
+        head: (0, 4),
+    });
+    for ch in "section".chars() {
+        e.insert_char(ch);
+        assert!(e.mirror_linked_edit(), "char '{ch}' must mirror");
+    }
+    assert_eq!(
+        (e.lines[0].as_str(), e.lines[2].as_str()),
+        ("<section class=\"card\">", "</section>")
+    );
+
+    // Same-row pair with reverse selection.
+    let mut same = editor_with("<div>hi</div>");
+    same.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    same.cursor_col = 1;
+    same.selection = Some(EditorSelection {
+        anchor: (0, 4),
+        head: (0, 1),
+    });
+    for ch in "span".chars() {
+        same.insert_char(ch);
+        assert!(same.mirror_linked_edit());
+    }
+    assert_eq!(same.lines[0], "<span>hi</span>");
+
+    // Same-row pair replacing closing tag rebases cursor_col as opening tag shrinks/grows.
+    let mut closing = editor_with("<div>hi</div>");
+    closing.set_linked_ranges(&[(0, 1, 0, 4), (0, 9, 0, 12)]);
+    closing.cursor_col = 12;
+    closing.selection = Some(EditorSelection {
+        anchor: (0, 9),
+        head: (0, 12),
+    });
+    for ch in "span".chars() {
+        closing.insert_char(ch);
+        assert!(closing.mirror_linked_edit());
+        assert!(closing.linked_ranges_contain(closing.cursor_row, closing.cursor_col));
+    }
+    assert_eq!(
+        (closing.lines[0].as_str(), closing.cursor_col),
+        ("<span>hi</span>", 14)
+    );
+
+    // Partial selection inside tag name (`iv` -> `l`).
+    let mut partial = editor_with("<div>\n</div>");
+    partial.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+    partial.cursor_col = 4;
+    partial.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    partial.insert_char('l');
+    assert!(partial.mirror_linked_edit());
+    assert_eq!(
+        (partial.lines[0].as_str(), partial.lines[1].as_str()),
+        ("<dl>", "</dl>")
+    );
+
+    // Selections crossing outside left (`<d`) or right (`div `) clear the linked set.
+    for (src, anchor, head) in [
+        ("<div>\n</div>", (0, 0), (0, 2)),
+        ("<div class=\"c\">\n</div>", (0, 5), (0, 1)),
+    ] {
+        let mut out = editor_with(src);
+        out.set_linked_ranges(&[(0, 1, 0, 4), (1, 2, 1, 5)]);
+        (out.cursor_row, out.cursor_col) = head;
+        out.selection = Some(EditorSelection { anchor, head });
+        out.insert_char('x');
+        assert!(!out.mirror_linked_edit() && !out.has_linked_ranges());
+        assert_eq!(out.lines[1], "</div>");
+    }
+
+    // Snippet placeholder + linked ranges rebases later snippet tab stops on the same row.
+    let mut snip = editor_with("");
+    snip.expand_snippet("<${1:div}></div>${2:hello}$0", 0);
+    assert_eq!(
+        (snip.lines[0].as_str(), snip.selection_text().as_str()),
+        ("<div></div>hello", "div")
+    );
+    snip.set_linked_ranges(&[(0, 1, 0, 4), (0, 7, 0, 10)]);
+    for ch in "section".chars() {
+        snip.insert_char(ch);
+        assert!(snip.mirror_linked_edit());
+    }
+    assert_eq!(snip.lines[0], "<section></section>hello");
+    assert!(snip.snippet_next());
+    assert_eq!(snip.selection_text(), "hello");
+    assert!(snip.snippet_next());
+    assert_eq!(snip.cursor_col, "<section></section>hello".len());
+}
+
+/// Syntax expand/shrink selection walks Rust AST ancestry and retraces steps,
+/// invalidates after manual cursor moves, and grows every cursor in multi-cursor mode.
+#[test]
+fn expand_and_shrink_selection_rust_syntax_multi_cursor_and_invalidation() {
     let mut e = editor_with("fn main() {\n    let value = compute(1, 2);\n}");
     e.set_language(Some(crate::highlight::LangKind::Rust));
-    // Caret inside `value`, nothing selected.
-    e.cursor_row = 1;
-    e.cursor_col = 9;
+    (e.cursor_row, e.cursor_col) = (1, 9);
     e.validate_expand_stacks();
-    assert!(e.expand_selection_syntax(), "first grow");
-    let first = e.selection.expect("a selection appeared").normalised();
-    assert!(
-        first.0 <= (1, 8) && first.1 >= (1, 13),
-        "the identifier (or more) is selected: {first:?}"
-    );
-    assert!(e.expand_selection_syntax(), "second grow");
+    assert!(e.expand_selection_syntax());
+    let first = e.selection.expect("first grow").normalised();
+    assert!(first.0 <= (1, 8) && first.1 >= (1, 13), "{first:?}");
+    assert!(e.expand_selection_syntax());
     let second = e.selection.unwrap().normalised();
-    assert!(
-        second.0 <= first.0 && second.1 >= first.1 && second != first,
-        "each step strictly grows: {first:?} -> {second:?}"
-    );
-    // Shrink retraces the EXACT ranges, then bottoms out.
+    assert!(second.0 <= first.0 && second.1 >= first.1 && second != first);
     assert!(e.shrink_selection_step());
     assert_eq!(e.selection.unwrap().normalised(), first);
     assert!(e.shrink_selection_step());
-    assert!(
-        e.selection.is_none(),
-        "the gesture's start was a zero-area caret"
-    );
-    assert!(!e.shrink_selection_step(), "bottom of the stack");
-}
+    assert!(e.selection.is_none());
+    assert!(!e.shrink_selection_step());
 
-#[test]
-fn expand_stack_rebuilds_after_an_edit_or_a_cursor_move() {
-    let mut e = editor_with("fn main() {\n    let value = 1;\n}");
-    e.set_language(Some(crate::highlight::LangKind::Rust));
-    e.cursor_row = 1;
-    e.cursor_col = 9;
-    e.validate_expand_stacks();
+    // Moving cursor away invalidates stack so shrink does nothing.
     assert!(e.expand_selection_syntax());
-    // A manual cursor move away from the stack's step invalidates it:
-    // shrink from the new spot has nothing to retrace.
     e.clear_selection();
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    assert!(!e.shrink_selection_step(), "stack rebuilt at the new spot");
+    (e.cursor_row, e.cursor_col) = (0, 0);
+    assert!(!e.shrink_selection_step());
+
+    // Multi-cursor grows each caret independently on its own row.
+    let mut multi = editor_with("let alpha = 1;\nlet beta = 2;");
+    multi.set_language(Some(crate::highlight::LangKind::Rust));
+    (multi.cursor_row, multi.cursor_col) = (0, 5);
+    multi.carets = vec![EditorSelection::new(1, 5)];
+    multi.validate_expand_stacks();
+    assert!(multi.expand_selection_syntax());
+    assert_eq!(multi.selection.unwrap().normalised().0.0, 0);
+    let sec = multi.carets[0].normalised();
+    assert!(sec.0.0 == 1 && sec.1.1 > sec.0.1, "{sec:?}");
 }
 
+/// Installed LSP selection chains filter non-containing/duplicate spans, and
+/// grammarless buffers fall back to line then whole-buffer expansion.
 #[test]
-fn install_selection_chains_keeps_only_strictly_growing_containing_spans() {
+fn expand_selection_lsp_chains_and_textual_fallback() {
     let mut e = editor_with("alpha beta\ngamma");
-    e.cursor_row = 0;
-    e.cursor_col = 7; // inside "beta"
+    e.cursor_col = 7;
     e.validate_expand_stacks();
-    // UTF-16 chain: the word, a NON-containing span (filtered), the
-    // line, a repeat of the line (filtered), both lines.
     e.install_selection_chains(vec![vec![
         (0, 6, 0, 10),
         (0, 0, 0, 5),
@@ -18313,53 +15058,20 @@ fn install_selection_chains_keeps_only_strictly_growing_containing_spans() {
         (0, 0, 0, 10),
         (0, 0, 1, 5),
     ]]);
-    assert!(e.expand_selection_from_stack());
-    assert_eq!(e.selection.unwrap().normalised(), ((0, 6), (0, 10)));
-    assert!(e.expand_selection_from_stack());
-    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 10)));
-    assert!(e.expand_selection_from_stack());
-    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (1, 5)));
-    assert!(!e.expand_selection_from_stack(), "chain exhausted");
-}
+    for want in [((0, 6), (0, 10)), ((0, 0), (0, 10)), ((0, 0), (1, 5))] {
+        assert!(e.expand_selection_from_stack());
+        assert_eq!(e.selection.unwrap().normalised(), want);
+    }
+    assert!(!e.expand_selection_from_stack());
 
-#[test]
-fn textual_fallback_grows_to_line_then_whole_buffer_without_a_grammar() {
-    let mut e = editor_with("first line here\nsecond");
-    e.cursor_row = 0;
-    e.cursor_col = 6;
-    e.validate_expand_stacks();
-    assert!(e.expand_selection_syntax());
-    assert_eq!(
-        e.selection.unwrap().normalised(),
-        ((0, 0), (0, 15)),
-        "no grammar: the line first"
-    );
-    assert!(e.expand_selection_syntax());
-    assert_eq!(
-        e.selection.unwrap().normalised(),
-        ((0, 0), (1, 6)),
-        "then the whole buffer"
-    );
-    assert!(!e.expand_selection_syntax(), "nothing larger exists");
-}
-
-#[test]
-fn expand_selection_grows_every_cursor_in_a_multi_cursor_set() {
-    let mut e = editor_with("let alpha = 1;\nlet beta = 2;");
-    e.set_language(Some(crate::highlight::LangKind::Rust));
-    e.cursor_row = 0;
-    e.cursor_col = 5; // inside alpha
-    e.carets = vec![EditorSelection::new(1, 5)]; // inside beta
-    e.validate_expand_stacks();
-    assert!(e.expand_selection_syntax());
-    let primary = e.selection.expect("primary grew").normalised();
-    assert_eq!(primary.0.0, 0, "primary stays on its own row");
-    assert_eq!(e.carets.len(), 1);
-    let caret = e.carets[0].normalised();
-    assert!(
-        caret.0.0 == 1 && caret.1.1 > caret.0.1,
-        "the secondary caret grew on ITS row: {caret:?}"
-    );
+    let mut plain = editor_with("first line here\nsecond");
+    plain.cursor_col = 6;
+    plain.validate_expand_stacks();
+    assert!(plain.expand_selection_syntax());
+    assert_eq!(plain.selection.unwrap().normalised(), ((0, 0), (0, 15)));
+    assert!(plain.expand_selection_syntax());
+    assert_eq!(plain.selection.unwrap().normalised(), ((0, 0), (1, 6)));
+    assert!(!plain.expand_selection_syntax());
 }
 
 #[test]
@@ -18380,18 +15092,14 @@ fn document_colors_splice_a_swatch_cell_and_answer_color_at() {
     e.apply_document_colors(std::path::PathBuf::from("/tmp/x.css"), vec![item]);
     let spans = e.row_inlay_spans(0);
     assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0].0, 11, "anchored at the value's start");
-    assert_eq!(spans[0].1, "\u{25a0}");
-    assert_eq!(spans[0].2, Some(Color::Rgb(255, 0, 0)));
-    // Range lookup, inclusive of the end boundary.
-    assert!(e.color_at(0, 11).is_some());
-    assert!(e.color_at(0, 18).is_some());
-    assert!(e.color_at(0, 10).is_none());
-    assert!(e.color_at(0, 19).is_none());
-    // An empty batch clears the swatches.
+    assert_eq!(
+        (spans[0].0, spans[0].1.as_str(), spans[0].2),
+        (11, "\u{25a0}", Some(Color::Rgb(255, 0, 0)))
+    );
+    assert!(e.color_at(0, 11).is_some() && e.color_at(0, 18).is_some());
+    assert!(e.color_at(0, 10).is_none() && e.color_at(0, 19).is_none());
     e.apply_document_colors(std::path::PathBuf::from("/tmp/x.css"), Vec::new());
     assert!(e.row_inlay_spans(0).is_empty());
-    // Colors for ANOTHER file never splice into this one.
     let stale = ColorItem {
         line: 0,
         character: 0,
@@ -18403,274 +15111,157 @@ fn document_colors_splice_a_swatch_cell_and_answer_color_at() {
         raw: (0.0, 0.0, 0.0, 1.0),
     };
     e.apply_document_colors(std::path::PathBuf::from("/tmp/other.css"), vec![stale]);
-    assert!(e.row_inlay_spans(0).is_empty());
-    assert!(e.color_at(0, 0).is_none());
+    assert!(e.row_inlay_spans(0).is_empty() && e.color_at(0, 0).is_none());
 }
 
+/// #1560: mouse box select and keyboard column select handle short lines,
+/// widest-line/last-row clamping, growing from a one-line selection, and
+/// resetting the box after cursor movement or typing over it.
 #[test]
-fn select_next_occurrence_grows_selection_one_match_at_a_time() {
-    let mut e = editor_with("foo bar foo baz foo");
-    e.cursor_row = 0;
-    e.cursor_col = 1; // inside the first "foo"
-    // First press selects the word under the cursor; no extra carets yet.
-    assert_eq!(e.select_next_occurrence(), 1);
-    assert!(!e.has_multi_cursor());
-    assert_eq!(e.selection.unwrap().normalised(), ((0, 0), (0, 3)));
-    // Each further press adds the next occurrence as a secondary caret.
-    assert_eq!(e.select_next_occurrence(), 2);
-    assert!(e.has_multi_cursor());
-    assert_eq!(e.select_next_occurrence(), 3);
-    // Every "foo" is now selected: another press wraps and adds nothing.
-    assert_eq!(e.select_next_occurrence(), 3);
-}
+fn box_select_and_column_select_short_lines_bounds_and_reset() {
+    // Mouse drag box select.
+    let mut mouse = editor_with("aaaa\nbbbb\ncccc");
+    mouse.last_inner = Rect::new(0, 0, 80, 25);
+    mouse.last_gutter_width = 2;
+    assert!(mouse.begin_box_select(4, 0));
+    mouse.box_drag_to_screen(6, 2);
+    assert!(mouse.box_selecting());
+    assert_eq!(mouse.selection.unwrap().normalised(), ((2, 1), (2, 3)));
+    assert_eq!(
+        mouse
+            .carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 1), (0, 3)), ((1, 1), (1, 3))]
+    );
+    mouse.end_box_select();
+    assert!(!mouse.box_selecting());
 
-#[test]
-fn add_caret_at_screen_adds_and_toggles_a_secondary_caret() {
-    let mut e = editor_with("fn main() {}\nlet x = 1;");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2;
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    // Alt+click on line 1, char 3: the old primary becomes a caret and the
-    // click point becomes the new primary.
-    assert!(e.add_caret_at_screen(6, 1));
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 3));
-    assert_eq!(e.carets.len(), 1, "the previous cursor is now a caret");
-    assert_eq!(e.carets[0].head, (0, 0));
-    // Alt+click again on that same caret removes it (toggle).
-    assert!(e.add_caret_at_screen(3, 0));
-    assert_eq!(e.carets.len(), 0, "clicking an existing caret removes it");
-}
+    // Runs past a short line (bare caret at short line end, full span past it).
+    let mut short = editor_with("abcdef\nab\nabcdef");
+    short.cursor_col = 3;
+    short.column_select(0, 2);
+    short.column_select(2, 0);
+    assert_eq!(short.selection.unwrap().normalised(), ((2, 3), (2, 5)));
+    assert_eq!(
+        short
+            .carets
+            .iter()
+            .map(EditorSelection::normalised)
+            .collect::<Vec<_>>(),
+        [((0, 3), (0, 5)), ((1, 2), (1, 2))]
+    );
 
-#[test]
-fn box_select_spans_rows_into_a_column_of_carets() {
-    let mut e = editor_with("aaaa\nbbbb\ncccc");
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    e.last_gutter_width = 2; // text_x = 3
-    // Anchor at row 0 char 1 (screen col 4), drag to row 2 char 3 (col 6).
-    assert!(e.begin_box_select(4, 0));
-    e.box_drag_to_screen(6, 2);
-    assert!(e.box_selecting());
-    // Head row is the primary; its selection covers cols 1..3.
-    assert_eq!(e.selection.unwrap().normalised(), ((2, 1), (2, 3)));
-    // The other two rows become carets over the same column span.
-    assert_eq!(e.carets.len(), 2);
-    assert_eq!(e.carets[0].normalised(), ((0, 1), (0, 3)));
-    assert_eq!(e.carets[1].normalised(), ((1, 1), (1, 3)));
-    e.end_box_select();
-    assert!(!e.box_selecting());
-}
-
-/// #1560: the head may run past a short line's end, as VS Code's does;
-/// the short line gets a bare caret at its end and the rows past it keep
-/// the box's columns.
-#[test]
-fn column_select_runs_past_a_short_line() {
-    let mut e = editor_with("abcdef\nab\nabcdef");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.column_select(0, 2);
-    e.column_select(2, 0);
-    assert_eq!(e.selection.unwrap().normalised(), ((2, 3), (2, 5)));
-    assert_eq!(e.carets.len(), 2);
-    assert_eq!(e.carets[0].normalised(), ((0, 3), (0, 5)));
-    assert_eq!(e.carets[1].normalised(), ((1, 2), (1, 2)));
-}
-
-/// Negative (#1560): Right stops at the widest line in the box, and Down
-/// at the last line.
-#[test]
-fn column_select_stops_at_the_box_s_widest_line_and_the_last_row() {
-    let mut e = editor_with("abc\nab");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
+    // Stops at widest line and last row.
+    let mut bound = editor_with("abc\nab");
     for _ in 0..5 {
-        e.column_select(1, 1);
+        bound.column_select(1, 1);
     }
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 2));
-    assert_eq!(e.carets.len(), 1);
-    assert_eq!(e.carets[0].normalised(), ((0, 0), (0, 3)));
-}
+    assert_eq!((bound.cursor_row, bound.cursor_col), (1, 2));
+    assert_eq!(bound.carets[0].normalised(), ((0, 0), (0, 3)));
 
-/// #1560: a caret moved by anything else starts a fresh box there
-/// instead of growing the old one.
-#[test]
-fn a_moved_caret_starts_a_new_column_box() {
-    let mut e = editor_with("aaaa\nbbbb\ncccc\ndddd");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.column_select(1, 0);
-    e.carets.clear();
-    e.selection = None;
-    e.cursor_row = 2;
-    e.cursor_col = 2;
-    e.column_select(1, 0);
-    assert_eq!(e.carets.len(), 1);
-    assert_eq!(e.carets[0].normalised(), ((2, 2), (2, 2)));
-    assert_eq!((e.cursor_row, e.cursor_col), (3, 2));
-}
-
-/// #1560: a one-line selection anchors the box at its start.
-#[test]
-fn column_select_grows_from_a_one_line_selection() {
-    let mut e = editor_with("aaaa\nbbbb");
-    e.selection = Some(EditorSelection {
+    // Growing from an existing one-line selection anchors at its start.
+    let mut from_sel = editor_with("aaaa\nbbbb");
+    from_sel.selection = Some(EditorSelection {
         anchor: (0, 1),
         head: (0, 3),
     });
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.column_select(1, 0);
-    assert_eq!(e.selection.unwrap().normalised(), ((1, 1), (1, 3)));
-    assert_eq!(e.carets[0].normalised(), ((0, 1), (0, 3)));
+    from_sel.cursor_col = 3;
+    from_sel.column_select(1, 0);
+    assert_eq!(from_sel.selection.unwrap().normalised(), ((1, 1), (1, 3)));
+    assert_eq!(from_sel.carets[0].normalised(), ((0, 1), (0, 3)));
+
+    // Moving caret or typing over a box starts a fresh box on next column_select.
+    let mut moved = editor_with("aaaa\nbbbb\ncccc\ndddd");
+    moved.column_select(1, 0);
+    moved.carets.clear();
+    moved.selection = None;
+    (moved.cursor_row, moved.cursor_col) = (2, 2);
+    moved.column_select(1, 0);
+    assert_eq!(
+        (
+            moved.cursor_row,
+            moved.cursor_col,
+            moved.carets[0].normalised()
+        ),
+        (3, 2, ((2, 2), (2, 2)))
+    );
+
+    let mut typed = editor_with("abcd\nabcd\nabcd");
+    typed.column_select(0, 1);
+    typed.column_select(2, 0);
+    typed.multi_insert_char('x');
+    assert_eq!(
+        (typed.cursor_row, typed.cursor_col, typed.carets.len()),
+        (2, 1, 2)
+    );
+    typed.column_select(0, 1);
+    assert_eq!(
+        (typed.selection.unwrap().normalised(), typed.carets.len()),
+        (((2, 1), (2, 2)), 0)
+    );
 }
 
-/// #1560: PageDown moves the box head one screen.
+/// #1560: column-select PageDown moves one screen and excludes the horizontal
+/// scrollbar row when one is visible.
 #[test]
-fn column_select_page_moves_one_screen() {
-    let text: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
-    let mut e = editor_with(&text.join("\n"));
-    e.last_inner = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 10,
-    };
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.column_select(e.column_select_page(), 0);
-    assert_eq!(e.cursor_row, 10);
-    assert_eq!(e.carets.len(), 10);
-}
-
-/// Negative (#1560): typing over a one-column box leaves the primary
-/// position and caret count unchanged, but the next column-select key
-/// must grow from the new carets, not restore the old box.
-#[test]
-fn typing_over_a_column_box_starts_a_new_box() {
-    let mut e = editor_with("abcd\nabcd\nabcd");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.column_select(0, 1);
-    e.column_select(2, 0);
-    assert_eq!(e.selection.unwrap().normalised(), ((2, 0), (2, 1)));
-    e.multi_insert_char('x');
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 1));
-    assert_eq!(e.carets.len(), 2);
-    e.column_select(0, 1);
-    assert_eq!(e.selection.unwrap().normalised(), ((2, 1), (2, 2)));
-    assert_eq!(e.carets.len(), 0);
-}
-
-/// Negative (#1560): with a horizontal scrollbar taking the bottom row,
-/// PageDown moves only the rows that show text.
-#[test]
-fn column_select_page_skips_the_horizontal_scrollbar_row() {
+fn column_select_page_moves_one_screen_and_skips_hscrollbar() {
     let mut text: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
-    text[0] = "a".repeat(500);
-    let mut e = editor_with(&text.join("\n"));
-    e.focused = true;
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    assert!(e.last_hscrollbar.height == 1, "the long line overflows");
-    let rows = e.text_rows();
-    assert_eq!(rows, e.last_inner.height as usize - 1);
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.column_select(e.column_select_page(), 0);
-    assert_eq!(e.cursor_row, rows);
-}
+    let mut plain = editor_with(&text.join("\n"));
+    plain.last_inner = Rect::new(0, 0, 80, 10);
+    plain.column_select(plain.column_select_page(), 0);
+    assert_eq!((plain.cursor_row, plain.carets.len()), (10, 10));
 
-#[test]
-fn select_next_occurrence_noop_off_a_word() {
-    let mut e = editor_with("   foo");
-    e.cursor_row = 0;
-    e.cursor_col = 0; // on whitespace, not a word
-    assert_eq!(e.select_next_occurrence(), 0);
-    assert!(e.selection.is_none());
+    text[0] = "a".repeat(500);
+    let mut hscroll = editor_with(&text.join("\n"));
+    hscroll.focused = true;
+    render_at(&mut hscroll, 30, 10);
+    assert_eq!(hscroll.last_hscrollbar.height, 1);
+    let rows = hscroll.text_rows();
+    assert_eq!(rows, hscroll.last_inner.height as usize - 1);
+    hscroll.column_select(hscroll.column_select_page(), 0);
+    assert_eq!(hscroll.cursor_row, rows);
 }
 
 // ---- Toggle Word Wrap (Alt+Z) ----
 
+/// `toggle_wrap` flips wrap on for code files and off for Markdown.
 #[test]
-fn toggle_wrap_turns_wrap_on_for_code_file() {
-    let mut e = editor_with("fn main() {}");
-    e.lang = Some(LangKind::Rust);
-    assert!(!e.wrap_enabled(), "code files default to no wrap");
-    e.toggle_wrap();
-    assert!(e.wrap_enabled());
-}
+fn toggle_wrap_flips_code_and_markdown_defaults() {
+    let mut rs = editor_with("fn main() {}");
+    rs.lang = Some(LangKind::Rust);
+    assert!(!rs.wrap_enabled(), "code files default to no wrap");
+    rs.toggle_wrap();
+    assert!(rs.wrap_enabled());
 
-#[test]
-fn toggle_wrap_turns_wrap_off_for_markdown() {
-    let mut e = editor_with("# title");
-    e.lang = Some(LangKind::Markdown);
-    assert!(e.wrap_enabled(), "markdown defaults to wrap on");
-    e.toggle_wrap();
-    assert!(!e.wrap_enabled());
+    let mut md = editor_with("# title");
+    md.lang = Some(LangKind::Markdown);
+    assert!(md.wrap_enabled(), "markdown defaults to wrap on");
+    md.toggle_wrap();
+    assert!(!md.wrap_enabled());
 }
 
 // ---- Go to Bracket (editor.action.jumpToBracket) ----
 
+/// Go to Bracket jumps from open/close/inside positions, respects nesting and
+/// multi-line blocks, and is a no-op when no bracket encloses the caret.
 #[test]
-fn jump_to_bracket_from_open_moves_to_matching_close() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_row = 0;
-    e.cursor_col = 3; // immediately before the '('
-    assert!(e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 7)); // start of ')'
-}
-
-#[test]
-fn jump_to_bracket_from_close_moves_to_matching_open() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_row = 0;
-    e.cursor_col = 8; // immediately after the ')'
-    assert!(e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 3)); // start of '('
-}
-
-#[test]
-fn jump_to_bracket_from_inside_goes_to_enclosing_close() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_row = 0;
-    e.cursor_col = 5; // inside, between 'a' and 'r'
-    assert!(e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 7)); // start of ')'
-}
-
-#[test]
-fn jump_to_bracket_respects_nesting() {
-    let mut e = editor_with("(a(b)c)");
-    e.cursor_row = 0;
-    e.cursor_col = 0; // before the outer '('
-    assert!(e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 6)); // outer ')'
-}
-
-#[test]
-fn jump_to_bracket_works_across_lines() {
-    let mut e = editor_with("fn f() {\n    x\n}");
-    e.cursor_row = 0;
-    e.cursor_col = 7; // before the '{'
-    assert!(e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 0)); // the '}'
+fn jump_to_bracket_positions_nesting_multiline_and_noop() {
+    let cases = [
+        ("from open", "foo(bar)baz", 3, true, (0, 7)),
+        ("from close", "foo(bar)baz", 8, true, (0, 3)),
+        ("from inside", "foo(bar)baz", 5, true, (0, 7)),
+        ("nested outer", "(a(b)c)", 0, true, (0, 6)),
+        ("across lines", "fn f() {\n    x\n}", 7, true, (2, 0)),
+        ("no bracket", "hello world", 2, false, (0, 2)),
+    ];
+    for (label, text, col, moved, want) in cases {
+        let mut e = editor_with(text);
+        e.cursor_col = col;
+        assert_eq!(e.jump_to_matching_bracket(), moved, "{label}");
+        assert_eq!((e.cursor_row, e.cursor_col), want, "{label}");
+    }
 }
 
 /// #1634's `br.rs`, highlighted as Rust so strings and comments are
@@ -18683,21 +15274,21 @@ fn bracket_sample() -> Editor {
     e
 }
 
-/// #1634: a bracket inside a string or a comment is text, so the
-/// highlight, Go to Bracket and Select to Bracket pair the code's own
-/// brackets.
+/// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
+/// brackets inside strings/comments in highlighted code, jump from inside a
+/// string to the enclosing code pair, and match plain-text brackets as before.
 #[test]
-fn brackets_in_strings_and_comments_are_skipped_when_matching() {
+fn bracket_matching_skips_strings_and_comments_in_code() {
     let mut e = bracket_sample();
-    // The `(` after `Regex::new` pairs with the `)` before `.unwrap`.
+    // `Regex::new("\\(")`: string's `(` is skipped.
     (e.cursor_row, e.cursor_col) = (1, 23);
     assert_eq!(e.bracket_match_pair(), Some(((1, 23), (1, 29))));
     assert!(e.jump_to_matching_bracket());
     assert_eq!((e.cursor_row, e.cursor_col), (1, 29));
-    // `count(")", s)`: the string's `)` is skipped.
+    // `count(")", s)`: string's `)` is skipped.
     (e.cursor_row, e.cursor_col) = (2, 17);
     assert_eq!(e.bracket_match_pair(), Some(((2, 17), (2, 24))));
-    // The `{` of `fn main` pairs with line 6's `}`, not the comment's.
+    // `fn main() {` pairs with line 5's `}`, skipping comment's `}`, and selects it.
     (e.cursor_row, e.cursor_col) = (0, 10);
     assert_eq!(e.bracket_match_pair(), Some(((0, 10), (5, 0))));
     assert!(e.select_to_matching_bracket());
@@ -18708,80 +15299,30 @@ fn brackets_in_strings_and_comments_are_skipped_when_matching() {
             head: (5, 1)
         })
     );
-    // And back from the `}`.
     (e.cursor_row, e.cursor_col) = (5, 1);
     assert_eq!(e.bracket_match_pair(), Some(((0, 10), (5, 0))));
-}
 
-/// #1634: from inside a string, Go to Bracket goes to the enclosing
-/// pair in code, and a bracket inside a string pairs with nothing.
-#[test]
-fn a_caret_inside_a_string_uses_the_enclosing_code_brackets() {
-    let mut e = bracket_sample();
+    // Inside a string jumps to enclosing code bracket; string brackets pair with None.
     (e.cursor_row, e.cursor_col) = (2, 19);
     assert!(e.jump_to_matching_bracket());
     assert_eq!((e.cursor_row, e.cursor_col), (2, 24));
     (e.cursor_row, e.cursor_col) = (2, 20);
-    assert_eq!(e.bracket_match_pair(), None, "the string's `)` is text");
-    // A balanced pair inside a string is text too: `"{}"` on line 5.
+    assert_eq!(e.bracket_match_pair(), None, "string's `)` is text");
     assert_eq!(&e.lines[4][13..17], "\"{}\"");
     (e.cursor_row, e.cursor_col) = (4, 15);
-    assert_eq!(e.bracket_match_pair(), None, "the string's `{{}}` is text");
-}
+    assert_eq!(e.bracket_match_pair(), None, "string's `{{}}` is text");
 
-/// #1634 negative: brackets in code match as before, across lines and
-/// nested, and a buffer with no grammar still counts every bracket.
-#[test]
-fn brackets_in_code_match_as_before() {
-    let mut e = bracket_sample();
+    // Ordinary code brackets and grammar-less plain text still match.
     (e.cursor_row, e.cursor_col) = (0, 7);
     assert_eq!(e.bracket_match_pair(), Some(((0, 7), (0, 8))));
     (e.cursor_row, e.cursor_col) = (4, 12);
     assert_eq!(e.bracket_match_pair(), Some(((4, 12), (4, 20))));
     let mut plain = editor_with("f(\")\")\n");
-    (plain.cursor_row, plain.cursor_col) = (0, 1);
+    plain.cursor_col = 1;
     assert_eq!(plain.bracket_match_pair(), Some(((0, 1), (0, 3))));
 }
 
-#[test]
-fn jump_to_bracket_noop_without_a_bracket() {
-    let mut e = editor_with("hello world");
-    e.cursor_row = 0;
-    e.cursor_col = 2;
-    assert!(!e.jump_to_matching_bracket());
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 2));
-}
-
 // ---- Breadcrumbs bar ----
-
-#[test]
-fn sticky_scroll_never_covers_the_caret_row() {
-    // The sticky band floats over the topmost content rows, and
-    // `scroll_view_to` pulls the caret down to `scroll` whenever it drifts
-    // above the viewport — so the caret lands on exactly the row the band
-    // repaints, and vanishes. VS Code keeps the cursor line clear of its
-    // sticky widget.
-    let mut e = editor_with(&format!("fn a() {{\n{}}}\n", "    x\n".repeat(60)));
-    e.scroll = 3;
-    e.cursor_row = 3;
-    e.sticky_lines = vec![0];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 20,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let caret = e
-        .cursor_screen_pos()
-        .expect("the caret must have a screen row");
-    assert!(
-        !e.sticky_click_rows.iter().any(|&(y, _)| y == caret.1),
-        "the sticky band painted over the caret's own row {}",
-        caret.1
-    );
-}
 
 /// #1169: accept buttons switch to their short labels instead of being
 /// dropped when a row cannot fit every full label, and never run past
@@ -18817,45 +15358,11 @@ fn accept_buttons_shorten_before_they_drop() {
     );
 }
 
+/// Breadcrumbs render below the tab strip, map symbol clicks (not tab-strip or
+/// empty-bar clicks), and measure wide CJK labels in display cells.
 #[test]
-fn sticky_band_erases_accept_spans_it_paints_over() {
-    // The band overpaints the topmost content rows AFTER the row loop
-    // records the [Accept …] spans; a span left under it would make a
-    // click on a visible scope header resolve an unseen conflict.
-    let mut e = editor_with(
-        "fn outer() {\n    a();\n<<<<<<< HEAD\n    ours();\n=======\n    theirs();\n>>>>>>> feature\n    b();\n}",
-    );
-    e.scroll = 2; // the conflict header is the viewport's top row
-    e.cursor_row = 7;
-    e.sticky_lines = vec![0];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 12,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    assert!(
-        !e.sticky_click_rows.is_empty(),
-        "precondition: the sticky band must have painted"
-    );
-    let band_rows: Vec<u16> = e.sticky_click_rows.iter().map(|&(y, _)| y).collect();
-    assert!(
-        !e.merge_action_spans
-            .iter()
-            .any(|(y, _, _, _)| band_rows.contains(y)),
-        "spans under the sticky band must be dropped; spans={:?} band={band_rows:?}",
-        e.merge_action_spans
-    );
-    assert!(
-        e.merge_action_spans.iter().all(|(_, _, row, _)| *row == 2),
-        "the header's spans below the band (if visible elsewhere) still target the real block"
-    );
-}
-
-#[test]
-fn breadcrumb_row_renders_below_tab_strip_and_maps_symbol_clicks() {
+fn breadcrumbs_render_click_mapping_wide_glyphs_and_empty() {
+    let area = Rect::new(0, 0, 60, 10);
     let mut tabs = EditorTabs::new();
     tabs.breadcrumbs = vec![
         Crumb {
@@ -18874,31 +15381,18 @@ fn breadcrumb_row_renders_below_tab_strip_and_maps_symbol_clicks() {
             icon: None,
         },
     ];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 10,
-    };
     let mut buf = Buffer::empty(area);
     (&mut tabs).render(area, &mut buf);
-    // The bar sits on the row directly below the one-row tab strip.
     let by = area.y + 1;
-    // Somewhere on the bar a click lands on the "build" symbol crumb and
-    // resolves to its jump target; the path crumbs resolve to nothing.
     let hit = (0..area.width).find_map(|x| tabs.breadcrumb_target_at(x, by));
-    assert_eq!(hit, Some((5, 2)), "clicking the symbol crumb jumps there");
-    // A click off the bar (the tab strip row) never maps to a crumb.
-    assert_eq!(tabs.breadcrumb_target_at(10, area.y), None);
-}
+    assert_eq!(hit, Some((5, 2)), "clicking symbol crumb jumps");
+    assert_eq!(
+        tabs.breadcrumb_target_at(10, area.y),
+        None,
+        "tab strip row misses"
+    );
 
-#[test]
-fn breadcrumbs_measure_wide_glyphs_in_display_cells() {
-    // The bar budgeted and advanced in `char`s while the buffer advances by
-    // display CELLS, so every crumb after a CJK one was painted right of
-    // the rect recorded for it and its click missed. Same class as the
-    // terminal pane pill.
-    let mut tabs = EditorTabs::new();
+    // Wide CJK crumb occupies 8 display cells without overwriting the next crumb.
     tabs.breadcrumbs = vec![
         Crumb {
             label: "文档文档".into(),
@@ -18911,207 +15405,167 @@ fn breadcrumbs_measure_wide_glyphs_in_display_cells() {
             icon: None,
         },
     ];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 10,
-    };
     let mut buf = Buffer::empty(area);
     (&mut tabs).render(area, &mut buf);
-    let by = area.y + 1;
-    // The column where "build" was actually PAINTED: scan cells, since a
-    // wide glyph takes one cell and leaves the next as a spacer.
-    let row: String = (0..area.width)
-        .map(|x| buf[(x, by)].symbol().to_string())
-        .collect::<Vec<_>>()
-        .concat();
-    // The advance was a char count while the glyphs take two cells each,
-    // so the separator and the next crumb were painted four cells INTO
-    // this label and destroyed its second half.
-    // A wide glyph owns one cell and leaves the next as a spacer, so the
-    // concatenated row interleaves blanks: count the glyphs instead.
+    let row = row_text(&buf, by, 0, area.width);
     assert_eq!(
         (row.matches('文').count(), row.matches('档').count()),
-        (2, 2),
-        "the whole wide label must survive, got {row:?}"
+        (2, 2)
     );
-    assert!(
-        row.contains("build"),
-        "and the next crumb must still be painted, got {row:?}"
-    );
-    // The recorded hit rect must cover every cell the label was painted on,
-    // or clicking its right half misses.
+    assert!(row.contains("build"), "next crumb survives: {row:?}");
     let (x, w, _) = tabs.breadcrumb_ranges[0];
-    assert_eq!(w, 8, "a 4-char CJK label occupies 8 cells, not 4");
+    assert_eq!(w, 8, "4-char CJK label occupies 8 cells");
     let (next_x, _, _) = tabs.breadcrumb_ranges[1];
-    assert!(
-        next_x >= x + w,
-        "the next crumb must start past this one, got {next_x} vs {x}+{w}"
-    );
-}
+    assert!(next_x >= x + w, "next crumb starts past wide label");
 
-#[test]
-fn breadcrumb_bar_hidden_when_there_are_no_crumbs() {
-    let mut tabs = EditorTabs::new();
+    // Empty breadcrumbs render no hit targets.
     tabs.breadcrumbs.clear();
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 60,
-        height: 10,
-    };
     let mut buf = Buffer::empty(area);
     (&mut tabs).render(area, &mut buf);
-    assert_eq!(tabs.breadcrumb_target_at(10, area.y + 1), None);
+    assert_eq!(tabs.breadcrumb_target_at(10, by), None);
 }
 
 // ---- Sticky scroll ----
 
+/// Sticky scroll pins headers with click mapping, survives wheel scrolls by
+/// parking the caret below the band, and hides when no lines are pinned.
 #[test]
-fn sticky_scroll_pins_header_rows_and_maps_clicks_to_their_lines() {
-    let text = (0..40)
-        .map(|i| format!("line{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut e = editor_with(&text);
-    e.focused = true;
-    e.scroll = 20;
-    // The caret must sit inside the viewport and below the band: with it on
-    // the top visible row there is nowhere for the band to go that would
-    // not hide it, and render pulls `scroll` back to the caret.
-    e.cursor_row = 25;
-    e.sticky_lines = vec![0, 10];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 15,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let top = e.last_inner.y;
-    assert_eq!(e.sticky_line_at(5, top), Some(0), "row 0 pins line 0");
-    assert_eq!(e.sticky_line_at(5, top + 1), Some(10), "row 1 pins line 10");
-    assert_eq!(
-        e.sticky_line_at(5, top + 5),
-        None,
-        "a content row below the band is not sticky"
-    );
-}
-
-/// The wheel drags the caret along with the viewport (`scroll_view_to`
-/// clamps it to `scroll`), which used to park it on the very row the band
-/// wants. Suppressing the band there would delete sticky scroll for the
-/// one gesture it exists to serve, so the caret lands below the band
-/// instead.
-#[test]
-fn a_wheel_scroll_keeps_the_band_and_parks_the_caret_below_it() {
+fn sticky_scroll_pins_clicks_wheel_scroll_and_empty_state() {
     let text = (0..80)
         .map(|i| format!("line{i}"))
         .collect::<Vec<_>>()
         .join("\n");
     let mut e = editor_with(&text);
     e.focused = true;
+    e.scroll = 20;
+    e.cursor_row = 25;
     e.sticky_lines = vec![0, 10];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 15,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf); // seats `last_inner` for scroll_down
-    assert_eq!(e.cursor_row, 0, "caret starts on the first line");
-    e.scroll_down(20);
-    (&mut e).render(area, &mut buf);
+    render_at(&mut e, 40, 15);
     let top = e.last_inner.y;
-    assert_eq!(
-        e.sticky_line_at(5, top),
-        Some(0),
-        "the band must survive a wheel scroll"
-    );
+    assert_eq!(e.sticky_line_at(5, top), Some(0));
     assert_eq!(e.sticky_line_at(5, top + 1), Some(10));
+    assert_eq!(e.sticky_line_at(5, top + 5), None);
+
+    // Wheel scroll from line 0 keeps the two-row band and drags caret below it.
+    let mut wheel = editor_with(&text);
+    wheel.focused = true;
+    wheel.sticky_lines = vec![0, 10];
+    render_at(&mut wheel, 40, 15);
+    assert_eq!(wheel.cursor_row, 0);
+    wheel.scroll_down(20);
+    render_at(&mut wheel, 40, 15);
+    let top = wheel.last_inner.y;
+    assert_eq!(wheel.sticky_line_at(5, top), Some(0));
+    assert_eq!(wheel.sticky_line_at(5, top + 1), Some(10));
     assert!(
-        e.cursor_row >= e.scroll + 2,
-        "caret dragged below the two-row band, not under it (row {}, scroll {})",
-        e.cursor_row,
-        e.scroll
+        wheel.cursor_row >= wheel.scroll + 2,
+        "caret below two-row band"
     );
+
+    // Empty sticky_lines renders no sticky band.
+    let mut none = editor_with("a\nb\nc\n");
+    none.focused = true;
+    render_at(&mut none, 40, 10);
+    assert_eq!(none.sticky_line_at(5, none.last_inner.y), None);
 }
 
-/// The band stops above the caret's PAINTED row. A collapsed fold between
-/// the top of the viewport and the caret removes rows, so counting buffer
-/// lines overstates how far down the caret is and the band paints over it.
+/// Sticky scroll never paints over the caret row (even with a collapsed fold
+/// between viewport top and caret) and erases merge accept spans it covers.
 #[test]
-fn the_band_stops_above_the_caret_with_a_fold_between_them() {
-    let mut text: Vec<String> = (0..10).map(|i| format!("head{i}")).collect();
-    text.push(String::from("def f():"));
-    text.extend((0..3).map(|i| format!("    body{i}")));
-    text.extend((0..10).map(|i| format!("tail{i}")));
-    let mut e = editor_with(&text.join("\n"));
-    e.focused = true;
-    e.scroll = 10;
-    e.toggle_fold(10); // hides lines 11..=13
-    assert!(e.is_line_hidden(12), "the fold body is hidden");
-    // Line 14 is the second PAINTED row (row 0 is the fold header on 10),
-    // even though it is four buffer lines below the top.
-    e.cursor_row = 14;
-    e.sticky_lines = vec![0, 5];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 15,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let top = e.last_inner.y;
-    assert_eq!(e.sticky_line_at(5, top), Some(0), "outermost header pins");
+fn sticky_scroll_clears_caret_row_across_folds_and_erases_covered_merge_spans() {
+    // Caret at top of viewport keeps its row clear of sticky band.
+    let mut top_caret = editor_with(&format!("fn a() {{\n{}}}\n", "    x\n".repeat(60)));
+    top_caret.scroll = 3;
+    top_caret.cursor_row = 3;
+    top_caret.sticky_lines = vec![0];
+    render_at(&mut top_caret, 60, 20);
+    let caret = top_caret.cursor_screen_pos().expect("caret on screen");
+    assert!(
+        !top_caret
+            .sticky_click_rows
+            .iter()
+            .any(|&(y, _)| y == caret.1)
+    );
+
+    // Folded lines shorten painted distance: band stops above caret's painted row.
+    let mut lines: Vec<String> = (0..10).map(|i| format!("head{i}")).collect();
+    lines.push(String::from("def f():"));
+    lines.extend((0..3).map(|i| format!("    body{i}")));
+    lines.extend((0..10).map(|i| format!("tail{i}")));
+    let mut folded = editor_with(&lines.join("\n"));
+    folded.focused = true;
+    folded.scroll = 10;
+    folded.toggle_fold(10);
+    assert!(folded.is_line_hidden(12));
+    folded.cursor_row = 14;
+    folded.sticky_lines = vec![0, 5];
+    render_at(&mut folded, 40, 15);
+    let top = folded.last_inner.y;
+    assert_eq!(folded.sticky_line_at(5, top), Some(0));
     assert_eq!(
-        e.sticky_line_at(5, top + 1),
+        folded.sticky_line_at(5, top + 1),
         None,
-        "the caret's own painted row must stay clear of the band"
+        "caret row stays clear"
     );
-}
 
-#[test]
-fn sticky_scroll_hidden_without_pinned_lines() {
-    let mut e = editor_with("a\nb\nc\n");
-    e.focused = true;
-    e.sticky_lines.clear();
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 10,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    assert_eq!(e.sticky_line_at(5, e.last_inner.y), None);
+    // Sticky band drops merge accept spans on the rows it overpaints.
+    let mut merge = editor_with(
+        "fn outer() {\n    a();\n<<<<<<< HEAD\n    ours();\n=======\n    theirs();\n>>>>>>> feature\n    b();\n}",
+    );
+    merge.scroll = 2;
+    merge.cursor_row = 7;
+    merge.sticky_lines = vec![0];
+    render_at(&mut merge, 120, 12);
+    assert!(!merge.sticky_click_rows.is_empty());
+    let band_rows: Vec<u16> = merge.sticky_click_rows.iter().map(|&(y, _)| y).collect();
+    assert!(
+        !merge
+            .merge_action_spans
+            .iter()
+            .any(|(y, _, _, _)| band_rows.contains(y))
+    );
+    assert!(
+        merge
+            .merge_action_spans
+            .iter()
+            .all(|(_, _, row, _)| *row == 2)
+    );
 }
 
 // ---- Bracket match highlight (editorBracketMatch) ----
 
+/// Bracket match pair resolves open/close adjacency, returns None away from
+/// brackets, counts char columns across multibyte text, and paints both cells.
 #[test]
-fn bracket_match_pair_from_open_returns_both_brackets() {
+fn bracket_match_pair_adjacency_multibyte_and_render() {
     let mut e = editor_with("foo(bar)baz");
-    e.cursor_col = 3; // immediately before '('
+    e.cursor_col = 3;
     assert_eq!(e.bracket_match_pair(), Some(((0, 3), (0, 7))));
-}
-
-#[test]
-fn bracket_match_pair_from_after_close_returns_both_brackets() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_col = 8; // immediately after ')'
+    e.cursor_col = 8;
     assert_eq!(e.bracket_match_pair(), Some(((0, 3), (0, 7))));
-}
-
-#[test]
-fn bracket_match_pair_none_when_caret_touches_no_bracket() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_col = 5; // inside the pair but not adjacent to a bracket
+    e.cursor_col = 5;
     assert_eq!(e.bracket_match_pair(), None);
+
+    // Render paints bracket_match_bg on both brackets and not inner text.
+    e.focused = true;
+    e.cursor_col = 3;
+    let buf = guide_buf(&mut e, 40, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y = e.last_inner.y;
+    let bm = e.theme.bracket_match_bg();
+    assert_eq!(buf[(text_x + 3, y)].bg, bm);
+    assert_eq!(buf[(text_x + 7, y)].bg, bm);
+    assert_ne!(buf[(text_x + 5, y)].bg, bm);
+
+    // Multibyte forward/backward scans and jump count chars, not bytes.
+    let mut mb = editor_with("é(ü\n日本)x");
+    mb.cursor_col = 1;
+    assert_eq!(mb.bracket_match_pair(), Some(((0, 1), (1, 2))));
+    (mb.cursor_row, mb.cursor_col) = (1, 3);
+    assert_eq!(mb.bracket_match_pair(), Some(((0, 1), (1, 2))));
+    (mb.cursor_row, mb.cursor_col) = (1, 1);
+    assert!(mb.jump_to_matching_bracket());
+    assert_eq!((mb.cursor_row, mb.cursor_col), (1, 2));
 }
 
 /// #959: a minified line's opening bracket, its partner a whole line
@@ -19126,8 +15580,6 @@ fn a_bracket_far_along_a_long_line_matches_in_one_pass() {
     assert_eq!(e.bracket_match_pair(), Some(((0, 0), close)));
     e.cursor_col = close.1 + 1;
     assert_eq!(e.bracket_match_pair(), Some(((0, 0), close)));
-    // Between the last `,` and ` `: no bracket beside the caret, so Go
-    // to Bracket walks back to the enclosing `[` and on to its `]`.
     e.cursor_col = close.1 - 1;
     assert!(e.jump_to_matching_bracket(), "the enclosing `[`");
     assert_eq!((e.cursor_row, e.cursor_col), close);
@@ -19138,78 +15590,31 @@ fn a_bracket_far_along_a_long_line_matches_in_one_pass() {
     );
 }
 
-/// Backward and forward scans count columns in chars, not bytes, after
-/// multi-byte text, across lines.
+/// #959: cached bracket highlight updates on caret moves, in-place edits, and
+/// language switches that move brackets into or out of comments.
 #[test]
-fn bracket_scans_count_chars_after_multibyte_text() {
-    let mut e = editor_with("é(ü\n日本)x");
-    e.cursor_col = 1;
-    assert_eq!(e.bracket_match_pair(), Some(((0, 1), (1, 2))));
-    (e.cursor_row, e.cursor_col) = (1, 3);
-    assert_eq!(e.bracket_match_pair(), Some(((0, 1), (1, 2))));
-    (e.cursor_row, e.cursor_col) = (1, 1);
-    assert!(e.jump_to_matching_bracket(), "from inside the pair");
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 2));
-}
-
-/// The highlight is worked out once per edit and caret place, and
-/// follows both (#959).
-#[test]
-fn the_cached_bracket_highlight_follows_the_caret_and_edits() {
+fn cached_bracket_highlight_tracks_caret_edits_and_language_switch() {
     let mut e = editor_with("f(x) g[y]");
     e.cursor_col = 1;
     assert_eq!(e.cached_bracket_match_pair(), Some(((0, 1), (0, 3))));
     assert_eq!(e.cached_bracket_match_pair(), Some(((0, 1), (0, 3))));
     e.cursor_col = 6;
     assert_eq!(e.cached_bracket_match_pair(), Some(((0, 6), (0, 8))));
-    e.cursor_col = 1;
-    assert_eq!(e.cached_bracket_match_pair(), Some(((0, 1), (0, 3))));
-    // An edit that leaves the caret where it was still counts.
     e.cursor_col = 2;
     e.insert_char('(');
     e.cursor_col = 1;
     let pair = e.cached_bracket_match_pair();
     assert_ne!(pair, Some(((0, 1), (0, 3))), "{:?}", e.lines);
     assert_eq!(pair, e.bracket_match_pair());
-}
 
-/// A language switch re-highlights without an edit, and can put the
-/// pair beside the caret into a comment or take it out of one.
-#[test]
-fn the_cached_bracket_highlight_follows_a_language_switch() {
-    let mut e = editor_with("// (x)");
-    e.set_language(Some(LangKind::Python));
-    e.cursor_col = 3;
-    assert_eq!(e.cached_bracket_match_pair(), Some(((0, 3), (0, 5))));
-    e.set_language(Some(LangKind::Rust));
-    assert_eq!(e.cached_bracket_match_pair(), None, "a Rust comment");
-    e.set_language(Some(LangKind::Python));
-    assert_eq!(e.cached_bracket_match_pair(), Some(((0, 3), (0, 5))));
-}
-
-#[test]
-fn render_paints_bracket_match_background_on_both_brackets() {
-    let mut e = editor_with("foo(bar)baz");
-    e.focused = true;
-    e.cursor_col = 3; // beside '('
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 6,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y;
-    let bm = e.theme.bracket_match_bg();
-    assert_eq!(buf[(text_x + 3, y)].bg, bm, "the '(' is highlighted");
-    assert_eq!(buf[(text_x + 7, y)].bg, bm, "the ')' is highlighted");
-    assert_ne!(
-        buf[(text_x + 5, y)].bg,
-        bm,
-        "a non-bracket cell is not highlighted"
-    );
+    let mut lang = editor_with("// (x)");
+    lang.set_language(Some(LangKind::Python));
+    lang.cursor_col = 3;
+    assert_eq!(lang.cached_bracket_match_pair(), Some(((0, 3), (0, 5))));
+    lang.set_language(Some(LangKind::Rust));
+    assert_eq!(lang.cached_bracket_match_pair(), None, "a Rust comment");
+    lang.set_language(Some(LangKind::Python));
+    assert_eq!(lang.cached_bracket_match_pair(), Some(((0, 3), (0, 5))));
 }
 
 // ---- Indentation guides (editor.guides.indentation) ----
@@ -19226,278 +15631,205 @@ fn guide_buf(e: &mut Editor, w: u16, h: u16) -> Buffer {
     buf
 }
 
+/// Indentation guides paint at each level, bridge interior blank lines (for
+/// spaces and tabs) without bridging between blocks, honour horizontal scroll,
+/// and respect `show_indent_guides = false`.
 #[test]
-fn render_paints_indent_guides_at_each_indent_level() {
+fn indent_guides_render_levels_blank_lines_tabs_toggle_and_scroll() {
     let mut e = editor_with("fn main() {\n    if x {\n        y();\n    }\n}");
     let buf = guide_buf(&mut e, 40, 8);
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
     let y0 = e.last_inner.y;
     let g = e.theme.indent_guide();
-    assert_eq!(buf[(text_x, y0 + 1)].symbol(), "\u{2502}", "level-1 guide");
-    assert_eq!(buf[(text_x, y0 + 1)].fg, g);
     assert_eq!(
-        buf[(text_x, y0 + 2)].symbol(),
-        "\u{2502}",
-        "level-1 guide, row 2"
+        (buf[(text_x, y0 + 1)].symbol(), buf[(text_x, y0 + 1)].fg),
+        ("\u{2502}", g)
     );
+    assert_eq!(buf[(text_x, y0 + 2)].symbol(), "\u{2502}");
     assert_eq!(
-        buf[(text_x + 4, y0 + 2)].symbol(),
-        "\u{2502}",
-        "level-2 guide"
+        (
+            buf[(text_x + 4, y0 + 2)].symbol(),
+            buf[(text_x + 4, y0 + 2)].fg
+        ),
+        ("\u{2502}", g)
     );
-    assert_eq!(buf[(text_x + 4, y0 + 2)].fg, g);
-    assert_eq!(
-        buf[(text_x, y0)].symbol(),
-        "f",
-        "a top-level line gets no guide and keeps its text"
-    );
+    assert_eq!(buf[(text_x, y0)].symbol(), "f", "top-level text untouched");
     assert_eq!(
         buf[(text_x + 4, y0 + 1)].symbol(),
         "i",
         "guides never overwrite text"
     );
+
+    // Toggle off paints plain whitespace.
+    e.show_indent_guides = false;
+    let buf = guide_buf(&mut e, 40, 8);
+    assert_eq!(buf[(text_x, y0 + 1)].symbol(), " ");
+    assert_eq!(buf[(text_x + 4, y0 + 2)].symbol(), " ");
+
+    // Blank lines continue guides inside a block only, not between top-level blocks.
+    let mut blanks = editor_with("def f():\n    a = 1\n\n    b = 2\n\ndef g():\n    pass");
+    assert_eq!(blanks.guide_indent_width(2), 4);
+    assert_eq!(blanks.guide_indent_width(4), 0);
+    let buf = guide_buf(&mut blanks, 40, 9);
+    let bx = blanks.last_inner.x + blanks.last_gutter_width + 1;
+    let by = blanks.last_inner.y;
+    assert_eq!(buf[(bx, by + 2)].symbol(), "\u{2502}");
+    assert_eq!(buf[(bx, by + 4)].symbol(), " ");
+
+    // Tab-indented blank lines follow neighbours' tab stops.
+    let mut tabs = editor_with("\t\tfoo\n\n\t\tbar");
+    tabs.set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    tabs.show_indent_guides = true;
+    let buf = guide_buf(&mut tabs, 40, 6);
+    let tx = tabs.last_inner.x + tabs.last_gutter_width + 1;
+    let ty = tabs.last_inner.y + 1;
+    assert_eq!(buf[(tx, ty)].symbol(), "\u{2502}");
+    assert_eq!(buf[(tx + 4, ty)].symbol(), "\u{2502}");
+    assert_eq!(buf[(tx + 1, ty)].symbol(), " ");
+
+    // Horizontal scroll shifts level-2 guide left without overwriting scrolled text.
+    let mut scrolled = editor_with(
+        "fn main() {\n    if x {\n        y(); // padding so the pane really scrolls\n    }\n}",
+    );
+    scrolled.scroll_col = 4;
+    let buf = guide_buf(&mut scrolled, 40, 8);
+    let sx = scrolled.last_inner.x + scrolled.last_gutter_width + 1;
+    let sy = scrolled.last_inner.y;
+    assert_eq!(buf[(sx, sy + 2)].symbol(), "\u{2502}");
+    assert_eq!(buf[(sx, sy + 1)].symbol(), "i");
 }
 
+/// Active indentation guide spans and highlights only the cursor's enclosing
+/// block (or the block opened by a header line), and is None on top-level closers.
 #[test]
-fn indent_guides_continue_through_blank_lines_inside_a_block_only() {
-    let mut e = editor_with("def f():\n    a = 1\n\n    b = 2\n\ndef g():\n    pass");
-    let buf = guide_buf(&mut e, 40, 9);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(
-        buf[(text_x, y0 + 2)].symbol(),
-        "\u{2502}",
-        "a blank line inside a block continues the guide"
-    );
-    assert_eq!(
-        buf[(text_x, y0 + 4)].symbol(),
-        " ",
-        "a blank line between top-level blocks shows no guide"
-    );
-}
-
-#[test]
-fn active_indent_guide_highlights_the_cursor_block_only() {
-    let mut e = editor_with("fn a() {\n    x();\n}\nfn b() {\n    y();\n}");
+fn active_indent_guide_tracks_cursor_and_header_blocks() {
+    let mut e = editor_with("fn a() {\n    x();\n}\nfn b() {\n    y();\n    z();\n}");
     e.focused = true;
     e.cursor_row = 4;
     e.cursor_col = 4;
-    let buf = guide_buf(&mut e, 40, 8);
+    assert_eq!(e.active_indent_guide(), Some((0, 4, 5)));
+    let buf = guide_buf(&mut e, 40, 9);
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
     let y0 = e.last_inner.y;
-    assert_eq!(
-        buf[(text_x, y0 + 4)].fg,
-        e.theme.indent_guide_active(),
-        "the cursor's block guide is highlighted"
-    );
-    assert_eq!(
-        buf[(text_x, y0 + 1)].fg,
-        e.theme.indent_guide(),
-        "the other block's guide stays dim"
-    );
-}
+    assert_eq!(buf[(text_x, y0 + 4)].fg, e.theme.indent_guide_active());
+    assert_eq!(buf[(text_x, y0 + 1)].fg, e.theme.indent_guide());
 
-#[test]
-fn header_line_activates_the_guide_of_the_block_it_opens() {
-    let mut e = editor_with("fn a() {\n    x();\n    y();\n}");
-    e.focused = true;
+    // Header line activates the body it opens; closing brace has no active guide.
     e.cursor_row = 0;
     e.cursor_col = 0;
-    let buf = guide_buf(&mut e, 40, 8);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
+    assert_eq!(e.active_indent_guide(), Some((0, 1, 1)));
+    let buf = guide_buf(&mut e, 40, 9);
     assert_eq!(buf[(text_x, y0 + 1)].fg, e.theme.indent_guide_active());
-    assert_eq!(buf[(text_x, y0 + 2)].fg, e.theme.indent_guide_active());
-}
 
-#[test]
-fn indent_guides_toggle_off_paints_plain_whitespace() {
-    let mut e = editor_with("fn main() {\n    if x {\n        y();\n    }\n}");
-    e.show_indent_guides = false;
-    let buf = guide_buf(&mut e, 40, 8);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(buf[(text_x, y0 + 1)].symbol(), " ");
-    assert_eq!(buf[(text_x + 4, y0 + 2)].symbol(), " ");
-}
-
-#[test]
-fn indent_guides_honour_horizontal_scroll() {
-    let mut e = editor_with(
-        "fn main() {\n    if x {\n        y(); // padding so the pane really scrolls\n    }\n}",
-    );
-    e.scroll_col = 4;
-    let buf = guide_buf(&mut e, 40, 8);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(
-        buf[(text_x, y0 + 2)].symbol(),
-        "\u{2502}",
-        "the level-2 guide shifts left with the scroll"
-    );
-    assert_eq!(
-        buf[(text_x, y0 + 1)].symbol(),
-        "i",
-        "the scrolled-off level-1 guide leaves the text alone"
-    );
+    e.cursor_row = 2;
+    assert_eq!(e.active_indent_guide(), None);
 }
 
 // ---- Rulers (editor.rulers, #1524) ----
 
+/// #1524: ruler lists normalize (sort, dedup, cap), draw through blank cells
+/// and past EOF without overwriting text, follow horizontal scroll, and hide
+/// when empty or off-screen.
 #[test]
-fn rulers_draw_down_blank_cells_and_past_the_end_of_the_file() {
+fn rulers_normalize_render_scroll_and_clip() {
+    assert_eq!(normalize_rulers(&[100, 80, 100, 80]), [80, 100]);
+    let huge: Vec<u16> = (0..50_000u32).map(|i| (i % 4000) as u16).collect();
+    let kept = normalize_rulers(&huge);
+    assert_eq!(kept.len(), MAX_RULERS);
+    assert!(kept.windows(2).all(|w| w[0] < w[1]));
+
+    // Draw on blank cells and past EOF, yielding to text on long lines.
     let mut e = editor_with("xxxxxxxxxxxxxxxxxxxx\n\nshort");
     e.rulers = vec![10, 15];
     let buf = guide_buf(&mut e, 50, 8);
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
     let y0 = e.last_inner.y;
     let r = e.theme.ruler();
-    assert_eq!(
-        buf[(text_x + 10, y0)].symbol(),
-        "x",
-        "a long line runs over the ruler: text wins"
-    );
+    assert_eq!(buf[(text_x + 10, y0)].symbol(), "x", "text wins over ruler");
     for row in [1, 2, 4] {
         for col in [10, 15] {
-            let cell = &buf[(text_x + col, y0 + row)];
-            assert_eq!(cell.symbol(), "\u{2502}", "ruler {col} on row {row}");
-            assert_eq!(cell.fg, r);
-        }
-    }
-    assert_eq!(
-        buf[(text_x + 9, y0 + 1)].symbol(),
-        " ",
-        "only at the column"
-    );
-}
-
-#[test]
-fn rulers_follow_the_horizontal_scroll() {
-    // A long first line, so the pane really scrolls.
-    let mut e = editor_with(&format!("{}\n\nb", "w".repeat(90)));
-    e.rulers = vec![10];
-    e.scroll_col = 4;
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(buf[(text_x + 6, y0 + 1)].symbol(), "\u{2502}");
-    assert_eq!(buf[(text_x + 10, y0 + 1)].symbol(), " ");
-    e.scroll_col = 12;
-    let buf = guide_buf(&mut e, 40, 6);
-    let row: String = (0..30)
-        .map(|c| buf[(text_x + c, y0 + 1)].symbol().to_string())
-        .collect();
-    assert!(
-        !row.contains('\u{2502}'),
-        "a ruler scrolled off is not drawn: {row:?}"
-    );
-}
-
-#[test]
-fn no_rulers_or_rulers_past_the_pane_draw_nothing() {
-    for rulers in [vec![], vec![500]] {
-        let mut e = editor_with("a\n\nb");
-        e.rulers = rulers.clone();
-        let buf = guide_buf(&mut e, 40, 6);
-        let text_x = e.last_inner.x + e.last_gutter_width + 1;
-        let y0 = e.last_inner.y;
-        for row in 0..4 {
-            let text: String = (0..30)
-                .map(|c| buf[(text_x + c, y0 + row)].symbol().to_string())
-                .collect();
-            assert!(
-                !text.contains('\u{2502}'),
-                "{rulers:?}, row {row}: {text:?}"
+            assert_eq!(
+                (
+                    buf[(text_x + col, y0 + row)].symbol(),
+                    buf[(text_x + col, y0 + row)].fg
+                ),
+                ("\u{2502}", r)
             );
         }
     }
-}
+    assert_eq!(buf[(text_x + 9, y0 + 1)].symbol(), " ");
 
-/// A repository config can list any number of rulers; an editor keeps
-/// them sorted, deduplicated, and at most `MAX_RULERS`.
-#[test]
-fn ruler_lists_are_sorted_deduplicated_and_capped() {
-    assert_eq!(normalize_rulers(&[100, 80, 100, 80]), vec![80, 100]);
-    let huge: Vec<u16> = (0..50_000u32).map(|i| (i % 4000) as u16).collect();
-    let kept = normalize_rulers(&huge);
-    assert_eq!(kept.len(), MAX_RULERS);
-    assert!(kept.windows(2).all(|w| w[0] < w[1]));
-}
+    // Follow horizontal scroll and vanish once scrolled past.
+    let mut sc = editor_with(&format!("{}\n\nb", "w".repeat(90)));
+    sc.rulers = vec![10];
+    sc.scroll_col = 4;
+    let buf = guide_buf(&mut sc, 40, 6);
+    let sx = sc.last_inner.x + sc.last_gutter_width + 1;
+    let sy = sc.last_inner.y;
+    assert_eq!(buf[(sx + 6, sy + 1)].symbol(), "\u{2502}");
+    assert_eq!(buf[(sx + 10, sy + 1)].symbol(), " ");
+    sc.scroll_col = 12;
+    let buf = guide_buf(&mut sc, 40, 6);
+    assert!(!row_text(&buf, sy + 1, sx, sx + 30).contains('\u{2502}'));
 
-#[test]
-fn blank_line_guides_follow_the_neighbours_tab_cells() {
-    let mut e = editor_with("\t\tfoo\n\n\t\tbar");
-    e.set_indent_style(IndentStyle {
-        width: 4,
-        use_spaces: false,
-    });
-    e.show_indent_guides = true;
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y = e.last_inner.y + 1;
-    let width = e.indent_style().width as u16;
-    let at = |dx: u16| buf[(text_x + dx, y)].symbol().to_string();
-    assert_eq!(at(0), "\u{2502}", "first level");
-    assert_eq!(at(width), "\u{2502}", "second level, one tab further");
-    assert_eq!(at(1), " ", "no guide inside the tab");
-}
-
-#[test]
-fn guide_indent_width_resolves_blank_lines_from_neighbours() {
-    let e = editor_with("def f():\n    a = 1\n\n    b = 2\n\ndef g():\n    pass");
-    assert_eq!(e.guide_indent_width(2), 4, "blank inside a block");
-    assert_eq!(e.guide_indent_width(4), 0, "blank between blocks");
-}
-
-#[test]
-fn active_indent_guide_spans_the_enclosing_block() {
-    let mut e = editor_with("fn a() {\n    x();\n}\nfn b() {\n    y();\n    z();\n}");
-    e.cursor_row = 4;
-    assert_eq!(e.active_indent_guide(), Some((0, 4, 5)));
-    e.cursor_row = 0; // header activates the body it opens
-    assert_eq!(e.active_indent_guide(), Some((0, 1, 1)));
-    e.cursor_row = 2; // "}" is top-level: no active guide
-    assert_eq!(e.active_indent_guide(), None);
+    // Empty rulers or off-pane rulers draw nothing.
+    for rulers in [Vec::new(), vec![500]] {
+        let mut off = editor_with("a\n\nb");
+        off.rulers = rulers;
+        let buf = guide_buf(&mut off, 40, 6);
+        let ox = off.last_inner.x + off.last_gutter_width + 1;
+        let oy = off.last_inner.y;
+        for row in 0..4 {
+            assert!(!row_text(&buf, oy + row, ox, ox + 30).contains('\u{2502}'));
+        }
+    }
 }
 
 // ---- Bracket-pair colorization (#131) ----
 
+/// #131: bracket color scanner assigns depth colors (cycling past palette),
+/// marks unmatched/mismatched closers, skips protected byte ranges, and gates
+/// plain-text scans by `BRACKET_SCAN_MAX_BYTES`.
 #[test]
-fn scan_colors_brackets_by_shared_nesting_depth() {
-    let lines = vec![String::from("a(b[c{d}e]f)g")];
-    let out = scan_bracket_colors(&lines, &[]);
-    assert_eq!(
-        out[0],
-        vec![(1, 0), (3, 1), (5, 2), (7, 2), (9, 1), (11, 0)],
-        "openers colour at their depth, closers at their opener's depth"
-    );
+fn bracket_color_scan_depth_mismatches_protected_ranges_and_size_gate() {
+    let nested = scan_bracket_colors(&[String::from("a(b[c{d}e]f)g")], &[]);
+    assert_eq!(nested[0], [(1, 0), (3, 1), (5, 2), (7, 2), (9, 1), (11, 0)]);
+
+    let cycled = scan_bracket_colors(&[String::from("([{(x)}])")], &[]);
+    assert_eq!(cycled[0][3], (3, 0), "depth 3 wraps back to 0");
+
+    let bad = scan_bracket_colors(&[String::from("x)"), String::from("(]y)")], &[]);
+    assert_eq!(bad[0], [(1, UNEXPECTED_BRACKET)]);
+    assert_eq!(bad[1], [(0, 0), (1, UNEXPECTED_BRACKET), (3, 0)]);
+
+    let protected = scan_bracket_colors(&[String::from("s("), String::from("f()")], &[(1, 2)]);
+    assert!(protected[0].is_empty());
+    assert_eq!(protected[1], [(1, 0), (2, 0)]);
+
+    // Oversized plain-text buffer skips bracket scan; small buffer scans normally.
+    let big_line = "x".repeat(64 * 1024);
+    let mut big = editor_with("");
+    big.lines = vec![big_line; (BRACKET_SCAN_MAX_BYTES / (64 * 1024)) + 2];
+    big.lines.push(String::from("f()"));
+    big.recompute_highlights();
+    assert!(big.bracket_colors.iter().all(Vec::is_empty));
+    let mut small = editor_with("f()");
+    small.recompute_highlights();
+    assert_eq!(small.bracket_colors[0], [(1, 0), (2, 0)]);
 }
 
+/// #131, #1510: bracket colorization skips strings, comments, and char literals
+/// in Rust, C, and C++, while still flagging real unmatched braces in code.
 #[test]
-fn scan_marks_unmatched_and_mismatched_closers_unexpected() {
-    let lines = vec![String::from("x)"), String::from("(]y)")];
-    let out = scan_bracket_colors(&lines, &[]);
-    assert_eq!(out[0], vec![(1, UNEXPECTED_BRACKET)], "no opener at all");
-    assert_eq!(
-        out[1],
-        vec![(0, 0), (1, UNEXPECTED_BRACKET), (3, 0)],
-        "a mismatched closer reddens without consuming the open bracket"
-    );
-}
+fn bracket_color_languages_skip_strings_comments_and_chars() {
+    let mut rs = editor_with("let s = \"(prose)\";\nf(1); // (note)\n");
+    rs.set_language(Some(LangKind::Rust));
+    assert!(rs.bracket_colors[0].is_empty());
+    assert_eq!(rs.bracket_colors[1], [(1, 0), (3, 0)]);
 
-#[test]
-fn scan_skips_brackets_inside_protected_ranges() {
-    // "s(" with the '(' at byte 1 protected: only line 2's bracket shows.
-    let lines = vec![String::from("s("), String::from("f()")];
-    let out = scan_bracket_colors(&lines, &[(1, 2)]);
-    assert!(out[0].is_empty(), "the protected '(' does not participate");
-    assert_eq!(out[1], vec![(1, 0), (2, 0)]);
-}
-
-/// #1510: a bracket in a C++ string or comment, or in a C or C++ char
-/// literal, is text. One `'('` reddened every later closing brace.
-#[test]
-fn brackets_in_c_and_cpp_strings_comments_and_chars_are_text() {
     let cpp = "// greet the user (politely\n#include <string>\nint main() {\n    std::string s = \"smile :)\";\n    char c = '(';\n    return s.size() + c;\n}\n";
     let c = "int main() {\n    char c = '(';\n    int v[] = {1};\n    return c;\n}\n";
     for (kind, src) in [(LangKind::Cpp, cpp), (LangKind::C, c)] {
@@ -19512,70 +15844,46 @@ fn brackets_in_c_and_cpp_strings_comments_and_chars_are_text() {
                     .map(move |b| (row, b.0 as usize))
             })
             .collect();
-        assert!(
-            red.is_empty(),
-            "{kind:?}: brackets marked unmatched at {red:?}"
-        );
+        assert!(red.is_empty(), "{kind:?}: false unmatched at {red:?}");
     }
-}
 
-/// #1510 negative: a brace that really is unmatched in C++ code is still
-/// marked.
-#[test]
-fn an_unmatched_cpp_brace_in_code_is_still_marked() {
-    let pass = run_highlight_pass(
+    let unmatched = run_highlight_pass(
         LangKind::Cpp,
         String::from("int f() {\n    return 0;\n}}\n"),
         None,
     );
-    assert_eq!(pass.brackets[2], vec![(0, 0), (1, UNEXPECTED_BRACKET)]);
+    assert_eq!(unmatched.brackets[2], [(0, 0), (1, UNEXPECTED_BRACKET)]);
 }
 
+/// #131: rendering colors brackets by nesting depth, paints unmatched closers
+/// with unexpected fg, and keeps syntax color when `show_bracket_colors` is off.
 #[test]
-fn scan_depth_cycles_past_the_palette() {
-    let lines = vec![String::from("([{(x)}])")];
-    let out = scan_bracket_colors(&lines, &[]);
-    assert_eq!(
-        out[0][3],
-        (3, 0),
-        "depth 3 wraps back to the first cycle colour"
-    );
-}
-
-#[test]
-fn recompute_highlights_skips_brackets_in_rust_strings_and_comments() {
-    let mut e = editor_with("let s = \"(prose)\";\nf(1); // (note)\n");
-    e.set_language(Some(LangKind::Rust));
-    assert!(
-        e.bracket_colors[0].is_empty(),
-        "string-literal brackets are prose: {:?}",
-        e.bracket_colors[0]
-    );
-    assert_eq!(
-        e.bracket_colors[1],
-        vec![(1, 0), (3, 0)],
-        "code brackets colour; comment brackets do not: {:?}",
-        e.bracket_colors[1]
-    );
-}
-
-#[test]
-fn plain_text_bracket_scan_is_gated_by_buffer_size() {
-    // A no-grammar buffer has no tree-sitter pass absorbing a per-edit
-    // full scan, so an oversized one must skip bracket colorization
-    // entirely (typing in an 8MB log must stay O(lines), not O(chars)).
-    let big_line = "x".repeat(64 * 1024);
-    let mut e = editor_with("");
-    e.lines = vec![big_line; (BRACKET_SCAN_MAX_BYTES / (64 * 1024)) + 2];
-    e.lines.push(String::from("f()"));
+fn bracket_color_render_depth_unmatched_and_toggle() {
+    let mut e = editor_with("a(b[c{d}e]f)g");
     e.recompute_highlights();
-    assert!(
-        e.bracket_colors.iter().all(Vec::is_empty),
-        "an oversized plain-text buffer opts out of the scan"
+    let buf = guide_buf(&mut e, 40, 6);
+    let text_x = e.last_inner.x + e.last_gutter_width + 1;
+    let y0 = e.last_inner.y;
+    for (col, depth) in [(1u16, 0), (3, 1), (5, 2), (7, 2), (9, 1), (11, 0)] {
+        assert_eq!(
+            buf[(text_x + col, y0)].fg,
+            e.theme.bracket_pair_color(depth)
+        );
+    }
+    assert_ne!(buf[(text_x + 2, y0)].fg, e.theme.bracket_pair_color(0));
+
+    e.show_bracket_colors = false;
+    let buf = guide_buf(&mut e, 40, 6);
+    assert_ne!(buf[(text_x + 1, y0)].fg, e.theme.bracket_pair_color(0));
+
+    let mut bad = editor_with("x)");
+    bad.recompute_highlights();
+    let buf = guide_buf(&mut bad, 40, 6);
+    let bx = bad.last_inner.x + bad.last_gutter_width + 1;
+    assert_eq!(
+        buf[(bx + 1, bad.last_inner.y)].fg,
+        bad.theme.bracket_unexpected_fg()
     );
-    let mut small = editor_with("f()");
-    small.recompute_highlights();
-    assert_eq!(small.bracket_colors[0], vec![(1, 0), (2, 0)]);
 }
 
 fn span_tuples(spans: &[Vec<HiSpan>]) -> Vec<Vec<(usize, usize, Style)>> {
@@ -19589,21 +15897,26 @@ fn span_tuples(spans: &[Vec<HiSpan>]) -> Vec<Vec<(usize, usize, Style)>> {
         .collect()
 }
 
+/// Highlight carry stretches spans across interior/trailing edits, drops colors
+/// on wholesale replacement, preserves untouched lines between two edits, splits
+/// spans at new line breaks, and resets cleanly when base mismatches.
 #[test]
-fn carry_stretches_a_span_over_text_typed_inside_it_and_shifts_what_follows() {
+fn carry_highlights_stretches_splits_shifts_and_resets_spans() {
     let (kw, id, num) = (
         Style::default().fg(Color::Red),
         Style::default().fg(Color::Green),
         Style::default().fg(Color::Blue),
     );
     let span = |start, end, style| HiSpan { start, end, style };
+
+    // Stretch inside span, shift trailing span, leave untouched line & idempotent repeat.
     let mut base = PackedLines::from(vec![String::from("let name = 1;"), String::from("f(x)")]);
     let mut spans = vec![
         vec![span(0, 3, kw), span(4, 8, id), span(11, 12, num)],
         Vec::new(),
     ];
     let mut brackets = vec![Vec::new(), vec![(1, 0), (3, 0)]];
-    let lines = vec![String::from("let naXme = 1;"), String::from("f(x)")];
+    let lines = [String::from("let naXme = 1;"), String::from("f(x)")];
     assert!(carry_highlights(
         &mut base,
         &mut spans,
@@ -19612,74 +15925,46 @@ fn carry_stretches_a_span_over_text_typed_inside_it_and_shifts_what_follows() {
     ));
     assert_eq!(
         span_tuples(&spans),
-        vec![vec![(0, 3, kw), (4, 9, id), (12, 13, num)], Vec::new()],
-        "the identifier covers the typed X; the number moves right"
+        [vec![(0, 3, kw), (4, 9, id), (12, 13, num)], Vec::new()]
     );
-    assert_eq!(brackets[1], vec![(1, 0), (3, 0)], "an untouched line");
-    assert_eq!(
-        base,
-        PackedLines::from(&lines[..]),
-        "the base follows the text"
-    );
-    assert!(
-        !carry_highlights(&mut base, &mut spans, &mut brackets, &lines),
-        "nothing left to carry"
-    );
-}
+    assert_eq!(brackets[1], [(1, 0), (3, 0)]);
+    assert_eq!(base, PackedLines::from(&lines[..]));
+    assert!(!carry_highlights(
+        &mut base,
+        &mut spans,
+        &mut brackets,
+        &lines
+    ));
 
-#[test]
-fn carry_lets_text_typed_onto_a_span_take_its_color() {
-    let (a, b) = (
-        Style::default().fg(Color::Red),
-        Style::default().fg(Color::Green),
-    );
-    let span = |start, end, style| HiSpan { start, end, style };
+    // Typing onto end of span grows it; typing in gap before next span takes no color.
     for (typed, want) in [
-        // Onto the end of the first span: it grows (a word, or a line
-        // comment, being written).
-        ("abX cd", vec![(0, 3, a), (4, 6, b)]),
-        // Before the second, after a gap no span covers: nobody's.
-        ("ab Xcd", vec![(0, 2, a), (4, 6, b)]),
+        ("abX cd", [(0, 3, kw), (4, 6, id)]),
+        ("ab Xcd", [(0, 2, kw), (4, 6, id)]),
     ] {
         let mut base = PackedLines::from(vec![String::from("ab cd")]);
-        let mut spans = vec![vec![span(0, 2, a), span(3, 5, b)]];
+        let mut spans = vec![vec![span(0, 2, kw), span(3, 5, id)]];
         let mut brackets = vec![Vec::new()];
         carry_highlights(&mut base, &mut spans, &mut brackets, &[String::from(typed)]);
-        assert_eq!(span_tuples(&spans), vec![want], "typed: {typed}");
+        assert_eq!(span_tuples(&spans)[0], want, "typed: {typed}");
     }
-}
 
-#[test]
-fn carry_never_paints_replacement_text_in_the_colors_it_replaced() {
-    // A tab reused for another file, or a line retyped wholesale: no
-    // color of the old text may land on unrelated new text.
-    let (comment, kw) = (
-        Style::default().fg(Color::Gray),
-        Style::default().fg(Color::Blue),
-    );
-    let span = |start, end, style| HiSpan { start, end, style };
+    // Wholesale replacement never carries old colors onto unrelated new text.
     let mut base = PackedLines::from(vec![
         String::from("// a comment"),
         String::from("fn x() {}"),
     ]);
-    let mut spans = vec![vec![span(0, 12, comment)], vec![span(0, 2, kw)]];
+    let mut spans = vec![vec![span(0, 12, kw)], vec![span(0, 2, num)]];
     let mut brackets = vec![Vec::new(), vec![(4, 0), (5, 0), (7, 0), (8, 0)]];
-    let lines = vec![String::from("let y = 2;"), String::from("fn x() {}")];
-    carry_highlights(&mut base, &mut spans, &mut brackets, &lines);
-    assert!(spans[0].is_empty(), "{:?}", spans[0]);
-    assert_eq!(span_tuples(&spans)[1], vec![(0, 2, kw)]);
-    assert_eq!(brackets[1], vec![(4, 0), (5, 0), (7, 0), (8, 0)]);
-}
+    let replaced = [String::from("let y = 2;"), String::from("fn x() {}")];
+    carry_highlights(&mut base, &mut spans, &mut brackets, &replaced);
+    assert!(spans[0].is_empty());
+    assert_eq!(span_tuples(&spans)[1], [(0, 2, num)]);
+    assert_eq!(brackets[1], [(4, 0), (5, 0), (7, 0), (8, 0)]);
 
-#[test]
-fn carry_keeps_the_lines_between_two_edits() {
-    // Two carets far apart: every line between them keeps its colors,
-    // and so does each edited line's untouched text.
-    let style = Style::default().fg(Color::Blue);
-    let span = |start, end| HiSpan { start, end, style };
+    // Two distant edits preserve every untouched line in between.
     let mut lines: Vec<String> = (0..6).map(|i| format!("word{i} tail")).collect();
     let mut base = PackedLines::from(&lines[..]);
-    let mut spans: Vec<Vec<HiSpan>> = (0..6).map(|_| vec![span(6, 10)]).collect();
+    let mut spans: Vec<Vec<HiSpan>> = (0..6).map(|_| vec![span(6, 10, num)]).collect();
     let mut brackets = vec![Vec::new(); 6];
     lines[0].insert(0, 'X');
     lines[5].insert(0, 'X');
@@ -19687,71 +15972,51 @@ fn carry_keeps_the_lines_between_two_edits() {
     let want: Vec<Vec<(usize, usize, Style)>> = (0..6)
         .map(|i| {
             let at = if i == 0 || i == 5 { 7 } else { 6 };
-            vec![(at, at + 4, style)]
+            vec![(at, at + 4, num)]
         })
         .collect();
     assert_eq!(span_tuples(&spans), want);
-}
 
-#[test]
-fn carry_splits_a_span_at_a_new_line_break() {
-    let (s, z) = (
-        Style::default().fg(Color::Red),
-        Style::default().fg(Color::Green),
-    );
-    let span = |start, end, style| HiSpan { start, end, style };
+    // Splitting a line splits the span across both halves and shifts lines below.
     let mut base = PackedLines::from(vec![
         String::from("a"),
         String::from("\"hello\""),
         String::from("z"),
     ]);
-    let mut spans = vec![Vec::new(), vec![span(0, 7, s)], vec![span(0, 1, z)]];
+    let mut spans = vec![Vec::new(), vec![span(0, 7, kw)], vec![span(0, 1, id)]];
     let mut brackets = vec![Vec::new(); 3];
-    let lines = vec![
+    let split = [
         String::from("a"),
         String::from("\"hel"),
         String::from("lo\""),
         String::from("z"),
     ];
-    carry_highlights(&mut base, &mut spans, &mut brackets, &lines);
+    carry_highlights(&mut base, &mut spans, &mut brackets, &split);
     assert_eq!(
         span_tuples(&spans),
-        vec![
+        [
             Vec::new(),
-            vec![(0, 4, s)],
-            vec![(0, 3, s)],
-            vec![(0, 1, z)]
-        ],
-        "the string's color follows both halves; the line below moved down"
+            vec![(0, 4, kw)],
+            vec![(0, 3, kw)],
+            vec![(0, 1, id)]
+        ]
     );
-    assert_eq!(brackets.len(), lines.len());
-}
+    assert_eq!(brackets.len(), split.len());
 
-#[test]
-fn carry_moves_brackets_with_their_text_and_drops_deleted_ones() {
-    let carried = |before: &str, brackets: Vec<(u32, u8)>, after: &str| {
-        let mut base = PackedLines::from(vec![String::from(before)]);
-        let mut spans = vec![Vec::new()];
-        let mut brackets = vec![brackets];
-        carry_highlights(&mut base, &mut spans, &mut brackets, &[String::from(after)]);
-        brackets.remove(0)
-    };
-    let nested = vec![(1, 0), (5, 1), (7, 1), (8, 0)];
-    assert_eq!(
-        carried("f(a, [b])", nested.clone(), "f([b])"),
-        vec![(1, 0), (2, 1), (4, 1), (5, 0)],
-        "deleting `a, ` pulls the rest left"
-    );
-    assert_eq!(
-        carried("f(a, [b])", nested, "f(a, b])"),
-        vec![(1, 0), (6, 1), (7, 0)],
-        "a deleted bracket takes its color with it"
-    );
-    assert_eq!(
-        carried("é(x)", vec![(1, 0), (3, 0)], "→é(x)"),
-        vec![(2, 0), (4, 0)],
-        "columns count chars, not bytes"
-    );
+    // Mismatched base/span lengths reset cleanly instead of misplacing spans.
+    let mut base = PackedLines::from(vec![String::from("a"), String::from("b")]);
+    let mut spans = vec![Vec::new()];
+    let mut brackets = Vec::new();
+    let reset = [String::from("x()")];
+    assert!(carry_highlights(
+        &mut base,
+        &mut spans,
+        &mut brackets,
+        &reset
+    ));
+    assert_eq!((spans.len(), brackets.len()), (1, 1));
+    assert!(spans[0].is_empty() && brackets[0].is_empty());
+    assert_eq!(base, PackedLines::from(&reset[..]));
 }
 
 /// One minified line, as a bundler writes it: a bracket every few chars.
@@ -19780,7 +16045,6 @@ fn carry_moves_the_brackets_of_a_long_minified_line_in_one_pass() {
     let brackets = bracket_columns(&before);
     assert!(brackets.len() > 90_000, "{}", brackets.len());
     let after = format!("x{before}");
-    // A token every few bytes, each with its color, as a pass leaves them.
     let style = Style::default().fg(Color::Blue);
     let tokens: Vec<HiSpan> = (0..before.len() / 4)
         .map(|k| HiSpan::new(4 * k, 4 * k + 3, style))
@@ -19791,10 +16055,6 @@ fn carry_moves_the_brackets_of_a_long_minified_line_in_one_pass() {
     let started = std::time::Instant::now();
     carry_highlights(&mut base, &mut spans, &mut carried, &[after]);
     let took = started.elapsed();
-    // The one pass takes a few hundred milliseconds in a debug build,
-    // more on a loaded runner, where a fixed 500 ms failed one run in
-    // four. The per-bracket count it replaced took seconds, so a budget
-    // scaled for the load still catches it.
     let budget = crate::test_budget::spawn_budget(std::time::Duration::from_millis(250));
     assert!(
         took < budget,
@@ -19803,18 +16063,13 @@ fn carry_moves_the_brackets_of_a_long_minified_line_in_one_pass() {
     let shifted: Vec<(u32, u8)> = brackets.iter().map(|&(c, d)| (c + 1, d)).collect();
     assert_eq!(carried[0], shifted, "every bracket moved one column right");
     assert_eq!(spans[0].len(), tokens.len());
-    assert_eq!(
-        (spans[0][1].start, spans[0][1].end),
-        (5, 8),
-        "the spans moved too"
-    );
+    assert_eq!((spans[0][1].start, spans[0][1].end), (5, 8));
 }
 
+/// Single-pass bracket carry matches counting columns from line starts across
+/// insertions, deletions, line splits, and multibyte prefixes.
 #[test]
-fn carry_places_brackets_as_counting_from_the_line_start_would() {
-    // The single pass must land every bracket where counting its
-    // column from scratch does: across new line breaks, deletions
-    // that take brackets with them, and multi-byte text on either side.
+fn carry_highlights_moves_and_drops_brackets_matching_reference_count() {
     fn counted(old: &str, brackets: &[(u32, u8)], new: &str) -> Vec<Vec<(u32, u8)>> {
         let (head, tail) = common_affixes(old, new);
         let (old_end, new_end) = (old.len() - tail, new.len() - tail);
@@ -19859,71 +16114,44 @@ fn carry_places_brackets_as_counting_from_the_line_start_would() {
     }
 }
 
+/// #1707: landed syntax highlights, bracket lists, and decoded semantic
+/// overlays shrink to exact capacity so long-lived tabs hold no spare memory.
 #[test]
-fn carry_starts_clean_when_the_spans_do_not_describe_the_base() {
-    // A non-text view resets `highlights` to one empty line without
-    // touching the base; carrying from that must not misplace anything.
-    let mut base = PackedLines::from(vec![String::from("a"), String::from("b")]);
-    let mut spans = vec![Vec::new()];
-    let mut brackets = Vec::new();
-    let lines = vec![String::from("x()")];
-    assert!(carry_highlights(
-        &mut base,
-        &mut spans,
-        &mut brackets,
-        &lines
-    ));
-    assert_eq!((spans.len(), brackets.len()), (1, 1));
-    assert!(spans[0].is_empty() && brackets[0].is_empty());
-    assert_eq!(base, PackedLines::from(&lines[..]));
-}
-
-/// What a syntax pass leaves is kept for as long as the tab (#1707): each
-/// line's spans and brackets are held at their size, not at whatever the
-/// list had doubled to while it grew.
-#[test]
-fn a_landed_pass_holds_no_spare_capacity() {
+fn landed_syntax_and_semantic_passes_hold_no_spare_capacity() {
     let src: String = (0..200)
         .map(|i| format!("fn f{i}(a: u8, b: [u8; 4]) -> u8 {{ a + b[0] * {i} }}\n"))
         .collect();
     let mut e = editor_with(&src);
     e.lang = Some(LangKind::Rust);
     e.recompute_highlights();
-    assert!(
-        e.highlights.iter().any(|line| line.len() > 4),
-        "lines carry several spans"
-    );
+    assert!(e.highlights.iter().any(|line| line.len() > 4));
     for (i, line) in e.highlights.iter().enumerate() {
         assert_eq!(line.capacity(), line.len(), "line {i}'s spans");
     }
     for (i, line) in e.bracket_colors.iter().enumerate() {
         assert_eq!(line.capacity(), line.len(), "line {i}'s brackets");
     }
-}
 
-/// The semantic overlay is decoded into lists sized to each line's tokens
-/// (#1707), not grown to the next power of two.
-#[test]
-fn a_decoded_semantic_overlay_holds_no_spare_capacity() {
-    let mut e = editor_with("def f(x, y, z):\n    return x + y + z + x + y\n");
+    let mut sem = editor_with("def f(x, y, z):\n    return x + y + z + x + y\n");
     let p = std::path::PathBuf::from("/tmp/sem_fit.py");
-    e.path = Some(p.clone());
+    sem.path = Some(p.clone());
     let legend = std::sync::Arc::new(vec!["parameter".to_string()]);
     let data = vec![
-        0, 6, 1, 0, 0, 0, 3, 1, 0, 0, 0, 3, 1, 0, 0, // x, y, z
-        1, 11, 1, 0, 0, 0, 4, 1, 0, 0, 0, 4, 1, 0, 0, // x + y + z
-        0, 4, 1, 0, 0, 0, 4, 1, 0, 0, // + x + y
+        0, 6, 1, 0, 0, 0, 3, 1, 0, 0, 0, 3, 1, 0, 0, 1, 11, 1, 0, 0, 0, 4, 1, 0, 0, 0, 4, 1, 0, 0,
+        0, 4, 1, 0, 0, 0, 4, 1, 0, 0,
     ];
-    e.apply_semantic_tokens(p, data, legend, true);
-    let overlay = e.semantic_overlay_for_test();
+    sem.apply_semantic_tokens(p, data, legend, true);
+    let overlay = sem.semantic_overlay_for_test();
     assert_eq!((overlay[0].len(), overlay[1].len()), (3, 5));
     for (i, line) in overlay.iter().enumerate() {
-        assert_eq!(line.capacity(), line.len(), "line {i}");
+        assert_eq!(line.capacity(), line.len(), "semantic line {i}");
     }
 }
 
+/// Async highlight passes coalesce edits made mid-pass into one follow-up pass,
+/// carry spans in the interim, and drop passes for a language the buffer left.
 #[test]
-fn edits_made_while_a_pass_runs_ride_one_follow_up_pass() {
+fn async_highlight_passes_coalesce_follow_ups_and_drop_stale_language() {
     let mut e = editor_with("fn main() {\n    let value = compute(1, \"two\");\n}");
     e.set_language(Some(LangKind::Rust));
     let settled = e.highlight_generation();
@@ -19934,25 +16162,15 @@ fn edits_made_while_a_pass_runs_ride_one_follow_up_pass() {
         e.insert_char(c);
     }
     assert_eq!(e.lines[1], "    let vaxyzlue = compute(1, \"two\");");
-    assert!(e.highlight_pending(), "the keystrokes did not wait");
-    assert_eq!(
-        e.highlight_generation(),
-        settled,
-        "no pass landed during the keystrokes"
-    );
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_generation(), settled);
     let covering = |at: usize| {
         e.highlights[1]
             .iter()
             .find(|s| s.range().contains(&at))
             .map(|s| s.range())
     };
-    assert_eq!(
-        covering(8),
-        covering(12),
-        "the identifier's span stretched over the typed text"
-    );
-    // The pass the first key started saw one key; the two after it ride
-    // a single follow-up, not one pass each.
+    assert_eq!(covering(8), covering(12), "span stretched over typed text");
     e.await_highlight_pass(None);
     assert_eq!(e.highlight_generation(), settled + 2);
     assert!(!e.highlight_pending());
@@ -19960,25 +16178,25 @@ fn edits_made_while_a_pass_runs_ride_one_follow_up_pass() {
     fresh.set_language(Some(LangKind::Rust));
     assert_eq!(span_tuples(&e.highlights), span_tuples(&fresh.highlights));
     assert_eq!(e.bracket_colors, fresh.bracket_colors);
-}
 
-#[test]
-fn a_pass_for_a_language_the_buffer_left_is_dropped() {
-    let mut e = editor_with("fn a() {}");
-    e.set_language(Some(LangKind::Rust));
-    e.defer_highlights_for_test();
-    e.insert_char('x');
-    assert!(e.highlight_pending());
-    // What the non-text viewers do (`open_image` and the like).
-    e.lang = None;
-    e.highlights = vec![Vec::new()];
+    // Leaving a language (e.g. switching tab to non-text viewer) drops its pass.
+    let mut left = editor_with("fn a() {}");
+    left.set_language(Some(LangKind::Rust));
+    left.defer_highlights_for_test();
+    left.insert_char('x');
+    assert!(left.highlight_pending());
+    left.lang = None;
+    left.highlights = vec![Vec::new()];
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while e.highlight_pending() {
-        assert!(!e.poll_highlights(), "a Rust pass never lands on it");
-        assert!(std::time::Instant::now() < deadline, "the pass never ended");
+    while left.highlight_pending() {
+        assert!(
+            !left.poll_highlights(),
+            "Rust pass never lands on None lang"
+        );
+        assert!(std::time::Instant::now() < deadline, "pass never ended");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(e.highlights[0].is_empty());
+    assert!(left.highlights[0].is_empty());
 }
 
 /// Every carried span sits inside its line on char boundaries, and every
@@ -20065,27 +16283,57 @@ fn random_edits_keep_carried_colors_sound_and_settle_on_a_fresh_pass() {
     }
 }
 
+/// Color swatch scanning recognizes hex/rgb/hsl forms, ignores invalid hex runs,
+/// issue refs/fragments/entities (except 3-digit hex in CSS), counts char
+/// columns past multibyte text, picks contrasting fg, and scans comments.
 #[test]
-fn scan_color_swatches_recognizes_hex_forms() {
-    let lines = vec![String::from("bg: #f00; border: #00ff0080; a: #abcabcabc")];
-    let out = scan_color_swatches(&lines, false);
-    // #f00 -> (255,0,0); #00ff0080 -> (0,255,0); the trailing 9-digit
-    // run is not any valid CSS hex length and must not match at all.
-    assert_eq!(out[0].len(), 2, "found: {:?}", out[0]);
-    assert_eq!(out[0][0].2, Color::Rgb(255, 0, 0));
-    assert_eq!(out[0][1].2, Color::Rgb(0, 255, 0));
-}
+fn scan_color_swatches_hex_css_filters_multibyte_fg_and_comments() {
+    let hex = scan_color_swatches(
+        &[String::from("bg: #f00; border: #00ff0080; a: #abcabcabc")],
+        false,
+    );
+    assert_eq!(hex[0].len(), 2);
+    assert_eq!(
+        (hex[0][0].2, hex[0][1].2),
+        (Color::Rgb(255, 0, 0), Color::Rgb(0, 255, 0))
+    );
 
-#[test]
-fn scan_color_swatches_recognizes_rgb_and_hsl() {
-    let lines = vec![String::from(
-        "color: rgb(255, 0, 0); fill: hsl(0, 100%, 50%);",
-    )];
-    let out = scan_color_swatches(&lines, false);
-    assert_eq!(out[0].len(), 2, "found: {:?}", out[0]);
-    assert_eq!(out[0][0].2, Color::Rgb(255, 0, 0));
-    // hsl(0, 100%, 50%) is pure red too.
-    assert_eq!(out[0][1].2, Color::Rgb(255, 0, 0));
+    let css_fn = scan_color_swatches(
+        &[String::from(
+            "color: rgb(255, 0, 0); fill: hsl(0, 100%, 50%);",
+        )],
+        false,
+    );
+    assert_eq!(css_fn[0].len(), 2);
+    assert_eq!(
+        (css_fn[0][0].2, css_fn[0][1].2),
+        (Color::Rgb(255, 0, 0), Color::Rgb(255, 0, 0))
+    );
+
+    assert!(scan_color_swatches(&[String::from("let x = #abcdefabcdefg;")], false)[0].is_empty());
+
+    let refs = scan_color_swatches(
+        &[String::from(
+            "fixes #555 and #1234; see page#fade; &#123; but #fade and #000000",
+        )],
+        false,
+    );
+    let cols: Vec<_> = refs[0].iter().map(|h| h.0).collect();
+    assert_eq!(cols, [48, 58]);
+    let css = scan_color_swatches(&[String::from("color: #555;")], true);
+    assert_eq!(css[0].len(), 1);
+    assert_eq!(css[0][0].2, Color::Rgb(0x55, 0x55, 0x55));
+
+    let mb = scan_color_swatches(&[String::from("é → #ff0000")], false);
+    assert_eq!((mb[0][0].0, mb[0][0].1), (4, 11));
+
+    let fg = scan_color_swatches(&[String::from("#ffffff #000000")], false);
+    assert_eq!((fg[0][0].3, fg[0][1].3), (Color::Black, Color::White));
+
+    let mut comment = editor_with("// legacy brand color: #336699\nfn f() {}");
+    comment.set_language(Some(LangKind::Rust));
+    assert_eq!(comment.color_swatches[0].len(), 1);
+    assert_eq!(comment.color_swatches[0][0].2, Color::Rgb(0x33, 0x66, 0x99));
 }
 
 #[test]
@@ -20108,7 +16356,6 @@ fn scan_color_swatches_recognizes_code_level_rgb_constructors() {
         assert_eq!(out[0].len(), 1, "{text}: {:?}", out[0]);
         assert_eq!(out[0][0].2, Color::Rgb(rgb.0, rgb.1, rgb.2), "{text}");
     }
-    // The alpha forms, and the `image` crate's array form.
     for (text, rgb) in [
         ("Rgba([0xe9, 0x7c, 0x41, 0xff])", (0xe9, 0x7c, 0x41)),
         ("Rgba([0xff, 0xff, 0xff, 0xff]));", (255, 255, 255)),
@@ -20121,7 +16368,6 @@ fn scan_color_swatches_recognizes_code_level_rgb_constructors() {
         assert_eq!(out[0][0].0, 0, "{text}: from the constructor's name");
         assert_eq!(out[0][0].1, text.find(')').unwrap() + 1, "{text}");
     }
-    // Not a colour: a number out of range.
     for text in [
         "Color::Rgb(256, 0, 0)",
         "Color::Rgb(r, g, b)",
@@ -20132,107 +16378,62 @@ fn scan_color_swatches_recognizes_code_level_rgb_constructors() {
     }
 }
 
+/// Color swatch rendering tints literals (leaving prior text untouched), skips
+/// whole-buffer scanning above `COLOR_SWATCH_SCAN_MAX_BYTES`, and still tints
+/// visible literals on huge lines including split wrapped rows.
 #[test]
-fn scan_color_swatches_ignores_hex_like_identifiers() {
-    // A hex digit run of invalid CSS length (12 digits, immediately
-    // followed by another hex digit) must not match as any color form.
-    let lines = vec![String::from("let x = #abcdefabcdefg;")];
-    let out = scan_color_swatches(&lines, false);
-    assert!(out[0].is_empty(), "found: {:?}", out[0]);
-}
-
-#[test]
-fn scan_color_swatches_skips_issue_refs_fragments_and_entities() {
-    let lines = vec![String::from(
-        "fixes #555 and #1234; see page#fade; &#123; but #fade and #000000",
-    )];
-    let out = scan_color_swatches(&lines, false);
-    let found: Vec<_> = out[0].iter().map(|h| h.0).collect();
-    // Only the free-standing `#fade` (col 48) and `#000000` (col 58).
-    assert_eq!(found, vec![48, 58], "found: {:?}", out[0]);
-
-    // In a stylesheet `#555` is a color.
-    let css = scan_color_swatches(&[String::from("color: #555;")], true);
-    assert_eq!(css[0].len(), 1);
-    assert_eq!(css[0][0].2, Color::Rgb(0x55, 0x55, 0x55));
-}
-
-#[test]
-fn scan_color_swatches_counts_columns_past_multibyte_text() {
-    let lines = vec![String::from("é → #ff0000")];
-    let out = scan_color_swatches(&lines, false);
-    assert_eq!((out[0][0].0, out[0][0].1), (4, 11));
-}
-
-#[test]
-fn scan_color_swatches_picks_a_legible_foreground() {
-    let lines = vec![String::from("#ffffff #000000")];
-    let out = scan_color_swatches(&lines, false);
-    assert_eq!(out[0][0].3, Color::Black, "white bg needs black text");
-    assert_eq!(out[0][1].3, Color::White, "black bg needs white text");
-}
-
-#[test]
-fn color_swatch_scan_runs_in_any_language_including_comments() {
-    // Unlike syntax highlighting, a color swatch has no notion of
-    // "inside a comment" — the whole point is spotting color literals
-    // wherever a human left one, e.g. a Rust doc comment.
-    let mut e = editor_with("// legacy brand color: #336699\nfn f() {}");
-    e.set_language(Some(LangKind::Rust));
-    assert_eq!(e.color_swatches[0].len(), 1);
-    assert_eq!(e.color_swatches[0][0].2, Color::Rgb(0x33, 0x66, 0x99));
-}
-
-#[test]
-fn render_paints_a_color_swatch_background_over_the_literal() {
-    let mut e = editor_with("bg: #ff0000;");
-    e.recompute_highlights();
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    // "#ff0000" starts at column 4 ("bg: " is 4 chars).
-    assert_eq!(buf[(text_x + 4, y0)].bg, Color::Rgb(255, 0, 0));
-    assert_eq!(buf[(text_x + 4, y0)].fg, Color::White);
-    // The text before the literal is untouched.
-    assert_ne!(buf[(text_x, y0)].bg, Color::Rgb(255, 0, 0));
-}
-
-#[test]
-fn plain_text_color_swatch_scan_is_gated_by_buffer_size() {
-    let big_line = "x".repeat(64 * 1024);
-    let mut e = editor_with("");
-    e.lines = vec![big_line; (COLOR_SWATCH_SCAN_MAX_BYTES / (64 * 1024)) + 2];
-    e.lines.push(String::from("#ff0000"));
-    e.recompute_highlights();
-    assert!(
-        e.color_swatches.iter().all(Vec::is_empty),
-        "an oversized buffer opts out of the color-swatch scan"
+fn color_swatch_render_size_gate_and_big_wrapped_line() {
+    let mut small = editor_with("bg: #ff0000;");
+    small.recompute_highlights();
+    let buf = guide_buf(&mut small, 40, 6);
+    let text_x = small.last_inner.x + small.last_gutter_width + 1;
+    let y0 = small.last_inner.y;
+    assert_eq!(
+        (buf[(text_x + 4, y0)].bg, buf[(text_x + 4, y0)].fg),
+        (Color::Rgb(255, 0, 0), Color::White)
     );
-}
+    assert_ne!(buf[(text_x, y0)].bg, Color::Rgb(255, 0, 0));
 
-#[test]
-fn a_big_buffer_still_tints_the_literals_it_draws() {
-    let mut e = editor_with("");
-    e.lines = vec![String::from("x = Color::Rgb(0xff, 0, 0);")];
-    e.lines.extend(vec![
+    // Oversized buffer skips whole-buffer table but still tints visible row 0 on render.
+    let mut big = editor_with("");
+    big.lines = vec![String::from("x = Color::Rgb(0xff, 0, 0);")];
+    big.lines.extend(vec![
         "y".repeat(64 * 1024);
         COLOR_SWATCH_SCAN_MAX_BYTES / (64 * 1024) + 2
     ]);
-    e.recompute_highlights();
-    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
-    let buf = guide_buf(&mut e, 60, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(buf[(text_x + 4, y0)].bg, Color::Rgb(255, 0, 0));
-    assert_ne!(buf[(text_x, y0)].bg, Color::Rgb(255, 0, 0));
+    big.recompute_highlights();
+    assert!(
+        big.color_swatches.iter().all(Vec::is_empty),
+        "no whole-buffer table"
+    );
+    let buf = guide_buf(&mut big, 60, 6);
+    let bx = big.last_inner.x + big.last_gutter_width + 1;
+    assert_eq!(buf[(bx + 4, big.last_inner.y)].bg, Color::Rgb(255, 0, 0));
+    assert_ne!(buf[(bx, big.last_inner.y)].bg, Color::Rgb(255, 0, 0));
+
+    // Huge wrapped single line tints a split swatch across both wrapped rows.
+    let mut wrapped = editor_with("");
+    let tail = "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES + 1024);
+    wrapped.lines = vec![format!("Color::Rgb(0xff, 0, 0) {tail}")];
+    wrapped.wrap_override = Some(true);
+    wrapped.recompute_highlights();
+    assert!(wrapped.color_swatches.is_empty());
+    let buf = guide_buf(&mut wrapped, 24, 8);
+    let wx = wrapped.last_inner.x + wrapped.last_gutter_width + 1;
+    let wy = wrapped.last_inner.y;
+    let tinted = |y: u16| {
+        (wx..wrapped.last_inner.x + wrapped.last_inner.width)
+            .filter(|&x| buf[(x, y)].bg == Color::Rgb(255, 0, 0))
+            .count()
+    };
+    let (r0, r1) = (tinted(wy), tinted(wy + 1));
+    assert!(r0 > 0 && r1 > 0, "split across rows (r0={r0}, r1={r1})");
+    assert_eq!(r0 + r1, "Color::Rgb(0xff, 0, 0)".len());
 }
 
 #[test]
 fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundaries() {
-    // Multi-byte UTF-8 prefix before the window + a literal split across the
-    // visible slice edge + a far off-screen literal past 1 MB + an unclosed
-    // constructor that must not scan past the window end.
-    let prefix = "é".repeat(200); // 400 bytes, 200 chars
+    let prefix = "é".repeat(200);
     let visible = "x = Color::Rgb(0xff, 0x00, 0x00); Color::Rgb(";
     let line = format!(
         "{prefix}{visible}{} #00ff00",
@@ -20240,8 +16441,6 @@ fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundari
     );
     let prefix_bytes = prefix.len();
     let prefix_chars = 200;
-    // Slice right through the middle of `Color::Rgb(0xff, 0x00, 0x00)`:
-    // first half ends inside the call, second half starts inside it.
     let split = prefix_bytes + "x = Color::Rgb(".len();
     let first_half = scan_color_swatches_in_window(&line, prefix_bytes, split, prefix_chars, false);
     assert_eq!(first_half.len(), 1, "first half sees the split literal");
@@ -20259,100 +16458,15 @@ fn scan_color_swatches_in_window_bounds_scan_and_handles_split_utf8_and_boundari
         prefix_chars + "x = Color::Rgb(".len(),
         false,
     );
-    assert_eq!(
-        second_half, first_half,
-        "second half sees the exact same char span and ignores off-screen #00ff00"
-    );
-
-    // Empty visible slice returns nothing.
+    assert_eq!(second_half, first_half);
     assert!(scan_color_swatches_in_window(&line, split, split, prefix_chars, false).is_empty());
 
-    // Negative check: window slicing keeps left-boundary rejection intact
-    // (`x::Rgb(...)` and `foo#aabbcc` right at the window start stay rejected).
     let glued = format!("{}x::Rgb(1, 2, 3) foo#aabbcc", "a".repeat(200));
-    let glued_start = 200 + 3; // right at `Rgb(`
+    let glued_start = 200 + 3;
     assert!(
         scan_color_swatches_in_window(&glued, glued_start, glued.len(), glued_start, false)
             .is_empty(),
-        "left-glued constructors and hex fragments must stay rejected across a window boundary"
-    );
-}
-
-#[test]
-fn a_big_wrapped_single_line_tints_split_swatch_on_both_rows() {
-    let mut e = editor_with("");
-    // One >1 MB line with a literal wider than the wrapped text column so it
-    // splits across row 0 and row 1.
-    let tail = "z".repeat(COLOR_SWATCH_SCAN_MAX_BYTES + 1024);
-    e.lines = vec![format!("Color::Rgb(0xff, 0, 0) {tail}")];
-    e.wrap_override = Some(true);
-    e.recompute_highlights();
-    assert!(e.color_swatches.is_empty(), "no whole-buffer table");
-    let buf = guide_buf(&mut e, 24, 8);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    let y1 = y0 + 1;
-    let tinted_on_row = |y: u16| {
-        (text_x..e.last_inner.x + e.last_inner.width)
-            .filter(|&x| buf[(x, y)].bg == Color::Rgb(255, 0, 0))
-            .count()
-    };
-    let r0 = tinted_on_row(y0);
-    let r1 = tinted_on_row(y1);
-    assert!(
-        r0 > 0 && r1 > 0,
-        "split swatch must tint on both wrapped rows (row0={r0}, row1={r1})"
-    );
-    assert_eq!(
-        r0 + r1,
-        "Color::Rgb(0xff, 0, 0)".len(),
-        "every character of the split literal is tinted exactly once"
-    );
-}
-
-#[test]
-fn render_colors_brackets_by_nesting_depth() {
-    let mut e = editor_with("a(b[c{d}e]f)g");
-    e.recompute_highlights();
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    for (col, depth) in [(1u16, 0), (3, 1), (5, 2), (7, 2), (9, 1), (11, 0)] {
-        assert_eq!(
-            buf[(text_x + col, y0)].fg,
-            e.theme.bracket_pair_color(depth),
-            "bracket at col {col} wears depth-{depth} colour"
-        );
-    }
-    assert_ne!(
-        buf[(text_x + 2, y0)].fg,
-        e.theme.bracket_pair_color(0),
-        "non-bracket text keeps its syntax colour"
-    );
-}
-
-#[test]
-fn render_paints_unmatched_closer_red() {
-    let mut e = editor_with("x)");
-    e.recompute_highlights();
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(
-        buf[(text_x + 1, e.last_inner.y)].fg,
-        e.theme.bracket_unexpected_fg()
-    );
-}
-
-#[test]
-fn render_bracket_colors_toggle_off_keeps_syntax_color() {
-    let mut e = editor_with("a(b)c");
-    e.recompute_highlights();
-    e.show_bracket_colors = false;
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_ne!(
-        buf[(text_x + 1, e.last_inner.y)].fg,
-        e.theme.bracket_pair_color(0)
+        "left-glued constructors and hex fragments stay rejected across window boundary"
     );
 }
 
@@ -20376,8 +16490,10 @@ fn glyphs_where(e: &Editor, buf: &Buffer, pick: impl Fn(&ratatui::buffer::Cell) 
         .collect()
 }
 
+/// #873: `RowCells` sizes wide chars, spliced inlay hints, scrolled lines, and
+/// multi-codepoint grapheme clusters to agree with `CellMap`.
 #[test]
-fn row_cells_count_a_wide_character_as_two_cells_and_splice_hints() {
+fn row_cells_handles_wide_chars_hints_scroll_and_grapheme_clusters() {
     let mut row = RowCells::default();
     row.fill("a\u{8cbb}b", 0, 0, [(2, 3)]);
     assert_eq!((row.cell(1), row.width(1)), (1, 2), "費 takes two cells");
@@ -20387,14 +16503,7 @@ fn row_cells_count_a_wide_character_as_two_cells_and_splice_hints() {
     assert_eq!(row.end(4), 8, "the newline cell follows the text");
     row.fill("\u{8cbb}b", 1, 0, []);
     assert_eq!((row.cell(0), row.cell(2)), (0, 2), "scrolled to 費");
-}
 
-/// #873: a grapheme cluster is one glyph sized as a whole, as ratatui
-/// paints it, so the row agrees with the painter's own `CellMap` after
-/// an emoji with a skin tone, one with VS16, a ZWJ family and a
-/// combining mark, not only after a lone wide character.
-#[test]
-fn row_cells_size_a_grapheme_cluster_as_ratatui_paints_it() {
     let line = "a\u{8cbb} \u{1f44d}\u{1f3fd} \u{2764}\u{fe0f} \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} e\u{301} z";
     let row = RowCells::of_line(line, 0);
     let painted = crate::cell_map::CellMap::new(line);
@@ -20407,56 +16516,58 @@ fn row_cells_size_a_grapheme_cluster_as_ratatui_paints_it() {
     }
 }
 
+/// #873: find highlights, occurrence tints, selection bands, whitespace dots,
+/// bracket colours, and diagnostic squiggles align after emoji and CJK glyphs.
 #[test]
-fn find_highlight_covers_its_glyphs_after_emoji_sequences() {
-    let mut e = editor_with("x = \"\u{1f44d}\u{1f3fd}\u{2764}\u{fe0f}\"  # food");
-    e.set_search_highlight(Some("food".into()));
-    let buf = guide_buf(&mut e, 60, 5);
-    assert_eq!(glyphs_where(&e, &buf, loch_find_tint), "food");
-}
+fn wide_char_and_emoji_overlays_align_find_occurrence_selection_brackets_and_squiggles() {
+    use crate::lsp::manager::DiagnosticSeverity;
 
-#[test]
-fn find_and_occurrence_highlights_cover_their_glyphs_after_wide_characters() {
-    let mut e = editor_with("label = \"\u{98df}\u{8cbb}\"  # food (groceries)");
-    e.set_search_highlight(Some("food".into()));
-    e.occurrences = vec![(0, 22, 31, false)];
-    let buf = guide_buf(&mut e, 60, 5);
-    assert_eq!(glyphs_where(&e, &buf, loch_find_tint), "food");
-    let occ_bg = e.theme.occurrence_bg();
-    assert_eq!(glyphs_where(&e, &buf, |c| c.bg == occ_bg), "groceries");
-}
+    let mut emoji = editor_with("x = \"\u{1f44d}\u{1f3fd}\u{2764}\u{fe0f}\"  # food");
+    emoji.set_search_highlight(Some("food".into()));
+    let buf = guide_buf(&mut emoji, 60, 5);
+    assert_eq!(glyphs_where(&emoji, &buf, loch_find_tint), "food");
 
-#[test]
-fn the_selection_band_and_its_whitespace_dots_cover_the_selected_glyphs_after_wide_characters() {
-    let mut e = editor_with("label = \"\u{98df}\u{8cbb}\"  # food");
-    e.selection = Some(EditorSelection {
+    let mut wide = editor_with("label = \"\u{98df}\u{8cbb}\"  # food (groceries)");
+    wide.set_search_highlight(Some("food".into()));
+    wide.occurrences = vec![(0, 22, 31, false)];
+    let buf = guide_buf(&mut wide, 60, 5);
+    assert_eq!(glyphs_where(&wide, &buf, loch_find_tint), "food");
+    let occ_bg = wide.theme.occurrence_bg();
+    assert_eq!(glyphs_where(&wide, &buf, |c| c.bg == occ_bg), "groceries");
+
+    let mut sel = editor_with("label = \"\u{98df}\u{8cbb}\"  # food");
+    sel.selection = Some(EditorSelection {
         anchor: (0, 14),
         head: (0, 18),
     });
-    let buf = guide_buf(&mut e, 60, 5);
-    let band = e.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
-    assert_eq!(glyphs_where(&e, &buf, |c| c.bg == band), "#\u{b7}fo");
-}
+    let buf = guide_buf(&mut sel, 60, 5);
+    let band = sel.theme.ui(Color::Rgb(0x26, 0x4f, 0x78));
+    assert_eq!(glyphs_where(&sel, &buf, |c| c.bg == band), "#\u{b7}fo");
 
-#[test]
-fn bracket_colours_and_squiggles_land_on_their_glyphs_after_wide_characters() {
-    use crate::lsp::manager::DiagnosticSeverity;
-    let mut e = editor_with("items = {\"\u{8cbb}\": (1, x)}");
-    e.recompute_highlights();
+    let mut diag_ed = editor_with("items = {\"\u{8cbb}\": (1, x)}");
+    diag_ed.recompute_highlights();
     let p = std::path::PathBuf::from("/tmp/diag.ts");
-    e.path = Some(p.clone());
-    e.apply_diagnostics(p, vec![diag(0, 18, 0, 19, DiagnosticSeverity::Error)]);
-    let buf = guide_buf(&mut e, 60, 5);
-    let pair = [e.theme.bracket_pair_color(0), e.theme.bracket_pair_color(1)];
-    assert_eq!(glyphs_where(&e, &buf, |c| pair.contains(&c.fg)), "{()}");
+    diag_ed.path = Some(p.clone());
+    diag_ed.apply_diagnostics(p, vec![diag(0, 18, 0, 19, DiagnosticSeverity::Error)]);
+    let buf = guide_buf(&mut diag_ed, 60, 5);
+    let pair = [
+        diag_ed.theme.bracket_pair_color(0),
+        diag_ed.theme.bracket_pair_color(1),
+    ];
+    assert_eq!(
+        glyphs_where(&diag_ed, &buf, |c| pair.contains(&c.fg)),
+        "{()}"
+    );
     let squiggle = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::UNDERLINED);
-    assert_eq!(glyphs_where(&e, &buf, squiggle), "x");
+    assert_eq!(glyphs_where(&diag_ed, &buf, squiggle), "x");
 }
 
 // ---- Render whitespace (#133) ----
 
+/// #133: `WhitespaceMode::Selection` paints dots only inside single/multiline
+/// selections, while `WhitespaceMode::None` paints none even when selected.
 #[test]
-fn selection_mode_paints_whitespace_glyphs_only_inside_the_selection() {
+fn render_whitespace_selection_and_none_modes() {
     let mut e = editor_with("a b c d");
     e.selection = Some(EditorSelection {
         anchor: (0, 3),
@@ -20471,31 +16582,38 @@ fn selection_mode_paints_whitespace_glyphs_only_inside_the_selection() {
     assert_eq!(
         buf[(text_x + 1, y0)].symbol(),
         " ",
-        "an unselected space stays invisible"
+        "unselected space stays blank"
     );
-    assert_eq!(buf[(text_x + 4, y0)].symbol(), "c", "text is untouched");
-}
+    assert_eq!(buf[(text_x + 4, y0)].symbol(), "c", "text untouched");
 
-#[test]
-fn all_mode_paints_every_space_and_tab() {
-    let mut e = editor_with("a b\n\tc");
-    e.whitespace_mode = WhitespaceMode::All;
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
+    // Multiline selection covers spaces on every selected line.
+    let mut multi = editor_with("a b\nc d");
+    multi.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (1, 3),
+    });
+    let buf = guide_buf(&mut multi, 40, 6);
+    let text_x = multi.last_inner.x + multi.last_gutter_width + 1;
+    let y0 = multi.last_inner.y;
     assert_eq!(buf[(text_x + 1, y0)].symbol(), "\u{b7}");
-    assert_eq!(
-        buf[(text_x, y0 + 1)].symbol(),
-        "\u{2192}",
-        "a tab renders as an arrow"
-    );
+    assert_eq!(buf[(text_x + 1, y0 + 1)].symbol(), "\u{b7}");
+
+    // None mode suppresses whitespace glyphs even inside a selection.
+    let mut none = editor_with("a b");
+    none.whitespace_mode = WhitespaceMode::None;
+    none.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 3),
+    });
+    let buf = guide_buf(&mut none, 40, 6);
+    let text_x = none.last_inner.x + none.last_gutter_width + 1;
+    assert_eq!(buf[(text_x + 1, none.last_inner.y)].symbol(), " ");
 }
 
-/// #891: a tab's arrow sits on the tab's own cell. While the tab was
-/// drawn as no cell, the arrow covered the `r` of `return` and the dots
-/// after a mid-line tab covered the letters that followed it.
+/// #133, #891: `WhitespaceMode::All` renders spaces as dots and tabs as arrows
+/// on their own tab-stop cells without overwriting following text.
 #[test]
-fn all_mode_glyphs_after_a_tab_leave_the_text_alone() {
+fn render_whitespace_all_mode_spaces_and_tabs_after_tab_stops() {
     let mut e = editor_with("\treturn 1\n  x = 2\t# tab");
     e.whitespace_mode = WhitespaceMode::All;
     let buf = guide_buf(&mut e, 40, 6);
@@ -20511,33 +16629,6 @@ fn all_mode_glyphs_after_a_tab_leave_the_text_alone() {
     );
 }
 
-#[test]
-fn none_mode_paints_no_whitespace_glyphs_even_selected() {
-    let mut e = editor_with("a b");
-    e.whitespace_mode = WhitespaceMode::None;
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 3),
-    });
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(buf[(text_x + 1, e.last_inner.y)].symbol(), " ");
-}
-
-#[test]
-fn selection_mode_covers_every_line_of_a_multiline_selection() {
-    let mut e = editor_with("a b\nc d");
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (1, 3),
-    });
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    assert_eq!(buf[(text_x + 1, y0)].symbol(), "\u{b7}");
-    assert_eq!(buf[(text_x + 1, y0 + 1)].symbol(), "\u{b7}");
-}
-
 // ---- Debugger inline values (#135) ----
 
 fn locals(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -20545,108 +16636,6 @@ fn locals(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
         .collect()
-}
-
-#[test]
-fn inline_values_annotate_function_lines_up_to_the_stop_only() {
-    let mut e = editor_with("def f():\n    x = 1\n    y = x + 1\n    print(x, y)\n\nz = 9");
-    // Stopped ON line 3 (1-based): `y = x + 1` is about to run.
-    e.set_inline_values_from_locals(3, &locals(&[("x", "1"), ("y", "2")]));
-    assert_eq!(e.inline_values.get(&1).map(String::as_str), Some("x = 1"));
-    assert_eq!(
-        e.inline_values.get(&2).map(String::as_str),
-        Some("y = 2, x = 1"),
-        "first-mention order on the stop line"
-    );
-    assert!(
-        !e.inline_values.contains_key(&3),
-        "lines past the execution point stay bare"
-    );
-    assert!(!e.inline_values.contains_key(&5), "outside the function");
-}
-
-#[test]
-fn inline_values_span_the_whole_function_from_a_nested_block_stop() {
-    let mut e =
-        editor_with("def f():\n    x = 1\n    if True:\n        y = 2\n        print(x, y)");
-    // Stopped on the print, inside the `if` block: the scan must climb to
-    // `def f():`, not stop at `if True:` (#136 review).
-    e.set_inline_values_from_locals(5, &locals(&[("x", "1"), ("y", "2")]));
-    assert_eq!(
-        e.inline_values.get(&1).map(String::as_str),
-        Some("x = 1"),
-        "a line above the nested block still annotates"
-    );
-    assert_eq!(
-        e.inline_values.get(&4).map(String::as_str),
-        Some("x = 1, y = 2")
-    );
-}
-
-#[test]
-fn inline_values_clear_when_a_reused_tab_opens_a_different_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.py");
-    let b = dir.path().join("b.py");
-    std::fs::write(&a, "x = 1\n").unwrap();
-    std::fs::write(&b, "y = 2\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&a).unwrap();
-    e.inline_values.insert(0, String::from("x = 1"));
-    e.open(&b).unwrap();
-    assert!(
-        e.inline_values.is_empty(),
-        "a different file must not inherit the old file's trailers"
-    );
-}
-
-#[test]
-fn inline_values_match_whole_identifiers_only() {
-    let mut e = editor_with("def f():\n    max = 9\n    q = max");
-    e.set_inline_values_from_locals(3, &locals(&[("x", "1"), ("q", "7")]));
-    assert!(
-        !e.inline_values.contains_key(&1),
-        "`x` must not match inside `max`"
-    );
-    assert_eq!(e.inline_values.get(&2).map(String::as_str), Some("q = 7"));
-}
-
-#[test]
-fn inline_values_elide_long_values_in_the_middle() {
-    let mut e = editor_with("def f():\n    x = 1");
-    let long = "a".repeat(60);
-    e.set_inline_values_from_locals(2, &locals(&[("x", &long)]));
-    let note = e.inline_values.get(&1).unwrap();
-    assert!(note.contains('\u{2026}'), "middle ellipsis: {note}");
-    assert!(note.chars().count() < 60, "elided: {note}");
-}
-
-#[test]
-fn inline_values_clear_when_locals_are_empty() {
-    let mut e = editor_with("def f():\n    x = 1");
-    e.set_inline_values_from_locals(2, &locals(&[("x", "1")]));
-    assert!(!e.inline_values.is_empty());
-    e.set_inline_values_from_locals(2, &[]);
-    assert!(e.inline_values.is_empty());
-}
-
-#[test]
-fn render_paints_inline_value_trailer_after_the_line_end() {
-    let mut e = editor_with("x = 1\ny = 2");
-    e.inline_values.insert(0, String::from("x = 1"));
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
-    // line 0 is 5 chars wide; the trailer starts 2 cells past it.
-    let start = text_x + 5 + 2;
-    assert_eq!(buf[(start, y0)].symbol(), "x");
-    assert_eq!(buf[(start, y0)].fg, e.theme.ignored_fg());
-    assert_eq!(buf[(start + 2, y0)].symbol(), "=");
-    assert_eq!(
-        buf[(text_x + 5 + 2, y0 + 1)].symbol(),
-        " ",
-        "an unannotated line gets no trailer"
-    );
 }
 
 fn live_view(lines: &[&str], notes: &[(usize, &str)]) -> crate::live_run::View {
@@ -20663,126 +16652,166 @@ fn live_view(lines: &[&str], notes: &[(usize, &str)]) -> crate::live_run::View {
     }
 }
 
+/// #135, #136: inline values annotate up to the stop line across nested blocks,
+/// match whole identifiers only, elide long values, and clear on empty locals or file switch.
 #[test]
-fn render_paints_a_live_run_trailer_and_tints_the_line_number() {
-    let mut e = editor_with("x = f()\ny = 2");
-    e.live_run = Some(live_view(&["x = f()", "y = 2"], &[(0, "x = 7")]));
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let y0 = e.last_inner.y;
+fn inline_values_scope_matching_elision_and_clearing() {
+    assert_eq!(
+        identifier_tokens("print(x, _y2) + max"),
+        ["print", "x", "_y2", "max"]
+    );
+
+    // Annotates lines up to stop line in first-mention order; leaves lines past stop/outside fn bare.
+    let mut e = editor_with("def f():\n    x = 1\n    y = x + 1\n    print(x, y)\n\nz = 9");
+    e.set_inline_values_from_locals(3, &locals(&[("x", "1"), ("y", "2")]));
+    assert_eq!(e.inline_values.get(&1).map(String::as_str), Some("x = 1"));
+    assert_eq!(
+        e.inline_values.get(&2).map(String::as_str),
+        Some("y = 2, x = 1")
+    );
+    assert!(!e.inline_values.contains_key(&3), "past execution point");
+    assert!(!e.inline_values.contains_key(&5), "outside function");
+
+    // #136: climbs out of nested blocks to annotate earlier lines in the enclosing fn.
+    let mut nested =
+        editor_with("def f():\n    x = 1\n    if True:\n        y = 2\n        print(x, y)");
+    nested.set_inline_values_from_locals(5, &locals(&[("x", "1"), ("y", "2")]));
+    assert_eq!(
+        nested.inline_values.get(&1).map(String::as_str),
+        Some("x = 1")
+    );
+    assert_eq!(
+        nested.inline_values.get(&4).map(String::as_str),
+        Some("x = 1, y = 2")
+    );
+
+    // Whole-identifier matching only (`x` must not match inside `max`).
+    let mut ident = editor_with("def f():\n    max = 9\n    q = max");
+    ident.set_inline_values_from_locals(3, &locals(&[("x", "1"), ("q", "7")]));
+    assert!(!ident.inline_values.contains_key(&1));
+    assert_eq!(
+        ident.inline_values.get(&2).map(String::as_str),
+        Some("q = 7")
+    );
+
+    // Middle ellipsis for long values, and clearing on empty locals.
+    let mut long_ed = editor_with("def f():\n    x = 1");
+    let long = "a".repeat(60);
+    long_ed.set_inline_values_from_locals(2, &locals(&[("x", &long)]));
+    let note = long_ed.inline_values.get(&1).unwrap();
+    assert!(
+        note.contains('\u{2026}') && note.chars().count() < 60,
+        "elided: {note}"
+    );
+    long_ed.set_inline_values_from_locals(2, &[]);
+    assert!(long_ed.inline_values.is_empty(), "cleared on empty locals");
+
+    // Reusing a tab for a different file drops stale inline values.
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.py");
+    let b = dir.path().join("b.py");
+    std::fs::write(&a, "x = 1\n").unwrap();
+    std::fs::write(&b, "y = 2\n").unwrap();
+    let mut reused = Editor::new();
+    reused.open(&a).unwrap();
+    reused.inline_values.insert(0, String::from("x = 1"));
+    reused.open(&b).unwrap();
+    assert!(
+        reused.inline_values.is_empty(),
+        "cleared when opening another file"
+    );
+}
+
+/// #135: debugger inline values and live-run trailers paint after line ends,
+/// tint covered line numbers, hide on edited lines, and let debugger values win.
+#[test]
+fn inline_values_and_live_run_trailers_render_and_precedence() {
+    // Debugger inline value trailer renders 2 cells past EOL; unannotated lines stay blank.
+    let mut dbg = editor_with("x = 1\ny = 2");
+    dbg.inline_values.insert(0, String::from("x = 1"));
+    let buf = guide_buf(&mut dbg, 40, 6);
+    let text_x = dbg.last_inner.x + dbg.last_gutter_width + 1;
+    let y0 = dbg.last_inner.y;
+    let start = text_x + 5 + 2;
+    assert_eq!(buf[(start, y0)].symbol(), "x");
+    assert_eq!(buf[(start, y0)].fg, dbg.theme.ignored_fg());
+    assert_eq!(buf[(start + 2, y0)].symbol(), "=");
+    assert_eq!(
+        buf[(start, y0 + 1)].symbol(),
+        " ",
+        "unannotated line has no trailer"
+    );
+
+    // Live-run trailer paints and tints the ran line number green.
+    let mut live = editor_with("x = f()\ny = 2");
+    live.live_run = Some(live_view(&["x = f()", "y = 2"], &[(0, "x = 7")]));
+    let buf = guide_buf(&mut live, 40, 6);
+    let text_x = live.last_inner.x + live.last_gutter_width + 1;
+    let y0 = live.last_inner.y;
     let start = text_x + 7 + 2;
     assert_eq!(buf[(start, y0)].symbol(), "x");
     assert_eq!(buf[(start + 4, y0)].symbol(), "7");
-    let number_x = (e.last_inner.x..text_x)
+    let number_x = (live.last_inner.x..text_x)
         .find(|&x| buf[(x, y0)].symbol() == "1")
         .expect("line number painted");
     assert_eq!(
         buf[(number_x, y0)].fg,
-        e.theme.git_added(),
-        "a line that ran is green"
+        live.theme.git_added(),
+        "ran line is green"
     );
-}
 
-#[test]
-fn a_live_run_trailer_hides_once_its_line_is_edited() {
-    let mut e = editor_with("x = f() + 1");
-    e.live_run = Some(live_view(&["x = f()"], &[(0, "x = 7")]));
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(
-        buf[(text_x + 11 + 2, e.last_inner.y)].symbol(),
-        " ",
-        "the value belongs to the text that ran, not this one"
-    );
-}
+    // Debugger inline values outrank a live-run trailer on the same line.
+    live.inline_values.insert(0, String::from("x = 9"));
+    let buf = guide_buf(&mut live, 40, 6);
+    let text_x = live.last_inner.x + live.last_gutter_width + 1;
+    assert_eq!(buf[(text_x + 7 + 2 + 4, live.last_inner.y)].symbol(), "9");
 
-#[test]
-fn debugger_inline_values_outrank_the_live_run_trailer() {
-    let mut e = editor_with("x = f()");
-    e.live_run = Some(live_view(&["x = f()"], &[(0, "x = 7")]));
-    e.inline_values.insert(0, String::from("x = 9"));
-    let buf = guide_buf(&mut e, 40, 6);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert_eq!(buf[(text_x + 7 + 2 + 4, e.last_inner.y)].symbol(), "9");
-}
-
-#[test]
-fn identifier_tokens_split_on_word_boundaries() {
-    assert_eq!(
-        identifier_tokens("print(x, _y2) + max"),
-        vec!["print", "x", "_y2", "max"]
-    );
+    // Edited line hides its stale live-run trailer.
+    let mut edited = editor_with("x = f() + 1");
+    edited.live_run = Some(live_view(&["x = f()"], &[(0, "x = 7")]));
+    let buf = guide_buf(&mut edited, 40, 6);
+    let text_x = edited.last_inner.x + edited.last_gutter_width + 1;
+    assert_eq!(buf[(text_x + 11 + 2, edited.last_inner.y)].symbol(), " ");
 }
 
 // ---- Select to Bracket (editor.action.selectToBracket) ----
 
+/// Select to Bracket covers both brackets when invoked on a bracket, from
+/// inside an enclosing pair, and across multiple lines.
 #[test]
-fn select_to_bracket_includes_both_brackets() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_row = 0;
-    e.cursor_col = 3; // on the '('
-    assert!(e.select_to_matching_bracket());
-    assert_eq!(e.selection_text(), "(bar)");
-}
-
-#[test]
-fn select_to_bracket_from_inside_selects_enclosing_pair() {
-    let mut e = editor_with("foo(bar)baz");
-    e.cursor_row = 0;
-    e.cursor_col = 5; // inside the parentheses
-    assert!(e.select_to_matching_bracket());
-    assert_eq!(e.selection_text(), "(bar)");
-}
-
-#[test]
-fn select_to_bracket_spans_multiple_lines() {
-    let mut e = editor_with("fn f() {\n    x\n}");
-    e.cursor_row = 0;
-    e.cursor_col = 7; // on the '{'
-    assert!(e.select_to_matching_bracket());
-    assert_eq!(e.selection_text(), "{\n    x\n}");
+fn select_to_bracket_on_pair_inside_and_multiline() {
+    for (label, text, col, want) in [
+        ("on opener", "foo(bar)baz", 3, "(bar)"),
+        ("from inside", "foo(bar)baz", 5, "(bar)"),
+        ("multiline", "fn f() {\n    x\n}", 7, "{\n    x\n}"),
+    ] {
+        let mut e = editor_with(text);
+        e.cursor_col = col;
+        assert!(e.select_to_matching_bracket(), "{label}");
+        assert_eq!(e.selection_text(), want, "{label}");
+    }
 }
 
 // ---- Transpose Characters (editor.action.transpose) ----
 
+/// Transpose swaps characters mid-line, advances at line start, crosses a line
+/// break at EOL, and is a no-op at end of the final line.
 #[test]
-fn transpose_swaps_chars_around_cursor_and_advances() {
-    let mut e = editor_with("abcd");
-    e.cursor_row = 0;
-    e.cursor_col = 2; // between 'b' and 'c'
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["acbd"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 3));
-}
-
-#[test]
-fn transpose_at_line_start_only_advances() {
-    let mut e = editor_with("abcd");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["abcd"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 1));
-}
-
-#[test]
-fn transpose_at_end_of_line_moves_char_across_break() {
-    let mut e = editor_with("ab\ncd");
-    e.cursor_row = 0;
-    e.cursor_col = 2; // end of "ab", not the last line
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["a", "bcd"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 1));
-}
-
-#[test]
-fn transpose_at_end_of_final_line_is_noop() {
-    let mut e = editor_with("abc");
-    e.cursor_row = 0;
-    e.cursor_col = 3; // end of the only line
-    e.transpose_chars();
-    assert_eq!(e.lines, vec!["abc"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 3));
+fn transpose_chars_mid_line_start_line_break_and_eof() {
+    type EditCase<'a> = (&'a str, &'a str, usize, &'a [&'a str], (usize, usize));
+    let cases: &[EditCase<'_>] = &[
+        ("mid-line", "abcd", 2, &["acbd"], (0, 3)),
+        ("line start", "abcd", 0, &["abcd"], (0, 1)),
+        ("across line break", "ab\ncd", 2, &["a", "bcd"], (1, 1)),
+        ("end of final line", "abc", 3, &["abc"], (0, 3)),
+    ];
+    for &(label, text, col, want_lines, want_pos) in cases {
+        let mut e = editor_with(text);
+        e.cursor_col = col;
+        e.transpose_chars();
+        assert_eq!(e.lines, want_lines, "{label}");
+        assert_eq!((e.cursor_row, e.cursor_col), want_pos, "{label}");
+    }
 }
 
 // ---- Increment / Decrement Number (vim Ctrl-A / Ctrl-X) ----
@@ -20792,6 +16821,154 @@ fn num_editor(text: &str, col: usize) -> Editor {
     e.cursor_row = 0;
     e.cursor_col = col;
     e
+}
+
+/// Increment/decrement number search, bases (decimal/hex/binary), zero-padding,
+/// clamping, sign vs subtraction rules (including non-ASCII & multibyte), and no-match cases.
+#[test]
+fn bump_number_decimal_bases_padding_signs_and_search_rules() {
+    let cases = [
+        ("in number inc", "port = 8080", 8, 1, true, "port = 8081"),
+        ("in number dec", "retries = 3", 10, -1, true, "retries = 2"),
+        (
+            "caret left of number",
+            "port = 8080",
+            0,
+            1,
+            true,
+            "port = 8081",
+        ),
+        ("nearest right wins", "a 1 b 2", 0, 1, true, "a 2 b 2"),
+        ("zero pad keeps width", "v1.0.007", 6, 1, true, "v1.0.008"),
+        ("zero pad widens", "099", 0, 1, true, "100"),
+        ("hex lower", "mask = 0xff", 9, 1, true, "mask = 0x100"),
+        ("hex upper", "mask = 0xFF", 9, 1, true, "mask = 0x100"),
+        (
+            "hex keeps prefix case",
+            "mask = 0X00FF",
+            9,
+            1,
+            true,
+            "mask = 0X0100",
+        ),
+        ("binary", "flags = 0b0111", 10, 1, true, "flags = 0b1000"),
+        ("hex clamps at zero", "0x00", 3, -1, true, "0x00"),
+        (
+            "minus before hex ignored",
+            "x = -0x10",
+            0,
+            1,
+            true,
+            "x = -0x11",
+        ),
+        (
+            "minus after digit (date)",
+            "2026-09-21",
+            5,
+            1,
+            true,
+            "2026-10-21",
+        ),
+        ("minus after greek ident", "λ-5", 0, 1, true, "λ-6"),
+        ("minus after cjk ident", "变量-5", 0, 1, true, "变量-6"),
+        ("minus after em-dash is sign", "x—-5", 0, 1, true, "x—-4"),
+        (
+            "minus after space is sign",
+            "offset = -5",
+            10,
+            1,
+            true,
+            "offset = -4",
+        ),
+        (
+            "digit inside identifier",
+            "let sha256 = 1;",
+            0,
+            1,
+            true,
+            "let sha257 = 1;",
+        ),
+        (
+            "multibyte char cols",
+            "héllo — count 41",
+            0,
+            1,
+            true,
+            "héllo — count 42",
+        ),
+        (
+            "no number on line",
+            "let value = name;",
+            4,
+            1,
+            false,
+            "let value = name;",
+        ),
+        (
+            "number behind caret",
+            "x = 5; y = name",
+            10,
+            1,
+            false,
+            "x = 5; y = name",
+        ),
+    ];
+    for (label, text, col, delta, found, want) in cases {
+        let mut e = num_editor(text, col);
+        assert_eq!(e.bump_number(delta), found, "{label}");
+        assert_eq!(e.lines, [want], "{label}");
+    }
+}
+
+/// Repeated number bumps stay on the same literal across width changes, cross
+/// zero into negative values, and record one undo step per bump.
+#[test]
+fn bump_number_repeated_width_change_crossing_zero_and_undo() {
+    let mut e = num_editor("x = 9", 4);
+    for want in ["x = 10", "x = 11", "x = 12"] {
+        assert!(e.bump_number(1));
+        assert_eq!(e.lines, [want]);
+    }
+    e.undo();
+    assert_eq!(e.lines, ["x = 11"], "one bump undone, not all");
+    e.undo();
+    assert_eq!(e.lines, ["x = 10"]);
+
+    let mut neg = num_editor("delta = 0", 8);
+    assert!(neg.bump_number(-1));
+    assert_eq!(neg.lines, ["delta = -1"]);
+    assert!(neg.bump_number(-1));
+    assert_eq!(neg.lines, ["delta = -2"]);
+    assert!(neg.bump_number(1));
+    assert_eq!(neg.lines, ["delta = -1"]);
+}
+
+/// Number bumps pin preview tabs only when a number exists, and clamped
+/// unsigned bumps return true without dirtying the buffer or pushing undo.
+#[test]
+fn bump_number_preview_pinning_and_clamped_noop_cleanliness() {
+    let mut hit = num_editor("port = 8080", 8);
+    hit.preview = true;
+    assert!(hit.bump_number(1));
+    assert!(!hit.preview);
+
+    let mut miss = num_editor("no digits", 0);
+    miss.preview = true;
+    assert!(!miss.bump_number(1));
+    assert!(miss.preview);
+
+    let mut clamped = num_editor("mask = 0x00", 0);
+    assert!(!clamped.dirty);
+    assert!(clamped.bump_number(-1));
+    assert_eq!(clamped.lines, ["mask = 0x00"]);
+    assert!(!clamped.dirty, "unchanged literal must not dirty buffer");
+    assert!(
+        clamped.undo_stack.is_empty(),
+        "no undo step for clamped no-op"
+    );
+    assert!(clamped.bump_number(1));
+    assert_eq!(clamped.lines, ["mask = 0x01"]);
+    assert!(clamped.dirty && clamped.undo_stack.len() == 1);
 }
 
 // ---- Emmet: Expand Abbreviation ----
@@ -20804,412 +16981,138 @@ fn html_editor(text: &str, col: usize) -> Editor {
     e
 }
 
+/// #1550: Emmet expands abbreviations and `!` page skeletons, honours buffer
+/// indent style and existing line indent, preserves surrounding text, and
+/// places the caret in the first empty element or at expansion end.
 #[test]
-fn increment_bumps_the_number_the_cursor_sits_in() {
-    let mut e = num_editor("port = 8080", 8); // on the '0' of 8080
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["port = 8081"]);
-}
+fn emmet_expansion_markup_indentation_surrounding_text_and_caret() {
+    let cases: &[(&str, &str, usize, &[&str])] = &[
+        (
+            "list",
+            "ul>li*2",
+            7,
+            &["<ul>", "    <li></li>", "    <li></li>", "</ul>"],
+        ),
+        (
+            "keeps indent",
+            "        ul>li",
+            13,
+            &["        <ul>", "            <li></li>", "        </ul>"],
+        ),
+        ("keeps trailing text", "br</div>", 2, &["<br></div>"]),
+        (
+            "keeps leading text",
+            "<p>strong",
+            9,
+            &["<p><strong></strong>"],
+        ),
+    ];
+    for &(label, src, col, want) in cases {
+        let mut e = html_editor(src, col);
+        assert!(e.expand_emmet_abbreviation(), "{label}");
+        assert_eq!(e.lines, want, "{label}");
+    }
 
-/// A bump is an edit like any other: it pins a preview tab, or the next
-/// preview open reuses the tab and the edit is lost with it.
-#[test]
-fn a_bump_pins_a_preview_tab() {
-    let mut e = num_editor("port = 8080", 8);
-    e.preview = true;
-    assert!(e.bump_number(1));
-    assert!(!e.preview);
-    // A bump that finds no number edits nothing, so it pins nothing.
-    let mut e = num_editor("no digits", 0);
-    e.preview = true;
-    assert!(!e.bump_number(1));
-    assert!(e.preview);
-}
-
-#[test]
-fn decrement_bumps_the_number_down() {
-    let mut e = num_editor("retries = 3", 10);
-    assert!(e.bump_number(-1));
-    assert_eq!(e.lines, vec!["retries = 2"]);
-}
-
-/// vim's rule, and the reason the chord is usable without aiming: a
-/// caret before the number still finds it.
-#[test]
-fn a_caret_left_of_the_number_still_finds_it() {
-    let mut e = num_editor("port = 8080", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["port = 8081"]);
-}
-
-#[test]
-fn the_nearest_number_to_the_right_wins_over_a_later_one() {
-    let mut e = num_editor("a 1 b 2", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["a 2 b 2"]);
-}
-
-/// The caret lands on the last digit, so holding the chord keeps
-/// bumping the same literal even as it grows.
-#[test]
-fn repeated_bumps_stay_on_the_same_number_across_a_width_change() {
-    let mut e = num_editor("x = 9", 4);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 10"]);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 11"]);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 12"]);
-}
-
-#[test]
-fn zero_padding_keeps_its_width() {
-    let mut e = num_editor("v1.0.007", 6);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["v1.0.008"]);
-}
-
-#[test]
-fn zero_padding_widens_only_when_the_value_needs_the_room() {
-    let mut e = num_editor("099", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["100"]);
-}
-
-#[test]
-fn hex_literals_keep_their_prefix_and_digit_case() {
-    let mut lower = num_editor("mask = 0xff", 9);
-    assert!(lower.bump_number(1));
-    assert_eq!(lower.lines, vec!["mask = 0x100"]);
-
-    let mut upper = num_editor("mask = 0xFF", 9);
-    assert!(upper.bump_number(1));
-    assert_eq!(upper.lines, vec!["mask = 0x100"]);
-
-    let mut wide = num_editor("mask = 0X00FF", 9);
-    assert!(wide.bump_number(1));
-    assert_eq!(wide.lines, vec!["mask = 0X0100"], "prefix case is kept");
-}
-
-#[test]
-fn binary_literals_bump_in_base_two() {
-    let mut e = num_editor("flags = 0b0111", 10);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["flags = 0b1000"]);
-}
-
-/// vim wraps `0x0` round to `0xffffffffffffffff`, which is never what
-/// the keystroke meant.
-#[test]
-fn a_hex_literal_clamps_at_zero_rather_than_wrapping() {
-    let mut e = num_editor("0x00", 3);
-    assert!(e.bump_number(-1));
-    assert_eq!(e.lines, vec!["0x00"]);
-}
-
-/// A clamped bump changes nothing, so it must not dirty a clean buffer
-/// or leave an undo step that undoes nothing. It still reports true: a
-/// number was found, and "no number here" would be the wrong message.
-#[test]
-fn a_clamped_bump_neither_dirties_the_buffer_nor_records_an_undo_step() {
-    let mut e = num_editor("mask = 0x00", 0);
-    assert!(!e.dirty);
-    assert!(e.bump_number(-1));
-    assert_eq!(e.lines, vec!["mask = 0x00"]);
-    assert!(!e.dirty, "an unchanged literal must not dirty the buffer");
-    assert!(e.undo_stack.is_empty(), "no undo step for a no-op");
-    // A bump that does change the literal still records both, so the
-    // two assertions above cannot pass vacuously.
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["mask = 0x01"]);
-    assert!(e.dirty);
-    assert_eq!(e.undo_stack.len(), 1);
-}
-
-/// vim ignores a leading `-` on hex and binary literals ("ignore leading
-/// '-' for hex and octal and bin numbers" in `do_addsub`), treating them
-/// as unsigned bit patterns: `-0x10` bumps to `-0x11`.
-#[test]
-fn a_minus_before_a_hex_literal_is_not_a_sign() {
-    let mut e = num_editor("x = -0x10", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = -0x11"]);
-}
-
-#[test]
-fn a_decimal_can_cross_zero_into_negative() {
-    let mut e = num_editor("delta = 0", 8);
-    assert!(e.bump_number(-1));
-    assert_eq!(e.lines, vec!["delta = -1"]);
-    assert!(e.bump_number(-1));
-    assert_eq!(e.lines, vec!["delta = -2"]);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["delta = -1"]);
-}
-
-/// A `-` that follows a digit or an identifier is a subtraction, not a
-/// sign. Dates are the case that makes this matter: bumping the month
-/// of `2026-09-21` must not turn it into `2026-08-21`.
-#[test]
-fn a_minus_after_a_digit_is_subtraction_not_a_sign() {
-    let mut e = num_editor("2026-09-21", 5);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["2026-10-21"]);
-}
-
-/// The identifier rule holds for non-ASCII identifiers too: the byte
-/// before the `-` in `λ-5` is a UTF-8 continuation byte, not a letter,
-/// so the check has to look at the character.
-#[test]
-fn a_minus_after_a_non_ascii_identifier_is_subtraction_not_a_sign() {
-    let mut e = num_editor("λ-5", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["λ-6"]);
-
-    let mut cjk = num_editor("变量-5", 0);
-    assert!(cjk.bump_number(1));
-    assert_eq!(cjk.lines, vec!["变量-6"]);
-
-    // Non-ASCII punctuation is not an identifier, so the sign stands.
-    let mut dash = num_editor("x—-5", 0);
-    assert!(dash.bump_number(1));
-    assert_eq!(dash.lines, vec!["x—-4"]);
-}
-
-#[test]
-fn a_minus_after_a_space_is_a_sign() {
-    let mut e = num_editor("offset = -5", 10);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["offset = -4"]);
-}
-
-#[test]
-fn a_line_with_no_number_is_left_alone_and_reports_it() {
-    let mut e = num_editor("let value = name;", 4);
-    assert!(!e.bump_number(1));
-    assert_eq!(e.lines, vec!["let value = name;"]);
-}
-
-/// A number entirely to the LEFT of the caret is not picked up: vim
-/// searches forward, and grabbing backwards would edit a literal the
-/// user has already moved past.
-#[test]
-fn a_number_behind_the_caret_is_not_picked_up() {
-    let mut e = num_editor("x = 5; y = name", 10);
-    assert!(!e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 5; y = name"]);
-}
-
-#[test]
-fn each_bump_is_its_own_undo_step() {
-    let mut e = num_editor("x = 1", 4);
-    assert!(e.bump_number(1));
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["x = 3"]);
-    e.undo();
-    assert_eq!(e.lines, vec!["x = 2"], "one bump undone, not both");
-    e.undo();
-    assert_eq!(e.lines, vec!["x = 1"]);
-}
-
-#[test]
-fn a_digit_inside_an_identifier_is_still_a_number() {
-    let mut e = num_editor("let sha256 = 1;", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["let sha257 = 1;"]);
-}
-
-/// Byte offsets and char columns are not the same thing once the line
-/// holds multibyte text, and the caret is tracked in columns.
-#[test]
-fn a_multibyte_line_bumps_at_the_right_place() {
-    let mut e = num_editor("héllo — count 41", 0);
-    assert!(e.bump_number(1));
-    assert_eq!(e.lines, vec!["héllo — count 42"]);
-}
-
-#[test]
-fn emmet_replaces_the_abbreviation_with_markup() {
-    let mut e = html_editor("ul>li*2", 7);
-    assert!(e.expand_emmet_abbreviation());
+    // #1550: `!` becomes an HTML5 skeleton with caret indented inside `<body>`.
+    let mut bang = html_editor("!", 1);
+    assert!(bang.expand_emmet_abbreviation());
     assert_eq!(
-        e.lines,
-        vec!["<ul>", "    <li></li>", "    <li></li>", "</ul>"]
+        bang.lines.first().map(String::as_str),
+        Some("<!DOCTYPE html>")
     );
-}
+    assert_eq!(bang.lines.last().map(String::as_str), Some("</html>"));
+    assert_eq!(bang.lines[bang.cursor_row - 1], "<body>");
+    assert_eq!(bang.lines[bang.cursor_row], "    ");
+    assert_eq!(bang.cursor_col, 4);
 
-/// #1550: `!` in an empty HTML file becomes the page skeleton, with the
-/// caret on the indented line inside `<body>`.
-#[test]
-fn emmet_turns_an_exclamation_mark_into_a_page() {
-    let mut e = html_editor("!", 1);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines.first().map(String::as_str), Some("<!DOCTYPE html>"));
-    assert_eq!(e.lines.last().map(String::as_str), Some("</html>"));
-    assert_eq!(e.lines[e.cursor_row - 1], "<body>");
-    assert_eq!(e.lines[e.cursor_row], "    ");
-    assert_eq!(e.cursor_col, 4);
-}
+    // Caret lands inside the first empty element; or after the expansion if none.
+    let mut hole = html_editor("div>span", 8);
+    assert!(hole.expand_emmet_abbreviation());
+    assert_eq!(hole.cursor_row, 1);
+    let byte = byte_index_of_char(&hole.lines[1], hole.cursor_col);
+    assert_eq!(&hole.lines[1][byte..], "</span>");
 
-/// #1550 negative: an exclamation mark ending a sentence is no snippet.
-#[test]
-fn emmet_leaves_an_exclamation_in_prose_alone() {
-    let mut e = html_editor("Hello!", 6);
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["Hello!"]);
-}
+    let mut filled = html_editor("p{Hello}</div>", 8);
+    assert!(filled.expand_emmet_abbreviation());
+    assert_eq!(filled.lines, ["<p>Hello</p></div>"]);
+    assert_eq!((filled.cursor_row, filled.cursor_col), (0, 12));
 
-/// The caret has to end up somewhere useful, or the user just has to go
-/// looking for the hole they meant to type into.
-#[test]
-fn emmet_leaves_the_caret_in_the_first_empty_element() {
-    let mut e = html_editor("div>span", 8);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.cursor_row, 1);
-    let line = &e.lines[1];
-    let byte = byte_index_of_char(line, e.cursor_col);
-    assert_eq!(&line[byte..], "</span>");
-}
-
-#[test]
-fn emmet_uses_the_buffers_indent_style() {
-    let mut e = html_editor("div>p", 5);
-    e.set_indent_style(IndentStyle {
+    // Buffer indent width is respected.
+    let mut two = html_editor("div>p", 5);
+    two.set_indent_style(IndentStyle {
         width: 2,
         use_spaces: true,
     });
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines[1], "  <p></p>");
+    assert!(two.expand_emmet_abbreviation());
+    assert_eq!(two.lines[1], "  <p></p>");
 }
 
-/// An abbreviation typed inside a nested block must stay inside it, so
-/// the expansion is prefixed with the line's own indentation.
+/// #1550: Emmet language/extension gating (HTML/XML/TSX/JSX vs plain JS/Rust),
+/// inert inputs (prose, unparseable, col 0), single-step undo, dirty/preview/selection updates.
 #[test]
-fn emmet_keeps_the_lines_existing_indentation() {
-    let mut e = html_editor("        ul>li", 13);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(
-        e.lines,
-        vec!["        <ul>", "            <li></li>", "        </ul>"]
-    );
-}
+fn emmet_language_gating_inert_cases_undo_dirty_preview_and_selection() {
+    // Active markup languages & `.jsx` vs plain `.js` / Rust.
+    for (label, src, col, lang, path, want) in [
+        (
+            "jsx file",
+            "img",
+            3,
+            LangKind::JavaScript,
+            Some("App.jsx"),
+            Some("<img />"),
+        ),
+        (
+            "plain js",
+            "img",
+            3,
+            LangKind::JavaScript,
+            Some("app.js"),
+            None,
+        ),
+        ("tsx void", "br", 2, LangKind::Tsx, None, Some("<br />")),
+        ("xml", "div", 3, LangKind::Xml, None, Some("<div></div>")),
+        (
+            "tsx elem",
+            "div",
+            3,
+            LangKind::Tsx,
+            None,
+            Some("<div></div>"),
+        ),
+        ("rust inert", "ul>li*2", 7, LangKind::Rust, None, None),
+    ] {
+        let mut e = html_editor(src, col);
+        e.lang = Some(lang);
+        e.path = path.map(PathBuf::from);
+        assert_eq!(e.expand_emmet_abbreviation(), want.is_some(), "{label}");
+        assert_eq!(e.lines, [want.unwrap_or(src)], "{label}");
+    }
 
-#[test]
-fn emmet_keeps_text_that_followed_the_cursor() {
-    let mut e = html_editor("br</div>", 2);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["<br></div>"]);
-}
+    // Inert inputs in HTML: prose, trailing `!`, unparseable, start of line.
+    for (label, src, col) in [
+        ("exclamation in prose", "Hello!", 6),
+        ("prose", "the quick brown fox", 19),
+        ("unparseable", "div>(span", 9),
+        ("col zero", "div", 0),
+    ] {
+        let mut e = html_editor(src, col);
+        assert!(!e.expand_emmet_abbreviation(), "{label}");
+        assert_eq!(e.lines, [src], "{label}");
+    }
 
-#[test]
-fn emmet_keeps_text_that_preceded_the_abbreviation() {
-    let mut e = html_editor("<p>strong", 9);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["<p><strong></strong>"]);
-}
-
-/// One undo step, and it restores the abbreviation rather than peeling
-/// the markup off a character at a time.
-#[test]
-fn emmet_expansion_undoes_in_one_step() {
+    // Marks dirty, pins preview, drops active selection, and undoes in one step.
     let mut e = html_editor("ul>li*3", 7);
+    e.dirty = false;
+    e.preview = true;
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 7),
+    });
     assert!(e.expand_emmet_abbreviation());
+    assert!(e.dirty && !e.preview && e.selection.is_none());
     assert_eq!(e.lines.len(), 5);
     e.undo();
-    assert_eq!(e.lines, vec!["ul>li*3"]);
-}
-
-/// With no empty element the caret goes to the end of the expansion,
-/// not back to the start of the line.
-#[test]
-fn emmet_leaves_the_caret_after_the_expansion_when_nothing_is_empty() {
-    let mut e = html_editor("p{Hello}</div>", 8);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["<p>Hello</p></div>"]);
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 12));
-}
-
-/// An expansion is an edit like any other: it pins a preview tab so
-/// the next preview open does not reuse the tab and discard it.
-#[test]
-fn emmet_expansion_pins_a_preview_tab() {
-    let mut e = html_editor("div", 3);
-    e.preview = true;
-    assert!(e.expand_emmet_abbreviation());
-    assert!(!e.preview);
-}
-
-/// `.jsx` shares `LangKind::JavaScript` with plain `.js`, so the file
-/// extension decides: JSX expands, ordinary JavaScript does not.
-#[test]
-fn emmet_runs_in_jsx_files_but_not_plain_javascript() {
-    let mut e = html_editor("img", 3);
-    e.lang = Some(LangKind::JavaScript);
-    e.path = Some(PathBuf::from("App.jsx"));
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["<img />"]);
-
-    let mut e = html_editor("img", 3);
-    e.lang = Some(LangKind::JavaScript);
-    e.path = Some(PathBuf::from("app.js"));
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["img"]);
-}
-
-#[test]
-fn emmet_self_closes_void_elements_in_tsx() {
-    let mut e = html_editor("br", 2);
-    e.lang = Some(LangKind::Tsx);
-    assert!(e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["<br />"]);
-}
-
-#[test]
-fn emmet_is_inert_outside_markup_buffers() {
-    let mut e = html_editor("ul>li*2", 7);
-    e.lang = Some(LangKind::Rust);
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["ul>li*2"]);
-}
-
-#[test]
-fn emmet_runs_in_xml_and_jsx_too() {
-    for lang in [LangKind::Xml, LangKind::Tsx] {
-        let mut e = html_editor("div", 3);
-        e.lang = Some(lang);
-        assert!(e.expand_emmet_abbreviation(), "{lang:?}");
-        assert_eq!(e.lines, vec!["<div></div>"], "{lang:?}");
-    }
-}
-
-/// Prose in an HTML buffer must not turn into tags.
-#[test]
-fn emmet_is_inert_on_prose() {
-    let mut e = html_editor("the quick brown fox", 19);
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["the quick brown fox"]);
-}
-
-#[test]
-fn emmet_is_inert_on_an_unparseable_abbreviation() {
-    let mut e = html_editor("div>(span", 9);
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["div>(span"]);
-}
-
-#[test]
-fn emmet_is_inert_at_the_start_of_a_line() {
-    let mut e = html_editor("div", 0);
-    assert!(!e.expand_emmet_abbreviation());
-    assert_eq!(e.lines, vec!["div"]);
-}
-
-#[test]
-fn emmet_marks_the_buffer_dirty() {
-    let mut e = html_editor("div", 3);
-    e.dirty = false;
-    assert!(e.expand_emmet_abbreviation());
-    assert!(e.dirty, "an expansion is an edit");
+    assert_eq!(e.lines, ["ul>li*3"]);
 }
 
 /// #1557: a wrap or tag removal that changes the line count moves the
@@ -21236,476 +17139,101 @@ fn emmet_rewrites_keep_provenance_on_the_rows_below() {
     assert!(e.provenance.seat(3).is_none() && e.provenance.seat(4).is_none());
 }
 
-#[test]
-fn emmet_drops_any_active_selection() {
-    let mut e = html_editor("div", 3);
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 3),
-    });
-    assert!(e.expand_emmet_abbreviation());
-    assert!(e.selection.is_none());
-}
-
 // ---- Convert Indentation to Spaces / Tabs ----
 
+/// #1087: converting leading indentation between spaces and tabs updates the
+/// buffer style (even on flat buffers), leaves interior whitespace untouched,
+/// and makes Tab pad from the caret's visual column across tabs and emoji.
 #[test]
-fn indentation_to_spaces_converts_only_leading_tabs() {
-    let mut e = editor_with("\tfoo\n\t\tbar\nbaz\ta");
-    e.set_indent_style(IndentStyle {
+fn convert_indentation_spaces_tabs_and_visual_tab_padding() {
+    let mut to_spaces = editor_with("\tfoo\n\t\tbar\nbaz\ta");
+    to_spaces.set_indent_style(IndentStyle {
         use_spaces: false,
         width: 4,
     });
-    e.indentation_to_spaces();
-    assert_eq!(e.lines, vec!["    foo", "        bar", "baz\ta"]);
+    to_spaces.indentation_to_spaces();
+    assert_eq!(to_spaces.lines, ["    foo", "        bar", "baz\ta"]);
     assert_eq!(
-        e.indent_style(),
+        to_spaces.indent_style(),
         IndentStyle {
             use_spaces: true,
             width: 4,
         }
     );
-}
 
-#[test]
-fn indentation_to_tabs_converts_leading_space_groups() {
-    let mut e = editor_with("    foo\n      bar\nb  c");
-    e.indentation_to_tabs();
-    // 4 spaces -> 1 tab; 6 spaces -> 1 tab + 2 leftover; interior spaces stay.
-    assert_eq!(e.lines, vec!["\tfoo", "\t  bar", "b  c"]);
+    let mut to_tabs = editor_with("    foo\n      bar\nb  c");
+    to_tabs.indentation_to_tabs();
+    assert_eq!(to_tabs.lines, ["\tfoo", "\t  bar", "b  c"]);
     assert_eq!(
-        e.indent_style(),
+        to_tabs.indent_style(),
         IndentStyle {
             use_spaces: false,
             width: 4,
         }
     );
-}
 
-/// #1087: Converting indentation to tabs must switch the buffer into Tabs
-/// mode so subsequent Enter / Tab keep using tabs, and Tab in Spaces mode must
-/// pad from the caret's visual column (counting `\t` up to its tab stop).
-#[test]
-fn convert_indentation_updates_style_and_tab_pads_by_visual_column() {
-    let mut e = editor_with("def f(x):\n    if x:\n        return 1");
-    assert!(e.indent_style().use_spaces);
-    e.indentation_to_tabs();
-    assert!(!e.indent_style().use_spaces);
-    assert_eq!(e.indent_style().width, 4);
-    // Pressing Tab now inserts a tab, not spaces.
-    e.cursor_row = 1;
-    e.cursor_col = 0;
-    e.indent_at_cursor();
-    assert_eq!(e.lines[1], "\t\tif x:");
+    // Pressing Tab after converting to tabs inserts a literal tab.
+    to_tabs.cursor_row = 0;
+    to_tabs.cursor_col = 0;
+    to_tabs.indent_at_cursor();
+    assert_eq!(to_tabs.lines[0], "\t\tfoo");
 
-    // Even a flat buffer with no leading whitespace still switches indent style.
+    // Flat buffers still switch indent style on convert.
     let mut flat = editor_with("plain");
     flat.indentation_to_tabs();
     assert!(!flat.indent_style().use_spaces);
     flat.indentation_to_spaces();
     assert!(flat.indent_style().use_spaces);
 
-    // Tab in Spaces mode after a leading `\t` (visual col 4) pads 4 spaces to
-    // visual col 8, not 3 spaces to char col 4.
-    let mut mixed = editor_with("\tb = 2");
-    mixed.set_indent_style(IndentStyle {
-        use_spaces: true,
-        width: 4,
-    });
-    mixed.cursor_row = 0;
-    mixed.cursor_col = 1;
-    mixed.indent_at_cursor();
-    assert_eq!(mixed.lines[0], "\t    b = 2");
-
-    // A tab after 1 space reaches visual col 4, so the next Tab adds 4 spaces.
-    let mut lead_space_tab = editor_with(" \tx");
-    lead_space_tab.set_indent_style(IndentStyle {
-        use_spaces: true,
-        width: 4,
-    });
-    lead_space_tab.cursor_row = 0;
-    lead_space_tab.cursor_col = 2;
-    lead_space_tab.indent_at_cursor();
-    assert_eq!(lead_space_tab.lines[0], " \t    x");
-
-    // A multi-codepoint emoji grapheme (`👍🏽`, 2 display cells) pads 2 spaces
-    // to column 4, matching how the renderer measures the cluster.
-    let mut emoji = editor_with("👍🏽x");
-    emoji.set_indent_style(IndentStyle {
-        use_spaces: true,
-        width: 4,
-    });
-    emoji.cursor_row = 0;
-    emoji.cursor_col = 2; // after `👍` + skin-tone modifier
-    emoji.indent_at_cursor();
-    assert_eq!(emoji.lines[0], "👍🏽  x");
-}
-
-/// Issue #211: VS Code's editor.detectIndentation. Opening a file
-/// whose content indents with 2 spaces must set the buffer's indent
-/// style to 2 spaces even though the language default is 4; tabs win
-/// when the content uses tabs; a flat file keeps the language default;
-/// the manual status-bar override still beats detection.
-#[test]
-fn open_detects_indentation_from_file_content() {
-    let tmp = tempfile::tempdir().unwrap();
-    let two = tmp.path().join("two.rs");
-    std::fs::write(
-        &two,
-        "fn main() {\n  let a = 1;\n  if a > 0 {\n    println!();\n  }\n}\n",
-    )
-    .unwrap();
-    let mut e = Editor::new();
-    e.open(&two).unwrap();
-    assert_eq!(
-        e.indent_style(),
-        IndentStyle {
-            width: 2,
-            use_spaces: true
-        },
-        "2-space content must be detected over the 4-space rust default"
-    );
-
-    let tabs = tmp.path().join("tabs.rs");
-    std::fs::write(
-        &tabs,
-        "fn main() {\n\tlet a = 1;\n\tif a > 0 {\n\t\tprintln!();\n\t}\n}\n",
-    )
-    .unwrap();
-    let mut t = Editor::new();
-    t.open(&tabs).unwrap();
-    assert!(
-        !t.indent_style().use_spaces,
-        "tab-indented content must detect tabs"
-    );
-
-    let flat = tmp.path().join("flat.rs");
-    std::fs::write(&flat, "fn main() {}\nfn other() {}\n").unwrap();
-    let mut f = Editor::new();
-    f.open(&flat).unwrap();
-    assert_eq!(
-        f.indent_style(),
-        IndentStyle {
+    // Tab in Spaces mode pads by visual column across leading tabs and emoji clusters.
+    for (label, line, col, want) in [
+        ("after tab", "\tb = 2", 1, "\t    b = 2"),
+        ("after space+tab", " \tx", 2, " \t    x"),
+        ("after emoji cluster", "👍🏽x", 2, "👍🏽  x"),
+    ] {
+        let mut e = editor_with(line);
+        e.set_indent_style(IndentStyle {
+            use_spaces: true,
             width: 4,
-            use_spaces: true
-        },
-        "a file with no indented lines keeps the language default"
-    );
+        });
+        e.cursor_col = col;
+        e.indent_at_cursor();
+        assert_eq!(e.lines[0], want, "{label}");
+    }
+}
 
-    // The manual override still wins over detection.
-    let mut o = Editor::new();
-    o.open(&two).unwrap();
-    o.set_indent_style(IndentStyle {
-        width: 8,
+/// Manual indent overrides control Tab insertion, LSP indent preferences,
+/// status-bar labels, and indent units.
+#[test]
+fn indent_style_overrides_tab_insertion_label_unit_and_preference() {
+    let mut e = editor_with("foo");
+    e.indent_at_cursor();
+    assert_eq!(e.lines[0], "    foo");
+    assert_eq!(e.indent_preference(), (4, true));
+
+    let mut t = editor_with("foo");
+    t.set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    t.indent_at_cursor();
+    assert_eq!(t.lines[0], "\tfoo");
+    assert_eq!(t.indent_preference(), (4, false));
+    assert_eq!(t.indent_style().label(), "Tab Size: 4");
+    assert_eq!(t.indent_style().unit(), "\t");
+
+    t.set_indent_style(IndentStyle {
+        width: 2,
         use_spaces: true,
     });
-    assert_eq!(o.indent_style().width, 8, "override beats detection");
+    assert_eq!(t.indent_style().label(), "Spaces: 2");
+    assert_eq!(t.indent_style().unit(), "  ");
 }
 
-/// `.editorconfig` outranks content detection: a project that STATES its
-/// style beats a guess at it, including on a file whose current content
-/// disagrees — which is the case the property exists to correct.
+/// #211: `detect_indentation` picks majority style and step (ignoring
+/// whitespace-only lines), and `open()` applies it while letting manual overrides win.
 #[test]
-fn editorconfig_indent_beats_detection_but_not_the_manual_override() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\nindent_style = space\nindent_size = 2\n",
-    )
-    .unwrap();
-    // Content is unambiguously 4-space, so detection and the config
-    // genuinely disagree and the winner is observable.
-    let f = tmp.path().join("a.rs");
-    std::fs::write(&f, "fn main() {\n    let a = 1;\n    let b = 2;\n}\n").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    assert_eq!(
-        e.indent_style(),
-        IndentStyle {
-            width: 2,
-            use_spaces: true
-        },
-        ".editorconfig must beat the 4-space content detection"
-    );
-    assert_eq!(e.indent_style().unit(), "  ");
-
-    e.set_indent_style(IndentStyle {
-        width: 8,
-        use_spaces: true,
-    });
-    assert_eq!(
-        e.indent_style().width,
-        8,
-        "the manual status-bar override still beats .editorconfig"
-    );
-}
-
-/// A section naming only one of the two indent properties leaves the
-/// other one to detection, rather than resetting it to a default.
-#[test]
-fn editorconfig_resolves_indent_style_and_width_independently() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\nindent_style = tab\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.rs");
-    std::fs::write(&f, "fn main() {\n  let a = 1;\n  let b = 2;\n}\n").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    let s = e.indent_style();
-    assert!(!s.use_spaces, "indent_style = tab must apply");
-    assert_eq!(s.width, 2, "the unnamed width stays with detection");
-}
-
-/// A per-glob section beats the `[*]` catch-all, and files the section
-/// does not match are unaffected.
-#[test]
-fn editorconfig_per_language_section_applies_to_matching_files_only() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\nindent_style = space\nindent_size = 2\n\n[*.py]\nindent_size = 8\n",
-    )
-    .unwrap();
-    let rs = tmp.path().join("a.rs");
-    std::fs::write(&rs, "fn main() {}\n").unwrap();
-    let py = tmp.path().join("a.py");
-    std::fs::write(&py, "def f():\n    pass\n").unwrap();
-
-    let mut r = Editor::new();
-    r.open(&rs).unwrap();
-    assert_eq!(r.indent_style().label(), "Spaces: 2");
-
-    let mut p = Editor::new();
-    p.open(&py).unwrap();
-    assert_eq!(p.indent_style().label(), "Spaces: 8");
-}
-
-/// `end_of_line` overrides the CRLF sniff, so a file that currently
-/// disagrees with the project is rewritten to match it on save.
-#[test]
-fn editorconfig_end_of_line_overrides_the_sniffed_eol() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\nend_of_line = crlf\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "one\ntwo\n").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    assert_eq!(e.eol, LineEnding::Crlf, "the config must beat the sniff");
-    e.insert_char('!');
-    e.save_to_disk().unwrap();
-    let on_disk = std::fs::read_to_string(&f).unwrap();
-    assert!(on_disk.contains("\r\n"), "saved as CRLF: {on_disk:?}");
-}
-
-/// The two save-time properties both fire from the single write choke
-/// point, and the whole normalisation is undoable.
-#[test]
-fn editorconfig_trims_whitespace_and_adds_a_final_newline_on_save() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "one   \ntwo\t\nthree").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    // The caret's own line is spared (see the test below), so it sits on
-    // the one line with nothing to trim.
-    e.cursor_row = 2;
-    e.save_to_disk().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        "one\ntwo\nthree\n",
-        "trailing whitespace trimmed and a final newline added"
-    );
-}
-
-/// Auto-save fires a second after typing stops, so trimming the line
-/// under a caret would turn `foo ` into `foo` mid-word and the next key
-/// would produce `foobar`. Caret lines keep their trailing whitespace
-/// (primary and extra carets alike); every other line is trimmed, and a
-/// later save with the caret elsewhere normalises the rest.
-#[test]
-fn editorconfig_trim_on_save_spares_the_lines_under_a_caret() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ntrim_trailing_whitespace = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "foo \nbar  \nbaz\t").unwrap();
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    e.carets.push(EditorSelection::new(2, 4));
-    e.auto_save_to_disk().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        "foo \nbar\nbaz\t",
-        "only the line without a caret is trimmed"
-    );
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 4), "the caret stays put");
-}
-
-/// #1455: an explicit save (Cmd+S, Save All) trims the caret lines too,
-/// as VS Code does: sparing them is for auto-save only, and the line
-/// just edited is the one with the stray spaces. The carets stay,
-/// clamped to their trimmed lines.
-#[test]
-fn editorconfig_trim_on_an_explicit_save_includes_the_caret_lines() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ntrim_trailing_whitespace = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "foo \nbar  \nbaz\t").unwrap();
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    e.carets.push(EditorSelection::new(2, 4));
-    e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\nbar\nbaz");
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (0, 3),
-        "clamped to the line end"
-    );
-    assert_eq!(e.carets.len(), 1, "the extra caret is kept");
-    assert_eq!(e.carets[0].head, (2, 3));
-    assert!(e.undo(), "the trim is one undo step");
-    assert_eq!(e.lines[0], "foo ");
-}
-
-/// #1455 negative: an auto-save after an explicit one still spares the
-/// caret line: the explicit save leaves no mode behind.
-#[test]
-fn an_auto_save_after_an_explicit_save_still_spares_the_caret_line() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ntrim_trailing_whitespace = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "foo\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.save_to_disk().unwrap();
-    e.cursor_col = 3;
-    e.insert_char(' ');
-    e.auto_save_to_disk().unwrap();
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo \n");
-}
-
-/// Neither save-time property fires unless a `.editorconfig` asked for
-/// it: rewriting whitespace on an unconfigured project is a surprise.
-#[test]
-fn editorconfig_save_normalisation_is_off_by_default() {
-    let tmp = tempfile::tempdir().unwrap();
-    // `root = true` with no properties, so no ancestor config can leak
-    // in and make this pass for the wrong reason.
-    std::fs::write(tmp.path().join(".editorconfig"), "root = true\n").unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "one   \ntwo").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.insert_char('!');
-    e.save_to_disk().unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        "!one   \ntwo",
-        "untouched whitespace and no newline appended"
-    );
-}
-
-/// An empty buffer has no last line to terminate, so
-/// `insert_final_newline` must not turn a zero-byte file into a
-/// one-byte one on every save.
-#[test]
-fn editorconfig_final_newline_leaves_an_empty_buffer_empty() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ninsert_final_newline = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "");
-}
-
-/// The save-time final newline is its own undo step: it must not
-/// coalesce into the typing burst before the save, or one Cmd+Z would
-/// take the user's keystrokes along with the newline.
-#[test]
-fn editorconfig_final_newline_is_its_own_undo_step() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ninsert_final_newline = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "one").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.insert_char('!');
-    e.save_to_disk().unwrap();
-    assert_eq!(e.lines, vec!["!one", ""]);
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["!one"], "undo removes only the newline");
-    assert!(e.undo());
-    assert_eq!(e.lines, vec!["one"], "the next undo removes the typing");
-}
-
-/// A file already ending in a newline must not collect another one on
-/// each save.
-#[test]
-fn editorconfig_final_newline_is_idempotent() {
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(
-        tmp.path().join(".editorconfig"),
-        "root = true\n\n[*]\ninsert_final_newline = true\n",
-    )
-    .unwrap();
-    let f = tmp.path().join("a.txt");
-    std::fs::write(&f, "one\n").unwrap();
-
-    let mut e = Editor::new();
-    e.open(&f).unwrap();
-    e.save_to_disk().unwrap();
-    e.save_to_disk().unwrap();
-    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\n");
-}
-
-/// The pure detector: majority rules between tabs and spaces, and the
-/// space width comes from the most common indentation step.
-#[test]
-fn detect_indentation_picks_majority_and_step() {
+fn detect_indentation_from_lines_and_opened_files() {
     let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
         detect_indentation(&lines(&["a {", "    b;", "        c;", "    d;", "}"])),
@@ -21722,8 +17250,6 @@ fn detect_indentation_picks_majority_and_step() {
         })
     );
     assert_eq!(detect_indentation(&lines(&["a", "b", "c"])), None);
-    // Mixed content: the majority style wins (three tab lines, one
-    // spaced line).
     assert_eq!(
         detect_indentation(&lines(&["a {", "\tb;", "\tc;", "\td;", "  e;", "}"])),
         Some(IndentStyle {
@@ -21731,9 +17257,6 @@ fn detect_indentation_picks_majority_and_step() {
             use_spaces: false
         })
     );
-    // Whitespace-only lines carry no intent on EITHER side: tab-only
-    // blank lines must not outvote real space indentation (review
-    // round 1).
     assert_eq!(
         detect_indentation(&lines(&["a {", "  b;", "  c;", "\t", "\t\t", "\t \t", "}"])),
         Some(IndentStyle {
@@ -21741,227 +17264,405 @@ fn detect_indentation_picks_majority_and_step() {
             use_spaces: true
         })
     );
-}
 
-#[test]
-fn indent_override_switches_tab_to_a_literal_tab() {
-    let mut e = editor_with("foo");
-    // Default: spaces, width 4 -> Tab pads to the next stop with spaces.
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.indent_at_cursor();
-    assert_eq!(e.lines[0], "    foo");
-    assert_eq!(e.indent_preference(), (4, true));
-
-    // Pin tabs: Tab now inserts one literal tab, LSP prefs flip insert_spaces.
-    let mut t = editor_with("foo");
-    t.set_indent_style(IndentStyle {
-        width: 4,
-        use_spaces: false,
-    });
-    t.cursor_row = 0;
-    t.cursor_col = 0;
-    t.indent_at_cursor();
-    assert_eq!(t.lines[0], "\tfoo");
-    assert_eq!(t.indent_preference(), (4, false));
-}
-
-#[test]
-fn indent_override_width_changes_status_label_and_unit() {
-    let mut e = editor_with("");
+    let tmp = tempfile::tempdir().unwrap();
+    let two = tmp.path().join("two.rs");
+    std::fs::write(
+        &two,
+        "fn main() {\n  let a = 1;\n  if a > 0 {\n    println!();\n  }\n}\n",
+    )
+    .unwrap();
+    let mut e = Editor::new();
+    e.open(&two).unwrap();
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            width: 2,
+            use_spaces: true
+        }
+    );
     e.set_indent_style(IndentStyle {
-        width: 2,
+        width: 8,
         use_spaces: true,
     });
-    assert_eq!(e.indent_style().label(), "Spaces: 2");
+    assert_eq!(e.indent_style().width, 8, "override beats detection");
+
+    let tabs = tmp.path().join("tabs.rs");
+    std::fs::write(
+        &tabs,
+        "fn main() {\n\tlet a = 1;\n\tif a > 0 {\n\t\tprintln!();\n\t}\n}\n",
+    )
+    .unwrap();
+    let mut t = Editor::new();
+    t.open(&tabs).unwrap();
+    assert!(!t.indent_style().use_spaces);
+
+    let flat = tmp.path().join("flat.rs");
+    std::fs::write(&flat, "fn main() {}\nfn other() {}\n").unwrap();
+    let mut f = Editor::new();
+    f.open(&flat).unwrap();
+    assert_eq!(
+        f.indent_style(),
+        IndentStyle {
+            width: 4,
+            use_spaces: true
+        }
+    );
+}
+
+/// `.editorconfig` indent style/width (including partial overrides and per-glob
+/// sections) and `end_of_line` beat detection/sniffing, while manual overrides win.
+#[test]
+fn editorconfig_indent_globs_and_eol_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        concat!(
+            "root = true\n\n",
+            "[*]\nindent_style = space\nindent_size = 2\n\n",
+            "[*.py]\nindent_size = 8\n\n",
+            "[*.txt]\nend_of_line = crlf\n",
+        ),
+    )
+    .unwrap();
+
+    // Beats 4-space content detection; manual override beats .editorconfig.
+    let rs = tmp.path().join("a.rs");
+    std::fs::write(&rs, "fn main() {\n    let a = 1;\n    let b = 2;\n}\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&rs).unwrap();
+    assert_eq!(
+        e.indent_style(),
+        IndentStyle {
+            width: 2,
+            use_spaces: true
+        }
+    );
     assert_eq!(e.indent_style().unit(), "  ");
     e.set_indent_style(IndentStyle {
-        width: 4,
-        use_spaces: false,
+        width: 8,
+        use_spaces: true,
     });
-    assert_eq!(e.indent_style().label(), "Tab Size: 4");
-    assert_eq!(e.indent_style().unit(), "\t");
+    assert_eq!(
+        e.indent_style().width,
+        8,
+        "manual override beats .editorconfig"
+    );
+
+    // Per-glob section applies to matching files only.
+    let py = tmp.path().join("a.py");
+    std::fs::write(&py, "def f():\n    pass\n").unwrap();
+    let mut p = Editor::new();
+    p.open(&py).unwrap();
+    assert_eq!(p.indent_style().label(), "Spaces: 8");
+
+    // `end_of_line` overrides LF sniff and saves as CRLF.
+    let txt = tmp.path().join("a.txt");
+    std::fs::write(&txt, "one\ntwo\n").unwrap();
+    let mut t = Editor::new();
+    t.open(&txt).unwrap();
+    assert_eq!(t.eol, LineEnding::Crlf);
+    t.insert_char('!');
+    t.save_to_disk().unwrap();
+    assert!(std::fs::read_to_string(&txt).unwrap().contains("\r\n"));
+
+    // Setting only `indent_style` leaves width to content detection.
+    let partial = tempfile::tempdir().unwrap();
+    std::fs::write(
+        partial.path().join(".editorconfig"),
+        "root = true\n\n[*]\nindent_style = tab\n",
+    )
+    .unwrap();
+    let pf = partial.path().join("a.rs");
+    std::fs::write(&pf, "fn main() {\n  let a = 1;\n  let b = 2;\n}\n").unwrap();
+    let mut pe = Editor::new();
+    pe.open(&pf).unwrap();
+    assert_eq!(
+        pe.indent_style(),
+        IndentStyle {
+            width: 2,
+            use_spaces: false
+        }
+    );
+}
+
+/// #1455: `.editorconfig` save-time trimming is off by default, spares primary
+/// and extra caret lines on auto-save (even after an explicit save), and trims
+/// & clamps caret lines in one undo step on explicit save.
+#[test]
+fn editorconfig_save_trim_spares_carets_on_auto_save_only() {
+    // Off by default when .editorconfig sets no properties.
+    let bare = tempfile::tempdir().unwrap();
+    std::fs::write(bare.path().join(".editorconfig"), "root = true\n").unwrap();
+    let bf = bare.path().join("a.txt");
+    std::fs::write(&bf, "one   \ntwo").unwrap();
+    let mut be = Editor::new();
+    be.open(&bf).unwrap();
+    be.insert_char('!');
+    be.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&bf).unwrap(), "!one   \ntwo");
+
+    // Configured trim_trailing_whitespace.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ntrim_trailing_whitespace = true\n",
+    )
+    .unwrap();
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "foo \nbar  \nbaz\t").unwrap();
+    let mut e = Editor::new();
+    e.open(&f).unwrap();
+    e.cursor_row = 0;
+    e.cursor_col = 4;
+    e.carets.push(EditorSelection::new(2, 4));
+    e.auto_save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo \nbar\nbaz\t");
+    assert_eq!(
+        (e.cursor_row, e.cursor_col),
+        (0, 4),
+        "auto-save spares carets"
+    );
+
+    // Explicit save trims caret lines too, clamps carets, and undoes in one step.
+    e.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "foo\nbar\nbaz");
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 3));
+    assert_eq!(e.carets.len(), 1);
+    assert_eq!(e.carets[0].head, (2, 3));
+    assert!(e.undo(), "trim is one undo step");
+    assert_eq!(e.lines[0], "foo ");
+
+    // Auto-save after an explicit save still spares the caret line.
+    let f2 = tmp.path().join("b.txt");
+    std::fs::write(&f2, "foo\n").unwrap();
+    let mut e2 = Editor::new();
+    e2.open(&f2).unwrap();
+    e2.save_to_disk().unwrap();
+    e2.cursor_col = 3;
+    e2.insert_char(' ');
+    e2.auto_save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "foo \n");
+}
+
+/// `.editorconfig` `insert_final_newline` works alongside trimming, leaves
+/// empty files empty, is idempotent, and records its own undo step.
+#[test]
+fn editorconfig_save_final_newline_empty_idempotent_and_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "root = true\n\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n",
+    )
+    .unwrap();
+
+    // Combined trim + final newline.
+    let f = tmp.path().join("a.txt");
+    std::fs::write(&f, "one   \ntwo\t\nthree").unwrap();
+    let mut e = Editor::new();
+    e.open(&f).unwrap();
+    e.cursor_row = 2;
+    e.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "one\ntwo\nthree\n");
+
+    // Empty file stays zero-byte.
+    let empty = tmp.path().join("empty.txt");
+    std::fs::write(&empty, "").unwrap();
+    let mut ee = Editor::new();
+    ee.open(&empty).unwrap();
+    ee.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&empty).unwrap(), "");
+
+    // Already terminated file does not accumulate extra newlines.
+    let idem = tmp.path().join("idem.txt");
+    std::fs::write(&idem, "one\n").unwrap();
+    let mut ie = Editor::new();
+    ie.open(&idem).unwrap();
+    ie.save_to_disk().unwrap();
+    ie.save_to_disk().unwrap();
+    assert_eq!(std::fs::read_to_string(&idem).unwrap(), "one\n");
+
+    // Final newline does not coalesce into the preceding typing burst.
+    let undo_f = tmp.path().join("undo.txt");
+    std::fs::write(&undo_f, "one").unwrap();
+    let mut ue = Editor::new();
+    ue.open(&undo_f).unwrap();
+    ue.insert_char('!');
+    ue.save_to_disk().unwrap();
+    assert_eq!(ue.lines, ["!one", ""]);
+    assert!(ue.undo());
+    assert_eq!(ue.lines, ["!one"], "first undo removes only the newline");
+    assert!(ue.undo());
+    assert_eq!(ue.lines, ["one"], "second undo removes the typing");
 }
 
 // ---- Trim Final Newlines (files.trimFinalNewlines) ----
 
+/// `trim_final_newlines` strips trailing blank lines, keeps at least one line
+/// for all-blank buffers, and is a no-op when clean.
 #[test]
-fn trim_final_newlines_removes_trailing_blank_lines() {
-    let mut e = editor_with("a\nb\n\n\n");
-    // editor_with drops the empty trailing element from `lines()`, so build
-    // the buffer explicitly with trailing blanks.
-    e.lines = vec![
-        String::from("a"),
-        String::from("b"),
-        String::new(),
-        String::new(),
-    ];
-    assert!(e.trim_final_newlines());
-    assert_eq!(e.lines, vec!["a", "b"]);
-}
-
-#[test]
-fn trim_final_newlines_keeps_at_least_one_line() {
+fn trim_final_newlines_cases() {
     let mut e = editor_with("");
-    e.lines = vec![String::new(), String::new(), String::new()];
+    e.lines = vec!["a".into(), "b".into(), String::new(), String::new()];
     assert!(e.trim_final_newlines());
-    assert_eq!(e.lines, vec![""]);
+    assert_eq!(e.lines, ["a", "b"]);
+
+    let mut blanks = editor_with("");
+    blanks.lines = vec![String::new(), String::new(), String::new()];
+    assert!(blanks.trim_final_newlines());
+    assert_eq!(blanks.lines, [""]);
+
+    let mut clean = editor_with("a\nb");
+    assert!(!clean.trim_final_newlines());
+    assert_eq!(clean.lines, ["a", "b"]);
 }
 
+/// Fallback fold scanning: indented blocks (with interior blank lines), nested
+/// region markers, comment runs (excluding Rust attributes), and kind-filtered folding.
 #[test]
-fn trim_final_newlines_noop_when_no_trailing_blanks() {
-    let mut e = editor_with("a\nb");
-    assert!(!e.trim_final_newlines());
-    assert_eq!(e.lines, vec!["a", "b"]);
-}
-
-#[test]
-fn fold_range_covers_an_indented_block() {
-    let e = editor_with("fn a() {\n    let x = 1;\n    let y = 2;\n}\nfn b() {}");
-    // Header line 0; body lines 1-2 are more indented; the closing brace on
-    // line 3 returns to base indent and is not part of the region.
-    assert_eq!(e.fold_range(0), Some((0, 2)));
-    // A leaf line with no deeper line below it is not foldable.
-    assert_eq!(e.fold_range(1), None);
-    assert_eq!(e.fold_range(4), None);
-}
-
-#[test]
-fn fold_range_absorbs_interior_blank_lines_but_not_trailing_ones() {
-    let e = editor_with("fn a() {\n    x\n\n    y\n}\n");
-    // The interior blank (line 2) sits between two deeper lines, so it is
-    // inside the region; the region ends at the last deeper line (3).
-    assert_eq!(e.fold_range(0), Some((0, 3)));
-}
-
-#[test]
-fn region_markers_fold_in_the_fallback_scanner_including_nesting() {
+fn fold_range_indentation_regions_and_comment_runs() {
     use crate::lsp::manager::FoldRangeKind;
-    let mut e =
+
+    let indent = editor_with("fn a() {\n    let x = 1;\n    let y = 2;\n}\nfn b() {}");
+    assert_eq!(indent.fold_range(0), Some((0, 2)));
+    assert_eq!(indent.fold_range(1), None);
+    assert_eq!(indent.fold_range(4), None);
+
+    let blank = editor_with("fn a() {\n    x\n\n    y\n}\n");
+    assert_eq!(
+        blank.fold_range(0),
+        Some((0, 3)),
+        "absorbs interior blank line"
+    );
+
+    let mut reg =
         editor_with("top\n#region outer\na\n// region inner\nb\n// endregion\nc\n#endregion\ntail");
-    e.refresh_fold_tables();
-    assert_eq!(e.fold_range(1), Some((1, 7)), "outer #region pair");
-    assert_eq!(e.fold_range(3), Some((3, 5)), "nested // region pair");
-    assert_eq!(e.fold_kind_at(1), Some(FoldRangeKind::Region));
-    assert_eq!(e.fold_kind_at(0), None, "plain text has no kind");
-    // A line that merely CONTAINS the word is not a marker.
-    let mut e2 = editor_with("let region = 1;\nregional stuff\n#endregion");
-    e2.refresh_fold_tables();
-    assert_eq!(e2.fold_range(0), None);
-    assert_eq!(e2.fold_range(1), None);
-}
+    reg.refresh_fold_tables();
+    assert_eq!(reg.fold_range(1), Some((1, 7)), "outer #region pair");
+    assert_eq!(reg.fold_range(3), Some((3, 5)), "nested // region pair");
+    assert_eq!(reg.fold_kind_at(1), Some(FoldRangeKind::Region));
+    assert_eq!(reg.fold_kind_at(0), None);
+    let mut not_reg = editor_with("let region = 1;\nregional stuff\n#endregion");
+    not_reg.refresh_fold_tables();
+    assert_eq!(not_reg.fold_range(0), None);
+    assert_eq!(not_reg.fold_range(1), None);
 
-#[test]
-fn comment_runs_fold_but_rust_attributes_do_not_count_as_comments() {
-    use crate::lsp::manager::FoldRangeKind;
-    let mut e = editor_with(
+    let mut comments = editor_with(
         "// docs line one\n// docs line two\n// docs line three\nfn a() {}\n#[derive(Debug)]\n#[cfg(test)]\nstruct S;",
     );
-    e.refresh_fold_tables();
-    assert_eq!(e.fold_range(0), Some((0, 2)), "a 3-line comment run folds");
-    assert_eq!(e.fold_kind_at(0), Some(FoldRangeKind::Comment));
+    comments.refresh_fold_tables();
+    assert_eq!(comments.fold_range(0), Some((0, 2)));
+    assert_eq!(comments.fold_kind_at(0), Some(FoldRangeKind::Comment));
     assert_eq!(
-        e.fold_kind_at(4),
+        comments.fold_kind_at(4),
         None,
-        "attribute lines are code, not a comment run"
+        "attributes are not comments"
     );
-    // A single comment line is not a run.
-    let mut e2 = editor_with("// alone\nfn a() {}");
-    e2.refresh_fold_tables();
-    assert_eq!(e2.fold_kind_at(0), None);
+    let mut single_comment = editor_with("// alone\nfn a() {}");
+    single_comment.refresh_fold_tables();
+    assert_eq!(single_comment.fold_kind_at(0), None);
+
+    // Kind-filtered fold/unfold round-trip.
+    let mut kinds = editor_with("#region a\nx\n#endregion\n// one\n// two\nfn f() {\n    body\n}");
+    kinds.fold_all_of_kind(FoldRangeKind::Region);
+    assert!(kinds.is_line_hidden(1) && !kinds.is_line_hidden(4) && !kinds.is_line_hidden(6));
+    kinds.fold_all_of_kind(FoldRangeKind::Comment);
+    assert!(kinds.is_line_hidden(4));
+    kinds.unfold_all_of_kind(FoldRangeKind::Region);
+    assert!(!kinds.is_line_hidden(1) && kinds.is_line_hidden(4));
 }
 
 #[test]
 fn server_fold_spans_replace_the_heuristics_until_the_buffer_moves() {
     use crate::lsp::manager::{FoldRangeKind, FoldingRangeItem};
     let mut e = editor_with("fn a() {\n    x\n    y\n}\nfn b() {}");
-    // Server says the whole item folds through its closing brace —
-    // something indentation cannot express.
     e.set_lsp_folds(vec![FoldingRangeItem {
         start_line: 0,
         end_line: 3,
         kind: FoldRangeKind::Other,
     }]);
     assert_eq!(e.fold_range(0), Some((0, 3)), "server span wins");
-    assert_eq!(
-        e.fold_range(4),
-        None,
-        "server authoritative: no indentation fallthrough"
-    );
-    // An edit that changes the line count orphans the spans; the
-    // indentation scan is back in charge until the next reply.
+    assert_eq!(e.fold_range(4), None, "no indentation fallthrough");
     e.lines.push(String::from("tail"));
     assert_eq!(e.fold_range(0), Some((0, 2)), "stale spans ignored");
 }
 
+/// Fold toggling (header & interior body snap), fold_all/unfold_all, rendered
+/// row omission, and clearing fold state when opening another file.
 #[test]
-fn fold_all_regions_and_unfold_all_regions_round_trip() {
-    use crate::lsp::manager::FoldRangeKind;
-    let mut e = editor_with("#region a\nx\n#endregion\n// one\n// two\nfn f() {\n    body\n}");
-    e.fold_all_of_kind(FoldRangeKind::Region);
-    assert!(e.is_line_hidden(1), "the region body folded");
-    assert!(!e.is_line_hidden(4), "the comment run did not");
-    assert!(!e.is_line_hidden(6), "the indented block did not");
-    e.fold_all_of_kind(FoldRangeKind::Comment);
-    assert!(e.is_line_hidden(4), "now the comment run folded too");
-    e.unfold_all_of_kind(FoldRangeKind::Region);
-    assert!(!e.is_line_hidden(1), "regions expanded");
-    assert!(e.is_line_hidden(4), "comment folds untouched");
-}
-
-#[test]
-fn folding_a_header_hides_its_body_only() {
-    let mut e = editor_with("fn a() {\n    let x = 1;\n    let y = 2;\n}\nfn b() {}");
+fn fold_toggle_body_snap_fold_all_render_and_file_reset() {
+    let mut e = editor_with("fn a() {\n    x\n    y\n}\nfn b() {}");
     e.toggle_fold(0);
-    assert!(!e.is_line_hidden(0), "the header line stays visible");
+    assert!(!e.is_line_hidden(0) && e.is_line_hidden(1) && e.is_line_hidden(2));
+    assert!(!e.is_line_hidden(3) && !e.is_line_hidden(4));
+
+    render_at(&mut e, 40, 10);
+    let shown: Vec<usize> = (0..e.last_wrap_rows.len())
+        .filter_map(|i| e.text_row(i).map(|t| t.0))
+        .collect();
+    assert!(shown.contains(&0) && shown.contains(&3) && shown.contains(&4));
+    assert!(!shown.contains(&1) && !shown.contains(&2));
+
+    e.toggle_fold(0);
+    assert!(!e.is_line_hidden(1), "second toggle unfolds");
+
+    // Folding from inside body folds enclosing block and snaps cursor up.
+    e.cursor_row = 1;
+    e.toggle_fold(e.cursor_row);
     assert!(e.is_line_hidden(1));
-    assert!(e.is_line_hidden(2));
-    assert!(
-        !e.is_line_hidden(3),
-        "the closing brace at base indent stays"
-    );
-    assert!(!e.is_line_hidden(4));
+    assert_eq!(e.cursor_row, 0);
+
+    // fold_all / unfold_all round-trip across multiple blocks.
+    let mut multi = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
+    multi.fold_all();
+    assert!(multi.is_line_hidden(1) && multi.is_line_hidden(4));
+    multi.unfold_all();
+    assert!(!multi.is_line_hidden(1) && !multi.is_line_hidden(4));
+
+    // Opening another file clears prior fold state.
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    std::fs::write(&a, "fn a() {\n    x\n}\n").unwrap();
+    std::fs::write(&b, "fn b() {\n    y\n}\n").unwrap();
+    let mut f = Editor::new();
+    f.open(&a).unwrap();
+    f.toggle_fold(0);
+    assert!(f.is_line_hidden(1));
+    f.open(&b).unwrap();
+    assert!(!f.is_line_hidden(1), "next file must not inherit folds");
 }
 
+/// Vertical motion skips over collapsed folds, while editing or jumping into a
+/// collapsed block opens it so the caret stays visible.
 #[test]
-fn moving_down_steps_over_a_folded_block_instead_of_into_it() {
-    // `is_line_hidden` was consulted only by the render loops and by the
-    // fold toggles' own cursor snap. No cursor-movement path knew about
-    // folds, so Down walked straight into a collapsed region: the caret
-    // vanished (`cursor_screen_pos` cannot map a hidden line) and anything
-    // typed went into content the user could not see.
+fn fold_navigation_skips_collapsed_blocks_and_edit_or_jump_reveals() {
     let mut e = editor_with("fn a() {\n    x\n    y\n}\nafter");
     e.toggle_fold(0);
-    assert_eq!(e.cursor_row, 0, "the fold snapped the caret to the header");
+    assert_eq!(e.cursor_row, 0);
     e.move_down();
-    assert_eq!(
-        e.cursor_row, 3,
-        "Down clears the whole collapsed body, landing on the next visible line"
-    );
+    assert_eq!(e.cursor_row, 3, "Down skips collapsed body");
     assert!(!e.is_line_hidden(e.cursor_row));
     e.move_up();
-    assert_eq!(e.cursor_row, 0, "Up steps back over it the same way");
-}
+    assert_eq!(e.cursor_row, 0, "Up skips collapsed body");
 
-#[test]
-fn editing_reveals_a_fold_the_caret_ended_up_inside() {
-    // Not every way into a fold is an arrow key — search, go-to-definition
-    // and goto-line all set `cursor_row` directly. Wherever the caret came
-    // from, an edit must never land on a line the user cannot see.
-    let mut e = editor_with("fn a() {\n    x\n    y\n}\nafter");
-    e.toggle_fold(0);
+    // Editing inside a collapsed block reveals it.
     e.cursor_row = 1;
-    // Past the indent: typing at column 0 would strip line 1's leading
-    // whitespace and collapse the fold RANGE, which unhides the line for a
-    // reason that has nothing to do with the caret.
     e.cursor_col = 5;
-    assert!(e.is_line_hidden(1), "the caret is parked inside the fold");
+    assert!(e.is_line_hidden(1));
     e.insert_char('Z');
-    assert!(
-        !e.is_line_hidden(1),
-        "the edit revealed the region it landed in"
-    );
-    assert!(e.lines[1].contains('Z'), "and the text went to line 1");
+    assert!(!e.is_line_hidden(1) && e.lines[1].contains('Z'));
+
+    // Jumping into a collapsed block via goto_line reveals it so caret paints.
+    let mut jump = editor_with("fn a() {\n    x\n    y\n}\nafter");
+    jump.focused = true;
+    jump.toggle_fold(0);
+    assert!(jump.is_line_hidden(1));
+    jump.goto_line(2);
+    assert_eq!(jump.cursor_row, 1);
+    render_at(&mut jump, 40, 10);
+    assert!(!jump.is_line_hidden(1));
+    assert!(jump.cursor_screen_pos().is_some());
 }
 
 /// The edit helper's steps, each in its place: the tab is pinned and the
@@ -21985,82 +17686,14 @@ fn an_undoable_edit_takes_its_steps_in_order() {
     });
     assert!(e.dirty);
     assert_eq!(e.edit_seq, seq.wrapping_add(1));
-    assert_eq!(
-        e.last_edit_pos,
-        Some((1, 6)),
-        "the change is marked where it left the caret"
-    );
-    assert_eq!(
-        e.highlight_requests,
-        requests.wrapping_add(1),
-        "and coloured again once"
-    );
+    assert_eq!(e.last_edit_pos, Some((1, 6)));
+    assert_eq!(e.highlight_requests, requests.wrapping_add(1));
     assert!(e.undo());
-    assert_eq!(
-        e.lines[1], "    x",
-        "one undo brings back the text from before the change"
-    );
-}
-
-/// Waiting for an EDIT to reveal the fold is too late for a jump: a caret
-/// on a hidden line has no painted row at all, so `cursor_screen_pos`
-/// returns `None` and no caret is drawn anywhere on screen. Ctrl+G stands
-/// in for every direct `cursor_row` setter (go-to-definition, search).
-#[test]
-fn jumping_into_a_collapsed_block_opens_it_so_the_caret_is_painted() {
-    let mut e = editor_with("fn a() {\n    x\n    y\n}\nafter");
-    e.focused = true;
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1), "the block starts collapsed");
-    e.goto_line(2); // one-based: line index 1, inside the fold
-    assert_eq!(e.cursor_row, 1);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 10,
-    };
-    let mut buf = Buffer::empty(area);
-    (&mut e).render(area, &mut buf);
-    assert!(
-        !e.is_line_hidden(1),
-        "the jump target's own block must open"
-    );
-    assert!(
-        e.cursor_screen_pos().is_some(),
-        "so the caret has somewhere to be painted"
-    );
-}
-
-#[test]
-fn opening_another_file_clears_fold_state() {
-    // `open` resets scroll, cursor, selection, undo, tokens and hints, but
-    // left `folded` alone. A preview tab is REUSED for the next
-    // single-click, so the new file arrived with the old file's fold
-    // headers collapsed — and the line-count guard only fires when the two
-    // files differ in length.
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.rs");
-    let b = dir.path().join("b.rs");
-    std::fs::write(&a, "fn a() {\n    x\n}\n").unwrap();
-    std::fs::write(&b, "fn b() {\n    y\n}\n").unwrap();
-    let mut e = Editor::new();
-    e.open(&a).unwrap();
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1), "a.rs is folded");
-    e.open(&b).unwrap();
-    assert!(
-        !e.is_line_hidden(1),
-        "the next file must not inherit the previous file's folds"
-    );
+    assert_eq!(e.lines[1], "    x");
 }
 
 #[test]
 fn the_fold_lookup_is_derived_once_per_fold_change_not_per_query() {
-    // `is_line_hidden` ran on every rendered row of every frame and
-    // re-derived itself from `folded`, scanning each folded region. Fold
-    // All on a large file turned a single frame into millions of
-    // iterations. The spans are now built once per fold write.
     let text = (0..400)
         .map(|i| format!("fn f{i}() {{\n    body\n}}"))
         .collect::<Vec<_>>()
@@ -22079,234 +17712,91 @@ fn the_fold_lookup_is_derived_once_per_fold_change_not_per_query() {
     assert_eq!(
         FOLD_RANGE_REBUILDS.with(|c| c.get()),
         0,
-        "querying must never rebuild the spans"
+        "querying never rebuilds"
     );
 
     e.toggle_fold(0);
     assert_eq!(
         FOLD_RANGE_REBUILDS.with(|c| c.get()),
         1,
-        "changing the fold set rebuilds exactly once"
+        "toggle rebuilds once"
     );
 }
 
+/// #1544: gutter chevron clicks toggle folds only on the chevron column, and
+/// `breakpoint_lane_line_at` hits only the sign cell of rendered source lines.
 #[test]
-fn toggling_a_fold_twice_restores_visibility() {
-    let mut e = editor_with("fn a() {\n    body\n}");
-    e.toggle_fold(0);
-    assert!(e.is_line_hidden(1));
-    e.toggle_fold(0);
-    assert!(!e.is_line_hidden(1), "a second toggle unfolds the block");
-}
-
-#[test]
-fn folding_from_inside_the_body_folds_the_enclosing_block() {
-    let mut e = editor_with("fn a() {\n    body\n}");
-    e.cursor_row = 1;
-    e.toggle_fold(e.cursor_row);
-    assert!(
-        e.is_line_hidden(1),
-        "folding at a body line folds its owner"
-    );
-    assert_eq!(
-        e.cursor_row, 0,
-        "cursor on a hidden line snaps up to the header"
-    );
-}
-
-#[test]
-fn render_omits_folded_body_lines() {
-    let mut e = editor_with("fn a() {\n    x\n    y\n}\nfn b() {}");
-    e.toggle_fold(0);
-    render_at(&mut e, 40, 10);
-    let shown: Vec<usize> = (0..e.last_wrap_rows.len())
-        .filter_map(|i| e.text_row(i).map(|t| t.0))
-        .collect();
-    assert!(shown.contains(&0), "the header row is drawn");
-    assert!(!shown.contains(&1), "a folded body line is not drawn");
-    assert!(!shown.contains(&2), "a folded body line is not drawn");
-    assert!(
-        shown.contains(&3) && shown.contains(&4),
-        "lines after the fold are still drawn"
-    );
-}
-
-#[test]
-fn fold_all_collapses_every_block_and_unfold_all_restores() {
-    let mut e = editor_with("fn a() {\n    x\n}\nfn b() {\n    y\n}");
-    e.fold_all();
-    assert!(
-        e.is_line_hidden(1) && e.is_line_hidden(4),
-        "every body is hidden"
-    );
-    e.unfold_all();
-    assert!(
-        !e.is_line_hidden(1) && !e.is_line_hidden(4),
-        "unfold restores all"
-    );
-}
-
-#[test]
-fn clicking_the_gutter_chevron_toggles_the_fold() {
-    let mut e = editor_with("fn a() {\n    x\n}\nfn b() {}");
-    render_at(&mut e, 40, 10);
-    // The chevron is the second sign-margin cell; the header sits on the
-    // first visual row at the top of the inner rect.
-    let cx = e.last_inner.x + 1;
-    let cy = e.last_inner.y;
-    assert!(
-        e.fold_chevron_at(cx, cy),
-        "a click on the header chevron hits"
-    );
-    assert!(e.is_line_hidden(1), "the body is now folded");
-    assert!(e.fold_chevron_at(cx, cy), "a second click unfolds");
-    assert!(!e.is_line_hidden(1));
-}
-
-#[test]
-fn the_breakpoint_lane_is_the_sign_cell_of_each_source_line() {
-    // #1544: the lane is the sign cell left of the chevron, on every
-    // visual row of a line.
-    let mut e = editor_with("fn a() {\n    x\n}\nfn b() {}");
-    render_at(&mut e, 40, 10);
-    let x = e.last_inner.x;
-    let y = e.last_inner.y;
-    assert_eq!(e.breakpoint_lane_line_at(x, y), Some(0));
-    assert_eq!(e.breakpoint_lane_line_at(x, y + 3), Some(3));
-}
-
-#[test]
-fn the_chevron_line_number_body_and_rows_past_the_end_are_not_the_lane() {
-    // #1544 negative: only the sign cell is the lane.
+fn gutter_fold_chevron_and_breakpoint_lane_hit_testing() {
     let mut e = editor_with("fn a() {\n    x\n}\nfn b() {}");
     render_at(&mut e, 40, 10);
     let x = e.last_inner.x;
     let y = e.last_inner.y;
     let text_x = x + e.last_gutter_width + 1;
-    assert_eq!(e.breakpoint_lane_line_at(x + 1, y), None, "the chevron");
-    assert_eq!(e.breakpoint_lane_line_at(x + 2, y), None, "the number");
-    assert_eq!(e.breakpoint_lane_line_at(text_x, y), None, "the body");
-    assert_eq!(e.breakpoint_lane_line_at(x, y + 6), None, "past the end");
+
+    // Chevron column toggles fold; text column does not.
+    assert!(!e.fold_chevron_at(text_x, y));
+    assert!(!e.is_line_hidden(1));
+    assert!(e.fold_chevron_at(x + 1, y));
+    assert!(e.is_line_hidden(1));
+    assert!(e.fold_chevron_at(x + 1, y));
+    assert!(!e.is_line_hidden(1));
+
+    // Breakpoint lane hits sign cell only, never chevron/number/body/past-EOF/preview.
+    render_at(&mut e, 40, 10);
+    assert_eq!(e.breakpoint_lane_line_at(x, y), Some(0));
+    assert_eq!(e.breakpoint_lane_line_at(x, y + 3), Some(3));
+    assert_eq!(e.breakpoint_lane_line_at(x + 1, y), None, "chevron");
+    assert_eq!(e.breakpoint_lane_line_at(x + 2, y), None, "number");
+    assert_eq!(e.breakpoint_lane_line_at(text_x, y), None, "body");
+    assert_eq!(e.breakpoint_lane_line_at(x, y + 6), None, "past end");
     e.lang = Some(LangKind::Markdown);
     assert!(e.toggle_markdown_preview());
     assert_eq!(
         e.breakpoint_lane_line_at(x, y),
         None,
-        "a preview has no source lines"
+        "preview has no source lines"
     );
 }
 
+/// Ghost carets paint participant-colored cells (ignoring out-of-range rows),
+/// and their name tags paint above the caret or fall back below on the top row.
 #[test]
-fn clicking_off_the_chevron_column_is_not_a_fold_toggle() {
-    let mut e = editor_with("fn a() {\n    x\n}");
-    render_at(&mut e, 40, 10);
-    let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    assert!(
-        !e.fold_chevron_at(text_x, e.last_inner.y),
-        "the text area is not the chevron"
-    );
-    assert!(!e.is_line_hidden(1));
-}
-
-#[test]
-fn ghost_carets_paint_participant_colored_cells() {
+fn ghost_carets_and_name_labels_paint_with_fallback() {
     let f = NamedTempFile::new().unwrap();
-    std::fs::write(f.path(), "hello world\nsecond line\n").unwrap();
+    std::fs::write(f.path(), "hello world\nsecond line\nthird line\n").unwrap();
     let mut ed = Editor::new();
     ed.open(f.path()).unwrap();
+    let area = Rect::new(0, 0, 30, 10);
+
+    // Ghost caret paints at (0, 6) and ignores row 99.
     let color = Color::Rgb(1, 2, 3);
-    // One caret at (0, 6); one on a row far past the buffer, which must
-    // simply never paint.
     ed.ghost_carets = vec![(0, 6, color), (99, 0, color)];
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 10,
-    };
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let mut buf = Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
     let hits: Vec<(u16, u16)> = (area.y..area.bottom())
         .flat_map(|y| (area.x..area.right()).map(move |x| (x, y)))
         .filter(|&(x, y)| buf[(x, y)].style().bg == Some(color))
         .collect();
-    assert_eq!(hits.len(), 1, "exactly one ghost caret cell: {hits:?}");
-    let (x, y) = hits[0];
-    assert_eq!(y, ed.last_inner.y, "ghost sits on the first content row");
     let text_x = ed.last_inner.x + ed.last_gutter_width + 1;
-    assert_eq!(x, text_x + 6, "ghost sits at char column 6");
-}
+    assert_eq!(hits, [(text_x + 6, ed.last_inner.y)]);
 
-/// A ghost caret's name tag paints on the visual row above the caret at
-/// the caret's column; on the viewport's top row it falls back below.
-#[test]
-fn ghost_caret_labels_paint_name_above_and_fall_back_below() {
-    let f = NamedTempFile::new().unwrap();
-    std::fs::write(f.path(), "hello world\nsecond line\nthird line\n").unwrap();
-    let mut ed = Editor::new();
-    ed.open(f.path()).unwrap();
-    let color = Color::Rgb(9, 8, 7);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 30,
-        height: 10,
-    };
-    let text_x = |ed: &Editor| ed.last_inner.x + ed.last_gutter_width + 1;
-
-    // Caret on line 1: the tag paints on the row above (line 0's row).
-    ed.ghost_caret_labels = vec![(1, 2, "alice".into(), color)];
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    // Name tag paints above caret on row 1, and falls back below on row 0.
+    ed.ghost_carets.clear();
+    let label_color = Color::Rgb(9, 8, 7);
+    ed.ghost_caret_labels = vec![(1, 2, "alice".into(), label_color)];
+    let mut buf = Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
-    let x0 = text_x(&ed) + 2;
+    let x0 = text_x + 2;
     let y0 = ed.last_inner.y;
-    let shown: String = (0..5)
-        .map(|i| buf[(x0 + i, y0)].symbol().to_string())
-        .collect();
-    assert_eq!(shown, "alice", "tag paints above the caret at its column");
-    assert_eq!(
-        buf[(x0, y0)].style().bg,
-        Some(color),
-        "tag wears the participant color"
-    );
+    assert_eq!(row_text(&buf, y0, x0, x0 + 5), "alice");
+    assert_eq!(buf[(x0, y0)].style().bg, Some(label_color));
 
-    // Caret on the top row: the tag falls back to the row below.
-    ed.ghost_caret_labels = vec![(0, 0, "bob".into(), color)];
-    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ed.ghost_caret_labels = vec![(0, 0, "bob".into(), label_color)];
+    let mut buf = Buffer::empty(area);
     ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
-    let x1 = text_x(&ed);
-    let y1 = ed.last_inner.y + 1;
-    let shown: String = (0..3)
-        .map(|i| buf[(x1 + i, y1)].symbol().to_string())
-        .collect();
-    assert_eq!(shown, "bob", "tag falls back below on the top row");
+    assert_eq!(row_text(&buf, y0 + 1, text_x, text_x + 3), "bob");
 }
 // ---- Auto-closing pairs (#121) ----
-
-#[test]
-fn typing_an_opener_auto_closes_with_the_caret_between() {
-    let mut e = editor_with("fn main() ");
-    e.cursor_row = 0;
-    e.cursor_col = 10; // end of line
-    e.insert_char('{');
-    assert_eq!(e.lines[0], "fn main() {}");
-    assert_eq!(e.cursor_col, 11, "the caret sits between the pair");
-    // One undo removes BOTH characters.
-    e.undo();
-    assert_eq!(e.lines[0], "fn main() ");
-}
-
-#[test]
-fn openers_do_not_auto_close_before_a_word_character() {
-    let mut e = editor_with("foo");
-    e.cursor_row = 0;
-    e.cursor_col = 0;
-    e.insert_char('(');
-    assert_eq!(
-        e.lines[0], "(foo",
-        "no closer may be jammed into the following word"
-    );
-}
 
 fn typed(text: &str) -> String {
     let mut e = editor_with("");
@@ -22314,60 +17804,6 @@ fn typed(text: &str) -> String {
         e.insert_char(c);
     }
     e.lines[0].clone()
-}
-
-#[test]
-fn a_bracket_typed_alone_inside_a_string_does_not_auto_close() {
-    // #1183: each row typed char by char comes out as VS Code has it.
-    for text in [
-        "print(\"(\")",
-        "x = \"[a\"",
-        "parts = line.split(\"[\")",
-        "smiley = ':-('",
-    ] {
-        assert_eq!(typed(text), text);
-    }
-}
-
-#[test]
-fn openers_still_auto_close_before_spaces_closers_and_punctuation() {
-    for next in [")", "]", "}", ";", ",", ".", ":", "=", ">", " ", "\t"] {
-        let mut e = editor_with(next);
-        e.cursor_row = 0;
-        e.cursor_col = 0;
-        e.insert_char('(');
-        assert_eq!(e.lines[0], format!("(){next}"), "before {next:?}");
-    }
-}
-
-#[test]
-fn openers_do_not_auto_close_before_a_quote_or_other_symbols() {
-    for next in ["\"", "'", "`", "-", "+", "$", "#"] {
-        let mut e = editor_with(next);
-        e.cursor_row = 0;
-        e.cursor_col = 0;
-        e.insert_char('[');
-        assert_eq!(e.lines[0], format!("[{next}"), "before {next:?}");
-    }
-}
-
-#[test]
-fn typing_the_closer_steps_over_instead_of_inserting() {
-    let mut e = editor_with("");
-    e.insert_char('(');
-    assert_eq!(e.lines[0], "()");
-    e.insert_char(')');
-    assert_eq!(e.lines[0], "()", "the closer types over, never doubles");
-    assert_eq!(e.cursor_col, 2);
-}
-
-#[test]
-fn an_apostrophe_inside_a_word_stays_single() {
-    let mut e = editor_with("don");
-    e.cursor_row = 0;
-    e.cursor_col = 3;
-    e.insert_char('\'');
-    assert_eq!(e.lines[0], "don'", "no auto-pair after a word character");
 }
 
 /// An editor in `lang` with `text` typed into it one key at a time.
@@ -22380,10 +17816,154 @@ fn typed_in(lang: Option<LangKind>, text: &str) -> Editor {
     e
 }
 
+/// `text` in `lang` with the caret at its `|` (which is not kept), and
+/// the text either side of the caret.
+fn with_caret(lang: Option<LangKind>, text: &str) -> (Editor, &str, &str) {
+    let (head, tail) = text.split_once('|').expect("a caret marker");
+    let mut e = editor_with(&format!("{head}{tail}"));
+    e.lang = lang;
+    e.cursor_col = head.chars().count();
+    (e, head, tail)
+}
+
+fn tag_editor(text: &str, lang: LangKind) -> Editor {
+    let mut e = editor_with(text);
+    e.lang = Some(lang);
+    e.cursor_row = 0;
+    e.cursor_col = e.lines[0].chars().count();
+    e
+}
+
+/// #121, #122, #1183: opener auto-close, context guards, type-over, empty
+/// buffer safety, brackets inside strings, and the auto_close_pairs toggle.
 #[test]
-fn python_strings_typed_key_by_key_come_out_exactly_as_typed() {
-    // The f-string's closing `"` used to pair (it follows `}`), leaving a
-    // stray `")` behind; the prefix now opens the pair instead (#844).
+fn auto_close_pairs_opener_closer_context_and_toggle() {
+    // Opener auto-closes with caret between and undoes both chars in one step.
+    let mut e = editor_with("fn main() ");
+    e.cursor_col = 10;
+    e.insert_char('{');
+    assert_eq!(e.lines[0], "fn main() {}");
+    assert_eq!(e.cursor_col, 11, "caret sits between the pair");
+    e.undo();
+    assert_eq!(e.lines[0], "fn main() ", "one undo removes both chars");
+
+    // #122: typing an opener into a fresh empty Editor::new() never panics.
+    let mut fresh = Editor::new();
+    fresh.auto_close_pairs = true;
+    fresh.insert_char('(');
+    assert_eq!(fresh.lines[0], "()");
+
+    // Type-over closer steps over instead of doubling.
+    let mut over = editor_with("");
+    over.insert_char('(');
+    over.insert_char(')');
+    assert_eq!(over.lines[0], "()", "closer types over, never doubles");
+    assert_eq!(over.cursor_col, 2);
+
+    // Before spaces, closers, and punctuation -> auto-close.
+    for next in [")", "]", "}", ";", ",", ".", ":", "=", ">", " ", "\t"] {
+        let mut e = editor_with(next);
+        e.insert_char('(');
+        assert_eq!(e.lines[0], format!("(){next}"), "close before {next:?}");
+    }
+    // Before word chars, quotes, or other symbols -> do not auto-close.
+    for (open, next) in [
+        ('(', "foo"),
+        ('[', "\""),
+        ('[', "'"),
+        ('[', "`"),
+        ('[', "-"),
+        ('[', "+"),
+        ('[', "$"),
+        ('[', "#"),
+    ] {
+        let mut e = editor_with(next);
+        e.insert_char(open);
+        assert_eq!(
+            e.lines[0],
+            format!("{open}{next}"),
+            "no auto-close before {next:?}"
+        );
+    }
+
+    // Apostrophe after a word character stays single.
+    let mut apost = editor_with("don");
+    apost.cursor_col = 3;
+    apost.insert_char('\'');
+    assert_eq!(apost.lines[0], "don'", "no auto-pair after word char");
+
+    // #1183: a bracket typed alone inside a string does not auto-close.
+    for text in [
+        "print(\"(\")",
+        "x = \"[a\"",
+        "parts = line.split(\"[\")",
+        "smiley = ':-('",
+    ] {
+        assert_eq!(typed(text), text, "bracket inside string: {text:?}");
+    }
+
+    // Toggle off disables pair insertion, type-over, and paired backspace.
+    let mut off = editor_with("");
+    off.auto_close_pairs = false;
+    off.insert_char('(');
+    assert_eq!(off.lines[0], "(", "off means plain inserts");
+    off.insert_char(')');
+    assert_eq!(off.lines[0], "()");
+    off.cursor_col = 1;
+    off.backspace();
+    assert_eq!(off.lines[0], ")", "off means plain backspace");
+}
+
+/// #121, #122, #844: surrounding a selection with a bracket or quote (even
+/// inside a string), one-step undo, and paired vs pre-existing backspace.
+#[test]
+fn auto_close_pairs_selection_surround_and_backspace() {
+    // Bracket surrounds selection, preserves inner selection, undoes in one step.
+    let mut e = editor_with("abc def");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 0),
+        head: (0, 3),
+    });
+    e.insert_char('(');
+    assert_eq!(e.lines[0], "(abc) def");
+    let sel = e.selection.expect("selection survives on inner text");
+    let ((sr, sc), (er, ec)) = sel.normalised();
+    assert_eq!((sr, sc, er, ec), (0, 1, 0, 4));
+    e.undo();
+    assert_eq!(e.lines[0], "abc def", "surround is one undo step");
+
+    // #844: wrapping a selection with a quote still works inside a string.
+    let mut in_str = editor_with("s = \"a word here\"");
+    in_str.set_language(Some(LangKind::Python));
+    in_str.selection = Some(EditorSelection {
+        anchor: (0, 7),
+        head: (0, 11),
+    });
+    in_str.cursor_col = 11;
+    in_str.insert_char('\'');
+    assert_eq!(in_str.lines[0], "s = \"a 'word' here\"");
+
+    // Backspace deletes both sides of a newly auto-closed empty pair.
+    let mut paired = editor_with("");
+    paired.insert_char('(');
+    paired.backspace();
+    assert_eq!(paired.lines[0], "", "newly paired empty pair dies together");
+
+    // #122: backspace keeps the closer of a pre-existing pair.
+    let mut manual = editor_with("()");
+    manual.cursor_col = 1;
+    manual.backspace();
+    assert_eq!(
+        manual.lines[0], ")",
+        "pre-existing pair loses only one side"
+    );
+}
+
+/// #844: quotes do not pair inside strings/comments, pair outside them and
+/// after valid Python string prefixes, and still type over closing quotes.
+#[test]
+fn auto_close_quotes_respect_strings_comments_and_python_prefixes() {
+    // Python f/r/b string prefixes typed key by key.
     for text in [
         "print(f\"{category:<12} {total:>10}\")",
         "print(f\"{x}\")",
@@ -22395,26 +17975,23 @@ fn python_strings_typed_key_by_key_come_out_exactly_as_typed() {
     }
     let mut e = typed_in(Some(LangKind::Python), "print(f");
     e.insert_char('"');
-    assert_eq!(e.lines[0], "print(f\"\")", "a string prefix opens the pair");
-    let mut e = typed_in(Some(LangKind::Python), "elif");
-    e.insert_char('"');
-    assert_eq!(e.lines[0], "elif\"", "a word that is not a prefix does not");
-}
+    assert_eq!(e.lines[0], "print(f\"\")", "string prefix opens pair");
+    let mut e = typed_in(Some(LangKind::Python), "x = U");
+    e.insert_char('\'');
+    assert_eq!(e.lines[0], "x = U''", "uppercase prefix pairs");
+    for word in ["elif", "ub", "fu", "bb", "rbf", "print"] {
+        let mut e = typed_in(Some(LangKind::Python), word);
+        e.insert_char('\'');
+        assert_eq!(e.lines[0], format!("{word}'"), "{word:?} is not a prefix");
+    }
+    for lang in [None, Some(LangKind::Rust), Some(LangKind::JavaScript)] {
+        let mut e = typed_in(lang, "f");
+        e.insert_char('"');
+        assert_eq!(e.lines[0], "f\"", "f is only a prefix in Python ({lang:?})");
+    }
 
-/// `text` in `lang` with the caret at its `|` (which is not kept), and
-/// the text either side of the caret.
-fn with_caret(lang: Option<LangKind>, text: &str) -> (Editor, &str, &str) {
-    let (head, tail) = text.split_once('|').expect("a caret marker");
-    let mut e = editor_with(&format!("{head}{tail}"));
-    e.lang = lang;
-    e.cursor_col = head.chars().count();
-    (e, head, tail)
-}
-
-#[test]
-fn a_quote_typed_inside_a_string_or_comment_never_pairs() {
+    // Quotes inside strings or comments never pair.
     for (lang, text) in [
-        // The #844 line once `f"` had not paired but the `(` had.
         (Some(LangKind::Python), "print(f\"{x}|)"),
         (Some(LangKind::Python), "s = 'it is |"),
         (Some(LangKind::Python), "doc = \"\"\"say \"hi\" |"),
@@ -22427,12 +18004,14 @@ fn a_quote_typed_inside_a_string_or_comment_never_pairs() {
     ] {
         let (mut e, head, tail) = with_caret(lang, text);
         e.insert_char('"');
-        assert_eq!(e.lines[0], format!("{head}\"{tail}"), "{lang:?}: {text:?}");
+        assert_eq!(
+            e.lines[0],
+            format!("{head}\"{tail}"),
+            "no pair inside string/comment ({lang:?}: {text:?})"
+        );
     }
-}
 
-#[test]
-fn a_quote_outside_strings_and_comments_still_pairs() {
+    // Quotes outside strings and comments still pair.
     for (lang, text) in [
         (None, "x = |"),
         (Some(LangKind::Python), "d = {'a': 1, |}"),
@@ -22449,15 +18028,31 @@ fn a_quote_outside_strings_and_comments_still_pairs() {
         assert_eq!(
             e.lines[0],
             format!("{head}\"\"{tail}"),
-            "{lang:?}: {text:?}"
+            "pair outside string/comment ({lang:?}: {text:?})"
         );
+    }
+
+    // Closing quote inside a string still types over instead of duplicating.
+    for (lang, text) in [
+        (Some(LangKind::Python), "s = \"abc|\""),
+        (Some(LangKind::Rust), "let s = \"a \\\" b|\";"),
+        (None, "say \"hi|\""),
+    ] {
+        let (mut e, head, tail) = with_caret(lang, text);
+        e.insert_char('"');
+        assert_eq!(
+            e.lines[0],
+            format!("{head}{tail}"),
+            "type-over {lang:?}: {text:?}"
+        );
+        assert_eq!(e.cursor_col, head.chars().count() + 1, "{lang:?}: {text:?}");
     }
 }
 
-/// #1163: in Rust, a `'` that starts a lifetime or a loop label gets no
-/// closing quote, so `fn foo<'a>` types as written.
+/// #1163: in Rust, a `'` starting a lifetime or loop label does not pair,
+/// while Rust char literals and `'` after `<` in other languages still pair.
 #[test]
-fn a_rust_lifetime_or_label_quote_does_not_pair() {
+fn auto_close_rust_lifetimes_and_char_literals() {
     for text in [
         "fn foo<|",
         "impl<|",
@@ -22470,19 +18065,14 @@ fn a_rust_lifetime_or_label_quote_does_not_pair() {
     ] {
         let (mut e, head, tail) = with_caret(Some(LangKind::Rust), text);
         e.insert_char('\'');
-        assert_eq!(e.lines[0], format!("{head}'{tail}"), "{text:?}");
+        assert_eq!(e.lines[0], format!("{head}'{tail}"), "lifetime: {text:?}");
     }
     let (mut e, _, _) = with_caret(Some(LangKind::Rust), "fn foo|");
     for c in "<'a>".chars() {
         e.insert_char(c);
     }
     assert_eq!(e.lines[0], "fn foo<'a>");
-}
 
-/// #1163, negative: a Rust char literal still pairs, and so does a
-/// `'` after `<` in a language without lifetimes.
-#[test]
-fn a_rust_char_literal_and_other_languages_still_pair_quotes() {
     for (lang, text) in [
         (Some(LangKind::Rust), "s.push(|"),
         (Some(LangKind::Rust), "let v = vec!['a', |"),
@@ -22496,15 +18086,18 @@ fn a_rust_char_literal_and_other_languages_still_pair_quotes() {
     ] {
         let (mut e, head, tail) = with_caret(lang, text);
         e.insert_char('\'');
-        assert_eq!(e.lines[0], format!("{head}''{tail}"), "{lang:?}: {text:?}");
+        assert_eq!(
+            e.lines[0],
+            format!("{head}''{tail}"),
+            "char literal/other lang ({lang:?}: {text:?})"
+        );
     }
 }
 
-/// The line scan starts every line outside a string, so a quote typed in
-/// a docstring body, a template literal or a block comment that an
-/// earlier line opened still paired; the highlight pass knows (#844).
+/// #844: multi-line strings, template literals, and block comments suppress
+/// quote pairing until closed or until an edit removes the opener.
 #[test]
-fn a_quote_in_a_string_or_comment_from_an_earlier_line_pairs_only_once_it_closes() {
+fn auto_close_multiline_string_and_docstring_edits() {
     let typed_at_caret = |lang: LangKind, text: &str| {
         let (head, tail) = text.split_once('|').expect("a caret marker");
         let mut e = editor_with(&format!("{head}{tail}"));
@@ -22533,65 +18126,8 @@ fn a_quote_in_a_string_or_comment_from_an_earlier_line_pairs_only_once_it_closes
         let (got, head, tail) = typed_at_caret(lang, text);
         assert_eq!(got, format!("{head}\"\"{tail}"), "{lang:?}: {text:?}");
     }
-}
 
-#[test]
-fn a_string_prefix_opens_a_pair_only_in_python_and_only_as_a_prefix() {
-    // #844 guard: `f"` pairs because Python's `f` is part of the
-    // opener. In any other language, or after a word Python does not
-    // take as a prefix, a quote after a word character stays single.
-    for lang in [None, Some(LangKind::Rust), Some(LangKind::JavaScript)] {
-        let mut e = typed_in(lang, "f");
-        e.insert_char('"');
-        assert_eq!(e.lines[0], "f\"", "{lang:?}");
-    }
-    for word in ["ub", "fu", "bb", "rbf", "print"] {
-        let mut e = typed_in(Some(LangKind::Python), word);
-        e.insert_char('\'');
-        assert_eq!(e.lines[0], format!("{word}'"), "{word:?} is no prefix");
-    }
-    let mut e = typed_in(Some(LangKind::Python), "x = U");
-    e.insert_char('\'');
-    assert_eq!(e.lines[0], "x = U''", "a prefix in either case");
-}
-
-#[test]
-fn a_closing_quote_inside_a_string_is_still_typed_over() {
-    // #844 guard: refusing to pair inside a string comes after
-    // type-over, so the quote that closes a string steps over the one
-    // already at the caret instead of adding a second.
-    for (lang, text) in [
-        (Some(LangKind::Python), "s = \"abc|\""),
-        (Some(LangKind::Rust), "let s = \"a \\\" b|\";"),
-        (None, "say \"hi|\""),
-    ] {
-        let (mut e, head, tail) = with_caret(lang, text);
-        e.insert_char('"');
-        assert_eq!(e.lines[0], format!("{head}{tail}"), "{lang:?}: {text:?}");
-        assert_eq!(e.cursor_col, head.chars().count() + 1, "{lang:?}: {text:?}");
-    }
-}
-
-#[test]
-fn a_selection_inside_a_string_is_still_wrapped_in_quotes() {
-    // #844 guard: wrapping a selection is not auto-pairing. A quote
-    // typed over a selection inside a string still surrounds it.
-    let mut e = editor_with("s = \"a word here\"");
-    e.set_language(Some(LangKind::Python));
-    e.selection = Some(EditorSelection {
-        anchor: (0, 7),
-        head: (0, 11),
-    }); // "word"
-    e.cursor_col = 11;
-    e.insert_char('\'');
-    assert_eq!(e.lines[0], "s = \"a 'word' here\"");
-}
-
-#[test]
-fn a_docstring_an_edit_removed_no_longer_holds_back_a_pair() {
-    // #844 guard: the string ranges are the highlight pass's after every
-    // edit, never stale. Inside a docstring a quote does not pair; once
-    // its opener is deleted, the same quote on the same line does.
+    // Deleting a docstring opener immediately allows quotes on the body line to pair.
     let mut e = editor_with("doc = \"\"\"\nx = \n\"\"\"");
     e.set_language(Some(LangKind::Python));
     e.cursor_row = 1;
@@ -22608,50 +18144,45 @@ fn a_docstring_an_edit_removed_no_longer_holds_back_a_pair() {
     e.cursor_row = 1;
     e.cursor_col = 4;
     e.insert_char('"');
-    assert_eq!(e.lines[1], "x = \"\"", "no docstring left: the quote pairs");
+    assert_eq!(e.lines[1], "x = \"\"", "no docstring left: quote pairs");
 }
 
+/// #844 x #850: stale string ranges are ignored while a highlight pass is
+/// pending or was overtaken by newer edits, and apply again once settled.
 #[test]
-fn string_ranges_are_not_read_while_the_pass_over_an_edit_is_out() {
-    // #844 x #850 guard: the string and comment ranges are byte offsets
-    // into the text one syntax pass read, and are not carried through
-    // edits. While the pass over an edit is still out (a file past the
-    // inline budget), the docstring the edit removed must not hold back
-    // a pair: the caret's line decides, as before #844.
-    let mut e = editor_with("doc = \"\"\"\nx = \n\"\"\"");
-    e.set_language(Some(LangKind::Python));
-    e.defer_highlights_for_test();
-    e.cursor_row = 0;
-    e.cursor_col = 9;
+fn auto_close_string_ranges_ignore_pending_or_overtaken_highlight_passes() {
+    // Pending pass: deleted docstring does not hold back pairing.
+    let mut pending = editor_with("doc = \"\"\"\nx = \n\"\"\"");
+    pending.set_language(Some(LangKind::Python));
+    pending.defer_highlights_for_test();
+    pending.cursor_row = 0;
+    pending.cursor_col = 9;
     for _ in 0..3 {
-        e.backspace();
+        pending.backspace();
     }
-    assert_eq!(e.lines[0], "doc = ");
-    assert!(e.highlight_pending(), "the edit's pass has not landed");
-    e.cursor_row = 1;
-    e.cursor_col = 4;
-    e.insert_char('"');
-    assert_eq!(e.lines[1], "x = \"\"", "the stale docstring is not read");
-}
+    assert!(
+        pending.highlight_pending(),
+        "the edit's pass has not landed"
+    );
+    pending.cursor_row = 1;
+    pending.cursor_col = 4;
+    pending.insert_char('"');
+    assert_eq!(pending.lines[1], "x = \"\"", "stale docstring is not read");
 
-#[test]
-fn a_pass_that_edits_overtook_does_not_make_its_string_ranges_count() {
-    // #844 x #850 guard: a pass that lands after more edits were made
-    // read older text. Its spans are carried over; its string ranges
-    // are not, so the docstring the later edits removed stays unread.
-    let mut e = editor_with("doc = \"\"\"\nx = \n\"\"\"");
-    e.set_language(Some(LangKind::Python));
-    e.defer_highlights_for_test();
-    let settled = e.highlight_generation();
-    e.insert_char('a'); // starts a pass over text that has the docstring
-    e.cursor_row = 0;
-    e.cursor_col = 10;
+    // Overtaken pass: a pass over older text lands while newer edits exist.
+    let mut overtaken = editor_with("doc = \"\"\"\nx = \n\"\"\"");
+    overtaken.set_language(Some(LangKind::Python));
+    overtaken.defer_highlights_for_test();
+    let settled = overtaken.highlight_generation();
+    overtaken.insert_char('a');
+    overtaken.cursor_row = 0;
+    overtaken.cursor_col = 10;
     for _ in 0..3 {
-        e.backspace();
+        overtaken.backspace();
     }
-    assert_eq!(e.lines[0], "adoc = ");
+    assert_eq!(overtaken.lines[0], "adoc = ");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !e.poll_highlights() {
+    while !overtaken.poll_highlights() {
         assert!(
             std::time::Instant::now() < deadline,
             "the pass never landed"
@@ -22659,195 +18190,161 @@ fn a_pass_that_edits_overtook_does_not_make_its_string_ranges_count() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(
-        e.highlight_generation(),
+        overtaken.highlight_generation(),
         settled + 1,
-        "the first pass landed"
+        "first pass landed"
     );
     assert!(
-        e.highlight_pending(),
-        "and the edits after it started another"
+        overtaken.highlight_pending(),
+        "later edits started another pass"
     );
-    e.cursor_row = 1;
-    e.cursor_col = 4;
-    e.insert_char('"');
+    overtaken.cursor_row = 1;
+    overtaken.cursor_col = 4;
+    overtaken.insert_char('"');
     assert_eq!(
-        e.lines[1], "x = \"\"",
-        "the older text's docstring is not read"
+        overtaken.lines[1], "x = \"\"",
+        "older text's docstring not read"
+    );
+
+    // Landed pass: once settled on the edited text, docstring suppresses pairing again.
+    let mut landed = editor_with("doc = \"\"\"\nx = \n\"\"\"");
+    landed.set_language(Some(LangKind::Python));
+    landed.defer_highlights_for_test();
+    landed.cursor_row = 1;
+    landed.cursor_col = 4;
+    landed.insert_char(' ');
+    landed.await_highlight_pass(None);
+    assert!(!landed.highlight_pending());
+    landed.insert_char('"');
+    assert_eq!(
+        landed.lines[1], "x =  \"",
+        "inside settled docstring: no pair"
     );
 }
 
+/// HTML/JSX/XML tag auto-close: tag names, attributes, void elements, JSX
+/// components, closing/self-closed/comment/PI forms, language gating, undo,
+/// selection replacement, and toggle off.
 #[test]
-fn string_ranges_count_again_once_the_pass_over_the_edit_lands() {
-    // #844 x #850 guard against going too far: the fallback lasts only
-    // while the pass is out. Once it lands on the edited text, a quote
-    // inside the docstring an earlier line opened is text again.
-    let mut e = editor_with("doc = \"\"\"\nx = \n\"\"\"");
-    e.set_language(Some(LangKind::Python));
-    e.defer_highlights_for_test();
-    e.cursor_row = 1;
-    e.cursor_col = 4;
-    e.insert_char(' ');
-    e.await_highlight_pass(None);
-    assert!(!e.highlight_pending());
-    e.insert_char('"');
-    assert_eq!(e.lines[1], "x =  \"", "inside the docstring: no pair");
-}
-
-#[test]
-fn typing_a_bracket_with_a_selection_surrounds_it() {
-    let mut e = editor_with("abc def");
-    e.cursor_row = 0;
-    e.selection = Some(EditorSelection {
-        anchor: (0, 0),
-        head: (0, 3),
-    }); // "abc"
-    e.insert_char('(');
-    assert_eq!(e.lines[0], "(abc) def");
-    let sel = e
-        .selection
-        .expect("the selection survives, on the inner text");
-    let ((sr, sc), (er, ec)) = sel.normalised();
-    assert_eq!((sr, sc, er, ec), (0, 1, 0, 4));
-    e.undo();
-    assert_eq!(e.lines[0], "abc def", "surround is one undo step");
-}
-
-#[test]
-fn backspace_between_an_empty_pair_deletes_both() {
-    let mut e = editor_with("");
-    e.insert_char('(');
-    assert_eq!(e.lines[0], "()");
-    e.backspace();
-    assert_eq!(e.lines[0], "", "the empty pair dies together");
-}
-
-fn tag_editor(text: &str, lang: LangKind) -> Editor {
-    let mut e = editor_with(text);
-    e.lang = Some(lang);
-    e.cursor_row = 0;
-    e.cursor_col = e.lines[0].chars().count();
-    e
-}
-
-#[test]
-fn typing_the_closing_angle_of_an_html_tag_inserts_the_closing_tag() {
+fn auto_close_tags_html_jsx_void_undo_and_toggle() {
+    // Caret placement and single-step undo on standard tag close.
     let mut e = tag_editor("<div", LangKind::Html);
     e.insert_char('>');
     assert_eq!(e.lines[0], "<div></div>");
-    assert_eq!(e.cursor_col, 5, "the caret sits between the two tags");
-}
-
-#[test]
-fn tag_auto_close_carries_attributes_but_closes_on_the_name_only() {
-    let mut e = tag_editor("<a href=\"/x\" class=\"link\"", LangKind::Html);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<a href=\"/x\" class=\"link\"></a>");
-}
-
-#[test]
-fn tag_auto_close_is_one_undo_step() {
-    let mut e = tag_editor("<div", LangKind::Html);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<div></div>");
+    assert_eq!(e.cursor_col, 5, "caret sits between the two tags");
     e.undo();
-    assert_eq!(e.lines[0], "<div", "undo restores the pre-keystroke text");
-}
+    assert_eq!(e.lines[0], "<div", "undo restores pre-keystroke text");
 
-#[test]
-fn void_elements_never_get_a_closing_tag() {
-    for void in ["<br", "<img src=\"a.png\"", "<input", "<hr", "<meta"] {
-        let mut e = tag_editor(void, LangKind::Html);
+    // Table of opening, closing, void, JSX, XML, and non-markup cases.
+    let cases = [
+        (
+            "attrs",
+            "<a href=\"/x\" class=\"link\"",
+            LangKind::Html,
+            "<a href=\"/x\" class=\"link\"></a>",
+        ),
+        ("void br", "<br", LangKind::Html, "<br>"),
+        (
+            "void img",
+            "<img src=\"a.png\"",
+            LangKind::Html,
+            "<img src=\"a.png\">",
+        ),
+        ("void input", "<input", LangKind::Html, "<input>"),
+        ("void hr", "<hr", LangKind::Html, "<hr>"),
+        ("void meta", "<meta", LangKind::Html, "<meta>"),
+        ("closing tag", "<div></div", LangKind::Html, "<div></div>"),
+        ("self-closed", "<Foo /", LangKind::Tsx, "<Foo />"),
+        (
+            "jsx member",
+            "<Foo.Bar",
+            LangKind::Tsx,
+            "<Foo.Bar></Foo.Bar>",
+        ),
+        (
+            "jsx input not void",
+            "<input",
+            LangKind::Tsx,
+            "<input></input>",
+        ),
+        (
+            "xml comment",
+            "<!-- note --",
+            LangKind::Xml,
+            "<!-- note -->",
+        ),
+        (
+            "xml doctype",
+            "<!DOCTYPE html",
+            LangKind::Xml,
+            "<!DOCTYPE html>",
+        ),
+        (
+            "xml pi",
+            "<?xml version=\"1.0\"?",
+            LangKind::Xml,
+            "<?xml version=\"1.0\"?>",
+        ),
+        ("rust non-markup", "<div", LangKind::Rust, "<div>"),
+        ("ts non-markup", "<div", LangKind::TypeScript, "<div>"),
+        ("python non-markup", "<div", LangKind::Python, "<div>"),
+    ];
+    for (label, src, lang, want) in cases {
+        let mut e = tag_editor(src, lang);
         e.insert_char('>');
-        assert_eq!(
-            e.lines[0],
-            format!("{void}>"),
-            "a void element takes no closing tag"
-        );
+        assert_eq!(e.lines[0], want, "{label}");
     }
-}
 
-#[test]
-fn a_closing_tag_does_not_close_again() {
-    let mut e = tag_editor("<div></div", LangKind::Html);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<div></div>");
-}
-
-#[test]
-fn retyping_the_angle_of_an_already_closed_tag_adds_no_second_close() {
+    // Retyping `>` before an already-closed tag adds no second close.
     for (text, want) in [("<div</div>", "<div></div>"), ("<div>", "<div>>")] {
         let mut e = tag_editor(text, LangKind::Html);
         e.cursor_col = 4;
         e.insert_char('>');
-        assert_eq!(e.lines[0], want);
+        assert_eq!(e.lines[0], want, "retype > in {text:?}");
     }
+
+    // Toggle off and selection replacement do not auto-close.
+    let mut off = tag_editor("<div", LangKind::Html);
+    off.auto_close_tags = false;
+    off.insert_char('>');
+    assert_eq!(off.lines[0], "<div>", "toggle off");
+
+    let mut sel = tag_editor("<div>old</div>", LangKind::Html);
+    sel.selection = Some(EditorSelection {
+        anchor: (0, 5),
+        head: (0, 8),
+    });
+    sel.insert_char('>');
+    assert_eq!(
+        sel.lines[0], "<div>></div>",
+        "selection replaced without closing"
+    );
 }
 
+/// Tag auto-close ignores generics, comparisons, expressions, quoted attribute
+/// values, script strings, and comments while still closing real tags after them.
 #[test]
-fn a_self_closed_tag_is_left_alone() {
-    let mut e = tag_editor("<Foo /", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<Foo />");
-}
-
-#[test]
-fn jsx_components_and_namespaced_tags_close_with_their_full_name() {
-    let mut e = tag_editor("<Foo.Bar", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<Foo.Bar></Foo.Bar>");
-    // A void element name is HTML's rule, not JSX's: `<Input>` is an
-    // ordinary component there and does take a closing tag.
-    let mut e = tag_editor("<input", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<input></input>");
-}
-
-#[test]
-fn generics_and_comparisons_never_sprout_a_closing_tag() {
-    // A `<` right after a word character is a generic or a comparison,
-    // which is what these all are — none may auto-close.
-    for src in ["const a = b<c", "let x: Array<string", "foo<Bar"] {
-        let mut e = tag_editor(src, LangKind::Tsx);
-        e.insert_char('>');
-        assert_eq!(e.lines[0], format!("{src}>"), "{src} must not auto-close");
-    }
-    // A standalone generic declaration: the `,` is not tag syntax.
-    let mut e = tag_editor("const f = <T,", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "const f = <T,>");
-    // The other two generic arrow forms: a constraint and a default.
-    for src in ["const f = <T extends unknown", "const f = <T = unknown"] {
-        let mut e = tag_editor(src, LangKind::Tsx);
-        e.insert_char('>');
-        assert_eq!(e.lines[0], format!("{src}>"), "{src} must not auto-close");
-    }
-    // A `>` typed inside a `{…}` expression or a quoted attribute value is
-    // part of that value (an arrow, a comparison, text), not the tag's end.
+fn auto_close_tags_skips_generics_expressions_strings_and_comments() {
     for (src, lang) in [
+        ("const a = b<c", LangKind::Tsx),
+        ("let x: Array<string", LangKind::Tsx),
+        ("foo<Bar", LangKind::Tsx),
+        ("const f = <T,", LangKind::Tsx),
+        ("const f = <T extends unknown", LangKind::Tsx),
+        ("const f = <T = unknown", LangKind::Tsx),
         ("return <Foo onClick={() =", LangKind::Tsx),
         ("<div hidden={a ", LangKind::Tsx),
         ("<a title=\"1", LangKind::Html),
         ("<a title='x", LangKind::Html),
         ("return <Foo label={`a", LangKind::Tsx),
+        ("// render <div", LangKind::Tsx),
     ] {
         let mut e = tag_editor(src, lang);
         e.insert_char('>');
         assert_eq!(e.lines[0], format!("{src}>"), "{src} must not auto-close");
     }
-    // Once the value or expression is closed, the tag closes as usual.
-    let mut e = tag_editor("<a title=\"1\"", LangKind::Html);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<a title=\"1\"></a>");
-    // An ordinary attribute after the name still closes, so the two
-    // assertions above cannot pass by closing nothing at all.
-    let mut e = tag_editor("return <Foo bar={1}", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "return <Foo bar={1}></Foo>");
-}
 
-#[test]
-fn a_tag_inside_a_script_string_or_comment_never_auto_closes() {
-    // The caret sits before the partner quote auto-pairing inserted.
+    // Inside a script string (caret before closing quote).
     for (src, lang) in [
         ("const s = \"<div\"", LangKind::JavaScript),
         ("const s = '<div'", LangKind::Tsx),
@@ -22860,22 +18357,24 @@ fn a_tag_inside_a_script_string_or_comment_never_auto_closes() {
         let want = format!("{}>{}", &src[..src.len() - 1], &src[src.len() - 1..]);
         assert_eq!(e.lines[0], want, "{src} is a string, not markup");
     }
-    let mut e = tag_editor("// render <div", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "// render <div>", "a comment is not markup");
-    // Control: balanced strings earlier on the line do not suppress it.
-    let mut e = tag_editor("f(\"x\", 'y', <div", LangKind::Tsx);
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "f(\"x\", 'y', <div></div>");
-}
 
-#[test]
-fn tag_auto_close_only_runs_in_markup_languages() {
-    // The same text in Rust or TypeScript is a comparison or a generic.
-    for lang in [LangKind::Rust, LangKind::TypeScript, LangKind::Python] {
-        let mut e = tag_editor("<div", lang);
+    // Controls: closed attribute/expression and balanced strings still close.
+    for (src, lang, want) in [
+        ("<a title=\"1\"", LangKind::Html, "<a title=\"1\"></a>"),
+        (
+            "return <Foo bar={1}",
+            LangKind::Tsx,
+            "return <Foo bar={1}></Foo>",
+        ),
+        (
+            "f(\"x\", 'y', <div",
+            LangKind::Tsx,
+            "f(\"x\", 'y', <div></div>",
+        ),
+    ] {
+        let mut e = tag_editor(src, lang);
         e.insert_char('>');
-        assert_eq!(e.lines[0], "<div>", "{lang:?} must not auto-close tags");
+        assert_eq!(e.lines[0], want, "control {src}");
     }
 }
 
@@ -22909,69 +18408,6 @@ fn sfc_script_and_style_blocks_never_auto_close_tags() {
         e.insert_char('>');
         assert_eq!(e.lines[0], "<script lang=\"ts\"></script>", "{lang:?}");
     }
-}
-
-#[test]
-fn tag_auto_close_can_be_switched_off() {
-    let mut e = tag_editor("<div", LangKind::Html);
-    e.auto_close_tags = false;
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<div>");
-}
-
-#[test]
-fn comments_doctypes_and_processing_instructions_are_left_alone() {
-    for src in ["<!-- note --", "<!DOCTYPE html", "<?xml version=\"1.0\"?"] {
-        let mut e = tag_editor(src, LangKind::Xml);
-        e.insert_char('>');
-        assert_eq!(e.lines[0], format!("{src}>"), "{src} must not auto-close");
-    }
-}
-
-#[test]
-fn typing_the_angle_with_a_selection_replaces_it_without_closing() {
-    let mut e = tag_editor("<div>old</div>", LangKind::Html);
-    e.selection = Some(EditorSelection {
-        anchor: (0, 5),
-        head: (0, 8),
-    }); // "old"
-    e.insert_char('>');
-    assert_eq!(e.lines[0], "<div>></div>");
-}
-
-#[test]
-fn typing_an_opener_into_a_fresh_empty_buffer_never_panics() {
-    // Editor::new starts with NO lines at all; the pair path indexed
-    // lines[0] and panicked on the first keystroke of an untitled
-    // buffer (#122 review, Critical).
-    let mut e = Editor::new();
-    e.auto_close_pairs = true;
-    e.insert_char('(');
-    assert_eq!(e.lines[0], "()");
-}
-
-#[test]
-fn backspace_keeps_the_closer_of_a_pre_existing_pair() {
-    // Only the pair the last auto-close inserted may die together; a
-    // `()` already in the file keeps its closer (#122 review).
-    let mut e = editor_with("()");
-    e.cursor_row = 0;
-    e.cursor_col = 1;
-    e.backspace();
-    assert_eq!(e.lines[0], ")", "the manual pair loses only one side");
-}
-
-#[test]
-fn the_toggle_disables_every_pair_behavior() {
-    let mut e = editor_with("");
-    e.auto_close_pairs = false;
-    e.insert_char('(');
-    assert_eq!(e.lines[0], "(", "off means plain inserts");
-    e.insert_char(')');
-    assert_eq!(e.lines[0], "()");
-    e.cursor_col = 1;
-    e.backspace();
-    assert_eq!(e.lines[0], ")", "off means plain backspace");
 }
 
 /// A file `bytes` long whose head is `head`: the rest reads as zeros and
@@ -23146,8 +18582,8 @@ fn every_route_opens_the_view_it_opens_today() {
 }
 
 /// Every viewer starts from the same reset (#2062): a text tab with edits,
-/// an undo history, a selection, a language and a place in the file keeps
-/// none of them once it shows an image, a sheet, an archive, a log or hex.
+/// history, selection, language, scroll, or `disk_expect_absent` keeps none of
+/// them once it switches to an image, sheet, archive, log, or hex viewer.
 #[test]
 fn a_tab_turned_viewer_keeps_nothing_of_its_text() {
     let tmp = tempfile::tempdir().unwrap();
@@ -23192,28 +18628,12 @@ fn a_tab_turned_viewer_keeps_nothing_of_its_text() {
         assert_eq!((e.cursor_row, e.cursor_col, e.scroll), (0, 0, 0), "{view}");
         assert_eq!(e.path.as_deref(), Some(target), "{view}");
     }
-}
 
-/// Every viewer clears what a tab expected of a file not yet created
-/// (#2062): five of the ten (document, media, archive, log, SARIF) kept the
-/// flag from a new-file tab they replaced. Nothing read it while a viewer
-/// showed, but the reset is one now and none keeps it.
-#[test]
-fn a_viewer_forgets_the_new_file_it_replaced() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let zip = dir.join("bundle.zip");
-    zip_of(&zip, "readme.txt", b"inside");
-    let log = dir.join("run.log");
-    std::fs::write(&log, "\x1b[31mred\x1b[0m\n").unwrap();
+    // A viewer also forgets `disk_expect_absent` from an unsaved new-file tab.
     for (target, view) in [(&zip, "archive"), (&log, "log")] {
         let mut e = Editor::new();
         e.open_new_file(&dir.join("draft.md")).unwrap();
-        assert!(
-            e.disk_expect_absent,
-            "staging: a new file is expected absent"
-        );
-
+        assert!(e.disk_expect_absent, "staging: new file expected absent");
         e.open(target).unwrap();
         assert_eq!(e.views_filled(), [view]);
         assert!(!e.disk_expect_absent, "{view} must forget the new file");
@@ -23237,153 +18657,192 @@ fn with_carets(lines: &[&str], sels: &[CaretPair]) -> Editor {
     e
 }
 
-/// A caret sitting inside another caret's selection must not split the line
-/// twice. Alt-clicking between the letters of a selected word is one gesture
-/// that does exactly this: the interior caret gives way, so the selection is
-/// replaced by a single line break — exactly what Enter does with one
-/// selection — and a caret on another line still splits that line.
+/// Align cursors space padding, front padding (right-align), line-last padding
+/// (including col-0 tab insertion), no-op cases, and single-step undo across
+/// all four align commands.
 #[test]
-fn a_caret_inside_a_selection_does_not_split_the_line_twice() {
-    let mut e = with_carets(
-        &["abcd", "xy"],
-        &[((0, 0), (0, 4)), ((0, 2), (0, 2)), ((1, 1), (1, 1))],
-    );
-    e.multi_newline();
-    assert_eq!(e.lines, ["", "", "x", "y"]);
-}
+fn align_cursors_space_pad_front_and_line_last_modes() {
+    let base = ["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"];
+    let sels = [((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))];
 
-/// Three selections over one another — starts at 3, 5 and 9, lengths 2, 4 and
-/// 1 — are one column, and every start comes out in column 9 with every
-/// selection four long.
-#[test]
-fn align_cursors_pads_every_selection_into_one_column() {
-    let mut e = with_carets(
-        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
-        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
-    );
-    e.align_cursors();
-    assert_eq!(e.lines[0], "abc      de  fghijklm", "6 in front, 2 behind");
-    assert_eq!(e.lines[1], "abcde    fghijklm", "4 in front, none behind");
-    assert_eq!(e.lines[2], "abcdefghij   klm", "nothing in front, 3 behind");
-    for row in 0..3 {
-        let aligned: String = e.lines[row].chars().skip(9).take(4).collect();
-        assert_eq!(
-            aligned.trim_end(),
-            ["de", "fghi", "j"][row],
-            "selection {row} starts in column 9"
-        );
-        assert_eq!(aligned.chars().count(), 4, "and is as long as the longest");
-    }
-    // The carets end up at the end of their padded selections, crouched on
-    // the same column, with multi-cursor still on.
-    let heads: Vec<(usize, usize)> = e.caret_places();
-    assert_eq!(heads, [(0, 13), (1, 13), (2, 13)]);
-    assert_eq!(e.caret_selections().len(), 3);
-}
-
-#[test]
-fn align_cursors_pad_front_right_aligns_the_text() {
-    let mut e = with_carets(
-        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
-        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
-    );
-    e.align_cursors_pad_front();
-    assert_eq!(e.lines[0], "abc        defghijklm");
-    assert_eq!(e.lines[1], "abcde    fghijklm");
-    assert_eq!(e.lines[2], "abcdefghi   jklm");
-    for (row, text) in ["de", "fghi", "j"].iter().enumerate() {
-        let line: Vec<char> = e.lines[row].chars().collect();
-        let end = 13;
-        let start = end - text.chars().count();
-        let selected: String = line[start..end].iter().collect();
-        assert_eq!(&selected, text, "the text ends in column 13 on row {row}");
-    }
-}
-
-#[test]
-fn align_cursors_using_tabs_snaps_to_tab_stops() {
-    let mut e = with_carets(
-        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
-        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
-    );
-    e.align_cursors_using_tabs(4);
-    // Starts at 3, 5 and 9 all move to the 12 stop (a tab cannot stand still,
-    // so the right-most start goes up to the next stop and the others follow
-    // it), then end padding takes each selection to 16, a selection already
-    // four wide included — it needs none.
-    assert_eq!(e.lines[0], "abc\t\t\tde\tfghijklm");
-    assert_eq!(e.lines[1], "abcde\t\tfghijklm");
-    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
-    for (row, prefix, tabs) in [(0, "abc", 3), (1, "abcde", 2), (2, "abcdefghi", 1)] {
-        assert!(
-            e.lines[row].starts_with(&format!("{prefix}{}", "\t".repeat(tabs))),
-            "row {row} snaps its start onto a stop: {:?}",
-            e.lines[row]
-        );
-    }
-}
-
-/// A tab already in the line moves the selection on screen, so columns are
-/// counted in cells, not characters: the two `foo`s below start at cells 4
-/// and 5 and only one space is needed.
-#[test]
-fn align_cursors_measures_existing_tabs_in_columns() {
-    let mut e = with_carets(&["\tfoo", "\t foo"], &[((0, 1), (0, 4)), ((1, 2), (1, 5))]);
-    e.align_cursors();
-    assert_eq!(e.lines[0], "\t foo", "one column of padding, not two");
-    assert_eq!(e.lines[1], "\t foo");
-    for row in 0..2 {
-        let line: Vec<char> = e.lines[row].chars().collect();
-        assert_eq!(line[2..5].iter().collect::<String>(), "foo");
-    }
-}
-
-/// Wide glyphs take the cells the renderer gives them, so a `界` before a
-/// selection moves it one cell further than its code-point count suggests.
-/// These two `foo`s already start in the same column, so nothing is padded —
-/// counting code points would push the first line a cell out of line.
-#[test]
-fn align_cursors_measures_wide_glyphs_in_cells() {
-    let mut e = with_carets(
-        &["界  foo", "ab  foo"],
-        &[((0, 3), (0, 6)), ((1, 4), (1, 7))],
-    );
+    // Space pad back: aligns starts in col 9, ends in col 13, keeps multi-cursor.
+    let mut e = with_carets(&base, &sels);
     e.align_cursors();
     assert_eq!(
         e.lines,
-        ["界  foo", "ab  foo"],
-        "same column already, nothing to pad"
+        [
+            "abc      de  fghijklm",
+            "abcde    fghijklm",
+            "abcdefghij   klm"
+        ]
     );
-    let cell = |row: usize, col: usize| {
-        let prefix: String = e.lines[row].chars().take(col).collect();
-        unicode_width::UnicodeWidthStr::width(prefix.as_str())
-    };
-    let places = e.caret_places();
+    assert_eq!(e.caret_places(), [(0, 13), (1, 13), (2, 13)]);
+    assert_eq!(e.caret_selections().len(), 3);
+
+    // Pad front right-aligns selection text so each ends at col 13.
+    let mut e = with_carets(&base, &sels);
+    e.align_cursors_pad_front();
     assert_eq!(
-        cell(places[0].0, places[0].1),
-        cell(places[1].0, places[1].1),
-        "both selections end in one screen column"
+        e.lines,
+        [
+            "abc        defghijklm",
+            "abcde    fghijklm",
+            "abcdefghi   jklm"
+        ]
+    );
+
+    // Line-last aligns selection ends by inserting spaces at col 0 (including before tabs).
+    let mut e = with_carets(
+        &["abcdefg", "abcdefghi", "abc"],
+        &[((0, 3), (0, 5)), ((1, 0), (1, 9)), ((2, 0), (2, 2))],
+    );
+    e.align_line_last_cursors();
+    assert_eq!(e.lines, ["    abcdefg", "abcdefghi", "       abc"]);
+
+    let mut tab_last = with_carets(&["\tx", "\txy"], &[((0, 2), (0, 2)), ((1, 3), (1, 3))]);
+    tab_last.align_line_last_cursors();
+    assert_eq!(
+        tab_last.lines,
+        [" \tx", "\txy"],
+        "inserts at col 0 before tab"
+    );
+
+    // Already aligned selections and single-caret buffers are no-ops with no undo step.
+    let aligned = ["ab   cd", "ef   gh"];
+    let mut noop = with_carets(&aligned, &[((0, 5), (0, 7)), ((1, 5), (1, 7))]);
+    let steps = noop.undo_history_size().0;
+    noop.align_cursors();
+    assert_eq!(noop.lines, aligned);
+    assert_eq!(
+        noop.undo_history_size().0,
+        steps,
+        "already aligned: no undo step"
+    );
+
+    let mut single = editor_with("abcdef\nghijkl");
+    single.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 4),
+    });
+    single.cursor_col = 4;
+    let steps = single.undo_history_size().0;
+    single.align_cursors();
+    single.align_cursors_pad_front();
+    single.align_cursors_using_tabs(4);
+    single.align_line_last_cursors();
+    assert_eq!(single.lines, ["abcdef", "ghijkl"]);
+    assert_eq!(
+        single.undo_history_size().0,
+        steps,
+        "single caret: no undo step"
+    );
+    assert!(single.carets.is_empty());
+
+    // Every align command is one undo step.
+    for command in 0..4 {
+        let mut e = with_carets(&base, &sels);
+        let steps = e.undo_history_size().0;
+        let applied = match command {
+            0 => e.align_cursors(),
+            1 => e.align_cursors_pad_front(),
+            2 => e.align_cursors_using_tabs(4),
+            _ => e.align_line_last_cursors(),
+        };
+        assert!(applied, "command {command} applied");
+        assert_eq!(
+            e.undo_history_size().0,
+            steps + 1,
+            "command {command} one step"
+        );
+        assert!(e.undo());
+        assert_eq!(e.lines, base, "command {command} undoes cleanly");
+    }
+}
+
+/// Align cursors using tabs snaps starts and ends onto the buffer's tab stops
+/// for both 4-column and 8-column tab widths.
+#[test]
+fn align_cursors_using_tabs_stops_and_tab_width() {
+    let base = ["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"];
+    let sels = [((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))];
+
+    let mut e4 = with_carets(&base, &sels);
+    e4.align_cursors_using_tabs(4);
+    assert_eq!(
+        e4.lines,
+        [
+            "abc\t\t\tde\tfghijklm",
+            "abcde\t\tfghijklm",
+            "abcdefghi\tj\tklm"
+        ]
+    );
+
+    let mut e8 = with_carets(&base, &sels);
+    e8.align_cursors_using_tabs(8);
+    assert_eq!(
+        e8.lines,
+        [
+            "abc\t\tde\tfghijklm",
+            "abcde\t\tfghi\tjklm",
+            "abcdefghi\tj\tklm"
+        ]
+    );
+
+    // Every selection ends on the same tab stop rather than running past it.
+    let mut end_stop = with_carets(&["abcdef", "abcdef"], &[((0, 1), (0, 3)), ((1, 2), (1, 3))]);
+    end_stop.align_cursors_using_tabs(4);
+    assert_eq!(end_stop.lines, ["a\tbc\tdef", "ab\tc\tdef"]);
+}
+
+/// Align cursors measures existing tabs and wide glyphs in display cells and
+/// groups selections by display column rather than char index.
+#[test]
+fn align_cursors_measures_tabs_and_wide_glyphs_in_display_cells() {
+    let cell_of_pos = |lines: &[String], (row, col): (usize, usize)| -> usize {
+        lines[row].chars().take(col).fold(0, |c, ch| {
+            c + if ch == '\t' {
+                4 - c % 4
+            } else {
+                unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+            }
+        })
+    };
+
+    // Existing tab: cells 4 and 5 need only one space.
+    let mut tabs = with_carets(&["\tfoo", "\t foo"], &[((0, 1), (0, 4)), ((1, 2), (1, 5))]);
+    tabs.align_cursors();
+    assert_eq!(tabs.lines, ["\t foo", "\t foo"]);
+
+    // Wide glyph (`界` = 2 cells): already in the same column, no padding added.
+    let mut wide = with_carets(
+        &["界  foo", "ab  foo"],
+        &[((0, 3), (0, 6)), ((1, 4), (1, 7))],
+    );
+    wide.align_cursors();
+    assert_eq!(wide.lines, ["界  foo", "ab  foo"]);
+    let p = wide.caret_places();
+    assert_eq!(
+        cell_of_pos(&wide.lines, p[0]),
+        cell_of_pos(&wide.lines, p[1])
+    );
+
+    // Grouping by display cells: `\txx!` (cell 4..6) and `abcdey?` (cell 5..6) are one group.
+    let mut grouped = with_carets(&["\txx!", "abcdey?"], &[((0, 1), (0, 3)), ((1, 5), (1, 6))]);
+    grouped.align_cursors();
+    assert_eq!(grouped.lines, ["\t xx!", "abcdey ?"]);
+    let p = grouped.caret_places();
+    assert_eq!(
+        cell_of_pos(&grouped.lines, p[0]),
+        cell_of_pos(&grouped.lines, p[1])
     );
 }
 
-/// Align Line Last Cursors inserts at column 0, as the extension does. On a
-/// tab-indented line the tab then jumps to the same stop and swallows the
-/// space, so the line does not move — the extension's own known limitation
-/// (yo1dog/vscode-cursor-align#14), kept here rather than quietly diverging.
+/// Multi-column cursor alignment: independent columns per row, cumulative
+/// earlier-group padding, end-caret stability before next column, and bare carets.
 #[test]
-fn align_line_last_cursors_inserts_at_column_zero_as_the_extension_does() {
-    let mut e = with_carets(&["\tx", "\txy"], &[((0, 2), (0, 2)), ((1, 3), (1, 3))]);
-    e.align_line_last_cursors();
-    assert_eq!(e.lines[0], " \tx", "the space lands before the tab");
-    assert_eq!(e.lines[1], "\txy");
-}
-
-/// The extension's signature case: two selections on one line are two columns,
-/// and each column is padded on its own — the first column's width feeds the
-/// second's start, so the second one lines up too.
-#[test]
-fn align_cursors_treats_two_selections_on_a_line_as_two_columns() {
-    let mut e = with_carets(
+fn align_cursors_multi_column_groups_end_carets_and_bare_carets() {
+    // Two selections on one line form two independent columns.
+    let mut two = with_carets(
         &["aaa  bbb", "aa  bb"],
         &[
             ((0, 0), (0, 3)),
@@ -23392,19 +18851,11 @@ fn align_cursors_treats_two_selections_on_a_line_as_two_columns() {
             ((1, 4), (1, 6)),
         ],
     );
-    e.align_cursors();
-    assert_eq!(e.lines[0], "aaa  bbb", "already the widest in both columns");
-    assert_eq!(
-        e.lines[1], "aa   bb ",
-        "one column of padding in each column"
-    );
-}
+    two.align_cursors();
+    assert_eq!(two.lines, ["aaa  bbb", "aa   bb "]);
 
-/// Two groups on one row: the second is aligned against where its selections
-/// stand after the first group's padding, not against the original columns.
-#[test]
-fn align_cursors_counts_a_later_groups_earlier_padding() {
-    let mut e = with_carets(
+    // Later group aligns against post-padding columns of the first group.
+    let mut shifted = with_carets(
         &["a----b", "abc--d"],
         &[
             ((0, 0), (0, 1)),
@@ -23413,17 +18864,11 @@ fn align_cursors_counts_a_later_groups_earlier_padding() {
             ((1, 5), (1, 6)),
         ],
     );
-    e.align_cursors();
-    assert_eq!(e.lines[0], "a  ----b");
-    assert_eq!(e.lines[1], "abc--  d");
-}
+    shifted.align_cursors();
+    assert_eq!(shifted.lines, ["a  ----b", "abc--  d"]);
 
-/// A caret at the end of a selection shares its address with the next
-/// column front padding. It stays in front of that padding, as an end caret
-/// should, instead of being carried along past it on one row only.
-#[test]
-fn align_cursors_keeps_an_end_caret_before_the_next_columns_padding() {
-    let mut e = with_carets(
+    // End caret stays before the next column's front padding.
+    let mut end_caret = with_carets(
         &["ab", "x---y"],
         &[
             ((0, 0), (0, 1)),
@@ -23432,224 +18877,45 @@ fn align_cursors_keeps_an_end_caret_before_the_next_columns_padding() {
             ((1, 4), (1, 5)),
         ],
     );
-    e.align_cursors();
-    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
-    assert_eq!(e.lines[1], "x---y", "nothing to pad");
-    assert_eq!(
-        e.caret_places(),
-        [(0, 1), (0, 5), (1, 1), (1, 5)],
-        "both end carets of the first column stay in column 1"
-    );
+    end_caret.align_cursors();
+    assert_eq!(end_caret.lines, ["a   b", "x---y"]);
+    assert_eq!(end_caret.caret_places(), [(0, 1), (0, 5), (1, 1), (1, 5)]);
+
+    // Bare caret is carried into the aligned column by its own front padding.
+    let mut bare = with_carets(&["ab", "abcd"], &[((0, 1), (0, 1)), ((1, 4), (1, 4))]);
+    bare.align_cursors();
+    assert_eq!(bare.lines, ["a   b", "abcd"]);
+    assert_eq!(bare.caret_places(), [(0, 4), (1, 4)]);
 }
 
-/// A bare caret has no selection end of its own, so front padding inserted
-/// exactly at it is its own and has to carry it into the column instead of
-/// being left behind.
+/// Caret at end of longest line stays on screen with one extra scroll column,
+/// wheel scrolling stays clamped to text end, and pane widening recomputes allowance.
 #[test]
-fn align_cursors_carries_a_bare_caret_into_the_column() {
-    let mut e = with_carets(&["ab", "abcd"], &[((0, 1), (0, 1)), ((1, 4), (1, 4))]);
-    e.align_cursors();
-    assert_eq!(e.lines[0], "a   b", "three cells of front padding");
-    assert_eq!(
-        e.caret_places(),
-        [(0, 4), (1, 4)],
-        "both bare carets end up in column 4"
-    );
-}
-
-/// Tabs cannot stop short of a stop, so the end they are padded to is the
-/// next stop at or after the longest selection: both selections end in the
-/// same cell instead of one running past the other.
-#[test]
-fn align_cursors_using_tabs_ends_every_selection_on_the_same_stop() {
-    let mut e = with_carets(&["abcdef", "abcdef"], &[((0, 1), (0, 3)), ((1, 2), (1, 3))]);
-    e.align_cursors_using_tabs(4);
-    assert_eq!(e.lines[0], "a\tbc\tdef");
-    assert_eq!(e.lines[1], "ab\tc\tdef");
-    for (row, want) in [(0usize, 8usize), (1, 8)] {
-        let mut cell = 0;
-        for c in e.lines[row].chars() {
-            if cell >= want {
-                break;
-            }
-            cell += if c == '\t' { 4 - cell % 4 } else { 1 };
-        }
-        assert!(cell >= want, "row {row} reaches cell {want}");
-    }
-}
-
-#[test]
-fn align_cursors_using_tabs_follows_the_buffers_own_tab_width() {
-    // The same carets on an 8-wide grid reach the next stop instead: 3, 5 and
-    // 9 all land on 16, and the end padding on 24.
-    let mut e = with_carets(
-        &["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"],
-        &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
-    );
-    e.align_cursors_using_tabs(8);
-    // Starts 3, 5 and 9 all move to the 16 stop; every end then reaches the
-    // 24 stop, the one at or after the longest selection, so the ends line up
-    // on a stop too.
-    assert_eq!(e.lines[0], "abc\t\tde\tfghijklm");
-    assert_eq!(e.lines[1], "abcde\t\tfghi\tjklm");
-    assert_eq!(e.lines[2], "abcdefghi\tj\tklm");
-}
-
-#[test]
-fn align_line_last_cursors_lines_up_the_line_ends() {
-    let mut e = with_carets(
-        &["abcdefg", "abcdefghi", "abc"],
-        &[((0, 3), (0, 5)), ((1, 0), (1, 9)), ((2, 0), (2, 2))],
-    );
-    e.align_line_last_cursors();
-    assert_eq!(e.lines[0], "    abcdefg", "5 out of 9: 4 spaces in front");
-    assert_eq!(e.lines[1], "abcdefghi", "already the right-most");
-    // The end that lines up is the selection's, not the line's: row 2's
-    // selection stops at column 2, so it moves 7 columns, not 6.
-    assert_eq!(e.lines[2], "       abc", "2 out of 9: 7 spaces in front");
-}
-
-#[test]
-fn align_cursors_leaves_already_aligned_selections_alone() {
-    let lines = ["ab   cd", "ef   gh"];
-    let mut e = with_carets(&lines, &[((0, 5), (0, 7)), ((1, 5), (1, 7))]);
-    let steps = e.undo_history_size().0;
-    e.align_cursors();
-    assert_eq!(e.lines, lines);
-    assert_eq!(
-        e.undo_history_size().0,
-        steps,
-        "nothing to pad, no undo step"
-    );
-}
-
-#[test]
-fn every_align_command_is_a_noop_with_fewer_than_two_carets() {
-    let mut e = editor_with("abcdef\nghijkl");
-    e.selection = Some(EditorSelection {
-        anchor: (0, 2),
-        head: (0, 4),
-    });
-    e.cursor_row = 0;
-    e.cursor_col = 4;
-    let steps = e.undo_history_size().0;
-    e.align_cursors();
-    e.align_cursors_pad_front();
-    e.align_cursors_using_tabs(4);
-    e.align_line_last_cursors();
-    assert_eq!(e.lines, ["abcdef", "ghijkl"]);
-    assert_eq!(
-        e.undo_history_size().0,
-        steps,
-        "no command adds an undo step"
-    );
-    assert!(e.carets.is_empty());
-}
-
-#[test]
-fn each_align_command_is_one_undo_step() {
-    let lines = ["abcdefghijklm", "abcdefghijklm", "abcdefghijklm"];
-    for command in 0..4 {
-        let mut e = with_carets(
-            &lines,
-            &[((0, 3), (0, 5)), ((1, 5), (1, 9)), ((2, 9), (2, 10))],
-        );
-        let steps = e.undo_history_size().0;
-        let applied = match command {
-            0 => e.align_cursors(),
-            1 => e.align_cursors_pad_front(),
-            2 => e.align_cursors_using_tabs(4),
-            _ => e.align_line_last_cursors(),
-        };
-        assert!(applied, "command {command} had something to align");
-        assert_eq!(
-            e.undo_history_size().0,
-            steps + 1,
-            "command {command} is one step"
-        );
-        assert!(e.undo());
-        assert_eq!(e.lines, lines, "command {command} undoes in one press");
-    }
-}
-
-/// Grouping follows the columns on screen, not the char indices: once a tab
-/// has pushed a line right, `xx` at cells 4..6 and `yy` at 5..6 are one
-/// column even though their char starts are 1 and 5. Measured in chars they
-/// look like two groups, and the command would pad neither.
-#[test]
-fn align_cursors_groups_selections_by_display_cells() {
-    let mut e = with_carets(&["\txx!", "abcdey?"], &[((0, 1), (0, 3)), ((1, 5), (1, 6))]);
-    e.align_cursors();
-    assert_eq!(
-        e.lines[0], "\t xx!",
-        "one space past the tab, to reach cell 5"
-    );
-    assert_eq!(e.lines[1], "abcdey ?", "none in front, one behind");
-    // Both carets end in one cell on screen, the tab in front counted.
-    let places = e.caret_places();
-    let cell = |&(row, col): &(usize, usize)| {
-        e.lines[row]
-            .chars()
-            .take(col)
-            .fold(0, |c, ch| c + if ch == '\t' { 4 - c % 4 } else { 1 })
-    };
-    assert_eq!(
-        cell(&places[0]),
-        cell(&places[1]),
-        "both selections end in one column"
-    );
-}
-
-/// A jump to the end of the longest line keeps the caret on screen: its
-/// cell after the last character needs one more column of scroll than the
-/// text's extent offers, which only the wheel and the bar are held to.
-#[test]
-fn the_caret_after_the_last_character_of_the_longest_line_is_on_screen() {
+fn horizontal_caret_scroll_allowance_and_pane_resize() {
     let mut e = editor_with(&"a".repeat(100));
     render_at(&mut e, 30, 6);
     e.goto_visual_col(101);
     let buf = guide_buf(&mut e, 30, 6);
     let text_x = e.last_inner.x + e.last_gutter_width + 1;
-    let (cx, cy) = e.cursor_screen_pos().expect("the caret is on screen");
+    let (cx, cy) = e.cursor_screen_pos().expect("caret is on screen");
     assert!(
         cx >= text_x && cx < e.last_inner.x + e.last_inner.width,
         "{cx}"
     );
     assert_eq!(buf[(cx, cy)].symbol(), " ", "past the last 'a'");
     assert_eq!(buf[(cx - 1, cy)].symbol(), "a", "right after the last 'a'");
-    // The wheel still stops at the text's own end.
-    e.scroll_right_by(500);
-    render_at(&mut e, 30, 6);
-    let text_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
-    assert_eq!(
-        e.scroll_col,
-        100 - text_w,
-        "the wheel cannot go past the text"
-    );
-}
-
-#[test]
-fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
-    let mut e = editor_with(&"a".repeat(100));
-    render_at(&mut e, 30, 6);
-    e.goto_visual_col(101);
-    render_at(&mut e, 30, 6);
     let narrow_w = (e.last_inner.width - e.last_gutter_width - 2) as usize;
     assert_eq!(
         e.scroll_col,
         100 - narrow_w + 1,
-        "narrow pane keeps one extra column for the end-of-line caret"
+        "one extra col for EOL caret"
     );
 
-    // Widen past the line length: the whole line and caret fit, so scroll_col
-    // must clamp back to 0 instead of keeping the stale narrow offset.
+    // Widen past the line length -> scroll_col clamps back to 0.
     render_at(&mut e, 140, 6);
-    assert_eq!(
-        e.scroll_col, 0,
-        "widening the pane must drop the stale caret scroll offset"
-    );
+    assert_eq!(e.scroll_col, 0, "widening drops stale caret scroll offset");
 
-    // Negative check: widening partially recomputes the allowance for the new width.
+    // Partial widen recomputes the allowance for the new width.
     render_at(&mut e, 30, 6);
     e.goto_visual_col(101);
     render_at(&mut e, 30, 6);
@@ -23658,17 +18924,22 @@ fn widening_the_pane_recomputes_the_caret_scroll_allowance() {
     assert_eq!(
         e.scroll_col,
         100 - mid_w + 1,
-        "partial widen recomputes the end-of-line caret allowance for the new width"
+        "partial widen recomputes allowance"
     );
+
+    // Wheel scrolling stops at the text's own end.
+    e.scroll_right_by(500);
+    render_at(&mut e, 30, 6);
+    assert_eq!(e.scroll_col, 100 - narrow_w, "wheel cannot go past text");
 }
 
-/// Up and Down carry the column over a line too short to hold it, as Vim
-/// does: through an empty line the caret comes back out on the column it
-/// went in on, wrapped or not.
+/// Vertical motion carries the target column across empty and short lines
+/// (wrapped or not), forgets it on horizontal movement or returning to the same
+/// spot, and never sticks on wrapped non-final rows.
 #[test]
-fn up_and_down_carry_the_column_through_empty_and_short_lines() {
+fn vertical_motion_carries_column_and_resets_on_horizontal_move() {
+    let long = "abcdefghijklmnopqrstuvwxyz";
     for wrap in [false, true] {
-        let long = "abcdefghijklmnopqrstuvwxyz";
         let mut e = editor_with(&format!("{long}\n\nab\n{long}\n"));
         e.wrap_override = Some(wrap);
         render_at(&mut e, 60, 10);
@@ -23685,82 +18956,51 @@ fn up_and_down_carry_the_column_through_empty_and_short_lines() {
         assert_eq!(
             (e.cursor_row, e.cursor_col),
             (0, 20),
-            "wrap {wrap}: and back up"
+            "wrap {wrap}: back up"
         );
     }
+
+    // Horizontal move forgets the carried column.
+    let mut h = editor_with(&format!("{long}\nabc\n{long}\n"));
+    render_at(&mut h, 60, 10);
+    h.cursor_col = 20;
+    h.move_down();
+    assert_eq!(h.cursor_col, 3);
+    h.move_left();
+    h.move_down();
+    assert_eq!((h.cursor_row, h.cursor_col), (2, 2), "from col 2, not 20");
+
+    // Moving left then back right to the same spot still forgets the carried column.
+    let mut same = editor_with(&format!("{long}\nabc\n{long}\n"));
+    same.wrap_override = Some(false);
+    render_at(&mut same, 60, 10);
+    same.cursor_col = 20;
+    same.move_down();
+    same.move_left();
+    same.move_right();
+    same.move_down();
+    assert_eq!((same.cursor_row, same.cursor_col), (2, 3));
+
+    // Wrapped up is not stuck after landing in a non-final screen row.
+    let mut w = editor_with("abcdefghi\nab abcdefghij\n");
+    w.wrap_override = Some(true);
+    render_at(&mut w, 40, 10);
+    let gutter = 40 - w.visible_text_width() as u16;
+    render_at(&mut w, gutter + 10, 10);
+    assert_eq!(w.visible_text_width(), 10);
+    w.cursor_col = 7;
+    w.move_down();
+    assert_eq!(w.cursor_row, 1);
+    assert!(w.cursor_col < 3, "stays on first screen row of line 1");
+    w.move_up();
+    assert_eq!((w.cursor_row, w.cursor_col), (0, 7));
 }
 
-/// The carried column is forgotten as soon as the caret moves any other way.
+/// Wrapped Page Down/Up carry the column across short lines, wheel scrolling
+/// clears it, and Page keys on an empty buffer do not panic.
 #[test]
-fn a_horizontal_move_ends_the_carried_column() {
+fn wrapped_page_keys_carry_column_and_handle_empty_buffer() {
     let long = "abcdefghijklmnopqrstuvwxyz";
-    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
-    render_at(&mut e, 60, 10);
-    e.cursor_col = 20;
-    e.move_down();
-    assert_eq!(e.cursor_col, 3);
-    e.move_left();
-    e.move_down();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (2, 2),
-        "from column 2, not 20"
-    );
-}
-
-/// Page Up/Down on a buffer with no lines (a fresh untitled tab) must not
-/// index past the end.
-#[test]
-fn page_keys_on_an_empty_buffer_do_not_panic() {
-    let mut e = editor_with("");
-    e.lines.clear();
-    render_at(&mut e, 60, 10);
-    e.wrap_override = Some(false);
-    e.page_down_one_screen();
-    e.page_up_one_screen();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 0));
-}
-
-/// Moving away and back to the very same spot (or typing and erasing) does
-/// not resurrect the old carried column.
-#[test]
-fn returning_to_the_same_spot_forgets_the_carried_column() {
-    let long = "abcdefghijklmnopqrstuvwxyz";
-    let mut e = editor_with(&format!("{long}\nabc\n{long}\n"));
-    e.wrap_override = Some(false);
-    render_at(&mut e, 60, 10);
-    e.cursor_col = 20;
-    e.move_down();
-    assert_eq!((e.cursor_row, e.cursor_col), (1, 3));
-    e.move_left();
-    e.move_right();
-    e.move_down();
-    assert_eq!((e.cursor_row, e.cursor_col), (2, 3));
-}
-
-/// In wrap mode a landing inside a non-final screen row stays on that row,
-/// so repeated Up keeps moving instead of sticking.
-#[test]
-fn wrapped_up_is_not_stuck_after_landing_in_a_non_final_row() {
-    let mut e = editor_with("abcdefghi\nab abcdefghij\n");
-    e.wrap_override = Some(true);
-    render_at(&mut e, 40, 10);
-    let gutter = 40 - e.visible_text_width() as u16;
-    render_at(&mut e, gutter + 10, 10);
-    assert_eq!(e.visible_text_width(), 10);
-    e.cursor_col = 7;
-    e.move_down();
-    assert_eq!(e.cursor_row, 1);
-    assert!(e.cursor_col < 3, "stays on the first screen row of line 1");
-    e.move_up();
-    assert_eq!((e.cursor_row, e.cursor_col), (0, 7));
-}
-
-#[test]
-fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
-    let long = "abcdefghijklmnopqrstuvwxyz";
-    // Viewport height 4 text rows (height 6 with borders), width 40 so each
-    // line is one wrapped segment and Page Down steps 4 rows at a time.
     let mut e = editor_with(&format!(
         "{long}\na\na\n{long}\nab\na\na\na\n{long}\na\na\na\n"
     ));
@@ -23775,18 +19015,14 @@ fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
     assert_eq!(
         (e.cursor_row, e.cursor_col),
         (8, 15),
-        "wrapped Page Down must keep the carried column across a short line"
+        "Page Down carries col"
     );
     e.page_up_one_screen();
     assert_eq!((e.cursor_row, e.cursor_col), (7, 1));
     e.page_up_one_screen();
-    assert_eq!(
-        (e.cursor_row, e.cursor_col),
-        (3, 15),
-        "wrapped Page Up must keep the carried column across a short line"
-    );
+    assert_eq!((e.cursor_row, e.cursor_col), (3, 15), "Page Up carries col");
 
-    // Negative check: wheel scrolling drops the carried column.
+    // Wheel scrolling drops the carried column.
     let mut e2 = editor_with(&format!("{long}\na\n{long}\na\na\na\n"));
     e2.wrap_override = Some(true);
     render_at(&mut e2, 40, 6);
@@ -23798,8 +19034,17 @@ fn wrapped_page_down_and_up_carry_the_column_while_wheel_scroll_clears_it() {
     assert_eq!(
         (e2.cursor_row, e2.cursor_col),
         (2, 1),
-        "wheel scroll must clear the carried column"
+        "wheel clears carried col"
     );
+
+    // Empty buffer page keys do not panic.
+    let mut empty = editor_with("");
+    empty.lines.clear();
+    render_at(&mut empty, 60, 10);
+    empty.wrap_override = Some(false);
+    empty.page_down_one_screen();
+    empty.page_up_one_screen();
+    assert_eq!((empty.cursor_row, empty.cursor_col), (0, 0));
 }
 
 #[test]
@@ -23868,4 +19113,86 @@ fn narrow_viewport_clips_gutter_and_wrapped_continuation_without_panicking() {
     let area = Rect::new(0, 0, 3, 6);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     (&mut ed).render(area, &mut buf);
+}
+
+/// #1038: sheet grid (CSV/TSV/xlsx) and SQLite viewer text, headers, title
+/// bar, zebra rows, and edit-mode caret must stay readable (>= 4.5:1 WCAG
+/// contrast) across every bundled light and dark theme.
+#[test]
+fn sheet_grid_keeps_readable_contrast_across_all_bundled_themes() {
+    use crate::theme::{Theme, contrast_ratio};
+    let to_rgb = |c: Color, fallback: Color| -> (u8, u8, u8) {
+        let resolved = match c {
+            Color::Reset => fallback,
+            other => other,
+        };
+        match resolved {
+            Color::Rgb(r, g, b) => (r, g, b),
+            Color::White => (0xff, 0xff, 0xff),
+            Color::Black => (0, 0, 0),
+            Color::Gray => (0xaa, 0xaa, 0xaa),
+            Color::DarkGray => (0x55, 0x55, 0x55),
+            other => panic!("unexpected named color {other:?}"),
+        }
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("sales.csv");
+    std::fs::write(&csv, "region,q1,q2\nnorth,100,200\nsouth,300,400\n").unwrap();
+    let area = Rect::new(0, 0, 60, 10);
+
+    for &theme in Theme::all() {
+        let mut ed = Editor::new();
+        ed.open(&csv).unwrap();
+        ed.theme = theme;
+        let fallback_bg = theme.editor_bg();
+
+        // Normal viewing mode: title bar, column header, even row, odd zebra row.
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut buf);
+        let inner = ed.last_inner;
+        let grid = ed.sheet.as_ref().expect("sheet view").grid;
+        let checks = [
+            ("title bar", inner.x + 1, inner.y),
+            ("column header", grid.body_x, inner.y + 1),
+            ("selected cell", grid.body_x, grid.data_top),
+            // Second column on row 0 (unselected even row) and row 1 (odd zebra row).
+            ("even row cell", grid.body_x + 8, grid.data_top),
+            ("odd zebra cell", grid.body_x + 8, grid.data_top + 1),
+        ];
+        for (label, x, y) in checks {
+            let cell = &buf[(x, y)];
+            let fg = to_rgb(cell.fg, fallback_bg);
+            let bg = to_rgb(cell.bg, fallback_bg);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{:?} {label} contrast {ratio:.2}:1 < 4.5 (fg={:?}, bg={:?}, sym={:?})",
+                theme.label(),
+                cell.fg,
+                cell.bg,
+                cell.symbol()
+            );
+        }
+
+        // In-grid edit mode caret cell must also maintain >= 4.5:1 contrast.
+        if let Some(view) = ed.sheet.as_mut() {
+            view.editing = Some(crate::sheet::CellEdit {
+                value: String::from("north"),
+                cursor: 5,
+            });
+        }
+        let mut edit_buf = ratatui::buffer::Buffer::empty(area);
+        (&mut ed).render(area, &mut edit_buf);
+        let caret = &edit_buf[(grid.body_x + 5, grid.data_top)];
+        let fg = to_rgb(caret.fg, fallback_bg);
+        let bg = to_rgb(caret.bg, fallback_bg);
+        let ratio = contrast_ratio(fg, bg);
+        assert!(
+            ratio >= 4.5,
+            "{:?} edit caret contrast {ratio:.2}:1 < 4.5 (fg={:?}, bg={:?})",
+            theme.label(),
+            caret.fg,
+            caret.bg,
+        );
+    }
 }

@@ -42,6 +42,19 @@ pub(crate) fn mux_socket_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.mux.sock", socket_name(workspace)))
 }
 
+/// Per-window mux socket (`<16hex>-<8hex>.mux.sock`) for auto-hosted plain
+/// `croft` windows so opening multiple independent windows on the same folder
+/// creates distinct sessions instead of sharing one PTY.
+pub(crate) fn window_mux_socket_path(workspace: &Path) -> Result<PathBuf> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0u8; 4];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("RNG failed generating window session id"))?;
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(sessions_dir().join(format!("{}-{suffix}.mux.sock", socket_name(workspace))))
+}
+
 /// Socket carrying Phase D collab ops between independent-viewport
 /// participants (never PTY bytes), sibling to the mux socket with the same
 /// keying (see docs/MULTIPLAYER.md).
@@ -56,17 +69,54 @@ pub(crate) fn hook_socket_path(workspace: &Path) -> PathBuf {
     sessions_dir().join(format!("{}.hook.sock", socket_name(workspace)))
 }
 
-/// Whether a file in the sessions folder is a session's socket: the mux
-/// `<hash>.mux.sock` or the legacy dtach `<hash>.sock`, where `<hash>` is a
-/// [`socket_name`]. An allowlist, so the next socket that moves into the
-/// folder can't show up in `croft ls` as a phantom session.
+/// Whether a file in the sessions folder is a session's socket: a workspace
+/// mux `<16hex>.mux.sock`, a per-window mux `<16hex>-<8hex>.mux.sock`, or a
+/// legacy dtach `<16hex>.sock`, where `<16hex>` is a [`socket_name`]. An
+/// allowlist, so the next socket that moves into the folder can't show up in
+/// `croft ls` as a phantom session.
 pub(crate) fn is_session_socket(file_name: &str) -> bool {
+    let is_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if let Some(stem) = file_name.strip_suffix(".mux.sock") {
+        if is_hex(stem, 16) {
+            return true;
+        }
+        return stem
+            .split_once('-')
+            .is_some_and(|(h, w)| is_hex(h, 16) && is_hex(w, 8));
+    }
     file_name
-        .strip_suffix(".mux.sock")
-        .or_else(|| file_name.strip_suffix(".sock"))
-        .is_some_and(|hash| {
-            hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .strip_suffix(".sock")
+        .is_some_and(|hash| is_hex(hash, 16))
+}
+
+/// Short human-readable ID shown by `croft ls` and accepted by `croft attach --session`.
+pub(crate) fn display_session_id(socket: &Path) -> String {
+    let stem = socket
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .trim_end_matches(".mux.sock")
+        .trim_end_matches(".sock")
+        .to_string();
+    if let Some((h, w)) = stem.split_once('-') {
+        format!(
+            "{}-{}",
+            h.chars().take(4).collect::<String>(),
+            w.chars().take(4).collect::<String>()
+        )
+    } else {
+        stem.chars().take(8).collect::<String>()
+    }
+}
+
+/// Whether `socket` is a per-window mux socket (`<16hex>-<8hex>.mux.sock`).
+pub(crate) fn is_window_session_socket(socket: &Path) -> bool {
+    socket
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".mux.sock") && n.contains('-'))
 }
 
 pub(crate) fn meta_path(socket: &Path) -> PathBuf {
@@ -514,14 +564,71 @@ mod tests {
     #[test]
     fn only_the_session_socket_names_count_as_sessions() {
         let ws = Path::new("/work/repo");
+        let sock = socket_path(ws);
+        assert_eq!(sock, socket_path(ws));
+        assert_ne!(sock, socket_path(Path::new("/work/other")));
+        assert!(sock.to_string_lossy().contains(".cache/croft/sessions"));
+        assert_eq!(sock.extension().and_then(|e| e.to_str()), Some("sock"));
+
+        let collab = collab_socket_path(ws);
+        assert_eq!(collab, collab_socket_path(ws), "keying must be stable");
+        assert!(
+            collab
+                .to_string_lossy()
+                .ends_with(&format!("{}.collab.sock", socket_name(ws)))
+        );
+        assert_ne!(collab, mux_socket_path(ws));
+        assert_ne!(collab, sock);
+
+        let pair = pair_record_path(ws);
+        assert!(pair.to_string_lossy().ends_with(".pair.json"));
+        assert_eq!(pair.parent(), collab.parent());
+
         let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
         assert!(is_session_socket(&name(mux_socket_path(ws))));
-        assert!(is_session_socket(&name(socket_path(ws))));
-        assert!(!is_session_socket(&name(collab_socket_path(ws))));
+        let w1 = window_mux_socket_path(ws).unwrap();
+        let w2 = window_mux_socket_path(ws).unwrap();
+        assert_ne!(w1, w2, "each window launch gets a distinct session socket");
+        assert!(is_session_socket(&name(w1)));
+        assert!(is_session_socket(&name(w2)));
+        assert!(is_session_socket(&name(sock)));
+        assert!(!is_session_socket(&name(collab)));
         assert!(!is_session_socket(&name(hook_socket_path(ws))));
         assert!(!is_session_socket(&name(crate::pane_host::socket_for(
             &crate::pane_host::new_pane_id()
         ))));
+    }
+
+    /// `bind_socket_0600` creates missing parent folders as 0700 (#1368),
+    /// leaves existing folder permissions intact, enforces 0600 on the socket,
+    /// and replaces dead stale socket files.
+    #[test]
+    fn bind_socket_creates_folder_replaces_stale_and_enforces_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join(".cache/croft/sessions");
+        let sock = sessions.join("w.hook.sock");
+        let listener = bind_socket_0600(&sock).expect("the folder is made, then bound");
+        std::os::unix::net::UnixStream::connect(&sock).expect("the listener answers");
+        let dir_mode = std::fs::metadata(&sessions).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "new sessions dir mode {dir_mode:o}");
+        let sock_mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600, "socket must be 0600, got {sock_mode:o}");
+
+        // Dropping the listener leaves a dead stale socket file; re-binding replaces it.
+        drop(listener);
+        assert!(sock.exists(), "a dropped listener leaves its file behind");
+        let _rebound = bind_socket_0600(&sock).expect("a dead socket file must be replaced");
+        std::os::unix::net::UnixStream::connect(&sock).expect("the new listener answers");
+
+        // Negative (#1368): an existing folder's permissions are left untouched.
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let _l = bind_socket_0600(&existing.join("w.sock")).unwrap();
+        let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "existing dir mode {mode:o}");
     }
 
     /// Two attach-or-create racers for the SAME target must never both
@@ -563,57 +670,6 @@ mod tests {
         let _c = std::os::unix::net::UnixStream::connect(&sock)
             .expect("the surviving pathname must reach the winning listener");
         drop(l);
-    }
-
-    /// #1368: on a machine where croft never made its sessions folder, the
-    /// first bind makes it, owner-only, instead of failing on the lock.
-    #[test]
-    fn a_socket_in_a_folder_that_does_not_exist_yet_binds() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join(".cache/croft/sessions");
-        let sock = sessions.join("w.hook.sock");
-        let _l = bind_socket_0600(&sock).expect("the folder is made, then bound");
-        std::os::unix::net::UnixStream::connect(&sock).expect("the listener answers");
-        let mode = std::fs::metadata(&sessions).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700, "{mode:o}");
-    }
-
-    /// #1368, negative: a sessions folder that already exists is used as
-    /// it is; making it is not a reason to change its mode.
-    #[test]
-    fn an_existing_socket_folder_is_left_as_it_is() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let sessions = dir.path().join("sessions");
-        std::fs::create_dir(&sessions).unwrap();
-        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let _l = bind_socket_0600(&sessions.join("w.sock")).unwrap();
-        let mode = std::fs::metadata(&sessions).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o750, "{mode:o}");
-    }
-
-    /// A stale socket file (its owner crashed; nobody accepts) must not block
-    /// the next creator: the binder proves it dead and replaces it.
-    #[test]
-    fn a_dead_stale_socket_file_is_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("stale.sock");
-        drop(bind_socket_0600(&sock).expect("first bind"));
-        assert!(sock.exists(), "a dropped listener leaves its file behind");
-        let _l = bind_socket_0600(&sock).expect("a dead socket file must be replaced");
-        std::os::unix::net::UnixStream::connect(&sock).expect("the new listener answers");
-    }
-
-    /// Every croft socket is owner-only from its first observable instant.
-    #[test]
-    fn a_bound_socket_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("a.sock");
-        let _l = bind_socket_0600(&sock).expect("bind");
-        let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "socket must be 0600, got {mode:o}");
     }
 
     /// Binding must not go through process-global state: the parallel test
@@ -666,11 +722,10 @@ mod tests {
         );
     }
 
-    /// The single-host lock is exclusive: a second acquirer is refused while
-    /// the first holds it, and the lock frees when the holder drops (the OS
-    /// releases it, which is how a crashed host hands off).
+    /// The pair-host lock is exclusive, releases on drop, and distinguishes
+    /// unopenable paths as `Io` rather than `Busy` contention (#337).
     #[test]
-    fn pair_host_lock_is_exclusive_and_frees_on_drop() {
+    fn pair_host_lock_exclusivity_release_and_io_errors() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.pair-host.lock");
         let first = try_acquire_pair_host_lock(&path).expect("first acquires");
@@ -686,16 +741,9 @@ mod tests {
             try_acquire_pair_host_lock(&path).is_ok(),
             "the lock frees when the holder drops"
         );
-    }
 
-    /// A lock file croft cannot open is not another window holding it: the
-    /// two failures were folded into one `None` and the caller reported a
-    /// missing config directory as contention (#337).
-    #[test]
-    fn an_unopenable_lock_file_is_an_io_error_not_busy() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("no-such-dir").join("x.pair-host.lock");
-        match try_acquire_pair_host_lock(&path) {
+        let missing = dir.path().join("no-such-dir").join("x.pair-host.lock");
+        match try_acquire_pair_host_lock(&missing) {
             Err(PairHostLockError::Io(e)) => {
                 assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
             }
@@ -703,14 +751,16 @@ mod tests {
         }
     }
 
-    /// The navigator activation record: written by `croft pair`, read by a
-    /// running croft; keyed like the other workspace sidecars; roundtrips.
+    /// Pair records emit distinct bytes/nonces on identical rewrites, roundtrip
+    /// both claude and local-provider configs, and read legacy records lacking
+    /// provider fields as claude.
     #[test]
-    fn pair_record_roundtrips_and_shares_the_workspace_keying() {
+    fn pair_record_persistence_nonces_and_legacy_compat() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("x.pair.json");
         assert_eq!(read_pair_record(&path), None);
-        let record = PairRecord {
+
+        let claude = PairRecord {
             model: Some("claude-haiku-4-5-20251001".into()),
             name: "navigator".into(),
             enabled: true,
@@ -720,24 +770,21 @@ mod tests {
             context: None,
             tuning: Default::default(),
         };
-        write_pair_record(&path, &record).unwrap();
-        assert_eq!(read_pair_record(&path), Some(record));
-
-        let keyed = pair_record_path(Path::new("/work/repo"));
-        assert!(keyed.to_string_lossy().ends_with(".pair.json"));
-        assert_eq!(
-            keyed.parent(),
-            collab_socket_path(Path::new("/work/repo")).parent()
+        write_pair_record(&path, &claude).unwrap();
+        let a = std::fs::read(&path).unwrap();
+        write_pair_record(&path, &claude).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_ne!(a, b, "identical records must still write distinct bytes");
+        let va: serde_json::Value = serde_json::from_slice(&a).unwrap();
+        let vb: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(va["write_nonce"].is_u64(), "nonce is part of the record");
+        assert_ne!(
+            va["write_nonce"], vb["write_nonce"],
+            "nonce differs even when the clock stands still"
         );
-    }
+        assert_eq!(read_pair_record(&path).as_ref(), Some(&claude));
 
-    /// A record activated for a local provider keeps the provider and its
-    /// endpoint across the write/read cycle.
-    #[test]
-    fn pair_record_roundtrips_local_provider() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.pair.json");
-        let record = PairRecord {
+        let local = PairRecord {
             model: Some("qwen3-coder:30b".into()),
             name: "navigator".into(),
             enabled: true,
@@ -747,91 +794,45 @@ mod tests {
             context: None,
             tuning: Default::default(),
         };
-        write_pair_record(&path, &record).unwrap();
-        assert_eq!(read_pair_record(&path), Some(record));
-    }
+        write_pair_record(&path, &local).unwrap();
+        assert_eq!(read_pair_record(&path), Some(local));
 
-    /// A 0.1.635 record (no provider fields) still reads: absent fields mean
-    /// the claude provider, exactly what those records were written for.
-    #[test]
-    fn legacy_record_without_provider_is_claude() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.pair.json");
+        // Legacy 0.1.635 record without provider fields defaults to claude.
         std::fs::write(
             &path,
             r#"{"model":null,"name":"claude","enabled":true,"task":null}"#,
         )
         .unwrap();
-        let record = read_pair_record(&path).expect("legacy record reads");
-        assert_eq!(record.provider, None);
-        assert_eq!(record.base_url, None);
+        let legacy = read_pair_record(&path).expect("legacy record reads");
+        assert_eq!(legacy.provider, None);
+        assert_eq!(legacy.base_url, None);
     }
 
+    /// Session sidecar metadata roundtrips next to the socket and preserves
+    /// `created_unix` across reattaches while seeding fresh sockets with now.
     #[test]
-    fn socket_path_is_stable_per_workspace_and_differs_across_paths() {
-        let a1 = socket_path(Path::new("/work/repo"));
-        let a2 = socket_path(Path::new("/work/repo"));
-        let b = socket_path(Path::new("/work/other"));
-        assert_eq!(a1, a2);
-        assert_ne!(a1, b);
-        assert!(a1.to_string_lossy().contains(".cache/croft/sessions"));
-        assert_eq!(a1.extension().and_then(|e| e.to_str()), Some("sock"));
-    }
-
-    #[test]
-    fn collab_socket_shares_keying_but_not_name_with_the_mux_socket() {
-        let ws = Path::new("/work/repo");
-        let collab = collab_socket_path(ws);
-        assert_eq!(collab, collab_socket_path(ws), "keying must be stable");
-        assert!(
-            collab
-                .to_string_lossy()
-                .ends_with(&format!("{}.collab.sock", socket_name(ws)))
-        );
-        assert_ne!(collab, mux_socket_path(ws));
-        assert_ne!(collab, socket_path(ws));
-    }
-
-    #[test]
-    fn meta_round_trips_next_to_socket() {
-        let dir = std::env::temp_dir().join(format!("croft-session-meta-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("deadbeef.sock");
+    fn session_meta_roundtrip_and_preserved_created_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("deadbeef.sock");
         let meta = SessionMeta {
             workspace: PathBuf::from("/work/repo"),
             created_unix: 1_700_000_000,
         };
         write_meta(&socket, &meta).unwrap();
         assert_eq!(read_meta(&socket), Some(meta));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn reattach_preserves_original_created_unix() {
-        let dir =
-            std::env::temp_dir().join(format!("croft-session-reattach-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("cafef00d.sock");
-        // First attach records creation time.
-        write_meta(
-            &socket,
-            &SessionMeta {
-                workspace: PathBuf::from("/work/repo"),
-                created_unix: 1_700_000_000,
-            },
-        )
-        .unwrap();
-        // Reattach resolves creation time from the existing sidecar, not "now".
-        let created = read_meta(&socket)
-            .map(|m| m.created_unix)
-            .unwrap_or_else(now_unix);
-        assert_eq!(created, 1_700_000_000);
-        // A fresh workspace with no sidecar falls back to now.
-        let fresh = dir.join("00000000.sock");
-        let created_fresh = read_meta(&fresh)
-            .map(|m| m.created_unix)
-            .unwrap_or_else(now_unix);
-        assert!(created_fresh >= 1_700_000_000);
-        let _ = std::fs::remove_dir_all(&dir);
+        write_meta_preserving_created(&socket, Path::new("/work/repo")).unwrap();
+        assert_eq!(
+            read_meta(&socket).map(|m| m.created_unix),
+            Some(1_700_000_000),
+            "reattach preserves original creation timestamp"
+        );
+
+        let fresh = dir.path().join("00000000.sock");
+        write_meta_preserving_created(&fresh, Path::new("/work/repo")).unwrap();
+        assert!(
+            read_meta(&fresh).unwrap().created_unix >= 1_700_000_000,
+            "fresh socket falls back to current unix time"
+        );
     }
 }
