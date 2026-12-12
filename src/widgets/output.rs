@@ -671,14 +671,7 @@ mod tests {
     use crate::theme::Theme;
 
     fn render(p: &mut OutputPanel, w: u16, h: u16) -> String {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: w,
-            height: h,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
+        let buf = render_buf(p, w, h);
         let mut out = String::new();
         for y in 0..h {
             for x in 0..w {
@@ -687,159 +680,6 @@ mod tests {
             out.push('\n');
         }
         out
-    }
-
-    /// #45: with more channels than the panel body is tall, the overflow
-    /// rows were neither drawn nor registered as hit targets — unreachable
-    /// by any gesture, with nothing indicating truncation. The wheel over
-    /// the open dropdown must scroll the LIST (not the log) and give every
-    /// channel a clickable rect.
-    #[test]
-    fn dropdown_overflow_channels_are_reachable_by_scrolling() {
-        let mut p = OutputPanel::new();
-        p.channels = (0..12).map(|i| format!("chan-{i:02}")).collect();
-        p.dropdown_open = true;
-        // 7 rows total: 1 toolbar + 6 body — inside the box's border, four
-        // of twelve channels fit.
-        let _ = render(&mut p, 40, 7);
-        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
-        assert!(
-            !visible.contains(&11),
-            "staging: the last channel starts off-screen; got {visible:?}"
-        );
-        p.scroll_down(8);
-        let _ = render(&mut p, 40, 7);
-        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
-        assert!(
-            visible.contains(&11),
-            "scrolling must bring the last channel into reach; got {visible:?}"
-        );
-        let &(r, _) = p.dropdown_items.iter().find(|&&(_, i)| i == 11).unwrap();
-        assert!(p.click(r.x, r.y), "the row consumes the click");
-        assert_eq!(
-            p.selected, 11,
-            "the click lands on the scrolled row's channel"
-        );
-        // Selecting closed the dropdown; the log wheel works again.
-        assert!(!p.dropdown_open);
-    }
-
-    /// Opening the dropdown starts the window AT the current selection, so
-    /// the active channel is immediately visible however deep it sits.
-    #[test]
-    fn dropdown_opens_with_the_selection_in_view() {
-        let mut p = OutputPanel::new();
-        p.channels = (0..12).map(|i| format!("chan-{i:02}")).collect();
-        p.selected = 10;
-        let _ = render(&mut p, 40, 7);
-        // Toggle open through the real gesture: a click on the picker.
-        let r = p.dropdown_rect;
-        assert!(p.click(r.x, r.y), "the picker consumes the click");
-        assert!(p.dropdown_open);
-        let _ = render(&mut p, 40, 7);
-        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
-        assert!(
-            visible.contains(&10),
-            "the selected channel must be in the opening window; got {visible:?}"
-        );
-    }
-
-    #[test]
-    fn croft_loch_lifts_the_channel_dropdown_onto_its_raised_surface() {
-        let loch = crate::theme::Theme::from_id("loch");
-        let mut p = OutputPanel::new();
-        p.channels = vec!["Git".into(), "ruff".into()];
-        p.dropdown_open = true;
-        let area = Rect::new(0, 0, 40, 10);
-        let mut buf = Buffer::empty(area);
-        p.draw(
-            &ViewCx {
-                theme: loch,
-                ..ViewCx::default()
-            },
-            area,
-            &mut buf,
-        );
-        // The second name: the first is the selected channel's row.
-        let row = p.dropdown_items[1].0;
-        assert_eq!(buf[(row.x, row.y)].bg, loch.surfaces().unwrap().raised());
-    }
-
-    /// #846: the list was sized one row per channel and the box's border was
-    /// painted on its outer rows, so the first and last names replaced the
-    /// border; and the fill set only a background, keeping each cell's
-    /// symbol, so the log under the popup showed through its gaps
-    /// (`│i│ruffracebac│:`). The border now has rows of its own around the
-    /// names, the box is blanked first, and each name's click target is the
-    /// row it is drawn on.
-    #[test]
-    fn the_channel_dropdown_draws_its_names_inside_a_blank_bordered_box() {
-        let mut p = OutputPanel::new();
-        // The boxed dropdown, which Croft Loch draws as a card instead.
-        p.channels = vec!["Git".into(), "ruff".into(), "Test Runner".into()];
-        p.selected = 2;
-        p.lines = (0..8)
-            .map(|_| OutputLine {
-                ts: 0.0,
-                level: OutputLevel::Info,
-                text: "Traceback (most recent call last): raise ValueError".repeat(2),
-            })
-            .collect();
-        p.dropdown_open = true;
-        let area = Rect::new(0, 0, 40, 10);
-        let mut buf = Buffer::empty(area);
-        p.draw(
-            &ViewCx {
-                theme: Theme::BLACK,
-                ..ViewCx::default()
-            },
-            area,
-            &mut buf,
-        );
-        // The box: the widest name plus a space either side, plus the
-        // border, from the column after the body's edge, under the toolbar.
-        let (left, right, top, bottom) = (1, 15, 1, 5);
-        assert_eq!(
-            cells(&buf, top, left..=right),
-            format!("╭{}╮", "─".repeat(13))
-        );
-        assert_eq!(
-            cells(&buf, bottom, left..=right),
-            format!("╰{}╯", "─".repeat(13))
-        );
-        for (i, name) in ["Git", "ruff", "Test Runner"].iter().enumerate() {
-            let y = top + 1 + i as u16;
-            assert_eq!(
-                cells(&buf, y, left..=right),
-                format!("│ {name:<12}│"),
-                "row {y}: the name inside the border, no log text around it"
-            );
-        }
-        let rows: Vec<(Rect, usize)> = p.dropdown_items.clone();
-        assert_eq!(
-            rows,
-            (0..3)
-                .map(|i| (Rect::new(2, 2 + i as u16, 13, 1), i))
-                .collect::<Vec<_>>(),
-            "each click target is the row its name is drawn on"
-        );
-
-        // A click on the border selects nothing; one on a name selects it.
-        assert!(p.click(5, top));
-        assert_eq!(p.selected, 2);
-        assert!(!p.dropdown_open);
-        p.dropdown_open = true;
-        let mut buf = Buffer::empty(area);
-        p.draw(
-            &ViewCx {
-                theme: Theme::BLACK,
-                ..ViewCx::default()
-            },
-            area,
-            &mut buf,
-        );
-        assert!(p.click(5, top + 1));
-        assert_eq!(p.selected, 0, "the first name's row selects Git");
     }
 
     /// Renders `p` into a fresh `w`x`h` buffer and returns the buffer.
@@ -862,42 +702,105 @@ mod tests {
         xs.map(|x| buf[(x, y)].symbol()).collect()
     }
 
-    /// #846 negative: a body too short for both border rows and a name
-    /// (two rows under the toolbar) keeps the bare list: no border glyph is
-    /// drawn over a name, and each name is still the click target of its row.
+    /// #45: clicking the channel picker opens the dropdown with the active
+    /// selection in view, and scrolling an overflowing list brings every
+    /// channel into clickable reach.
     #[test]
-    fn a_body_too_short_for_the_border_keeps_the_bare_list() {
+    fn dropdown_toggle_opens_at_selection_and_scrolls_overflow_channels() {
         let mut p = OutputPanel::new();
-        p.channels = vec!["Git".into(), "ruff".into(), "Test Runner".into()];
+        p.channels = (0..12).map(|i| format!("chan-{i:02}")).collect();
+        p.selected = 10;
+        let _ = render(&mut p, 40, 7);
+        assert!(!p.dropdown_open());
+        let r = p.dropdown_rect;
+        assert!(r.width > 0);
+        assert!(p.click(r.x, r.y), "the picker consumes the click");
+        assert!(p.dropdown_open());
+        let _ = render(&mut p, 40, 7);
+        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
+        assert!(
+            visible.contains(&10),
+            "the selected channel must be in the opening window; got {visible:?}"
+        );
+
+        // From channel 0, chan-11 starts off-screen; scrolling down brings it into reach.
+        p.select(0);
         p.dropdown_open = true;
-        let buf = render_buf(&mut p, 40, 3);
-        for y in 1..3 {
-            let row = cells(&buf, y, 0..=39);
-            assert!(
-                !row.contains(['╭', '╮', '╰', '╯', '│', '─']),
-                "row {y} carries no border: {row:?}"
-            );
-        }
-        assert!(cells(&buf, 1, 1..=15).contains("Git"));
-        assert!(cells(&buf, 2, 1..=15).contains("ruff"));
-        let targets: Vec<(u16, usize)> = p.dropdown_items.iter().map(|&(r, i)| (r.y, i)).collect();
-        assert_eq!(targets, vec![(1, 0), (2, 1)], "two rows, two names");
-        assert!(p.click(3, 2));
-        assert_eq!(p.selected, 1, "the second row selects ruff");
+        p.dropdown_scroll = 0;
+        let _ = render(&mut p, 40, 7);
+        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
+        assert!(
+            !visible.contains(&11),
+            "staging: the last channel starts off-screen; got {visible:?}"
+        );
+        p.scroll_down(8);
+        let _ = render(&mut p, 40, 7);
+        let visible: Vec<usize> = p.dropdown_items.iter().map(|&(_, i)| i).collect();
+        assert!(
+            visible.contains(&11),
+            "scrolling must bring the last channel into reach; got {visible:?}"
+        );
+        let &(row, _) = p.dropdown_items.iter().find(|&&(_, i)| i == 11).unwrap();
+        assert!(p.click(row.x, row.y), "the row consumes the click");
+        assert_eq!(p.selected, 11, "the click lands on the scrolled row");
+        assert!(!p.dropdown_open);
     }
 
-    /// #846 negative: with more channels than fit, the scrollbar sits inside
-    /// the border, on its own column: the border's corners and sides stay
-    /// whole and no name is overpainted by the track.
+    /// #846: the channel dropdown blanks and frames its rows (keeping
+    /// overflow scrollbars and long names inside the border), maps clicks
+    /// accurately, and lifts onto Croft Loch's raised surface.
     #[test]
-    fn an_overflowing_list_keeps_the_border_and_its_scrollbar_inside() {
+    fn dropdown_bordered_box_overflow_clipping_and_loch_surface() {
         let mut p = OutputPanel::new();
-        // The boxed dropdown, which Croft Loch draws as a card instead.
-        p.channels = (0..12).map(|i| format!("chan-{i:02}")).collect();
+        p.channels = vec!["Git".into(), "ruff".into(), "Test Runner".into()];
+        p.selected = 2;
+        p.lines = (0..8)
+            .map(|_| OutputLine {
+                ts: 0.0,
+                level: OutputLevel::Info,
+                text: "Traceback (most recent call last): raise ValueError".repeat(2),
+            })
+            .collect();
         p.dropdown_open = true;
-        // 1 toolbar + 6 body rows: the border takes two, four names fit.
-        let buf = render_buf_in(&mut p, Theme::BLACK, 40, 7);
-        // "chan-00" + a space either side + the scrollbar column + border.
+        let buf = render_buf_in(&mut p, Theme::BLACK, 40, 10);
+        let (left, right, top, bottom) = (1, 15, 1, 5);
+        assert_eq!(
+            cells(&buf, top, left..=right),
+            format!("╭{}╮", "─".repeat(13))
+        );
+        assert_eq!(
+            cells(&buf, bottom, left..=right),
+            format!("╰{}╯", "─".repeat(13))
+        );
+        for (i, name) in ["Git", "ruff", "Test Runner"].iter().enumerate() {
+            let y = top + 1 + i as u16;
+            assert_eq!(
+                cells(&buf, y, left..=right),
+                format!("│ {name:<12}│"),
+                "row {y}: the name inside the border, no log text around it"
+            );
+        }
+        assert_eq!(
+            p.dropdown_items,
+            (0..3)
+                .map(|i| (Rect::new(2, 2 + i as u16, 13, 1), i))
+                .collect::<Vec<_>>(),
+            "each click target is the row its name is drawn on"
+        );
+        // Clicking the border closes without selecting; clicking a name selects it.
+        assert!(p.click(5, top));
+        assert_eq!(p.selected, 2);
+        assert!(!p.dropdown_open);
+        p.dropdown_open = true;
+        let _ = render_buf_in(&mut p, Theme::BLACK, 40, 10);
+        assert!(p.click(5, top + 1));
+        assert_eq!(p.selected, 0, "the first name's row selects Git");
+
+        // Overflowing list keeps the border whole with the scrollbar column inside.
+        let mut overflow = OutputPanel::new();
+        overflow.channels = (0..12).map(|i| format!("chan-{i:02}")).collect();
+        overflow.dropdown_open = true;
+        let buf = render_buf_in(&mut overflow, Theme::BLACK, 40, 7);
         let (left, right) = (1u16, 12u16);
         assert_eq!(
             cells(&buf, 1, left..=right),
@@ -912,21 +815,66 @@ mod tests {
             assert_eq!(cells(&buf, y, left..=left + 8), format!("│ {name}"));
             assert_eq!(cells(&buf, y, right..=right), "│", "right side, row {y}");
         }
-        assert_eq!(p.dropdown_items.len(), 4);
-        for &(r, _) in &p.dropdown_items {
-            assert!(
-                r.x > left && r.x + r.width < right,
-                "{r:?} inside the border"
-            );
+        assert_eq!(overflow.dropdown_items.len(), 4);
+        for &(r, _) in &overflow.dropdown_items {
+            assert!(r.x > left && r.x + r.width < right, "{r:?} inside border");
         }
+
+        // Long channel names clip inside the right border.
+        let mut wide = OutputPanel::new();
+        wide.channels = vec!["Git".into(), "a-very-long-channel-name-for-the-box".into()];
+        wide.dropdown_open = true;
+        let buf = render_buf_in(&mut wide, Theme::BLACK, 20, 8);
+        let right = 19u16;
+        assert_eq!(cells(&buf, 1, right..=right), "╮");
+        assert_eq!(cells(&buf, 2, right..=right), "│");
+        assert_eq!(cells(&buf, 3, right..=right), "│");
+        assert_eq!(cells(&buf, 4, right..=right), "╯");
+        let long_row = cells(&buf, 3, 1..=right);
+        assert!(long_row.starts_with("│ a-very-long"), "{long_row:?}");
+        assert!(
+            long_row.ends_with(" │"),
+            "space before border: {long_row:?}"
+        );
+
+        // Croft Loch lifts the dropdown onto its raised surface.
+        let loch = Theme::from_id("loch");
+        let mut card = OutputPanel::new();
+        card.channels = vec!["Git".into(), "ruff".into()];
+        card.dropdown_open = true;
+        let buf = render_buf_in(&mut card, loch, 40, 10);
+        let row = card.dropdown_items[1].0;
+        assert_eq!(buf[(row.x, row.y)].bg, loch.surfaces().unwrap().raised());
     }
 
-    /// #846 review: a body too narrow for a name inside the border (a space,
-    /// one character and a space between its sides) drops the border rather
-    /// than drawing a box with nothing in it: each row shows the start of
-    /// its name, and its click target is that row.
+    /// #846: a body too short or too narrow for a border drops to a bare
+    /// list, and one with no room for even a single character draws nothing.
     #[test]
-    fn a_dropdown_too_narrow_for_its_border_shows_its_names_without_it() {
+    fn dropdown_drops_border_or_hides_when_body_is_too_small() {
+        // Too short for both border rows and a name (2 body rows).
+        let mut short = OutputPanel::new();
+        short.channels = vec!["Git".into(), "ruff".into(), "Test Runner".into()];
+        short.dropdown_open = true;
+        let buf = render_buf(&mut short, 40, 3);
+        for y in 1..3 {
+            let row = cells(&buf, y, 0..=39);
+            assert!(
+                !row.contains(['╭', '╮', '╰', '╯', '│', '─']),
+                "row {y} carries no border: {row:?}"
+            );
+        }
+        assert!(cells(&buf, 1, 1..=15).contains("Git"));
+        assert!(cells(&buf, 2, 1..=15).contains("ruff"));
+        let targets: Vec<(u16, usize)> = short
+            .dropdown_items
+            .iter()
+            .map(|&(r, i)| (r.y, i))
+            .collect();
+        assert_eq!(targets, [(1, 0), (2, 1)], "two rows, two names");
+        assert!(short.click(3, 2));
+        assert_eq!(short.selected, 1, "the second row selects ruff");
+
+        // Too narrow for a border (widths 4 and 5): bare list with truncated names.
         for w in [4u16, 5] {
             let mut p = OutputPanel::new();
             p.channels = vec!["Git".into(), "ruff".into(), "Test Runner".into()];
@@ -942,27 +890,22 @@ mod tests {
                 assert_eq!(
                     row.trim(),
                     &name[..usize::from(w) - 3],
-                    "width {w}, row {y}: the start of {name}"
+                    "width {w}, row {y}: start of {name}"
                 );
             }
             let targets: Vec<(u16, usize)> =
                 p.dropdown_items.iter().map(|&(r, i)| (r.y, i)).collect();
-            assert_eq!(targets, vec![(1, 0), (2, 1), (3, 2)], "width {w}");
+            assert_eq!(targets, [(1, 0), (2, 1), (3, 2)], "width {w}");
             assert!(p.dropdown_items.iter().all(|&(r, _)| r.width >= 3));
         }
-    }
 
-    /// #846 review guard: a body with no room for even one character of a
-    /// name draws no dropdown at all, and offers no click target.
-    #[test]
-    fn a_dropdown_with_no_room_for_a_name_is_not_drawn() {
+        // No room for even one character of a name (widths 1..=3): nothing drawn.
         for w in [1u16, 2, 3] {
             let mut p = OutputPanel::new();
             p.channels = vec!["Git".into(), "ruff".into()];
             let closed = render_buf(&mut p, w, 10);
             p.dropdown_open = true;
             let open = render_buf(&mut p, w, 10);
-            // Below the toolbar, whose chevron says the dropdown is open.
             for y in 1..10 {
                 assert_eq!(
                     cells(&open, y, 0..=w - 1),
@@ -974,66 +917,59 @@ mod tests {
         }
     }
 
-    /// #846 negative: a channel name wider than the body is cut inside the
-    /// box, which never grows past the body; the right border stays drawn on
-    /// every row.
+    /// Empty panel hint, bus sync and rendering, minimum-level filtering,
+    /// and toolbar RPC trace toggling.
     #[test]
-    fn a_long_channel_name_is_cut_inside_the_right_border() {
+    fn panel_renders_empty_hint_synced_lines_level_filter_and_rpc_toggle() {
         let mut p = OutputPanel::new();
-        // The boxed dropdown, which Croft Loch draws as a card instead.
-        p.channels = vec!["Git".into(), "a-very-long-channel-name-for-the-box".into()];
-        p.dropdown_open = true;
-        let buf = render_buf_in(&mut p, Theme::BLACK, 20, 8);
-        // The box spans the body's width less the column it starts after.
-        let right = 19u16;
-        assert_eq!(cells(&buf, 1, right..=right), "╮");
-        assert_eq!(cells(&buf, 2, right..=right), "│");
-        assert_eq!(cells(&buf, 3, right..=right), "│");
-        assert_eq!(cells(&buf, 4, right..=right), "╯");
-        let long_row = cells(&buf, 3, 1..=right);
-        assert!(long_row.starts_with("│ a-very-long"), "{long_row:?}");
-        assert!(
-            long_row.ends_with(" │"),
-            "a space before the border: {long_row:?}"
-        );
-    }
+        let empty = render(&mut p, 70, 4);
+        assert!(empty.contains("No output yet"), "empty state: {empty:?}");
 
-    #[test]
-    fn empty_shows_a_hint() {
-        let mut p = OutputPanel::new();
-        let text = render(&mut p, 70, 4);
-        assert!(text.contains("No output yet"), "empty state: {text:?}");
-    }
-
-    #[test]
-    fn sync_picks_up_a_new_channel_and_renders_its_lines() {
-        let ch = "widget-test-render";
+        let ch = "widget-test-panel";
+        crate::output::push(ch, OutputLevel::Debug, "noisy-debug-line");
         crate::output::push(ch, OutputLevel::Error, "kaboom here");
-        let mut p = OutputPanel::new();
         assert!(p.sync(), "sync sees the new generation");
-        // Select our channel by name (other tests may have added channels).
-        let idx = p
-            .channels
-            .iter()
-            .position(|c| c == ch)
-            .expect("channel present");
-        p.select(idx);
+        assert!(p.select_by_name(ch), "channel present");
+
+        // Default Trace shows both Debug and Error along with the level tag.
         let text = render(&mut p, 80, 6);
-        assert!(text.contains("kaboom here"), "renders the line: {text:?}");
-        assert!(text.contains("error"), "renders the level tag: {text:?}");
+        assert!(text.contains("kaboom here"), "renders error: {text:?}");
+        assert!(text.contains("error"), "renders level tag: {text:?}");
+        assert!(text.contains("noisy-debug-line"), "shows debug at Trace");
+
+        // Cycle Trace -> Debug -> Info: Debug is hidden, Error remains.
+        p.cycle_level();
+        p.cycle_level();
+        let filtered = render(&mut p, 80, 6);
+        assert!(
+            !filtered.contains("noisy-debug-line"),
+            "debug filtered: {filtered:?}"
+        );
+        assert!(filtered.contains("kaboom here"), "error kept: {filtered:?}");
+
+        crate::output::set_trace_enabled(false);
+        let _ = render(&mut p, 80, 6);
+        let r = p.rpc_rect;
+        assert!(r.width > 0, "rpc token rendered");
+        assert!(p.click(r.x, r.y));
+        assert!(crate::output::trace_enabled(), "rpc click enables trace");
+        crate::output::set_trace_enabled(false);
     }
 
+    /// #1114: tabs advance to 8-column display stops (including CJK and
+    /// multi-codepoint graphemes) and newlines flatten to spaces.
     #[test]
     fn tabs_advance_to_the_next_tab_stop() {
-        // #1114: `go test` ends a package with FAIL<TAB>pkg<TAB>time.
-        assert_eq!(row_text("FAIL\tpkg\t0.1s"), "FAIL    pkg     0.1s");
-        assert_eq!(row_text("\tindented"), "        indented");
-        assert_eq!(row_text("exactly8\tx"), "exactly8        x");
-        // Stops count display columns: a CJK char is two.
-        assert_eq!(row_text("表\tx"), "表      x");
-        // A cluster of several code points is the one glyph ratatui draws.
-        assert_eq!(row_text("👩‍💻\tx"), "👩‍💻      x");
-        assert_eq!(row_text("one\ntwo"), "one two");
+        for (input, want) in [
+            ("FAIL\tpkg\t0.1s", "FAIL    pkg     0.1s"),
+            ("\tindented", "        indented"),
+            ("exactly8\tx", "exactly8        x"),
+            ("表\tx", "表      x"),
+            ("👩‍💻\tx", "👩‍💻      x"),
+            ("one\ntwo", "one two"),
+        ] {
+            assert_eq!(row_text(input), want, "{input:?}");
+        }
         assert!(matches!(
             row_text("plain"),
             std::borrow::Cow::Borrowed("plain")
@@ -1043,63 +979,11 @@ mod tests {
         crate::output::push(ch, OutputLevel::Error, "FAIL\texample.com/gt/parse\t0.003s");
         let mut p = OutputPanel::new();
         p.sync();
-        let idx = p.channels.iter().position(|c| c == ch).unwrap();
-        p.select(idx);
+        assert!(p.select_by_name(ch));
         let text = render(&mut p, 80, 6);
         assert!(
             text.contains("FAIL    example.com/gt/parse    0.003s"),
             "the columns stay apart: {text:?}"
         );
-    }
-
-    #[test]
-    fn level_filter_hides_lower_levels() {
-        let ch = "widget-test-filter";
-        crate::output::push(ch, OutputLevel::Debug, "noisy-debug-line");
-        crate::output::push(ch, OutputLevel::Error, "the-error-line");
-        let mut p = OutputPanel::new();
-        p.sync();
-        let idx = p.channels.iter().position(|c| c == ch).unwrap();
-        p.select(idx);
-        // Default Trace shows both.
-        assert!(render(&mut p, 80, 6).contains("noisy-debug-line"));
-        // Cycle Trace -> Debug -> Info: now Debug is filtered out, Error stays.
-        p.cycle_level();
-        p.cycle_level();
-        let text = render(&mut p, 80, 6);
-        assert!(
-            !text.contains("noisy-debug-line"),
-            "debug filtered: {text:?}"
-        );
-        assert!(text.contains("the-error-line"), "error kept: {text:?}");
-    }
-
-    #[test]
-    fn clicking_the_dropdown_toggles_it() {
-        let ch = "widget-test-dropdown";
-        crate::output::push(ch, OutputLevel::Info, "x");
-        let mut p = OutputPanel::new();
-        p.sync();
-        render(&mut p, 80, 6);
-        assert!(!p.dropdown_open());
-        let r = p.dropdown_rect;
-        assert!(r.width > 0);
-        assert!(p.click(r.x, r.y), "dropdown click is consumed");
-        assert!(p.dropdown_open(), "dropdown opens");
-    }
-
-    #[test]
-    fn clicking_rpc_toggles_trace() {
-        let ch = "widget-test-rpc";
-        crate::output::push(ch, OutputLevel::Info, "x");
-        crate::output::set_trace_enabled(false);
-        let mut p = OutputPanel::new();
-        p.sync();
-        render(&mut p, 80, 6);
-        let r = p.rpc_rect;
-        assert!(r.width > 0, "rpc token rendered");
-        p.click(r.x, r.y);
-        assert!(crate::output::trace_enabled(), "rpc click enables trace");
-        crate::output::set_trace_enabled(false);
     }
 }

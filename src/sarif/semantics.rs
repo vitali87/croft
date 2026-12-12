@@ -393,58 +393,61 @@ mod tests {
 
     // ── kind / level ────────────────────────────────────────────────────
 
+    /// Verify `result_kind` defaulting and `effective_level` precedence (§3.27.9–10).
     #[test]
-    fn kind_defaults_to_fail() {
-        assert_eq!(result_kind(&result("{}")), Kind::Fail);
-        assert_eq!(result_kind(&result(r#"{"kind":"open"}"#)), Kind::Open);
-        assert_eq!(
-            result_kind(&result(r#"{"kind":"notApplicable"}"#)),
-            Kind::NotApplicable
-        );
+    fn effective_level_and_kind() {
+        for (label, json, want) in [
+            ("default fail", "{}", Kind::Fail),
+            ("open", r#"{"kind":"open"}"#, Kind::Open),
+            (
+                "notApplicable",
+                r#"{"kind":"notApplicable"}"#,
+                Kind::NotApplicable,
+            ),
+        ] {
+            assert_eq!(result_kind(&result(json)), want, "{label}");
+        }
+
+        let err_rule = rule_with_default("error");
+        for (label, json, rule, want) in [
+            (
+                "explicit level wins",
+                r#"{"level":"note"}"#,
+                Some(&err_rule),
+                Level::Note,
+            ),
+            (
+                "missing level takes rule default",
+                "{}",
+                Some(&err_rule),
+                Level::Error,
+            ),
+            (
+                "missing level without rule is warning",
+                "{}",
+                None,
+                Level::Warning,
+            ),
+            (
+                "non-fail kind without level is none",
+                r#"{"kind":"pass"}"#,
+                Some(&err_rule),
+                Level::None,
+            ),
+            (
+                "unrecognised level falls through to default",
+                r#"{"level":"critical"}"#,
+                None,
+                Level::Warning,
+            ),
+        ] {
+            assert_eq!(effective_level(&result(json), rule), want, "{label}");
+        }
     }
 
+    /// Verify `baseline_state` and `suppression_state` classification (§3.27.23–24, §3.35.3).
     #[test]
-    fn explicit_level_wins() {
-        let r = result(r#"{"level":"note"}"#);
-        assert_eq!(
-            effective_level(&r, Some(&rule_with_default("error"))),
-            Level::Note
-        );
-    }
-
-    #[test]
-    fn missing_level_takes_rule_default() {
-        let r = result("{}");
-        assert_eq!(
-            effective_level(&r, Some(&rule_with_default("error"))),
-            Level::Error
-        );
-    }
-
-    #[test]
-    fn missing_level_without_rule_is_warning() {
-        assert_eq!(effective_level(&result("{}"), None), Level::Warning);
-    }
-
-    #[test]
-    fn non_fail_kind_without_level_is_none() {
-        let r = result(r#"{"kind":"pass"}"#);
-        assert_eq!(
-            effective_level(&r, Some(&rule_with_default("error"))),
-            Level::None
-        );
-    }
-
-    #[test]
-    fn unrecognised_level_string_falls_through_to_default() {
-        let r = result(r#"{"level":"critical"}"#);
-        assert_eq!(effective_level(&r, None), Level::Warning);
-    }
-
-    // ── baseline / suppression ──────────────────────────────────────────
-
-    #[test]
-    fn baseline_states() {
+    fn baseline_and_suppression_states() {
         assert_eq!(baseline_state(&result("{}")), BaselineState::Unspecified);
         for (s, want) in [
             ("new", BaselineState::New),
@@ -455,51 +458,38 @@ mod tests {
             let r = result(&format!(r#"{{"baselineState":"{s}"}}"#));
             assert_eq!(baseline_state(&r), want, "{s}");
         }
-    }
 
-    #[test]
-    fn suppression_absent_is_unknown() {
-        assert_eq!(suppression_state(&result("{}")), SuppressionState::Unknown);
-    }
-
-    #[test]
-    fn suppression_empty_is_not_suppressed() {
-        assert_eq!(
-            suppression_state(&result(r#"{"suppressions":[]}"#)),
-            SuppressionState::NotSuppressed
-        );
-    }
-
-    #[test]
-    fn suppression_without_status_is_accepted() {
-        assert_eq!(
-            suppression_state(&result(r#"{"suppressions":[{"kind":"inSource"}]}"#)),
-            SuppressionState::Suppressed
-        );
-    }
-
-    #[test]
-    fn suppression_under_review_outranks_accepted() {
-        let r = result(
-            r#"{"suppressions":[{"kind":"external","status":"accepted"},{"kind":"external","status":"underReview"}]}"#,
-        );
-        assert_eq!(suppression_state(&r), SuppressionState::UnderReview);
-    }
-
-    #[test]
-    fn suppression_all_rejected_is_not_suppressed() {
-        let r = result(r#"{"suppressions":[{"kind":"external","status":"rejected"}]}"#);
-        assert_eq!(suppression_state(&r), SuppressionState::NotSuppressed);
-    }
-
-    #[test]
-    fn suppression_rejected_plus_accepted_is_suppressed() {
-        // §3.35.3: a rejected suppression is simply not in force; the
-        // accepted one still is.
-        let r = result(
-            r#"{"suppressions":[{"kind":"external","status":"rejected"},{"kind":"inSource"}]}"#,
-        );
-        assert_eq!(suppression_state(&r), SuppressionState::Suppressed);
+        for (label, json, want) in [
+            ("absent is unknown", "{}", SuppressionState::Unknown),
+            (
+                "empty is not suppressed",
+                r#"{"suppressions":[]}"#,
+                SuppressionState::NotSuppressed,
+            ),
+            (
+                "missing status is accepted",
+                r#"{"suppressions":[{"kind":"inSource"}]}"#,
+                SuppressionState::Suppressed,
+            ),
+            (
+                "underReview outranks accepted",
+                r#"{"suppressions":[{"kind":"external","status":"accepted"},{"kind":"external","status":"underReview"}]}"#,
+                SuppressionState::UnderReview,
+            ),
+            (
+                "all rejected is not suppressed",
+                r#"{"suppressions":[{"kind":"external","status":"rejected"}]}"#,
+                SuppressionState::NotSuppressed,
+            ),
+            (
+                // §3.35.3: a rejected suppression is not in force; an accepted one still is.
+                "rejected plus accepted is suppressed",
+                r#"{"suppressions":[{"kind":"external","status":"rejected"},{"kind":"inSource"}]}"#,
+                SuppressionState::Suppressed,
+            ),
+        ] {
+            assert_eq!(suppression_state(&result(json)), want, "{label}");
+        }
     }
 
     // ── rule resolution ─────────────────────────────────────────────────
@@ -509,81 +499,93 @@ mod tests {
         "extensions":[{"name":"ext","guid":"G-1","rules":[{"id":"X9","name":"ext-rule"}]}]
     }}]}"#;
 
+    /// Verify `rule_for`, `rule_component`, and `rule_id` resolution across driver and extensions (§3.27.5–7, §3.52.3–5).
     #[test]
-    fn rule_by_rule_index() {
+    fn rule_resolution() {
         let run = run(RULES);
-        let r = result(r#"{"ruleId":"ignored","ruleIndex":1}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().id, "B2");
-    }
 
-    #[test]
-    fn rule_by_rule_id() {
-        let run = run(RULES);
-        let r = result(r#"{"ruleId":"A1"}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().name.as_deref(), Some("alpha"));
-    }
+        for (label, json, want_id, want_name, want_comp) in [
+            (
+                "ruleIndex beats ruleId",
+                r#"{"ruleId":"ignored","ruleIndex":1}"#,
+                Some("B2"),
+                Some("beta"),
+                "d",
+            ),
+            (
+                "driver ruleId",
+                r#"{"ruleId":"A1"}"#,
+                Some("A1"),
+                Some("alpha"),
+                "d",
+            ),
+            (
+                "hierarchical id falls back to parent",
+                r#"{"ruleId":"A1/sub/leaf"}"#,
+                Some("A1"),
+                Some("alpha"),
+                "d",
+            ),
+            (
+                "extension by index",
+                r#"{"rule":{"index":0,"toolComponent":{"index":0}}}"#,
+                Some("X9"),
+                Some("ext-rule"),
+                "ext",
+            ),
+            (
+                "extension by guid and id",
+                r#"{"rule":{"id":"X9","toolComponent":{"guid":"G-1"}}}"#,
+                Some("X9"),
+                Some("ext-rule"),
+                "ext",
+            ),
+            (
+                "extension by name",
+                r#"{"rule":{"id":"X9","toolComponent":{"name":"ext"}}}"#,
+                Some("X9"),
+                Some("ext-rule"),
+                "ext",
+            ),
+            (
+                "out-of-range index falls back to id",
+                r#"{"ruleId":"A1","ruleIndex":99}"#,
+                Some("A1"),
+                Some("alpha"),
+                "d",
+            ),
+            (
+                "unknown rule is none",
+                r#"{"ruleId":"ZZ"}"#,
+                None,
+                None,
+                "d",
+            ),
+        ] {
+            let r = result(json);
+            let resolved = rule_for(&run, &r);
+            assert_eq!(resolved.map(|d| d.id.as_str()), want_id, "{label}: id");
+            assert_eq!(
+                resolved.and_then(|d| d.name.as_deref()),
+                want_name,
+                "{label}: name"
+            );
+            assert_eq!(
+                rule_component(&run, &r).name,
+                want_comp,
+                "{label}: component"
+            );
+        }
 
-    #[test]
-    fn rule_by_hierarchical_id_falls_back_to_parent() {
-        let run = run(RULES);
-        let r = result(r#"{"ruleId":"A1/sub/leaf"}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().id, "A1");
-    }
-
-    #[test]
-    fn rule_reference_into_extension_by_index() {
-        let run = run(RULES);
-        let r = result(r#"{"rule":{"index":0,"toolComponent":{"index":0}}}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().id, "X9");
-        assert_eq!(rule_component(&run, &r).name, "ext");
-    }
-
-    #[test]
-    fn rule_reference_into_extension_by_guid_and_id() {
-        let run = run(RULES);
-        let r = result(r#"{"rule":{"id":"X9","toolComponent":{"guid":"G-1"}}}"#);
-        assert_eq!(
-            rule_for(&run, &r).unwrap().name.as_deref(),
-            Some("ext-rule")
-        );
-    }
-
-    #[test]
-    fn rule_reference_into_extension_by_name() {
-        let run = run(RULES);
-        let r = result(r#"{"rule":{"id":"X9","toolComponent":{"name":"ext"}}}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().id, "X9");
-    }
-
-    #[test]
-    fn out_of_range_index_falls_back_to_id() {
-        let run = run(RULES);
-        let r = result(r#"{"ruleId":"A1","ruleIndex":99}"#);
-        assert_eq!(rule_for(&run, &r).unwrap().id, "A1");
-    }
-
-    #[test]
-    fn unknown_rule_is_none() {
-        let run = run(RULES);
-        assert!(rule_for(&run, &result(r#"{"ruleId":"ZZ"}"#)).is_none());
-    }
-
-    #[test]
-    fn rule_id_display_prefers_rule_id_then_reference_then_resolved() {
-        let run = run(RULES);
-        assert_eq!(
-            rule_id(&run, &result(r#"{"ruleId":"Q"}"#)).as_deref(),
-            Some("Q")
-        );
-        assert_eq!(
-            rule_id(&run, &result(r#"{"rule":{"id":"R"}}"#)).as_deref(),
-            Some("R")
-        );
-        assert_eq!(
-            rule_id(&run, &result(r#"{"ruleIndex":0}"#)).as_deref(),
-            Some("A1")
-        );
-        assert_eq!(rule_id(&run, &result("{}")), None);
+        // Display id prefers ruleId, then rule.id, then resolved rule id.
+        for (label, json, want) in [
+            ("explicit ruleId", r#"{"ruleId":"Q"}"#, Some("Q")),
+            ("rule reference id", r#"{"rule":{"id":"R"}}"#, Some("R")),
+            ("resolved from ruleIndex", r#"{"ruleIndex":0}"#, Some("A1")),
+            ("none when absent", "{}", None),
+        ] {
+            assert_eq!(rule_id(&run, &result(json)).as_deref(), want, "{label}");
+        }
     }
 
     // ── messages ────────────────────────────────────────────────────────
@@ -592,26 +594,33 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    /// Verify `{n}` placeholder substitution and `{{`/`}}` brace escaping (§3.11.5).
     #[test]
-    fn text_with_arguments() {
-        let m = msg(r#"{"text":"Variable '{0}' shadows '{1}'.","arguments":["x","y"]}"#);
-        assert_eq!(message_text(&m, None, None), "Variable 'x' shadows 'y'.");
+    fn message_substitution() {
+        for (label, json, want) in [
+            (
+                "substitutes positional arguments",
+                r#"{"text":"Variable '{0}' shadows '{1}'.","arguments":["x","y"]}"#,
+                "Variable 'x' shadows 'y'.",
+            ),
+            (
+                "doubled braces are literal",
+                r#"{"text":"use {{0}} not {0}","arguments":["z"]}"#,
+                "use {0} not z",
+            ),
+            (
+                "missing argument leaves placeholder",
+                r#"{"text":"a {0} b {3}","arguments":["x"]}"#,
+                "a x b {3}",
+            ),
+        ] {
+            assert_eq!(message_text(&msg(json), None, None), want, "{label}");
+        }
     }
 
+    /// Verify message id lookup in rule/global tables and markdown fallback (§3.11.7–11).
     #[test]
-    fn doubled_braces_are_literal() {
-        let m = msg(r#"{"text":"use {{0}} not {0}","arguments":["z"]}"#);
-        assert_eq!(message_text(&m, None, None), "use {0} not z");
-    }
-
-    #[test]
-    fn missing_argument_leaves_placeholder() {
-        let m = msg(r#"{"text":"a {0} b {3}","arguments":["x"]}"#);
-        assert_eq!(message_text(&m, None, None), "a x b {3}");
-    }
-
-    #[test]
-    fn id_looks_up_rule_message_strings() {
+    fn message_lookup_and_markdown() {
         let rule: ReportingDescriptor = serde_json::from_str(
             r#"{"id":"R","messageStrings":{"default":{"text":"'{0}' is unused.","markdown":"`{0}` is unused."}}}"#,
         )
@@ -619,88 +628,76 @@ mod tests {
         let m = msg(r#"{"id":"default","arguments":["foo"]}"#);
         assert_eq!(message_text(&m, Some(&rule), None), "'foo' is unused.");
         assert_eq!(message_markdown(&m, Some(&rule), None), "`foo` is unused.");
-    }
 
-    #[test]
-    fn id_falls_back_to_global_message_strings() {
         let comp: ToolComponent = serde_json::from_str(
             r#"{"name":"t","globalMessageStrings":{"g":{"text":"global {0}"}}}"#,
         )
         .unwrap();
-        let rule: ReportingDescriptor = serde_json::from_str(r#"{"id":"R"}"#).unwrap();
-        let m = msg(r#"{"id":"g","arguments":["hit"]}"#);
-        assert_eq!(message_text(&m, Some(&rule), Some(&comp)), "global hit");
-    }
+        let empty_rule: ReportingDescriptor = serde_json::from_str(r#"{"id":"R"}"#).unwrap();
+        let gm = msg(r#"{"id":"g","arguments":["hit"]}"#);
+        assert_eq!(
+            message_text(&gm, Some(&empty_rule), Some(&comp)),
+            "global hit"
+        );
 
-    #[test]
-    fn markdown_falls_back_to_text() {
-        let m = msg(r#"{"text":"plain"}"#);
-        assert_eq!(message_markdown(&m, None, None), "plain");
-        let m = msg(r#"{"text":"plain","markdown":"**rich**"}"#);
-        assert_eq!(message_markdown(&m, None, None), "**rich**");
-        assert_eq!(message_text(&m, None, None), "plain");
-    }
+        let plain = msg(r#"{"text":"plain"}"#);
+        assert_eq!(message_markdown(&plain, None, None), "plain");
+        let rich = msg(r#"{"text":"plain","markdown":"**rich**"}"#);
+        assert_eq!(message_markdown(&rich, None, None), "**rich**");
+        assert_eq!(message_text(&rich, None, None), "plain");
 
-    #[test]
-    fn unresolvable_id_yields_the_id() {
-        let m = msg(r#"{"id":"nowhere"}"#);
-        assert_eq!(message_text(&m, None, None), "nowhere");
+        let missing = msg(r#"{"id":"nowhere"}"#);
+        assert_eq!(message_text(&missing, None, None), "nowhere");
     }
 
     // ── embedded links ──────────────────────────────────────────────────
 
+    /// Verify embedded link parsing and bracket escaping in `segments` (§3.11.6).
     #[test]
-    fn segments_plain_text() {
-        assert_eq!(
-            segments("just text"),
-            vec![Segment::Text("just text".into())]
-        );
-    }
-
-    #[test]
-    fn segments_location_and_uri_links() {
-        assert_eq!(
-            segments("tainted by [this input](1) see [docs](https://x.y/z)."),
-            vec![
-                Segment::Text("tainted by ".into()),
-                Segment::LocationLink {
-                    text: "this input".into(),
-                    id: 1
-                },
-                Segment::Text(" see ".into()),
-                Segment::UriLink {
-                    text: "docs".into(),
-                    uri: "https://x.y/z".into()
-                },
-                Segment::Text(".".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn segments_escaped_brackets_are_literal() {
-        assert_eq!(
-            segments(r"array\[0\](1) is fine"),
-            vec![Segment::Text("array[0](1) is fine".into())]
-        );
-    }
-
-    #[test]
-    fn segments_unclosed_link_is_text() {
-        assert_eq!(
-            segments("broken [link(1) and [x]("),
-            vec![Segment::Text("broken [link(1) and [x](".into())]
-        );
-    }
-
-    #[test]
-    fn segments_escaped_bracket_inside_link_text() {
-        assert_eq!(
-            segments(r"[a\]b](2)"),
-            vec![Segment::LocationLink {
-                text: "a]b".into(),
-                id: 2
-            }]
-        );
+    fn embedded_links() {
+        for (label, input, want) in [
+            (
+                "plain text",
+                "just text",
+                vec![Segment::Text("just text".into())],
+            ),
+            (
+                "location and URI links",
+                "tainted by [this input](1) see [docs](https://x.y/z).",
+                vec![
+                    Segment::Text("tainted by ".into()),
+                    Segment::LocationLink {
+                        text: "this input".into(),
+                        id: 1,
+                    },
+                    Segment::Text(" see ".into()),
+                    Segment::UriLink {
+                        text: "docs".into(),
+                        uri: "https://x.y/z".into(),
+                    },
+                    Segment::Text(".".into()),
+                ],
+            ),
+            (
+                "escaped brackets are literal",
+                r"array\[0\](1) is fine",
+                vec![Segment::Text("array[0](1) is fine".into())],
+            ),
+            (
+                "unclosed links stay text",
+                "broken [link(1) and [x](",
+                vec![Segment::Text("broken [link(1) and [x](".into())],
+            ),
+            (
+                "escaped bracket inside link text",
+                r"[a\]b](2)",
+                vec![Segment::LocationLink {
+                    text: "a]b".into(),
+                    id: 2,
+                }],
+            ),
+        ] {
+            assert_eq!(segments(input), want, "{label}");
+        }
     }
 }

@@ -41,7 +41,7 @@ pub const LAYOUT_CUSTOMIZE_SRC_SVG: &[u8] = include_bytes!("../assets/icons/layo
 /// the PNG path); the activity-bar icon now rasterises the SVG directly.
 pub const RUN_DEBUG_SRC_PNG: &[u8] = include_bytes!("../assets/icons/run_debug_src.png");
 pub const WELCOME_LOGO_PNG: &[u8] = include_bytes!("../assets/logo-tight-removebg-preview.png");
-/// Square (1254x1254) croft logo, used as the source for the macOS launcher
+/// Square (512x512) croft logo, used as the source for the macOS launcher
 /// app-bundle icon (`croft install-launcher` rasterises it into an `.icns`).
 pub const APP_ICON_PNG: &[u8] = include_bytes!("../assets/logo.png");
 /// Hero illustration shown in the Source Control sidebar when the
@@ -843,6 +843,133 @@ thread_local! {
 /// covers any camera photo while capping a crafted header (#1160).
 pub const MAX_DECODE_PIXELS: u64 = 128_000_000;
 
+/// Maximum width or height (in pixels) accepted for untrusted terminal
+/// OSC 1337 inline images.
+pub const MAX_TERMINAL_IMAGE_DIM: u32 = 8192;
+
+/// Maximum total pixel area accepted for untrusted terminal OSC 1337 inline
+/// images (16 megapixels ≈ 64 MiB RGBA8).
+pub const MAX_TERMINAL_IMAGE_PIXELS: u64 = 16_000_000;
+
+/// Maximum decoder buffer allocation allowed for untrusted terminal OSC 1337
+/// inline images.
+pub const MAX_TERMINAL_IMAGE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Fast O(1) header validation for untrusted terminal OSC 1337 inline images
+/// before queuing or decoding: checks magic bytes and declared dimensions
+/// against [`MAX_TERMINAL_IMAGE_DIM`] and [`MAX_TERMINAL_IMAGE_PIXELS`].
+pub fn validate_terminal_inline_image(src: &[u8]) -> Result<(u32, u32), image::ImageError> {
+    let format = image::guess_format(src)?;
+    let (sw, sh) =
+        image::ImageReader::with_format(std::io::Cursor::new(src), format).into_dimensions()?;
+    if sw == 0 || sh == 0 {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(format.into(), "inline image has zero dimension"),
+        ));
+    }
+    if sw > MAX_TERMINAL_IMAGE_DIM || sh > MAX_TERMINAL_IMAGE_DIM {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} exceeds the {MAX_TERMINAL_IMAGE_DIM}px dimension cap for inline images"
+                ),
+            ),
+        ));
+    }
+    if sw as u64 * sh as u64 > MAX_TERMINAL_IMAGE_PIXELS {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} is over the {} megapixels an inline image decodes",
+                    MAX_TERMINAL_IMAGE_PIXELS / 1_000_000
+                ),
+            ),
+        ));
+    }
+    Ok((sw, sh))
+}
+
+fn fit_image_with_limits(
+    src: &[u8],
+    canvas_w_px: u32,
+    canvas_h_px: u32,
+    bg: Rgba<u8>,
+    max_dim: Option<u32>,
+    max_pixels: u64,
+    max_alloc: u64,
+) -> Result<Vec<u8>, image::ImageError> {
+    #[cfg(test)]
+    FIT_IMAGE_BAKES.with(|c| c.set(c.get() + 1));
+    // Sniffed once from the magic bytes; the header read and the decode
+    // each need their own reader over `src`.
+    let format = image::guess_format(src)?;
+    let make_reader = || {
+        let mut r = image::ImageReader::with_format(std::io::Cursor::new(src), format);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = max_dim;
+        limits.max_image_height = max_dim;
+        limits.max_alloc = Some(max_alloc);
+        r.limits(limits);
+        r
+    };
+    let (sw, sh) = make_reader().into_dimensions()?;
+    if sw == 0 || sh == 0 {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(format.into(), "image has zero dimension"),
+        ));
+    }
+    if let Some(cap) = max_dim
+        && (sw > cap || sh > cap)
+    {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!("{sw}x{sh} exceeds the {cap}px dimension cap"),
+            ),
+        ));
+    }
+    // The header is cheap and the decode is not: a few hundred KB can
+    // declare a canvas that decodes to gigabytes (#1160).
+    if sw as u64 * sh as u64 > max_pixels {
+        return Err(image::ImageError::Decoding(
+            image::error::DecodingError::new(
+                format.into(),
+                format!(
+                    "{sw}x{sh} is over the {} megapixels a preview decodes",
+                    max_pixels / 1_000_000
+                ),
+            ),
+        ));
+    }
+    let img = make_reader().decode()?;
+    let scale = f64::min(
+        canvas_w_px as f64 / sw as f64,
+        canvas_h_px as f64 / sh as f64,
+    );
+    let new_w = ((sw as f64 * scale).round() as u32).max(1);
+    let new_h = ((sh as f64 * scale).round() as u32).max(1);
+    // For heavy downscales (> 4x), Triangle is orders of magnitude faster than
+    // Lanczos3 on the render path while remaining sharp at terminal cell sizes.
+    let filter = if scale < 0.25 {
+        image::imageops::FilterType::Triangle
+    } else {
+        image::imageops::FilterType::Lanczos3
+    };
+    // Resize in the source's own pixel format and only then go to RGBA8: a
+    // grayscale or RGB picture never pays for a full-size RGBA copy.
+    let scaled = img.resize_exact(new_w, new_h, filter).to_rgba8();
+    let mut canvas: RgbaImage = ImageBuffer::from_pixel(canvas_w_px, canvas_h_px, bg);
+    let off_x = ((canvas_w_px as i64) - (new_w as i64)) / 2;
+    let off_y = ((canvas_h_px as i64) - (new_h as i64)) / 2;
+    image::imageops::overlay(&mut canvas, &scaled, off_x, off_y);
+    let mut out = Vec::with_capacity(8192);
+    image::DynamicImage::ImageRgba8(canvas)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
+    Ok(out)
+}
+
 /// Same as `fit_image` but accepts any format `image` can decode (PNG,
 /// JPEG, GIF first frame, BMP, WebP). Bakes the result back to a PNG sized
 /// to the supplied canvas with `bg` as the letterbox fill.
@@ -852,46 +979,34 @@ pub fn fit_image_auto(
     canvas_h_px: u32,
     bg: Rgba<u8>,
 ) -> Result<Vec<u8>, image::ImageError> {
-    #[cfg(test)]
-    FIT_IMAGE_BAKES.with(|c| c.set(c.get() + 1));
-    // Sniffed once from the magic bytes; the header read and the decode
-    // each need their own reader over `src`.
-    let format = image::guess_format(src)?;
-    let reader = || image::ImageReader::with_format(std::io::Cursor::new(src), format);
-    let (sw, sh) = reader().into_dimensions()?;
-    // The header is cheap and the decode is not: a few hundred KB can
-    // declare a canvas that decodes to gigabytes (#1160).
-    if sw as u64 * sh as u64 > MAX_DECODE_PIXELS {
-        return Err(image::ImageError::Decoding(
-            image::error::DecodingError::new(
-                format.into(),
-                format!(
-                    "{sw}x{sh} is over the {} megapixels a preview decodes",
-                    MAX_DECODE_PIXELS / 1_000_000
-                ),
-            ),
-        ));
-    }
-    let img = reader().decode()?;
-    let scale = f64::min(
-        canvas_w_px as f64 / sw as f64,
-        canvas_h_px as f64 / sh as f64,
-    );
-    let new_w = ((sw as f64 * scale).round() as u32).max(1);
-    let new_h = ((sh as f64 * scale).round() as u32).max(1);
-    // Resize in the source's own pixel format and only then go to RGBA8: a
-    // grayscale or RGB picture never pays for a full-size RGBA copy.
-    let scaled = img
-        .resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let mut canvas: RgbaImage = ImageBuffer::from_pixel(canvas_w_px, canvas_h_px, bg);
-    let off_x = ((canvas_w_px as i64) - (new_w as i64)) / 2;
-    let off_y = ((canvas_h_px as i64) - (new_h as i64)) / 2;
-    image::imageops::overlay(&mut canvas, &scaled, off_x, off_y);
-    let mut out = Vec::with_capacity(8192);
-    image::DynamicImage::ImageRgba8(canvas)
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)?;
-    Ok(out)
+    fit_image_with_limits(
+        src,
+        canvas_w_px,
+        canvas_h_px,
+        bg,
+        None,
+        MAX_DECODE_PIXELS,
+        MAX_DECODE_PIXELS * 4,
+    )
+}
+
+/// Like [`fit_image_auto`], but enforces the tighter dimension, pixel-area,
+/// and decoder-memory caps for untrusted OSC 1337 terminal inline images.
+pub fn fit_terminal_inline_image(
+    src: &[u8],
+    canvas_w_px: u32,
+    canvas_h_px: u32,
+    bg: Rgba<u8>,
+) -> Result<Vec<u8>, image::ImageError> {
+    fit_image_with_limits(
+        src,
+        canvas_w_px,
+        canvas_h_px,
+        bg,
+        Some(MAX_TERMINAL_IMAGE_DIM),
+        MAX_TERMINAL_IMAGE_PIXELS,
+        MAX_TERMINAL_IMAGE_ALLOC,
+    )
 }
 
 /// Inverse of [`fit_image_auto`]'s placement: the fraction of the SOURCE
@@ -1286,6 +1401,22 @@ pub fn tmux_passthrough_wrap(seq: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Encode an `RgbaImage` as an in-memory PNG for fixture inputs.
+    fn encode_rgba_png(img: RgbaImage) -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    }
+
+    /// Decode a baked PNG back into RGBA8 pixels for assertions.
+    fn decode_png(png: &[u8]) -> RgbaImage {
+        image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8()
+    }
+
     /// A PNG whose header declares `w`x`h` 8-bit grayscale but whose data
     /// holds a single row: a few hundred bytes that a decoder would size its
     /// output buffer from (#1160's bomb, minus the 547 KB of zero rows).
@@ -1315,30 +1446,34 @@ mod tests {
         png
     }
 
+    /// #1160: oversized headers are refused before decoding, normal images bake
+    /// with letterboxing, and terminal inline image caps enforce tighter limits.
     #[test]
-    fn an_image_declaring_more_pixels_than_the_budget_is_refused_before_decoding() {
-        // #1160: 23000x23000 is 529 megapixels; decoding it and expanding to
-        // RGBA8 asked for 2.1 GB and aborted croft.
+    fn fit_image_budget_and_terminal_caps() {
+        let bg = Rgba([0, 0, 0, 255]);
+
+        // #1160: 23000x23000 (529 MP) bomb refused before allocating.
         let bomb = declared_grayscale_png(23_000, 23_000);
         assert!(bomb.len() < 1024, "the bomb is tiny: {} bytes", bomb.len());
-        let err = fit_image_auto(&bomb, 400, 300, Rgba([0, 0, 0, 255]))
+        let err = fit_image_auto(&bomb, 400, 300, bg)
             .expect_err("must not render")
             .to_string();
-        assert!(err.contains("23000x23000"), "{err}");
-        assert!(err.contains("megapixels"), "{err}");
-    }
+        assert!(
+            err.contains("23000x23000") && err.contains("megapixels"),
+            "{err}"
+        );
 
-    #[test]
-    fn an_image_within_the_budget_still_bakes_at_the_canvas_size() {
-        // Negative: an ordinary grayscale picture (not RGBA, so the native
-        // resize path) still fits, letterboxed, with its own grey value.
-        let src = image::GrayImage::from_pixel(200, 100, image::Luma([0x80]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageLuma8(src)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        // Ordinary grayscale picture (native resize path) bakes letterboxed.
+        let gray = image::GrayImage::from_pixel(200, 100, image::Luma([0x80]));
+        let mut gray_png = Vec::new();
+        image::DynamicImage::ImageLuma8(gray)
+            .write_to(
+                &mut std::io::Cursor::new(&mut gray_png),
+                image::ImageFormat::Png,
+            )
             .unwrap();
-        let baked = fit_image_auto(&png, 400, 400, Rgba([0, 0, 0, 255])).unwrap();
-        let img = image::load_from_memory(&baked).unwrap().to_rgba8();
+        let baked = fit_image_auto(&gray_png, 400, 400, bg).unwrap();
+        let img = decode_png(&baked);
         assert_eq!(img.dimensions(), (400, 400));
         assert_eq!(
             img.get_pixel(200, 200).0,
@@ -1346,11 +1481,32 @@ mod tests {
             "the picture"
         );
         assert_eq!(img.get_pixel(200, 10).0, [0, 0, 0, 255], "the letterbox");
-    }
 
-    #[test]
-    fn iterm_app_is_iterm2() {
-        assert!(is_iterm2_term_program(Some("iTerm.app")));
+        // Tighter untrusted terminal inline image caps (dimension and pixel area).
+        for (w, h) in [(65_535, 8192), (65_535, 1953), (8193, 10), (4096, 4096)] {
+            let bomb = declared_grayscale_png(w, h);
+            assert!(
+                validate_terminal_inline_image(&bomb).is_err(),
+                "{w}x{h} must be rejected at header validation"
+            );
+            assert!(
+                fit_terminal_inline_image(&bomb, 400, 300, bg).is_err(),
+                "{w}x{h} must be rejected by fit_terminal_inline_image"
+            );
+        }
+
+        // Control: ordinary 640x400 PNG passes both validation and baking.
+        let normal = encode_rgba_png(RgbaImage::from_pixel(
+            640,
+            400,
+            Rgba([0x20, 0x40, 0x60, 255]),
+        ));
+        assert_eq!(validate_terminal_inline_image(&normal).unwrap(), (640, 400));
+        assert!(
+            !fit_terminal_inline_image(&normal, 320, 200, bg)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// Issue #217: the welcome wordmark's white letters vanished on the
@@ -1359,17 +1515,13 @@ mod tests {
     /// must bake byte-identically to the plain path.
     #[test]
     fn fit_image_with_ink_darkens_only_the_white_glyphs() {
-        // 2x1 source: one white pixel, one orange pixel.
         let mut src = RgbaImage::new(2, 1);
         src.put_pixel(0, 0, Rgba([0xff, 0xff, 0xff, 0xff]));
         src.put_pixel(1, 0, Rgba([0xe9, 0x7c, 0x41, 0xff]));
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(src)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let png = encode_rgba_png(src);
         let bg = Rgba([0xff, 0xff, 0xff, 0xff]);
         let baked = fit_image_with_ink(&png, 2, 1, bg, Some((0x3b, 0x3b, 0x3b))).unwrap();
-        let out = image::load_from_memory(&baked).unwrap().to_rgba8();
+        let out = decode_png(&baked);
         let white_side = out.get_pixel(0, 0);
         let orange_side = out.get_pixel(1, 0);
         assert!(
@@ -1380,11 +1532,249 @@ mod tests {
             orange_side.0[0] > 0xc0 && orange_side.0[2] < 0x80,
             "the orange stroke must pass through untouched, got {orange_side:?}"
         );
-        // No ink: identical to the plain bake.
         assert_eq!(
             fit_image_with_ink(&png, 2, 1, bg, None).unwrap(),
             fit_image(&png, 2, 1, bg).unwrap()
         );
+    }
+
+    /// `compose_icon` fills corners with caller `bg`, clamps vertical bias without
+    /// clipping, preserves portrait aspect ratio, and scales portrait sources to
+    /// match square sibling height.
+    #[test]
+    fn compose_icon_raster_layout_bg_bias_and_portrait_scaling() {
+        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
+
+        // Positive vertical bias lowers the glyph and clamps inside the canvas.
+        let square = encode_rgba_png(ImageBuffer::from_pixel(
+            4,
+            4,
+            Rgba([0xff, 0xff, 0xff, 0xff]),
+        ));
+        let content_span = |png: &[u8]| -> (u32, u32) {
+            let img = decode_png(png);
+            let (mut top, mut bottom) = (None, None);
+            for y in 0..img.height() {
+                if (0..img.width()).any(|x| img.get_pixel(x, y).0 != bg.0) {
+                    top.get_or_insert(y);
+                    bottom = Some(y);
+                }
+            }
+            (top.unwrap(), bottom.unwrap())
+        };
+        let centered = compose_icon(&square, 32, 48, false, IconInk::default(), bg, 0).unwrap();
+        let lowered = compose_icon(&square, 32, 48, false, IconInk::default(), bg, 10_000).unwrap();
+        let (c_top, c_bottom) = content_span(&centered);
+        let (l_top, l_bottom) = content_span(&lowered);
+        assert!(
+            l_top > c_top && l_bottom > c_bottom && l_bottom < 48,
+            "positive bias must shift down inside canvas: centered {c_top}..={c_bottom}, lowered {l_top}..={l_bottom}"
+        );
+        assert_eq!(
+            l_bottom - l_top,
+            c_bottom - c_top,
+            "clamping must preserve glyph height"
+        );
+
+        // Transparent source leaves caller bg at every canvas corner.
+        let blank = encode_rgba_png(ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0])));
+        let blank_baked =
+            decode_png(&compose_icon(&blank, 32, 16, false, IconInk::default(), bg, 0).unwrap());
+        for (x, y) in [(0, 0), (31, 0), (0, 15), (31, 15)] {
+            assert_eq!(blank_baked.get_pixel(x, y).0, bg.0, "corner ({x},{y})");
+        }
+
+        // Portrait PNG preserves aspect (bar-bg on left/right) and fills full cell height.
+        let portrait_wide = decode_png(
+            &compose_icon(NO_REPO_HERO_PNG, 32, 16, false, IconInk::default(), bg, 0).unwrap(),
+        );
+        assert_eq!(portrait_wide.dimensions(), (32, 16));
+        assert_eq!(portrait_wide.get_pixel(0, 0).0, bg.0, "left bar-bg margin");
+        assert_eq!(
+            portrait_wide.get_pixel(31, 0).0,
+            bg.0,
+            "right bar-bg margin"
+        );
+
+        let portrait_sq = decode_png(
+            &compose_icon(NO_REPO_HERO_PNG, 40, 40, false, IconInk::default(), bg, 0).unwrap(),
+        );
+        let opaque_rows = (0..40u32)
+            .filter(|&y| (0..40u32).any(|x| portrait_sq.get_pixel(x, y).0 != bg.0))
+            .count() as u32;
+        let target_max = (40u32.saturating_sub(4) * 9 / 10).max(8);
+        assert!(
+            opaque_rows + 2 >= target_max,
+            "portrait icon painted {opaque_rows} rows, expected >= {} in 40x40 cell",
+            target_max - 2
+        );
+
+        // Run & Debug raster asset composes cleanly through the icon pipeline.
+        let run_debug = decode_png(
+            &compose_icon(RUN_DEBUG_SRC_PNG, 32, 16, false, IconInk::default(), bg, 0).unwrap(),
+        );
+        assert_eq!(run_debug.dimensions(), (32, 16));
+    }
+
+    /// Bundled raster icon sources decode at expected geometry with transparent
+    /// corners so `compose_icon` fills the bar background cleanly.
+    #[test]
+    fn bundled_raster_icon_assets_decode_with_transparent_backgrounds() {
+        let hero = decode_png(NO_REPO_HERO_PNG);
+        assert!(hero.height() > hero.width(), "hero asset must be portrait");
+        assert_eq!(hero.get_pixel(0, 0).0[3], 0x00, "hero corner transparent");
+
+        let debug = decode_png(RUN_DEBUG_SRC_PNG);
+        assert_eq!(debug.dimensions(), (192, 192));
+        assert!(debug.get_pixel(40, 124).0[3] >= 0xc0, "bug body opaque");
+        assert!(debug.get_pixel(48, 32).0[3] >= 0xc0, "play triangle opaque");
+        assert_eq!(debug.get_pixel(0, 0).0[3], 0x00, "debug corner transparent");
+    }
+
+    /// SVG codicon composition handles Inactive/Hovered/Active states, custom
+    /// ink (#1940 sponsor heart), and light-theme contrast (#225).
+    #[test]
+    fn compose_icon_svg_states_and_theme_ink() {
+        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
+        let inactive = compose_icon_svg(
+            EXPLORER_SRC_SVG,
+            40,
+            40,
+            IconState::Inactive,
+            IconInk::default(),
+            bg,
+            0,
+        )
+        .unwrap();
+        let hovered = compose_icon_svg(
+            EXPLORER_SRC_SVG,
+            40,
+            40,
+            IconState::Hovered,
+            IconInk::default(),
+            bg,
+            0,
+        )
+        .unwrap();
+        let active = compose_icon_svg(
+            EXPLORER_SRC_SVG,
+            40,
+            40,
+            IconState::Active,
+            IconInk::default(),
+            bg,
+            0,
+        )
+        .unwrap();
+
+        let (inact_img, hov_img, act_img) = (
+            decode_png(&inactive),
+            decode_png(&hovered),
+            decode_png(&active),
+        );
+        assert_eq!(inact_img.dimensions(), (40, 40));
+        assert_eq!(hov_img.dimensions(), (40, 40));
+        assert_eq!(inact_img.get_pixel(0, 0).0, bg.0, "corner stays bar-bg");
+        assert!(
+            inact_img.pixels().any(|p| p.0 != bg.0),
+            "glyph paints visible pixels"
+        );
+        let pill = [ACTIVE_PILL[0], ACTIVE_PILL[1], ACTIVE_PILL[2], 0xff];
+        assert!(
+            (0..40).any(|y| act_img.get_pixel(0, y).0 == pill),
+            "active icon carries left-edge pill"
+        );
+        assert!(
+            (0..40).all(|y| hov_img.get_pixel(0, y).0 != pill),
+            "hovered icon must not carry the selection pill"
+        );
+        assert_ne!(hovered, inactive, "hover brightens the resting glyph");
+        assert_ne!(hovered, active, "hover stays distinct from active");
+
+        // #1940: sponsor heart SVG rasterises in its own pink ink.
+        let pink = (0xdb, 0x61, 0xa2);
+        let heart_ink = IconInk::new(pink, (0xf7, 0x78, 0xba), (0x4e, 0x9a, 0xff));
+        let heart = decode_png(
+            &compose_icon_svg(
+                SPONSOR_HEART_SRC_SVG,
+                40,
+                40,
+                IconState::Inactive,
+                heart_ink,
+                Rgba([0, 0, 0, 0xff]),
+                0,
+            )
+            .expect("heart SVG must rasterise"),
+        );
+        assert!(
+            heart
+                .pixels()
+                .any(|p| p.0 == [pink.0, pink.1, pink.2, 0xff]),
+            "heart stroke painted in pink"
+        );
+
+        // #225: light-theme ink stays readable and carries the theme's pill.
+        let light = crate::theme::Theme::from_id("light");
+        let (r, g, b) = light.editor_bg_rgb();
+        let bar = Rgba([r, g, b, 0xff]);
+        let light_ink = IconInk::new(
+            light.activity_icon_inactive_rgb(),
+            light.activity_icon_active_rgb(),
+            light.activity_icon_pill_rgb(),
+        );
+        let luma = |p: [u8; 4]| {
+            0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+        };
+        for state in [IconState::Inactive, IconState::Hovered, IconState::Active] {
+            let decoded = decode_png(
+                &compose_icon_svg(EXPLORER_SRC_SVG, 40, 40, state, light_ink, bar, 0).unwrap(),
+            );
+            assert!(
+                decoded
+                    .enumerate_pixels()
+                    .any(|(x, _, p)| x >= 8 && luma(p.0) < 160.0),
+                "{state:?} icon must stay readable on a light bar"
+            );
+            if state == IconState::Active {
+                let (pr, pg, pb) = light.activity_icon_pill_rgb();
+                assert!(
+                    (0..40).any(|y| decoded.get_pixel(0, y).0 == [pr, pg, pb, 0xff]),
+                    "selection bar must carry theme activeBorder"
+                );
+            }
+        }
+    }
+
+    /// Count badge widens only past 99, draws accent pill + white digits, fits a
+    /// full circle on narrow cells, and rejects zero-sized requests.
+    #[test]
+    fn count_badge_sizing_and_rendering() {
+        for (count, want_w) in [(1, 2), (99, 2), (100, 3)] {
+            assert_eq!(count_badge_cells_w(count), want_w, "count={count}");
+        }
+
+        let bg = Rgba([0x20, 0x20, 0x20, 0xff]);
+        let accent = (0x4e, 0x9a, 0xff);
+        let lit = Rgba([accent.0, accent.1, accent.2, 0xff]);
+        assert!(compose_count_badge(1, 0, 18, accent, bg).is_none());
+
+        let std_img = decode_png(&compose_count_badge(3, 9, 18, accent, bg).unwrap());
+        assert_eq!(std_img.dimensions(), (18, 18));
+        assert!(std_img.pixels().any(|q| *q == lit), "accent pill");
+        assert!(
+            std_img
+                .pixels()
+                .any(|q| *q == Rgba([0xff, 0xff, 0xff, 0xff])),
+            "white digit"
+        );
+
+        // 10x24 cell (<1:2): 20x24 badge draws an unclipped centred circle.
+        let narrow = decode_png(&compose_count_badge(3, 10, 24, accent, bg).unwrap());
+        assert_eq!(narrow.dimensions(), (20, 24));
+        assert_eq!(*narrow.get_pixel(0, 12), lit, "left edge reached");
+        assert_eq!(*narrow.get_pixel(19, 12), lit, "right edge reached");
+        assert_eq!(*narrow.get_pixel(10, 0), bg, "top row stays bg");
+        assert_eq!(*narrow.get_pixel(10, 23), bg, "bottom row stays bg");
     }
 
     /// Every fixed Kitty image id owns exactly one placement: two overlays
@@ -1430,69 +1820,171 @@ mod tests {
         }
     }
 
+    /// Environment predicates classify iTerm2/WezTerm (excluding Ghostty), force
+    /// overrides, OSK auto-raise, tmux/screen, and Termux signals.
     #[test]
-    fn count_badge_widens_only_past_two_digits() {
-        assert_eq!(count_badge_cells_w(1), 2);
-        assert_eq!(count_badge_cells_w(99), 2);
-        assert_eq!(count_badge_cells_w(100), 3);
+    fn terminal_env_predicates() {
+        for (val, want) in [
+            (Some("iTerm.app"), true),
+            (Some("WezTerm"), true),
+            (Some("ghostty"), false),
+            (Some("Apple_Terminal"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_iterm2_term_program(val), want, "iterm2({val:?})");
+        }
+
+        for (val, want) in [
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("yes"), true),
+            (Some("on"), true),
+            (Some("0"), false),
+            (None, false),
+        ] {
+            assert_eq!(force_inline_images(val), want, "force({val:?})");
+        }
+
+        for (termux, force, want) in [
+            (true, None, true),
+            (false, Some("1"), true),
+            (false, Some("true"), true),
+            (false, Some("0"), false),
+            (false, None, false),
+        ] {
+            assert_eq!(osk_env(termux, force), want, "osk({termux}, {force:?})");
+        }
+
+        for (term, tmux, want) in [
+            (None, Some("/tmp/tmux-501/default,1234,0"), true),
+            (None, Some(""), false),
+            (Some("screen-256color"), None, true),
+            (Some("xterm-256color"), None, false),
+        ] {
+            assert_eq!(is_tmux_env(term, tmux), want, "tmux({term:?}, {tmux:?})");
+        }
+
+        for (ver, prefix, want) in [
+            (Some("0.118.0"), None, true),
+            (None, Some("/data/data/com.termux/files/usr"), true),
+            (Some(""), None, false),
+            (None, Some("/usr"), false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                is_termux_env(ver, prefix),
+                want,
+                "termux({ver:?}, {prefix:?})"
+            );
+        }
     }
 
+    /// Inline-image protocol resolution handles iTerm2, WezTerm, Ghostty/Kitty
+    /// (including `TERM` over SSH), croft pane gating (#1453), and switch warnings.
     #[test]
-    fn count_badge_renders_pill_and_digits() {
-        let bg = Rgba([0x20, 0x20, 0x20, 0xff]);
-        let accent = (0x4e, 0x9a, 0xff);
-        let png = compose_count_badge(3, 9, 18, accent, bg).expect("badge png");
-        let img = image::load_from_memory(&png).expect("decode").to_rgba8();
-        // 1 digit -> 2 cells wide, 1 cell tall.
-        assert_eq!((img.width(), img.height()), (18, 18));
-        let has = |p: Rgba<u8>| img.pixels().any(|q| *q == p);
-        assert!(
-            has(Rgba([accent.0, accent.1, accent.2, 0xff])),
-            "accent pill"
-        );
-        assert!(has(Rgba([0xff, 0xff, 0xff, 0xff])), "white digit");
+    fn inline_image_protocol_detection_and_switch_warning() {
+        for (label, tp, term, want) in [
+            (
+                "iTerm2",
+                Some("iTerm.app"),
+                None,
+                InlineImageProtocol::ITerm2,
+            ),
+            (
+                "WezTerm",
+                Some("WezTerm"),
+                None,
+                InlineImageProtocol::ITerm2,
+            ),
+            ("Ghostty", Some("ghostty"), None, InlineImageProtocol::Kitty),
+            (
+                "Kitty TERM",
+                None,
+                Some("xterm-kitty"),
+                InlineImageProtocol::Kitty,
+            ),
+            (
+                "Ghostty SSH TERM",
+                None,
+                Some("xterm-ghostty"),
+                InlineImageProtocol::Kitty,
+            ),
+            (
+                "Apple Terminal",
+                Some("Apple_Terminal"),
+                Some("xterm-256color"),
+                InlineImageProtocol::None,
+            ),
+            ("none/Termux", None, None, InlineImageProtocol::None),
+        ] {
+            assert_eq!(inline_image_protocol_for(tp, term), want, "{label}");
+        }
+
+        // #1453: croft panes speak OSC 1337 only when CROFT_INLINE_IMAGES=1.
+        for (tp, term, gate, want) in [
+            (
+                Some("croft"),
+                Some("xterm-256color"),
+                Some("1"),
+                InlineImageProtocol::ITerm2,
+            ),
+            (
+                Some("croft"),
+                Some("xterm-256color"),
+                Some("0"),
+                InlineImageProtocol::None,
+            ),
+            (
+                Some("croft"),
+                Some("xterm-256color"),
+                None,
+                InlineImageProtocol::None,
+            ),
+            (
+                Some("croft"),
+                Some("xterm-256color"),
+                Some(""),
+                InlineImageProtocol::None,
+            ),
+            (
+                Some("ghostty"),
+                Some("xterm-256color"),
+                Some("0"),
+                InlineImageProtocol::Kitty,
+            ),
+            (
+                Some("Apple_Terminal"),
+                None,
+                Some("1"),
+                InlineImageProtocol::None,
+            ),
+        ] {
+            assert_eq!(
+                inline_image_protocol_in(tp, term, gate),
+                want,
+                "in({tp:?}, {term:?}, {gate:?})"
+            );
+        }
+
+        for (proto, termux, want) in [
+            (InlineImageProtocol::None, false, true),
+            (InlineImageProtocol::ITerm2, false, false),
+            (InlineImageProtocol::Kitty, false, false),
+            (InlineImageProtocol::Sixel, false, false),
+            (InlineImageProtocol::None, true, false),
+        ] {
+            assert_eq!(
+                terminal_warrants_switch_warning(proto, termux),
+                want,
+                "warn({proto:?}, termux={termux})"
+            );
+        }
     }
 
+    /// Cached environment detectors match live reads across threads (#2062), and
+    /// `PLAIN_HOST_FRAMES` overrides only the calling thread.
     #[test]
-    fn count_badge_is_a_whole_circle_on_a_cell_narrower_than_one_to_two() {
-        let bg = Rgba([0x20, 0x20, 0x20, 0xff]);
-        let accent = (0x4e, 0x9a, 0xff);
-        let lit = Rgba([accent.0, accent.1, accent.2, 0xff]);
-        // 10x24 cells: the badge is 20 wide, 24 tall. The circle must span the
-        // full width (not be cut at the right) and sit centred, clear of the
-        // top and bottom rows.
-        let png = compose_count_badge(3, 10, 24, accent, bg).expect("badge png");
-        let img = image::load_from_memory(&png).expect("decode").to_rgba8();
-        assert_eq!((img.width(), img.height()), (20, 24));
-        assert_eq!(*img.get_pixel(0, 12), lit, "left edge reached");
-        assert_eq!(
-            *img.get_pixel(19, 12),
-            lit,
-            "right edge reached, not clipped"
-        );
-        assert_eq!(*img.get_pixel(10, 0), bg, "top row stays background");
-        assert_eq!(*img.get_pixel(10, 23), bg, "bottom row stays background");
-    }
-
-    #[test]
-    fn wezterm_is_iterm2_compatible() {
-        assert!(is_iterm2_term_program(Some("WezTerm")));
-    }
-
-    #[test]
-    fn apple_terminal_is_not_iterm2() {
-        assert!(!is_iterm2_term_program(Some("Apple_Terminal")));
-    }
-
-    #[test]
-    fn missing_term_program_is_not_iterm2() {
-        assert!(!is_iterm2_term_program(None));
-    }
-
-    /// The answers kept for the process are the environment's: each read
-    /// again from it gives the same, on this thread and another.
-    #[test]
-    fn the_kept_answers_are_the_environments() {
+    fn cached_env_detectors_and_plain_host_thread_override() {
         let kept = (
             detect_inline_image_protocol(),
             detect_iterm2_inline_support(),
@@ -1501,26 +1993,7 @@ mod tests {
             kept,
             (read_inline_image_protocol(), read_iterm2_inline_support())
         );
-        let other = std::thread::spawn(|| {
-            (
-                detect_inline_image_protocol(),
-                detect_iterm2_inline_support(),
-            )
-        })
-        .join()
-        .unwrap();
-        assert_eq!(other, kept);
-    }
 
-    /// A thread drawing as a plain terminal gets no image protocol and no
-    /// iTerm2 session background, whatever the environment says, and the
-    /// switch is its own: another thread still reads the environment.
-    #[test]
-    fn a_plain_host_thread_sees_no_image_support() {
-        let from_env = (
-            detect_inline_image_protocol(),
-            detect_iterm2_inline_support(),
-        );
         PLAIN_HOST_FRAMES.with(|f| f.set(true));
         let plain = (
             detect_inline_image_protocol(),
@@ -1535,776 +2008,195 @@ mod tests {
         .join()
         .unwrap();
         PLAIN_HOST_FRAMES.with(|f| f.set(false));
+
         assert_eq!(plain, (InlineImageProtocol::None, false));
-        assert_eq!(other, from_env);
-    }
+        assert_eq!(other, kept);
 
-    #[test]
-    fn force_inline_images_accepts_true_values() {
-        assert!(force_inline_images(Some("1")));
-        assert!(force_inline_images(Some("true")));
-        assert!(force_inline_images(Some("yes")));
-        assert!(!force_inline_images(Some("0")));
-        assert!(!force_inline_images(None));
-    }
-
-    #[test]
-    fn osk_env_arms_on_termux_or_explicit_force() {
-        assert!(osk_env(true, None));
-        assert!(osk_env(false, Some("1")));
-        assert!(osk_env(false, Some("true")));
-        assert!(!osk_env(false, Some("0")));
-        assert!(!osk_env(false, None));
-    }
-
-    #[test]
-    fn tmux_env_var_detected() {
-        assert!(is_tmux_env(None, Some("/tmp/tmux-501/default,1234,0")));
-    }
-
-    #[test]
-    fn empty_tmux_var_is_not_tmux() {
-        assert!(!is_tmux_env(None, Some("")));
-    }
-
-    #[test]
-    fn screen_term_is_tmux_like() {
-        assert!(is_tmux_env(Some("screen-256color"), None));
-    }
-
-    /// #2062: the tmux answer is the environment's, and the same each time it
-    /// is asked, so pictures built anywhere in croft are wrapped alike.
-    #[test]
-    fn the_tmux_answer_is_the_environments_every_time() {
-        let from_env = is_tmux_env(
+        let tmux_env = is_tmux_env(
             std::env::var("TERM").ok().as_deref(),
             std::env::var("TMUX").ok().as_deref(),
         );
-        assert_eq!(detect_tmux(), from_env);
-        assert_eq!(detect_tmux(), from_env);
+        assert_eq!(detect_tmux(), tmux_env);
+        assert_eq!(detect_tmux(), tmux_env);
     }
 
+    /// OSC 1337 framing carries introducer, cell geometry, aspect flag, base64
+    /// payload, and BEL terminator.
     #[test]
-    fn xterm_is_not_tmux() {
-        assert!(!is_tmux_env(Some("xterm-256color"), None));
-    }
-
-    #[test]
-    fn termux_version_var_detected() {
-        assert!(is_termux_env(Some("0.118.0"), None));
-    }
-
-    #[test]
-    fn termux_prefix_detected() {
-        assert!(is_termux_env(None, Some("/data/data/com.termux/files/usr")));
-    }
-
-    #[test]
-    fn empty_termux_version_is_not_termux() {
-        assert!(!is_termux_env(Some(""), None));
-    }
-
-    #[test]
-    fn non_termux_prefix_is_not_termux() {
-        assert!(!is_termux_env(None, Some("/usr")));
-    }
-
-    #[test]
-    fn missing_termux_signals_is_not_termux() {
-        assert!(!is_termux_env(None, None));
-    }
-
-    #[test]
-    fn termux_does_not_auto_enable_inline_images() {
-        // Mainline Termux cannot render the iTerm2 OSC 1337 protocol (the
-        // termux-app PR adding it is unmerged), so emitting it would dump raw
-        // base64 to the screen. A Termux session with no other signals must
-        // resolve to None, falling back to the metadata-header line.
-        assert_eq!(
-            inline_image_protocol_for(None, None),
-            InlineImageProtocol::None
-        );
-    }
-
-    #[test]
-    fn osc1337_starts_with_iterm2_introducer() {
+    fn osc1337_wire_encoding() {
         let seq = build_inline_image_osc(b"PNGDATA", 4, 3, true);
-        assert!(seq.starts_with("\x1b]1337;File="), "wrong prefix: {seq:?}");
-    }
-
-    #[test]
-    fn osc1337_terminates_with_bel() {
-        let seq = build_inline_image_osc(b"PNGDATA", 4, 3, true);
-        assert!(seq.ends_with('\x07'), "must end with BEL: {seq:?}");
-    }
-
-    #[test]
-    fn osc1337_carries_inline_flag_and_size_in_cells() {
-        let seq = build_inline_image_osc(b"PNGDATA", 4, 3, true);
-        assert!(seq.contains("inline=1"));
-        assert!(seq.contains("width=4"));
-        assert!(seq.contains("height=3"));
-        assert!(seq.contains("preserveAspectRatio=1"));
-    }
-
-    #[test]
-    fn osc1337_payload_is_base64_encoded_png() {
-        let seq = build_inline_image_osc(b"PNGDATA", 4, 3, true);
-        // PNGDATA → UE5HREFUQQ== in standard base64.
-        assert!(
-            seq.contains(":UE5HREFUQQ=="),
-            "expected base64 payload after colon: {seq:?}"
-        );
-    }
-
-    #[test]
-    fn compose_icon_positive_off_y_bias_lowers_the_glyph_and_never_clips() {
-        // A small opaque square so the composed glyph is distinguishable from
-        // the background regardless of where it lands.
-        let src = {
-            let img: RgbaImage = ImageBuffer::from_pixel(4, 4, Rgba([0xff, 0xff, 0xff, 0xff]));
-            let mut buf = Vec::new();
-            image::DynamicImage::ImageRgba8(img)
-                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                .unwrap();
-            buf
-        };
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        // Rows that contain any non-bg (glyph) pixel, top-most and bottom-most.
-        let content_span = |png: &[u8]| -> (u32, u32) {
-            let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-                .unwrap()
-                .to_rgba8();
-            let (mut top, mut bottom) = (None, None);
-            for y in 0..img.height() {
-                let has = (0..img.width()).any(|x| img.get_pixel(x, y).0 != bg.0);
-                if has {
-                    top.get_or_insert(y);
-                    bottom = Some(y);
-                }
-            }
-            (top.unwrap(), bottom.unwrap())
-        };
-        let (canvas_w, canvas_h) = (32u32, 48u32);
-        let centered =
-            compose_icon(&src, canvas_w, canvas_h, false, IconInk::default(), bg, 0).unwrap();
-        // A bias far larger than the canvas: clamp must keep the glyph inside.
-        let lowered = compose_icon(
-            &src,
-            canvas_w,
-            canvas_h,
-            false,
-            IconInk::default(),
-            bg,
-            10_000,
-        )
-        .unwrap();
-        let (c_top, c_bottom) = content_span(&centered);
-        let (l_top, l_bottom) = content_span(&lowered);
-        assert!(
-            l_top > c_top && l_bottom > c_bottom,
-            "a positive bias must push the glyph downward (centered span {c_top}..={c_bottom}, lowered {l_top}..={l_bottom})"
-        );
-        assert!(
-            l_bottom < canvas_h,
-            "the glyph must stay inside the canvas: bottom row {l_bottom} exceeds {}",
-            canvas_h - 1
-        );
-        assert_eq!(
-            l_bottom - l_top,
-            c_bottom - c_top,
-            "clamping must preserve the glyph height (no clipping), only shift it"
-        );
-    }
-
-    #[test]
-    fn compose_icon_canvas_corners_equal_caller_supplied_bg() {
-        // 1x1 transparent PNG: avoids needing a real codicon asset and lets
-        // us verify the canvas fill is exactly the caller-provided sRGB bg.
-        let src = {
-            let img: RgbaImage = ImageBuffer::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
-            let mut buf = Vec::new();
-            image::DynamicImage::ImageRgba8(img)
-                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-                .unwrap();
-            buf
-        };
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let baked = compose_icon(&src, 32, 16, false, IconInk::default(), bg, 0).unwrap();
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        let (w, h) = (decoded.width(), decoded.height());
-        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
-            let px = decoded.get_pixel(x, y).0;
-            assert_eq!(
-                (px[0], px[1], px[2], px[3]),
-                (bg.0[0], bg.0[1], bg.0[2], bg.0[3]),
-                "corner ({x},{y}) must equal caller bg"
-            );
+        assert!(seq.starts_with("\x1b]1337;File="), "prefix: {seq:?}");
+        assert!(seq.ends_with('\x07'), "BEL terminator: {seq:?}");
+        for needle in [
+            "inline=1",
+            "width=4",
+            "height=3",
+            "preserveAspectRatio=1",
+            ":UE5HREFUQQ==",
+        ] {
+            assert!(seq.contains(needle), "missing {needle} in {seq:?}");
         }
     }
 
+    /// Kitty graphics protocol framing carries control flags, optional z-index,
+    /// 4096-byte base64 chunking, and quiet delete commands.
     #[test]
-    fn source_control_activity_bar_icon_is_the_no_repo_hero_png() {
-        let baked = NO_REPO_HERO_PNG;
-        let decoded = image::load_from_memory_with_format(baked, image::ImageFormat::Png)
-            .expect("the shipped source-control PNG must decode")
-            .to_rgba8();
-        let (w, h) = (decoded.width(), decoded.height());
-        assert!(
-            h > w,
-            "the asset the user supplied is a portrait Y-fork; if the file gets swapped for a square one the activity-bar render will read squashed"
-        );
-        let corner = decoded.get_pixel(0, 0).0;
-        assert_eq!(
-            corner[3], 0x00,
-            "the asset must have a transparent background so compose_icon's bg fill stays clean"
-        );
-    }
-
-    #[test]
-    fn compose_icon_preserves_source_aspect_ratio_for_a_portrait_png() {
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let baked = compose_icon(NO_REPO_HERO_PNG, 32, 16, false, IconInk::default(), bg, 0)
-            .expect("compose_icon must accept the portrait source-control PNG");
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(
-            (decoded.width(), decoded.height()),
-            (32, 16),
-            "canvas dimensions must match the requested size regardless of source aspect"
-        );
-        let left_corner = decoded.get_pixel(0, 0).0;
-        let right_corner = decoded.get_pixel(31, 0).0;
-        assert_eq!(
-            left_corner,
-            [bg[0], bg[1], bg[2], bg[3]],
-            "a portrait source must leave bar-bg fill on the left of the icon (no squash to fill the square)"
-        );
-        assert_eq!(
-            right_corner,
-            [bg[0], bg[1], bg[2], bg[3]],
-            "and on the right too"
-        );
-    }
-
-    #[test]
-    fn compose_icon_svg_rasterises_codicon_to_canvas_size() {
-        // The activity-bar icons now come from SVG codicons rasterised at the
-        // exact icon size. The result must be a PNG of exactly the requested
-        // canvas dimensions, carry an opaque glyph, and keep the bar-bg fill in
-        // the corners (the codicon never bleeds to the canvas edge).
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let baked = compose_icon_svg(
-            EXPLORER_SRC_SVG,
-            40,
-            40,
-            IconState::Inactive,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .expect("the files codicon SVG must rasterise");
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        assert_eq!((decoded.width(), decoded.height()), (40, 40));
-        assert_eq!(
-            decoded.get_pixel(0, 0).0,
-            [bg[0], bg[1], bg[2], bg[3]],
-            "corner must stay bar-bg; the glyph sits centred inside a margin"
-        );
-        let glyph_opaque = decoded
-            .pixels()
-            .any(|p| p.0 != [bg[0], bg[1], bg[2], bg[3]]);
-        assert!(
-            glyph_opaque,
-            "the rasterised glyph must paint visible pixels"
-        );
-    }
-
-    /// #1940: the sponsor heart bakes, in its own ink. A heart that failed to
-    /// parse would drop every baked activity icon to the glyph fallback,
-    /// since the bar's bake is all or nothing.
-    #[test]
-    fn the_sponsor_heart_bakes_in_its_own_ink() {
-        let bg = Rgba([0, 0, 0, 0xff]);
-        let pink = (0xdb, 0x61, 0xa2);
-        let ink = IconInk::new(pink, (0xf7, 0x78, 0xba), (0x4e, 0x9a, 0xff));
-        let baked = compose_icon_svg(
-            SPONSOR_HEART_SRC_SVG,
-            40,
-            40,
-            IconState::Inactive,
-            ink,
-            bg,
-            0,
-        )
-        .expect("the heart codicon SVG must rasterise");
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        assert!(
-            decoded
-                .pixels()
-                .any(|p| p.0 == [pink.0, pink.1, pink.2, 0xff]),
-            "the heart's stroke is painted in its pink"
-        );
-    }
-
-    #[test]
-    fn compose_icon_svg_active_paints_the_blue_pill() {
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let baked = compose_icon_svg(
-            EXPLORER_SRC_SVG,
-            40,
-            40,
-            IconState::Active,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .unwrap();
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        // The active variant draws the blue selection pill down the left edge.
-        let mut saw_pill = false;
-        for y in 0..40 {
-            if decoded.get_pixel(0, y).0 == [ACTIVE_PILL[0], ACTIVE_PILL[1], ACTIVE_PILL[2], 0xff] {
-                saw_pill = true;
-                break;
-            }
+    fn kitty_graphics_wire_encoding_and_delete() {
+        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 42, 0);
+        assert!(seq.starts_with("\x1b_G"), "APC prefix: {seq:?}");
+        assert!(seq.ends_with("\x1b\\"), "ST terminator: {seq:?}");
+        assert!(!seq.contains("z="), "omit z when zero: {seq:?}");
+        for needle in [
+            "f=100",
+            "a=T",
+            "c=4",
+            "r=3",
+            "i=7",
+            "p=42",
+            "C=1",
+            "q=2",
+            ";UE5HREFUQQ==",
+        ] {
+            assert!(seq.contains(needle), "missing {needle} in {seq:?}");
         }
-        assert!(saw_pill, "active icon must carry the left-edge blue pill");
-    }
 
-    #[test]
-    fn compose_icon_svg_hovered_brightens_glyph_without_the_pill() {
-        // The hovered variant wears the active (bright) tint so the user sees
-        // the icon light up under the pointer, but it must NOT paint the blue
-        // selection pill — that bar is reserved for the actually-selected view.
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let hovered = compose_icon_svg(
-            EXPLORER_SRC_SVG,
-            40,
-            40,
-            IconState::Hovered,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .unwrap();
-        let active = compose_icon_svg(
-            EXPLORER_SRC_SVG,
-            40,
-            40,
-            IconState::Active,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .unwrap();
-        let inactive = compose_icon_svg(
-            EXPLORER_SRC_SVG,
-            40,
-            40,
-            IconState::Inactive,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .unwrap();
-        let decode = |b: &[u8]| {
-            image::load_from_memory_with_format(b, image::ImageFormat::Png)
-                .unwrap()
-                .to_rgba8()
-        };
-        let (hov, inact) = (decode(&hovered), decode(&inactive));
-        // No blue pill anywhere down the left edge of the hovered glyph.
-        let pill = [ACTIVE_PILL[0], ACTIVE_PILL[1], ACTIVE_PILL[2], 0xff];
+        let below = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, KITTY_Z_BELOW_TEXT_AND_BG);
         assert!(
-            (0..40).all(|y| hov.get_pixel(0, y).0 != pill),
-            "hovered icon must not carry the selection pill"
+            below.contains(&format!("z={KITTY_Z_BELOW_TEXT_AND_BG}")),
+            "deep-negative z: {below:?}"
         );
-        // The brighter tint makes the hovered render differ from the muted
-        // resting one, and the (pill-bearing) active render differs from both.
-        assert_ne!(
-            hovered, inactive,
-            "hover must visibly brighten the resting glyph"
-        );
-        assert_ne!(
-            hovered, active,
-            "hover (no pill) must stay distinct from the selected state"
-        );
-        // Sanity: both renders are still the requested canvas size.
-        assert_eq!((hov.width(), hov.height()), (40, 40));
-        assert_eq!((inact.width(), inact.height()), (40, 40));
-    }
 
-    /// Issue #225: the canvas background comes from the active theme, so the
-    /// ink has to as well. Baked on a light bar with dark-chrome ink, the
-    /// selected icon was white on white and vanished.
-    #[test]
-    fn compose_icon_svg_ink_follows_the_bar_background() {
-        let light = crate::theme::Theme::from_id("light");
-        let (r, g, b) = light.editor_bg_rgb();
-        let bar = Rgba([r, g, b, 0xff]);
-        let ink = IconInk::new(
-            light.activity_icon_inactive_rgb(),
-            light.activity_icon_active_rgb(),
-            light.activity_icon_pill_rgb(),
+        // Payloads over 4096 base64 bytes split with m=1 on non-final chunks.
+        let big = build_inline_image_kitty(&[0xABu8; 4000], 4, 3, 7, 7, 0);
+        let chunks: Vec<&str> = big.split("\x1b\\").filter(|s| !s.is_empty()).collect();
+        assert!(
+            chunks.len() >= 2,
+            "expected multiple chunks, got {}",
+            chunks.len()
         );
-        let luma = |p: [u8; 4]| {
-            0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
-        };
-        for state in [IconState::Inactive, IconState::Hovered, IconState::Active] {
-            let baked = compose_icon_svg(EXPLORER_SRC_SVG, 40, 40, state, ink, bar, 0).unwrap();
-            let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-                .unwrap()
-                .to_rgba8();
-            // Skip the left-edge selection bar: the glyph itself must carry
-            // the contrast, not the pill beside it.
-            let readable_glyph = decoded
-                .enumerate_pixels()
-                .any(|(x, _, p)| x >= 8 && luma(p.0) < 160.0);
+        assert!(chunks[0].contains("m=1") && chunks[0].contains("f=100"));
+        assert!(chunks.last().unwrap().contains("m=0"));
+        for mid in &chunks[1..chunks.len() - 1] {
             assert!(
-                readable_glyph,
-                "{state:?} icon must stay readable on a light activity bar"
+                mid.contains("m=1") && !mid.contains("f=100"),
+                "mid: {mid:?}"
             );
-            // The dark chrome's pill would still be legible on white, but it
-            // must follow the theme too, not stay at the hardcoded blue.
-            if state == IconState::Active {
-                let (pr, pg, pb) = light.activity_icon_pill_rgb();
-                assert!(
-                    (0..40).any(|y| decoded.get_pixel(0, y).0 == [pr, pg, pb, 0xff]),
-                    "the selection bar must carry the theme's activeBorder"
-                );
-            }
+        }
+
+        let del_one = delete_kitty_image(7);
+        assert!(del_one.starts_with("\x1b_G") && del_one.ends_with("\x1b\\"));
+        for needle in ["a=d", "d=i", "i=7", "q=2"] {
+            assert!(
+                del_one.contains(needle),
+                "del_one missing {needle}: {del_one:?}"
+            );
+        }
+        let del_all = delete_all_kitty_images();
+        assert!(del_all.starts_with("\x1b_G") && del_all.ends_with("\x1b\\"));
+        for needle in ["a=d", "d=a", "q=2"] {
+            assert!(
+                del_all.contains(needle),
+                "del_all missing {needle}: {del_all:?}"
+            );
         }
     }
 
+    /// Sixel encoder produces valid DCS payloads, rejects degenerate inputs, and
+    /// `build_inline_image` dispatches across all four protocol variants.
     #[test]
-    fn run_debug_src_png_is_192x192_with_visible_bug_and_triangle() {
-        let decoded =
-            image::load_from_memory_with_format(RUN_DEBUG_SRC_PNG, image::ImageFormat::Png)
-                .expect("rsvg-convert output must decode as a PNG")
-                .to_rgba8();
-        assert_eq!(decoded.width(), 192);
-        assert_eq!(decoded.height(), 192);
-        // Pixel coordinates derived empirically from `rsvg-convert -w 192
-        // -h 192 assets/icons/debug-alt.svg` on 2026-05-09. They sit deep
-        // inside each subshape rather than on its antialiased edge so a
-        // future re-render of the SVG (different rsvg version, slightly
-        // different antialias kernel) keeps the assertion meaningful.
-        let bug_body = decoded.get_pixel(40, 124).0;
+    fn sixel_encoding_and_protocol_dispatch() {
+        let rgba = [255u8, 0, 0, 255].repeat(4);
+        let sixel = encode_sixel_rgba(&rgba, 2, 2);
+        assert!(sixel.starts_with("\x1bP0;1;0q"), "DCS intro: {sixel:?}");
+        assert!(sixel.contains("\"1;1;2;2"), "raster attrs: {sixel:?}");
+        assert!(sixel.contains('#'), "palette register: {sixel:?}");
+        assert!(sixel.ends_with("\x1b\\"), "ST terminator: {sixel:?}");
+        assert_eq!(encode_sixel_rgba(&[], 0, 0), "");
+        assert_eq!(encode_sixel_rgba(&[0, 0, 0, 0], 4, 4), "");
+
+        let png = encode_rgba_png(ImageBuffer::from_pixel(2, 2, Rgba([10, 200, 30, 255])));
+        let osc = build_inline_image(InlineImageProtocol::ITerm2, b"PNGDATA", 4, 3, false, 11)
+            .expect("iTerm2");
+        assert!(osc.starts_with("\x1b]1337;File="));
+
+        let kitty = build_inline_image(InlineImageProtocol::Kitty, b"PNGDATA", 4, 3, false, 11)
+            .expect("Kitty");
+        assert!(kitty.starts_with("\x1b_G") && kitty.contains("i=11") && kitty.contains("p=11"));
+
+        let dispatched_sixel =
+            build_inline_image(InlineImageProtocol::Sixel, &png, 2, 2, false, 0).expect("Sixel");
+        assert!(dispatched_sixel.starts_with("\x1bP") && dispatched_sixel.ends_with("\x1b\\"));
+
         assert!(
-            bug_body[3] >= 0xc0,
-            "bug body fill at (40,124) must be (mostly) opaque; got alpha {} — codicon debug-alt's body sits in the lower-left quadrant of a 192x192 render",
-            bug_body[3]
-        );
-        let triangle_stroke = decoded.get_pixel(48, 32).0;
-        assert!(
-            triangle_stroke[3] >= 0xc0,
-            "play-triangle's left stroke at (48,32) must be (mostly) opaque; got alpha {}",
-            triangle_stroke[3]
-        );
-        let corner = decoded.get_pixel(0, 0).0;
-        assert_eq!(
-            corner[3], 0x00,
-            "outside the silhouette must stay transparent so compose_icon's bg fills it"
+            build_inline_image(InlineImageProtocol::None, b"PNGDATA", 4, 3, false, 11).is_none()
         );
     }
 
+    /// Tmux DCS passthrough doubles inner ESC bytes and skips native Sixel.
     #[test]
-    fn run_debug_icon_composes_through_icon_pipeline() {
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let baked = compose_icon(RUN_DEBUG_SRC_PNG, 32, 16, false, IconInk::default(), bg, 0)
-            .expect("compose_icon must accept the SVG-rasterised run-debug PNG");
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        assert_eq!((decoded.width(), decoded.height()), (32, 16));
-    }
-
-    #[test]
-    fn portrait_icon_paints_at_least_as_tall_as_a_square_icon_in_the_same_cell() {
-        // Activity-bar cells are roughly square (4 cells × 2 cells, with cell
-        // pixel ratio ≈ 1:2). Under the old fit-inside-target_max math a 2:3
-        // portrait source painted only target_max × (target_max·2/3), so the
-        // glyph looked visibly smaller than the square sibling icons. Allow
-        // the portrait icon to extend beyond the inner target square (still
-        // capped at the canvas itself) so its painted height matches the
-        // square baseline.
-        let bg = Rgba([0x1e, 0x22, 0x2e, 0xff]);
-        let canvas_w = 40u32;
-        let canvas_h = 40u32;
-        let baked = compose_icon(
-            NO_REPO_HERO_PNG,
-            canvas_w,
-            canvas_h,
-            false,
-            IconInk::default(),
-            bg,
-            0,
-        )
-        .expect("portrait source must compose into the activity-bar cell");
-        let decoded = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
-        let opaque_rows: u32 = (0..canvas_h)
-            .filter(|&y| {
-                (0..canvas_w).any(|x| {
-                    let p = decoded.get_pixel(x, y).0;
-                    [p[0], p[1], p[2], p[3]] != [bg[0], bg[1], bg[2], bg[3]]
-                })
-            })
-            .count() as u32;
-        let target_max = (canvas_w.min(canvas_h).saturating_sub(4) * 9 / 10).max(8);
-        let alpha_edge_slack = 2;
-        assert!(
-            opaque_rows + alpha_edge_slack >= target_max,
-            "portrait icon painted {} rows in a {}x{} cell; expected close to target_max ({}) (within {} rows of slack for the Lanczos alpha edges) so it visually matches the square sibling icons",
-            opaque_rows,
-            canvas_w,
-            canvas_h,
-            target_max,
-            alpha_edge_slack
-        );
-    }
-
-    #[test]
-    fn tmux_passthrough_wrap_doubles_inner_escapes() {
+    fn tmux_passthrough_wrapping() {
         let inner = "\x1b]1337;File=inline=1:DATA\x07";
         let wrapped = tmux_passthrough_wrap(inner);
         assert!(wrapped.starts_with("\x1bPtmux;"), "DCS prefix");
         assert!(wrapped.ends_with("\x1b\\"), "ST terminator");
+        assert!(wrapped.contains("\x1b\x1b]1337"), "inner ESC doubled");
+
+        let raw = "\x1bPq#0;2;0;0;0-\x1b\\".to_string();
+        assert_eq!(
+            maybe_tmux_wrap(InlineImageProtocol::Sixel, true, raw.clone()),
+            raw
+        );
         assert!(
-            wrapped.contains("\x1b\x1b]1337"),
-            "inner ESC must be doubled"
+            maybe_tmux_wrap(InlineImageProtocol::ITerm2, true, raw.clone())
+                .starts_with("\x1bPtmux;")
+        );
+        assert_eq!(
+            maybe_tmux_wrap(InlineImageProtocol::ITerm2, false, raw.clone()),
+            raw
         );
     }
 
+    /// DA1 sixel token detection and combined kitty-keyboard + DA1 `HostProbe::parse` (#1007).
     #[test]
-    fn kitty_graphics_starts_with_apc_introducer() {
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(seq.starts_with("\x1b_G"), "wrong prefix: {seq:?}");
-    }
-
-    #[test]
-    fn kitty_graphics_terminates_with_st() {
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(seq.ends_with("\x1b\\"), "must end with ST: {seq:?}");
-    }
-
-    #[test]
-    fn kitty_first_chunk_carries_png_format_action_and_cells() {
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(seq.contains("f=100"), "PNG format: {seq:?}");
-        assert!(seq.contains("a=T"), "transmit+display: {seq:?}");
-        assert!(seq.contains("c=4"), "width in cells: {seq:?}");
-        assert!(seq.contains("r=3"), "height in cells: {seq:?}");
-        assert!(seq.contains("i=7"), "image id: {seq:?}");
-    }
-
-    #[test]
-    fn kitty_omits_z_when_zero_but_emits_deep_negative_for_below_text() {
-        // z=0 keeps the default above-text placement and emits no z field, so
-        // the common icon/logo sequences stay byte-identical.
-        let above = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(!above.contains("z="), "no z field when z=0: {above:?}");
-        // A sidebar illustration is placed below text AND non-default-bg cells
-        // (z below the INT32_MIN/2 spec threshold, guarded at compile time
-        // beside the constant) so an opaque tooltip box can paint fully on top.
-        let below = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, KITTY_Z_BELOW_TEXT_AND_BG);
-        assert!(
-            below.contains(&format!("z={KITTY_Z_BELOW_TEXT_AND_BG}")),
-            "deep-negative z must be present: {below:?}"
-        );
-    }
-
-    #[test]
-    fn kitty_first_chunk_carries_a_stable_placement_id() {
-        // Re-transmitting the same image id with the same placement id replaces
-        // the placement in place (flicker-free) instead of stacking a duplicate,
-        // which is what lets croft's per-frame re-emit loop work on Kitty.
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 42, 0);
-        assert!(
-            seq.contains("p=42"),
-            "placement id must be present: {seq:?}"
-        );
-    }
-
-    #[test]
-    fn kitty_sets_cursor_and_response_suppression_flags() {
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(seq.contains("C=1"), "cursor must not advance: {seq:?}");
-        assert!(seq.contains("q=2"), "responses must be suppressed: {seq:?}");
-    }
-
-    #[test]
-    fn kitty_payload_is_base64_encoded_png() {
-        let seq = build_inline_image_kitty(b"PNGDATA", 4, 3, 7, 7, 0);
-        assert!(
-            seq.contains(";UE5HREFUQQ=="),
-            "expected base64 payload after the control-data semicolon: {seq:?}"
-        );
-    }
-
-    #[test]
-    fn kitty_chunks_payload_larger_than_4096_base64_bytes() {
-        let png = vec![0xABu8; 4000];
-        let seq = build_inline_image_kitty(&png, 4, 3, 7, 7, 0);
-        let chunks: Vec<&str> = seq.split("\x1b\\").filter(|s| !s.is_empty()).collect();
-        assert!(
-            chunks.len() >= 2,
-            "4000 raw bytes must span >1 chunk, got {}",
-            chunks.len()
-        );
-        assert!(
-            chunks[0].contains("m=1") && chunks[0].contains("f=100"),
-            "first chunk carries full control data and m=1: {:?}",
-            chunks[0]
-        );
-        assert!(
-            chunks.last().unwrap().contains("m=0"),
-            "final chunk must carry m=0: {:?}",
-            chunks.last().unwrap()
-        );
-        for mid in &chunks[1..chunks.len() - 1] {
-            assert!(
-                mid.contains("m=1") && !mid.contains("f=100"),
-                "middle chunks carry only m=, no repeated control data: {mid:?}"
-            );
+    fn da1_and_host_probe_parsing() {
+        for (reply, want) in [
+            (b"\x1b[?62;1;4;6;9;15c".as_slice(), true),
+            (b"\x1b[?62;4c".as_slice(), true),
+            (b"\x1b[?4;6c".as_slice(), true),
+            (b"\x1b[?1;2c".as_slice(), false),
+            (b"\x1b[?62;14;64c".as_slice(), false),
+            (b"".as_slice(), false),
+            (b"hello".as_slice(), false),
+        ] {
+            assert_eq!(da1_advertises_sixel(reply), want, "da1({reply:?})");
         }
-    }
 
-    #[test]
-    fn iterm2_and_wezterm_speak_the_iterm2_protocol() {
         assert_eq!(
-            inline_image_protocol_for(Some("iTerm.app"), None),
-            InlineImageProtocol::ITerm2
+            HostProbe::parse(b"\x1b[?0u\x1b[?62;22c"),
+            HostProbe {
+                answered: true,
+                sixel: false,
+                kitty_keyboard: true,
+            }
         );
         assert_eq!(
-            inline_image_protocol_for(Some("WezTerm"), None),
-            InlineImageProtocol::ITerm2
-        );
-    }
-
-    #[test]
-    fn ghostty_speaks_the_kitty_protocol_not_iterm2() {
-        assert_eq!(
-            inline_image_protocol_for(Some("ghostty"), None),
-            InlineImageProtocol::Kitty
-        );
-    }
-
-    #[test]
-    fn kitty_term_is_detected_via_term_env() {
-        assert_eq!(
-            inline_image_protocol_for(None, Some("xterm-kitty")),
-            InlineImageProtocol::Kitty
-        );
-    }
-
-    #[test]
-    fn ghostty_term_is_detected_via_term_env_over_ssh() {
-        // Over SSH, TERM_PROGRAM is dropped but TERM=xterm-ghostty survives;
-        // the remote croft must still resolve the Kitty protocol from it.
-        assert_eq!(
-            inline_image_protocol_for(None, Some("xterm-ghostty")),
-            InlineImageProtocol::Kitty
-        );
-    }
-
-    #[test]
-    fn apple_terminal_and_unknown_have_no_inline_protocol() {
-        assert_eq!(
-            inline_image_protocol_for(Some("Apple_Terminal"), Some("xterm-256color")),
-            InlineImageProtocol::None
+            HostProbe::parse(b"\x1b[?63;1;2;4;6;9;15;22c"),
+            HostProbe {
+                answered: true,
+                sixel: true,
+                kitty_keyboard: false,
+            }
         );
         assert_eq!(
-            inline_image_protocol_for(None, None),
-            InlineImageProtocol::None
+            HostProbe::parse(b"x\x1b[?15u\x1b[?4;6c"),
+            HostProbe {
+                answered: true,
+                sixel: true,
+                kitty_keyboard: true,
+            }
         );
-    }
-
-    #[test]
-    fn a_croft_pane_draws_osc_1337_only_when_its_croft_shows_images() {
-        // #1453: a pane is croft's emulator, which captures OSC 1337 and
-        // draws it through the outer terminal, whatever that terminal is.
-        assert_eq!(
-            inline_image_protocol_in(Some("croft"), Some("xterm-256color"), Some("1")),
-            InlineImageProtocol::ITerm2
-        );
-        // The outer terminal draws no images: text, never a dropped picture.
-        for gate in [Some("0"), None, Some("")] {
-            assert_eq!(
-                inline_image_protocol_in(Some("croft"), Some("xterm-256color"), gate),
-                InlineImageProtocol::None,
-                "{gate:?}"
-            );
-        }
-        // The gate is croft's own; it changes nothing for a real terminal.
-        assert_eq!(
-            inline_image_protocol_in(Some("ghostty"), Some("xterm-256color"), Some("0")),
-            InlineImageProtocol::Kitty
-        );
-        assert_eq!(
-            inline_image_protocol_in(Some("Apple_Terminal"), None, Some("1")),
-            InlineImageProtocol::None
-        );
-    }
-
-    #[test]
-    fn switch_warning_fires_only_for_imageless_non_termux_terminals() {
-        // Apple Terminal and friends: no protocol, not Termux -> warn.
-        assert!(terminal_warrants_switch_warning(
-            InlineImageProtocol::None,
-            false
-        ));
-        // Every rendering protocol suppresses the warning.
-        assert!(!terminal_warrants_switch_warning(
-            InlineImageProtocol::ITerm2,
-            false
-        ));
-        assert!(!terminal_warrants_switch_warning(
-            InlineImageProtocol::Kitty,
-            false
-        ));
-        assert!(!terminal_warrants_switch_warning(
-            InlineImageProtocol::Sixel,
-            false
-        ));
-        // Termux renders no images but is an intentional Android target where
-        // the recommended terminals don't exist, so it is never warned.
-        assert!(!terminal_warrants_switch_warning(
-            InlineImageProtocol::None,
-            true
-        ));
-    }
-
-    #[test]
-    fn da1_sixel_attribute_is_detected_as_standalone_token() {
-        // VT340-style reply with sixel (4) present.
-        assert!(da1_advertises_sixel(b"\x1b[?62;1;4;6;9;15c"));
-        // Konsole-style.
-        assert!(da1_advertises_sixel(b"\x1b[?62;4c"));
-        // Sixel as the first attribute.
-        assert!(da1_advertises_sixel(b"\x1b[?4;6c"));
-    }
-
-    #[test]
-    fn da1_without_sixel_is_rejected() {
-        // Apple Terminal: VT100 with AVO, no sixel.
-        assert!(!da1_advertises_sixel(b"\x1b[?1;2c"));
-        // The `4` must be a whole token, not a digit inside 14 / 64.
-        assert!(!da1_advertises_sixel(b"\x1b[?62;14;64c"));
-        // Garbage / no envelope.
-        assert!(!da1_advertises_sixel(b""));
-        assert!(!da1_advertises_sixel(b"hello"));
+        assert_eq!(HostProbe::parse(b""), HostProbe::default());
+        assert!(!HostProbe::parse(b"\x1b[?1u").answered);
     }
 
     /// #1973: a terminal writes its whole DA1 reply at once. The probe must
@@ -2336,172 +2228,27 @@ mod tests {
         assert_eq!((left, next), (1, b'x'), "the key after the reply was eaten");
     }
 
-    /// #1007: the kitty keyboard reply comes before DA1's. Its absence
-    /// beside an answered DA1 is what marks a terminal that sends Ctrl+/
-    /// as the legacy byte 0x1F.
-    #[test]
-    fn the_host_probe_reads_the_kitty_keyboard_and_da1_replies() {
-        let kitty = HostProbe::parse(b"\x1b[?0u\x1b[?62;22c");
-        assert_eq!(
-            kitty,
-            HostProbe {
-                answered: true,
-                sixel: false,
-                kitty_keyboard: true,
-            }
-        );
-        let xterm = HostProbe::parse(b"\x1b[?63;1;2;4;6;9;15;22c");
-        assert!(xterm.answered && xterm.sixel && !xterm.kitty_keyboard);
-        // Flags already pushed by an earlier program, and a stray key.
-        let flagged = HostProbe::parse(b"x\x1b[?15u\x1b[?4;6c");
-        assert!(flagged.kitty_keyboard && flagged.sixel);
-        assert_eq!(HostProbe::parse(b""), HostProbe::default());
-        // A lone kitty reply without DA1 is not "answered".
-        assert!(!HostProbe::parse(b"\x1b[?1u").answered);
-    }
-
-    #[test]
-    fn encode_sixel_wraps_in_dcs_and_declares_palette() {
-        // 2x2 solid red, opaque.
-        let rgba = [255u8, 0, 0, 255].repeat(4);
-        let seq = encode_sixel_rgba(&rgba, 2, 2);
-        assert!(seq.starts_with("\x1bP0;1;0q"), "DCS sixel intro: {seq:?}");
-        assert!(seq.contains("\"1;1;2;2"), "raster attrs: {seq:?}");
-        assert!(seq.contains('#'), "declares a palette register: {seq:?}");
-        assert!(seq.ends_with("\x1b\\"), "ST terminator: {seq:?}");
-    }
-
-    #[test]
-    fn encode_sixel_rejects_degenerate_input() {
-        assert_eq!(encode_sixel_rgba(&[], 0, 0), "");
-        // buffer too small for the claimed dimensions
-        assert_eq!(encode_sixel_rgba(&[0, 0, 0, 0], 4, 4), "");
-    }
-
-    #[test]
-    fn build_inline_image_dispatches_sixel() {
-        // A 2x2 opaque PNG round-trips through the dispatch into a sixel DCS.
-        let mut png = Vec::new();
-        let img: RgbaImage = ImageBuffer::from_pixel(2, 2, Rgba([10, 200, 30, 255]));
-        image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let seq = build_inline_image(InlineImageProtocol::Sixel, &png, 2, 2, false, 0)
-            .expect("sixel dispatch");
-        assert!(seq.starts_with("\x1bP"), "is a sixel DCS: {seq:?}");
-        assert!(seq.ends_with("\x1b\\"));
-    }
-
-    #[test]
-    fn maybe_tmux_wrap_skips_sixel_but_wraps_others() {
-        let raw = "\x1bPq#0;2;0;0;0-\x1b\\".to_string();
-        // Sixel is never wrapped, even under tmux.
-        assert_eq!(
-            maybe_tmux_wrap(InlineImageProtocol::Sixel, true, raw.clone()),
-            raw
-        );
-        // iTerm2 under tmux IS wrapped.
-        let wrapped = maybe_tmux_wrap(InlineImageProtocol::ITerm2, true, raw.clone());
-        assert!(
-            wrapped.starts_with("\x1bPtmux;"),
-            "tmux-wrapped: {wrapped:?}"
-        );
-        // Not under tmux: unchanged.
-        assert_eq!(
-            maybe_tmux_wrap(InlineImageProtocol::ITerm2, false, raw.clone()),
-            raw
-        );
-    }
-
-    #[test]
-    fn delete_kitty_image_deletes_by_id_quietly() {
-        let seq = delete_kitty_image(7);
-        assert!(seq.starts_with("\x1b_G"), "APC prefix: {seq:?}");
-        assert!(seq.ends_with("\x1b\\"), "ST terminator: {seq:?}");
-        assert!(seq.contains("a=d"), "delete action: {seq:?}");
-        assert!(seq.contains("d=i"), "delete by id selector: {seq:?}");
-        assert!(seq.contains("i=7"), "target id: {seq:?}");
-        assert!(seq.contains("q=2"), "delete must be quiet too: {seq:?}");
-    }
-
-    #[test]
-    fn delete_all_kitty_images_clears_every_placement_quietly() {
-        // `\x1b[2J` evicts iTerm2's image cells but leaves Kitty graphics on
-        // their layer, so the Kitty eviction path needs an explicit delete-all
-        // (d=a) on the frames croft clears to repaint.
-        let seq = delete_all_kitty_images();
-        assert!(seq.starts_with("\x1b_G"), "APC prefix: {seq:?}");
-        assert!(seq.ends_with("\x1b\\"), "ST terminator: {seq:?}");
-        assert!(seq.contains("a=d"), "delete action: {seq:?}");
-        assert!(seq.contains("d=a"), "delete-all selector: {seq:?}");
-        assert!(seq.contains("q=2"), "delete must be quiet too: {seq:?}");
-    }
-
-    #[test]
-    fn ghostty_is_not_classified_as_iterm2() {
-        // Ghostty parses but ignores the iTerm2 OSC-1337 / SetColors sequences;
-        // it must take the Kitty path and the explicit-truecolor welcome bg, so
-        // the iTerm2-specific predicate must reject it.
-        assert!(!is_iterm2_term_program(Some("ghostty")));
-    }
-
-    #[test]
-    fn build_inline_image_dispatches_on_protocol() {
-        let osc = build_inline_image(InlineImageProtocol::ITerm2, b"PNGDATA", 4, 3, false, 11)
-            .expect("iTerm2 must produce a sequence");
-        assert!(
-            osc.starts_with("\x1b]1337;File="),
-            "iTerm2 → OSC-1337: {osc:?}"
-        );
-
-        let kitty = build_inline_image(InlineImageProtocol::Kitty, b"PNGDATA", 4, 3, false, 11)
-            .expect("Kitty must produce a sequence");
-        assert!(
-            kitty.starts_with("\x1b_G"),
-            "Kitty → APC graphics: {kitty:?}"
-        );
-        assert!(
-            kitty.contains("i=11") && kitty.contains("p=11"),
-            "Kitty uses the id for both image and placement: {kitty:?}"
-        );
-
-        assert!(
-            build_inline_image(InlineImageProtocol::None, b"PNGDATA", 4, 3, false, 11).is_none(),
-            "no inline protocol → no sequence"
-        );
-    }
-
     /// Canvas 100×40 cells of 10×20 px = 1000×800 px; source 500×200 px.
     /// fit_image_auto scales by min(1000/500, 800/200) = 2 → 1000×400 px,
     /// centred with a 200 px letterbox band above and below.
     #[test]
     fn cell_source_fraction_inverts_the_fit_placement() {
-        // Cell (0, 10): cols 0..10 of 1000 → x 0..0.01; rows 200..220 px =
-        // scaled rows 0..20 of 400 → y 0..0.05.
         assert_eq!(
             cell_source_fraction((0, 10), (10, 20), (100, 40), (500, 200)),
             Some((0.0, 0.0, 0.01, 0.05))
         );
-        // Cell (50, 20): cols 500..510 → 0.5..0.51; rows 400..420 px are
-        // scaled rows 200..220 → source 100..110 of 200 → 0.5..0.55.
         assert_eq!(
             cell_source_fraction((50, 20), (10, 20), (100, 40), (500, 200)),
             Some((0.5, 0.5, 0.51, 0.55))
         );
-        // Cell (0, 0) sits fully inside the top letterbox band.
         assert_eq!(
             cell_source_fraction((0, 0), (10, 20), (100, 40), (500, 200)),
             None
         );
-        // Cell (0, 9) rows 180..200 only touch the image's top edge at a
-        // single point — an empty intersection is a miss, not a hit.
         assert_eq!(
             cell_source_fraction((0, 9), (10, 20), (100, 40), (500, 200)),
             None
         );
-        // A 500×250 source scales to 1000×500 with off_y = 150: cell (0, 7)
-        // rows 140..160 straddle the band edge and clamp to scaled rows
-        // 0..10 of 500 → y 0..0.02.
         assert_eq!(
             cell_source_fraction((0, 7), (10, 20), (100, 40), (500, 250)),
             Some((0.0, 0.0, 0.01, 0.02))

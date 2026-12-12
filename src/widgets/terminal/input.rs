@@ -34,6 +34,13 @@ impl PtyTerminal {
         self.pty_pending_bytes.load(Ordering::Relaxed)
     }
 
+    /// Monotonic total of PTY output bytes read since this terminal spawned.
+    /// Never reset by `take_dirty`, so callers can detect terminal output
+    /// independently of redraw consumption.
+    pub fn total_output_bytes(&self) -> u64 {
+        self.pty_output_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn write_input(&mut self, data: &[u8]) {
         self.reset_scrollback();
         self.input_seen = true;

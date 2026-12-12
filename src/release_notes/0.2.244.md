@@ -1,0 +1,1 @@
+fix: `croft import-vscode` now maps `workbench.colorTheme` to croft's bundled themes (such as Monokai, Solarized Dark, One Dark Pro, Dracula, Nord, GitHub Dark, Light Modern, and High Contrast) when no installed extension theme matches.

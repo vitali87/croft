@@ -641,7 +641,7 @@ fn download_capped(url: &str, max: u64) -> Result<Vec<u8>, String> {
     let resp = crate::net::get(url)
         .call()
         .map_err(|e| crate::net::describe(&e))?;
-    crate::net::read_capped(resp.into_reader(), max).map_err(|e| {
+    crate::net::read_capped(resp.into_body().into_reader(), max).map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             e.to_string()
         } else {
@@ -1486,44 +1486,6 @@ pub(crate) fn prepend_paths(dirs: &[PathBuf]) -> OsString {
 mod tests {
     use super::*;
 
-    use tempfile::TempDir;
-
-    #[test]
-    fn termux_pkg_args_install_the_package_noninteractively() {
-        assert_eq!(
-            termux_pkg_args("ty"),
-            ["install", "-y", "ty"],
-            "background installs can never answer an apt prompt, so -y is required"
-        );
-        assert_eq!(termux_pkg_args("ruff"), ["install", "-y", "ruff"]);
-    }
-
-    #[test]
-    fn apt_lock_contention_is_a_retryable_outcome_not_a_hard_failure() {
-        // Opening one Python file provisions ty AND ruff on separate threads;
-        // apt's single global lock means the loser sees this exact stderr.
-        // It must be treated as "retry", not "give up" — otherwise ty stays
-        // uninstalled forever (observed in lsp.log 2026-06-11).
-        let locked = fake_output(
-            false,
-            "E: Could not get lock /data/.../apt/lists/lock. It is held by process 10355 (apt)\n\
-             E: Unable to lock directory /data/.../apt/lists/\n",
-        );
-        assert!(
-            pkg_lock_contended(&Ok(locked)),
-            "apt lock-held stderr must be recognized as retryable contention"
-        );
-
-        // A clean success is not contention.
-        assert!(!pkg_lock_contended(&Ok(fake_output(true, ""))));
-        // A genuine failure (e.g. no such package) is not lock contention —
-        // retrying it would just waste time, so it must fall through to fail.
-        assert!(!pkg_lock_contended(&Ok(fake_output(
-            false,
-            "E: Unable to locate package nope\n"
-        ))));
-    }
-
     fn fake_output(success: bool, stderr: &str) -> std::process::Output {
         use std::os::unix::process::ExitStatusExt;
         std::process::Output {
@@ -1533,12 +1495,33 @@ mod tests {
         }
     }
 
+    /// Termux `pkg` helper behavior: non-interactive `-y` args, apt lock
+    /// contention classified as retryable (not clean success or genuine apt
+    /// failure), and Python servers pinned to their Termux repo package names.
     #[test]
-    fn uv_provisioned_python_servers_use_their_termux_repo_package_names() {
-        // The Termux pkg backend installs ty and ruff under their PyPI names,
-        // which works because Termux packages them under exactly those names
-        // (verified in termux-packages on 2026-06-10); this test pins the
-        // assumption on croft's side.
+    fn termux_pkg_args_lock_contention_and_python_manifest_names() {
+        assert_eq!(
+            termux_pkg_args("ty"),
+            ["install", "-y", "ty"],
+            "background installs can never answer an apt prompt, so -y is required"
+        );
+        assert_eq!(termux_pkg_args("ruff"), ["install", "-y", "ruff"]);
+
+        let locked = fake_output(
+            false,
+            "E: Could not get lock /data/.../apt/lists/lock. It is held by process 10355 (apt)\n\
+             E: Unable to lock directory /data/.../apt/lists/\n",
+        );
+        assert!(
+            pkg_lock_contended(&Ok(locked)),
+            "apt lock-held stderr must be recognized as retryable contention"
+        );
+        assert!(!pkg_lock_contended(&Ok(fake_output(true, ""))));
+        assert!(!pkg_lock_contended(&Ok(fake_output(
+            false,
+            "E: Unable to locate package nope\n"
+        ))));
+
         for (config, expected) in [
             (crate::lsp::config::ServerConfig::ty(), "ty"),
             (crate::lsp::config::ServerConfig::ruff(), "ruff"),
@@ -1557,36 +1540,69 @@ mod tests {
         }
     }
 
+    /// Platform target lookup prefers specific `<os>-<arch>` over bare `<os>`,
+    /// returns `None` for unsupported targets, and `digest_verdict` verifies
+    /// downloads against the exact key resolved from `targets` (refusing
+    /// mismatched digests, partial maps, or mismatched granularity).
     #[test]
-    fn npm_binary_lands_in_npm_bin_dir() {
-        let prefix = std::path::Path::new("/tmp/croft/servers/vtsls");
-        assert_eq!(
-            npm_bin_in(prefix, "vtsls"),
-            std::path::Path::new("/tmp/croft/servers/vtsls/node_modules/.bin/vtsls"),
-            "npm install --prefix drops executables under <prefix>/node_modules/.bin"
-        );
-    }
+    fn target_entry_and_digest_verdict_enforce_platform_resolution_and_pins() {
+        use sha2::Digest;
 
-    #[test]
-    fn target_entry_prefers_os_arch_then_falls_back_to_bare_os() {
-        // clangd's matrix: universal mac (a bare `macos` key serves any arch),
-        // x86_64-only linux, and no linux-aarch64 build at all.
+        fn url<'a>(t: &'a [(&'a str, &'a str)], os: &str, arch: &str) -> Option<&'a str> {
+            target_entry(t, os, arch).map(|(_, u)| u)
+        }
+
         let targets = [("macos", "MAC"), ("linux-x86_64", "LINUX64")];
-        let url = |os, arch| target_entry(&targets, os, arch).map(|(_, url)| url);
-        assert_eq!(url("macos", "aarch64"), Some("MAC"));
-        assert_eq!(url("macos", "x86_64"), Some("MAC"));
-        assert_eq!(url("linux", "x86_64"), Some("LINUX64"));
-        // Unsupported platform -> None, so the caller falls back to PATH.
-        assert_eq!(url("linux", "aarch64"), None);
-        assert_eq!(url("android", "aarch64"), None);
-    }
+        for (os, arch, expected) in [
+            ("macos", "aarch64", Some("MAC")),
+            ("macos", "x86_64", Some("MAC")),
+            ("linux", "x86_64", Some("LINUX64")),
+            ("linux", "aarch64", None),
+            ("android", "aarch64", None),
+        ] {
+            assert_eq!(url(&targets, os, arch), expected, "{os}-{arch}");
+        }
 
-    #[test]
-    fn target_entry_specific_os_arch_key_wins_over_bare_os() {
-        let targets = [("macos", "GENERIC"), ("macos-aarch64", "ARM")];
-        let url = |os, arch| target_entry(&targets, os, arch).map(|(_, url)| url);
-        assert_eq!(url("macos", "aarch64"), Some("ARM"));
-        assert_eq!(url("macos", "x86_64"), Some("GENERIC"));
+        let layered = [("macos", "GENERIC"), ("macos-aarch64", "ARM")];
+        assert_eq!(url(&layered, "macos", "aarch64"), Some("ARM"));
+        assert_eq!(url(&layered, "macos", "x86_64"), Some("GENERIC"));
+
+        let bytes = b"asset";
+        let real = format!("{:x}", sha2::Sha256::digest(bytes));
+        assert_eq!(digest_verdict(&[], "linux-x86_64", bytes), Ok(()));
+        assert_eq!(
+            digest_verdict(&[("macos-aarch64", real.as_str())], "macos-aarch64", bytes),
+            Ok(())
+        );
+        assert!(digest_verdict(&[("macos-aarch64", "00")], "macos-aarch64", bytes).is_err());
+        assert!(
+            digest_verdict(&[("macos-aarch64", real.as_str())], "linux-x86_64", bytes).is_err(),
+            "a map that pins other platforms but not this one refuses"
+        );
+
+        let universal = b"one asset for every mac";
+        let digest = format!("{:x}", sha2::Sha256::digest(universal));
+        let mac_universal = [("macos", "https://example.invalid/mac.tar.xz")];
+        let (key, _) = target_entry(&mac_universal, "macos", "aarch64").unwrap();
+        assert_eq!(key, "macos");
+        assert_eq!(
+            digest_verdict(&[("macos", digest.as_str())], key, universal),
+            Ok(())
+        );
+        assert_eq!(
+            digest_verdict(&[("macos-aarch64", digest.as_str())], key, universal),
+            Err("the manifest's digest list does not cover this platform's download"),
+            "per-arch digests beside a universal asset are a manifest mistake"
+        );
+
+        let mac_per_arch = [("macos-aarch64", "https://example.invalid/arm.tar.xz")];
+        let (key, _) = target_entry(&mac_per_arch, "macos", "aarch64").unwrap();
+        assert_eq!(key, "macos-aarch64");
+        assert_eq!(
+            digest_verdict(&[("macos", digest.as_str())], key, universal),
+            Err("the manifest's digest list does not cover this platform's download"),
+            "a universal digest beside per-arch assets is refused"
+        );
     }
 
     /// A failed download says why (#872): the transport error reaches the
@@ -1730,109 +1746,69 @@ mod tests {
         );
     }
 
-    /// #465: cargo-dist ships tar.xz archives with the binary inside a
-    /// per-target folder, so the extractor has to find it by name rather than
-    /// expect it at the root, and it must come out executable.
-    #[test]
-    fn a_tar_xz_archive_yields_the_named_binary_wherever_it_sits() {
+    fn make_tar_xz(entry_path: &str, payload: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let mut tar_bytes = Vec::new();
         {
             let mut b = tar::Builder::new(&mut tar_bytes);
-            let script: &[u8] = b"#!/bin/sh\necho csvlens-ok\n";
             let mut h = tar::Header::new_gnu();
-            h.set_size(script.len() as u64);
+            h.set_size(payload.len() as u64);
             h.set_mode(0o755);
             h.set_cksum();
-            b.append_data(&mut h, "csvlens-x86_64-unknown-linux-gnu/csvlens", script)
-                .unwrap();
+            b.append_data(&mut h, entry_path, payload).unwrap();
             b.finish().unwrap();
         }
         let mut xz = Vec::new();
         lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz).unwrap();
-        let dir = std::env::temp_dir().join(format!("croft-tarxz-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("csvlens");
-        extract_tar_xz(&xz, &dir, &target).expect("unpack the tar.xz");
-        assert!(
-            target.is_file(),
-            "the binary lands at <dir>/<bin>: {target:?}"
+        (tar_bytes, xz)
+    }
+
+    /// #465: `extract_tar_xz` locates a nested binary by name and marks it
+    /// executable; `extract_tar_xz_capped` reads `xz_declared_size` from the
+    /// footer and refuses oversized or index-corrupted streams before decoding,
+    /// leaving nothing at the target path.
+    #[test]
+    fn tar_xz_extraction_locates_nested_binary_and_enforces_size_and_index_caps() {
+        let (_, xz) = make_tar_xz(
+            "csvlens-x86_64-unknown-linux-gnu/csvlens",
+            b"#!/bin/sh\necho csvlens-ok\n",
         );
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("csvlens");
+        extract_tar_xz(&xz, dir.path(), &target).expect("unpack the tar.xz");
+        assert!(target.is_file(), "binary lands at <dir>/<bin>: {target:?}");
         let out = Command::new(&target)
             .output()
             .expect("run the extracted binary");
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(out.status.success(), "the extracted binary is executable");
         assert!(String::from_utf8_lossy(&out.stdout).contains("csvlens-ok"));
-    }
 
-    /// A valid archive that expands past the ceiling must not land: the
-    /// download cap covers compressed bytes only, and a high-ratio archive
-    /// would otherwise fill memory and disk during provisioning.
-    #[test]
-    fn a_tar_xz_that_expands_past_the_cap_is_refused() {
-        let mut tar_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut tar_bytes);
-            let payload = vec![0u8; 4096];
-            let mut h = tar::Header::new_gnu();
-            h.set_size(payload.len() as u64);
-            h.set_mode(0o755);
-            h.set_cksum();
-            b.append_data(&mut h, "big/csvlens", &payload[..]).unwrap();
-            b.finish().unwrap();
-        }
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz).unwrap();
-        let dir = std::env::temp_dir().join(format!("croft-tarxz-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("csvlens");
-        let outcome = extract_tar_xz_capped(&xz, &dir, &target, 1024);
-        let landed = target.is_file();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            outcome.is_err(),
-            "a 4 KiB payload under a 1 KiB cap is refused"
-        );
-        assert!(!landed, "and nothing is left at the target");
-    }
-
-    /// An archive that declares more than the ceiling is refused from its
-    /// index, before a byte is decoded: the pure-Rust decoder buffers a
-    /// whole block in memory before it writes, so a sink on its output
-    /// bounds the disk but not the decode itself.
-    #[test]
-    fn an_xz_stream_declares_its_size_and_is_refused_before_decoding() {
-        let mut tar_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut tar_bytes);
-            let payload = vec![0u8; 4096];
-            let mut h = tar::Header::new_gnu();
-            h.set_size(payload.len() as u64);
-            h.set_mode(0o755);
-            h.set_cksum();
-            b.append_data(&mut h, "big/csvlens", &payload[..]).unwrap();
-            b.finish().unwrap();
-        }
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz).unwrap();
-        assert_eq!(
-            xz_declared_size(&xz),
-            Some(tar_bytes.len() as u64),
-            "the index names the tar's size"
-        );
+        let (tar_bytes, mut big_xz) = make_tar_xz("big/csvlens", &[0u8; 4096]);
+        assert_eq!(xz_declared_size(&big_xz), Some(tar_bytes.len() as u64));
         assert_eq!(xz_declared_size(b"not an xz stream"), None);
-        let dir = std::env::temp_dir().join(format!("croft-tarxz-declared-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = extract_tar_xz_capped(&xz, &dir, &dir.join("csvlens"), 1024)
+
+        let cap_dir = tempfile::tempdir().unwrap();
+        let cap_target = cap_dir.path().join("csvlens");
+        let err = extract_tar_xz_capped(&big_xz, cap_dir.path(), &cap_target, 1024)
             .expect_err("a 4 KiB payload under a 1 KiB cap is refused");
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             err.to_string().contains("declares"),
-            "the refusal comes from the index, before decoding: {err}"
+            "refusal comes from the index before decoding: {err}"
         );
+        assert!(!cap_target.is_file(), "nothing lands on refused archive");
+
+        // Corrupt the xz footer magic so the index cannot be located.
+        let n = big_xz.len();
+        big_xz[n - 2] = b'X';
+        assert_eq!(xz_declared_size(&big_xz), None);
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        let corrupt_target = corrupt_dir.path().join("csvlens");
+        let err = extract_tar_xz_capped(&big_xz, corrupt_dir.path(), &corrupt_target, 1 << 20)
+            .expect_err("an archive with an unreadable index is refused");
+        assert!(
+            err.to_string().contains("index"),
+            "refusal names the unreadable index: {err}"
+        );
+        assert!(!corrupt_target.is_file());
     }
 
     /// A background install that ends without producing the binary releases
@@ -1911,68 +1887,6 @@ mod tests {
         );
     }
 
-    /// A manifest that pins digests for some platforms but not this one
-    /// refuses to install here rather than silently skipping the gate; no
-    /// pins at all stays unverified, as every older binary provision is.
-    #[test]
-    fn a_partial_digest_map_refuses_an_unlisted_platform() {
-        let bytes = b"asset";
-        let real = {
-            use sha2::Digest;
-            format!("{:x}", sha2::Sha256::digest(bytes))
-        };
-        assert_eq!(
-            digest_verdict(&[], "linux-x86_64", bytes),
-            Ok(()),
-            "no pins: unverified"
-        );
-        assert_eq!(
-            digest_verdict(&[("macos-aarch64", real.as_str())], "macos-aarch64", bytes),
-            Ok(()),
-            "the platform's pin matches"
-        );
-        assert!(
-            digest_verdict(&[("macos-aarch64", "00")], "macos-aarch64", bytes).is_err(),
-            "a wrong pin refuses"
-        );
-        assert!(
-            digest_verdict(&[("macos-aarch64", real.as_str())], "linux-x86_64", bytes).is_err(),
-            "a map that pins other platforms but not this one refuses"
-        );
-    }
-
-    /// The digest is looked up under the key the URL resolved to, so the
-    /// two maps must agree on granularity: a universal `macos` asset pinned
-    /// under `macos` verifies on any Mac, and a per-arch digest map beside a
-    /// universal asset (or the reverse) is refused as the manifest mistake it
-    /// is, rather than checking bytes against a digest of other bytes.
-    #[test]
-    fn a_digest_is_pinned_to_the_key_the_url_resolved_to() {
-        use sha2::Digest;
-        let universal = b"one asset for every mac";
-        let digest = format!("{:x}", sha2::Sha256::digest(universal));
-        let targets = [("macos", "https://example.invalid/mac.tar.xz")];
-        let (key, _) = target_entry(&targets, "macos", "aarch64").unwrap();
-        assert_eq!(key, "macos");
-        assert_eq!(
-            digest_verdict(&[("macos", digest.as_str())], key, universal),
-            Ok(())
-        );
-        assert_eq!(
-            digest_verdict(&[("macos-aarch64", digest.as_str())], key, universal),
-            Err("the manifest's digest list does not cover this platform's download"),
-            "per-arch digests beside a universal asset are a manifest mistake"
-        );
-        let per_arch = [("macos-aarch64", "https://example.invalid/arm.tar.xz")];
-        let (key, _) = target_entry(&per_arch, "macos", "aarch64").unwrap();
-        assert_eq!(key, "macos-aarch64");
-        assert_eq!(
-            digest_verdict(&[("macos", digest.as_str())], key, universal),
-            Err("the manifest's digest list does not cover this platform's download"),
-            "a universal digest beside per-arch assets is refused, not checked against the wrong bytes"
-        );
-    }
-
     /// A planted symlink named like the binary must not become the binary:
     /// the walk must not follow it, the archive must be refused, and a file
     /// it points at must keep its mode.
@@ -1980,11 +1894,8 @@ mod tests {
     #[test]
     fn a_symlink_in_the_archive_is_refused_and_touches_nothing() {
         use std::os::unix::fs::PermissionsExt;
-        let victim_dir =
-            std::env::temp_dir().join(format!("croft-tarxz-victim-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&victim_dir);
-        std::fs::create_dir_all(&victim_dir).unwrap();
-        let victim = victim_dir.join("victim");
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim = victim_dir.path().join("victim");
         std::fs::write(&victim, "keep me private").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut tar_bytes = Vec::new();
@@ -2001,89 +1912,15 @@ mod tests {
         }
         let mut xz = Vec::new();
         lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz).unwrap();
-        let dir = std::env::temp_dir().join(format!("croft-tarxz-link-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let target = dir.join("csvlens");
-        let outcome = extract_tar_xz(&xz, &dir, &target);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("csvlens");
+        let outcome = extract_tar_xz(&xz, dir.path(), &target);
         let target_is_link =
             std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink());
         let victim_mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&victim_dir);
         assert!(outcome.is_err(), "an archive carrying a link is refused");
         assert!(!target_is_link, "no link is left where the binary would go");
         assert_eq!(victim_mode, 0o600, "the link's target keeps its mode");
-    }
-
-    /// The size ceiling must hold when the stream's index cannot be read:
-    /// a corrupted footer is exactly what a hostile archive would carry, so
-    /// an unreadable index refuses the archive rather than skipping the
-    /// check.
-    #[test]
-    fn a_tar_xz_with_an_unreadable_index_is_refused_before_decoding() {
-        let mut tar_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut tar_bytes);
-            let payload = vec![0u8; 4096];
-            let mut h = tar::Header::new_gnu();
-            h.set_size(payload.len() as u64);
-            h.set_mode(0o755);
-            h.set_cksum();
-            b.append_data(&mut h, "big/csvlens", &payload[..]).unwrap();
-            b.finish().unwrap();
-        }
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut std::io::Cursor::new(&tar_bytes), &mut xz).unwrap();
-        // Corrupt the footer magic so the index cannot be located.
-        let n = xz.len();
-        xz[n - 2] = b'X';
-        assert_eq!(
-            xz_declared_size(&xz),
-            None,
-            "fixture: the index is unreadable"
-        );
-        let dir = std::env::temp_dir().join(format!("croft-tarxz-noindex-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = extract_tar_xz_capped(&xz, &dir, &dir.join("csvlens"), 1 << 20)
-            .expect_err("an archive whose size cannot be read is refused");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            err.to_string().contains("index"),
-            "the refusal names the unreadable index, not a decode error: {err}"
-        );
-    }
-
-    /// The nested install name resolves to a nested directory and the
-    /// binary is found there afterwards.
-    #[test]
-    fn a_nested_install_name_places_and_finds_the_binary() {
-        let dir = std::env::temp_dir().join(format!("croft-nested-name-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let nested = dir.join("alpha").join("csvlens");
-        std::fs::create_dir_all(&nested).unwrap();
-        let bin = nested.join("csvlens");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        let found = managed_binary_path_in(&dir, "alpha/csvlens", "csvlens", None);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            found, bin,
-            "`<servers>/alpha/csvlens/csvlens` is where the key points"
-        );
-    }
-
-    #[test]
-    fn npm_spec_pins_the_version_when_given() {
-        assert_eq!(
-            npm_spec("@vtsls/language-server", Some("0.3.0")),
-            "@vtsls/language-server@0.3.0"
-        );
-        assert_eq!(
-            npm_spec("@vtsls/language-server", None),
-            "@vtsls/language-server",
-            "no pin installs latest"
-        );
     }
 
     /// An executable at `dir/name`.
@@ -2095,11 +1932,12 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// Ubuntu's `apt install clangd-18` leaves only `/usr/bin/clangd-18`; the
-    /// newest such executable on PATH is the toolchain copy croft uses
-    /// (#1211).
+    /// #1211: `versioned_on_path` picks the newest numeric executable (e.g.
+    /// `clangd-18.1` over `clangd-18` and `clangd-9`), returns an absolute
+    /// path even for relative PATH entries, and ignores non-numeric suffixes
+    /// and non-executable files.
     #[test]
-    fn a_versioned_binary_on_path_is_found_newest_first() {
+    fn versioned_on_path_picks_newest_absolute_executable_only() {
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         put_exe(a.path(), "clangd-15", true);
@@ -2116,14 +1954,8 @@ mod tests {
             versioned_on_path("clangd", &path),
             Some(b.path().join("clangd-18.1"))
         );
-    }
 
-    /// A relative PATH entry still yields an absolute path, so the server
-    /// launches from the workspace root, not croft's cwd.
-    #[test]
-    fn a_versioned_binary_on_a_relative_path_entry_is_returned_absolute() {
-        let a = tempfile::tempdir().unwrap();
-        put_exe(a.path(), "clangd-18", true);
+        // Relative PATH entry resolves to an absolute path.
         let cwd = std::env::current_dir().unwrap();
         let mut rel = PathBuf::new();
         for _ in cwd.components().skip(1) {
@@ -2134,14 +1966,9 @@ mod tests {
         let found = versioned_on_path("clangd", rel.as_os_str()).unwrap();
         assert!(found.is_absolute(), "{found:?}");
         assert!(found.ends_with("clangd-18"), "{found:?}");
-    }
 
-    /// Negative: a different tool that shares the prefix (`clangd-tidy`,
-    /// `clangd-indexer`), a bare `clangd-`, a fused `clangd18` and a
-    /// non-executable `clangd-20` are never taken for clangd.
-    #[test]
-    fn only_a_numbered_executable_counts_as_a_versioned_binary() {
-        let a = tempfile::tempdir().unwrap();
+        // Non-numeric siblings, bare/fused names, and non-executables are ignored.
+        let neg = tempfile::tempdir().unwrap();
         for name in [
             "clangd-tidy",
             "clangd-indexer",
@@ -2149,28 +1976,28 @@ mod tests {
             "clangd18",
             "clangd-18x",
         ] {
-            put_exe(a.path(), name, true);
+            put_exe(neg.path(), name, true);
         }
-        put_exe(a.path(), "clangd-20", false);
-        let path = std::env::join_paths([a.path()]).unwrap();
-        assert_eq!(versioned_on_path("clangd", &path), None);
-        assert_eq!(versioned_on_path("taplo", &path), None);
+        put_exe(neg.path(), "clangd-20", false);
+        let neg_path = std::env::join_paths([neg.path()]).unwrap();
+        assert_eq!(versioned_on_path("clangd", &neg_path), None);
+        assert_eq!(versioned_on_path("taplo", &neg_path), None);
     }
 
-    /// A managed uv tool installed under an older pin is stale, so croft
-    /// reinstalls it at the pin it now carries instead of running the old,
-    /// broken copy forever (#1297).
+    /// #1297: `uv_receipt_matches_pin` flags an installed tool whose receipt
+    /// carries an older pin while treating missing, unpinned, or unreadable
+    /// receipts as non-stale so nothing reinstalls in a loop.
     #[test]
-    fn a_uv_receipt_under_another_pin_is_stale() {
+    fn uv_receipt_matches_pin_detects_stale_and_tolerates_unpinned_or_unreadable() {
         let tmp = tempfile::tempdir().unwrap();
-        let tool = tmp.path().join("mcp-server-time");
+        let dir = tmp.path();
+        let tool = dir.join("mcp-server-time");
         std::fs::create_dir_all(&tool).unwrap();
         std::fs::write(
             tool.join("uv-receipt.toml"),
             "[tool]\nrequirements = [{ name = \"mcp-server-time\", specifier = \"==2026.6.4\" }]\n",
         )
         .unwrap();
-        let dir = tmp.path();
         assert!(!uv_receipt_matches_pin(
             dir,
             "mcp-server-time",
@@ -2181,15 +2008,7 @@ mod tests {
             "mcp-server-time",
             Some("2026.6.4")
         ));
-    }
 
-    /// Negative: an unpinned tool (ty, ruff), a missing receipt or an
-    /// unreadable one is never treated as stale, so nothing reinstalls in a
-    /// loop.
-    #[test]
-    fn an_unpinned_or_unreadable_uv_receipt_is_not_stale() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
         assert!(
             uv_receipt_matches_pin(dir, "ty", Some("0.1.0")),
             "no receipt"
@@ -2205,18 +2024,20 @@ mod tests {
         assert!(uv_receipt_matches_pin(dir, "ty", Some("0.1.0")));
     }
 
+    /// Pure package spec formatters, managed install paths (#930), `uv`
+    /// bootstrap fetcher selection, and `prepend_paths` PATH construction.
     #[test]
-    fn uv_spec_uses_double_equals_for_pinning() {
-        // PyPI version pinning is `pkg==X`, not npm's `pkg@X`.
+    fn package_specs_install_paths_and_prepend_paths() {
+        assert_eq!(
+            npm_spec("@vtsls/language-server", Some("0.3.0")),
+            "@vtsls/language-server@0.3.0"
+        );
+        assert_eq!(
+            npm_spec("@vtsls/language-server", None),
+            "@vtsls/language-server"
+        );
         assert_eq!(uv_spec("ruff", Some("0.9.0")), "ruff==0.9.0");
-        assert_eq!(uv_spec("ty", None), "ty", "no pin tracks latest");
-    }
-
-    /// #930: `go install` outside a module needs `@version`, and each pin
-    /// gets its own GOBIN, so bumping the pin installs afresh instead of
-    /// running the copy the old pin left behind.
-    #[test]
-    fn go_installs_pin_the_version_in_the_spec_and_the_install_dir() {
+        assert_eq!(uv_spec("ty", None), "ty");
         assert_eq!(
             go_spec("golang.org/x/tools/gopls", Some("v0.23.0")),
             "golang.org/x/tools/gopls@v0.23.0"
@@ -2225,65 +2046,45 @@ mod tests {
             go_spec("golang.org/x/tools/gopls", None),
             "golang.org/x/tools/gopls@latest"
         );
+
         let servers = Path::new("/home/u/.croft/servers");
         assert_eq!(
+            npm_bin_in(&servers.join("vtsls"), "vtsls"),
+            servers.join("vtsls/node_modules/.bin/vtsls")
+        );
+        assert_eq!(
             go_bin_dir(servers, "gopls", Some("v0.23.0")),
-            servers.join("gopls").join("v0.23.0")
+            servers.join("gopls/v0.23.0")
         );
         assert_eq!(
             go_bin_dir(servers, "gopls", None),
-            servers.join("gopls").join("latest")
+            servers.join("gopls/latest")
         );
-    }
+        assert_eq!(
+            managed_binary_path_in(servers, "alpha/csvlens", "csvlens", None),
+            servers.join("alpha/csvlens/csvlens")
+        );
+        assert_eq!(
+            managed_binary_path_in(servers, "clangd", "clangd", Some("clangd_22/bin/clangd")),
+            servers.join("clangd/clangd_22/bin/clangd")
+        );
 
-    #[test]
-    fn uv_fetch_command_prefers_curl_then_wget_then_gives_up() {
         assert_eq!(
             uv_fetch_command(true, true),
-            Some("curl -LsSf https://astral.sh/uv/install.sh"),
-            "curl wins when both are present"
+            Some("curl -LsSf https://astral.sh/uv/install.sh")
         );
         assert_eq!(
             uv_fetch_command(false, true),
-            Some("wget -qO- https://astral.sh/uv/install.sh"),
-            "wget is the fallback"
+            Some("wget -qO- https://astral.sh/uv/install.sh")
         );
-        assert_eq!(
-            uv_fetch_command(false, false),
-            None,
-            "no fetcher → can't bootstrap uv"
-        );
-    }
+        assert_eq!(uv_fetch_command(false, false), None);
 
-    #[test]
-    fn prepend_paths_puts_the_extra_dir_first() {
-        let dir = PathBuf::from("/opt/croft-test/node/bin");
-        let result = prepend_paths(std::slice::from_ref(&dir));
-        let first = std::env::split_paths(&result).next().unwrap();
-        assert_eq!(
-            first, dir,
-            "the discovered node dir must win over croft's inherited PATH"
-        );
-    }
-
-    #[test]
-    fn prepend_paths_empty_leaves_path_unchanged() {
+        let extra = PathBuf::from("/opt/croft-test/node/bin");
+        let prepended = prepend_paths(std::slice::from_ref(&extra));
+        assert_eq!(std::env::split_paths(&prepended).next().unwrap(), extra);
         assert_eq!(
             prepend_paths(&[]),
             std::env::var_os("PATH").unwrap_or_default()
         );
-    }
-
-    #[test]
-    fn npm_binary_is_detected_only_once_the_bin_dir_is_populated() {
-        // Before install, the bin path doesn't exist; after a file appears
-        // there, `is_file()` (what `npm_command` keys off) flips to true.
-        let tmp = TempDir::new().unwrap();
-        let prefix = tmp.path().join("vtsls");
-        let bin = npm_bin_in(&prefix, "vtsls");
-        assert!(!bin.is_file());
-        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, b"#!/usr/bin/env node\n").unwrap();
-        assert!(bin.is_file());
     }
 }

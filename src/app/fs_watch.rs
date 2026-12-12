@@ -1,3 +1,4 @@
+use crate::idle_wait::SendToUi;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -194,6 +195,15 @@ impl FsWatch {
         self.poll_open_files = Self::stamp_all(open_paths);
     }
 
+    /// Rebaseline only the open paths just reloaded in-app (such as Search
+    /// Replace All, #1052), leaving every other open file's poll stamp
+    /// untouched so unrelated external edits are never hidden.
+    pub fn sync_reloaded_file_mtimes(&mut self, reloaded: &[PathBuf]) {
+        for p in reloaded {
+            self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
+        }
+    }
+
     fn stamp_all(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(SystemTime, u64)>> {
         paths
             .iter()
@@ -324,26 +334,12 @@ impl FsWatch {
         }
         self.watch_new_dirs(new_dirs, &mut out);
         if !affected.is_empty() {
-            // As in `poll`: one refresh of a compact row (#1486) re-reads
-            // every folder it shows, so the others in its chain are skipped.
-            // A bulk change (a checkout, an unpack) touches many folders of
-            // one chain, and refreshing the row once per folder would read
-            // the chain that many times over.
-            let mut reread: BTreeSet<PathBuf> = BTreeSet::new();
-            for dir in affected.iter().rev() {
-                if reread.contains(dir) {
-                    continue;
-                }
-                let idx = tree
-                    .index_of_dir(dir)
-                    .or_else(|| dir.canonicalize().ok().and_then(|c| tree.index_of_dir(&c)));
-                if let Some(idx) = idx {
-                    tree.refresh_children(idx);
-                    if let Some(row) = tree.nodes.get(idx) {
-                        reread.extend(row.shown_paths().map(Path::to_path_buf));
-                    }
-                }
-            }
+            // Bulk-refresh affected folders in one indexed pass (#1015) so
+            // touching thousands of collapsed folders never scans the tree
+            // quadratically or calls `realpath()` per node. Compact-folder
+            // chain deduplication (#1486) lives inside `refresh_dirs`.
+            let dirs: Vec<PathBuf> = affected.iter().cloned().collect();
+            tree.refresh_dirs(&dirs);
             self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
             out.dirs_changed = true;
             out.finder_relevant = affected.iter().any(|p| !self.is_noise_event_path(p));
@@ -435,22 +431,9 @@ impl FsWatch {
             self.poll_interval = Self::back_off(poll_start);
             return out;
         }
-        // One refresh of a compact row (#1486) re-reads every folder it
-        // shows, so the others in its chain are skipped: a chain just
-        // expanded is all new stamps, and refreshing the row once per folder
-        // would read the chain that many times over.
-        let mut reread: BTreeSet<PathBuf> = BTreeSet::new();
-        for dir in changed_dirs.iter().rev() {
-            if reread.contains(dir) {
-                continue;
-            }
-            if let Some(idx) = tree.index_of_dir(dir) {
-                tree.refresh_children(idx);
-                if let Some(row) = tree.nodes.get(idx) {
-                    reread.extend(row.shown_paths().map(Path::to_path_buf));
-                }
-            }
-        }
+        // Bulk-refresh polled dirs with the same compact-chain dedup and
+        // indexed lookup (#1486, #1015).
+        tree.refresh_dirs(&changed_dirs);
         self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
         out.dirs_changed = true;
         out.finder_relevant = changed_dirs
@@ -464,7 +447,7 @@ impl FsWatch {
     /// last poll saw. A path we have no previous stamp for (a tab just opened)
     /// is only baselined — it is not a change — and a path that has gone away
     /// with its tab simply drops out.
-    fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
+    pub(super) fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
         let current = Self::stamp_all(open_paths);
         let changed = current.iter().any(
             |(path, stamp)| matches!(self.poll_open_files.get(path), Some(old) if old != stamp),
@@ -508,7 +491,7 @@ impl FsWatch {
             // Until it is installed, the adaptive poll covers the tree.
             crate::startup_gate::wait();
             if let Ok(pair) = Self::spawn_watcher_sharing(&root, shares) {
-                let _ = init_tx.send(pair);
+                let _ = init_tx.send_to_ui(pair);
             }
         });
         init_rx
@@ -523,8 +506,10 @@ impl FsWatch {
         use notify::RecursiveMode;
         use notify_debouncer_full::new_debouncer;
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut debouncer = new_debouncer(Duration::from_millis(100), None, tx)
-            .context("creating filesystem watcher")?;
+        let mut debouncer = new_debouncer(Duration::from_millis(100), None, move |result| {
+            let _ = tx.send_to_ui(result);
+        })
+        .context("creating filesystem watcher")?;
         // The watcher backend is fundamentally different on the two
         // first-class targets, so the install strategy MUST differ too -
         // a single uniform strategy is pathological on one of them:

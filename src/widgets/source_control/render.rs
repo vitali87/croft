@@ -421,8 +421,18 @@ impl SourceControlPanel {
         // Optional feedback line: its first line only, cut at the panel's
         // edge. Git's output runs to several lines and past any sidebar, and
         // an uncapped `set_string` painted it across the editor (#858).
+        // Leave a section header and file row when there are changes to stage.
+        let reserved_rows = if self.entries.is_empty() {
+            0
+        } else {
+            1 + MESSAGE_LIST_MIN_ROWS // separator and list
+        };
+        let feedback_space = inner
+            .bottom()
+            .saturating_sub(y)
+            .saturating_sub(reserved_rows);
         if let Some(msg) = self.commit_feedback.as_ref()
-            && y < inner.y + inner.height
+            && feedback_space > 0
         {
             let style = if self.commit_feedback_is_error {
                 Style::default().fg(cx.theme.ui(Color::Rgb(0xe7, 0x70, 0x70)))
@@ -432,15 +442,15 @@ impl SourceControlPanel {
             // git's headline (#858), wrapped to the panel: a refusal ran on
             // past its edge into the editor, which painted over it (#989).
             let line = crate::git::headline(msg);
-            let rows = wrap_feedback(line, inner.width as usize, FEEDBACK_MAX_ROWS);
+            let max_rows = FEEDBACK_MAX_ROWS.min(usize::from(feedback_space));
+            let rows = wrap_feedback(line, inner.width as usize, max_rows);
             for row in &rows {
-                if y >= inner.y + inner.height {
-                    break;
-                }
                 buf.set_stringn(inner.x, y, row, inner.width as usize, style);
                 y += 1;
             }
-            y += 1;
+            if rows.len() < usize::from(feedback_space) {
+                y += 1;
+            }
         }
 
         // Thin separator line.
@@ -680,7 +690,7 @@ impl SourceControlPanel {
                     let mut badge_style = Style::default()
                         .fg(badge_color(entry.kind, cx.theme))
                         .add_modifier(Modifier::BOLD);
-                    let mut icon_style = Style::default().fg(cx.theme.ui(icon.color));
+                    let mut icon_style = Style::default().fg(cx.theme.icon_fg(icon.color));
                     let mut path_style = Style::default().fg(cx.theme.ui(Color::White));
                     if let Some(bg) = row_bg {
                         badge_style = badge_style.bg(bg);

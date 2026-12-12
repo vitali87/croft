@@ -2,6 +2,7 @@
 //! its token stream into the editor's batches.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// A fresh batch of semantic tokens for a document, pushed to the editor
 /// to overlay on the tree-sitter highlights. Unlike the navigation
@@ -175,7 +176,7 @@ impl WorkerState {
                 path_clone.display(),
                 data.len() / 5
             ));
-            let _ = tx.send(SemanticTokensUpdate {
+            let _ = tx.send_to_ui(SemanticTokensUpdate {
                 path: path_clone,
                 seq,
                 generation,
@@ -244,7 +245,7 @@ impl WorkerState {
                 end.line,
                 data.len() / 5
             ));
-            let _ = tx.send(SemanticTokensUpdate {
+            let _ = tx.send_to_ui(SemanticTokensUpdate {
                 path: path_clone,
                 seq,
                 generation,

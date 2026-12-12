@@ -32,6 +32,11 @@ use serde::{Deserialize, Serialize};
 /// Env var naming the host croft's socket, exported into every pane.
 pub const SOCK_ENV: &str = "CROFT_VIEW_SOCK";
 
+/// Env var naming the originating terminal pane's uid, exported alongside
+/// [`SOCK_ENV`] so `croft edit --wait` can return focus to that pane when the
+/// user closes the tab (#1039).
+pub const PANE_UID_ENV: &str = "CROFT_PANE_UID";
+
 /// The bound socket's path, published to every pane spawned after the bind.
 ///
 /// A `OnceLock` rather than the process environment (#362). portable-pty
@@ -64,6 +69,13 @@ pub struct ViewRequest {
     /// wire when absent, so an older croft still reads the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<(usize, usize)>,
+    /// True when the caller is `croft edit --wait` blocking on this tab (#1039).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait: bool,
+    /// Terminal pane uid (`CROFT_PANE_UID`) that launched `croft edit --wait`,
+    /// so closing the tab returns focus to that pane (#1039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_uid: Option<u64>,
 }
 
 /// The server's answer. `Err` carries a message the client prints verbatim,
@@ -75,6 +87,10 @@ pub enum ViewReply {
     Err { message: String },
 }
 
+fn caller_pane_uid() -> Option<u64> {
+    std::env::var(PANE_UID_ENV).ok()?.parse::<u64>().ok()
+}
+
 impl ViewRequest {
     pub fn new(path: &Path) -> Self {
         use std::os::unix::ffi::OsStrExt;
@@ -82,6 +98,8 @@ impl ViewRequest {
             path: path.as_os_str().as_bytes().to_vec(),
             probe: false,
             at: None,
+            wait: false,
+            pane_uid: None,
         }
     }
 
@@ -93,10 +111,21 @@ impl ViewRequest {
         }
     }
 
+    /// Open `path` for `croft edit --wait` from `pane_uid` (#1039).
+    pub fn for_wait(path: &Path, at: Option<(usize, usize)>, pane_uid: Option<u64>) -> Self {
+        Self {
+            at,
+            wait: true,
+            pane_uid,
+            ..Self::new(path)
+        }
+    }
+
     /// "Is `path` still open?" (#620).
     pub fn probe(path: &Path) -> Self {
         Self {
             probe: true,
+            pane_uid: caller_pane_uid(),
             ..Self::new(path)
         }
     }
@@ -763,7 +792,7 @@ const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 /// as it was last saved, rather than hanging forever. A path that does not
 /// exist yet is created empty first, as any `$EDITOR` would start it (#848).
 pub fn edit(target: &std::ffi::OsStr, wait: bool, cache_dir: &Path) -> anyhow::Result<()> {
-    run(Verb::Edit, target, None, cache_dir)?;
+    run_with_wait(Verb::Edit, target, None, cache_dir, wait)?;
     if !wait {
         return Ok(());
     }
@@ -924,6 +953,16 @@ pub fn run(
     as_hint: Option<&str>,
     cache_dir: &Path,
 ) -> anyhow::Result<()> {
+    run_with_wait(verb, target, as_hint, cache_dir, false)
+}
+
+fn run_with_wait(
+    verb: Verb,
+    target: &std::ffi::OsStr,
+    as_hint: Option<&str>,
+    cache_dir: &Path,
+    wait: bool,
+) -> anyhow::Result<()> {
     let v = verb.name();
     let socket = match std::env::var_os(SOCK_ENV).filter(|s| !s.is_empty()) {
         Some(s) => PathBuf::from(s),
@@ -959,7 +998,7 @@ pub fn run(
         resolve_located(verb, &std::env::current_dir()?, Path::new(target))?
     };
 
-    let opened = open_in_croft(v, &socket, &path, at);
+    let opened = open_in_croft(v, &socket, &path, at, wait);
     // Nor does one whose croft cannot open it: a stale socket (the croft
     // that set it has exited) or a refusal takes back the empty file created
     // just above, and never a file that was already there (#848).
@@ -1004,8 +1043,14 @@ fn open_in_croft(
     socket: &Path,
     path: &Path,
     at: Option<(usize, usize)>,
+    wait: bool,
 ) -> anyhow::Result<()> {
-    match send(socket, &ViewRequest::at(path, at)) {
+    let req = if wait {
+        ViewRequest::for_wait(path, at, caller_pane_uid())
+    } else {
+        ViewRequest::at(path, at)
+    };
+    match send(socket, &req) {
         Ok(ViewReply::Ok) => Ok(()),
         Ok(ViewReply::Err { message }) => anyhow::bail!("croft {v}: {message}"),
         Err(e)
@@ -1069,42 +1114,45 @@ mod tests {
         assert_eq!(wait_step(Ok(ViewReply::Ok)), WaitStep::CannotWait);
     }
 
+    /// Relative arguments resolve against the client's cwd, absolute ones pass
+    /// through untouched, and a literal `~` stays a filename because the shell
+    /// already expanded unquoted tildes before exec.
     #[test]
-    fn a_relative_argument_resolves_against_the_clients_cwd_not_the_servers() {
-        // The whole reason the client resolves: croft's idea of a pane's cwd
-        // is a scraped approximation, and `cd` moves the truth every time.
-        assert_eq!(
-            resolve(Path::new("/home/u/proj"), Path::new("report.pdf")),
-            PathBuf::from("/home/u/proj/report.pdf")
-        );
-        assert_eq!(
-            resolve(Path::new("/home/u/proj"), Path::new("../out/a.png")),
-            PathBuf::from("/home/u/proj/../out/a.png")
-        );
+    fn resolve_handles_relative_absolute_and_literal_tilde_paths() {
+        for (label, cwd, arg, expected) in [
+            (
+                "relative file",
+                "/home/u/proj",
+                "report.pdf",
+                "/home/u/proj/report.pdf",
+            ),
+            (
+                "relative parent",
+                "/home/u/proj",
+                "../out/a.png",
+                "/home/u/proj/../out/a.png",
+            ),
+            ("absolute", "/home/u", "/etc/hosts", "/etc/hosts"),
+            ("literal tilde", "/w", "~", "/w/~"),
+        ] {
+            assert_eq!(
+                resolve(Path::new(cwd), Path::new(arg)),
+                PathBuf::from(expected),
+                "{label}"
+            );
+        }
     }
 
+    /// #1606: `file:line` and `file:line:col` resolve to the file and 0-based
+    /// caret position without creating a `file:line` file, while existing
+    /// literal names, non-files, and non-numeric suffixes are not split.
     #[test]
-    fn an_absolute_argument_is_left_exactly_alone() {
-        assert_eq!(
-            resolve(Path::new("/home/u"), Path::new("/etc/hosts")),
-            PathBuf::from("/etc/hosts")
-        );
-    }
-
-    /// A 300-line `big.txt` in a fresh dir, as in #1606's repro.
-    fn big_txt() -> tempfile::TempDir {
+    fn split_location_and_resolve_located_handle_file_line_col_and_negatives() {
         let dir = tempfile::tempdir().unwrap();
-        let text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
-        std::fs::write(dir.path().join("big.txt"), text).unwrap();
-        dir
-    }
-
-    /// #1606: `file:line` and `file:line:col` name the file and a 0-based
-    /// caret position, relative or absolute.
-    #[test]
-    fn a_file_line_argument_names_the_file_and_the_line() {
-        let dir = big_txt();
         let big = dir.path().join("big.txt");
+        let text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&big, text).unwrap();
+
         assert_eq!(
             split_location(dir.path(), Path::new("big.txt:150")),
             Some((big.clone(), (149, 0)))
@@ -1116,19 +1164,13 @@ mod tests {
         let absolute = format!("{}:7", big.display());
         assert_eq!(
             split_location(Path::new("/"), Path::new(&absolute)),
-            Some((big, (6, 0)))
+            Some((big.clone(), (6, 0)))
         );
-    }
 
-    /// #1606: `croft edit big.txt:150` opens big.txt at line 150 and creates
-    /// nothing; `croft view` takes the same argument.
-    #[test]
-    fn edit_and_view_of_file_line_open_the_file_and_create_nothing() {
-        let dir = big_txt();
         for verb in [Verb::Edit, Verb::View] {
             let (path, created, at) =
                 resolve_located(verb, dir.path(), Path::new("big.txt:150:3")).unwrap();
-            assert_eq!(path, dir.path().join("big.txt"));
+            assert_eq!(path, big);
             assert_eq!(created, None);
             assert_eq!(at, Some((149, 2)));
         }
@@ -1137,27 +1179,7 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["big.txt"], "no file named big.txt:150 appeared");
-    }
 
-    /// The request carries the location to croft, and a request without one
-    /// reads as before.
-    #[test]
-    fn the_location_travels_in_the_request_only_when_there_is_one() {
-        let path = Path::new("/w/big.txt");
-        let line = serde_json::to_string(&ViewRequest::at(path, Some((149, 2)))).unwrap();
-        let back: ViewRequest = serde_json::from_str(&line).unwrap();
-        assert_eq!(back.at, Some((149, 2)));
-        let plain = serde_json::to_string(&ViewRequest::new(path)).unwrap();
-        assert!(!plain.contains("\"at\""), "{plain}");
-        let old: ViewRequest = serde_json::from_str(r#"{"path":[47]}"#).unwrap();
-        assert_eq!(old.at, None);
-    }
-
-    /// Negative (#1606): a file literally named `a:1` is itself, and a suffix
-    /// whose prefix is no file, or is not a number, is no location.
-    #[test]
-    fn a_name_that_exists_or_has_no_file_before_the_suffix_is_not_split() {
-        let dir = big_txt();
         std::fs::write(dir.path().join("a:1"), "x").unwrap();
         std::fs::create_dir(dir.path().join("sub")).unwrap();
         for arg in [
@@ -1173,7 +1195,9 @@ mod tests {
         ] {
             assert_eq!(split_location(dir.path(), Path::new(arg)), None, "{arg}");
         }
-        // `croft edit` of a new name ending in a number still creates it.
+
+        // `croft edit` of a new name ending in a number still creates it, and
+        // an existing literal `a:1` opens as itself.
         let (path, created, at) =
             resolve_located(Verb::Edit, dir.path(), Path::new("notes:2")).unwrap();
         assert_eq!(path, dir.path().join("notes:2"));
@@ -1183,12 +1207,80 @@ mod tests {
         assert_eq!((path, created, at), (dir.path().join("a:1"), None, None));
     }
 
-    /// #848: `croft edit TODO.md` on a file not yet on disk was refused, so
-    /// `EDITOR="croft edit --wait"` broke for any tool that names a file it
-    /// has not written, where `vim` or `code --wait` start one.
+    /// `ViewRequest` round-trips optional locations (#1606), legacy payloads
+    /// without `at`, non-UTF-8 paths, and paths containing newlines as a
+    /// single JSON line.
     #[test]
-    fn edit_creates_a_missing_file_in_an_existing_directory() {
+    fn view_request_wire_round_trips_locations_non_utf8_and_newlines() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new("/w/big.txt");
+        let line = serde_json::to_string(&ViewRequest::at(path, Some((149, 2)))).unwrap();
+        let back: ViewRequest = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.at, Some((149, 2)));
+        let plain = serde_json::to_string(&ViewRequest::new(path)).unwrap();
+        assert!(!plain.contains("\"at\""), "{plain}");
+        let old: ViewRequest = serde_json::from_str(r#"{"path":[47]}"#).unwrap();
+        assert_eq!(old.at, None);
+
+        let raw = std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe-broken.png");
+        let non_utf8 = PathBuf::from(raw);
+        assert!(
+            non_utf8.to_str().is_none(),
+            "fixture must be invalid UTF-8, or this test proves nothing"
+        );
+        let wire = serde_json::to_string(&ViewRequest::new(&non_utf8)).unwrap();
+        let back: ViewRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.to_path(), non_utf8);
+
+        let with_newline = PathBuf::from("/tmp/two\nlines.pdf");
+        let wire = serde_json::to_string(&ViewRequest::new(&with_newline)).unwrap();
+        assert!(!wire.contains('\n'), "the encoded form must be one line");
+        let back: ViewRequest = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.to_path(), with_newline);
+    }
+
+    /// #848: `croft edit` creates a missing file in an existing folder without
+    /// truncating existing files or creating folders/trailing-slash paths;
+    /// `croft view` never creates files and keeps `croft view:` refusal text.
+    #[test]
+    fn resolve_target_edit_and_view_creation_and_refusals() {
         let dir = tempfile::tempdir().unwrap();
+
+        for target in ["new.md", "no/such/new.md"] {
+            let err = resolve_target(Verb::View, dir.path(), Path::new(target))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("croft view: no such file") && err.contains("new.md"),
+                "{err}"
+            );
+            assert!(!err.contains("edit"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "view must create nothing"
+        );
+
+        let err = resolve_target(Verb::Edit, dir.path(), Path::new("no/such/TODO.md"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("croft edit: ")
+                && err.contains("no such directory")
+                && err.contains("TODO.md"),
+            "names the command, reason, and path: {err}"
+        );
+        assert!(!dir.path().join("no").exists(), "no folders were created");
+
+        let slash = resolve_target(Verb::Edit, dir.path(), Path::new("newdir/"));
+        assert!(slash.is_err(), "{slash:?}");
+        assert!(
+            !dir.path().join("newdir").exists(),
+            "trailing slash must create neither a file nor a folder"
+        );
+
         let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("TODO.md")).unwrap();
         assert_eq!(path, dir.path().join("TODO.md"));
         assert!(created.is_some(), "this call made it");
@@ -1198,7 +1290,7 @@ mod tests {
             "the new file is created empty"
         );
 
-        // An existing file is opened as it is, never truncated.
+        // An existing file is opened as-is by both edit and view.
         std::fs::write(&path, "keep me").unwrap();
         let (_, created) = resolve_target(Verb::Edit, dir.path(), Path::new("TODO.md")).unwrap();
         assert_eq!(
@@ -1206,14 +1298,27 @@ mod tests {
             "an existing file is not this call's to take back"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep me");
+        assert_eq!(
+            resolve_target(Verb::View, dir.path(), Path::new("TODO.md")).unwrap(),
+            (path, None)
+        );
     }
 
-    /// #848 review: a `croft edit` whose croft cannot open the file takes
-    /// back the empty file it created. Only that one: an empty file another
-    /// process has put at the same path since is left alone.
+    /// #848: `take_back` removes the empty file this call created, leaving
+    /// written-to files and same-named replacements (different inode) intact.
     #[test]
-    fn only_the_file_this_call_created_is_taken_back() {
+    fn take_back_removes_only_an_unchanged_empty_file_created_by_this_call() {
         let dir = tempfile::tempdir().unwrap();
+
+        let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("new.md")).unwrap();
+        take_back(&path, created.unwrap());
+        assert!(!path.exists(), "the empty file this call made is gone");
+
+        let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("kept.md")).unwrap();
+        std::fs::write(&path, "written since").unwrap();
+        take_back(&path, created.unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "written since");
+
         let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("TODO.md")).unwrap();
         let created = created.expect("this call made it");
         // Made while the first exists, so it cannot reuse its inode.
@@ -1227,145 +1332,18 @@ mod tests {
         );
     }
 
-    /// #848 guard: the empty file this call created, still in place, is
-    /// taken back; one it created but that has since been written to, or a
-    /// file that was already there, is not.
+    /// Socket paths stay inside the cache dir, carry a readable pid prefix
+    /// with a unique nonce tail within the `AF_UNIX` limit, and `pid_of_socket`
+    /// still parses legacy pre-nonce names while rejecting non-socket names.
     #[test]
-    fn the_created_file_is_taken_back_while_it_is_still_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("new.md")).unwrap();
-        take_back(&path, created.unwrap());
-        assert!(!path.exists(), "the empty file this call made is gone");
-
-        let (path, created) = resolve_target(Verb::Edit, dir.path(), Path::new("kept.md")).unwrap();
-        std::fs::write(&path, "written since").unwrap();
-        take_back(&path, created.unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "written since");
-    }
-
-    /// #848: an editor creates a file, not the folders above it, and the
-    /// refusal names `croft edit`, the command the user typed.
-    #[test]
-    fn edit_refuses_a_missing_directory_and_says_croft_edit() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = resolve_target(Verb::Edit, dir.path(), Path::new("no/such/TODO.md"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.starts_with("croft edit: ") && err.contains("no such directory"),
-            "names the command and the reason: {err}"
-        );
-        assert!(err.contains("TODO.md"), "names the path: {err}");
-        assert!(!dir.path().join("no").exists(), "no folders were created");
-    }
-
-    /// `croft view` keeps refusing a missing file, as there is nothing to
-    /// preview, and creates nothing on the way out (#848).
-    #[test]
-    fn view_still_refuses_a_missing_file_and_creates_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = resolve_target(Verb::View, dir.path(), Path::new("nope.pdf"))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.starts_with("croft view: no such file") && err.contains("nope.pdf"),
-            "{err}"
-        );
-        assert!(!dir.path().join("nope.pdf").exists());
-
-        std::fs::write(dir.path().join("here.pdf"), "x").unwrap();
-        assert_eq!(
-            resolve_target(Verb::View, dir.path(), Path::new("here.pdf")).unwrap(),
-            (dir.path().join("here.pdf"), None)
-        );
-    }
-
-    /// #848 guard: `croft edit newdir/` names a folder, not a file. The
-    /// trailing slash must not be read as a new file called `newdir`.
-    #[test]
-    fn edit_never_turns_a_path_ending_in_a_slash_into_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = resolve_target(Verb::Edit, dir.path(), Path::new("newdir/"));
-        assert!(err.is_err(), "{err:?}");
-        assert!(
-            !dir.path().join("newdir").exists(),
-            "neither a file nor a folder was created"
-        );
-    }
-
-    /// #848 guard: only `edit` creates. The refusal wording stays `view`'s
-    /// own, and a missing folder is refused as a missing file, not created.
-    #[test]
-    fn view_never_creates_even_where_edit_would() {
-        let dir = tempfile::tempdir().unwrap();
-        for target in ["new.md", "no/such/new.md"] {
-            let err = resolve_target(Verb::View, dir.path(), Path::new(target))
-                .unwrap_err()
-                .to_string();
-            assert!(err.starts_with("croft view: no such file"), "{err}");
-            assert!(!err.contains("edit"), "{err}");
-        }
-        assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            0,
-            "nothing was created"
-        );
-    }
-
-    #[test]
-    fn a_tilde_is_a_filename_here_because_the_shell_already_had_its_turn() {
-        // Every shell croft spawns expands `~` before exec, so one arriving
-        // here was quoted and means a file of that name.
-        assert_eq!(
-            resolve(Path::new("/w"), Path::new("~")),
-            PathBuf::from("/w/~")
-        );
-    }
-
-    #[test]
-    fn a_path_that_is_not_utf8_survives_the_round_trip() {
-        // The reason `path` is bytes. A lossy String would turn this into
-        // U+FFFD and the server would open a different file, or none.
-        use std::os::unix::ffi::OsStrExt;
-        let raw = std::ffi::OsStr::from_bytes(b"/tmp/\xff\xfe-broken.png");
-        let original = PathBuf::from(raw);
-        assert!(
-            original.to_str().is_none(),
-            "fixture must be invalid UTF-8, or this test proves nothing"
-        );
-        let wire = serde_json::to_string(&ViewRequest::new(&original)).unwrap();
-        let back: ViewRequest = serde_json::from_str(&wire).unwrap();
-        assert_eq!(back.to_path(), original);
-    }
-
-    #[test]
-    fn a_path_with_a_newline_survives_because_the_encoding_is_not_the_delimiter() {
-        // The wire is line-delimited, so a raw path containing `\n` would
-        // truncate the request if it were written unencoded. JSON escapes it.
-        let original = PathBuf::from("/tmp/two\nlines.pdf");
-        let wire = serde_json::to_string(&ViewRequest::new(&original)).unwrap();
-        assert!(!wire.contains('\n'), "the encoded form must be one line");
-        let back: ViewRequest = serde_json::from_str(&wire).unwrap();
-        assert_eq!(back.to_path(), original);
-    }
-
-    #[test]
-    fn the_socket_is_keyed_by_pid_so_two_crofts_do_not_contend() {
-        // The name is `view-<pid>-<nonce>.sock` now, so this pins the two
-        // properties rather than the spelling: different crofts never share a
-        // path, and the pid stays readable, which is what the sweep needs to
-        // tell a dead croft's socket from a live one's.
+    fn socket_path_and_pid_of_socket_preserve_pid_nonce_and_legacy_format() {
         let dir = Path::new("/c");
-        // NOT `assert_ne!(socket_path(dir, 10), socket_path(dir, 11))`: the
-        // nonce alone makes any two calls differ, so that assertion holds
-        // even if the pid were dropped from the name entirely. It reads as
-        // evidence for a property it cannot see. Both pids being READABLE
-        // back out is the property the sweep actually depends on, and it
-        // implies the paths differ.
         let ten = socket_path(dir, 10);
         let eleven = socket_path(dir, 11);
-        let name = ten.file_name().unwrap().to_str().unwrap();
-        assert_eq!(pid_of_socket(name), Some(10));
+        assert_eq!(
+            pid_of_socket(ten.file_name().unwrap().to_str().unwrap()),
+            Some(10)
+        );
         assert_eq!(
             pid_of_socket(eleven.file_name().unwrap().to_str().unwrap()),
             Some(11)
@@ -1374,6 +1352,29 @@ mod tests {
             ten.starts_with("/c"),
             "and it stays in the cache dir: {ten:?}"
         );
+
+        let a = socket_path(Path::new("/tmp/croft-test"), 4242);
+        let b = socket_path(Path::new("/tmp/croft-test"), 4242);
+        let name_a = a.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            pid_of_socket(name_a),
+            Some(4242),
+            "the sweep must read the pid"
+        );
+        assert_ne!(a, b, "two binds by one pid must not collide on one name");
+        assert!(
+            name_a.len() < 104,
+            "the whole name has to fit an AF_UNIX path with room for the dir"
+        );
+
+        for (name, expected) in [
+            ("view-77.sock", Some(77)),
+            ("view-77-a1b2c3.sock", Some(77)),
+            ("not-a-view-socket", None),
+            ("view-notapid.sock", None),
+        ] {
+            assert_eq!(pid_of_socket(name), expected, "{name}");
+        }
     }
 
     /// Serve connections from a NON-blocking listener until told to stop,
@@ -1418,62 +1419,59 @@ mod tests {
         })
     }
 
-    /// The one refusal `send` retries is retried, and the retry is what
-    /// produces the success (#362).
-    ///
-    /// The connection COUNT is the assertion that matters. Asserting only the
-    /// reply would pass if the server had answered `Ok` first time, which is
-    /// the same green a deleted retry produces.
+    /// #362: a frame-budget refusal is retried exactly once (succeeding when
+    /// the second attempt answers `Ok`, and stopping after two attempts when
+    /// croft keeps refusing rather than looping forever).
     #[test]
-    fn a_frame_budget_refusal_is_retried_once_and_then_succeeds() {
+    fn frame_budget_refusal_retries_once_and_stops_after_second_refusal() {
         let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("v.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = serve_counting(listener, std::sync::Arc::clone(&stop), |i| {
+
+        let sock1 = tmp.path().join("v1.sock");
+        let listener1 = std::os::unix::net::UnixListener::bind(&sock1).unwrap();
+        let stop1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server1 = serve_counting(listener1, std::sync::Arc::clone(&stop1), |i| {
             if i == 0 {
                 retryable_refusal()
             } else {
                 ViewReply::Ok
             }
         });
+        let reply = send(&sock1, &ViewRequest::new(Path::new("/tmp/x"))).unwrap();
+        stop1.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = server1.join().unwrap();
+        assert_eq!(reply, ViewReply::Ok, "second attempt should succeed");
+        assert_eq!(seen, 2, "success must come from a second connection");
 
-        let reply = send(&sock, &ViewRequest::new(Path::new("/tmp/x"))).unwrap();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let seen = server.join().unwrap();
-
+        let sock2 = tmp.path().join("v2.sock");
+        let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+        let stop2 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server2 = serve_counting(listener2, std::sync::Arc::clone(&stop2), |_| {
+            retryable_refusal()
+        });
+        let reply = send(&sock2, &ViewRequest::new(Path::new("/tmp/x"))).unwrap();
+        // Long enough that a looping client would have made more attempts.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = server2.join().unwrap();
         assert_eq!(
             reply,
-            ViewReply::Ok,
-            "the refusal names croft's own frame budget, which the client had \
-             no part in, so a second attempt is owed"
+            retryable_refusal(),
+            "a croft refusing twice is reported, not retried forever"
         );
-        assert_eq!(
-            seen, 2,
-            "and the success must come from a SECOND connection: delete the \
-             retry and this is 1 with the refusal returned"
-        );
+        assert_eq!(seen, 2, "exactly two attempts, not {seen}");
     }
 
-    /// A refusal croft sent before the request was written is still read
-    /// (#2377).
-    ///
-    /// Croft refuses a request that misses its frame and closes; a client
-    /// descheduled between `connect` and the write then finds the socket
-    /// closed. The pair below is that moment made exact: croft's end has
-    /// written the refusal and gone before the client writes a byte. Without
-    /// the read-through the client returns the `EPIPE` and `send` never sees
-    /// the one reply it retries, which is what printed "Broken pipe" at a busy
-    /// shell (and failed `a_view_request_from_a_pane_opens_the_file_in_the_editor`
-    /// on a loaded CI runner).
+    /// #2377/#2820: when writing the request hits `BrokenPipe` because croft
+    /// already closed the socket, `exchange` reads through a queued refusal,
+    /// preserves `BrokenPipe` if nothing was sent, and reports malformed reply
+    /// bytes as `InvalidData`.
     #[test]
-    fn a_refusal_sent_before_the_request_is_written_is_still_read() {
+    fn exchange_broken_pipe_reads_through_reply_or_surfaces_error() {
         use std::os::unix::net::UnixStream;
+
+        // Shut down, not only dropped: hold a cloned fd so the write fails
+        // deterministically even if another thread forks (#2820).
         let (mut gone, closed) = UnixStream::pair().unwrap();
-        // Shut down, not only dropped: a program another test starts at
-        // this moment holds a copy of `closed` until it runs, and dropping
-        // ours alone leaves that copy's end open (#2820). The copy is held
-        // here, so the write fails whatever runs beside this test.
         let copy = closed.try_clone().unwrap();
         closed.shutdown(std::net::Shutdown::Both).unwrap();
         drop(closed);
@@ -1488,79 +1486,26 @@ mod tests {
         write_reply(&mut croft, &retryable_refusal()).unwrap();
         croft.shutdown(std::net::Shutdown::Both).unwrap();
         drop(croft);
-
         assert_eq!(
             exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap(),
             retryable_refusal(),
-            "the refusal is croft's answer and `send` retries it, so the broken \
-             write must not hide it"
+            "queued refusal must still be read through EPIPE so send can retry it"
         );
-    }
 
-    /// A broken pipe with nothing behind it is still the write error (#2377).
-    ///
-    /// The read-through is for an answer croft gave; a croft that closed
-    /// without one must not turn into "closed without replying", which
-    /// describes a request croft read.
-    #[test]
-    fn a_broken_pipe_with_no_reply_is_reported_as_the_write_error() {
-        let (mut client, croft) = std::os::unix::net::UnixStream::pair().unwrap();
-        // Shut down before it is dropped, with a copy held, as above (#2820).
+        let (mut client, croft) = UnixStream::pair().unwrap();
         let copy = croft.try_clone().unwrap();
         croft.shutdown(std::net::Shutdown::Both).unwrap();
         drop(croft);
-
         let err = exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
         drop(copy);
-    }
 
-    /// A malformed reply behind a broken pipe is reported as malformed.
-    ///
-    /// Something answered, so this is not a croft that is gone: reported as
-    /// the write error, it became `NoCroft` and sent git's sequence editor to
-    /// its fallback editor, while the same reply after a write that went
-    /// through is reported as the bad reply it is.
-    #[test]
-    fn a_malformed_reply_behind_a_broken_pipe_is_reported_as_malformed() {
-        use std::os::unix::net::UnixStream;
         let (mut client, mut croft) = UnixStream::pair().unwrap();
         croft.write_all(b"not a reply\n").unwrap();
         croft.shutdown(std::net::Shutdown::Both).unwrap();
         drop(croft);
-
         let err = exchange(&mut client, &ViewRequest::new(Path::new("/tmp/x"))).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
-    }
-
-    /// One retry, not a loop (#362).
-    ///
-    /// Nothing else in the suite would catch the `if` becoming a `while`, and
-    /// a croft wedged for a whole frame would then hold the user's shell for
-    /// as long as it stayed wedged.
-    #[test]
-    fn the_frame_budget_retry_is_one_attempt_not_a_loop() {
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("v.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = serve_counting(listener, std::sync::Arc::clone(&stop), |_| {
-            retryable_refusal()
-        });
-
-        let reply = send(&sock, &ViewRequest::new(Path::new("/tmp/x"))).unwrap();
-        // Long enough that a looping client would have made more attempts by
-        // now, so the count below is a real bound rather than a race.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let seen = server.join().unwrap();
-
-        assert_eq!(
-            reply,
-            retryable_refusal(),
-            "a croft refusing twice is reported, not retried forever"
-        );
-        assert_eq!(seen, 2, "exactly two attempts, not {seen}");
     }
 
     /// The cap accepts EXACTLY `cap` bytes and refuses one more.
@@ -1628,12 +1573,8 @@ mod tests {
             None,
             "a row that disagrees INSIDE the window rejects the whole sniff"
         );
-        // The FLOOR, which the three fixtures above do not reach: every one of
-        // them stays green for any `take(n)` from 2 through 7, because the
-        // first needs only two agreeing rows and the others disagree at rows 9
-        // and 2. Seven agreeing rows and a disagreeing EIGHTH is red for every
-        // window narrower than 8 and green at 8, so the number is now bounded
-        // from both sides rather than only from above.
+        // The FLOOR: seven agreeing rows and a disagreeing EIGHTH is red for
+        // every window narrower than 8 and green at 8, bounding both sides.
         let mut seven = String::new();
         for i in 0..7 {
             seven.push_str(&format!("a{i},b{i}\n"));
@@ -1646,133 +1587,116 @@ mod tests {
         );
     }
 
-    /// A quoted field holding a comma is one field, so piped CSV with names
-    /// or thousands separators still opens in the grid (#1217).
+    /// #1217: `looks_delimited` recognizes uniform CSV (including quoted commas
+    /// and quoted newlines) and TSV, while rejecting prose, ragged rows,
+    /// quoted tabs in TSV, lone headers, and binary NUL bytes.
     #[test]
-    fn a_quoted_comma_is_part_of_its_field_in_the_sniff() {
-        assert_eq!(looks_delimited(b"\"Doe, John\",42\nRoe,7\n"), Some("csv"));
-        let data = b"name,qty,price\nwidget,3,9.99\ngadget,10,1.50\n\"comma, inc\",1,100\n";
-        assert_eq!(looks_delimited(data), Some("csv"));
-        // A quoted line break stays inside its record too.
-        assert_eq!(
-            looks_delimited(b"note,id\n\"two\nlines\",1\nok,2\n"),
-            Some("csv")
-        );
+    fn looks_delimited_classifies_csv_tsv_quoting_and_non_tables() {
+        for (label, bytes, expected) in [
+            ("csv basic", &b"a,b,c\n1,2,3\n4,5,6\n"[..], Some("csv")),
+            ("tsv basic", &b"a\tb\n1\t2\n"[..], Some("tsv")),
+            (
+                "csv quoted comma",
+                &b"\"Doe, John\",42\nRoe,7\n"[..],
+                Some("csv"),
+            ),
+            (
+                "csv quoted comma multi-row",
+                &b"name,qty,price\nwidget,3,9.99\ngadget,10,1.50\n\"comma, inc\",1,100\n"[..],
+                Some("csv"),
+            ),
+            (
+                "csv quoted newline",
+                &b"note,id\n\"two\nlines\",1\nok,2\n"[..],
+                Some("csv"),
+            ),
+            (
+                "prose with commas",
+                &b"Hello, world.\nThis is prose, really, honestly.\n"[..],
+                None,
+            ),
+            ("ragged csv", &b"a,b\n\"x, y\",1,2\n"[..], None),
+            ("tsv has no quoting", &b"a\tb\n\"x\ty\"\t1\n"[..], None),
+            ("single header line", &b"name,age,city\n"[..], None),
+            ("binary NUL byte", &b"a,b\n\x00\x01,\x02\n"[..], None),
+        ] {
+            assert_eq!(looks_delimited(bytes), expected, "{label}");
+        }
     }
 
-    /// Negative: prose with commas is still not a table, a quoted comma
-    /// doesn't paper over a row that really has a column too many, and a
-    /// tab inside quotes still counts for TSV, which has no quoting.
+    /// `sanitize_extension` rejects path escapes/non-ASCII while normalizing
+    /// valid extensions, and `stdin_extension` prioritizes explicit hints over
+    /// magic sniffing and delimiter guesses while failing on invalid `--as`.
     #[test]
-    fn prose_and_ragged_rows_are_still_not_a_table() {
-        assert_eq!(
-            looks_delimited(b"Hello, world.\nThis is prose, really, honestly.\n"),
-            None
-        );
-        assert_eq!(looks_delimited(b"a,b\n\"x, y\",1,2\n"), None);
-        assert_eq!(looks_delimited(b"a\tb\n\"x\ty\"\t1\n"), None);
-        assert_eq!(looks_delimited(b"a\tb\nx\t1\n"), Some("tsv"));
-    }
-
-    #[test]
-    fn an_extension_hint_that_could_escape_the_staging_dir_is_refused() {
-        // Refused, not sanitised: rewriting the user's input to something
-        // that "works" is how a staged file lands where nobody named it.
+    fn stdin_extension_and_sanitize_extension_precedence_and_validation() {
         for bad in ["../x", "a/b", "a.b", "", "  ", "ext with space", "é"] {
             assert_eq!(sanitize_extension(bad), None, "{bad:?} must be refused");
         }
         assert_eq!(sanitize_extension("CSV").as_deref(), Some("csv"));
         assert_eq!(sanitize_extension(".png").as_deref(), Some("png"));
-    }
 
-    #[test]
-    fn delimited_data_is_recognised_only_when_every_row_agrees() {
-        assert_eq!(looks_delimited(b"a,b,c\n1,2,3\n4,5,6\n"), Some("csv"));
-        assert_eq!(looks_delimited(b"a\tb\n1\t2\n"), Some("tsv"));
-    }
-
-    #[test]
-    fn prose_with_commas_is_not_mistaken_for_a_table() {
-        // The strictness is the point: a false positive opens an essay in a
-        // spreadsheet grid, and the false negative costs one `--as csv`.
-        assert_eq!(
-            looks_delimited(
-                b"Hello, world, and welcome.\nThis line, however, differs.\nOne more.\n"
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_single_line_is_a_sentence_rather_than_a_table() {
-        // A lone header row is indistinguishable from a comma'd sentence.
-        assert_eq!(looks_delimited(b"name,age,city\n"), None);
-    }
-
-    #[test]
-    fn binary_content_never_reaches_the_delimiter_test() {
-        assert_eq!(looks_delimited(b"a,b\n\x00\x01,\x02\n"), None);
-    }
-
-    #[test]
-    fn the_hint_beats_the_sniff_which_beats_the_delimiter_guess() {
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
-        // Sniff wins over nothing.
         assert_eq!(stdin_extension(png, None).unwrap().as_deref(), Some("png"));
-        // An explicit hint wins over the sniff: the user knows more than we do.
         assert_eq!(
             stdin_extension(png, Some("bin")).unwrap().as_deref(),
             Some("bin")
         );
-        // Delimited text is the last resort.
         assert_eq!(
             stdin_extension(b"a,b\n1,2\n", None).unwrap().as_deref(),
             Some("csv")
         );
-        // And plain text gets no extension, so it opens as text.
         assert_eq!(
             stdin_extension(b"just a log line\nand another\n", None).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn an_unusable_as_flag_is_an_error_rather_than_a_silent_fallback() {
-        // Falling back to the sniff would stage the bytes under a name the
-        // user did not ask for and report success, so the only sign the flag
-        // was rejected would be the file opening in the wrong viewer.
-        let err = stdin_extension(b"a,b\n1,2\n", Some("../x")).unwrap_err();
-        assert!(
-            err.to_string().contains("--as"),
-            "the message must name the flag, got {err}"
-        );
-        // And the good case still resolves.
         assert_eq!(
             stdin_extension(b"anything", Some("json"))
                 .unwrap()
                 .as_deref(),
             Some("json")
         );
-    }
 
-    #[test]
-    fn staged_stdin_carries_the_content_and_the_routing_extension() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = stage_stdin(tmp.path(), b"a,b\n1,2\n", None).unwrap();
-        assert_eq!(
-            p.extension().and_then(|e| e.to_str()),
-            Some("csv"),
-            "the editor routes on extension, so staging without one lands in text"
+        let err = stdin_extension(b"a,b\n1,2\n", Some("../x")).unwrap_err();
+        assert!(
+            err.to_string().contains("--as"),
+            "the message must name the flag, got {err}"
         );
-        assert_eq!(std::fs::read(&p).unwrap(), b"a,b\n1,2\n");
     }
 
-    /// #1645: piped xz is staged under a name `archive::kind_from_ext`
-    /// claims. `Editor::open` runs that extension route before its 50 MiB
-    /// text-size guard and content sniffing only after it, so a bare `.xz`
-    /// name sent a 50 to 100 MiB tar.xz stream to hex instead of the browser.
+    /// `stage_stdin` writes owner-only (`0600` in `0700` dir) uniquely named
+    /// files carrying the sniffed routing extension and verbatim content.
     #[test]
-    fn staged_xz_stdin_routes_to_the_tar_xz_browser_by_extension() {
+    fn stage_stdin_writes_owner_only_unique_files_with_routing_extension() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+
+        let csv = stage_stdin(tmp.path(), b"a,b\n1,2\n", None).unwrap();
+        assert_eq!(csv.extension().and_then(|e| e.to_str()), Some("csv"));
+        assert_eq!(std::fs::read(&csv).unwrap(), b"a,b\n1,2\n");
+        let mode = std::fs::metadata(&csv).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "staged stdin was mode {mode:o}");
+        let dir_mode = std::fs::metadata(csv.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "the staging dir was mode {dir_mode:o}");
+
+        let a = stage_stdin(tmp.path(), b"first", Some("txt")).unwrap();
+        let b = stage_stdin(tmp.path(), b"second", Some("txt")).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"first");
+        assert_eq!(std::fs::read(&b).unwrap(), b"second");
+    }
+
+    /// #1645: piped xz, bzip2, and zstd (including `pzstd` skippable frames)
+    /// are staged under tar-archive extensions that `Editor::open` routes to
+    /// the archive browser before its text-size guard.
+    #[test]
+    fn staged_compressed_archive_stdin_routes_to_tar_browsers() {
+        use crate::archive::{ArchiveKind, kind_from_ext};
+        use crate::magic::Magic;
+
         let tmp = tempfile::tempdir().unwrap();
         let mut t = tar::Builder::new(Vec::new());
         let mut hdr = tar::Header::new_ustar();
@@ -1784,22 +1708,15 @@ mod tests {
         lzma_rs::xz_compress(&mut std::io::Cursor::new(t.into_inner().unwrap()), &mut xz).unwrap();
         let p = stage_stdin(tmp.path(), &xz, None).unwrap();
         assert_eq!(
-            crate::archive::kind_from_ext(&p),
-            Some(crate::archive::ArchiveKind::TarXz),
+            kind_from_ext(&p),
+            Some(ArchiveKind::TarXz),
             "{}",
             p.display()
         );
         let mut e = crate::widgets::editor::Editor::new();
         e.open(&p).unwrap();
         assert_eq!(e.archive.as_ref().expect("browsed").kind.label(), "TAR.XZ");
-    }
 
-    /// #1645: piped bzip2 and zstd are staged under names `kind_from_ext`
-    /// claims too, for the same reason as xz above.
-    #[test]
-    fn staged_bzip2_and_zstd_stdin_route_to_their_tar_browsers_by_extension() {
-        use crate::archive::{ArchiveKind, kind_from_ext};
-        use crate::magic::Magic;
         for (magic, kind) in [
             (Magic::Bzip2, ArchiveKind::TarBz2),
             (Magic::Zstd, ArchiveKind::TarZst),
@@ -1807,8 +1724,6 @@ mod tests {
             let name = format!("stdin.{}", extension_for(magic));
             assert_eq!(kind_from_ext(Path::new(&name)), Some(kind), "{name}");
         }
-        // `pzstd` output piped in opens with a skippable frame, not the zstd
-        // magic, and is still staged as a zstd tarball (#1645 review).
         let pzstd = b"\x50\x2a\x4d\x18\x04\x00\x00\x00skip\x28\xb5\x2f\xfd\x04\x00";
         assert_eq!(
             stdin_extension(pzstd, None).unwrap().as_deref(),
@@ -1817,80 +1732,9 @@ mod tests {
     }
 
     #[test]
-    fn staged_stdin_is_readable_only_by_its_owner() {
-        // Piped content is chosen by the user, and `vault read … | croft view -`
-        // is exactly what this command invites. A default-mode file would sit
-        // world-readable at a predictable path under the cache dir.
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let p = stage_stdin(tmp.path(), b"hunter2", Some("txt")).unwrap();
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "staged stdin was mode {mode:o}");
-        let dir_mode = std::fs::metadata(p.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700, "the staging dir was mode {dir_mode:o}");
-    }
-
-    #[test]
-    fn two_pipes_in_one_process_do_not_collide() {
-        let tmp = tempfile::tempdir().unwrap();
-        let a = stage_stdin(tmp.path(), b"first", Some("txt")).unwrap();
-        let b = stage_stdin(tmp.path(), b"second", Some("txt")).unwrap();
-        assert_ne!(a, b);
-        assert_eq!(std::fs::read(&a).unwrap(), b"first");
-        assert_eq!(std::fs::read(&b).unwrap(), b"second");
-    }
-
-    #[test]
-    fn a_socket_name_carries_the_pid_first_and_a_tail_that_differs() {
-        // The pid stays readable by the sweep, and the tail is what stops a
-        // recycled pid from aiming a stale `CROFT_VIEW_SOCK` at a different
-        // croft: two sockets for the SAME pid must not be the same file.
-        let dir = PathBuf::from("/tmp/croft-test");
-        let a = socket_path(&dir, 4242);
-        let b = socket_path(&dir, 4242);
-        let name_a = a.file_name().unwrap().to_str().unwrap();
-        assert_eq!(
-            pid_of_socket(name_a),
-            Some(4242),
-            "the sweep must read the pid"
-        );
-        assert_ne!(a, b, "two binds by one pid must not collide on one name");
-        assert!(
-            name_a.len() < 104,
-            "the whole name has to fit an AF_UNIX path with room for the dir"
-        );
-    }
-
-    #[test]
-    fn a_socket_name_from_before_the_nonce_is_still_read() {
-        // A croft that started before this change owns `view-<pid>.sock`, and
-        // the sweep must still spare or clear it by pid rather than skip it
-        // as unrecognised and leave it forever.
-        assert_eq!(pid_of_socket("view-77.sock"), Some(77));
-        assert_eq!(pid_of_socket("view-77-a1b2c3.sock"), Some(77));
-        assert_eq!(pid_of_socket("not-a-view-socket"), None);
-        assert_eq!(pid_of_socket("view-notapid.sock"), None);
-    }
-
-    #[test]
     fn a_staged_name_already_on_disk_is_stepped_past_not_overwritten() {
-        // CONSTRUCTED, not predicted. Two earlier versions of this test were
-        // vacuous: the first guessed `SEQ`'s next value, which every other
-        // test in this binary bumps, and the second wrote its decoy one
-        // directory ABOVE the `view-stdin` subdirectory `stage_stdin` writes
-        // to, so the name under test was free either way and the retry arm
-        // was never reached. Going through `stage_at` removes the guess: the
-        // collision is a file this test put exactly where the next write
-        // will land.
-        //
-        // The file it meets is somebody else's data - a croft that drew this
-        // pid months ago - so stepping past is the whole point. `create_new`
-        // is what stops the write landing on it, and the retry is what stops
-        // the command failing forever.
+        // Constructed directly through `stage_at` so the collision lands on the
+        // exact filename rather than guessing `SEQ`.
         let tmp = tempfile::tempdir().unwrap();
         let taken = tmp.path().join("x.txt");
         std::fs::write(&taken, b"an older croft's bytes").unwrap();
@@ -1910,11 +1754,11 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"mine");
     }
 
+    /// End-to-end exchange over a real `0600` Unix socket covers `Ok` replies
+    /// with preserved paths, verbatim `Err` messages, and `UnexpectedEof` when
+    /// the server reads the request and hangs up without replying.
     #[test]
-    fn a_request_and_its_reply_cross_a_real_socket() {
-        // The halves are written against each other, so a test that only
-        // exercised the codecs would agree with itself. This runs the actual
-        // connect / write / read / reply path.
+    fn real_socket_exchange_delivers_ok_verbatim_err_and_unexpected_eof() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("v.sock");
         let listener = crate::session::bind_socket_0600(&sock).unwrap();
@@ -1922,72 +1766,41 @@ mod tests {
         let server = {
             let sent = sent.clone();
             std::thread::spawn(move || {
+                let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+
                 let (mut stream, _) = listener.accept().unwrap();
-                let req = read_request(
-                    &stream,
-                    std::time::Instant::now() + std::time::Duration::from_secs(5),
-                )
-                .unwrap();
+                let req = read_request(&stream, deadline()).unwrap();
                 assert_eq!(req.to_path(), sent);
                 write_reply(&mut stream, &ViewReply::Ok).unwrap();
+
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_request(&stream, deadline());
+                write_reply(
+                    &mut stream,
+                    &ViewReply::Err {
+                        message: String::from("/x is a directory"),
+                    },
+                )
+                .unwrap();
+
+                // Read the request before hanging up so the error kind is
+                // deterministically UnexpectedEof rather than EPIPE.
+                let (stream, _) = listener.accept().unwrap();
+                let _ = read_request(&stream, deadline());
+                drop(stream);
             })
         };
+
         assert_eq!(
             send(&sock, &ViewRequest::new(&sent)).unwrap(),
             ViewReply::Ok
         );
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn the_servers_error_text_reaches_the_client_verbatim() {
-        // The side that knows why decides the message; the client prints it.
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("v.sock");
-        let listener = crate::session::bind_socket_0600(&sock).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let _ = read_request(
-                &stream,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
-            );
-            write_reply(
-                &mut stream,
-                &ViewReply::Err {
-                    message: String::from("/x is a directory"),
-                },
-            )
-            .unwrap();
-        });
-        let got = send(&sock, &ViewRequest::new(Path::new("/x"))).unwrap();
         assert_eq!(
-            got,
+            send(&sock, &ViewRequest::new(Path::new("/x"))).unwrap(),
             ViewReply::Err {
                 message: String::from("/x is a directory")
             }
         );
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn a_server_that_hangs_up_without_replying_is_an_error_not_a_success() {
-        // Silence must not read as consent: the client would otherwise exit 0
-        // having opened nothing.
-        let tmp = tempfile::tempdir().unwrap();
-        let sock = tmp.path().join("v.sock");
-        let listener = crate::session::bind_socket_0600(&sock).unwrap();
-        let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            // Read the request BEFORE hanging up. Dropping straight after
-            // accept makes the kind depend on whether the client's write
-            // landed first: EPIPE if not, EOF if so. Reading first pins the
-            // case this test is about: croft took the request and died.
-            let _ = read_request(
-                &stream,
-                std::time::Instant::now() + std::time::Duration::from_secs(5),
-            );
-            drop(stream);
-        });
         let err = send(&sock, &ViewRequest::new(Path::new("/x"))).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
         server.join().unwrap();

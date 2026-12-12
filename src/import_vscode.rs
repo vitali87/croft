@@ -358,6 +358,11 @@ const SETTINGS: &[SettingMap] = &[
         convert: none_means_disabled,
     },
     SettingMap {
+        vscode: "workbench.editor.enablePreviewFromQuickOpen",
+        croft: "quick_open_preview",
+        convert: as_bool,
+    },
+    SettingMap {
         vscode: "editor.renderWhitespace",
         croft: "render_whitespace",
         convert: as_whitespace_mode,
@@ -1295,19 +1300,57 @@ fn free_snippet_key(report: &Report, base: String) -> String {
         .expect("an unused key exists")
 }
 
+/// Match a VS Code `workbench.colorTheme` label against croft's bundled themes
+/// (case-insensitively by display label, plus VS Code's built-in display names
+/// for croft's Light and High Contrast themes).
+fn bundled_theme_id(label: &str) -> Option<&'static str> {
+    let trimmed = label.trim();
+    let themes = crate::theme::Theme::all();
+    if let Some(t) = themes
+        .iter()
+        .find(|t| t.label().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(t.id());
+    }
+    let alias = if trimmed.eq_ignore_ascii_case("Default Light Modern")
+        || trimmed.eq_ignore_ascii_case("Light Modern")
+    {
+        Some("light")
+    } else if trimmed.eq_ignore_ascii_case("Default High Contrast") {
+        Some("hc-black")
+    } else if trimmed.eq_ignore_ascii_case("Default High Contrast Light") {
+        Some("hc-light")
+    } else {
+        None
+    };
+    alias.and_then(|id| themes.iter().find(|t| t.id() == id).map(|t| t.id()))
+}
+
 /// Turn `workbench.colorTheme` into a croft theme, when it can be.
 ///
 /// The setting is the one the user sees all day, and listing it as "croft
 /// has no equivalent" when the theme is sitting in their extensions
-/// directory is the wrong answer. When the label names an installed
-/// extension theme, it goes through the same conversion as `croft
-/// theme-import` and croft's `theme` setting follows the converted id. VS
-/// Code's built-in themes (Dark+, Light Modern, ...) live inside the app
-/// bundle rather than the extensions directory, so they are not found; the
-/// key stays unmapped and a warning says how to import the file by hand.
+/// directory or already bundled in croft is the wrong answer. When the label
+/// names an installed extension theme, it goes through the same conversion as
+/// `croft theme-import` and croft's `theme` setting follows the converted id.
+/// When no installed extension matches, croft checks its bundled themes (such
+/// as Monokai, Solarized Dark, One Dark Pro, Dracula, Nord, GitHub Dark,
+/// Light Modern, and High Contrast) and selects that built-in id directly.
+/// Other VS Code built-in themes (Dark+, Abyss, ...) live inside the app
+/// bundle and are not shipped by croft, so the key stays unmapped and a
+/// warning says how to import the file by hand.
 fn resolve_color_theme(label: &str, extension_dirs: &[PathBuf], report: &mut Report) {
     let mut matches = find_installed_themes(label, extension_dirs).into_iter();
     let Some(path) = matches.next() else {
+        if let Some(id) = bundled_theme_id(label) {
+            report
+                .settings
+                .insert(String::from("theme"), Value::from(id));
+            report
+                .unmapped_settings
+                .retain(|k| k != "workbench.colorTheme");
+            return;
+        }
         report.warnings.push(format!(
             "workbench.colorTheme {label:?} is not an installed extension theme (a built-in VS \
              Code theme lives in the app, not the extensions directory); to bring it over, run \
@@ -1694,30 +1737,260 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// #1524: `editor.rulers` imports in both of VS Code's forms, plain
-    /// columns and `{ "column", "color" }` objects; entries that are not a
-    /// usable column are left out.
+    /// Build a VS Code extensions directory holding one colour theme.
+    fn fixture_extensions(root: &Path, label: &str) -> PathBuf {
+        let ext = root.join("extensions").join("acme.fixture-theme-1.2.0");
+        std::fs::create_dir_all(ext.join("themes")).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            format!(
+                r#"{{ "name": "fixture-theme", "contributes": {{ "themes": [
+                    {{ "label": "{label}", "uiTheme": "vs-dark", "path": "./themes/fixture.json" }}
+                ] }} }}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("themes").join("fixture.json"),
+            format!(
+                r##"{{ "name": "{label}", "type": "dark", "colors": {{ "editor.background": "#101820" }} }}"##
+            ),
+        )
+        .unwrap();
+        root.join("extensions")
+    }
+
+    /// #1436: import `rows` as a VS Code profile into an empty croft config
+    /// directory, returning the rows written to croft's keybindings.json and
+    /// the rows reported as not carried over.
+    fn import_keybinding_rows(rows: &str) -> (Vec<Value>, Vec<String>) {
+        let profile = tempfile::TempDir::new().unwrap();
+        std::fs::write(profile.path().join("keybindings.json"), rows).unwrap();
+        let mut report = scan_profile(profile.path()).expect("the profile scans");
+        let out = tempfile::TempDir::new().unwrap();
+        apply_into(out.path(), &mut report).expect("apply runs");
+        let written = std::fs::read_to_string(out.path().join("keybindings.json"))
+            .unwrap_or_else(|_| String::from("[]"));
+        let rows: Vec<Value> = serde_json::from_str(&written).unwrap();
+        (rows, report.dropped_keybindings)
+    }
+
+    /// Every croft key in `SETTINGS` (+ `auto_save*`) must be a real `Prefs`
+    /// field, and every target in `COMMANDS` must be a real caret-driven croft
+    /// command (never a `mouse_*` pointer command).
     #[test]
-    fn editor_rulers_import_as_columns() {
+    fn mapped_settings_and_commands_match_real_croft_targets() {
+        let defaults =
+            serde_json::to_value(crate::prefs::Prefs::default()).expect("Prefs serialises");
+        let known = defaults.as_object().expect("Prefs is a JSON object");
+        let mut emitted: Vec<&str> = SETTINGS.iter().map(|m| m.croft).collect();
+        emitted.push("auto_save");
+        emitted.push("auto_save_on_focus_change");
+        for key in emitted {
+            assert!(
+                known.contains_key(key),
+                "{key} is not a field of Prefs, so croft would ignore it"
+            );
+        }
+
+        for (vscode, croft) in COMMANDS {
+            assert!(
+                crate::command_registry::Command::from_id(croft).is_some(),
+                "{vscode} maps to {croft}, which is not a croft command id"
+            );
+            assert!(
+                !croft.starts_with("mouse_"),
+                "{vscode} maps to pointer-driven command {croft}"
+            );
+        }
+    }
+
+    /// docs/SETTINGS.md's `.vscode/settings.json` table names exactly the
+    /// VS Code keys this table maps to a setting a workspace may set, with
+    /// `files.autoSave`, which is mapped on its own (#2062 settings card
+    /// step 3). It had left out `editor.defaultFormatter` and
+    /// `debug.inlineValues`.
+    #[test]
+    fn the_docs_vscode_table_lists_the_keys_a_workspace_maps() {
+        let doc = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/SETTINGS.md"),
+        )
+        .unwrap();
+        let start = doc
+            .find("| VS Code | croft |")
+            .expect("docs/SETTINGS.md has the VS Code table");
+        let documented: std::collections::BTreeSet<&str> = doc[start..]
+            .lines()
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .filter_map(|l| l.split('`').nth(1))
+            .map(|k| k.split(':').next().unwrap_or(k))
+            .collect();
+        let mut mapped: std::collections::BTreeSet<&str> = SETTINGS
+            .iter()
+            .filter(|m| crate::settings_table::workspace_may_set(m.croft))
+            .map(|m| m.vscode)
+            .collect();
+        mapped.insert("files.autoSave");
+        assert_eq!(documented, mapped);
+    }
+
+    /// #1010, #1400, #1432, #1524: scalar/negated/list setting conversions
+    /// land on their croft prefs (including rulers, preview, debug save, and
+    /// encodings), unmapped keys are listed, and workspace allowlist scope
+    /// matches between importer and workspace layer.
+    #[test]
+    fn settings_mapping_conversions_and_unmapped_reporting() {
         let doc = json!({
-            "editor.rulers": [80, { "column": 100, "color": "#ff0000" }, "wide", -4, 0, 70000]
+            "editor.formatOnSave": true,
+            "editor.bracketPairColorization.enabled": false,
+            "editor.autoClosingBrackets": "never",
+            "editor.renderWhitespace": "all",
+            "explorer.compactFolders": false,
+            "terminal.integrated.scrollback": 20000,
+            "workbench.editor.enablePreviewFromQuickOpen": true,
+            "editor.rulers": [80, { "column": 100, "color": "#ff0000" }, "wide", -4, 0, 70000],
+            "files.encoding": "shiftjis",
+            "editor.fontFamily": "Fira Code",
+            "workbench.iconTheme": "material-icon-theme"
         });
         let mut report = Report::default();
         convert_settings(&doc, &mut report);
+
+        assert_eq!(report.settings["format_on_save"], json!(true));
+        assert_eq!(report.settings["disable_compact_folders"], json!(true));
+        assert_eq!(report.settings["disable_bracket_colors"], json!(true));
+        assert_eq!(report.settings["disable_auto_close_pairs"], json!(true));
+        assert_eq!(report.settings["render_whitespace"], json!("all"));
+        assert_eq!(report.settings["terminal_scrollback"], json!(20000));
+        assert_eq!(report.settings["quick_open_preview"], json!(true));
         assert_eq!(report.settings["rulers"], json!([80, 100]));
+        assert_eq!(report.settings["files_encoding"], json!("shiftjis"));
         let prefs: crate::prefs::Prefs =
             serde_json::from_value(Value::Object(report.settings.clone().into_iter().collect()))
                 .unwrap();
         assert_eq!(prefs.rulers, vec![80, 100]);
+        assert!(
+            report
+                .unmapped_settings
+                .contains(&String::from("editor.fontFamily"))
+        );
+        assert!(
+            report
+                .unmapped_settings
+                .contains(&String::from("workbench.iconTheme"))
+        );
+
+        // `debug.saveBeforeStart` (#1400), `quick_open_preview: false`, and unknown encoding (#1432).
+        for (input, expected) in [
+            (json!("none"), Some(json!(true))),
+            (json!("allEditorsInActiveGroup"), Some(json!(false))),
+            (json!("nonUntitledEditorsInActiveGroup"), Some(json!(false))),
+            (json!(3), None),
+        ] {
+            let (mapped, _, _) = map_settings(
+                json!({ "debug.saveBeforeStart": input })
+                    .as_object()
+                    .unwrap(),
+            );
+            assert_eq!(
+                mapped.get("disable_save_before_debug"),
+                expected.as_ref(),
+                "debug.saveBeforeStart={input}"
+            );
+        }
+        let (off_preview, _, _) = map_settings(
+            json!({ "workbench.editor.enablePreviewFromQuickOpen": false })
+                .as_object()
+                .unwrap(),
+        );
+        assert_eq!(off_preview["quick_open_preview"], json!(false));
+
+        let mut bad_enc = Report::default();
+        convert_settings(&json!({ "files.encoding": "utf7" }), &mut bad_enc);
+        assert_eq!(bad_enc.settings.get("files_encoding"), None);
+        assert!(
+            bad_enc
+                .unmapped_settings
+                .iter()
+                .any(|k| k.starts_with("files.encoding")),
+            "{:?}",
+            bad_enc.unmapped_settings
+        );
+
+        // Workspace allowlist agreement between importer and workspace layer.
+        for key in [
+            "auto_save_on_focus_change",
+            "format_on_save",
+            "render_whitespace",
+            "quick_open_preview",
+            "word_based_suggestions",
+        ] {
+            assert!(
+                crate::settings_table::workspace_may_set(key),
+                "{key} should reach a workspace layer"
+            );
+        }
+        assert!(!crate::settings_table::workspace_may_set(
+            "terminal_scrollback"
+        ));
     }
 
+    /// #1566, #1576: enum-mode converters (`files.autoSave`,
+    /// `editor.renderWhitespace`, `editor.wordBasedSuggestions`,
+    /// `editor.lineNumbers`) map valid modes (round-tripping whitespace through
+    /// `WhitespaceMode`) and reject unrecognised values.
     #[test]
-    fn word_based_suggestions_import_as_vs_code_s_ids() {
-        // #1566: the four ids carry over; the boolean older VS Code wrote
-        // means the default or off; an id croft does not know is left out.
+    fn settings_enum_modes_round_trip_and_auto_save_modes() {
+        use crate::widgets::editor::WhitespaceMode;
+
+        for (mode, delay, focus) in [
+            ("afterDelay", true, false),
+            ("onFocusChange", false, true),
+            ("onWindowChange", false, true),
+            ("off", false, false),
+        ] {
+            let mut report = Report::default();
+            convert_settings(&json!({ "files.autoSave": mode }), &mut report);
+            assert_eq!(report.settings["auto_save"], json!(delay), "{mode}");
+            assert_eq!(
+                report.settings["auto_save_on_focus_change"],
+                json!(focus),
+                "{mode}"
+            );
+        }
+        let mut bad_auto = Report::default();
+        convert_settings(&json!({ "files.autoSave": "afterDelayy" }), &mut bad_auto);
+        assert!(!bad_auto.settings.contains_key("auto_save"));
+        assert!(!bad_auto.unmapped_settings.is_empty());
+
+        for (vscode, expected, warns) in [
+            ("none", "none", false),
+            ("all", "all", false),
+            ("selection", "selection", false),
+            ("boundary", "none", true),
+            ("trailing", "none", true),
+        ] {
+            let mut report = Report::default();
+            convert_settings(&json!({ "editor.renderWhitespace": vscode }), &mut report);
+            let stored = report.settings["render_whitespace"].as_str().unwrap();
+            assert_eq!(stored, expected, "whitespace: {vscode}");
+            assert_eq!(
+                WhitespaceMode::from_pref(stored).pref_id(),
+                stored,
+                "{stored:?} must survive WhitespaceMode::from_pref"
+            );
+            assert_eq!(
+                !report.warnings.is_empty(),
+                warns,
+                "whitespace warn: {vscode}"
+            );
+        }
+
         for (vscode, croft) in [
             (json!("off"), Some(json!("off"))),
             (json!("currentDocument"), Some(json!("currentDocument"))),
+            (json!("matchingDocuments"), Some(json!("matchingDocuments"))),
             (json!("allDocuments"), Some(json!("allDocuments"))),
             (json!(true), Some(json!("matchingDocuments"))),
             (json!(false), Some(json!("off"))),
@@ -1731,73 +2004,170 @@ mod tests {
             assert_eq!(
                 report.settings.get("word_based_suggestions"),
                 croft.as_ref(),
-                "{vscode}"
+                "wordBasedSuggestions={vscode}"
             );
         }
-        assert!(crate::settings_table::workspace_may_set(
-            "word_based_suggestions"
-        ));
+
+        for mode in ["on", "off", "relative", "interval"] {
+            let (settings, unmapped, _) =
+                map_settings(json!({ "editor.lineNumbers": mode }).as_object().unwrap());
+            assert_eq!(settings["line_numbers"], json!(mode));
+            assert!(unmapped.is_empty());
+        }
+        let (bad_ln, bad_ln_unmapped, _) = map_settings(
+            json!({ "editor.lineNumbers": "sideways" })
+                .as_object()
+                .unwrap(),
+        );
+        assert!(bad_ln.is_empty());
+        assert_eq!(bad_ln_unmapped.len(), 1, "{bad_ln_unmapped:?}");
     }
 
+    /// #1574: `files.associations` normalises known language ids into
+    /// `files_associations`, drops and reports unknown languages, and omits the
+    /// key when nothing known remains.
     #[test]
-    fn settings_map_only_where_croft_has_a_real_equivalent() {
-        let doc = json!({
-            "editor.formatOnSave": true,
-            "editor.bracketPairColorization.enabled": false,
-            "editor.autoClosingBrackets": "never",
-            "editor.renderWhitespace": "all",
-            "explorer.compactFolders": false,
-            "terminal.integrated.scrollback": 20000,
-            "editor.fontFamily": "Fira Code",
-            "workbench.iconTheme": "material-icon-theme"
-        });
-        let mut report = Report::default();
-        convert_settings(&doc, &mut report);
-
-        assert_eq!(report.settings["format_on_save"], json!(true));
-        assert_eq!(report.settings["disable_compact_folders"], json!(true));
-        assert_eq!(
-            report.settings["disable_bracket_colors"],
-            json!(true),
-            "VS Code enables the feature, croft names the negative"
-        );
-        assert_eq!(report.settings["disable_auto_close_pairs"], json!(true));
-        assert_eq!(report.settings["render_whitespace"], json!("all"));
-        assert_eq!(report.settings["terminal_scrollback"], json!(20000));
-        // Keys croft cannot honour are LISTED, never dropped in silence:
-        // "my settings imported" and "my settings are gone" must not look
-        // the same to the user.
-        assert!(
-            report
-                .unmapped_settings
-                .contains(&String::from("editor.fontFamily"))
-        );
-        assert!(
-            report
-                .unmapped_settings
-                .contains(&String::from("workbench.iconTheme"))
-        );
-    }
-
-    /// #1440: a `"[python]": { … }` block maps its keys into
-    /// `languages.python`, a `[javascript][typescript]` block into both,
-    /// and the keys croft cannot scope to a language are listed with their
-    /// block rather than the bare `[python]` the whole block used to be.
-    #[test]
-    fn language_blocks_map_into_languages() {
+    fn files_associations_normalise_known_languages_and_report_unknown() {
         let mut report = Report::default();
         convert_settings(
             &json!({
+                "files.associations": {
+                    "*.tpl": "html",
+                    "*.json5": "jsonc",
+                    "**/templates/*.txt": "jinja",
+                    "*.log": "plaintext"
+                }
+            }),
+            &mut report,
+        );
+        assert_eq!(
+            report.settings["files_associations"],
+            json!({ "*.tpl": "html", "*.json5": "json", "*.log": "plaintext" })
+        );
+        let parsed: crate::prefs::Prefs =
+            serde_json::from_value(Value::Object(report.settings.clone().into_iter().collect()))
+                .unwrap();
+        assert_eq!(parsed.files_associations["*.tpl"], "html");
+        assert_eq!(
+            report.unmapped_settings,
+            vec![String::from(
+                "files.associations **/templates/*.txt (croft has no language \"jinja\")"
+            )]
+        );
+
+        let mut none_known = Report::default();
+        convert_settings(
+            &json!({ "files.associations": { "*.j2": "jinja" } }),
+            &mut none_known,
+        );
+        assert!(!none_known.settings.contains_key("files_associations"));
+        assert_eq!(
+            none_known.unmapped_settings,
+            vec![String::from(
+                "files.associations *.j2 (croft has no language \"jinja\")"
+            )]
+        );
+    }
+
+    /// #1345, #1479, #1494: `files.exclude` / `search.exclude` keep `true`
+    /// globs, emit `false` as `!glob` removals, skip `when` objects and
+    /// leading-`/` globs, anchor bare globs at root, escape literal `!` globs,
+    /// and report non-object values without mapping them.
+    #[test]
+    fn exclude_settings_anchor_escape_negate_and_reject_malformed() {
+        let mut basic = Report::default();
+        convert_settings(
+            &json!({
+                "files.exclude": {
+                    "**/generated": true,
+                    "**/keep": false,
+                    "**/*.js": { "when": "$(basename).ts" }
+                },
+                "search.exclude": { "**/tests/fixtures": true }
+            }),
+            &mut basic,
+        );
+        assert_eq!(
+            basic.settings["files_exclude"],
+            json!(["**/generated", "!**/keep"])
+        );
+        assert_eq!(
+            basic.settings["search_exclude"],
+            json!(["**/tests/fixtures"])
+        );
+
+        let mut bangs = Report::default();
+        convert_settings(
+            &json!({
+                "files.exclude": { "!keep/out": true, "!drafts/old": false, "!bare": true }
+            }),
+            &mut bangs,
+        );
+        assert_eq!(
+            bangs.settings["files_exclude"],
+            json!(["/!bare", "!\\!drafts/old", "\\!keep/out"])
+        );
+
+        let mut anchored = Report::default();
+        convert_settings(
+            &json!({
+                "files.exclude": {
+                    "build": true,
+                    "*.log": true,
+                    "**/node_modules": true,
+                    "src/gen": true,
+                    "/dist": true
+                },
+                "search.exclude": { "coverage": true }
+            }),
+            &mut anchored,
+        );
+        let mut files: Vec<String> =
+            serde_json::from_value(anchored.settings["files_exclude"].clone()).unwrap();
+        files.sort();
+        assert_eq!(
+            files,
+            vec!["**/node_modules", "/*.log", "/build", "src/gen"]
+        );
+        assert_eq!(anchored.settings["search_exclude"], json!(["/coverage"]));
+
+        let mut bad = Report::default();
+        convert_settings(&json!({ "files.exclude": "**/generated" }), &mut bad);
+        assert!(!bad.settings.contains_key("files_exclude"));
+        assert!(
+            bad.unmapped_settings
+                .iter()
+                .any(|k| k.starts_with("files.exclude")),
+            "{:?}",
+            bad.unmapped_settings
+        );
+    }
+
+    /// #1440, #1499: `[lang]` and `[lang1][lang2]` blocks map per-language
+    /// editor keys and formatters, list unsupported or global-only keys with
+    /// their block prefix, and leave malformed block keys unmapped.
+    #[test]
+    fn language_blocks_map_editor_keys_formatters_and_reject_malformed() {
+        let mut report = Report::default();
+        convert_settings(
+            &json!({
+                "editor.defaultFormatter": "esbenp.prettier-vscode",
                 "[python]": {
                     "editor.formatOnSave": true,
                     "editor.defaultFormatter": "charliermarshall.ruff",
-                    "editor.rulers": [88]
+                    "editor.rulers": [88],
+                    "editor.tabSize": 4
                 },
                 "[javascript][typescript]": { "editor.renderWhitespace": "all" },
                 "[markdown]": { "editor.inlayHints.enabled": "off", "terminal.integrated.scrollback": 5 },
-                "[c]": { "files.autoSave": "afterDelay" }
+                "[c]": { "files.autoSave": "afterDelay" },
+                "[go]": { "editor.tabSize": 8 }
             }),
             &mut report,
+        );
+        assert_eq!(
+            report.settings["default_formatter"],
+            json!("esbenp.prettier-vscode")
         );
         assert_eq!(
             report.settings["languages"],
@@ -1823,6 +2193,8 @@ mod tests {
         );
         for want in [
             "[python] editor.rulers (croft has rulers only for every language)",
+            "[python] editor.tabSize",
+            "[go] editor.tabSize",
             "[markdown] terminal.integrated.scrollback (croft has terminal_scrollback only for every language)",
             "[c] files.autoSave (croft has auto_save only for every language)",
         ] {
@@ -1831,35 +2203,23 @@ mod tests {
                 "{want} not in {unmapped:?}"
             );
         }
-        assert!(
-            !unmapped.iter().any(|u| u == "[python]"),
-            "a block is never listed whole: {unmapped:?}"
-        );
-    }
+        assert!(!unmapped.iter().any(|u| u == "[python]"), "{unmapped:?}");
 
-    /// #1440 negative: keys that only look like a block, and a block that
-    /// is not an object, stay unmapped and set nothing.
-    #[test]
-    fn malformed_language_blocks_set_nothing() {
-        let mut report = Report::default();
+        let mut malformed = Report::default();
         convert_settings(
             &json!({ "[]": { "editor.formatOnSave": true }, "[go]": true, "[a]b]": {} }),
-            &mut report,
+            &mut malformed,
         );
+        assert!(!malformed.settings.contains_key("languages"));
+        assert!(malformed.unmapped_settings.contains(&String::from("[]")));
+        assert!(malformed.unmapped_settings.contains(&String::from("[a]b]")));
         assert!(
-            !report.settings.contains_key("languages"),
-            "{:?}",
-            report.settings
-        );
-        assert!(report.unmapped_settings.contains(&String::from("[]")));
-        assert!(report.unmapped_settings.contains(&String::from("[a]b]")));
-        assert!(
-            report
+            malformed
                 .unmapped_settings
                 .iter()
                 .any(|u| u.starts_with("[go] (not an object")),
             "{:?}",
-            report.unmapped_settings
+            malformed.unmapped_settings
         );
     }
 
@@ -1902,273 +2262,14 @@ mod tests {
         );
     }
 
-    /// One VS Code key drives two croft prefs, and every mode must land
-    /// somewhere: "off" has to clear both rather than leaving whatever was
-    /// there before.
+    /// Keybinding conversion drops chord sequences, `-` unbindings, and
+    /// unknown commands with clear reasons, and every written row loads in
+    /// `Keymap::resolve` without warnings.
     #[test]
-    fn auto_save_modes_map_onto_both_croft_toggles() {
-        for (mode, delay, focus) in [
-            ("afterDelay", true, false),
-            ("onFocusChange", false, true),
-            ("onWindowChange", false, true),
-            ("off", false, false),
-        ] {
-            let mut report = Report::default();
-            convert_settings(&json!({ "files.autoSave": mode }), &mut report);
-            assert_eq!(report.settings["auto_save"], json!(delay), "{mode}");
-            assert_eq!(
-                report.settings["auto_save_on_focus_change"],
-                json!(focus),
-                "{mode}"
-            );
-        }
-    }
-
-    /// Every croft key the mapping writes must be a real pref, or the
-    /// import produces a config.json croft ignores. `Prefs` is the authority,
-    /// so the test asks it rather than repeating a list that would drift.
-    #[test]
-    fn every_mapped_setting_is_a_real_croft_pref() {
-        let defaults =
-            serde_json::to_value(crate::prefs::Prefs::default()).expect("Prefs serialises");
-        let known = defaults.as_object().expect("Prefs is a JSON object");
-        let mut emitted: Vec<&str> = SETTINGS.iter().map(|m| m.croft).collect();
-        // `files.autoSave` is handled outside the one-to-one table.
-        emitted.push("auto_save");
-        emitted.push("auto_save_on_focus_change");
-        for key in emitted {
-            assert!(
-                known.contains_key(key),
-                "{key} is not a field of Prefs, so croft would ignore it"
-            );
-        }
-    }
-
-    /// #1574: `files.associations` maps to `files_associations`, with
-    /// VS Code's ids normalised and a language croft has neither a grammar
-    /// nor a server for left out.
-    #[test]
-    fn files_associations_keep_the_languages_croft_knows() {
-        let mut report = Report::default();
-        convert_settings(
-            &json!({
-                "files.associations": {
-                    "*.tpl": "html",
-                    "*.json5": "jsonc",
-                    "**/templates/*.txt": "jinja",
-                    "*.log": "plaintext"
-                }
-            }),
-            &mut report,
-        );
-        assert_eq!(
-            report.settings["files_associations"],
-            json!({ "*.tpl": "html", "*.json5": "json", "*.log": "plaintext" })
-        );
-        let parsed: crate::prefs::Prefs = serde_json::from_value(serde_json::Value::Object(
-            report.settings.clone().into_iter().collect(),
-        ))
-        .unwrap();
-        assert_eq!(parsed.files_associations["*.tpl"], "html");
-        assert_eq!(
-            report.unmapped_settings,
-            vec![String::from(
-                "files.associations **/templates/*.txt (croft has no language \"jinja\")"
-            )]
-        );
-    }
-
-    #[test]
-    fn files_associations_naming_nothing_croft_knows_import_nothing() {
-        let mut report = Report::default();
-        convert_settings(
-            &json!({ "files.associations": { "*.j2": "jinja" } }),
-            &mut report,
-        );
-        assert!(!report.settings.contains_key("files_associations"));
-        assert_eq!(
-            report.unmapped_settings,
-            vec![String::from(
-                "files.associations *.j2 (croft has no language \"jinja\")"
-            )]
-        );
-    }
-
-    /// #1345: `files.exclude` / `search.exclude` carry the globs set to
-    /// `true`; a `when` clause (sibling-file rule croft has no equivalent
-    /// for) is left out rather than hiding files. A `false` entry crosses as
-    /// a `!glob` removal (#1494), which hides nothing itself.
-    #[test]
-    fn exclude_settings_keep_the_true_globs_and_false_ones_as_removals() {
-        let mut report = Report::default();
-        convert_settings(
-            &json!({
-                "files.exclude": {
-                    "**/generated": true,
-                    "**/keep": false,
-                    "**/*.js": { "when": "$(basename).ts" }
-                },
-                "search.exclude": { "**/tests/fixtures": true }
-            }),
-            &mut report,
-        );
-        assert_eq!(
-            report.settings["files_exclude"],
-            json!(["**/generated", "!**/keep"])
-        );
-        assert_eq!(
-            report.settings["search_exclude"],
-            json!(["**/tests/fixtures"])
-        );
-    }
-
-    /// #1494: a VS Code glob that starts with `!` is literal there, so it
-    /// crosses escaped and stays an exclusion instead of a removal.
-    #[test]
-    fn a_literal_bang_glob_crosses_escaped() {
-        let mut report = Report::default();
-        convert_settings(
-            &json!({
-                "files.exclude": { "!keep/out": true, "!drafts/old": false, "!bare": true }
-            }),
-            &mut report,
-        );
-        assert_eq!(
-            report.settings["files_exclude"],
-            json!(["/!bare", "!\\!drafts/old", "\\!keep/out"])
-        );
-    }
-
-    /// #1479: VS Code matches an exclude glob against the workspace-relative
-    /// path, so a bare `build` is the root's `build` only. It crosses over
-    /// anchored (`/build`), where croft's own bare globs match at any depth;
-    /// a glob that already says where it applies crosses unchanged, and one
-    /// with its own leading `/` (which VS Code never matches) is left out.
-    #[test]
-    fn a_bare_vscode_exclude_glob_stays_anchored_to_the_root() {
-        let mut report = Report::default();
-        convert_settings(
-            &json!({
-                "files.exclude": {
-                    "build": true,
-                    "*.log": true,
-                    "**/node_modules": true,
-                    "src/gen": true,
-                    "/dist": true
-                },
-                "search.exclude": { "coverage": true }
-            }),
-            &mut report,
-        );
-        let mut files: Vec<String> =
-            serde_json::from_value(report.settings["files_exclude"].clone()).unwrap();
-        files.sort();
-        assert_eq!(
-            files,
-            vec!["**/node_modules", "/*.log", "/build", "src/gen"]
-        );
-        assert_eq!(report.settings["search_exclude"], json!(["/coverage"]));
-    }
-
-    /// #1345 negative: an exclude setting that is not an object maps to
-    /// nothing and is reported, not read as "exclude everything".
-    #[test]
-    fn a_malformed_exclude_setting_maps_to_nothing() {
-        let mut report = Report::default();
-        convert_settings(&json!({ "files.exclude": "**/generated" }), &mut report);
-        assert!(!report.settings.contains_key("files_exclude"));
-        assert!(
-            report
-                .unmapped_settings
-                .iter()
-                .any(|k| k.starts_with("files.exclude")),
-            "{:?}",
-            report.unmapped_settings
-        );
-    }
-
-    /// A converted value must ROUND-TRIP through the consumer that reads it.
-    ///
-    /// The previous version of this test compared `std::mem::discriminant`
-    /// of two `serde_json::Value`s, which cannot tell `"boundary"` from
-    /// `"selection"`: both are `Value::String`, one variant carrying the
-    /// payload inside. So it asserted "a string went where a string goes",
-    /// and it passed while the fixture fed it `"boundary"`, a mode croft has
-    /// no variant for. The test named the bug's own input and went green.
-    ///
-    /// Round-tripping is the property that discriminates: a value croft
-    /// cannot represent does not survive its own parse.
-    #[test]
-    fn a_converted_whitespace_mode_round_trips_through_croft() {
-        use crate::widgets::editor::WhitespaceMode;
-
-        // Every VS Code mode, and what croft should store for it.
-        for (vscode, expected) in [
-            ("none", "none"),
-            ("all", "all"),
-            ("selection", "selection"),
-            // No croft mode marks only these, so the honest nearest is none.
-            ("boundary", "none"),
-            ("trailing", "none"),
-        ] {
-            let mut report = Report::default();
-            convert_settings(&json!({ "editor.renderWhitespace": vscode }), &mut report);
-            let stored = report.settings["render_whitespace"].as_str().unwrap();
-            assert_eq!(stored, expected, "{vscode} converted to {stored}");
-            assert_eq!(
-                WhitespaceMode::from_pref(stored).pref_id(),
-                stored,
-                "{stored:?} does not survive croft's own parse: from_pref sends \
-                 anything unrecognised to Selection, so a wrong id can look \
-                 correct while depending on that fallback"
-            );
-        }
-    }
-
-    /// Every keybinding this import writes must be one croft can LOAD.
-    ///
-    /// The table maps command ids; nothing checked the chord side, and
-    /// `Chord::parse` splits on `+` only, so a VS Code chord SEQUENCE
-    /// ("ctrl+k z") was counted as mapped, written to disk, and skipped at
-    /// load with a warning. Running the output through the real keymap
-    /// parser is the assertion that could not miss it.
-    #[test]
-    fn every_written_keybinding_is_one_croft_can_load() {
+    fn keybindings_drop_sequences_unbinds_unknowns_and_load_in_keymap() {
         let doc = json!([
             { "key": "ctrl+shift+p", "command": "workbench.action.quickOpen" },
-            { "key": "ctrl+k z", "command": "workbench.action.toggleZenMode" },
-            { "key": "f12", "command": "workbench.action.tasks.build" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-
-        assert!(
-            report
-                .dropped_keybindings
-                .iter()
-                .any(|d| d.contains("ctrl+k z")),
-            "a chord sequence croft cannot express must be reported, not \
-             written: {:?}",
-            report.dropped_keybindings
-        );
-
-        let rows: Vec<Value> = report
-            .keybindings
-            .iter()
-            .map(|(key, command, _)| json!({ "key": key, "command": command }))
-            .collect();
-        let json = serde_json::to_string(&Value::Array(rows)).unwrap();
-        let (_keymap, warnings) = crate::keymap::Keymap::resolve(&json);
-        assert!(
-            warnings.is_empty(),
-            "croft rejected rows this import would have written: {warnings:?}"
-        );
-    }
-
-    #[test]
-    fn keybindings_convert_by_table_and_name_what_they_drop() {
-        let doc = json!([
-            { "key": "ctrl+shift+p", "command": "workbench.action.quickOpen" },
+            { "key": "f12", "command": "workbench.action.tasks.build" },
             { "key": "ctrl+k z", "command": "workbench.action.toggleZenMode" },
             { "key": "ctrl+alt+q", "command": "some.extension.command" },
             { "key": "ctrl+b", "command": "-workbench.action.toggleSidebarVisibility" }
@@ -2178,1595 +2279,403 @@ mod tests {
 
         assert_eq!(
             report.keybindings,
-            vec![(
-                String::from("ctrl+shift+p"),
-                String::from("quick_open"),
-                None
-            )],
-            "only rows croft can both understand and PARSE are written: \
-             `ctrl+k z` is a chord sequence croft cannot express"
+            vec![
+                (
+                    String::from("ctrl+shift+p"),
+                    String::from("quick_open"),
+                    None
+                ),
+                (String::from("f12"), String::from("run_build_task"), None),
+            ]
         );
         assert_eq!(
             report.dropped_keybindings.len(),
             3,
-            "an unknown command, an unbinding and a chord sequence are all \
-             reported: {:?}",
-            report.dropped_keybindings
-        );
-        assert!(
-            report
-                .dropped_keybindings
-                .iter()
-                .any(|d| d.contains("some.extension.command")),
-            "a chord croft cannot honour must be NAMED, not bound to something \
-             that merely sounds similar"
-        );
-    }
-
-    /// #1212: a remapped Go to Definition / References / Implementation /
-    /// Type Definition / Declaration / Rename chord carries over onto croft's
-    /// caret-driven commands, and croft loads every row it writes.
-    #[test]
-    fn the_lsp_navigation_and_rename_chords_import_onto_caret_commands() {
-        let pairs = [
-            (
-                "ctrl+alt+a",
-                "editor.action.revealDefinition",
-                "go_to_definition",
-            ),
-            (
-                "ctrl+alt+b",
-                "editor.action.goToReferences",
-                "go_to_references",
-            ),
-            (
-                "ctrl+alt+c",
-                "editor.action.revealDeclaration",
-                "go_to_declaration",
-            ),
-            (
-                "ctrl+alt+d",
-                "editor.action.goToTypeDefinition",
-                "go_to_type_definition",
-            ),
-            (
-                "ctrl+alt+e",
-                "editor.action.goToImplementation",
-                "go_to_implementations",
-            ),
-            ("ctrl+alt+f", "editor.action.rename", "rename_symbol"),
-        ];
-        let doc = Value::Array(
-            pairs
-                .iter()
-                .map(|(key, vscode, _)| json!({ "key": key, "command": vscode }))
-                .collect(),
-        );
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert!(
-            report.dropped_keybindings.is_empty(),
             "{:?}",
             report.dropped_keybindings
         );
-        let expected: Vec<(String, String, Option<String>)> = pairs
-            .iter()
-            .map(|(key, _, croft)| (key.to_string(), croft.to_string(), None))
-            .collect();
-        assert_eq!(report.keybindings, expected);
+        for needle in ["ctrl+k z", "some.extension.command", "unbinding"] {
+            assert!(
+                report
+                    .dropped_keybindings
+                    .iter()
+                    .any(|d| d.contains(needle)),
+                "expected {needle:?} in {:?}",
+                report.dropped_keybindings
+            );
+        }
+
         let rows: Vec<Value> = report
             .keybindings
             .iter()
             .map(|(key, command, _)| json!({ "key": key, "command": command }))
             .collect();
-        let json = serde_json::to_string(&Value::Array(rows)).unwrap();
-        let (_keymap, warnings) = crate::keymap::Keymap::resolve(&json);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let (_keymap, warnings) =
+            crate::keymap::Keymap::resolve(&serde_json::to_string(&Value::Array(rows)).unwrap());
+        assert!(
+            warnings.is_empty(),
+            "croft rejected written rows: {warnings:?}"
+        );
     }
 
-    /// `showHover` imports onto croft's own Show or Focus Hover (#1518), not
-    /// onto peek, and `peekDefinition` still imports as peek.
+    /// #852, #916, #1212, #1285, #1292, #1518, #1535, #1558, #1560, #1562,
+    /// #1565, #1570, #1571, #1573, #1577, #1580: VS Code command ids map to
+    /// their croft equivalents, load cleanly in `Keymap::resolve`, and drop
+    /// commands croft lacks.
     #[test]
-    fn hover_imports_as_show_hover_and_peek_still_imports_as_peek() {
-        let doc = json!([
-            { "key": "ctrl+alt+h", "command": "editor.action.showHover" },
-            { "key": "ctrl+alt+p", "command": "editor.action.peekDefinition" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert_eq!(
-            report.keybindings,
-            vec![
-                (String::from("ctrl+alt+h"), String::from("show_hover"), None),
+    fn keybinding_command_table_mappings_import_and_load_cleanly() {
+        let assert_batch = |label: &str, pairs: &[(&str, &str, &str)]| {
+            let doc = Value::Array(
+                pairs
+                    .iter()
+                    .map(|(key, vscode, _)| json!({ "key": key, "command": vscode }))
+                    .collect(),
+            );
+            let mut report = Report::default();
+            convert_keybindings(&doc, &mut report);
+            assert!(
+                report.dropped_keybindings.is_empty(),
+                "{label}: dropped {:?}",
+                report.dropped_keybindings
+            );
+            let mut expected: Vec<(String, String, Option<String>)> = pairs
+                .iter()
+                .map(|(key, _, croft)| (key.to_string(), croft.to_string(), None))
+                .collect();
+            expected.sort();
+            assert_eq!(report.keybindings, expected, "{label}");
+            let rows: Vec<Value> = report
+                .keybindings
+                .iter()
+                .map(|(key, command, _)| json!({ "key": key, "command": command }))
+                .collect();
+            let (_keymap, warnings) = crate::keymap::Keymap::resolve(
+                &serde_json::to_string(&Value::Array(rows)).unwrap(),
+            );
+            assert!(warnings.is_empty(), "{label}: keymap warnings {warnings:?}");
+        };
+
+        assert_batch(
+            "lsp navigation, rename, hover, peek (#1212, #1518)",
+            &[
                 (
-                    String::from("ctrl+alt+p"),
-                    String::from("peek_definition"),
-                    None
+                    "ctrl+alt+a",
+                    "editor.action.revealDefinition",
+                    "go_to_definition",
                 ),
-            ]
+                (
+                    "ctrl+alt+b",
+                    "editor.action.goToReferences",
+                    "go_to_references",
+                ),
+                (
+                    "ctrl+alt+c",
+                    "editor.action.revealDeclaration",
+                    "go_to_declaration",
+                ),
+                (
+                    "ctrl+alt+d",
+                    "editor.action.goToTypeDefinition",
+                    "go_to_type_definition",
+                ),
+                (
+                    "ctrl+alt+e",
+                    "editor.action.goToImplementation",
+                    "go_to_implementations",
+                ),
+                ("ctrl+alt+f", "editor.action.rename", "rename_symbol"),
+                ("ctrl+alt+h", "editor.action.showHover", "show_hover"),
+                (
+                    "ctrl+alt+p",
+                    "editor.action.peekDefinition",
+                    "peek_definition",
+                ),
+            ],
         );
-        assert!(
-            report.dropped_keybindings.is_empty(),
-            "{:?}",
-            report.dropped_keybindings
+        assert_batch(
+            "editor tabs & move editor (#852, #1565)",
+            &[
+                (
+                    "ctrl+alt+1",
+                    "workbench.action.closeOtherEditors",
+                    "close_other_editors",
+                ),
+                (
+                    "ctrl+alt+2",
+                    "workbench.action.closeEditorsToTheRight",
+                    "close_editors_to_the_right",
+                ),
+                (
+                    "ctrl+alt+3",
+                    "workbench.action.closeUnmodifiedEditors",
+                    "close_saved_editors",
+                ),
+                (
+                    "ctrl+alt+4",
+                    "workbench.action.closeAllEditors",
+                    "close_all_editors",
+                ),
+                ("ctrl+alt+5", "workbench.action.pinEditor", "pin_editor"),
+                ("ctrl+alt+6", "workbench.action.unpinEditor", "unpin_editor"),
+                ("ctrl+alt+7", "workbench.action.keepEditor", "keep_editor"),
+                (
+                    "ctrl+shift+pageup",
+                    "workbench.action.moveEditorLeftInGroup",
+                    "move_editor_left_in_group",
+                ),
+                (
+                    "ctrl+shift+pagedown",
+                    "workbench.action.moveEditorRightInGroup",
+                    "move_editor_right_in_group",
+                ),
+                (
+                    "ctrl+alt+right",
+                    "workbench.action.moveEditorToNextGroup",
+                    "move_editor_to_next_group",
+                ),
+                (
+                    "ctrl+alt+left",
+                    "workbench.action.moveEditorToPreviousGroup",
+                    "move_editor_to_previous_group",
+                ),
+            ],
         );
-    }
-
-    /// #852 (comment 3): VS Code's editor-tab commands import onto croft's
-    /// palette commands of the same name, and croft loads every row.
-    #[test]
-    fn the_editor_tab_commands_import_under_their_vscode_ids() {
-        let pairs = [
-            (
-                "ctrl+alt+1",
-                "workbench.action.closeOtherEditors",
-                "close_other_editors",
-            ),
-            (
-                "ctrl+alt+2",
-                "workbench.action.closeEditorsToTheRight",
-                "close_editors_to_the_right",
-            ),
-            (
-                "ctrl+alt+3",
-                "workbench.action.closeUnmodifiedEditors",
-                "close_saved_editors",
-            ),
-            (
-                "ctrl+alt+4",
-                "workbench.action.closeAllEditors",
-                "close_all_editors",
-            ),
-            ("ctrl+alt+5", "workbench.action.pinEditor", "pin_editor"),
-            ("ctrl+alt+6", "workbench.action.unpinEditor", "unpin_editor"),
-            ("ctrl+alt+7", "workbench.action.keepEditor", "keep_editor"),
-        ];
-        let doc = Value::Array(
-            pairs
-                .iter()
-                .map(|(key, vscode, _)| json!({ "key": key, "command": vscode }))
-                .collect(),
+        assert_batch(
+            "editor, file, column selection (#916, #1285, #1560, #1580)",
+            &[
+                ("alt+w", "editor.action.toggleWordWrap", "toggle_word_wrap"),
+                (
+                    "ctrl+alt+m",
+                    "editor.action.toggleMinimap",
+                    "toggle_minimap",
+                ),
+                ("ctrl+d", "editor.action.copyLinesUpAction", "copy_line_up"),
+                (
+                    "ctrl+shift+d",
+                    "editor.action.copyLinesDownAction",
+                    "copy_line_down",
+                ),
+                (
+                    "shift+f12",
+                    "editor.action.referenceSearch.trigger",
+                    "peek_references",
+                ),
+                (
+                    "shift+alt+h",
+                    "editor.showCallHierarchy",
+                    "show_incoming_calls",
+                ),
+                (
+                    "ctrl+space",
+                    "editor.action.triggerSuggest",
+                    "trigger_suggest",
+                ),
+                (
+                    "ctrl+shift+space",
+                    "editor.action.triggerParameterHints",
+                    "trigger_parameter_hints",
+                ),
+                (
+                    "ctrl+shift+alt+down",
+                    "cursorColumnSelectDown",
+                    "column_select_down",
+                ),
+                (
+                    "ctrl+shift+alt+pagedown",
+                    "cursorColumnSelectPageDown",
+                    "column_select_page_down",
+                ),
+                (
+                    "ctrl+alt+c",
+                    "editor.action.toggleColumnSelection",
+                    "toggle_column_selection",
+                ),
+                ("ctrl+alt+s", "workbench.action.files.saveAs", "save_as"),
+                ("ctrl+alt+r", "workbench.action.files.revert", "revert_file"),
+                (
+                    "ctrl+alt+n",
+                    "workbench.action.files.newUntitledFile",
+                    "new_untitled_file",
+                ),
+            ],
         );
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert!(
-            report.dropped_keybindings.is_empty(),
-            "{:?}",
-            report.dropped_keybindings
+        assert_batch(
+            "terminal & testing (#1292, #1535, #1562)",
+            &[
+                (
+                    "ctrl+alt+k",
+                    "workbench.action.terminal.clear",
+                    "terminal_clear",
+                ),
+                (
+                    "ctrl+alt+r",
+                    "workbench.action.terminal.rename",
+                    "terminal_rename",
+                ),
+                (
+                    "ctrl+alt+x",
+                    "workbench.action.terminal.kill",
+                    "terminal_kill",
+                ),
+                (
+                    "ctrl+alt+s",
+                    "workbench.action.terminal.split",
+                    "terminal_split",
+                ),
+                (
+                    "ctrl+alt+p",
+                    "workbench.action.terminal.newWithProfile",
+                    "terminal_new_with_profile",
+                ),
+                (
+                    "ctrl+alt+enter",
+                    "workbench.action.terminal.runSelectedText",
+                    "run_selected_text",
+                ),
+                ("ctrl+alt+a", "testing.runAll", "testing_run_all"),
+                ("ctrl+alt+f", "testing.runCurrentFile", "testing_run_file"),
+                (
+                    "ctrl+alt+e",
+                    "testing.reRunFailTests",
+                    "testing_rerun_failed",
+                ),
+                ("ctrl+alt+l", "testing.reRunLastRun", "testing_rerun_last"),
+            ],
         );
-        let expected: Vec<(String, String, Option<String>)> = pairs
-            .iter()
-            .map(|(key, _, croft)| (key.to_string(), croft.to_string(), None))
-            .collect();
-        assert_eq!(report.keybindings, expected);
-        let rows: Vec<Value> = report
-            .keybindings
-            .iter()
-            .map(|(key, command, _)| json!({ "key": key, "command": command }))
-            .collect();
-        let json = serde_json::to_string(&Value::Array(rows)).unwrap();
-        let (_keymap, warnings) = crate::keymap::Keymap::resolve(&json);
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// #1565: VS Code's move-editor commands import, with VS Code's own
-    /// default chords, and resolve to real croft commands.
-    #[test]
-    fn the_move_editor_commands_import_under_their_vscode_ids() {
-        let pairs = [
-            (
-                "ctrl+shift+pageup",
-                "workbench.action.moveEditorLeftInGroup",
-                "move_editor_left_in_group",
-            ),
-            (
-                "ctrl+shift+pagedown",
-                "workbench.action.moveEditorRightInGroup",
-                "move_editor_right_in_group",
-            ),
-            (
-                "ctrl+alt+right",
-                "workbench.action.moveEditorToNextGroup",
-                "move_editor_to_next_group",
-            ),
-            (
-                "ctrl+alt+left",
-                "workbench.action.moveEditorToPreviousGroup",
-                "move_editor_to_previous_group",
-            ),
-        ];
-        let doc = Value::Array(
-            pairs
-                .iter()
-                .map(|(key, vscode, _)| json!({ "key": key, "command": vscode }))
-                .collect(),
-        );
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert!(
-            report.dropped_keybindings.is_empty(),
-            "{:?}",
-            report.dropped_keybindings
-        );
-        // The report lists bindings in key order.
-        let mut expected: Vec<(String, String, Option<String>)> = pairs
-            .iter()
-            .map(|(key, _, croft)| (key.to_string(), croft.to_string(), None))
-            .collect();
-        expected.sort();
-        assert_eq!(report.keybindings, expected);
-        let rows: Vec<Value> = report
-            .keybindings
-            .iter()
-            .map(|(key, command, _)| json!({ "key": key, "command": command }))
-            .collect();
-        let json = serde_json::to_string(&Value::Array(rows)).unwrap();
-        let (_keymap, warnings) = crate::keymap::Keymap::resolve(&json);
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// #916: VS Code editor commands croft does the same thing for import,
-    /// rather than being reported as having no croft command: the view
-    /// toggles and Peek References / Call Hierarchy under the ids VS Code
-    /// binds them by, and the actions that once had no command id at all
-    /// (Copy Line Up/Down, Trigger Suggest, Trigger Parameter Hints).
-    #[test]
-    fn editor_commands_croft_has_import_under_every_vscode_id() {
-        let pairs = [
-            ("alt+w", "editor.action.toggleWordWrap", "toggle_word_wrap"),
-            (
-                "ctrl+alt+m",
-                "editor.action.toggleMinimap",
-                "toggle_minimap",
-            ),
-            ("ctrl+d", "editor.action.copyLinesUpAction", "copy_line_up"),
-            (
-                "ctrl+shift+d",
-                "editor.action.copyLinesDownAction",
-                "copy_line_down",
-            ),
-            (
-                "shift+f12",
-                "editor.action.referenceSearch.trigger",
-                "peek_references",
-            ),
-            (
-                "shift+alt+h",
-                "editor.showCallHierarchy",
-                "show_incoming_calls",
-            ),
-            (
-                "ctrl+space",
-                "editor.action.triggerSuggest",
-                "trigger_suggest",
-            ),
-            (
-                "ctrl+shift+space",
-                "editor.action.triggerParameterHints",
-                "trigger_parameter_hints",
-            ),
-        ];
-        let doc = Value::Array(
-            pairs
-                .iter()
-                .map(|(key, vscode, _)| json!({ "key": key, "command": vscode }))
-                .collect(),
-        );
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert!(
-            report.dropped_keybindings.is_empty(),
-            "{:?}",
-            report.dropped_keybindings
-        );
-        let mut expected: Vec<(String, String, Option<String>)> = pairs
-            .iter()
-            .map(|(key, _, croft)| (key.to_string(), croft.to_string(), None))
-            .collect();
-        expected.sort();
-        assert_eq!(report.keybindings, expected);
-        let rows: Vec<Value> = report
-            .keybindings
-            .iter()
-            .map(|(key, command, _)| json!({ "key": key, "command": command }))
-            .collect();
-        let json = serde_json::to_string(&Value::Array(rows)).unwrap();
-        let (_keymap, warnings) = crate::keymap::Keymap::resolve(&json);
-        assert!(warnings.is_empty(), "{warnings:?}");
-    }
-
-    /// Every croft command id in the table must actually exist. A typo here
-    /// would produce a keybindings.json croft itself rejects at load.
-    #[test]
-    fn every_mapped_command_id_is_a_real_croft_command() {
-        for (vscode, croft) in COMMANDS {
-            assert!(
-                crate::command_registry::Command::from_id(croft).is_some(),
-                "{vscode} maps to {croft}, which is not a croft command id"
-            );
-        }
-    }
-
-    /// A sweep for the class the round-4 review found three of: a mapping
-    /// that looks right and produces something the consumer cannot use.
-    ///
-    /// Every croft command in the table is checked for taking its target
-    /// from the POINTER rather than the caret. A keyboard shortcut bound to
-    /// a mouse-position command fires somewhere unrelated to the cursor,
-    /// which is how `editor.action.revealDefinition` came to be mapped to
-    /// `mouse_go_to_definition_at_click`.
-    #[test]
-    fn no_keyboard_shortcut_maps_to_a_pointer_driven_command() {
-        for (vscode, croft) in COMMANDS {
-            assert!(
-                !croft.starts_with("mouse_"),
-                "{vscode} maps to {croft}, which acts on the last POINTER \
-                 position: a chord bound to it fires wherever the mouse \
-                 happens to be, not at the caret"
-            );
-        }
-    }
-
-    /// #1400: `debug.saveBeforeStart: "none"` is the one value that turns
-    /// off saving before a launch; VS Code's other values all save.
-    #[test]
-    fn debug_save_before_start_none_disables_saving_before_a_launch() {
-        let none = json!({ "debug.saveBeforeStart": "none" });
-        let (mapped, _, _) = map_settings(none.as_object().unwrap());
-        assert_eq!(mapped["disable_save_before_debug"], json!(true));
-        for value in ["allEditorsInActiveGroup", "nonUntitledEditorsInActiveGroup"] {
-            let saves = json!({ "debug.saveBeforeStart": value });
-            let (mapped, _, _) = map_settings(saves.as_object().unwrap());
-            assert_eq!(mapped["disable_save_before_debug"], json!(false), "{value}");
-        }
-        let junk = json!({ "debug.saveBeforeStart": 3 });
-        let (mapped, _, _) = map_settings(junk.as_object().unwrap());
-        assert!(!mapped.contains_key("disable_save_before_debug"));
-    }
-
-    /// The workspace layer and this importer must read a VS Code settings
-    /// file the SAME way. They had a table each, and the tables had already
-    /// drifted: `files.autoSave: "onWindowChange"` was a save-on-focus-change
-    /// to one and invisible to the other.
-    #[test]
-    fn the_workspace_layer_and_the_importer_agree_on_a_settings_file() {
-        let doc = json!({
-            "files.autoSave": "onWindowChange",
-            "editor.formatOnSave": true,
-            "editor.renderWhitespace": "boundary",
-            "terminal.integrated.scrollback": 9000
-        });
-        let obj = doc.as_object().unwrap();
-        let (shared, _unmapped, _warnings) = map_settings(obj);
-
-        assert_eq!(
-            shared["auto_save_on_focus_change"],
-            json!(true),
-            "onWindowChange saves when the window loses focus, which is what \
-             croft's focus-change toggle means"
+        assert_batch(
+            "transforms, insert line, selection (#1558, #1570, #1571, #1573, #1577)",
+            &[
+                (
+                    "ctrl+alt+s",
+                    "editor.action.transformToSnakecase",
+                    "transform_snake",
+                ),
+                (
+                    "ctrl+alt+c",
+                    "editor.action.transformToCamelcase",
+                    "transform_camel",
+                ),
+                (
+                    "ctrl+alt+k",
+                    "editor.action.transformToKebabcase",
+                    "transform_kebab",
+                ),
+                (
+                    "ctrl+alt+p",
+                    "editor.action.transformToPascalcase",
+                    "transform_pascal",
+                ),
+                (
+                    "ctrl+enter",
+                    "editor.action.insertLineAfter",
+                    "insert_line_below",
+                ),
+                (
+                    "ctrl+shift+enter",
+                    "editor.action.insertLineBefore",
+                    "insert_line_above",
+                ),
+                (
+                    "ctrl+alt+l",
+                    "editor.action.selectHighlights",
+                    "select_all_occurrences",
+                ),
+                (
+                    "ctrl+alt+e",
+                    "editor.action.insertCursorAtEndOfEachLineSelected",
+                    "add_cursors_to_line_ends",
+                ),
+                (
+                    "ctrl+alt+i",
+                    "toggleFindInSelection",
+                    "toggle_find_in_selection",
+                ),
+                ("ctrl+alt+x", "expandLineSelection", "expand_line_selection"),
+            ],
         );
 
-        // The workspace layer sees the same values, minus the keys a
-        // workspace may not set.
-        for key in [
-            "auto_save_on_focus_change",
-            "format_on_save",
-            "render_whitespace",
-        ] {
-            assert!(
-                crate::settings_table::workspace_may_set(key),
-                "{key} should reach a workspace layer"
-            );
-        }
-        assert!(
-            !crate::settings_table::workspace_may_set("terminal_scrollback"),
-            "a workspace must not set the scrollback, so the filter must drop it"
-        );
-    }
-
-    /// docs/SETTINGS.md's `.vscode/settings.json` table names exactly the
-    /// VS Code keys this table maps to a setting a workspace may set, with
-    /// `files.autoSave`, which is mapped on its own (#2062 settings card
-    /// step 3). It had left out `editor.defaultFormatter` and
-    /// `debug.inlineValues`.
-    #[test]
-    fn the_docs_vscode_table_lists_the_keys_a_workspace_maps() {
-        let doc = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/SETTINGS.md"),
-        )
-        .unwrap();
-        let start = doc
-            .find("| VS Code | croft |")
-            .expect("docs/SETTINGS.md has the VS Code table");
-        let documented: std::collections::BTreeSet<&str> = doc[start..]
-            .lines()
-            .skip(2)
-            .take_while(|l| l.starts_with('|'))
-            .filter_map(|l| l.split('`').nth(1))
-            .map(|k| k.split(':').next().unwrap_or(k))
-            .collect();
-        let mut mapped: std::collections::BTreeSet<&str> = SETTINGS
-            .iter()
-            .filter(|m| crate::settings_table::workspace_may_set(m.croft))
-            .map(|m| m.vscode)
-            .collect();
-        mapped.insert("files.autoSave");
-        assert_eq!(documented, mapped);
-    }
-
-    /// croft SEEDS `keybindings.json` and `snippets.json` from commented
-    /// templates, so the common case is a file whose header this import would
-    /// destroy by parsing JSONC and writing strict JSON back.
-    ///
-    /// This drives `apply_into`, the real write path. The previous version
-    /// asserted on `carries_comments` alone, so unwiring the guard at all
-    /// three call sites left every test passing while the import ate croft's
-    /// own template header: a surviving mutant on the defect the test is
-    /// named for.
-    #[test]
-    fn a_commented_config_file_is_never_rewritten() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let keybindings = dir.path().join("keybindings.json");
-        std::fs::write(&keybindings, crate::keymap::TEMPLATE).unwrap();
-        let before = std::fs::read_to_string(&keybindings).unwrap();
-        assert!(
-            before.contains("//"),
-            "croft's own template carries comments, which is the whole point"
-        );
-
-        let mut report = Report::default();
-        report.keybindings.push((
-            String::from("ctrl+shift+p"),
-            String::from("quick_open"),
-            None,
-        ));
-        report
-            .snippets
-            .insert(String::from("S"), json!({ "prefix": "s", "body": "x" }));
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-
-        let written = apply_into(dir.path(), &mut report).expect("apply runs");
-
-        assert_eq!(
-            std::fs::read_to_string(&keybindings).unwrap(),
-            before,
-            "the commented file must be byte-for-byte untouched"
-        );
-        assert!(
-            !written.contains(&keybindings),
-            "and must not be reported as written"
-        );
-        assert!(
-            report
-                .refusals
-                .iter()
-                .any(|c| c.contains("keybindings.json") && c.contains("comments")),
-            "the user must be told why, got {:?}",
-            report.refusals
-        );
-
-        // A file with no comments is still written, so the guard is narrow.
-        assert!(
-            written.iter().any(|p| p.ends_with("config.json")),
-            "an uncommented file must still be merged: {written:?}"
-        );
-    }
-
-    /// A file that parses but is the WRONG SHAPE must be reported, not
-    /// replaced. Treating "not an object" the same as "absent" started the
-    /// merge from an empty map and overwrote the user's content silently,
-    /// which is the opposite of this module's posture.
-    #[test]
-    fn a_wrong_shaped_config_file_is_reported_rather_than_overwritten() {
-        let dir = tempfile::TempDir::new().unwrap();
-        // Each file parses as JSON and is the wrong shape for its purpose.
-        let cases = [
-            ("config.json", "[1, 2, 3]\n"),
-            ("keybindings.json", "{ \"not\": \"an array\" }\n"),
-            ("snippets.json", "\"a bare string\"\n"),
-        ];
-        for (name, body) in cases {
-            std::fs::write(dir.path().join(name), body).unwrap();
-        }
-
-        let mut report = Report::default();
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-        report.keybindings.push((
-            String::from("ctrl+shift+p"),
-            String::from("quick_open"),
-            None,
-        ));
-        report
-            .snippets
-            .insert(String::from("S"), json!({ "prefix": "s", "body": "x" }));
-
-        let written = apply_into(dir.path(), &mut report).expect("apply runs");
-
-        assert!(
-            written.is_empty(),
-            "nothing may be written over a wrong-shaped file: {written:?}"
-        );
-        for (name, body) in cases {
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join(name)).unwrap(),
-                body,
-                "{name} must be byte-for-byte untouched"
-            );
-            assert!(
-                report.refusals.iter().any(|c| c.starts_with(name)),
-                "{name} must be reported as a refusal, got {:?}",
-                report.refusals
-            );
-        }
-    }
-
-    /// A file that does not PARSE is refused per file, not aborted per run.
-    ///
-    /// `read_jsonc`'s error propagated through `?`, so one stray comma in
-    /// `config.json` stopped the whole import before it reached keybindings
-    /// or snippets. The test that claimed to cover "per file, not per run"
-    /// used a fixture that PARSES (`[1]`), so it covered the rarer half of
-    /// its own property: a stray comma is far likelier than a JSON array
-    /// where an object belongs.
-    #[test]
-    fn an_unparsable_file_is_refused_without_stopping_the_others() {
-        let dir = tempfile::TempDir::new().unwrap();
-        // The classic hand-edit: one trailing comma too many, and not
-        // recoverable by the JSONC strip.
-        // No comments and no trailing comma, so the JSONC-extras guard does
-        // not claim it first: this file is simply not JSON.
-        std::fs::write(dir.path().join("config.json"), "{ \"a\": }\n").unwrap();
-
-        let mut report = Report::default();
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-        report
-            .snippets
-            .insert(String::from("S"), json!({ "prefix": "s", "body": "x" }));
-
-        let written = apply_into(dir.path(), &mut report)
-            .expect("an unreadable file must not fail the whole import");
-        assert!(
-            written.iter().any(|p| p.ends_with("snippets.json")),
-            "the other files must still be written: {written:?}"
-        );
-        assert!(
-            !written.iter().any(|p| p.ends_with("config.json")),
-            "and the unreadable one must not be"
-        );
-        assert!(
-            report
-                .refusals
-                .iter()
-                .any(|r| r.starts_with("config.json") && r.contains("could not be read")),
-            "the user must be told which file and why, got {:?}",
-            report.refusals
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
-            "{ \"a\": }\n",
-            "and it must be left byte-for-byte alone"
-        );
-    }
-
-    /// A refusal is not a conflict. Reporting them in one list let the CLI
-    /// tell a user "nothing changed because nothing needed to" when the truth
-    /// was that croft declined to write.
-    #[test]
-    fn a_refusal_is_reported_apart_from_a_conflict() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("keybindings.json"), crate::keymap::TEMPLATE).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{ "format_on_save": false }"#,
-        )
-        .unwrap();
-
-        let mut report = Report::default();
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-        report.keybindings.push((
-            String::from("ctrl+shift+p"),
-            String::from("quick_open"),
-            None,
-        ));
-        apply_into(dir.path(), &mut report).expect("apply runs");
-
-        assert!(
-            report
-                .conflicts
-                .iter()
-                .all(|c| !c.contains("left untouched")),
-            "a refusal must not appear as a conflict: {:?}",
-            report.conflicts
-        );
-        assert!(
-            report
-                .refusals
-                .iter()
-                .any(|r| r.contains("keybindings.json")),
-            "the refusal belongs in its own list: {:?}",
-            report.refusals
-        );
-        assert!(
-            report
-                .conflicts
-                .iter()
-                .any(|c| c.contains("format_on_save")),
-            "and the real conflict stays a conflict: {:?}",
-            report.conflicts
-        );
-    }
-
-    /// One wrong-shaped file must not block the others: the flag is per
-    /// file, not per run.
-    #[test]
-    fn a_wrong_shaped_file_does_not_stop_the_other_two() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(dir.path().join("config.json"), "[1]\n").unwrap();
-
-        let mut report = Report::default();
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-        report
-            .snippets
-            .insert(String::from("S"), json!({ "prefix": "s", "body": "x" }));
-
-        let written = apply_into(dir.path(), &mut report).expect("apply runs");
-        assert!(
-            written.iter().any(|p| p.ends_with("snippets.json")),
-            "the snippets file is fine and must still be written: {written:?}"
-        );
-        assert!(!written.iter().any(|p| p.ends_with("config.json")));
-    }
-
-    /// A conflict message must name the setting it kept. Two of these were
-    /// `String::from` with `{}` placeholders, so the user saw literal braces
-    /// where the key and both values belonged, in the report this module's
-    /// own doc calls "the product, not a side effect".
-    #[test]
-    fn a_conflict_message_names_the_value_it_kept() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{ "format_on_save": false }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("snippets.json"),
-            r#"{ "Main": { "prefix": "m", "body": "mine" } }"#,
-        )
-        .unwrap();
-
-        let mut report = Report::default();
-        report
-            .settings
-            .insert(String::from("format_on_save"), json!(true));
-        report.snippets.insert(
-            String::from("Main"),
-            json!({ "prefix": "m", "body": "theirs" }),
-        );
-        apply_into(dir.path(), &mut report).expect("apply runs");
-
-        let joined = report.conflicts.join("\n");
-        assert!(
-            joined.contains("format_on_save") && joined.contains("false"),
-            "the settings conflict must name the key and the kept value: {joined}"
-        );
-        assert!(
-            joined.contains("Main"),
-            "the snippet conflict must name the snippet: {joined}"
-        );
-        assert!(
-            !joined.contains('{') && !joined.contains('}'),
-            "no message may print a literal placeholder: {joined}"
-        );
-    }
-
-    /// #1178: VS Code scopes a snippet's name to its file, so `main` in
-    /// python.json and in rust.json are two snippets. Both are imported,
-    /// keyed by their language, and both reach snippets.json.
-    #[test]
-    fn the_same_snippet_name_in_two_languages_imports_both() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(profile.join("snippets")).unwrap();
-        std::fs::write(profile.join("settings.json"), "{}").unwrap();
-        std::fs::write(
-            profile.join("snippets/python.json"),
-            r#"{ "main": { "prefix": "ifmain", "body": ["if __name__ == \"__main__\":", "\t$0"] } }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            profile.join("snippets/rust.json"),
-            r#"{ "main": { "prefix": "fnmain", "body": ["fn main() {", "\t$0", "}"] } }"#,
-        )
-        .unwrap();
-        let mut report = scan_profile_with_extensions(&profile, &[]).unwrap();
-        assert_eq!(report.snippets.len(), 2, "{:?}", report.snippets);
-        assert_eq!(report.snippets["main (python)"]["prefix"], "ifmain");
-        assert_eq!(report.snippets["main (python)"]["scope"], "python");
-        assert_eq!(report.snippets["main (rust)"]["prefix"], "fnmain");
-        assert_eq!(report.snippets["main (rust)"]["scope"], "rust");
-
-        let out = dir.path().join("croft");
-        apply_into(&out, &mut report).unwrap();
-        let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(out.join("snippets.json")).unwrap())
-                .unwrap();
-        let prefixes: Vec<&str> = written
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(|v| v["prefix"].as_str())
-            .collect();
-        assert!(
-            prefixes.contains(&"ifmain") && prefixes.contains(&"fnmain"),
-            "{written}"
-        );
-
-        // A third language joins them under its own key.
-        let doc = json!({ "main": { "prefix": "gomain", "body": "func main() {}" } });
-        convert_snippets(&doc, Some("go"), &mut report);
-        assert_eq!(report.snippets.len(), 3);
-        assert_eq!(report.snippets["main (go)"]["prefix"], "gomain");
-        assert!(!report.snippets.contains_key("main"));
-    }
-
-    /// #1178, negative: a name used once keeps its bare key, and the same
-    /// name twice for the same language keeps the later one and says so.
-    #[test]
-    fn a_snippet_name_used_once_keeps_its_key_and_a_same_language_repeat_warns() {
-        let mut report = Report::default();
-        let first = json!({ "main": { "prefix": "a", "body": "first" } });
-        convert_snippets(&first, Some("python"), &mut report);
-        assert_eq!(report.snippets.keys().collect::<Vec<_>>(), ["main"]);
-        assert!(report.warnings.is_empty());
-        let again = json!({ "main": { "prefix": "b", "body": "second" } });
-        convert_snippets(&again, Some("python"), &mut report);
-        assert_eq!(report.snippets.len(), 1);
-        assert_eq!(report.snippets["main"]["body"], "second");
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("\"main\" is defined twice for python")),
-            "{:?}",
-            report.warnings
-        );
-    }
-
-    /// #1178: a snippet literally named `foo (python)` is not a generated
-    /// key, so a later `foo` in python.json must not overwrite it.
-    #[test]
-    fn a_literal_parenthesized_snippet_name_is_not_taken_for_a_generated_key() {
-        let mut report = Report::default();
-        let literal = json!({ "foo (python)": { "prefix": "lit", "body": "literal" } });
-        convert_snippets(&literal, Some("python"), &mut report);
-        let foo = json!({ "foo": { "prefix": "foo", "body": "foo" } });
-        convert_snippets(&foo, Some("python"), &mut report);
-        assert_eq!(report.snippets.len(), 2, "{:?}", report.snippets);
-        assert_eq!(report.snippets["foo (python)"]["prefix"], "lit");
-        assert_eq!(report.snippets["foo"]["prefix"], "foo");
-        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-
-        // A `foo` for another language now qualifies both, and the python one
-        // steps around the literal key instead of replacing it.
-        let rust = json!({ "foo": { "prefix": "rs", "body": "rs" } });
-        convert_snippets(&rust, Some("rust"), &mut report);
-        assert_eq!(report.snippets.len(), 3, "{:?}", report.snippets);
-        assert_eq!(report.snippets["foo (python)"]["prefix"], "lit");
-        assert_eq!(report.snippets["foo (python) 2"]["prefix"], "foo");
-        assert_eq!(report.snippets["foo (rust)"]["prefix"], "rs");
-
-        // A repeat of python's `foo` still replaces its own snippet only.
-        let again = json!({ "foo": { "prefix": "foo2", "body": "foo2" } });
-        convert_snippets(&again, Some("python"), &mut report);
-        assert_eq!(report.snippets.len(), 3);
-        assert_eq!(report.snippets["foo (python)"]["prefix"], "lit");
-        assert_eq!(report.snippets["foo (python) 2"]["prefix"], "foo2");
-    }
-
-    #[test]
-    fn snippets_take_their_language_from_the_file_name() {
-        let doc = json!({
-            "Print": { "prefix": "log", "body": "print($1)$0" },
-            "Scoped": { "prefix": "x", "body": "y", "scope": "rust" },
-            "Broken": { "prefix": "no body" }
-        });
-        let mut report = Report::default();
-        convert_snippets(&doc, Some("python"), &mut report);
-
-        assert_eq!(report.snippets["Print"]["scope"], json!("python"));
-        assert_eq!(
-            report.snippets["Scoped"]["scope"],
-            json!("rust"),
-            "an explicit scope wins over the file name"
-        );
-        assert!(!report.snippets.contains_key("Broken"));
-        assert_eq!(report.warnings.len(), 1);
-    }
-
-    /// A `.code-snippets` file carries its own scopes, so nothing is added.
-    #[test]
-    fn a_global_snippets_file_keeps_its_own_scope() {
-        let doc = json!({ "Any": { "prefix": "a", "body": "b" } });
-        let mut report = Report::default();
-        convert_snippets(&doc, None, &mut report);
-        assert!(report.snippets["Any"].get("scope").is_none());
-    }
-
-    /// Reading a whole profile: the three files, in one pass, with the
-    /// snippets directory keyed by file name.
-    #[test]
-    fn a_profile_directory_converts_end_to_end() {
-        let dir = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            dir.path().join("settings.json"),
-            r#"{
-                // VS Code writes JSONC here
-                "editor.formatOnSave": true,
-                "editor.fontSize": 13,
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.path().join("keybindings.json"),
-            r#"[{ "key": "ctrl+s", "command": "workbench.action.files.save" }]"#,
-        )
-        .unwrap();
-        std::fs::create_dir(dir.path().join("snippets")).unwrap();
-        std::fs::write(
-            dir.path().join("snippets").join("rust.json"),
-            r##"{ "Test": { "prefix": "tst", "body": "#[test]" } }"##,
-        )
-        .unwrap();
-
-        let report = scan_profile(dir.path()).expect("the profile scans");
-        assert_eq!(report.settings["format_on_save"], json!(true));
-        assert_eq!(
-            report.unmapped_settings,
-            vec![String::from("editor.fontSize")]
-        );
-        assert_eq!(
-            report.keybindings,
-            vec![(String::from("ctrl+s"), String::from("save_file"), None)]
-        );
-        assert_eq!(report.snippets["Test"]["scope"], json!("rust"));
-    }
-
-    /// #1560: VS Code's column selection keybindings import onto croft's
-    /// commands instead of being dropped.
-    #[test]
-    fn column_selection_keybindings_import() {
-        let mut report = Report::default();
+        // Commands croft lacks are dropped and reported.
+        let mut dropped = Report::default();
         convert_keybindings(
             &json!([
-                { "key": "ctrl+shift+alt+down", "command": "cursorColumnSelectDown" },
-                { "key": "ctrl+shift+alt+pagedown", "command": "cursorColumnSelectPageDown" },
-                { "key": "ctrl+alt+c", "command": "editor.action.toggleColumnSelection" },
+                { "key": "ctrl+alt+z", "command": "workbench.action.terminal.sizeToContentWidth" },
+                { "key": "ctrl+alt+enter", "command": "editor.action.insertLineAround" }
             ]),
-            &mut report,
+            &mut dropped,
         );
+        assert!(dropped.keybindings.is_empty());
         assert_eq!(
-            report.keybindings,
-            vec![
-                (
-                    String::from("ctrl+alt+c"),
-                    String::from("toggle_column_selection"),
-                    None
-                ),
-                (
-                    String::from("ctrl+shift+alt+down"),
-                    String::from("column_select_down"),
-                    None
-                ),
-                (
-                    String::from("ctrl+shift+alt+pagedown"),
-                    String::from("column_select_page_down"),
-                    None
-                ),
-            ]
-        );
-        assert!(
-            report.dropped_keybindings.is_empty(),
+            dropped.dropped_keybindings.len(),
+            2,
             "{:?}",
-            report.dropped_keybindings
+            dropped.dropped_keybindings
         );
     }
 
-    /// #1285: VS Code's Save As and Revert File keybindings import onto
-    /// croft's commands instead of being dropped.
+    /// #1436: editor/explorer `when` rows import with croft contexts and load
+    /// cleanly, one key keeps separate rows per context, unscoped/`""` rows
+    /// let the later row win, and terminal/compound `when` rows are dropped.
     #[test]
-    fn save_as_and_revert_keybindings_import() {
-        let mut report = Report::default();
-        convert_keybindings(
-            &json!([
-                { "key": "ctrl+alt+s", "command": "workbench.action.files.saveAs" },
-                { "key": "ctrl+alt+r", "command": "workbench.action.files.revert" },
-            ]),
-            &mut report,
-        );
-        assert_eq!(
-            report.keybindings,
-            vec![
-                (
-                    String::from("ctrl+alt+r"),
-                    String::from("revert_file"),
-                    None
-                ),
-                (String::from("ctrl+alt+s"), String::from("save_as"), None),
-            ]
-        );
-        assert!(
-            report.dropped_keybindings.is_empty(),
-            "{:?}",
-            report.dropped_keybindings
-        );
-    }
-
-    /// #1562: VS Code's terminal clear / rename / kill / split / new with
-    /// profile chords import, where all were reported as having no croft
-    /// command; a terminal command croft lacks is still reported.
-    #[test]
-    fn terminal_action_keybindings_import() {
-        let mut report = Report::default();
-        convert_keybindings(
-            &json!([
-                { "key": "ctrl+alt+k", "command": "workbench.action.terminal.clear" },
-                { "key": "ctrl+alt+r", "command": "workbench.action.terminal.rename" },
-                { "key": "ctrl+alt+x", "command": "workbench.action.terminal.kill" },
-                { "key": "ctrl+alt+s", "command": "workbench.action.terminal.split" },
-                { "key": "ctrl+alt+p", "command": "workbench.action.terminal.newWithProfile" },
-                { "key": "ctrl+alt+z", "command": "workbench.action.terminal.sizeToContentWidth" }
-            ]),
-            &mut report,
-        );
-        let mut got = report.keybindings.clone();
-        got.sort();
-        let mut want: Vec<(String, String, Option<String>)> = [
-            ("ctrl+alt+k", "terminal_clear"),
-            ("ctrl+alt+r", "terminal_rename"),
-            ("ctrl+alt+x", "terminal_kill"),
-            ("ctrl+alt+s", "terminal_split"),
-            ("ctrl+alt+p", "terminal_new_with_profile"),
-        ]
-        .iter()
-        .map(|(k, c)| (k.to_string(), c.to_string(), None))
-        .collect();
-        want.sort();
-        assert_eq!(got, want);
-        assert_eq!(report.dropped_keybindings.len(), 1, "sizeToContentWidth");
-        for (_, id, _) in &want {
-            assert!(
-                crate::command_registry::Command::from_id(id).is_some(),
-                "{id} is a croft command"
-            );
-        }
-    }
-
-    /// #1535: VS Code's Run All Tests / Run Tests in Current File / Rerun
-    /// Failed Tests / Rerun Last Run chords import.
-    #[test]
-    fn testing_run_keybindings_import() {
-        let mut report = Report::default();
-        convert_keybindings(
-            &json!([
-                { "key": "ctrl+alt+a", "command": "testing.runAll" },
-                { "key": "ctrl+alt+f", "command": "testing.runCurrentFile" },
-                { "key": "ctrl+alt+e", "command": "testing.reRunFailTests" },
-                { "key": "ctrl+alt+l", "command": "testing.reRunLastRun" }
-            ]),
-            &mut report,
-        );
-        let mut got: Vec<&str> = report
-            .keybindings
-            .iter()
-            .map(|(_, c, _)| c.as_str())
-            .collect();
-        got.sort();
-        assert_eq!(
-            got,
-            [
-                "testing_rerun_failed",
-                "testing_rerun_last",
-                "testing_run_all",
-                "testing_run_file"
-            ]
-        );
-        for id in got {
-            assert!(crate::command_registry::Command::from_id(id).is_some());
-        }
-    }
-
-    /// #1292: VS Code's Run Selected Text keybinding imports instead of
-    /// being dropped.
-    #[test]
-    fn run_selected_text_keybinding_imports() {
-        let mut report = Report::default();
-        convert_keybindings(
-            &json!([{ "key": "ctrl+alt+enter", "command": "workbench.action.terminal.runSelectedText" }]),
-            &mut report,
-        );
-        assert_eq!(
-            report.keybindings,
-            vec![(
-                String::from("ctrl+alt+enter"),
-                String::from("run_selected_text"),
-                None
-            )]
-        );
-    }
-
-    /// #1286: VSCodeVim installed in the profile's product turns croft's
-    /// Vim mode on, so a Vim user's first `dd` after the import is a
-    /// command rather than text.
-    #[test]
-    fn an_installed_vscodevim_turns_vim_mode_on() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        let extensions = dir.path().join("extensions");
-        std::fs::create_dir_all(extensions.join("vscodevim.vim-1.30.1")).unwrap();
-        let report = scan_profile_with_extensions(&profile, &[extensions]).unwrap();
-        assert_eq!(report.settings.get("vim_mode"), Some(&json!(true)));
-        assert!(!report.is_empty(), "the import has something to write");
-    }
-
-    /// #1286 negative: without VSCodeVim (another extension whose name
-    /// merely starts the same way included), the import leaves Vim mode
-    /// alone.
-    #[test]
-    fn without_vscodevim_the_import_leaves_vim_mode_alone() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        let extensions = dir.path().join("extensions");
-        std::fs::create_dir_all(extensions.join("vscodevim.vimish-0.1.0")).unwrap();
-        std::fs::create_dir_all(extensions.join("rust-lang.rust-analyzer-0.3.2")).unwrap();
-        let report = scan_profile_with_extensions(&profile, &[extensions]).unwrap();
-        assert_eq!(report.settings.get("vim_mode"), None);
-    }
-
-    /// Build a VS Code extensions directory holding one colour theme.
-    fn fixture_extensions(root: &Path, label: &str) -> PathBuf {
-        let ext = root.join("extensions").join("acme.fixture-theme-1.2.0");
-        std::fs::create_dir_all(ext.join("themes")).unwrap();
-        std::fs::write(
-            ext.join("package.json"),
-            format!(
-                r##"{{ "name": "fixture-theme", "contributes": {{ "themes": [
-                    {{ "label": "{label}", "uiTheme": "vs-dark", "path": "./themes/fixture.json" }}
-                ] }} }}"##
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            ext.join("themes").join("fixture.json"),
-            format!(
-                r##"{{ "name": "{label}", "type": "dark", "colors": {{ "editor.background": "#101820" }} }}"##
-            ),
-        )
-        .unwrap();
-        root.join("extensions")
-    }
-
-    /// `workbench.colorTheme` names a theme by its picker label. When that
-    /// theme is an installed extension, the import converts it through
-    /// `croft theme-import` and points croft's `theme` at the result, so
-    /// the user arrives with the colours they had rather than a line saying
-    /// croft has no equivalent for the one setting they see all day.
-    #[test]
-    fn an_installed_vscode_theme_is_converted_and_selected() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(
-            profile.join("settings.json"),
-            r#"{ "workbench.colorTheme": "Fixture Dark", "editor.formatOnSave": true }"#,
-        )
-        .unwrap();
-        let extensions = fixture_extensions(dir.path(), "Fixture Dark");
-
-        let mut report =
-            scan_profile_with_extensions(&profile, &[extensions]).expect("the profile scans");
-        let theme = report.theme.as_ref().expect("the theme was resolved");
-        assert_eq!(theme.label, "Fixture Dark");
-        assert_eq!(theme.converted.id, "fixture-dark");
-        assert_eq!(
-            report.settings["theme"],
-            json!("fixture-dark"),
-            "croft's theme setting follows the converted id"
-        );
-        assert!(
-            !report
-                .unmapped_settings
-                .iter()
-                .any(|k| k == "workbench.colorTheme"),
-            "a resolved theme is mapped, not listed as missing: {:?}",
-            report.unmapped_settings
-        );
-
-        // Applying installs the manifest where croft's picker reads it, and
-        // writes the theme key with the rest of the settings.
-        let croft = tempfile::TempDir::new().unwrap();
-        let croft_ext = croft.path().join("extensions");
-        let written = apply_into_dirs(croft.path(), &croft_ext, &mut report).expect("apply runs");
-        let manifest = croft_ext.join("theme-fixture-dark").join("extension.toml");
-        assert!(manifest.is_file(), "the converted theme was installed");
-        assert!(
-            written.contains(&manifest),
-            "and reported as written: {written:?}"
-        );
-        let config: Value = serde_json::from_str(
-            &std::fs::read_to_string(croft.path().join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(config["theme"], json!("fixture-dark"));
-    }
-
-    /// A theme croft cannot find as an installed extension (VS Code's own
-    /// built-ins live inside the app bundle, not the extensions dir) stays
-    /// unmapped, and the report says why rather than leaving the user to
-    /// wonder whether the key was read at all.
-    #[test]
-    fn a_built_in_or_absent_theme_stays_unmapped_with_the_reason() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(
-            profile.join("settings.json"),
-            r#"{ "workbench.colorTheme": "Dark+" }"#,
-        )
-        .unwrap();
-        let extensions = fixture_extensions(dir.path(), "Something Else");
-
-        let report =
-            scan_profile_with_extensions(&profile, &[extensions]).expect("the profile scans");
-        assert!(report.theme.is_none());
-        assert!(!report.settings.contains_key("theme"));
-        assert_eq!(
-            report.unmapped_settings,
-            vec![String::from("workbench.colorTheme")]
-        );
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("Dark+") && w.contains("theme-import")),
-            "the warning names the theme and the way to import it by hand: {:?}",
-            report.warnings
-        );
-    }
-
-    /// A theme that resolves but whose JSON does not convert degrades to a
-    /// warning, not a failed import: the other settings still land.
-    #[test]
-    fn a_theme_that_does_not_convert_is_a_warning_not_a_failure() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(
-            profile.join("settings.json"),
-            r#"{ "workbench.colorTheme": "Broken", "editor.formatOnSave": true }"#,
-        )
-        .unwrap();
-        let extensions = fixture_extensions(dir.path(), "Broken");
-        std::fs::write(
-            extensions
-                .join("acme.fixture-theme-1.2.0")
-                .join("themes")
-                .join("fixture.json"),
-            "{ not json",
-        )
-        .unwrap();
-        let report =
-            scan_profile_with_extensions(&profile, &[extensions]).expect("the profile scans");
-        assert!(report.theme.is_none());
-        assert_eq!(report.settings["format_on_save"], json!(true));
-        assert!(
-            report
-                .warnings
-                .iter()
-                .any(|w| w.contains("could not be converted")),
-            "{:?}",
-            report.warnings
-        );
-    }
-
-    /// A config.json that already names a theme keeps it (merge, never
-    /// overwrite), and the report says the converted one is installed and
-    /// how to switch, rather than a bare "kept" beside a line that reads as
-    /// if the theme changed.
-    #[test]
-    fn an_existing_theme_setting_is_kept_and_the_conflict_says_how_to_switch() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let profile = dir.path().join("User");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(
-            profile.join("settings.json"),
-            r#"{ "workbench.colorTheme": "Fixture Dark" }"#,
-        )
-        .unwrap();
-        let extensions = fixture_extensions(dir.path(), "Fixture Dark");
-        let mut report =
-            scan_profile_with_extensions(&profile, &[extensions]).expect("the profile scans");
-
-        let croft = tempfile::TempDir::new().unwrap();
-        std::fs::write(croft.path().join("config.json"), r#"{ "theme": "nord" }"#).unwrap();
-        let croft_ext = croft.path().join("extensions");
-        let written = apply_into_dirs(croft.path(), &croft_ext, &mut report).expect("apply runs");
-        assert!(
-            croft_ext
-                .join("theme-fixture-dark")
-                .join("extension.toml")
-                .is_file()
-        );
-        assert!(
-            !written.contains(&croft.path().join("config.json")),
-            "config.json is untouched"
-        );
-        let config: Value = serde_json::from_str(
-            &std::fs::read_to_string(croft.path().join("config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(config["theme"], json!("nord"));
-        assert!(
-            report
-                .conflicts
-                .iter()
-                .any(|c| c.contains("installed and selectable") && c.contains("fixture-dark")),
-            "{:?}",
-            report.conflicts
-        );
-    }
-
-    /// VS Code leaves old versions of an extension in place; the newest
-    /// wins, by version, not by byte order (where `1.10.0` sorts before
-    /// `1.9.0`). A theme path that climbs out of its extension is skipped.
-    #[test]
-    fn the_newest_installed_version_wins_and_an_escaping_path_is_skipped() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = dir.path().join("extensions");
-        for (version, file) in [
-            ("1.9.0", "old.json"),
-            ("1.10.0", "new.json"),
-            ("1.2.0", "older.json"),
-        ] {
-            let ext = root.join(format!("acme.fixture-theme-{version}"));
-            std::fs::create_dir_all(ext.join("themes")).unwrap();
-            std::fs::write(
-                ext.join("package.json"),
-                format!(
-                    r##"{{ "contributes": {{ "themes": [ {{ "label": "Fixture Dark", "uiTheme": "vs-dark", "path": "./themes/{file}" }} ] }} }}"##
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                ext.join("themes").join(file),
-                r##"{ "name": "Fixture Dark", "type": "dark", "colors": {} }"##,
-            )
-            .unwrap();
-        }
-        let found = find_installed_themes("Fixture Dark", std::slice::from_ref(&root));
-        let names: Vec<String> = found
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["new.json", "old.json", "older.json"]);
-
-        let escaping = root.join("evil.theme-1.0.0");
-        std::fs::create_dir_all(&escaping).unwrap();
-        std::fs::write(
-            escaping.join("package.json"),
-            r##"{ "contributes": { "themes": [ { "label": "Evil", "path": "../../../etc/passwd" }, { "label": "Evil", "path": "/etc/passwd" } ] } }"##,
-        )
-        .unwrap();
-        assert!(find_installed_themes("Evil", &[root]).is_empty());
-    }
-
-    /// Each VS Code-family product keeps its extensions beside its own
-    /// dot-directory, not under the user directory being imported.
-    #[test]
-    fn extension_dirs_follow_the_product_of_the_user_directory() {
-        let home = Path::new("/home/t");
-        for (user_dir, expected) in [
-            ("/home/t/.config/Code/User", ".vscode/extensions"),
-            (
-                "/home/t/.config/Code - Insiders/User",
-                ".vscode-insiders/extensions",
-            ),
-            ("/home/t/.config/VSCodium/User", ".vscode-oss/extensions"),
-            ("/home/t/.config/Cursor/User", ".cursor/extensions"),
-            ("/home/t/.config/Windsurf/User", ".windsurf/extensions"),
-        ] {
-            assert_eq!(
-                theme_extension_dirs_under(home, Path::new(user_dir)),
-                vec![home.join(expected)],
-                "{user_dir}"
-            );
-        }
-        // An unrecognised directory (a --from pointing anywhere) probes every
-        // product, most standard first.
-        let all = theme_extension_dirs_under(home, Path::new("/tmp/somewhere"));
-        assert_eq!(all[0], home.join(".vscode/extensions"));
-        assert_eq!(all.len(), 5);
-    }
-
-    /// A missing profile is empty, not an error: someone may have only ever
-    /// set keybindings.
-    #[test]
-    fn an_empty_profile_directory_is_not_a_failure() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let report = scan_profile(dir.path()).expect("an empty profile is fine");
-        assert!(report.is_empty());
-    }
-
-    /// #916: `--from` naming the product folder (`.../Code`) reads its
-    /// `User` folder, where the profile is, rather than importing nothing.
-    /// A folder holding a profile of its own is read as given.
-    #[test]
-    fn a_product_folder_is_read_through_its_user_folder() {
-        let code = tempfile::TempDir::new().unwrap();
-        let user = code.path().join("User");
-        std::fs::create_dir(&user).unwrap();
-        assert_eq!(user_dir_in(code.path()), code.path(), "User holds nothing");
-
-        std::fs::write(user.join("keybindings.json"), "[]").unwrap();
-        assert_eq!(user_dir_in(code.path()), user);
-        assert_eq!(user_dir_in(&user), user);
-
-        std::fs::write(code.path().join("settings.json"), "{}").unwrap();
-        assert_eq!(user_dir_in(code.path()), code.path());
-    }
-
-    /// #1499: the importer maps a language block's formatter and reports
-    /// the block's keys croft cannot scope to a language (#1440).
-    #[test]
-    fn a_language_block_maps_its_formatter_and_lists_the_rest() {
-        let doc = serde_json::json!({
-            "editor.defaultFormatter": "esbenp.prettier-vscode",
-            "[python]": { "editor.defaultFormatter": "charliermarsh.ruff", "editor.tabSize": 4 },
-            "[go]": { "editor.tabSize": 8 },
-        });
-        let (mapped, unmapped, _) = map_settings(doc.as_object().unwrap());
-        assert_eq!(
-            mapped.get("default_formatter"),
-            Some(&Value::from("esbenp.prettier-vscode"))
-        );
-        assert_eq!(
-            mapped.get("language_formatters"),
-            Some(&serde_json::json!({ "python": "charliermarsh.ruff" }))
-        );
-        assert_eq!(
-            unmapped,
-            vec![
-                String::from("[go] editor.tabSize"),
-                String::from("[python] editor.tabSize"),
-            ]
-        );
-    }
-
-    /// #1573: VS Code's four naming-style transforms import onto croft's.
-    #[test]
-    fn naming_style_transforms_import() {
-        let doc = json!([
-            { "key": "ctrl+alt+s", "command": "editor.action.transformToSnakecase" },
-            { "key": "ctrl+alt+c", "command": "editor.action.transformToCamelcase" },
-            { "key": "ctrl+alt+k", "command": "editor.action.transformToKebabcase" },
-            { "key": "ctrl+alt+p", "command": "editor.action.transformToPascalcase" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert_eq!(
-            report.keybindings.len(),
-            4,
-            "{:?}",
-            report.dropped_keybindings
-        );
-        assert!(report.dropped_keybindings.is_empty());
-        assert!(report.keybindings.contains(&(
-            String::from("ctrl+alt+c"),
-            String::from("transform_camel"),
-            None
-        )));
-    }
-
-    /// #1571: VS Code's Insert Line Below / Above chords import onto croft's
-    /// commands instead of being dropped.
-    #[test]
-    fn insert_line_after_and_before_import() {
-        let doc = json!([
-            { "key": "ctrl+enter", "command": "editor.action.insertLineAfter" },
-            { "key": "ctrl+shift+enter", "command": "editor.action.insertLineBefore" },
-            { "key": "ctrl+alt+enter", "command": "editor.action.insertLineAround" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert_eq!(
-            report.keybindings,
-            [
-                (
-                    String::from("ctrl+enter"),
-                    String::from("insert_line_below"),
-                    None
-                ),
-                (
-                    String::from("ctrl+shift+enter"),
-                    String::from("insert_line_above"),
-                    None
-                ),
-            ]
-        );
-        assert_eq!(
-            report.dropped_keybindings,
-            ["ctrl+alt+enter: no croft command matches editor.action.insertLineAround"]
-        );
-    }
-
-    /// #1580: VS Code's New Untitled Text File chord imports onto croft's.
-    #[test]
-    fn new_untitled_file_imports() {
-        let doc = json!([
-            { "key": "ctrl+alt+n", "command": "workbench.action.files.newUntitledFile" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert_eq!(
-            report.keybindings,
-            [(
-                String::from("ctrl+alt+n"),
-                String::from("new_untitled_file"),
-                None
-            )]
-        );
-        assert!(report.dropped_keybindings.is_empty());
-    }
-
-    /// #1432: `files.encoding` imports when croft can decode it, and is left
-    /// out (and so reported) when it names nothing croft knows.
-    #[test]
-    fn files_encoding_imports_when_croft_knows_the_encoding() {
-        let mut report = Report::default();
-        convert_settings(&json!({ "files.encoding": "shiftjis" }), &mut report);
-        assert_eq!(
-            report.settings.get("files_encoding"),
-            Some(&json!("shiftjis"))
-        );
-        let mut report = Report::default();
-        convert_settings(&json!({ "files.encoding": "utf7" }), &mut report);
-        assert_eq!(report.settings.get("files_encoding"), None);
-        assert!(
-            report
-                .unmapped_settings
-                .iter()
-                .any(|k| k.starts_with("files.encoding")),
-            "{:?}",
-            report.unmapped_settings
-        );
-    }
-
-    /// #1436: import `rows` as a VS Code profile into an empty croft config
-    /// directory, returning the rows written to croft's keybindings.json and
-    /// the rows reported as not carried over.
-    fn import_keybinding_rows(rows: &str) -> (Vec<Value>, Vec<String>) {
-        let profile = tempfile::TempDir::new().unwrap();
-        std::fs::write(profile.path().join("keybindings.json"), rows).unwrap();
-        let mut report = scan_profile(profile.path()).expect("the profile scans");
-        let out = tempfile::TempDir::new().unwrap();
-        apply_into(out.path(), &mut report).expect("apply runs");
-        let written = std::fs::read_to_string(out.path().join("keybindings.json"))
-            .unwrap_or_else(|_| String::from("[]"));
-        let rows: Vec<Value> = serde_json::from_str(&written).unwrap();
-        (rows, report.dropped_keybindings)
-    }
-
-    /// #1436: a VS Code row scoped to the editor or the Explorer is written
-    /// with croft's matching `when`, and croft loads it without a warning.
-    /// The `when` was once thrown away, so the row became a global binding.
-    #[test]
-    fn editor_and_explorer_scoped_rows_import_with_their_croft_context() {
-        let (rows, dropped) = import_keybinding_rows(
+    fn keybinding_when_contexts_import_drop_and_keep_per_context_rows() {
+        let (scoped, dropped) = import_keybinding_rows(
             r#"[
                 { "key": "ctrl+j", "command": "editor.action.joinLines", "when": "editorTextFocus" },
+                { "key": "ctrl+j", "command": "workbench.action.quickOpen", "when": "filesExplorerFocus" },
                 { "key": "ctrl+alt+j", "command": "editor.action.joinLines", "when": "editorFocus" },
-                { "key": "ctrl+alt+p", "command": "workbench.action.quickOpen", "when": "filesExplorerFocus" },
                 { "key": "ctrl+alt+o", "command": "workbench.action.quickOpen", "when": "  explorerViewletFocus " }
             ]"#,
         );
         assert!(dropped.is_empty(), "{dropped:?}");
-        let when_of = |key: &str| {
-            rows.iter()
-                .find(|r| r["key"] == key)
-                .unwrap_or_else(|| panic!("{key} was not written: {rows:?}"))["when"]
-                .clone()
-        };
-        assert_eq!(when_of("ctrl+j"), json!("editor"));
-        assert_eq!(when_of("ctrl+alt+j"), json!("editor"));
-        assert_eq!(when_of("ctrl+alt+p"), json!("file_tree"));
-        assert_eq!(when_of("ctrl+alt+o"), json!("file_tree"));
+        assert_eq!(scoped.len(), 4, "{scoped:?}");
+        assert!(scoped.iter().any(|r| r["key"] == "ctrl+j"
+            && r["command"] == "join_lines"
+            && r["when"] == "editor"));
+        assert!(scoped.iter().any(|r| r["key"] == "ctrl+j"
+            && r["command"] == "quick_open"
+            && r["when"] == "file_tree"));
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r["key"] == "ctrl+alt+j" && r["when"] == "editor")
+        );
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r["key"] == "ctrl+alt+o" && r["when"] == "file_tree")
+        );
         let (_keymap, warnings) =
-            crate::keymap::Keymap::resolve(&serde_json::to_string(&rows).unwrap());
+            crate::keymap::Keymap::resolve(&serde_json::to_string(&scoped).unwrap());
         assert!(warnings.is_empty(), "{warnings:?}");
-    }
 
-    /// #1436: a terminal-scoped row and a compound condition are named under
-    /// "not carried over" with the reason, and nothing is written for them,
-    /// rather than becoming bindings that fire everywhere.
-    #[test]
-    fn terminal_and_compound_when_rows_are_reported_not_written() {
-        let (rows, dropped) = import_keybinding_rows(
+        let (refused, refused_dropped) = import_keybinding_rows(
             r#"[
                 { "key": "ctrl+n", "command": "workbench.action.terminal.new", "when": "terminalFocus" },
                 { "key": "ctrl+k", "command": "editor.action.joinLines", "when": "editorTextFocus && editorLangId == python" },
                 { "key": "ctrl+l", "command": "editor.action.joinLines", "when": "!terminalFocus" }
             ]"#,
         );
-        assert!(rows.is_empty(), "nothing is written: {rows:?}");
-        assert_eq!(dropped.len(), 3, "{dropped:?}");
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(refused_dropped.len(), 3, "{refused_dropped:?}");
         let reason = |key: &str| {
-            dropped
+            refused_dropped
                 .iter()
                 .find(|d| d.starts_with(&format!("{key}:")))
-                .unwrap_or_else(|| panic!("{key} is not reported: {dropped:?}"))
-                .clone()
+                .unwrap_or_else(|| panic!("{key} missing in {refused_dropped:?}"))
         };
-        assert!(
-            reason("ctrl+n").contains("croft does not apply user chords inside the terminal"),
-            "{dropped:?}"
-        );
-        assert!(
-            reason("ctrl+k").contains("editorLangId == python"),
-            "the condition is named: {dropped:?}"
-        );
-        assert!(reason("ctrl+l").contains("!terminalFocus"), "{dropped:?}");
-    }
+        assert!(reason("ctrl+n").contains("croft does not apply user chords inside the terminal"));
+        assert!(reason("ctrl+k").contains("editorLangId == python"));
+        assert!(reason("ctrl+l").contains("!terminalFocus"));
 
-    /// #1436: one key bound in two contexts keeps a row for each, where the
-    /// later row once replaced the earlier one.
-    #[test]
-    fn one_key_keeps_a_row_per_context() {
-        let (rows, dropped) = import_keybinding_rows(
-            r#"[
-                { "key": "ctrl+j", "command": "editor.action.joinLines", "when": "editorTextFocus" },
-                { "key": "ctrl+j", "command": "workbench.action.quickOpen", "when": "filesExplorerFocus" }
-            ]"#,
-        );
-        assert!(dropped.is_empty(), "{dropped:?}");
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(
-            rows.iter()
-                .any(|r| r["command"] == "join_lines" && r["when"] == "editor"),
-            "{rows:?}"
-        );
-        assert!(
-            rows.iter()
-                .any(|r| r["command"] == "quick_open" && r["when"] == "file_tree"),
-            "{rows:?}"
-        );
-    }
-
-    /// #1436 negative: a row without `when` imports as before, unscoped, and
-    /// a later row for the same key and context still wins.
-    #[test]
-    fn a_row_without_when_imports_unscoped_and_the_later_row_wins() {
-        let (rows, dropped) = import_keybinding_rows(
+        let (unscoped, unscoped_dropped) = import_keybinding_rows(
             r#"[
                 { "key": "ctrl+alt+j", "command": "editor.action.joinLines" },
                 { "key": "ctrl+alt+j", "command": "workbench.action.quickOpen" },
                 { "key": "ctrl+alt+k", "command": "workbench.action.quickOpen", "when": "" }
             ]"#,
         );
-        assert!(dropped.is_empty(), "{dropped:?}");
+        assert!(unscoped_dropped.is_empty(), "{unscoped_dropped:?}");
         assert_eq!(
-            rows,
+            unscoped,
             vec![
                 json!({ "key": "ctrl+alt+j", "command": "quick_open" }),
                 json!({ "key": "ctrl+alt+k", "command": "quick_open" }),
@@ -3820,84 +2729,624 @@ mod tests {
         );
     }
 
-    /// #1576: `editor.lineNumbers` maps onto `line_numbers`; a value croft
-    /// has no mode for is reported, not mapped.
+    /// `apply_into` leaves commented, wrong-shaped, and unparsable files
+    /// byte-for-byte untouched with per-file refusals while still writing the
+    /// remaining healthy config files.
     #[test]
-    fn line_numbers_import_with_their_mode() {
-        for mode in ["on", "off", "relative", "interval"] {
-            let (settings, unmapped, _) =
-                map_settings(json!({ "editor.lineNumbers": mode }).as_object().unwrap());
-            assert_eq!(settings["line_numbers"], json!(mode));
-            assert!(unmapped.is_empty());
+    fn apply_refuses_commented_wrong_shaped_and_unparsable_files_per_file() {
+        let sample_report = || {
+            let mut r = Report::default();
+            r.settings
+                .insert(String::from("format_on_save"), json!(true));
+            r.keybindings.push((
+                String::from("ctrl+shift+p"),
+                String::from("quick_open"),
+                None,
+            ));
+            r.snippets
+                .insert(String::from("S"), json!({ "prefix": "s", "body": "x" }));
+            r
+        };
+
+        // 1. Commented file (`keymap::TEMPLATE`) is untouched while uncommented files write.
+        let dir1 = tempfile::TempDir::new().unwrap();
+        let kb = dir1.path().join("keybindings.json");
+        std::fs::write(&kb, crate::keymap::TEMPLATE).unwrap();
+        let before = std::fs::read_to_string(&kb).unwrap();
+        assert!(before.contains("//"));
+        let mut r1 = sample_report();
+        let w1 = apply_into(dir1.path(), &mut r1).expect("apply runs");
+        assert_eq!(std::fs::read_to_string(&kb).unwrap(), before);
+        assert!(!w1.contains(&kb));
+        assert!(w1.iter().any(|p| p.ends_with("config.json")));
+        assert!(
+            r1.refusals
+                .iter()
+                .any(|c| c.contains("keybindings.json") && c.contains("comments")),
+            "{:?}",
+            r1.refusals
+        );
+
+        // 2. All three files wrong-shaped: none written, each refused.
+        let dir2 = tempfile::TempDir::new().unwrap();
+        let wrong_cases = [
+            ("config.json", "[1, 2, 3]\n"),
+            ("keybindings.json", "{ \"not\": \"an array\" }\n"),
+            ("snippets.json", "\"a bare string\"\n"),
+        ];
+        for (name, body) in wrong_cases {
+            std::fs::write(dir2.path().join(name), body).unwrap();
         }
-        let (settings, unmapped, _) = map_settings(
-            json!({ "editor.lineNumbers": "sideways" })
-                .as_object()
-                .unwrap(),
-        );
-        assert!(settings.is_empty());
-        assert_eq!(unmapped.len(), 1, "{unmapped:?}");
+        let mut r2 = sample_report();
+        let w2 = apply_into(dir2.path(), &mut r2).expect("apply runs");
+        assert!(w2.is_empty(), "{w2:?}");
+        for (name, body) in wrong_cases {
+            assert_eq!(
+                std::fs::read_to_string(dir2.path().join(name)).unwrap(),
+                body
+            );
+            assert!(
+                r2.refusals.iter().any(|c| c.starts_with(name)),
+                "{:?}",
+                r2.refusals
+            );
+        }
+
+        // 3. One wrong-shaped or unparsable file does not block healthy siblings.
+        for (label, bad_content, expected_refusal) in [
+            ("wrong-shaped config", "[1]\n", "not a JSON object"),
+            ("unparsable config", "{ \"a\": }\n", "could not be read"),
+        ] {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("config.json"), bad_content).unwrap();
+            let mut r = sample_report();
+            let written = apply_into(dir.path(), &mut r).expect("apply runs");
+            assert!(
+                written.iter().any(|p| p.ends_with("snippets.json")),
+                "{label}: snippets must still write: {written:?}"
+            );
+            assert!(!written.iter().any(|p| p.ends_with("config.json")));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
+                bad_content
+            );
+            assert!(
+                r.refusals
+                    .iter()
+                    .any(|msg| msg.starts_with("config.json") && msg.contains(expected_refusal)),
+                "{label}: {:?}",
+                r.refusals
+            );
+        }
     }
 
-    /// #1558: VS Code's Select All Occurrences and Add Cursors to Line Ends
-    /// chords import onto croft's commands.
+    /// Refusals and value conflicts stay in separate lists, and conflict
+    /// messages interpolate the setting/snippet name and kept value without
+    /// literal `{}` placeholders.
     #[test]
-    fn select_highlights_and_line_end_cursors_import() {
-        let doc = json!([
-            { "key": "ctrl+alt+l", "command": "editor.action.selectHighlights" },
-            { "key": "ctrl+alt+e", "command": "editor.action.insertCursorAtEndOfEachLineSelected" }
-        ]);
+    fn apply_separates_refusals_from_conflicts_and_names_kept_values() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("keybindings.json"), crate::keymap::TEMPLATE).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{ "format_on_save": false }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("snippets.json"),
+            r#"{ "Main": { "prefix": "m", "body": "mine" } }"#,
+        )
+        .unwrap();
+
         let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
+        report
+            .settings
+            .insert(String::from("format_on_save"), json!(true));
+        report.keybindings.push((
+            String::from("ctrl+shift+p"),
+            String::from("quick_open"),
+            None,
+        ));
+        report.snippets.insert(
+            String::from("Main"),
+            json!({ "prefix": "m", "body": "theirs" }),
+        );
+        apply_into(dir.path(), &mut report).expect("apply runs");
+
+        assert!(
+            report
+                .refusals
+                .iter()
+                .any(|r| r.contains("keybindings.json")),
+            "{:?}",
+            report.refusals
+        );
+        assert!(
+            report
+                .conflicts
+                .iter()
+                .all(|c| !c.contains("left untouched")),
+            "{:?}",
+            report.conflicts
+        );
+        let joined = report.conflicts.join("\n");
+        assert!(
+            joined.contains("format_on_save") && joined.contains("false"),
+            "{joined}"
+        );
+        assert!(joined.contains("Main"), "{joined}");
+        assert!(
+            !joined.contains('{') && !joined.contains('}'),
+            "no literal placeholder braces: {joined}"
+        );
+    }
+
+    /// #1178: snippets inherit language scope from their filename unless
+    /// explicitly scoped, global `.code-snippets` keep no added scope, broken
+    /// entries warn, and same-language duplicate names replace with a warning.
+    #[test]
+    fn snippets_scope_from_filename_global_and_broken_entries() {
+        let mut report = Report::default();
+        convert_snippets(
+            &json!({
+                "Print": { "prefix": "log", "body": "print($1)$0" },
+                "Scoped": { "prefix": "x", "body": "y", "scope": "rust" },
+                "Broken": { "prefix": "no body" }
+            }),
+            Some("python"),
+            &mut report,
+        );
+        assert_eq!(report.snippets["Print"]["scope"], json!("python"));
+        assert_eq!(report.snippets["Scoped"]["scope"], json!("rust"));
+        assert!(!report.snippets.contains_key("Broken"));
+        assert_eq!(report.warnings.len(), 1);
+
+        let mut global = Report::default();
+        convert_snippets(
+            &json!({ "Any": { "prefix": "a", "body": "b" } }),
+            None,
+            &mut global,
+        );
+        assert!(global.snippets["Any"].get("scope").is_none());
+
+        let mut dup = Report::default();
+        convert_snippets(
+            &json!({ "main": { "prefix": "a", "body": "first" } }),
+            Some("python"),
+            &mut dup,
+        );
+        assert_eq!(dup.snippets.keys().collect::<Vec<_>>(), ["main"]);
+        assert!(dup.warnings.is_empty());
+        convert_snippets(
+            &json!({ "main": { "prefix": "b", "body": "second" } }),
+            Some("python"),
+            &mut dup,
+        );
+        assert_eq!(dup.snippets.len(), 1);
+        assert_eq!(dup.snippets["main"]["body"], "second");
+        assert!(
+            dup.warnings
+                .iter()
+                .any(|w| w.contains("\"main\" is defined twice for python")),
+            "{:?}",
+            dup.warnings
+        );
+    }
+
+    /// #1178: same snippet name in multiple languages imports under qualified
+    /// keys and writes all to `snippets.json`; a literal `foo (python)` key is
+    /// never mistaken for a generated key or overwritten.
+    #[test]
+    fn snippet_key_disambiguation_across_languages_and_literal_parens() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path().join("User");
+        std::fs::create_dir_all(profile.join("snippets")).unwrap();
+        std::fs::write(profile.join("settings.json"), "{}").unwrap();
+        std::fs::write(
+            profile.join("snippets/python.json"),
+            r#"{ "main": { "prefix": "ifmain", "body": ["if __name__ == \"__main__\":", "\t$0"] } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("snippets/rust.json"),
+            r#"{ "main": { "prefix": "fnmain", "body": ["fn main() {", "\t$0", "}"] } }"#,
+        )
+        .unwrap();
+        let mut report = scan_profile_with_extensions(&profile, &[]).unwrap();
+        assert_eq!(report.snippets.len(), 2, "{:?}", report.snippets);
+        assert_eq!(report.snippets["main (python)"]["prefix"], "ifmain");
+        assert_eq!(report.snippets["main (python)"]["scope"], "python");
+        assert_eq!(report.snippets["main (rust)"]["prefix"], "fnmain");
+        assert_eq!(report.snippets["main (rust)"]["scope"], "rust");
+
+        let out = dir.path().join("croft");
+        apply_into(&out, &mut report).unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("snippets.json")).unwrap())
+                .unwrap();
+        let prefixes: Vec<&str> = written
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|v| v["prefix"].as_str())
+            .collect();
+        assert!(prefixes.contains(&"ifmain") && prefixes.contains(&"fnmain"));
+
+        convert_snippets(
+            &json!({ "main": { "prefix": "gomain", "body": "func main() {}" } }),
+            Some("go"),
+            &mut report,
+        );
+        assert_eq!(report.snippets.len(), 3);
+        assert_eq!(report.snippets["main (go)"]["prefix"], "gomain");
+        assert!(!report.snippets.contains_key("main"));
+
+        // Literal `foo (python)` stays distinct from generated `foo (python) 2`.
+        let mut lit = Report::default();
+        convert_snippets(
+            &json!({ "foo (python)": { "prefix": "lit", "body": "literal" } }),
+            Some("python"),
+            &mut lit,
+        );
+        convert_snippets(
+            &json!({ "foo": { "prefix": "foo", "body": "foo" } }),
+            Some("python"),
+            &mut lit,
+        );
+        assert_eq!(lit.snippets.len(), 2);
+        assert!(lit.warnings.is_empty(), "{:?}", lit.warnings);
+
+        convert_snippets(
+            &json!({ "foo": { "prefix": "rs", "body": "rs" } }),
+            Some("rust"),
+            &mut lit,
+        );
+        assert_eq!(lit.snippets.len(), 3);
+        assert_eq!(lit.snippets["foo (python)"]["prefix"], "lit");
+        assert_eq!(lit.snippets["foo (python) 2"]["prefix"], "foo");
+        assert_eq!(lit.snippets["foo (rust)"]["prefix"], "rs");
+
+        convert_snippets(
+            &json!({ "foo": { "prefix": "foo2", "body": "foo2" } }),
+            Some("python"),
+            &mut lit,
+        );
+        assert_eq!(lit.snippets.len(), 3);
+        assert_eq!(lit.snippets["foo (python)"]["prefix"], "lit");
+        assert_eq!(lit.snippets["foo (python) 2"]["prefix"], "foo2");
+    }
+
+    /// #1286: an installed `vscodevim.vim` extension enables `vim_mode`, while
+    /// similar-prefix or unrelated extensions leave `vim_mode` unset.
+    #[test]
+    fn vscodevim_extension_detection_toggles_vim_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path().join("User");
+        std::fs::create_dir_all(&profile).unwrap();
+        let other_ext = dir.path().join("other_ext");
+        std::fs::create_dir_all(other_ext.join("vscodevim.vimish-0.1.0")).unwrap();
+        std::fs::create_dir_all(other_ext.join("rust-lang.rust-analyzer-0.3.2")).unwrap();
+        let without = scan_profile_with_extensions(&profile, &[other_ext]).unwrap();
+        assert_eq!(without.settings.get("vim_mode"), None);
+
+        let vim_ext = dir.path().join("vim_ext");
+        std::fs::create_dir_all(vim_ext.join("vscodevim.vim-1.30.1")).unwrap();
+        let with_vim = scan_profile_with_extensions(&profile, &[vim_ext]).unwrap();
+        assert_eq!(with_vim.settings.get("vim_mode"), Some(&json!(true)));
+        assert!(!with_vim.is_empty());
+    }
+
+    /// An installed extension colour theme converts and installs into croft's
+    /// extensions dir, selects itself in a fresh `config.json`, and keeps an
+    /// existing `theme` with an explanatory conflict message.
+    #[test]
+    fn installed_vscode_theme_converts_installs_and_respects_existing_theme() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path().join("User");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("settings.json"),
+            r#"{ "workbench.colorTheme": "Fixture Dark", "editor.formatOnSave": true }"#,
+        )
+        .unwrap();
+        let extensions = fixture_extensions(dir.path(), "Fixture Dark");
+
+        let mut report = scan_profile_with_extensions(&profile, std::slice::from_ref(&extensions))
+            .expect("the profile scans");
+        let theme = report.theme.as_ref().expect("the theme was resolved");
+        assert_eq!(theme.label, "Fixture Dark");
+        assert_eq!(theme.converted.id, "fixture-dark");
+        assert_eq!(report.settings["theme"], json!("fixture-dark"));
+        assert!(
+            !report
+                .unmapped_settings
+                .iter()
+                .any(|k| k == "workbench.colorTheme")
+        );
+
+        let croft = tempfile::TempDir::new().unwrap();
+        let croft_ext = croft.path().join("extensions");
+        let written = apply_into_dirs(croft.path(), &croft_ext, &mut report).expect("apply runs");
+        let manifest = croft_ext.join("theme-fixture-dark").join("extension.toml");
+        assert!(manifest.is_file());
+        assert!(written.contains(&manifest));
+        let config: Value = serde_json::from_str(
+            &std::fs::read_to_string(croft.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["theme"], json!("fixture-dark"));
+
+        // Existing `theme` setting is kept while the converted theme still installs.
+        let existing_dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            existing_dir.path().join("config.json"),
+            r#"{ "theme": "nord" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("settings.json"),
+            r#"{ "workbench.colorTheme": "Fixture Dark" }"#,
+        )
+        .unwrap();
+        let mut conflict_report =
+            scan_profile_with_extensions(&profile, &[extensions]).expect("the profile scans");
+        let existing_ext = existing_dir.path().join("extensions");
+        let written2 = apply_into_dirs(existing_dir.path(), &existing_ext, &mut conflict_report)
+            .expect("apply runs");
+        assert!(
+            existing_ext
+                .join("theme-fixture-dark")
+                .join("extension.toml")
+                .is_file()
+        );
+        assert!(!written2.contains(&existing_dir.path().join("config.json")));
+        let kept: Value = serde_json::from_str(
+            &std::fs::read_to_string(existing_dir.path().join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept["theme"], json!("nord"));
+        assert!(
+            conflict_report
+                .conflicts
+                .iter()
+                .any(|c| c.contains("installed and selectable") && c.contains("fixture-dark")),
+            "{:?}",
+            conflict_report.conflicts
+        );
+    }
+
+    /// Bundled VS Code theme names/aliases map directly without extensions,
+    /// absent built-in themes stay unmapped with a `theme-import` hint, and
+    /// broken installed theme JSON degrades to a warning while sibling settings land.
+    #[test]
+    fn bundled_absent_and_broken_themes_resolve_or_warn_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path().join("User");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        for (label, expected_id) in [
+            ("Monokai", "monokai"),
+            ("Solarized Dark", "solarized-dark"),
+            ("solarized dark", "solarized-dark"),
+            ("One Dark Pro", "one-dark-pro"),
+            ("Dracula", "dracula"),
+            ("Nord", "nord"),
+            ("GitHub Dark", "github-dark"),
+            ("Default Light Modern", "light"),
+            ("Light Modern", "light"),
+            ("Default High Contrast", "hc-black"),
+            ("Default High Contrast Light", "hc-light"),
+        ] {
+            std::fs::write(
+                profile.join("settings.json"),
+                format!(r#"{{ "workbench.colorTheme": "{label}" }}"#),
+            )
+            .unwrap();
+            let mut report = scan_profile_with_extensions(&profile, &[]).expect("profile scans");
+            assert_eq!(
+                report.settings.get("theme"),
+                Some(&json!(expected_id)),
+                "bundled label {label:?}"
+            );
+            assert!(report.theme.is_none());
+            assert!(
+                !report
+                    .unmapped_settings
+                    .iter()
+                    .any(|k| k == "workbench.colorTheme")
+            );
+            assert!(
+                report.warnings.is_empty(),
+                "{label:?}: {:?}",
+                report.warnings
+            );
+            let croft = tempfile::TempDir::new().unwrap();
+            apply_into_dirs(croft.path(), &croft.path().join("extensions"), &mut report)
+                .expect("apply runs");
+            let config: Value = serde_json::from_str(
+                &std::fs::read_to_string(croft.path().join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(config["theme"], json!(expected_id));
+        }
+
+        // Absent built-in theme stays unmapped with manual import hint.
+        std::fs::write(
+            profile.join("settings.json"),
+            r#"{ "workbench.colorTheme": "Dark+" }"#,
+        )
+        .unwrap();
+        let ext_other = fixture_extensions(dir.path(), "Something Else");
+        let absent = scan_profile_with_extensions(&profile, &[ext_other]).expect("profile scans");
+        assert!(absent.theme.is_none());
+        assert!(!absent.settings.contains_key("theme"));
         assert_eq!(
-            report.keybindings,
-            [
-                (
-                    String::from("ctrl+alt+e"),
-                    String::from("add_cursors_to_line_ends"),
-                    None
+            absent.unmapped_settings,
+            vec![String::from("workbench.colorTheme")]
+        );
+        assert!(
+            absent
+                .warnings
+                .iter()
+                .any(|w| w.contains("Dark+") && w.contains("theme-import")),
+            "{:?}",
+            absent.warnings
+        );
+
+        // Broken theme JSON degrades to a warning without dropping sibling settings.
+        let broken_root = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            profile.join("settings.json"),
+            r#"{ "workbench.colorTheme": "Broken", "editor.formatOnSave": true }"#,
+        )
+        .unwrap();
+        let ext_broken = fixture_extensions(broken_root.path(), "Broken");
+        std::fs::write(
+            ext_broken
+                .join("acme.fixture-theme-1.2.0")
+                .join("themes")
+                .join("fixture.json"),
+            "{ not json",
+        )
+        .unwrap();
+        let broken = scan_profile_with_extensions(&profile, &[ext_broken]).expect("profile scans");
+        assert!(broken.theme.is_none());
+        assert_eq!(broken.settings["format_on_save"], json!(true));
+        assert!(
+            broken
+                .warnings
+                .iter()
+                .any(|w| w.contains("could not be converted")),
+            "{:?}",
+            broken.warnings
+        );
+    }
+
+    /// VS Code leaves old versions of an extension in place; the newest
+    /// wins, by version, not by byte order (where `1.10.0` sorts before
+    /// `1.9.0`). A theme path that climbs out of its extension is skipped.
+    #[test]
+    fn the_newest_installed_version_wins_and_an_escaping_path_is_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("extensions");
+        for (version, file) in [
+            ("1.9.0", "old.json"),
+            ("1.10.0", "new.json"),
+            ("1.2.0", "older.json"),
+        ] {
+            let ext = root.join(format!("acme.fixture-theme-{version}"));
+            std::fs::create_dir_all(ext.join("themes")).unwrap();
+            std::fs::write(
+                ext.join("package.json"),
+                format!(
+                    r#"{{ "contributes": {{ "themes": [ {{ "label": "Fixture Dark", "uiTheme": "vs-dark", "path": "./themes/{file}" }} ] }} }}"#
                 ),
-                (
-                    String::from("ctrl+alt+l"),
-                    String::from("select_all_occurrences"),
-                    None
-                ),
-            ]
-        );
-        assert!(report.dropped_keybindings.is_empty());
+            )
+            .unwrap();
+            std::fs::write(
+                ext.join("themes").join(file),
+                r#"{ "name": "Fixture Dark", "type": "dark", "colors": {} }"#,
+            )
+            .unwrap();
+        }
+        let found = find_installed_themes("Fixture Dark", std::slice::from_ref(&root));
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["new.json", "old.json", "older.json"]);
+
+        let escaping = root.join("evil.theme-1.0.0");
+        std::fs::create_dir_all(&escaping).unwrap();
+        std::fs::write(
+            escaping.join("package.json"),
+            r#"{ "contributes": { "themes": [ { "label": "Evil", "path": "../../../etc/passwd" }, { "label": "Evil", "path": "/etc/passwd" } ] } }"#,
+        )
+        .unwrap();
+        assert!(find_installed_themes("Evil", &[root]).is_empty());
     }
 
-    /// #1577: VS Code's Find in Selection toggle chord imports onto croft's.
+    /// #916: `theme_extension_dirs_under` follows the product folder (falling
+    /// back to all 5 products for custom `--from` paths), and `user_dir_in`
+    /// descends into `User` only when the parent holds no profile files itself.
     #[test]
-    fn toggle_find_in_selection_imports() {
-        let doc = json!([
-            { "key": "ctrl+alt+i", "command": "toggleFindInSelection" }
-        ]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
-        assert_eq!(
-            report.keybindings,
-            [(
-                String::from("ctrl+alt+i"),
-                String::from("toggle_find_in_selection"),
-                None
-            )]
-        );
+    fn profile_discovery_product_user_dir_and_extension_dirs() {
+        let home = Path::new("/home/t");
+        for (user_dir, expected) in [
+            ("/home/t/.config/Code/User", ".vscode/extensions"),
+            (
+                "/home/t/.config/Code - Insiders/User",
+                ".vscode-insiders/extensions",
+            ),
+            ("/home/t/.config/VSCodium/User", ".vscode-oss/extensions"),
+            ("/home/t/.config/Cursor/User", ".cursor/extensions"),
+            ("/home/t/.config/Windsurf/User", ".windsurf/extensions"),
+        ] {
+            assert_eq!(
+                theme_extension_dirs_under(home, Path::new(user_dir)),
+                vec![home.join(expected)],
+                "{user_dir}"
+            );
+        }
+        let all = theme_extension_dirs_under(home, Path::new("/tmp/somewhere"));
+        assert_eq!(all[0], home.join(".vscode/extensions"));
+        assert_eq!(all.len(), 5);
+
+        let code = tempfile::TempDir::new().unwrap();
+        let user = code.path().join("User");
+        std::fs::create_dir(&user).unwrap();
+        assert_eq!(user_dir_in(code.path()), code.path(), "empty User");
+
+        std::fs::write(user.join("keybindings.json"), "[]").unwrap();
+        assert_eq!(user_dir_in(code.path()), user);
+        assert_eq!(user_dir_in(&user), user);
+
+        std::fs::write(code.path().join("settings.json"), "{}").unwrap();
+        assert_eq!(user_dir_in(code.path()), code.path());
     }
 
-    /// #1570: VS Code's Expand Line Selection chord imports onto croft's.
+    /// Scanning an empty directory yields an empty report; scanning a full
+    /// profile converts JSONC settings, keybindings, and per-language snippets.
     #[test]
-    fn expand_line_selection_imports() {
-        let doc = json!([{ "key": "ctrl+alt+l", "command": "expandLineSelection" }]);
-        let mut report = Report::default();
-        convert_keybindings(&doc, &mut report);
+    fn scan_profile_end_to_end_and_empty_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(
+            scan_profile(dir.path())
+                .expect("empty profile scans")
+                .is_empty()
+        );
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{
+                // VS Code writes JSONC here
+                "editor.formatOnSave": true,
+                "editor.fontSize": 13,
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("keybindings.json"),
+            r#"[{ "key": "ctrl+s", "command": "workbench.action.files.save" }]"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("snippets")).unwrap();
+        std::fs::write(
+            dir.path().join("snippets").join("rust.json"),
+            r##"{ "Test": { "prefix": "tst", "body": "#[test]" } }"##,
+        )
+        .unwrap();
+
+        let report = scan_profile(dir.path()).expect("the profile scans");
+        assert_eq!(report.settings["format_on_save"], json!(true));
+        assert_eq!(
+            report.unmapped_settings,
+            vec![String::from("editor.fontSize")]
+        );
         assert_eq!(
             report.keybindings,
-            [(
-                String::from("ctrl+alt+l"),
-                String::from("expand_line_selection"),
-                None
-            )]
+            vec![(String::from("ctrl+s"), String::from("save_file"), None)]
         );
+        assert_eq!(report.snippets["Test"]["scope"], json!("rust"));
     }
 }

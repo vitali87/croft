@@ -708,6 +708,7 @@ impl App {
     /// palette selections and user-rebound chords reach `run_command` — the
     /// built-in defaults call their app methods directly, so a command-level
     /// recorder would miss most of what a user does.
+    #[inline(never)]
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Result<()> {
         let _turn = crate::proc::UiTurn::enter();
         let key = if self.legacy_ctrl_punct {
@@ -805,6 +806,7 @@ impl App {
         result
     }
 
+    #[inline(never)]
     pub(super) fn handle_key_inner(&mut self, key: KeyEvent) -> Result<()> {
         // A message card owns every key while open, even over a peek popup,
         // an armed shortcut capture/conflict prompt, or a Cmd+K leader.
@@ -945,6 +947,8 @@ impl App {
             self.handle_settings_editor_key(key);
             return Ok(());
         }
+
+        self.dismiss_stale_context_menu();
 
         // The tour (#377): Esc leaves it at any time, as its first caption
         // and its keys row say, from a palette, Quick Open or picker its step
@@ -1101,7 +1105,25 @@ impl App {
             return Ok(());
         }
         // The confirms answer in the order they are drawn, topmost first
-        // (#1584): the run block over a terminal paste over broadcast.
+        // (#1584): command re-run over run block over a terminal paste over
+        // broadcast.
+        if self.pending_rerun_command.is_some() {
+            let unmodified = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+            if unmodified {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.confirm_pending_rerun_command();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.cancel_pending_rerun_command();
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         if self.pending_run_block.is_some() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {

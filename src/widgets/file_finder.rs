@@ -8,7 +8,6 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
-use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
@@ -525,43 +524,67 @@ impl FileFinder {
         } else {
             MAX_RESULTS
         };
-        // Score in parallel with rayon and accumulate per-thread top-K
-        // bounded heaps, then merge. With N=1.5M entries on a typical
-        // home dir, this drops keystroke latency from ~300 ms (serial,
-        // full sort) to single-digit ms (multi-core, heap of K=40).
-        let (merged, matched): (BinaryHeap<RankedSlot>, usize) = entries
-            .par_iter()
-            .enumerate()
-            .fold(
-                || (BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1), 0),
-                |(mut heap, matched), (idx, entry)| {
-                    let Some((tier, score)) =
-                        score_entry(&needle, &entry.rel_lower, entry.filename_start_lower)
-                    else {
-                        return (heap, matched);
-                    };
-                    push_topk(
-                        &mut heap,
-                        RankedSlot {
-                            tier,
-                            rel_len: entry.rel.len() as u32,
-                            score,
-                            idx,
-                        },
-                        keep,
-                    );
-                    (heap, matched + 1)
-                },
-            )
-            .reduce(
-                || (BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1), 0),
-                |(mut a, n), (b, m)| {
-                    for slot in b {
-                        push_topk(&mut a, slot, keep);
+        // Score in parallel across available cores with per-thread top-K
+        // bounded heaps, then merge. Small workspaces stay inline to avoid
+        // thread-spawn overhead; huge trees fan out across `available_parallelism`.
+        let score_chunk = |base: usize, chunk: &[FileEntry]| -> (BinaryHeap<RankedSlot>, usize) {
+            let mut heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+            let mut matched = 0usize;
+            for (off, entry) in chunk.iter().enumerate() {
+                let Some((tier, score)) =
+                    score_entry(&needle, &entry.rel_lower, entry.filename_start_lower)
+                else {
+                    continue;
+                };
+                push_topk(
+                    &mut heap,
+                    RankedSlot {
+                        tier,
+                        rel_len: entry.rel.len() as u32,
+                        score,
+                        idx: base + off,
+                    },
+                    keep,
+                );
+                matched += 1;
+            }
+            (heap, matched)
+        };
+        let available = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let threads = scoring_worker_count(entries.len(), available);
+        let (merged, matched): (BinaryHeap<RankedSlot>, usize) = if threads <= 1 {
+            score_chunk(0, entries)
+        } else {
+            let chunk_size = entries.len().div_ceil(threads);
+            let partials: Vec<(BinaryHeap<RankedSlot>, usize)> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut out = Vec::new();
+                for (ci, chunk) in entries.chunks(chunk_size).enumerate() {
+                    let base = ci * chunk_size;
+                    match std::thread::Builder::new()
+                        .spawn_scoped(s, move || score_chunk(base, chunk))
+                    {
+                        Ok(handle) => handles.push(handle),
+                        Err(_) => out.push(score_chunk(base, chunk)),
                     }
-                    (a, n + m)
-                },
-            );
+                }
+                for handle in handles {
+                    out.push(handle.join().unwrap());
+                }
+                out
+            });
+            let mut total_heap = BinaryHeap::<RankedSlot>::with_capacity(MAX_RESULTS + 1);
+            let mut total_matched = 0usize;
+            for (heap, n) in partials {
+                for slot in heap {
+                    push_topk(&mut total_heap, slot, keep);
+                }
+                total_matched += n;
+            }
+            (total_heap, total_matched)
+        };
         // Our Ord orders BEST as LEAST (so the max-heap root is the
         // worst-of-top-K, evictable in O(log K)). into_sorted_vec
         // therefore returns ascending = best-first already.
@@ -979,11 +1002,79 @@ fn parse_line_hint(s: &str) -> Option<LineHint> {
     })
 }
 
+/// Worker count for parallel fuzzy scoring: stay inline on small indexes,
+/// give each thread at least `MIN_ENTRIES_PER_WORKER` entries, and cap at 8
+/// threads (matching [`entries_have_filename`]) so high-core machines do not
+/// spawn dozens of OS threads per keystroke.
+fn scoring_worker_count(entries_len: usize, available: usize) -> usize {
+    const MIN_ENTRIES_PER_WORKER: usize = 4096;
+    const MAX_SCORING_THREADS: usize = 8;
+    if available <= 1 || entries_len < MIN_ENTRIES_PER_WORKER * 2 {
+        return 1;
+    }
+    (entries_len / MIN_ENTRIES_PER_WORKER)
+        .min(available)
+        .min(MAX_SCORING_THREADS)
+}
+
 /// Whether some entry's file name is exactly `name` (already lower-cased).
 fn entries_have_filename(entries: &[FileEntry], name: &str) -> bool {
-    entries
-        .par_iter()
-        .any(|e| &e.rel_lower[e.filename_start_lower..] == name)
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    if entries.len() < 32_768 || threads <= 1 {
+        return entries
+            .iter()
+            .any(|e| &e.rel_lower[e.filename_start_lower..] == name);
+    }
+    let found = std::sync::atomic::AtomicBool::new(false);
+    let chunk_size = entries.len().div_ceil(threads);
+    let scan_chunk = |chunk: &[FileEntry]| {
+        for e in chunk {
+            if found.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if &e.rel_lower[e.filename_start_lower..] == name {
+                found.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in entries.chunks(chunk_size) {
+            match std::thread::Builder::new().spawn_scoped(s, move || scan_chunk(chunk)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => scan_chunk(chunk),
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    found.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn score_single_term(
+    term: &str,
+    hay_lower: &str,
+    filename_start: usize,
+) -> Option<(MatchTier, i32)> {
+    let filename = &hay_lower[filename_start..];
+    if filename == term {
+        return Some((MatchTier::ExactFilename, 10_000));
+    }
+    if filename.starts_with(term) {
+        return Some((MatchTier::FilenamePrefix, 5_000));
+    }
+    if filename.contains(term) {
+        return Some((MatchTier::FilenameSubstring, 2_500));
+    }
+    if hay_lower.contains(term) {
+        return Some((MatchTier::PathSubstring, 1_000));
+    }
+    fuzzy_score_single(term, hay_lower, filename_start).map(|s| (MatchTier::Subsequence, s))
 }
 
 pub fn score_entry(
@@ -994,6 +1085,10 @@ pub fn score_entry(
     if needle.is_empty() {
         return Some((MatchTier::Subsequence, 0));
     }
+    if !needle.chars().any(char::is_whitespace) {
+        return score_single_term(needle, hay_lower, filename_start);
+    }
+    // Preserve literal-space match priority for files whose names contain spaces.
     let filename = &hay_lower[filename_start..];
     if filename == needle {
         return Some((MatchTier::ExactFilename, 10_000));
@@ -1007,10 +1102,31 @@ pub fn score_entry(
     if hay_lower.contains(needle) {
         return Some((MatchTier::PathSubstring, 1_000));
     }
-    fuzzy_score(needle, hay_lower, filename_start).map(|s| (MatchTier::Subsequence, s))
+    // Space-separated terms (#979): every term must match independently in any
+    // order. Keep split-term matches in `MatchTier::Subsequence` so literal
+    // whole-query matches (ExactFilename / FilenamePrefix / FilenameSubstring /
+    // PathSubstring) ALWAYS outrank split-term matches even when one split term
+    // equals a file's basename (`my notes.md` beats `my/notes`), while ordering
+    // split-term matches among themselves by their combined per-term score.
+    let mut total_score: i64 = 0;
+    let mut count: i64 = 0;
+    for term in needle.split_whitespace() {
+        let (_tier, score) = score_single_term(term, hay_lower, filename_start)?;
+        total_score += i64::from(score);
+        count += 1;
+    }
+    if count == 0 {
+        return Some((MatchTier::Subsequence, 0));
+    }
+    Some((
+        MatchTier::Subsequence,
+        (total_score / count).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    ))
 }
 
-pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+/// Raw subsequence score for one whitespace-free term, before subtracting the
+/// haystack-length penalty.
+fn fuzzy_score_raw(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -1048,17 +1164,48 @@ pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Opti
                 }
                 consecutive = 0;
             }
-            score += bonus;
+            score = score.saturating_add(bonus);
             prev_match = Some(i);
             needle_chars.next();
         }
         prev = Some((i, c));
     }
     if needle_chars.peek().is_none() {
-        Some(score - (hay_lower.len() as i32 / 4))
+        Some(score)
     } else {
         None
     }
+}
+
+fn fuzzy_score_single(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    fuzzy_score_raw(needle, hay_lower, filename_start)
+        .map(|score| score.saturating_sub(hay_lower.len() as i32 / 4))
+}
+
+/// How well `needle` fuzzy-matches `hay_lower` (higher is better), or
+/// `None`. Several space-separated words (#979) match each on its own, in
+/// any order (`wrap toggle` finds `View: Toggle Word Wrap`), but a match of
+/// the query as typed, spaces and order kept, scores what it scored before:
+/// the better of the two counts, so `toggle terminal` still puts
+/// `View: Toggle Terminal` above `Terminal: Toggle Timestamps`.
+pub fn fuzzy_score(needle: &str, hay_lower: &str, filename_start: usize) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let as_typed = fuzzy_score_single(needle, hay_lower, filename_start);
+    if !needle.chars().any(char::is_whitespace) {
+        return as_typed;
+    }
+    // Every word must match; one missing rejects the row (a match as typed
+    // implies each word matches, so it is never lost here).
+    let mut total: i32 = 0;
+    for term in needle.split_whitespace() {
+        total = total.saturating_add(fuzzy_score_raw(term, hay_lower, filename_start)?);
+    }
+    as_typed.max(Some(total.saturating_sub(hay_lower.len() as i32 / 4)))
 }
 
 /// Draw Go to File over `area`. `center` is Quick Input Position: Center;
@@ -1343,7 +1490,7 @@ fn render_finder_card(
         let icon = crate::icons::for_path(file_part, &suffix);
         let glyph = Span::styled(
             icon.glyph.to_string(),
-            Style::default().fg(theme.ui(icon.color)),
+            Style::default().fg(theme.icon_fg(icon.color)),
         );
         let mut label = qi::highlighted(
             file_part,
@@ -1402,185 +1549,17 @@ mod tests {
     use super::*;
     use crate::file_index::{build_file_index, build_multi_file_index};
 
-    fn loch_finder(names: &[&str], query: &str) -> (FileFinder, Buffer) {
-        let entries: Vec<FileEntry> = names
-            .iter()
-            .map(|rel| {
-                let start = rel.rfind('/').map_or(0, |i| i + 1);
-                FileEntry {
-                    path: PathBuf::from(rel),
-                    rel: rel.to_string(),
-                    rel_lower: rel.to_lowercase(),
-                    filename_start: start,
-                    filename_start_lower: start,
-                }
-            })
-            .collect();
-        let mut f = FileFinder::new(Arc::new(entries));
-        f.set_query(query);
-        let area = Rect::new(0, 0, 120, 40);
-        let mut buf = Buffer::empty(area);
-        render_file_finder(
-            &mut f,
-            area,
-            &mut buf,
-            crate::theme::Theme::from_id("loch"),
-            false,
-            false,
-        );
-        (f, buf)
-    }
-
-    fn row_text(buf: &Buffer, rect: Rect, y: u16) -> String {
-        (rect.x..rect.right())
-            .map(|x| buf[(x, y)].symbol().to_string())
-            .collect()
-    }
-
-    /// Croft Loch: a titleless card, a row per file with its icon (in its
-    /// own colour), the name in body ink with the match in bold strong ink
-    /// (the accent is the selection's alone), the folder muted, and the
-    /// selected row's accent bar on the card's left edge.
-    #[test]
-    fn croft_loch_finder_rows_read_like_the_explorer() {
-        let t = crate::theme::tones(crate::theme::Theme::from_id("loch")).unwrap();
-        let (f, buf) = loch_finder(&["src/app/main.rs", "README.md"], "main");
-        let rect = f.last_rect;
-        let top = row_text(&buf, rect, rect.y);
-        assert!(!top.contains("Go to File"), "{top:?}");
-        let y = rect.y + 3;
-        let row = row_text(&buf, rect, y);
-        let icon = crate::icons::for_path("main.rs", ".rs");
-        assert!(
-            row.starts_with(&format!("\u{258e} {} main.rs  src/app", icon.glyph)),
-            "{row:?}"
-        );
-        assert_eq!(buf[(rect.x, y)].fg, t.accent(), "the selection bar");
-        let name = rect.x + 4;
-        assert_eq!(buf[(name, y)].fg, t.strong(), "`main` matched");
-        assert_eq!(
-            buf[(rect.x + 2, y)].fg,
-            crate::theme::Theme::from_id("loch").ui(icon.color),
-            "the icon keeps its colour"
-        );
-        assert!(buf[(name, y)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(name + 4, y)].fg, t.text(), "the rest of the name");
-        assert!(!buf[(name + 4, y)].modifier.contains(Modifier::BOLD));
-        assert_eq!(buf[(name + 9, y)].fg, t.muted(), "the folder");
-        let input = row_text(&buf, rect, rect.y + 1);
-        assert!(input.contains("\u{203a} main"), "{input:?}");
-        assert!(input.contains("1 match"), "{input:?}");
-        assert_eq!(f.last_caret, Some((rect.x + 8, rect.y + 1)));
-    }
-
-    /// Croft Loch: with nothing typed the placeholder says what to type and
-    /// the count is the index's size.
-    #[test]
-    fn croft_loch_finder_shows_a_placeholder_and_the_index_size() {
-        let (f, buf) = loch_finder(&["a.rs", "b.rs", "c.rs"], "");
-        let input = row_text(&buf, f.last_rect, f.last_rect.y + 1);
-        assert!(input.contains("Search files by name"), "{input:?}");
-        assert!(input.contains("3 files"), "{input:?}");
-        let (f, buf) = loch_finder(&["a.rs"], "zzz");
-        let body: String = (f.last_rect.y..f.last_rect.bottom())
-            .map(|y| row_text(&buf, f.last_rect, y))
-            .collect();
-        assert!(body.contains("No matching files"), "{body:?}");
-    }
-
-    #[test]
-    fn a_name_match_lights_the_name_before_a_path_match() {
-        assert_eq!(
-            finder_match_offsets("src/main/main.rs", 9, "main"),
-            [9, 10, 11, 12]
-        );
-        assert_eq!(finder_match_offsets("src/app/x.rs", 8, "app"), [4, 5, 6]);
-        assert_eq!(finder_match_offsets("src/foo/bar.rs", 8, "fbr"), [4, 8, 10]);
-        assert!(finder_match_offsets("a.rs", 0, "").is_empty());
-    }
-
-    #[test]
-    fn fuzzy_matching_compares_characters_not_bytes() {
-        assert_eq!(fuzzy_score("é", "ã©", 0), None);
-        assert!(fuzzy_score("é", "café", 0).is_some());
-    }
-
-    /// The click hit-test starts three rows below the popup top (border,
-    /// prompt, separator), scrolls with the list, refuses the bottom border
-    /// (one past `last_inner_height`), and refuses empty rows past the last
-    /// result.
-    #[test]
-    fn row_index_at_maps_the_quick_pick_list_geometry() {
-        let entry = |name: &str| FileEntry {
-            path: std::path::PathBuf::from(name),
-            rel: name.to_string(),
-            rel_lower: name.to_lowercase(),
-            filename_start: 0,
-            filename_start_lower: 0,
-        };
-        let mut f = FileFinder::new(Arc::new(vec![entry("a.rs"), entry("b.rs"), entry("c.rs")]));
-        f.last_rect = Rect {
-            x: 10,
-            y: 5,
-            width: 60,
-            height: 10,
-        };
-        // inner height 8, minus prompt and separator = 6 list rows;
-        // the popup bottom border sits at y = 14.
-        f.last_inner_height = 6;
-        assert_eq!(f.row_index_at(7), None, "the separator is not a row");
-        assert_eq!(
-            f.row_index_at(8),
-            Some(0),
-            "the list starts below the separator"
-        );
-        assert_eq!(f.row_index_at(10), Some(2));
-        assert_eq!(f.row_index_at(11), None, "below the last result is empty");
-        assert_eq!(f.row_index_at(14), None, "the bottom border is not a row");
-        f.scroll = 2;
-        assert_eq!(f.row_index_at(8), Some(2), "scroll offsets the mapping");
-    }
-
-    #[test]
-    fn multi_root_index_survives_root_names_whose_lowercase_changes_byte_length() {
-        // `İ` (U+0130) lowercases to `i` + U+0307 — one byte LONGER — so a
-        // hand-shifted shared offset lands mid-char in rel_lower and
-        // scoring panics on the slice (#148 review). Both offsets are now
-        // computed per string.
-        let a = tempfile::tempdir().unwrap();
-        let root_i = a.path().join("İİ");
-        let root_b = a.path().join("beta");
-        std::fs::create_dir(&root_i).unwrap();
-        std::fs::create_dir(&root_b).unwrap();
-        std::fs::write(
-            root_i.join("main.rs"),
-            "x
-",
-        )
-        .unwrap();
-        std::fs::write(
-            root_b.join("main.rs"),
-            "y
-",
-        )
-        .unwrap();
-        let idx = build_multi_file_index(&[root_i, root_b]);
-        let turkish = idx
-            .iter()
-            .find(|e| e.rel.starts_with("İİ/"))
-            .expect("the entry keeps its root label");
-        assert_eq!(&turkish.rel[turkish.filename_start..], "main.rs");
-        assert_eq!(
-            &turkish.rel_lower[turkish.filename_start_lower..],
-            "main.rs",
-            "the scoring string slices at ITS own offset"
-        );
-        assert_eq!(
-            score_entry("main.rs", &turkish.rel_lower, turkish.filename_start_lower)
-                .map(|(t, _)| t),
-            Some(MatchTier::ExactFilename),
-            "filename-tier scoring works through the unicode root label"
-        );
+    fn entry(rel: &str) -> FileEntry {
+        let rel_lower = rel.to_lowercase();
+        let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
+        let filename_start_lower = rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+        FileEntry {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            rel_lower,
+            filename_start,
+            filename_start_lower,
+        }
     }
 
     /// `n` numbered lines written to `rel` under `root`, and its entry.
@@ -1604,6 +1583,692 @@ mod tests {
             .iter()
             .map(|r| r.entry.rel.as_str())
             .collect()
+    }
+
+    fn loch_finder(names: &[&str], query_str: &str) -> (FileFinder, Buffer) {
+        let entries: Vec<FileEntry> = names.iter().copied().map(entry).collect();
+        let mut f = FileFinder::new(Arc::new(entries));
+        f.set_query(query_str);
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        render_file_finder(
+            &mut f,
+            area,
+            &mut buf,
+            crate::theme::Theme::from_id("loch"),
+            false,
+            false,
+        );
+        (f, buf)
+    }
+
+    fn row_text(buf: &Buffer, rect: Rect, y: u16) -> String {
+        (rect.x..rect.right())
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    /// Croft Loch card rendering: titleless card, explorer-styled rows with icon
+    /// colours, selection bar, matched-character emphasis, caret placement,
+    /// empty-query placeholder/count, and empty-result message.
+    #[test]
+    fn croft_loch_finder_rows_read_like_the_explorer() {
+        let theme = crate::theme::Theme::from_id("loch");
+        let t = crate::theme::tones(theme).unwrap();
+        let (f, buf) = loch_finder(&["src/app/main.rs", "README.md"], "main");
+        let rect = f.last_rect;
+        let top = row_text(&buf, rect, rect.y);
+        assert!(!top.contains("Go to File"), "{top:?}");
+        let y = rect.y + 3;
+        let row = row_text(&buf, rect, y);
+        let icon = crate::icons::for_path("main.rs", ".rs");
+        assert!(
+            row.starts_with(&format!("\u{258e} {} main.rs  src/app", icon.glyph)),
+            "{row:?}"
+        );
+        assert_eq!(buf[(rect.x, y)].fg, t.accent(), "the selection bar");
+        let name = rect.x + 4;
+        assert_eq!(buf[(name, y)].fg, t.strong(), "`main` matched");
+        assert_eq!(
+            buf[(rect.x + 2, y)].fg,
+            theme.ui(icon.color),
+            "the icon keeps its colour"
+        );
+        assert!(buf[(name, y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(name + 4, y)].fg, t.text(), "the rest of the name");
+        assert!(!buf[(name + 4, y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(name + 9, y)].fg, t.muted(), "the folder");
+        let input = row_text(&buf, rect, rect.y + 1);
+        assert!(input.contains("\u{203a} main"), "{input:?}");
+        assert!(input.contains("1 match"), "{input:?}");
+        assert_eq!(f.last_caret, Some((rect.x + 8, rect.y + 1)));
+
+        // Empty query shows placeholder + total index size.
+        let (f, buf) = loch_finder(&["a.rs", "b.rs", "c.rs"], "");
+        let input = row_text(&buf, f.last_rect, f.last_rect.y + 1);
+        assert!(input.contains("Search files by name"), "{input:?}");
+        assert!(input.contains("3 files"), "{input:?}");
+
+        // Non-matching query shows the empty state.
+        let (f, buf) = loch_finder(&["a.rs"], "zzz");
+        let body: String = (f.last_rect.y..f.last_rect.bottom())
+            .map(|y| row_text(&buf, f.last_rect, y))
+            .collect();
+        assert!(body.contains("No matching files"), "{body:?}");
+    }
+
+    /// Fuzzy scoring and highlight offset matching: subsequence/out-of-order,
+    /// UTF-8 char-not-byte matching, case-folded haystacks, filename vs
+    /// directory and consecutive-run bonuses, and name-first highlight offsets.
+    #[test]
+    fn fuzzy_score_and_match_offsets_handle_unicode_and_bonuses() {
+        for (label, needle, hay, expected) in [
+            ("subsequence match", "ab", "alpha/beta.rs", true),
+            ("out of order", "zx", "abc/def.rs", false),
+            ("mixed case lowered", "beta", "sub/betafile.rs", true),
+            ("utf8 bytes do not cross chars", "é", "ã©", false),
+            ("utf8 char match", "é", "café", true),
+            ("empty needle", "", "alpha.rs", true),
+        ] {
+            let start = hay.rfind('/').map_or(0, |i| i + 1);
+            assert_eq!(
+                fuzzy_score(needle, hay, start).is_some(),
+                expected,
+                "{label}"
+            );
+        }
+
+        let dir_match = fuzzy_score("be", "beta_dir/zoom.rs", 9);
+        let file_match = fuzzy_score("be", "zoom/beta.rs", 5);
+        assert!(
+            file_match > dir_match,
+            "filename match must beat directory match ({file_match:?} vs {dir_match:?})"
+        );
+        let consec = fuzzy_score("alp", "alpha.rs", 0).unwrap();
+        let split = fuzzy_score("alp", "a_l_p_xx.rs", 0).unwrap();
+        assert!(
+            consec > split,
+            "consecutive chars must beat split chars ({consec} vs {split})"
+        );
+
+        let offset_cases: &[(&str, &str, usize, &str, &[usize])] = &[
+            (
+                "name before path",
+                "src/main/main.rs",
+                9,
+                "main",
+                &[9, 10, 11, 12],
+            ),
+            ("path run", "src/app/x.rs", 8, "app", &[4, 5, 6]),
+            ("fuzzy path", "src/foo/bar.rs", 8, "fbr", &[4, 8, 10]),
+            ("empty query", "a.rs", 0, "", &[]),
+        ];
+        for &(label, rel, start, q, want) in offset_cases {
+            assert_eq!(finder_match_offsets(rel, start, q), want, "{label}");
+        }
+    }
+
+    /// Result ranking: empty query sorts alphabetically, queries filter to
+    /// matches, `/` matches full relative path, tiers rank exact > prefix >
+    /// filename substring > path substring > subsequence, and shorter paths
+    /// win within a tier.
+    #[test]
+    fn ranking_orders_match_tiers_paths_and_empty_query() {
+        let mut finder = FileFinder::new(Arc::new(vec![
+            entry("zeta.rs"),
+            entry("alpha.rs"),
+            entry("mid/beta.rs"),
+        ]));
+        assert_eq!(
+            listed(&finder),
+            ["alpha.rs", "mid/beta.rs", "zeta.rs"],
+            "empty query lists alphabetically"
+        );
+        finder.set_query("be");
+        assert_eq!(listed(&finder), ["mid/beta.rs"], "filters to matches");
+
+        // Query containing '/' matches the relative path.
+        let mut path_finder = FileFinder::new(Arc::new(vec![
+            entry("md2pdf/core.py"),
+            entry("other/core.py"),
+            entry("core.py"),
+        ]));
+        path_finder.set_query("md2pdf/core.py");
+        assert_eq!(
+            listed(&path_finder).first().copied(),
+            Some("md2pdf/core.py")
+        );
+
+        // Exact filename beats filename-substring and scattered subsequence.
+        let mut exact_finder = FileFinder::new(Arc::new(vec![
+            entry("packages/anterior-dev-py/tests/test_citations_storage.py"),
+            entry("app/oncohealth/tasks/main/tests/test_configure_agent_v1.py"),
+            entry("packages/anterior-dev-py/src/anterior/dev/citations/storage.py"),
+        ]));
+        exact_finder.set_query("storage.py");
+        assert_eq!(
+            listed(&exact_finder).first().copied(),
+            Some("packages/anterior-dev-py/src/anterior/dev/citations/storage.py"),
+            "exact filename match must beat substring and subsequence matches"
+        );
+
+        // Tier hierarchy: filename prefix > filename substring > path substring.
+        let mut tier_finder = FileFinder::new(Arc::new(vec![
+            entry("zzz_other/random_storage_thing.py"),
+            entry("dir_with_storage_in_name/other.py"),
+            entry("a/test_storage.py"),
+            entry("b/storage_helper.py"),
+        ]));
+        tier_finder.set_query("storage");
+        assert_eq!(
+            listed(&tier_finder),
+            [
+                "b/storage_helper.py",
+                "a/test_storage.py",
+                "zzz_other/random_storage_thing.py",
+                "dir_with_storage_in_name/other.py",
+            ],
+            "tier ordering"
+        );
+
+        // Same-tier tiebreak: shorter relative path wins.
+        let mut tie_finder = FileFinder::new(Arc::new(vec![
+            entry("a/very/deeply/nested/dir/structure/storage.py"),
+            entry("storage.py"),
+            entry("b/c/storage.py"),
+        ]));
+        tie_finder.set_query("storage.py");
+        assert_eq!(
+            listed(&tie_finder),
+            [
+                "storage.py",
+                "b/c/storage.py",
+                "a/very/deeply/nested/dir/structure/storage.py",
+            ],
+            "shorter relative path wins within exact tier"
+        );
+    }
+
+    /// Query cursor editing, selection clamping/reset, and mouse row hit-testing
+    /// (`row_index_at`) against popup geometry and scroll offset.
+    #[test]
+    fn query_editing_selection_and_row_hit_testing() {
+        let mut f = FileFinder::new(Arc::new(vec![
+            entry("alpha.rs"),
+            entry("beta.rs"),
+            entry("gamma.rs"),
+        ]));
+
+        // Cursor editing mid-string and bounds.
+        for c in "abc".chars() {
+            f.push_char(c);
+        }
+        assert_eq!((f.query.as_str(), f.cursor), ("abc", 3));
+        f.move_cursor_left();
+        f.move_cursor_left();
+        assert_eq!(f.cursor, 1);
+        f.push_char('X');
+        assert_eq!((f.query.as_str(), f.cursor), ("aXbc", 2));
+        f.pop_char();
+        assert_eq!((f.query.as_str(), f.cursor), ("abc", 1));
+        f.delete_char();
+        assert_eq!((f.query.as_str(), f.cursor), ("ac", 1));
+        f.move_cursor_home();
+        assert_eq!(f.cursor, 0);
+        f.move_cursor_end();
+        f.move_cursor_right();
+        assert_eq!(f.cursor, 2, "cursor clamps at end");
+
+        // Selection bounds and reset when query shrinks results.
+        f.set_query("");
+        f.select_prev();
+        assert_eq!(f.selected_index(), 0, "select_prev caps at 0");
+        for _ in 0..5 {
+            f.select_next();
+        }
+        assert_eq!(f.selected_index(), 2, "select_next caps at last result");
+        f.set_query("alp");
+        assert_eq!(f.selected_index(), 0, "selection resets on query change");
+
+        // Click hit-testing: list starts 3 rows below popup top and honours scroll.
+        f.set_query("");
+        f.last_rect = Rect::new(10, 5, 60, 10);
+        f.last_inner_height = 6;
+        assert_eq!(f.row_index_at(7), None, "separator is not a row");
+        assert_eq!(f.row_index_at(8), Some(0), "first list row");
+        assert_eq!(f.row_index_at(10), Some(2), "last result row");
+        assert_eq!(f.row_index_at(11), None, "empty row past results");
+        assert_eq!(f.row_index_at(14), None, "bottom border is not a row");
+        f.scroll = 2;
+        assert_eq!(f.row_index_at(8), Some(2), "scroll offsets hit-test");
+    }
+
+    /// #472: `:line`, `:line:col`, and `:line-line` suffixes split off the file
+    /// query, partial hints keep matching, bare hints match nothing, and an
+    /// exact filename ending in `:` still wins.
+    #[test]
+    fn line_suffix_parsing_splits_hints_and_respects_literal_colon_filenames() {
+        let mut finder =
+            FileFinder::new(Arc::new(vec![entry("src/alpha.rs"), entry("src/beta.rs")]));
+        for (q, expected) in [
+            (
+                "alpha:236-239",
+                Some(LineHint {
+                    line: 236,
+                    end: Some(239),
+                    col: None,
+                }),
+            ),
+            (
+                "alpha:239-236",
+                Some(LineHint {
+                    line: 236,
+                    end: Some(239),
+                    col: None,
+                }),
+            ),
+            (
+                "alpha:236",
+                Some(LineHint {
+                    line: 236,
+                    end: None,
+                    col: None,
+                }),
+            ),
+            (
+                "alpha:236:7",
+                Some(LineHint {
+                    line: 236,
+                    end: None,
+                    col: Some(7),
+                }),
+            ),
+            (
+                "alpha:236:0",
+                Some(LineHint {
+                    line: 236,
+                    end: None,
+                    col: None,
+                }),
+            ),
+            (
+                "alpha:99999999999999999999",
+                Some(LineHint {
+                    line: usize::MAX,
+                    end: None,
+                    col: None,
+                }),
+            ),
+            ("alpha:0", None),
+            ("alpha", None),
+            ("alpha:", None),
+            ("alpha:236-", None),
+            ("alpha:236:", None),
+        ] {
+            finder.set_query(q);
+            assert_eq!(finder.line_hint(), expected, "hint for {q:?}");
+            assert_eq!(listed(&finder), ["src/alpha.rs"], "file match for {q:?}");
+        }
+
+        for bare in [":236", ":", "::", ":236-", ":0"] {
+            finder.set_query(bare);
+            assert!(
+                finder.visible_results().is_empty(),
+                "{bare:?} alone matches nothing"
+            );
+        }
+
+        // Literal filename ending in `:` ranks first over `alpha`.
+        let mut colon_finder =
+            FileFinder::new(Arc::new(vec![entry("src/alpha"), entry("src/alpha:")]));
+        colon_finder.set_query("alpha:");
+        assert_eq!(
+            listed(&colon_finder).first().copied(),
+            Some("src/alpha:"),
+            "exact colon filename ranks first"
+        );
+        assert_eq!(colon_finder.line_hint(), None);
+    }
+
+    /// #148: Turkish `İ` lowercases to more bytes than uppercase, so multi-root
+    /// entries must track `filename_start` and `filename_start_lower` separately.
+    #[test]
+    fn multi_root_index_survives_root_names_whose_lowercase_changes_byte_length() {
+        let a = tempfile::tempdir().unwrap();
+        let root_i = a.path().join("İİ");
+        let root_b = a.path().join("beta");
+        std::fs::create_dir(&root_i).unwrap();
+        std::fs::create_dir(&root_b).unwrap();
+        std::fs::write(root_i.join("main.rs"), "x\n").unwrap();
+        std::fs::write(root_b.join("main.rs"), "y\n").unwrap();
+        let idx = build_multi_file_index(&[root_i, root_b]);
+        let turkish = idx
+            .iter()
+            .find(|e| e.rel.starts_with("İİ/"))
+            .expect("the entry keeps its root label");
+        assert_eq!(&turkish.rel[turkish.filename_start..], "main.rs");
+        assert_eq!(
+            &turkish.rel_lower[turkish.filename_start_lower..],
+            "main.rs",
+            "the scoring string slices at its own offset"
+        );
+        assert_eq!(
+            score_entry("main.rs", &turkish.rel_lower, turkish.filename_start_lower)
+                .map(|(t, _)| t),
+            Some(MatchTier::ExactFilename),
+            "filename-tier scoring works through the unicode root label"
+        );
+    }
+
+    /// #2127: `count_lines` matches editor line splitting (LF, CRLF, lone CR,
+    /// mixed, empty, no trailing newline), stops as soon as `cap` has begun,
+    /// returns `None` on NUL/UTF-16, missing files, or zero budget.
+    #[test]
+    fn count_lines_ends_lines_where_the_editor_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| -> PathBuf {
+            let p = tmp.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let mut budget = LINE_COUNT_BUDGET;
+        type LineCountCase<'a> = (&'a str, &'a [u8], usize, Option<(usize, bool)>);
+        let cases: &[LineCountCase<'_>] = &[
+            ("empty", b"", 5, Some((1, true))),
+            ("lf", b"a\nb\n", 5, Some((2, true))),
+            ("no_trail", b"a\nb", 5, Some((2, true))),
+            ("capped", b"1\n2\n3\n4\n", 3, Some((3, false))),
+            ("cr", b"a\rb\rc\r", 9, Some((3, true))),
+            ("crlf", b"a\r\nb\r\nc", 9, Some((3, true))),
+            ("mixed", b"a\rb\nc\r\n\r\nd", 9, Some((5, true))),
+            ("blank", b"\n\n", 9, Some((2, true))),
+            ("begun", b"x\ny", 2, Some((2, false))),
+            ("utf16", b"\xff\xfea\x00\n\x00b\x00", 9, None),
+        ];
+        for &(name, bytes, cap, want) in cases {
+            assert_eq!(
+                count_lines(&file(name, bytes), cap, &mut budget),
+                want,
+                "{name}"
+            );
+        }
+        assert_eq!(count_lines(&tmp.path().join("gone"), 3, &mut budget), None);
+        let mut spent = 0;
+        assert_eq!(
+            count_lines(&file("budget0", b"a\n"), 5, &mut spent),
+            None,
+            "no budget left"
+        );
+        let long = file("long", &vec![b'x'; 300 * 1024]);
+        let mut small = 64 * 1024;
+        assert_eq!(
+            count_lines(&long, 1, &mut small),
+            Some((1, false)),
+            "line 1 has begun: no need to read to its end"
+        );
+    }
+
+    /// #2127: `:line` / `:line-line` / `:line:col` filters to files long enough
+    /// for the line, falls back to longest-first with a notice when none reach
+    /// it, clears the notice once a match qualifies, and invalidates its cache
+    /// when a file grows on disk.
+    #[test]
+    fn a_line_hint_lists_only_files_that_have_the_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = vec![
+            file_with_lines(tmp.path(), "web/a.ts", 50),
+            file_with_lines(tmp.path(), "api/a.ts", 400),
+            file_with_lines(tmp.path(), "cli/a.ts", 90),
+        ];
+        let web_path = entries[0].path.clone();
+        let mut finder = FileFinder::new(Arc::new(entries));
+
+        query(&mut finder, "a.ts");
+        assert_eq!(listed(&finder).len(), 3, "no hint: every a.ts");
+        query(&mut finder, "a.ts:318");
+        assert_eq!(listed(&finder), ["api/a.ts"]);
+        assert_eq!(finder.notice, None);
+        query(&mut finder, "a.ts:90");
+        assert_eq!(listed(&finder).len(), 2, "the last line counts");
+        assert!(!listed(&finder).contains(&"web/a.ts"));
+        query(&mut finder, "a.ts:40-120");
+        assert_eq!(listed(&finder), ["api/a.ts"], "a range needs its last line");
+        query(&mut finder, "a.ts:7:3");
+        assert_eq!(listed(&finder).len(), 3, "every one has line 7");
+
+        // Shortfall: no match reaches 5000 -> longest first + notice.
+        query(&mut finder, "a.ts:5000");
+        assert_eq!(listed(&finder), ["api/a.ts", "cli/a.ts", "web/a.ts"]);
+        assert_eq!(
+            finder.notice.as_deref(),
+            Some("no match has line 5000 \u{b7} longest first")
+        );
+        query(&mut finder, "a.ts:318");
+        assert_eq!(finder.notice, None, "notice clears once a match qualifies");
+
+        // Growing a file on disk invalidates the cached line count.
+        let grown: String = (1..=600).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&web_path, grown).unwrap();
+        query(&mut finder, "a.ts:550");
+        assert_eq!(listed(&finder), ["web/a.ts"]);
+        assert_eq!(finder.notice, None, "grown file is recounted");
+    }
+
+    /// #2127: `set_open_lines` overrides disk line counts for open buffers,
+    /// ignores edits to unranked files or unchanged maps, preserves the picked
+    /// row across rechecks, and reverts to disk when a tab closes.
+    #[test]
+    fn open_lines_recheck_ignores_unranked_files_and_keeps_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entries = vec![
+            file_with_lines(tmp.path(), "web/a.ts", 50),
+            file_with_lines(tmp.path(), "api/a.ts", 400),
+            file_with_lines(tmp.path(), "lib/a.ts", 400),
+            file_with_lines(tmp.path(), "notes.md", 5),
+        ];
+        let (web, notes) = (entries[0].path.clone(), entries[3].path.clone());
+        let mut finder = FileFinder::new(Arc::new(entries));
+        assert!(
+            !finder.set_open_lines(HashMap::from([(notes.clone(), 5)])),
+            "no :line query, nothing to recheck"
+        );
+
+        query(&mut finder, "a.ts:318");
+        let mut two = listed(&finder);
+        two.sort_unstable();
+        assert_eq!(two, ["api/a.ts", "lib/a.ts"]);
+        let picked = finder.visible_results()[1].entry.rel.clone();
+        finder.select_next();
+
+        // Edits to an unranked file do not restart the check.
+        let checks = finder.line_check_generation;
+        for n in 6..15 {
+            assert!(!finder.set_open_lines(HashMap::from([(notes.clone(), n)])));
+        }
+        assert_eq!(finder.line_check_generation, checks, "no check restarted");
+
+        // Growing a ranked open buffer includes it and keeps the picked row.
+        assert!(finder.set_open_lines(HashMap::from([(notes.clone(), 20), (web.clone(), 400)])));
+        assert_eq!(finder.line_check_generation, checks + 1);
+        finder.finish_line_check();
+        assert_eq!(listed(&finder).len(), 3, "the grown buffer has the line");
+        assert_eq!(
+            finder.selected_entry().map(|e| e.rel.as_str()),
+            Some(picked.as_str()),
+            "the row picked stays picked"
+        );
+
+        // Identical map reruns nothing.
+        let gen_after = finder.line_check_generation;
+        assert!(
+            !finder.set_open_lines(HashMap::from([(notes.clone(), 20), (web, 400)])),
+            "same counts rerun nothing"
+        );
+        assert_eq!(finder.line_check_generation, gen_after);
+
+        // Closing the ranked buffer reverts to its short saved file.
+        assert!(
+            finder.set_open_lines(HashMap::from([(notes, 21)])),
+            "closing a ranked tab reruns"
+        );
+        finder.finish_line_check();
+        assert!(!listed(&finder).contains(&"web/a.ts"));
+    }
+
+    /// #2127: `:line` checks reach past the first page of matches, in-flight
+    /// rechecks from `set_open_lines` or `replace_entries` keep the drawn list
+    /// and picked row until the answer lands (including empty->populated first
+    /// index and late `apply_line_check`).
+    #[test]
+    fn recheck_and_index_refresh_keep_selection_in_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Forty-one short `x.ts` rank above the deeper long ones, by length.
+        let mut entries: Vec<FileEntry> = (0..MAX_RESULTS + 1)
+            .map(|i| file_with_lines(tmp.path(), &format!("s{i:02}/x.ts"), 2))
+            .collect();
+        entries.push(file_with_lines(tmp.path(), "long/a/x.ts", 10));
+        entries.push(file_with_lines(tmp.path(), "long/b/x.ts", 10));
+        let a = entries[MAX_RESULTS + 1].path.clone();
+        let b = entries[MAX_RESULTS + 2].path.clone();
+
+        let mut finder = FileFinder::new(Arc::new(entries.clone()));
+        query(&mut finder, "x.ts");
+        assert!(
+            !listed(&finder).contains(&"long/a/x.ts"),
+            "deep long file ranks past the first page without a hint"
+        );
+        query(&mut finder, "x.ts:5");
+        assert_eq!(
+            listed(&finder),
+            ["long/a/x.ts", "long/b/x.ts"],
+            ":line finds matches ranked past MAX_RESULTS"
+        );
+        finder.select_next();
+
+        // Open-buffer recheck keeps list + pick while in flight, even across back-to-back updates.
+        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 20)])));
+        assert!(finder.line_check.is_some(), "recheck running");
+        assert_eq!(listed(&finder), ["long/a/x.ts", "long/b/x.ts"]);
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
+        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 21)])));
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
+        finder.finish_line_check();
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
+
+        // Moving selection while a recheck runs keeps the newly picked row.
+        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 30)])));
+        assert!(finder.line_check.is_some());
+        finder.select_prev();
+        finder.finish_line_check();
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&a));
+
+        // Index refresh with `:line` keeps list + pick in flight, then lists new file.
+        finder.select_next();
+        entries.push(file_with_lines(tmp.path(), "long/c/x.ts", 10));
+        finder.replace_entries(Arc::new(entries));
+        assert!(finder.line_check.is_some());
+        assert_eq!(listed(&finder), ["long/a/x.ts", "long/b/x.ts"]);
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
+        finder.finish_line_check();
+        assert_eq!(
+            listed(&finder),
+            ["long/a/x.ts", "long/b/x.ts", "long/c/x.ts"]
+        );
+        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
+
+        // Opened before the first index landed: empty list shows unchecked matches immediately.
+        let mut empty_finder = FileFinder::new(Arc::new(Vec::new()));
+        query(&mut empty_finder, "x.ts:5");
+        assert!(listed(&empty_finder).is_empty());
+        empty_finder.replace_entries(Arc::new(vec![
+            file_with_lines(tmp.path(), "short/x.ts", 2),
+            file_with_lines(tmp.path(), "long/a/x.ts", 10),
+        ]));
+        assert!(empty_finder.line_check.is_some());
+        assert_eq!(listed(&empty_finder), ["short/x.ts", "long/a/x.ts"]);
+        empty_finder.finish_line_check();
+        assert_eq!(listed(&empty_finder), ["long/a/x.ts"]);
+
+        // Late `apply_line_check` preserves a row picked from unchecked matches.
+        let mut late = FileFinder::new(Arc::new(vec![
+            file_with_lines(tmp.path(), "a/x.ts", 10),
+            file_with_lines(tmp.path(), "b/x.ts", 2),
+            file_with_lines(tmp.path(), "c/x.ts", 10),
+        ]));
+        query(&mut late, "x.ts");
+        let short = |r: &ScoredResult| r.entry.rel.starts_with("b/");
+        let candidates = late.results.clone();
+        late.line_check_generation += 1;
+        let generation = late.line_check_generation;
+        late.line_check = Some(LineCheck {
+            generation,
+            needed: 5,
+            candidates: candidates.clone(),
+            more_matched: false,
+        });
+        late.selected = candidates.iter().rposition(|r| !short(r)).unwrap();
+        let chosen = late.selected_entry().unwrap().path.clone();
+        late.apply_line_check(LineCheckDone {
+            generation,
+            lines: candidates
+                .iter()
+                .map(|r| Some(if short(r) { 2 } else { 10 }))
+                .collect(),
+            counted: Vec::new(),
+        });
+        assert_eq!(listed(&late).len(), 2);
+        assert_eq!(late.selected_entry().map(|e| &e.path), Some(&chosen));
+        assert_eq!(late.selected_index(), 1);
+    }
+
+    /// Non-hint `replace_entries` re-ranks against the new index, tracks the
+    /// picked file when better-ranked files arrive, and clamps when shrunk.
+    #[test]
+    fn replace_entries_re_ranks_and_tracks_or_clamps_selection() {
+        let mut finder = FileFinder::new(Arc::new(vec![entry("alpha.rs"), entry("beta.rs")]));
+        finder.set_query("resolver.ts");
+        assert!(finder.visible_results().is_empty());
+        finder.replace_entries(Arc::new(vec![
+            entry("alpha.rs"),
+            entry("beta.rs"),
+            entry("packages/ant-ts-lib-noggin/src/entities/files/resolver.ts"),
+        ]));
+        assert_eq!(
+            listed(&finder).first().copied(),
+            Some("packages/ant-ts-lib-noggin/src/entities/files/resolver.ts")
+        );
+
+        // Picked file stays selected when a higher-ranked file is added.
+        let mut tracked = FileFinder::new(Arc::new(vec![entry("a/x.ts"), entry("b/x.ts")]));
+        query(&mut tracked, "x.ts");
+        tracked.select_next();
+        assert_eq!(
+            tracked.selected_entry().map(|e| e.rel.as_str()),
+            Some("b/x.ts")
+        );
+        tracked.replace_entries(Arc::new(vec![
+            entry("x.ts"),
+            entry("a/x.ts"),
+            entry("b/x.ts"),
+        ]));
+        assert_eq!(listed(&tracked), ["x.ts", "a/x.ts", "b/x.ts"]);
+        assert_eq!(
+            tracked.selected_entry().map(|e| e.rel.as_str()),
+            Some("b/x.ts"),
+            "picked file stays selected across index refresh"
+        );
+
+        // Selection clamps when the picked file disappears and the list shrinks.
+        tracked.set_query("");
+        tracked.select_next();
+        tracked.select_next();
+        assert_eq!(tracked.selected_index(), 2);
+        tracked.replace_entries(Arc::new(vec![entry("alpha.rs")]));
+        assert_eq!(
+            tracked.selected_index(),
+            0,
+            "selection clamps to remaining rows"
+        );
     }
 
     /// #2127 review: every keystroke of a `:line` query checks on the one
@@ -1642,10 +2307,9 @@ mod tests {
         }
     }
 
-    /// #2127 review: a check a newer query replaced stops at the next file
-    /// rather than reading on to its end, and what it counted still reaches
-    /// the cache, through the one channel every check answers on, so the
-    /// next check starts from it.
+    /// #2127 review: a replaced check stops early rather than reading on, and
+    /// stale-generation answers (via the worker or directly) only fill the
+    /// cache without altering the active list.
     #[test]
     fn a_replaced_check_stops_early_and_still_fills_the_cache() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1676,9 +2340,8 @@ mod tests {
         let path = short.path.clone();
         let mut finder = FileFinder::new(Arc::new(vec![short]));
         query(&mut finder, "a.ts:5");
+        let before = listed(&finder).len();
         finder.line_counts.clear();
-        // The answer to a query since replaced lists nothing, but its
-        // counts land.
         finder
             .line_worker
             .as_ref()
@@ -1701,421 +2364,8 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-    }
-
-    /// #2127 review: an edit to an open file the `:line` query did not rank
-    /// leaves its check be, so a stream of edits elsewhere (an agent writing
-    /// to another file) cannot keep restarting it. An edit to a ranked one,
-    /// or closing it, reruns the check.
-    #[test]
-    fn an_edit_to_a_file_the_query_did_not_rank_reruns_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-            file_with_lines(tmp.path(), "notes.md", 5),
-        ];
-        let (web, notes) = (entries[0].path.clone(), entries[2].path.clone());
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts:318");
-        assert_eq!(listed(&finder), ["api/a.ts"]);
-        let checks = finder.line_check_generation;
-        for n in 6..20 {
-            assert!(!finder.set_open_lines(HashMap::from([(notes.clone(), n)])));
-        }
-        assert_eq!(finder.line_check_generation, checks, "no check restarted");
-
-        assert!(finder.set_open_lines(HashMap::from([(notes.clone(), 20), (web.clone(), 400)])));
-        assert_eq!(finder.line_check_generation, checks + 1);
-        finder.finish_line_check();
-        assert_eq!(listed(&finder).len(), 2, "the grown buffer has the line");
-        assert!(
-            finder.set_open_lines(HashMap::from([(notes, 21)])),
-            "closing a ranked file's tab reruns too"
-        );
-        finder.finish_line_check();
-        assert_eq!(listed(&finder), ["api/a.ts"], "its saved file is short");
-    }
-
-    /// #2127 review: an answer that lands after the keystroke can find a row
-    /// already picked from the unchecked list. It stays picked when it is
-    /// still listed, so Enter opens the file chosen, not the first one.
-    #[test]
-    fn a_late_line_check_answer_keeps_the_chosen_row() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "a/x.ts", 10),
-            file_with_lines(tmp.path(), "b/x.ts", 2),
-            file_with_lines(tmp.path(), "c/x.ts", 10),
-        ];
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "x.ts");
-        let short = |r: &ScoredResult| r.entry.rel.starts_with("b/");
-        // As a check still running when the list was drawn would leave it.
-        let candidates = finder.results.clone();
-        finder.line_check_generation += 1;
-        let generation = finder.line_check_generation;
-        finder.line_check = Some(LineCheck {
-            generation,
-            needed: 5,
-            candidates: candidates.clone(),
-            more_matched: false,
-        });
-        // The last long match is picked; one long match is listed above it.
-        finder.selected = candidates.iter().rposition(|r| !short(r)).unwrap();
-        let chosen = finder.selected_entry().unwrap().path.clone();
-
-        finder.apply_line_check(LineCheckDone {
-            generation,
-            lines: candidates
-                .iter()
-                .map(|r| Some(if short(r) { 2 } else { 10 }))
-                .collect(),
-            counted: Vec::new(),
-        });
-        assert_eq!(listed(&finder).len(), 2, "the short file goes");
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&chosen));
-        assert_eq!(finder.selected_index(), 1);
-    }
-
-    /// #2127: `a.ts:318` lists only the `a.ts` long enough to have a line
-    /// 318, not every `a.ts` in the workspace; a range needs its last line.
-    #[test]
-    fn a_line_hint_lists_only_files_that_have_the_line() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-            file_with_lines(tmp.path(), "cli/a.ts", 90),
-        ];
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts");
-        assert_eq!(listed(&finder).len(), 3, "no hint: every a.ts");
-        query(&mut finder, "a.ts:318");
-        assert_eq!(listed(&finder), ["api/a.ts"]);
-        assert_eq!(finder.notice, None);
-        query(&mut finder, "a.ts:90");
-        assert_eq!(listed(&finder).len(), 2, "the last line counts");
-        assert!(!listed(&finder).contains(&"web/a.ts"));
-        query(&mut finder, "a.ts:40-120");
-        assert_eq!(listed(&finder), ["api/a.ts"], "a range needs its last line");
-        query(&mut finder, "a.ts:7:3");
-        assert_eq!(listed(&finder).len(), 3, "every one has line 7");
-    }
-
-    /// #2127 negative: when no match has the line, every match is listed,
-    /// longest first, and the finder says why, since the line is likely
-    /// mistyped.
-    #[test]
-    fn a_line_no_match_has_lists_every_match_longest_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-            file_with_lines(tmp.path(), "cli/a.ts", 90),
-        ];
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts:5000");
-        assert_eq!(listed(&finder), ["api/a.ts", "cli/a.ts", "web/a.ts"]);
-        assert_eq!(
-            finder.notice.as_deref(),
-            Some("no match has line 5000 \u{b7} longest first")
-        );
-        query(&mut finder, "a.ts:318");
-        assert_eq!(finder.notice, None, "the notice goes once a match has it");
-    }
-
-    /// #2127: a count is kept between keystrokes while the file is
-    /// unchanged, and a file that grows is counted again.
-    #[test]
-    fn a_line_hint_recounts_a_file_that_changed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let short = file_with_lines(tmp.path(), "a.ts", 10);
-        let path = short.path.clone();
-        let mut finder = FileFinder::new(Arc::new(vec![short]));
-        query(&mut finder, "a.ts:200");
-        assert_eq!(
-            finder.notice.as_deref().map(|n| n.contains("200")),
-            Some(true)
-        );
-        let text: String = (1..=300).map(|i| format!("line {i}\n")).collect();
-        std::fs::write(&path, text).unwrap();
-        query(&mut finder, "a.ts:20");
-        query(&mut finder, "a.ts:200");
-        assert_eq!(listed(&finder), ["a.ts"]);
-        assert_eq!(finder.notice, None, "the grown file has line 200");
-    }
-
-    /// #2127: what counts as a line, and the cap that stops the read.
-    #[test]
-    fn count_lines_counts_a_last_line_without_a_newline_and_stops_at_the_cap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = |name: &str, text: &str| {
-            let p = tmp.path().join(name);
-            std::fs::write(&p, text).unwrap();
-            p
-        };
-        let mut budget = LINE_COUNT_BUDGET;
-        assert_eq!(
-            count_lines(&file("e", ""), 5, &mut budget),
-            Some((1, true)),
-            "an empty file has its one line"
-        );
-        assert_eq!(
-            count_lines(&file("n", "a\nb\n"), 5, &mut budget),
-            Some((2, true))
-        );
-        assert_eq!(
-            count_lines(&file("t", "a\nb"), 5, &mut budget),
-            Some((2, true))
-        );
-        assert_eq!(
-            count_lines(&file("c", "1\n2\n3\n4\n"), 3, &mut budget),
-            Some((3, false))
-        );
-        assert_eq!(count_lines(&tmp.path().join("gone"), 3, &mut budget), None);
-        let mut spent = 0;
-        assert_eq!(
-            count_lines(&file("b", "a\n"), 5, &mut spent),
-            None,
-            "no budget left"
-        );
-    }
-
-    /// #2127 review: lines end where the editor ends them. A lone `\r` ends
-    /// one, `\r\n` ends one, and the read stops once the line asked for has
-    /// begun rather than at its end. A NUL means UTF-16 or a binary, whose
-    /// lines these bytes do not tell.
-    #[test]
-    fn count_lines_ends_lines_where_the_editor_does() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = |name: &str, bytes: &[u8]| -> PathBuf {
-            let p = tmp.path().join(name);
-            std::fs::write(&p, bytes).unwrap();
-            p
-        };
-        let mut budget = LINE_COUNT_BUDGET;
-        let mut lines = |p: PathBuf, cap: usize| count_lines(&p, cap, &mut budget);
-        assert_eq!(lines(file("cr", b"a\rb\rc\r"), 9), Some((3, true)));
-        assert_eq!(lines(file("crlf", b"a\r\nb\r\nc"), 9), Some((3, true)));
-        assert_eq!(
-            lines(file("mixed", b"a\rb\nc\r\n\r\nd"), 9),
-            Some((5, true))
-        );
-        assert_eq!(lines(file("blank", b"\n\n"), 9), Some((2, true)));
-        assert_eq!(lines(file("begun", b"x\ny"), 2), Some((2, false)));
-        assert_eq!(lines(file("utf16", b"\xff\xfea\x00\n\x00b\x00"), 9), None);
-        let long = file("long", &vec![b'x'; 300 * 1024]);
-        let mut small = 64 * 1024;
-        assert_eq!(
-            count_lines(&long, 1, &mut small),
-            Some((1, false)),
-            "line 1 has begun: no need to read to its end"
-        );
-    }
-
-    /// #2127 review: a file open in the editor is counted as it is open,
-    /// unsaved lines included, since picking it opens that buffer.
-    #[test]
-    fn a_line_hint_counts_an_open_buffer_not_the_saved_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-        ];
-        let web = entries[0].path.clone();
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts:318");
-        assert_eq!(listed(&finder), ["api/a.ts"]);
-        finder.set_open_lines(HashMap::from([(web, 400)]));
-        finder.finish_line_check();
-        let mut both = listed(&finder);
-        both.sort_unstable();
-        assert_eq!(both, ["api/a.ts", "web/a.ts"]);
-    }
-
-    /// #2127 review: a buffer that grows while Quick Open is up is
-    /// rechecked, and the row picked stays picked. The same counts again
-    /// rerun nothing, since the app hands them over on every tick.
-    #[test]
-    fn open_lines_that_change_recheck_and_keep_the_row_picked() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-            file_with_lines(tmp.path(), "lib/a.ts", 400),
-        ];
-        let web = entries[0].path.clone();
-        let mut finder = FileFinder::new(Arc::new(entries));
-        assert!(
-            !finder.set_open_lines(HashMap::from([(web.clone(), 50)])),
-            "no query, nothing to recheck"
-        );
-        query(&mut finder, "a.ts:318");
-        let mut two = listed(&finder);
-        two.sort_unstable();
-        assert_eq!(two, ["api/a.ts", "lib/a.ts"]);
-        let picked = finder.visible_results()[1].entry.rel.clone();
-        finder.select_next();
-
-        assert!(finder.set_open_lines(HashMap::from([(web.clone(), 400)])));
-        finder.finish_line_check();
-        assert_eq!(listed(&finder).len(), 3, "the grown buffer has the line");
-        assert_eq!(
-            finder.selected_entry().map(|e| e.rel.as_str()),
-            Some(picked.as_str()),
-            "the row picked stays picked"
-        );
-
-        let checks = finder.line_check_generation;
-        assert!(
-            !finder.set_open_lines(HashMap::from([(web, 400)])),
-            "the same counts rerun nothing"
-        );
-        assert_eq!(finder.line_check_generation, checks, "no check started");
-    }
-
-    /// #2127 review: a recheck after an open buffer's count changes keeps
-    /// the list and the row picked on screen until its answer lands, so
-    /// Enter meanwhile opens the row picked, not the best-ranked unchecked
-    /// match; the answer keeps that row, or one the user picks meanwhile.
-    #[test]
-    fn a_recheck_keeps_the_list_and_the_row_picked_until_it_lands() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forty-one short `x.ts` rank above the two long ones, by length.
-        let mut entries: Vec<FileEntry> = (0..41)
-            .map(|i| file_with_lines(tmp.path(), &format!("s{i}/x.ts"), 2))
-            .collect();
-        entries.push(file_with_lines(tmp.path(), "long/a/x.ts", 10));
-        entries.push(file_with_lines(tmp.path(), "long/b/x.ts", 10));
-        let a = entries[41].path.clone();
-        let b = entries[42].path.clone();
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "x.ts:5");
-        assert_eq!(listed(&finder), ["long/a/x.ts", "long/b/x.ts"]);
-        finder.select_next();
-
-        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 20)])));
-        assert!(finder.line_check.is_some(), "the recheck is still running");
-        assert_eq!(
-            listed(&finder),
-            ["long/a/x.ts", "long/b/x.ts"],
-            "the list on screen stays until the answer lands"
-        );
-        assert_eq!(
-            finder.selected_entry().map(|e| &e.path),
-            Some(&b),
-            "Enter meanwhile opens the row picked"
-        );
-        finder.finish_line_check();
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
-
-        // Two rechecks before the first lands keep the same row.
-        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 21)])));
-        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 22)])));
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
-        finder.finish_line_check();
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
-
-        // A row the user picks while a recheck runs is the one kept.
-        assert!(finder.set_open_lines(HashMap::from([(a.clone(), 30)])));
-        assert!(finder.line_check.is_some(), "the recheck is still running");
-        finder.select_prev();
-        finder.finish_line_check();
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&a));
-    }
-
-    /// #2127 review: a file index refreshed while Quick Open is up (a file
-    /// made or removed in the workspace) reruns the query the way an open
-    /// buffer's recheck does. A `:line` query keeps the list and the row
-    /// picked on screen until the answer lands, and the answer keeps that
-    /// row. With no hint, the row picked follows its file to where the new
-    /// index ranks it, so Enter never opens the file a new one pushed up.
-    #[test]
-    fn an_index_refresh_keeps_the_row_picked() {
-        let tmp = tempfile::tempdir().unwrap();
-        // Forty-one short `x.ts` rank above the long ones, by length.
-        let mut entries: Vec<FileEntry> = (0..41)
-            .map(|i| file_with_lines(tmp.path(), &format!("s{i}/x.ts"), 2))
-            .collect();
-        entries.push(file_with_lines(tmp.path(), "long/a/x.ts", 10));
-        entries.push(file_with_lines(tmp.path(), "long/b/x.ts", 10));
-        let b = entries[42].path.clone();
-        let mut finder = FileFinder::new(Arc::new(entries.clone()));
-        query(&mut finder, "x.ts:5");
-        assert_eq!(listed(&finder), ["long/a/x.ts", "long/b/x.ts"]);
-        finder.select_next();
-
-        entries.push(file_with_lines(tmp.path(), "long/c/x.ts", 10));
-        finder.replace_entries(Arc::new(entries));
-        assert!(finder.line_check.is_some(), "the recheck is still running");
-        assert_eq!(
-            listed(&finder),
-            ["long/a/x.ts", "long/b/x.ts"],
-            "the list on screen stays until the answer lands"
-        );
-        assert_eq!(
-            finder.selected_entry().map(|e| &e.path),
-            Some(&b),
-            "Enter meanwhile opens the row picked"
-        );
-        finder.finish_line_check();
-        assert_eq!(
-            listed(&finder),
-            ["long/a/x.ts", "long/b/x.ts", "long/c/x.ts"],
-            "the new file is checked and listed"
-        );
-        assert_eq!(finder.selected_entry().map(|e| &e.path), Some(&b));
-
-        // Opened before the first index landed, the list is empty: there is
-        // no row to keep, so the new matches show unchecked at once.
-        let mut finder = FileFinder::new(Arc::new(Vec::new()));
-        query(&mut finder, "x.ts:5");
-        assert!(listed(&finder).is_empty());
-        finder.replace_entries(Arc::new(vec![
-            file_with_lines(tmp.path(), "short/x.ts", 2),
-            file_with_lines(tmp.path(), "long/a/x.ts", 10),
-        ]));
-        assert!(finder.line_check.is_some(), "the check is still running");
-        assert_eq!(listed(&finder), ["short/x.ts", "long/a/x.ts"]);
-        finder.finish_line_check();
-        assert_eq!(listed(&finder), ["long/a/x.ts"]);
-
-        let mut finder = FileFinder::new(Arc::new(vec![entry("a/x.ts"), entry("b/x.ts")]));
-        query(&mut finder, "x.ts");
-        finder.select_next();
-        assert_eq!(
-            finder.selected_entry().map(|e| e.rel.as_str()),
-            Some("b/x.ts")
-        );
-        finder.replace_entries(Arc::new(vec![
-            entry("x.ts"),
-            entry("a/x.ts"),
-            entry("b/x.ts"),
-        ]));
-        assert_eq!(listed(&finder), ["x.ts", "a/x.ts", "b/x.ts"]);
-        assert_eq!(
-            finder.selected_entry().map(|e| e.rel.as_str()),
-            Some("b/x.ts"),
-            "a better-ranked new file does not take the row picked"
-        );
-    }
-
-    /// #2127 review: the check looks past the first page of matches, so a
-    /// file that has the line is found when forty shorter ones rank above it.
-    #[test]
-    fn a_line_hint_finds_a_match_ranked_below_the_first_page() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut entries: Vec<FileEntry> = (0..MAX_RESULTS + 5)
-            .map(|i| file_with_lines(tmp.path(), &format!("d{i:02}/a.ts"), 10))
-            .collect();
-        entries.push(file_with_lines(tmp.path(), "a/much/deeper/dir/a.ts", 400));
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts");
-        assert!(!listed(&finder).contains(&"a/much/deeper/dir/a.ts"));
-        query(&mut finder, "a.ts:318");
-        assert_eq!(listed(&finder), ["a/much/deeper/dir/a.ts"]);
-        assert_eq!(finder.notice, None);
+        assert_eq!(listed(&finder).len(), before);
+        assert!(!finder.poll_line_check(), "nothing else running");
     }
 
     /// #2127 review: a FIFO is never opened, since opening one waits for a
@@ -2142,413 +2392,37 @@ mod tests {
         assert_eq!(listed(&finder), ["pipe/a.ts"]);
     }
 
-    /// #2127 review: the answer to an older query only fills the cache; it
-    /// never filters the list a newer query drew.
+    /// Parallel scoring worker scaling (capped at 8) and deterministic ranking
+    /// over a large index.
     #[test]
-    fn an_older_line_check_answer_is_not_applied() {
-        let tmp = tempfile::tempdir().unwrap();
-        let entries = vec![
-            file_with_lines(tmp.path(), "web/a.ts", 50),
-            file_with_lines(tmp.path(), "api/a.ts", 400),
-        ];
-        let web = entries[0].path.clone();
-        let mut finder = FileFinder::new(Arc::new(entries));
-        query(&mut finder, "a.ts");
-        let before = listed(&finder).len();
-        let count = LineCount {
-            lines: 50,
-            complete: true,
-            len: 0,
-            modified: None,
-        };
-        finder.apply_line_check(LineCheckDone {
-            generation: finder.line_check_generation + 7,
-            lines: vec![Some(1)],
-            counted: vec![(web.clone(), count)],
-        });
-        assert_eq!(listed(&finder).len(), before);
-        assert_eq!(finder.line_counts.get(&web), Some(&count));
-        assert!(!finder.poll_line_check(), "nothing is running");
-    }
-
-    fn entry(rel: &str) -> FileEntry {
-        let rel_lower = rel.to_lowercase();
-        let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
-        let filename_start_lower = rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
-        FileEntry {
-            path: PathBuf::from(rel),
-            rel: rel.to_string(),
-            rel_lower,
-            filename_start,
-            filename_start_lower,
-        }
-    }
-
-    #[test]
-    fn fuzzy_score_returns_some_for_subsequence_match() {
-        let score = fuzzy_score(
-            "ab",
-            "alpha/beta.rs",
-            "alpha/beta.rs".rfind('/').unwrap() + 1,
-        );
-        assert!(
-            score.is_some(),
-            "'ab' must subsequence-match 'alpha/beta.rs'"
-        );
-    }
-
-    #[test]
-    fn fuzzy_score_returns_none_when_chars_are_out_of_order() {
-        let score = fuzzy_score("zx", "abc/def.rs", 4);
-        assert!(score.is_none());
-    }
-
-    #[test]
-    fn filename_matches_rank_above_directory_matches() {
-        let dir_match = fuzzy_score(
-            "be",
-            "beta_dir/zoom.rs",
-            "beta_dir/zoom.rs".rfind('/').unwrap() + 1,
-        );
-        let file_match = fuzzy_score("be", "zoom/beta.rs", "zoom/beta.rs".rfind('/').unwrap() + 1);
-        assert!(
-            file_match > dir_match,
-            "matches inside the filename must score higher than matches in directory segments (file={file_match:?}, dir={dir_match:?})"
-        );
-    }
-
-    #[test]
-    fn consecutive_chars_score_higher_than_split_chars() {
-        let consec = fuzzy_score("alp", "alpha.rs", 0).unwrap();
-        let split = fuzzy_score("alp", "a_l_p_xx.rs", 0).unwrap();
-        assert!(
-            consec > split,
-            "'alp' against 'alpha.rs' must score higher than against 'a_l_p_xx.rs'"
-        );
-    }
-
-    #[test]
-    fn file_finder_with_empty_query_lists_files_alphabetically() {
-        let entries = Arc::new(vec![
-            entry("zeta.rs"),
-            entry("alpha.rs"),
-            entry("mid/beta.rs"),
-        ]);
-        let finder = FileFinder::new(entries);
-        let names: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(names, vec!["alpha.rs", "mid/beta.rs", "zeta.rs"]);
-    }
-
-    #[test]
-    fn cursor_supports_mid_string_insert_and_delete() {
-        let finder_entries = Arc::new(vec![entry("a.rs")]);
-        let mut f = FileFinder::new(finder_entries);
-        for c in "abc".chars() {
-            f.push_char(c);
-        }
-        assert_eq!((f.query.as_str(), f.cursor), ("abc", 3));
-        f.move_cursor_left();
-        f.move_cursor_left();
-        assert_eq!(f.cursor, 1);
-        f.push_char('X');
-        assert_eq!((f.query.as_str(), f.cursor), ("aXbc", 2));
-        f.pop_char();
-        assert_eq!((f.query.as_str(), f.cursor), ("abc", 1));
-        f.delete_char();
-        assert_eq!((f.query.as_str(), f.cursor), ("ac", 1));
-        f.move_cursor_home();
-        assert_eq!(f.cursor, 0);
-        f.move_cursor_end();
-        assert_eq!(f.cursor, 2);
-        f.move_cursor_right();
-        assert_eq!(
-            f.cursor, 2,
-            "cursor must not move past the end of the query"
-        );
-    }
-
-    #[test]
-    fn query_with_path_separator_matches_the_relative_path() {
-        let entries = Arc::new(vec![
-            entry("md2pdf/core.py"),
-            entry("other/core.py"),
-            entry("core.py"),
-        ]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("md2pdf/core.py");
-        let names: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            names.first().copied(),
-            Some("md2pdf/core.py"),
-            "a query containing '/' must match against the relative path; got {names:?}"
-        );
-    }
-
-    #[test]
-    fn a_line_suffix_is_split_off_the_query_and_the_file_part_still_matches() {
-        // #472: `fileA:236-239` names a file AND where to land in it. The
-        // suffix is not part of the file name, so it must not take part in
-        // matching, and it has to come back parsed for the open to use.
-        let entries = Arc::new(vec![entry("src/alpha.rs"), entry("src/beta.rs")]);
-        let mut finder = FileFinder::new(entries);
-        for (query, hint) in [
-            (
-                "alpha:236-239",
-                LineHint {
-                    line: 236,
-                    end: Some(239),
-                    col: None,
-                },
-            ),
-            (
-                "alpha:236",
-                LineHint {
-                    line: 236,
-                    end: None,
-                    col: None,
-                },
-            ),
-            (
-                "alpha:236:7",
-                LineHint {
-                    line: 236,
-                    end: None,
-                    col: Some(7),
-                },
-            ),
+    fn parallel_scoring_scales_workers_and_ranks_deterministically() {
+        for (entries_len, available, expected) in [
+            (0, 64, 1),
+            (5000, 64, 1),
+            (8192, 64, 2),
+            (16_384, 64, 4),
+            (100_000, 64, 8),
+            (100_000, 4, 4),
+            (100_000, 1, 1),
         ] {
-            finder.set_query(query);
-            let names: Vec<&str> = finder
-                .visible_results()
-                .iter()
-                .map(|r| r.entry.rel.as_str())
-                .collect();
             assert_eq!(
-                names,
-                vec!["src/alpha.rs"],
-                "{query}: the file part alone selects the file; got {names:?}"
-            );
-            assert_eq!(finder.line_hint(), Some(hint), "{query}");
-        }
-        // A reversed range is the same range; a zero is no line at all.
-        finder.set_query("alpha:239-236");
-        assert_eq!(
-            finder.line_hint(),
-            Some(LineHint {
-                line: 236,
-                end: Some(239),
-                col: None,
-            }),
-            "a reversed range normalises"
-        );
-        finder.set_query("alpha:0");
-        assert_eq!(finder.line_hint(), None, "line 0 is not a line");
-        finder.set_query("alpha");
-        assert_eq!(finder.line_hint(), None, "no suffix, no hint");
-        // A colon with nothing numeric after it is not a line suffix.
-        finder.set_query("alpha:");
-        assert_eq!(finder.line_hint(), None, "a bare colon is not a hint");
-        // The keystrokes on the way to a complete hint keep the file matched.
-        for partial in ["alpha:", "alpha:236-", "alpha:236:"] {
-            finder.set_query(partial);
-            let names: Vec<&str> = finder
-                .visible_results()
-                .iter()
-                .map(|r| r.entry.rel.as_str())
-                .collect();
-            assert_eq!(
-                names,
-                vec!["src/alpha.rs"],
-                "{partial}: still matching on the file part"
-            );
-            assert_eq!(
-                finder.line_hint(),
-                None,
-                "{partial}: no hint until it parses"
+                scoring_worker_count(entries_len, available),
+                expected,
+                "entries={entries_len}, available={available}"
             );
         }
-        // A hint with no file part names a line in nothing, whether or not
-        // it has finished parsing.
-        for q in [":236", ":", "::", ":236-", ":0"] {
-            finder.set_query(q);
-            assert!(
-                finder.visible_results().is_empty(),
-                "{q:?} alone matches nothing"
-            );
-        }
-        // A zero column keeps the line: the hint is `236`, not nothing.
-        finder.set_query("alpha:236:0");
-        assert_eq!(
-            finder.line_hint().map(|h| (h.line, h.col)),
-            Some((236, None)),
-            "`:236:0` is line 236 with no column"
-        );
-        // A number past usize saturates instead of vanishing.
-        finder.set_query("alpha:99999999999999999999");
-        assert_eq!(finder.line_hint().map(|h| h.line), Some(usize::MAX));
-    }
 
-    #[test]
-    fn a_filename_that_ends_in_a_colon_still_wins_an_exact_match() {
-        // A trailing colon is also how a hint starts, so `alpha:` keeps the
-        // list matching on `alpha` while the user types; but on Linux a file
-        // can be named `alpha:` and that exact name must still rank first,
-        // even beside a file named `alpha`, which the file part alone would
-        // rank as the exact match instead.
-        let entries = Arc::new(vec![entry("src/alpha"), entry("src/alpha:")]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("alpha:");
-        let names: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
+        let mut entries: Vec<FileEntry> = (0..10_000)
+            .map(|i| entry(&format!("dir_{:02}/file_{i:05}.rs", i % 50)))
             .collect();
-        assert_eq!(
-            names.first().copied(),
-            Some("src/alpha:"),
-            "the file whose name IS the query ranks first; got {names:?}"
-        );
-        assert_eq!(finder.line_hint(), None);
-    }
+        entries.push(entry("dir_42/needle.rs"));
+        entries.push(entry("a/needle.rs"));
+        entries.push(entry("dir_10/sub_needle_extra.rs"));
 
-    #[test]
-    fn typing_filters_to_subsequence_matches_only() {
-        let entries = Arc::new(vec![
-            entry("alpha.rs"),
-            entry("sub/beta.rs"),
-            entry("gamma.rs"),
-        ]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("be");
-        let names: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["sub/beta.rs"],
-            "filter 'be' must keep only beta.rs"
-        );
-    }
-
-    #[test]
-    fn selection_clamps_when_results_shrink_under_typing() {
-        let entries = Arc::new(vec![entry("alpha.rs"), entry("beta.rs")]);
-        let mut finder = FileFinder::new(entries);
-        finder.select_next();
-        assert_eq!(finder.selected_index(), 1);
-        finder.set_query("alp");
-        assert_eq!(
-            finder.selected_index(),
-            0,
-            "selection must reset to 0 when the result list changes shape"
-        );
-    }
-
-    #[test]
-    fn select_next_caps_at_last_result() {
-        let entries = Arc::new(vec![entry("a.rs"), entry("b.rs")]);
-        let mut finder = FileFinder::new(entries);
-        finder.select_next();
-        finder.select_next();
-        finder.select_next();
-        assert_eq!(
-            finder.selected_index(),
-            1,
-            "select_next must not overshoot the last index"
-        );
-    }
-
-    #[test]
-    fn select_prev_caps_at_zero() {
-        let entries = Arc::new(vec![entry("a.rs"), entry("b.rs")]);
-        let mut finder = FileFinder::new(entries);
-        finder.select_prev();
-        finder.select_prev();
-        assert_eq!(finder.selected_index(), 0);
-    }
-
-    #[test]
-    fn exact_filename_match_beats_every_substring_or_subsequence_match() {
-        let entries = Arc::new(vec![
-            entry("packages/anterior-dev-py/tests/test_citations_storage.py"),
-            entry("app/oncohealth/tasks/main/tests/test_configure_agent_v1.py"),
-            entry("packages/anterior-dev-py/src/anterior/dev/citations/storage.py"),
-        ]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("storage.py");
-        let rels: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            rels.first().copied(),
-            Some("packages/anterior-dev-py/src/anterior/dev/citations/storage.py"),
-            "exact filename match 'storage.py' MUST come before test_citations_storage.py (filename-substring) and test_configure_agent_v1.py (only a scattered subsequence) — got {rels:?}. Subsequence tier swamping exact match is the bug the user yelled about at 10:54 on 2026-05-13."
-        );
-    }
-
-    #[test]
-    fn filename_prefix_beats_filename_substring_which_beats_path_substring_which_beats_subsequence()
-    {
-        let entries = Arc::new(vec![
-            entry("zzz_other/random_storage_thing.py"),
-            entry("dir_with_storage_in_name/other.py"),
-            entry("a/test_storage.py"),
-            entry("b/storage_helper.py"),
-        ]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("storage");
-        let rels: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            rels,
-            vec![
-                "b/storage_helper.py",
-                "a/test_storage.py",
-                "zzz_other/random_storage_thing.py",
-                "dir_with_storage_in_name/other.py",
-            ],
-            "tier order must be: filename starts-with > filename contains > path contains > scattered subsequence — got {rels:?}"
-        );
-    }
-
-    #[test]
-    fn within_the_same_tier_the_shorter_relative_path_wins() {
-        let entries = Arc::new(vec![
-            entry("a/very/deeply/nested/dir/structure/storage.py"),
-            entry("storage.py"),
-            entry("b/c/storage.py"),
-        ]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("storage.py");
-        let rels: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            rels,
-            vec![
-                "storage.py",
-                "b/c/storage.py",
-                "a/very/deeply/nested/dir/structure/storage.py",
-            ],
-            "all three are exact-filename matches; tie-break must be ascending rel.len() so the workspace-root storage.py wins — got {rels:?}"
-        );
+        let mut finder = FileFinder::new(Arc::new(entries));
+        finder.set_query("needle.rs");
+        assert_eq!(listed(&finder).first().copied(), Some("a/needle.rs"));
+        assert_eq!(listed(&finder).get(1).copied(), Some("dir_42/needle.rs"));
     }
 
     /// Manual diagnostic: walks the real `$HOME`, then types
@@ -2581,54 +2455,54 @@ mod tests {
         }
     }
 
+    /// #979: whitespace separates independent search terms in Go to File (and
+    /// in `fuzzy_score` for Command Palette / Symbol Picker), matching in any
+    /// order while keeping `:line` hints and literal-space filenames working.
     #[test]
-    fn replace_entries_re_ranks_results_against_the_new_index() {
-        let entries = Arc::new(vec![entry("alpha.rs"), entry("beta.rs")]);
-        let mut finder = FileFinder::new(entries);
-        finder.set_query("resolver.ts");
-        assert!(
-            finder.visible_results().is_empty(),
-            "no resolver.ts in initial index"
-        );
-        let new_entries = Arc::new(vec![
-            entry("alpha.rs"),
-            entry("beta.rs"),
-            entry("packages/ant-ts-lib-noggin/src/entities/files/resolver.ts"),
+    fn space_separated_terms_match_paths_and_commands_in_any_order() {
+        let entries = Arc::new(vec![
+            entry("test_orders.py"),
+            entry(".vscode/launch.json"),
+            entry("src/widgets/editor.rs"),
+            entry("my notes.md"),
+            entry("my_notes.md"),
+            entry("my/notes"),
+            entry("docs/test config.json.example"),
+            entry("test/a/config.json"),
         ]);
-        finder.replace_entries(new_entries);
-        let rels: Vec<&str> = finder
-            .visible_results()
-            .iter()
-            .map(|r| r.entry.rel.as_str())
-            .collect();
-        assert_eq!(
-            rels.first().copied(),
-            Some("packages/ant-ts-lib-noggin/src/entities/files/resolver.ts"),
-            "after replace_entries the new index must drive the result list; got {rels:?}"
-        );
-    }
-
-    #[test]
-    fn replace_entries_clamps_selection_when_results_shrink() {
-        let entries = Arc::new(vec![entry("alpha.rs"), entry("beta.rs"), entry("gamma.rs")]);
         let mut finder = FileFinder::new(entries);
-        finder.select_next();
-        finder.select_next();
-        assert_eq!(finder.selected_index(), 2);
-        finder.replace_entries(Arc::new(vec![entry("alpha.rs")]));
-        assert_eq!(
-            finder.selected_index(),
-            0,
-            "selection must clamp to last visible row when the index shrinks"
-        );
-    }
 
-    #[test]
-    fn fuzzy_score_handles_mixed_case_via_lowercased_haystack() {
-        let rel = "Sub/BetaFile.rs";
-        let rel_lower = rel.to_lowercase();
-        let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
-        let score = fuzzy_score("beta", &rel_lower, filename_start);
-        assert!(score.is_some());
+        for (query, expected) in [
+            ("test orders", "test_orders.py"),
+            ("orders test", "test_orders.py"),
+            ("vscode launch", ".vscode/launch.json"),
+            ("launch vscode", ".vscode/launch.json"),
+            ("widgets editor", "src/widgets/editor.rs"),
+            ("vscode launch:12", ".vscode/launch.json"),
+            ("my notes", "my notes.md"),
+            ("test config.json", "docs/test config.json.example"),
+        ] {
+            finder.query = String::from(query);
+            finder.refresh_results();
+            let top = finder.selected_entry().map(|e| e.rel.as_str());
+            assert_eq!(top, Some(expected), "query {query:?}");
+        }
+
+        finder.query = String::from("vscode launch:12");
+        assert_eq!(
+            finder.line_hint(),
+            Some(LineHint {
+                line: 12,
+                end: None,
+                col: None
+            })
+        );
+
+        finder.query = String::from("test nonexistent");
+        finder.refresh_results();
+        assert!(finder.visible_results().is_empty());
+
+        assert!(fuzzy_score("wrap toggle", "view: toggle word wrap", 0).is_some());
+        assert!(fuzzy_score("wrap banana", "view: toggle word wrap", 0).is_none());
     }
 }

@@ -92,3 +92,19 @@ pub fn min_winsize(sizes: impl Iterator<Item = (u16, u16)>) -> Option<(u16, u16)
         .filter(|&(c, r)| c > 0 && r > 0)
         .reduce(|(c1, r1), (c2, r2)| (c1.min(c2), r1.min(r2)))
 }
+
+/// Effective PTY size across `(cols, rows, active_size)` entries: if a client
+/// explicitly holds active sizing with a usable size, use its dimensions so a
+/// remote owner can work in Reflow mode without being pinned by an idle
+/// terminal (or vice versa). Otherwise fall back to [`min_winsize`].
+pub fn effective_winsize(
+    entries: impl Iterator<Item = (u16, u16, bool)> + Clone,
+) -> Option<(u16, u16)> {
+    if let Some((cols, rows, _)) = entries
+        .clone()
+        .find(|&(c, r, active)| active && c > 0 && r > 0)
+    {
+        return Some((cols, rows));
+    }
+    min_winsize(entries.map(|(c, r, _)| (c, r)))
+}

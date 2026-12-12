@@ -337,7 +337,8 @@ impl App {
                 host.append_to_note(focus.id, &format!("you: {reply}"));
                 // Show the echo now instead of at the next tick's snapshot,
                 // and keep the answer in this same thread.
-                self.pair.navigator_notes
+                self.pair
+                    .navigator_notes
                     .insert(file.clone(), host.notes_snapshot(&file));
                 self.pair.reply_note = Some(focus.id);
                 self.reveal_box = Some(focus.id);

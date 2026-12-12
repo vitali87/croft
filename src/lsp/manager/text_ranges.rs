@@ -2,6 +2,7 @@
 //! ranges, and the selection ranges that expand and shrink a selection.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// One occurrence of the symbol under the caret
 /// (`textDocument/documentHighlight`), normalised off the LSP wire type.
@@ -153,7 +154,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(DocumentHighlightsResult { request_id, items });
+            let _ = tx.send_to_ui(DocumentHighlightsResult { request_id, items });
         });
     }
 
@@ -195,7 +196,7 @@ impl WorkerState {
                     Vec::new()
                 }
             };
-            let _ = tx.send(LinkedEditingResult { request_id, ranges });
+            let _ = tx.send_to_ui(LinkedEditingResult { request_id, ranges });
         });
     }
 
@@ -211,7 +212,7 @@ impl WorkerState {
         tx: &std_mpsc::Sender<SelectionRangesResult>,
     ) {
         let unsupported = |tx: &std_mpsc::Sender<SelectionRangesResult>| {
-            let _ = tx.send(SelectionRangesResult {
+            let _ = tx.send_to_ui(SelectionRangesResult {
                 request_id,
                 unsupported: true,
                 chains: Vec::new(),
@@ -248,7 +249,7 @@ impl WorkerState {
                     (true, Vec::new())
                 }
             };
-            let _ = tx.send(SelectionRangesResult {
+            let _ = tx.send_to_ui(SelectionRangesResult {
                 request_id,
                 unsupported,
                 chains,

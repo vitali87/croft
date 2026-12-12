@@ -884,7 +884,14 @@ impl App {
         let Some(channel) = self.session_channel.as_ref() else {
             return false;
         };
+        let socket_path = channel.socket.clone();
         self.last_session_presence_poll = std::time::Instant::now();
+        if !crate::startup_gate::first_frame_pending() {
+            self.refresh_session_instance_meta(&socket_path);
+        }
+        let Some(channel) = self.session_channel.as_ref() else {
+            return false;
+        };
         // #238: the serve wrapper normally re-execs itself into an updated
         // binary, carrying the session along - the marker appears only when
         // that handoff could not happen (exec failed, no handoff fds), so
@@ -892,8 +899,10 @@ impl App {
         // fresh host, which a detach + reattach of the last participant
         // produces. Checked before the presence-mtime early-return: a
         // roster that never changes must not hide the hint.
+        let mut host_stale_raised = false;
         if !self.session_host_stale_seen && channel.stale_marker.exists() {
             self.session_host_stale_seen = true;
+            host_stale_raised = true;
             self.status = String::from(
                 "Session host runs a pre-update binary; detach and reattach (all participants) to pick up the update",
             );
@@ -901,7 +910,7 @@ impl App {
         let path = channel.presence.clone();
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if mtime == self.session_presence_mtime {
-            return false;
+            return host_stale_raised;
         }
         self.session_presence_mtime = mtime;
         let roster = crate::session_host::read_presence(&path).unwrap_or_default();
@@ -928,25 +937,12 @@ impl App {
         if roster == self.session_participants {
             // Unchanged roster: redraw only for a newly raised notice.
             let Some(notice) = stale else {
-                return false;
+                return host_stale_raised;
             };
             self.status = notice;
             return true;
         }
-        let before = self.session_participants.len();
-        let after = roster.len();
-        self.session_participants = roster;
-        // before == 0 is the initial self-only read; not worth announcing.
-        if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
-        } else if after < before {
-            self.status = format!("A participant detached ({after} attached)");
-        }
-        if let Some(notice) = stale {
-            self.status = notice;
-        }
+        self.apply_session_roster(roster, stale);
         // Keep an open participants picker live without wiping the user's
         // typed filter, highlight, or scroll (any client resizing churns the
         // roster within the poll window; a naive rebuild would reset it).
@@ -965,6 +961,103 @@ impl App {
             }
         }
         true
+    }
+
+    /// Refresh the `<socket>.meta.json` sidecar beside this session's socket
+    /// whenever workspace metadata (branch, active file, terminals, agents,
+    /// pending approvals, or frame size) changed since the last write.
+    fn refresh_session_instance_meta(&mut self, socket: &Path) {
+        let root = self.workspace_root().to_path_buf();
+        let name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("croft")
+            .to_string();
+        let active_file = self
+            .editor
+            .editors
+            .get(self.editor.active_index())
+            .and_then(|ed| ed.path.as_ref())
+            .map(|p| p.strip_prefix(&root).unwrap_or(p).display().to_string());
+        let agents = self
+            .terminals
+            .iter()
+            .filter_map(|t| t.agent())
+            .map(|a| crate::session_host::AgentBadge {
+                name: a.name.clone(),
+                status: match a.status {
+                    crate::agents::AgentStatus::Working => String::from("working"),
+                    crate::agents::AgentStatus::Waiting => String::from("waiting"),
+                    crate::agents::AgentStatus::Idle => String::from("idle"),
+                },
+            })
+            .collect();
+        let pending_approvals = self.approvals.len() + usize::from(self.approval_ui.is_some());
+        let comparable = crate::session_host::InstanceMeta {
+            workspace: root.display().to_string(),
+            name,
+            branch: self.source_control.status.branch.clone(),
+            active_file,
+            terminal_count: self.terminals.len(),
+            agents,
+            pending_approvals,
+            cols: self.last_frame_area.width,
+            rows: self.last_frame_area.height,
+            updated_unix: 0,
+            local_attached: false,
+            persistent: false,
+        };
+        if self.session_meta_written.as_ref() == Some(&comparable) {
+            return;
+        }
+        self.session_meta_written = Some(comparable.clone());
+        let mut to_write = comparable;
+        to_write.updated_unix = crate::session::now_unix();
+        crate::session_host::write_instance_meta(socket, &to_write);
+    }
+
+    /// Update `self.session_participants` and the status bar from a changed
+    /// presence roster (#977). Never posts `"A participant detached (0
+    /// attached)"` when the last client leaves (no one is attached to see it);
+    /// clears stale participant notices on empty and announces reattachment
+    /// when a client comes back.
+    pub(super) fn apply_session_roster(
+        &mut self,
+        roster: Vec<crate::session_host::Participant>,
+        stale: Option<String>,
+    ) {
+        let before = self.session_participants.len();
+        let after = roster.len();
+        let all_replaced = before > 0
+            && after > 0
+            && !roster
+                .iter()
+                .any(|p| self.session_participants.iter().any(|old| old.id == p.id));
+        self.session_participants = roster;
+        if after == 0 && before > 0 {
+            self.session_detached_empty = true;
+            if self.status.starts_with("A participant ") {
+                self.status = String::from("Ready");
+            }
+        } else if (before == 0 && after > 0 && std::mem::take(&mut self.session_detached_empty))
+            || all_replaced
+        {
+            self.session_detached_empty = false;
+            self.status = if after > 1 {
+                format!("Reattached to the session ({after} attached)")
+            } else {
+                String::from("Reattached to the session")
+            };
+        } else if after > before && before > 0 {
+            self.status = format!(
+                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
+            );
+        } else if after < before && after > 0 {
+            self.status = format!("A participant detached ({after} attached)");
+        }
+        if let Some(notice) = stale {
+            self.status = notice;
+        }
     }
 
     /// Drain typing attribution from the session host: when the typing
@@ -1276,7 +1369,8 @@ impl App {
                                 Some(id)
                             }
                             _ => anchor.as_ref().and_then(|(f, row)| {
-                                self.pair.host
+                                self.pair
+                                    .host
                                     .as_ref()
                                     .and_then(|h| h.add_note_now(f, *row, prose.trim()))
                             }),
@@ -1568,6 +1662,15 @@ impl App {
     /// edits into ops BEFORE applying inbound ones (the echo-storm
     /// invariant), then resolve inbound events against the open buffers.
     pub(super) fn poll_collab(&mut self) -> bool {
+        if self.collab.session.is_none() && self.collab.config.is_none() {
+            return false;
+        }
+        self.poll_collab_active()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_collab_active(&mut self) -> bool {
         use crate::collab::{CollabChannel, CollabEvent, CollabRole, CollabSession};
         if self.collab.session.is_none() {
             let Some((socket, role)) = self.collab.config.clone() else {
