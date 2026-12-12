@@ -331,8 +331,12 @@ fn place_displaced_notes(st: &mut PairState, r: &StreamRegion) {
         .filter(|&i| i < block.len() || i == 0)
         .collect();
     for (id, delta) in &r.displaced {
-        let rows_before = r.original[..(*delta).min(r.original.len())]
-            .matches('\n')
+        // Count newline BYTES in the bounded prefix: a retained note offset
+        // can fall inside a multi-byte character after a rebootstrap, where
+        // slicing the str would panic (and poison the shared state).
+        let rows_before = r.original.as_bytes()[..(*delta).min(r.original.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
             .count();
         let row = rows_before.min(starts.len() - 1);
         if let Some(n) = st
