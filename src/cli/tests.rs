@@ -747,6 +747,11 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             task: None,
             provider: None,
             base_url: None,
+            api: None,
+            max_tokens: None,
+            context: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: false,
         })
@@ -776,6 +781,11 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             task,
             provider: None,
             base_url: None,
+            context: None,
+            api: None,
+            max_tokens: None,
+            reasoning: None,
+            timeout: None,
             off: false,
             repl: true,
         }) => {
@@ -869,7 +879,7 @@ fn pair_default_seat_name_follows_backend() {
         ),
     ] {
         assert_eq!(
-            pair_seat_name(explicit.map(String::from), recorded, provider),
+            pair_seat_name(explicit.map(String::from), recorded, provider, None),
             want,
             "{label}"
         );
@@ -935,4 +945,36 @@ fn pair_provider_resolution_normalisation_and_validation() {
             "{label} ({bad_url:?}) must be refused"
         );
     }
+}
+
+/// The default caret name follows the backend; a chosen name is kept.
+#[test]
+fn the_default_seat_name_follows_the_backend() {
+    assert_eq!(pair_seat_name(None, None, None, None), "claude");
+    assert_eq!(pair_seat_name(None, None, Some("ollama"), None), "local");
+    // A claude record switched to a local endpoint, and back.
+    assert_eq!(
+        pair_seat_name(None, Some("claude"), Some("ollama"), None),
+        "local"
+    );
+    assert_eq!(pair_seat_name(None, Some("local"), None, None), "claude");
+    // The same kind of backend keeps its recorded name (its saved conversation
+    // is keyed by it): a local record named `claude` stays `claude`.
+    assert_eq!(
+        pair_seat_name(None, Some("claude"), Some("local"), Some("ollama")),
+        "claude"
+    );
+    assert_eq!(
+        pair_seat_name(None, Some("local"), None, Some("claude")),
+        "local"
+    );
+    // Names the user chose survive a provider switch, and --name wins.
+    assert_eq!(
+        pair_seat_name(None, Some("ada"), Some("ollama"), None),
+        "ada"
+    );
+    assert_eq!(
+        pair_seat_name(Some("claude".into()), Some("local"), Some("ollama"), None),
+        "claude"
+    );
 }

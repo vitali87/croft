@@ -2521,6 +2521,7 @@ impl App {
             }
             Cmd::YieldToNavigator => self.yield_to_navigator(),
             Cmd::ToggleNavigator => self.toggle_navigator(),
+            Cmd::ChooseNavigatorModel => self.choose_navigator_model(),
             Cmd::ClearNavigatorNotes => self.clear_navigator_notes(),
             Cmd::ToggleProactiveNavigator => self.toggle_proactive_navigator(),
             Cmd::NextComment => self.cycle_comment_box(),

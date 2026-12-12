@@ -287,6 +287,8 @@ fn navigator_turn_done_status_and_comment_reply_turn() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();

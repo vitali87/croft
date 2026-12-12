@@ -351,6 +351,11 @@ impl Cli {
                 task,
                 provider,
                 base_url,
+                context,
+                api,
+                max_tokens,
+                reasoning,
+                timeout,
                 off,
                 repl,
             }) => {
@@ -397,12 +402,40 @@ impl Cli {
                         .then(|| current.as_ref().and_then(|r| r.base_url.clone()))
                         .flatten()
                 });
+                let context = context.or_else(|| {
+                    inherit
+                        .then(|| current.as_ref().and_then(|r| r.context))
+                        .flatten()
+                });
+                let tuning = crate::session::PairTuning {
+                    api: api.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.api.clone()))
+                            .flatten()
+                    }),
+                    max_tokens: max_tokens.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
+                            .flatten()
+                    }),
+                    reasoning: reasoning.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                            .flatten()
+                    }),
+                    timeout: timeout.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
+                            .flatten()
+                    }),
+                };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
                 let name = pair_seat_name(
                     name,
                     current.as_ref().map(|r| r.name.as_str()),
                     provider.as_deref(),
+                    current.as_ref().and_then(|r| r.provider.as_deref()),
                 );
                 if off {
                     crate::session::write_pair_record(
@@ -414,6 +447,8 @@ impl Cli {
                             task: None,
                             provider,
                             base_url,
+                            context,
+                            tuning: tuning.clone(),
                         },
                     )?;
                     println!("navigator deactivated for {}", workspace.display());
@@ -425,6 +460,7 @@ impl Cli {
                      a local endpoint has no CLI default"
                 );
                 if repl {
+                    crate::pair::local::configure(&tuning);
                     let socket = crate::session::collab_socket_path(&workspace);
                     crate::collab::ensure_relay(&socket)?;
                     return crate::pair::run(crate::pair::PairConfig {
@@ -436,7 +472,8 @@ impl Cli {
                         provider: crate::pair::Provider::from_record(
                             provider.as_deref(),
                             base_url.as_deref(),
-                        ),
+                        )
+                        .with_context(context),
                     });
                 }
                 crate::session::write_pair_record(
@@ -451,6 +488,8 @@ impl Cli {
                         task: None,
                         provider,
                         base_url,
+                        context,
+                        tuning: tuning.clone(),
                     },
                 )?;
                 // The relay is up before croft looks, so the seat connects
