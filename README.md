@@ -2,9 +2,9 @@
   <img src="docs/images/logo.png" alt="croft" width="180">
 
   <p>
-    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%86_TiniX_%231_of_the_Week-iTerm2-F5B301?style=plastic" alt="TiniX Trending: #1 Repository of the Week, topic iTerm2"></a>
-    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%A5%88_TiniX_%232_of_the_Week-Ghostty-94A3B8?style=plastic" alt="TiniX Trending: #2 Repository of the Week, topic Ghostty"></a>
-    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%85_TiniX_%235_of_the_Week-VS_Code-E58545?style=plastic" alt="TiniX Trending: #5 Repository of the Week, topic VS Code"></a>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%86_%231_of_the_Week-iTerm2-F5B301?style=plastic" alt="#1 of the Week: iTerm2"></a>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%A5%88_%232_of_the_Week-Ghostty-94A3B8?style=plastic" alt="#2 of the Week: Ghostty"></a>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%85_%235_of_the_Week-VS_Code-E58545?style=plastic" alt="#5 of the Week: VS Code"></a>
   </p>
 
   <p>
