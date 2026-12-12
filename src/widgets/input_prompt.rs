@@ -455,6 +455,24 @@ impl InputPrompt {
         self.cursor += 1;
     }
 
+    /// Insert `text` at the caret in one step (a paste): any selection goes,
+    /// the whole string lands at one byte offset and the caret advances by its
+    /// character count. Typing it char by char rescanned the value each time,
+    /// quadratic for a large paste.
+    pub fn push_str(&mut self, text: &str) {
+        if self.confirm {
+            return;
+        }
+        let text: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if text.is_empty() {
+            return;
+        }
+        self.take_selection();
+        let at = self.byte_offset(self.cursor);
+        self.value.insert_str(at, &text);
+        self.cursor += text.chars().count();
+    }
+
     pub fn pop_char(&mut self) {
         if self.take_selection() || self.cursor == 0 {
             return;
@@ -784,6 +802,23 @@ mod tests {
 
     fn prefilled(value: &str) -> InputPrompt {
         InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value(value)
+    }
+
+    /// A paste lands in one step, at the caret, replacing a selection, and
+    /// leaves the caret after it in characters (not bytes).
+    #[test]
+    fn push_str_inserts_at_the_caret_in_one_step() {
+        let mut p = prefilled("ab");
+        p.cursor = 1;
+        p.selected = false;
+        p.push_str("中é\nx");
+        assert_eq!(p.value, "a中éxb");
+        assert_eq!(p.cursor, 4);
+        // A selected value is replaced.
+        let mut q = prefilled("old");
+        q.select_all();
+        q.push_str("new");
+        assert_eq!((q.value.as_str(), q.cursor), ("new", 3));
     }
 
     fn value_row(p: &mut InputPrompt, width: u16) -> String {

@@ -503,6 +503,10 @@ pub struct Editor {
     /// through a paragraph that wraps to more rows than the pane is tall.
     /// Always 0 outside wrap mode.
     scroll_sub: usize,
+    /// The `edit_seq` the last frame saw: an edit since then brings the
+    /// caret's own row into view even when a tall comment box fills the
+    /// viewport (wheeling there deliberately hides the caret).
+    seen_edit_seq: u64,
     /// Cached total visual-row counts for soft-wrap, one `(width, total)` entry
     /// per width probed this frame (the renderer tests both the wide and the
     /// vbar-narrowed width, so a single slot would thrash). Cleared when the
@@ -1228,6 +1232,7 @@ impl Editor {
             provenance_overlay: false,
             scroll: 0,
             scroll_sub: 0,
+            seen_edit_seq: 0,
             wrap_total_cache: Vec::new(),
             scroll_col: 0,
             caret_scroll_allowed: false,

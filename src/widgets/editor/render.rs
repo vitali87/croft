@@ -846,6 +846,12 @@ impl Widget for &mut Editor {
                 let group = 1 + self.box_rows_between(self.scroll, self.scroll + 1, bw);
                 self.scroll_sub = self.scroll_sub.min(group - 1);
             }
+            // A buffer edit while a tall box fills the viewport: the caret's
+            // own text row is above the top, so edit where it can be seen.
+            let edited = std::mem::replace(&mut self.seen_edit_seq, self.edit_seq) != self.edit_seq;
+            if edited && self.cursor_row == self.scroll {
+                self.scroll_sub = 0;
+            }
             let scroll_before = self.scroll;
             if text_height > 0 {
                 if self.cursor_row < self.scroll {

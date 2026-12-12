@@ -19213,7 +19213,7 @@ fn reveal_comment_box_scrolls_a_hidden_box_into_view() {
         body: "one\ntwo\nthree".into(),
     }];
     (&mut e as &mut Editor).render(area, &mut buf);
-    e.cursor_row = 0;
+    e.cursor_row = 6; // the turn's origin: the caret sits on the anchor
     e.reveal_comment_box(9);
     (&mut e as &mut Editor).render(area, &mut buf);
     let screen: String = (0..area.height)
@@ -19222,6 +19222,67 @@ fn reveal_comment_box_scrolls_a_hidden_box_into_view() {
         .collect();
     assert!(screen.contains("three"), "the box body is on screen");
     assert!(e.scroll > 0);
+}
+
+/// An answer arriving while the user is editing elsewhere must not move the
+/// caret: the view stays and the caret keeps its line.
+#[test]
+fn an_arriving_answer_leaves_a_caret_elsewhere_alone() {
+    let text: String = (0..40).map(|i| format!("l{i}\n")).collect();
+    let mut e = editor_with(&text);
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 10,
+    };
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    e.comment_boxes = vec![CommentBox {
+        id: 9,
+        line: 6,
+        author: "navigator".into(),
+        body: "one\ntwo\nthree\nfour\nfive".into(),
+    }];
+    (&mut e as &mut Editor).render(area, &mut buf);
+    e.cursor_row = 0;
+    let before = (e.scroll, e.scroll_sub);
+    e.reveal_comment_box(9);
+    assert_eq!(e.cursor_row, 0, "the caret stays on its line");
+    assert_eq!((e.scroll, e.scroll_sub), before, "the view stays put");
+}
+
+/// Typing while a tall box fills the viewport (the caret's own row is above
+/// the top) brings the edit into view instead of editing out of sight.
+#[test]
+fn an_edit_under_a_box_only_viewport_reveals_the_caret() {
+    let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+    let mut e = editor_with(&text);
+    e.wrap_override = Some(false);
+    e.comment_boxes = vec![CommentBox {
+        id: 1,
+        line: 20,
+        author: "navigator".into(),
+        body: (0..30)
+            .map(|i| format!("point {i}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }];
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 12,
+    };
+    render_once(&mut e, area);
+    e.scroll = 20;
+    e.scroll_sub = 22;
+    e.cursor_row = 20;
+    e.cursor_col = 0;
+    render_once(&mut e, area);
+    assert!(e.scroll_sub > 0, "the box-only view is kept while idle");
+    e.insert_char('Z');
+    render_once(&mut e, area);
+    assert_eq!(e.scroll_sub, 0, "the edited line is on screen again");
 }
 
 /// A reply field whose box was wheeled out of sight no longer holds the

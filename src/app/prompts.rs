@@ -1346,17 +1346,18 @@ impl App {
             if let Some(text) = self.clipboard_text()
                 && let Some(prompt) = self.input_prompt.as_mut()
             {
-                for c in text.chars().map(|c| {
-                    if c == '\n' || c == '\r' || c == '\t' {
-                        ' '
-                    } else {
-                        c
-                    }
-                }) {
-                    if !c.is_control() {
-                        prompt.push_char(c);
-                    }
-                }
+                let flat: String = text
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '\n' | '\r' | '\t') {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
+                    .filter(|c| !c.is_control())
+                    .collect();
+                prompt.push_str(&flat);
             }
             return;
         }

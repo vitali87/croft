@@ -802,7 +802,15 @@ impl Editor {
         if line_row >= top && end <= top + viewport {
             return;
         }
-        self.nonwrap_set_top(end.saturating_sub(viewport).min(line_row));
+        let new_top = end.saturating_sub(viewport).min(line_row);
+        // An answer lands on its own: it must not drag the caret along. When
+        // the user has since moved off (the caret would fall outside the new
+        // view and be clamped onto another line), leave the view alone.
+        let caret_row = self.cursor_row + self.box_rows_between(0, self.cursor_row, bw);
+        if caret_row < new_top || caret_row >= new_top + viewport {
+            return;
+        }
+        self.nonwrap_set_top(new_top);
     }
 
     /// Release the reply field's focus, keeping a non-empty draft for when

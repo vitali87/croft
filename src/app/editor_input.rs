@@ -159,7 +159,8 @@ impl App {
         if let Some(prompt) = self.input_prompt.as_mut() {
             // Line breaks become spaces: dropping them glued the last word
             // of one line to the first of the next.
-            s.chars()
+            let flat: String = s
+                .chars()
                 .map(|c| {
                     if matches!(c, '\n' | '\r' | '\t') {
                         ' '
@@ -168,7 +169,8 @@ impl App {
                     }
                 })
                 .filter(|c| !c.is_control())
-                .for_each(|c| prompt.push_char(c));
+                .collect();
+            prompt.push_str(&flat);
             return true;
         }
         if let Some(palette) = self.command_palette.as_mut() {

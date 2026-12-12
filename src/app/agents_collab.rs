@@ -1162,6 +1162,10 @@ impl App {
                 self.pair.notes_this_turn = 0;
                 self.pair.last_noted_file = None;
                 self.pair.noted_files.clear();
+                // A replacement seat restarts note ids at 1: a reply target
+                // left here would append to an unrelated note.
+                self.pair.reply_note = None;
+                self.reply_waiting = None;
                 self.editor.comment_focus = None;
                 self.status = String::from("Navigator unseated");
                 return true;
