@@ -566,6 +566,13 @@ impl App {
     #[inline(never)]
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
         let _turn = crate::proc::UiTurn::enter();
+        if self.show_terminal {
+            for t in &mut self.terminals {
+                if t.is_deferred() {
+                    let _ = t.ensure_started();
+                }
+            }
+        }
         // Set again by the welcome panel when it paints the button.
         self.welcome_tour_button = Rect::default();
         self.picture_cover.start_frame();

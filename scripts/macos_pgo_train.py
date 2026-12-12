@@ -38,6 +38,16 @@ from pathlib import Path
 # flushing `.profraw`).
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
 
+# Interactive workload exercising scrolling, in-file find (Ctrl+F -> query ->
+# Esc), quick open (Ctrl+P -> query -> Esc), and non-dirtying edit + undo
+# (insert comment then undo back to clean buffer so Ctrl+Q exits cleanly).
+INTERACTIVE_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"\x06", b"f", b"n", b" ", b"\x1b"]
+    + [b"\x10", b"m", b"o", b"d", b"\x1b"]
+    + [b"x", b"\x1a"]
+)
+
 ARCH_FILE_PATTERNS: dict[str, re.Pattern[str]] = {
     "aarch64-apple-darwin": re.compile(r"Mach-O 64-bit.*arm64e?"),
     "x86_64-apple-darwin": re.compile(r"Mach-O 64-bit.*(x86_64|x86-64)"),
@@ -458,10 +468,10 @@ def cmd_train(args: argparse.Namespace) -> int:
         tui_cases: list[tuple[str, str, list[str], list[bytes] | None]] = [
             ("empty_zen", fx["empty_ws"], ["--zen"], None),
             ("empty_full", fx["empty_ws"], [], None),
-            ("large_rs", fx["large_rs"], ["--zen"], SCROLL_KEYS),
+            ("large_rs", fx["large_rs"], ["--zen"], INTERACTIVE_KEYS),
             ("large_cs", fx["large_cs"], ["--zen"], SCROLL_KEYS),
-            ("large_cpp", fx["large_cpp"], ["--zen"], None),
-            ("large_md", fx["large_md"], ["--zen"], SCROLL_KEYS),
+            ("large_cpp", fx["large_cpp"], ["--zen"], SCROLL_KEYS),
+            ("large_md", fx["large_md"], ["--zen"], INTERACTIVE_KEYS),
             ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),
             ("svg", fx["svg"], ["--zen"], None),

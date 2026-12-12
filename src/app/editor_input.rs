@@ -174,7 +174,7 @@ impl App {
             return true;
         }
         if let Some(finder) = self.file_finder.as_mut() {
-            text.chars().for_each(|c| finder.push_char(c));
+            finder.push_str(&text);
             self.follow_quick_open_prefix();
             return true;
         }
@@ -2953,22 +2953,20 @@ impl App {
     /// editor has focus in overwrite mode, a bar otherwise, and blinking
     /// unless croft blinks it itself (`software_cursor_blink`) or a screen
     /// reader wants it steady. Emitted only when the wanted style changes.
-    pub(super) fn sync_caret_style(&mut self) {
+    pub(super) fn sync_caret_style_to(&mut self, out: &mut impl std::io::Write) {
         let block = self.overwrite_mode && self.focus == Pane::Editor;
         let blinking = !self.software_cursor_blink && !self.screen_reader;
         if (block, blinking) == self.caret_style_sent {
             return;
         }
         self.caret_style_sent = (block, blinking);
-        use crossterm::cursor::SetCursorStyle as S;
-        let style = match (block, blinking) {
-            (true, true) => S::BlinkingBlock,
-            (true, false) => S::SteadyBlock,
-            (false, true) => S::BlinkingBar,
-            (false, false) => S::SteadyBar,
+        let seq: &[u8] = match (block, blinking) {
+            (true, true) => b"\x1b[1 q",
+            (true, false) => b"\x1b[2 q",
+            (false, true) => b"\x1b[5 q",
+            (false, false) => b"\x1b[6 q",
         };
-        let mut out = stdout();
-        let _ = crossterm::execute!(out, style);
+        let _ = out.write_all(seq);
     }
 
     /// Step the gutter's line numbers through on, relative, interval and

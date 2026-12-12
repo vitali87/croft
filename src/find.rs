@@ -4,7 +4,288 @@
 //! escapes, each optionally limited to a range (Find in Selection). Nothing
 //! here draws; the Find bar is `widgets/editor_find.rs`.
 
-use crate::search::{Pattern, SearchOpts, split_for_highlight};
+use crate::search::{Pattern, SearchOpts, is_whole_word_match, split_for_highlight};
+
+/// A pre-compiled in-file find matcher reused across every line of a buffer
+/// scan, avoiding per-line regex compilation and intermediate `String`
+/// allocations.
+pub(crate) struct CompiledFind {
+    whole_word: bool,
+    kind: CompiledFindKind,
+}
+
+enum CompiledFindKind {
+    Regex(Pattern),
+    LiteralExact(Box<memchr::memmem::Finder<'static>>),
+    LiteralAsciiCi {
+        needle: Vec<u8>,
+        first_lo: u8,
+        first_hi: u8,
+        /// Fallback regex for non-ASCII lines whose case-folding changes UTF-8
+        /// byte length (`İ`, `ẞ`, etc.), compiled lazily at most once per scan.
+        escaped: String,
+    },
+    LiteralUnicodeCi {
+        needle_lower: String,
+        escaped: String,
+    },
+}
+
+fn lowercase_shifts_utf8(t: &str) -> bool {
+    !t.is_ascii()
+        && t.chars()
+            .any(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() != c.len_utf8())
+}
+
+impl CompiledFind {
+    pub(crate) fn new(needle: &str, opts: SearchOpts) -> Option<Self> {
+        if needle.is_empty() {
+            return None;
+        }
+        let kind = if opts.use_regex {
+            CompiledFindKind::Regex(Pattern::for_find(needle, opts)?)
+        } else if opts.case_sensitive {
+            CompiledFindKind::LiteralExact(Box::new(
+                memchr::memmem::Finder::new(needle.as_bytes()).into_owned(),
+            ))
+        } else if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            CompiledFindKind::LiteralAsciiCi {
+                needle: bytes.to_vec(),
+                first_lo: bytes[0].to_ascii_lowercase(),
+                first_hi: bytes[0].to_ascii_uppercase(),
+                escaped: regex::escape(needle),
+            }
+        } else if lowercase_shifts_utf8(needle) {
+            let literal = SearchOpts {
+                use_regex: true,
+                ..opts
+            };
+            CompiledFindKind::Regex(Pattern::for_find(&regex::escape(needle), literal)?)
+        } else {
+            let lower = needle.to_lowercase();
+            if lower.is_empty() {
+                return None;
+            }
+            CompiledFindKind::LiteralUnicodeCi {
+                needle_lower: lower,
+                escaped: regex::escape(needle),
+            }
+        };
+        Some(Self {
+            whole_word: opts.whole_word,
+            kind,
+        })
+    }
+
+    /// Collect all non-zero-width matches on `line` as `(char_col, char_len)`
+    /// into `out`, clearing `out` first. Zero heap allocations on ASCII and
+    /// compiled-regex lines when `out` has capacity.
+    pub(crate) fn line_char_matches_into(
+        &self,
+        line: &str,
+        window: Option<(usize, usize)>,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        out.clear();
+        if let Some((lo, hi)) = window
+            && lo >= hi
+        {
+            return;
+        }
+        let ascii = line.is_ascii();
+        let mut prev_byte = 0usize;
+        let mut prev_char = 0usize;
+        let mut push_byte_span = |start: usize, end: usize| {
+            if end <= start {
+                return;
+            }
+            let (col_chars, len_chars) = if ascii {
+                (start, end - start)
+            } else {
+                prev_char += line[prev_byte..start].chars().count();
+                let col = prev_char;
+                let len = line[start..end].chars().count();
+                prev_char += len;
+                prev_byte = end;
+                (col, len)
+            };
+            if len_chars > 0 && in_window(window, col_chars, len_chars) {
+                out.push((col_chars, len_chars));
+            }
+        };
+        self.visit_byte_spans(line, &mut push_byte_span);
+    }
+
+    /// Count non-zero-width matches on `line` inside `window` without
+    /// allocating.
+    pub(crate) fn count_in_line(&self, line: &str, window: Option<(usize, usize)>) -> usize {
+        if let Some((lo, hi)) = window
+            && lo >= hi
+        {
+            return 0;
+        }
+        if window.is_none() {
+            let mut count = 0usize;
+            self.visit_byte_spans(line, &mut |start, end| {
+                if end > start {
+                    count += 1;
+                }
+            });
+            return count;
+        }
+        let ascii = line.is_ascii();
+        let mut prev_byte = 0usize;
+        let mut prev_char = 0usize;
+        let mut count = 0usize;
+        self.visit_byte_spans(line, &mut |start, end| {
+            if end <= start {
+                return;
+            }
+            let (col_chars, len_chars) = if ascii {
+                (start, end - start)
+            } else {
+                prev_char += line[prev_byte..start].chars().count();
+                let col = prev_char;
+                let len = line[start..end].chars().count();
+                prev_char += len;
+                prev_byte = end;
+                (col, len)
+            };
+            if len_chars > 0 && in_window(window, col_chars, len_chars) {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    fn visit_byte_spans(&self, line: &str, f: &mut impl FnMut(usize, usize)) {
+        match &self.kind {
+            CompiledFindKind::Regex(re) => {
+                for (start, end) in re.spans(line) {
+                    if end > start {
+                        f(start, end);
+                    }
+                }
+            }
+            CompiledFindKind::LiteralExact(finder) => {
+                let hay = line.as_bytes();
+                let pat_len = finder.needle().len();
+                let mut start = 0usize;
+                while start + pat_len <= hay.len() {
+                    let Some(rel) = finder.find(&hay[start..]) else {
+                        break;
+                    };
+                    let abs = start + rel;
+                    let end = abs + pat_len;
+                    if self.whole_word && !is_whole_word_match(line, abs, end) {
+                        start = end;
+                        continue;
+                    }
+                    f(abs, end);
+                    start = end;
+                }
+            }
+            CompiledFindKind::LiteralAsciiCi {
+                needle,
+                first_lo,
+                first_hi,
+                escaped,
+            } => {
+                if line.is_ascii() {
+                    let hay = line.as_bytes();
+                    let pat = needle.as_slice();
+                    let pat_len = pat.len();
+                    let mut start = 0usize;
+                    while start + pat_len <= hay.len() {
+                        let search = &hay[start..hay.len() - pat_len + 1];
+                        let rel = if *first_lo == *first_hi {
+                            memchr::memchr(*first_lo, search)
+                        } else {
+                            memchr::memchr2(*first_lo, *first_hi, search)
+                        };
+                        let Some(rel) = rel else {
+                            break;
+                        };
+                        let abs = start + rel;
+                        let end = abs + pat_len;
+                        if !hay[abs..end].eq_ignore_ascii_case(pat) {
+                            start = abs + 1;
+                            continue;
+                        }
+                        if self.whole_word && !is_whole_word_match(line, abs, end) {
+                            start = end;
+                            continue;
+                        }
+                        f(abs, end);
+                        start = end;
+                    }
+                } else if lowercase_shifts_utf8(line) {
+                    let opts = SearchOpts {
+                        case_sensitive: false,
+                        whole_word: self.whole_word,
+                        use_regex: true,
+                        preserve_case: false,
+                    };
+                    if let Some(re) = Pattern::for_find(escaped, opts) {
+                        for (start, end) in re.spans(line) {
+                            if end > start {
+                                f(start, end);
+                            }
+                        }
+                    }
+                } else {
+                    let haystack = line.to_lowercase();
+                    let needle_lower = String::from_utf8_lossy(needle).to_ascii_lowercase();
+                    let mut start = 0usize;
+                    while let Some(rel) = haystack[start..].find(needle_lower.as_str()) {
+                        let abs = start + rel;
+                        let end = abs + needle_lower.len();
+                        if self.whole_word && !is_whole_word_match(&haystack, abs, end) {
+                            start = end;
+                            continue;
+                        }
+                        f(abs, end);
+                        start = end;
+                    }
+                }
+            }
+            CompiledFindKind::LiteralUnicodeCi {
+                needle_lower,
+                escaped,
+            } => {
+                if lowercase_shifts_utf8(line) {
+                    let opts = SearchOpts {
+                        case_sensitive: false,
+                        whole_word: self.whole_word,
+                        use_regex: true,
+                        preserve_case: false,
+                    };
+                    if let Some(re) = Pattern::for_find(escaped, opts) {
+                        for (start, end) in re.spans(line) {
+                            if end > start {
+                                f(start, end);
+                            }
+                        }
+                    }
+                } else {
+                    let haystack = line.to_lowercase();
+                    let mut start = 0usize;
+                    while let Some(rel) = haystack[start..].find(needle_lower.as_str()) {
+                        let abs = start + rel;
+                        let end = abs + needle_lower.len();
+                        if self.whole_word && !is_whole_word_match(&haystack, abs, end) {
+                            start = end;
+                            continue;
+                        }
+                        f(abs, end);
+                        start = end;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// A buffer range as `(start, end)` `(row, char column)` positions.
 pub type FindRange = ((usize, usize), (usize, usize));
@@ -48,20 +329,39 @@ pub struct MatchPos {
     pub len_chars: usize,
 }
 
-pub fn line_matches(line: &str, opts: SearchOpts, needle: &str) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    let mut col_chars = 0usize;
-    for (chunk, is_match) in split_for_highlight(line, needle, opts) {
-        let chunk_chars = chunk.chars().count();
-        // Zero-width matches are invisible: nothing to paint, count, or
-        // step to — the find bar's layer skips them even though the split
-        // now reports them (the workspace replace preview needs them).
-        if is_match && chunk_chars > 0 {
-            out.push((col_chars, chunk_chars));
+struct CachedFind {
+    needle: String,
+    opts: SearchOpts,
+    compiled: Option<CompiledFind>,
+}
+
+thread_local! {
+    static FIND_CACHE: std::cell::RefCell<Option<CachedFind>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_cached_find<R>(
+    needle: &str,
+    opts: SearchOpts,
+    f: impl FnOnce(Option<&CompiledFind>) -> R,
+) -> R {
+    FIND_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.opts == opts && c.needle == needle);
+        if !hit {
+            *slot = Some(CachedFind {
+                needle: needle.to_string(),
+                opts,
+                compiled: CompiledFind::new(needle, opts),
+            });
         }
-        col_chars = col_chars.saturating_add(chunk_chars);
-    }
-    out
+        f(slot.as_ref().and_then(|c| c.compiled.as_ref()))
+    })
+}
+
+pub fn line_matches(line: &str, opts: SearchOpts, needle: &str) -> Vec<(usize, usize)> {
+    line_matches_in(line, opts, needle, None)
 }
 
 /// [`line_matches`] kept to those wholly inside `window` (see
@@ -73,9 +373,14 @@ pub fn line_matches_in(
     needle: &str,
     window: Option<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
-    let mut out = line_matches(line, opts, needle);
-    out.retain(|&(col, len)| in_window(window, col, len));
-    out
+    with_cached_find(needle, opts, |compiled| {
+        let Some(compiled) = compiled else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        compiled.line_char_matches_into(line, window, &mut out);
+        out
+    })
 }
 
 pub fn count_matches(lines: &[String], needle: &str, opts: SearchOpts) -> usize {
@@ -89,15 +394,21 @@ pub fn count_matches_in(
     opts: SearchOpts,
     range: Option<FindRange>,
 ) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    let mut total = 0usize;
-    for (r, line) in lines.iter().enumerate() {
-        total =
-            total.saturating_add(line_matches_in(line, opts, needle, find_window(range, r)).len());
-    }
-    total
+    with_cached_find(needle, opts, |compiled| {
+        let Some(compiled) = compiled else {
+            return 0;
+        };
+        let mut total = 0usize;
+        let (lo_row, hi_row) = match range {
+            Some(((r0, _), (r1, _))) => (r0.min(lines.len()), (r1 + 1).min(lines.len())),
+            None => (0, lines.len()),
+        };
+        for (r, line) in lines[lo_row..hi_row].iter().enumerate() {
+            let row = lo_row + r;
+            total = total.saturating_add(compiled.count_in_line(line, find_window(range, row)));
+        }
+        total
+    })
 }
 
 pub fn find_next_match(
@@ -132,32 +443,40 @@ pub fn find_next_match_in(
     if needle.is_empty() || lines.is_empty() {
         return None;
     }
-    let n = lines.len();
-    for delta in 0..=n {
-        let row = (from_row + delta) % n;
-        let matches = line_matches_in(&lines[row], opts, needle, find_window(range, row));
-        for (col, len) in matches {
-            if delta == 0 && row == from_row {
-                let cmp = if skip_current {
-                    col <= from_col_chars
-                } else {
-                    col < from_col_chars
-                };
-                if cmp {
-                    continue;
-                }
+    with_cached_find(needle, opts, |compiled| {
+        let compiled = compiled?;
+        let n = lines.len();
+        let mut matches = Vec::new();
+        for delta in 0..=n {
+            let row = (from_row + delta) % n;
+            let window = find_window(range, row);
+            if matches!(window, Some((0, 0))) {
+                continue;
             }
-            return Some(MatchPos {
-                row,
-                col_chars: col,
-                len_chars: len,
-            });
+            compiled.line_char_matches_into(&lines[row], window, &mut matches);
+            for &(col, len) in &matches {
+                if delta == 0 && row == from_row {
+                    let cmp = if skip_current {
+                        col <= from_col_chars
+                    } else {
+                        col < from_col_chars
+                    };
+                    if cmp {
+                        continue;
+                    }
+                }
+                return Some(MatchPos {
+                    row,
+                    col_chars: col,
+                    len_chars: len,
+                });
+            }
+            if delta == n {
+                break;
+            }
         }
-        if delta == n {
-            break;
-        }
-    }
-    None
+        None
+    })
 }
 
 pub fn find_prev_match(
@@ -192,36 +511,44 @@ pub fn find_prev_match_in(
     if needle.is_empty() || lines.is_empty() {
         return None;
     }
-    let n = lines.len();
-    for delta in 0..=n {
-        let row = (from_row + n - (delta % n)) % n;
-        let matches = line_matches_in(&lines[row], opts, needle, find_window(range, row));
-        let mut best: Option<(usize, usize)> = None;
-        for (col, len) in matches {
-            if delta == 0 && row == from_row {
-                let cmp = if skip_current {
-                    col >= from_col_chars
-                } else {
-                    col > from_col_chars
-                };
-                if cmp {
-                    continue;
-                }
+    with_cached_find(needle, opts, |compiled| {
+        let compiled = compiled?;
+        let n = lines.len();
+        let mut matches = Vec::new();
+        for delta in 0..=n {
+            let row = (from_row + n - (delta % n)) % n;
+            let window = find_window(range, row);
+            if matches!(window, Some((0, 0))) {
+                continue;
             }
-            best = Some((col, len));
+            compiled.line_char_matches_into(&lines[row], window, &mut matches);
+            let mut best: Option<(usize, usize)> = None;
+            for &(col, len) in &matches {
+                if delta == 0 && row == from_row {
+                    let cmp = if skip_current {
+                        col >= from_col_chars
+                    } else {
+                        col > from_col_chars
+                    };
+                    if cmp {
+                        continue;
+                    }
+                }
+                best = Some((col, len));
+            }
+            if let Some((col, len)) = best {
+                return Some(MatchPos {
+                    row,
+                    col_chars: col,
+                    len_chars: len,
+                });
+            }
+            if delta == n {
+                break;
+            }
         }
-        if let Some((col, len)) = best {
-            return Some(MatchPos {
-                row,
-                col_chars: col,
-                len_chars: len,
-            });
-        }
-        if delta == n {
-            break;
-        }
-    }
-    None
+        None
+    })
 }
 
 /// Compile the find query + `SearchOpts` into the pattern
@@ -409,22 +736,33 @@ pub fn match_index_at_in(
     target_row: usize,
     target_col_chars: usize,
 ) -> Option<usize> {
-    if needle.is_empty() {
+    if needle.is_empty() || target_row >= lines.len() {
         return None;
     }
-    let mut idx = 0usize;
-    for (r, line) in lines.iter().enumerate() {
-        for (col, _len) in line_matches_in(line, opts, needle, find_window(range, r)) {
+    with_cached_find(needle, opts, |compiled| {
+        let compiled = compiled?;
+        let mut idx = 0usize;
+        let lo_row = match range {
+            Some(((r0, _), _)) => r0.min(target_row + 1),
+            None => 0,
+        };
+        for (r, line) in lines.iter().enumerate().take(target_row).skip(lo_row) {
+            idx += compiled.count_in_line(line, find_window(range, r));
+        }
+        let mut matches = Vec::new();
+        compiled.line_char_matches_into(
+            &lines[target_row],
+            find_window(range, target_row),
+            &mut matches,
+        );
+        for (col, _len) in matches {
             idx += 1;
-            if r == target_row && col == target_col_chars {
+            if col == target_col_chars {
                 return Some(idx);
             }
-            if r > target_row {
-                return None;
-            }
         }
-    }
-    None
+        None
+    })
 }
 
 #[cfg(test)]

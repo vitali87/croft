@@ -1690,6 +1690,7 @@ fn sfc_injection(name: &str) -> Option<&'static HighlightConfiguration> {
 /// does not pay the query-compilation cost on the paint path. Safe to call from
 /// any thread (the cache is process-wide); call once at startup off the UI
 /// thread. Idempotent.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn prewarm_configs() {
     for kind in [
         LangKind::Rust,
@@ -1698,6 +1699,52 @@ pub fn prewarm_configs() {
         LangKind::Tsx,
         LangKind::JavaScript,
     ] {
+        let _ = shared_config(kind);
+    }
+}
+
+/// Workspace-scoped variant of [`prewarm_configs`]: compiles the opened file's
+/// grammar first, then only the languages evidenced by top-level workspace
+/// manifest files (falling back to Rust/Python/TypeScript when none match).
+pub fn prewarm_configs_for_workspace(root: &std::path::Path, open_file: Option<&std::path::Path>) {
+    let mut kinds: Vec<LangKind> = Vec::with_capacity(6);
+    fn push_unique(kinds: &mut Vec<LangKind>, k: LangKind) {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    if let Some(p) = open_file
+        && let Some(k) = lang_for_path(p)
+    {
+        push_unique(&mut kinds, k);
+    }
+    if root.join("Cargo.toml").exists() {
+        push_unique(&mut kinds, LangKind::Rust);
+        push_unique(&mut kinds, LangKind::Toml);
+    }
+    if root.join("package.json").exists() || root.join("tsconfig.json").exists() {
+        push_unique(&mut kinds, LangKind::TypeScript);
+        push_unique(&mut kinds, LangKind::Tsx);
+        push_unique(&mut kinds, LangKind::JavaScript);
+        push_unique(&mut kinds, LangKind::Json);
+    }
+    if root.join("pyproject.toml").exists()
+        || root.join("requirements.txt").exists()
+        || root.join("setup.py").exists()
+    {
+        push_unique(&mut kinds, LangKind::Python);
+    }
+    if root.join("go.mod").exists() {
+        push_unique(&mut kinds, LangKind::Go);
+    }
+    if root.join("CMakeLists.txt").exists() || root.join("Makefile").exists() {
+        push_unique(&mut kinds, LangKind::Cpp);
+        push_unique(&mut kinds, LangKind::C);
+    }
+    if kinds.is_empty() {
+        kinds.extend([LangKind::Rust, LangKind::Python, LangKind::TypeScript]);
+    }
+    for kind in kinds {
         let _ = shared_config(kind);
     }
 }
@@ -1747,45 +1794,76 @@ pub fn highlight_text_with_protected(
     text: &[u8],
     line_starts: &[usize],
 ) -> (Vec<Vec<HiSpan>>, Vec<(usize, usize)>) {
+    highlight_text_with_protected_cancel(registry, kind, text, line_starts, None)
+        .unwrap_or_else(|| (vec![Vec::new(); line_starts.len()], Vec::new()))
+}
+
+/// Highlight spans per line together with protected (string/comment) byte ranges.
+pub type HighlightWithProtected = (Vec<Vec<HiSpan>>, Vec<(usize, usize)>);
+
+/// Like [`highlight_text_with_protected`], aborting early and returning `None`
+/// if `cancel` is set to `true` while tree-sitter is parsing/highlighting.
+pub fn highlight_text_with_protected_cancel(
+    registry: &mut LangRegistry,
+    kind: LangKind,
+    text: &[u8],
+    line_starts: &[usize],
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
     // Snapshot the palette once per pass: the write happens only on a theme
     // switch, and one read beats a lock round-trip per token.
     let palette = *SYNTAX.read().unwrap();
     #[cfg(test)]
     let palette = thread_syntax_palette().unwrap_or(palette);
-    highlight_text_with_palette(registry, kind, text, line_starts, &palette)
+    highlight_text_with_palette_cancel(registry, kind, text, line_starts, &palette, cancel)
 }
 
 /// [`highlight_text`] against an explicit palette (pure in the palette — no
 /// global read, so tests can pin any theme's colors hermetically).
+#[cfg(test)]
 fn highlight_text_with_palette(
     registry: &mut LangRegistry,
     kind: LangKind,
     text: &[u8],
     line_starts: &[usize],
     palette: &SyntaxPalette,
-) -> (Vec<Vec<HiSpan>>, Vec<(usize, usize)>) {
+) -> HighlightWithProtected {
+    highlight_text_with_palette_cancel(registry, kind, text, line_starts, palette, None)
+        .unwrap_or_else(|| (vec![Vec::new(); line_starts.len()], Vec::new()))
+}
+
+fn highlight_text_with_palette_cancel(
+    registry: &mut LangRegistry,
+    kind: LangKind,
+    text: &[u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
     let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
     let mut protected: Vec<(usize, usize)> = Vec::new();
     let cfg = match registry.get(kind) {
         Some(c) => c,
-        None => return (per_line, protected),
+        None => return Some((per_line, protected)),
     };
     let mut hl = Highlighter::new();
     // Markdown resolves its injections (inline text, fenced code, front
     // matter) and HTML its `<script>` and `<style>` bodies (#1649).
     // Elsewhere they stay off: other grammars' queries inject by whatever a
     // template tag or macro happens to be called.
-    let events = match hl.highlight(cfg, text, None, |name| match kind {
+    let events = match hl.highlight(cfg, text, cancel, |name| match kind {
         LangKind::Markdown => markdown_injection(name),
         LangKind::Html => html_injection(name),
         LangKind::Vue | LangKind::Svelte => sfc_injection(name),
         _ => None,
     }) {
         Ok(e) => e,
-        Err(_) => return (per_line, protected),
+        Err(_) => return None,
     };
 
     let mut stack: Vec<usize> = Vec::new();
+    let mut cursor_line = 0usize;
+    let is_light = palette_is_light(palette);
     for ev in events {
         match ev {
             Ok(HighlightEvent::HighlightStart(h)) => stack.push(h.0),
@@ -1814,19 +1892,25 @@ fn highlight_text_with_palette(
                     // Recolor TODO/FIXME/NOTE/HACK/XXX/BUG tags inside the
                     // comment body (the "Better Comments" convention) so they
                     // stand out from ordinary comment prose.
-                    for (s, e, st) in
-                        comment_keyword_spans(text, start, end, style, palette_is_light(palette))
-                    {
-                        project_range(s, e, st, line_starts, &mut per_line);
+                    for (s, e, st) in comment_keyword_spans(text, start, end, style, is_light) {
+                        project_range(s, e, st, line_starts, &mut cursor_line, &mut per_line);
                     }
                 } else {
-                    project_range(start, end, style, line_starts, &mut per_line);
+                    project_range(
+                        start,
+                        end,
+                        style,
+                        line_starts,
+                        &mut cursor_line,
+                        &mut per_line,
+                    );
                 }
             }
+            Err(tree_sitter_highlight::Error::Cancelled) => return None,
             Err(_) => {}
         }
     }
-    (per_line, protected)
+    Some((per_line, protected))
 }
 
 fn project_range(
@@ -1834,16 +1918,25 @@ fn project_range(
     end: usize,
     style: Style,
     line_starts: &[usize],
+    cursor_line: &mut usize,
     per_line: &mut [Vec<HiSpan>],
 ) {
     if start >= end || line_starts.is_empty() {
         return;
     }
-    // Find the line containing `start`.
-    let mut line_idx = match line_starts.binary_search(&start) {
-        Ok(i) => i,
-        Err(i) => i.saturating_sub(1),
-    };
+    // Highlight events arrive in ascending byte order, so advance `cursor_line`
+    // monotonically in O(1) amortized instead of binary-searching every token.
+    let mut line_idx = *cursor_line;
+    if line_idx < line_starts.len() && start >= line_starts[line_idx] {
+        while line_idx + 1 < line_starts.len() && line_starts[line_idx + 1] <= start {
+            line_idx += 1;
+        }
+    } else {
+        line_idx = match line_starts.binary_search(&start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+    }
     while start < end && line_idx < line_starts.len() {
         let line_start = line_starts[line_idx];
         let next_line_start = line_starts.get(line_idx + 1).copied().unwrap_or(usize::MAX);
@@ -1869,8 +1962,11 @@ fn project_range(
             }
         }
         start = chunk_end;
-        line_idx += 1;
+        if on_boundary {
+            line_idx += 1;
+        }
     }
+    *cursor_line = line_idx.min(line_starts.len().saturating_sub(1));
 }
 
 /// Map a standard LSP semantic-token type name onto a croft capture
@@ -2226,7 +2322,7 @@ mod tests {
 
         // Splits "abc\ndef" (1..6) into "bc" (1..3) on line 0 and "de" (0..2) on line 1.
         let mut split = [Vec::new(), Vec::new()];
-        project_range(1, 6, style, &[0, 4], &mut split);
+        project_range(1, 6, style, &[0, 4], &mut 0, &mut split);
         assert_eq!(split[0].len(), 1);
         assert_eq!(split[0][0].range(), 1..3);
         assert_eq!(split[1].len(), 1);
@@ -2234,20 +2330,20 @@ mod tests {
 
         // Excludes '\n' at byte 3 for "abc\n" (0..4).
         let mut trimmed = [Vec::new(), Vec::new()];
-        project_range(0, 4, style, &[0, 4], &mut trimmed);
+        project_range(0, 4, style, &[0, 4], &mut 0, &mut trimmed);
         assert_eq!(trimmed[0].len(), 1);
         assert_eq!(trimmed[0][0].range(), 0..3);
 
         // Single-line span leaves subsequent line empty.
         let mut single = [Vec::new(), Vec::new()];
-        project_range(1, 4, style, &[0, 5], &mut single);
+        project_range(1, 4, style, &[0, 5], &mut 0, &mut single);
         assert_eq!(single[0].len(), 1);
         assert_eq!(single[0][0].range(), 1..4);
         assert!(single[1].is_empty());
 
         // Zero-length range is a no-op.
         let mut empty = [Vec::new()];
-        project_range(3, 3, style, &[0], &mut empty);
+        project_range(3, 3, style, &[0], &mut 0, &mut empty);
         assert!(empty[0].is_empty());
     }
 

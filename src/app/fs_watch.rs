@@ -11,6 +11,9 @@ use crate::widgets::editor::EditorTabs;
 use crate::widgets::file_tree::{FileTree, affected_dir_for_event};
 
 const FS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Fallback stat-poll interval once the OS kernel watcher (`inotify` /
+/// `FSEvents`) is installed and delivering events via `SendToUi`.
+const FS_WATCHED_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const FS_WATCH_PROTECTED_NAMES: &[&str] = &["Library", ".Trash"];
 
@@ -181,6 +184,9 @@ impl FsWatch {
                 self._watcher = Some(w);
                 self.rx = Some(evrx);
                 self.init_rx = None;
+                if !cfg!(test) {
+                    self.poll_interval = self.poll_interval.max(FS_WATCHED_POLL_INTERVAL);
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -407,6 +413,12 @@ impl FsWatch {
         self.poll_last_check.elapsed() >= self.poll_interval
     }
 
+    /// Time remaining until the next adaptive fallback poll is due.
+    pub fn time_until_poll(&self) -> Duration {
+        self.poll_interval
+            .saturating_sub(self.poll_last_check.elapsed())
+    }
+
     pub fn poll(&mut self, tree: &mut FileTree, open_paths: &[PathBuf]) -> FsPoll {
         let mut out = FsPoll::default();
         if !self.poll_due() {
@@ -428,7 +440,7 @@ impl FsWatch {
             .collect();
         if changed_dirs.is_empty() {
             self.poll_dir_mtimes = current;
-            self.poll_interval = Self::back_off(poll_start);
+            self.poll_interval = self.back_off_for(poll_start);
             return out;
         }
         // Bulk-refresh polled dirs with the same compact-chain dedup and
@@ -439,7 +451,7 @@ impl FsWatch {
         out.finder_relevant = changed_dirs
             .iter()
             .any(|p| !self.is_noise_polled_dir(tree, p));
-        self.poll_interval = Self::back_off(poll_start);
+        self.poll_interval = self.back_off_for(poll_start);
         out
     }
 
@@ -456,11 +468,19 @@ impl FsWatch {
         changed
     }
 
-    fn back_off(poll_start: Instant) -> Duration {
+    /// Adaptive poll interval floor: 2 seconds once the kernel watcher
+    /// (`inotify` / `FSEvents`) is installed and delivering events via
+    /// `SendToUi`, or 50 ms while running poll-only.
+    fn back_off_for(&self, poll_start: Instant) -> Duration {
+        let floor = if self._watcher.is_some() && !cfg!(test) {
+            FS_WATCHED_POLL_INTERVAL
+        } else {
+            FS_POLL_INTERVAL
+        };
         poll_start
             .elapsed()
             .saturating_mul(10)
-            .clamp(FS_POLL_INTERVAL, Duration::from_secs(10))
+            .clamp(floor, Duration::from_secs(10))
     }
 
     fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {

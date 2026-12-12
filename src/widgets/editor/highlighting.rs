@@ -126,36 +126,42 @@ impl Editor {
         )
     }
 
-    /// Hand the buffer's text to a worker thread for a syntax pass as `kind`.
+    /// Hand the buffer's text to the reusable syntax worker for a highlight
+    /// pass as `kind`, cancelling any superseded job immediately.
     pub(super) fn start_highlight_pass(&mut self, kind: LangKind) {
+        if let Some(prev) = self.highlight_job.take() {
+            prev.cancel.store(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let text = self.lines.join("\n");
         let line_lens = embedded_line_lens(&self.lines);
         let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Under test a thread can carry a code palette of its own (the
         // screen goldens' themes), which the pass reads on its worker.
         #[cfg(test)]
         let palette = crate::highlight::thread_syntax_palette();
-        let spawned = std::thread::Builder::new()
-            .name(String::from("croft-highlight"))
-            .spawn(move || {
-                #[cfg(test)]
-                crate::highlight::set_thread_syntax_palette(palette);
-                // Nobody listening (the tab closed, or a newer pass replaced
-                // this one) is fine: the result is simply dropped.
-                let _ = tx.send(run_highlight_pass(kind, text, line_lens));
-            });
+        let task = HighlightTask {
+            kind,
+            text,
+            line_lens,
+            cancel: std::sync::Arc::clone(&cancel),
+            tx,
+            #[cfg(test)]
+            palette,
+        };
         let request = self.highlight_requests;
-        match spawned {
-            Ok(_) => self.highlight_job = Some(HighlightJob { kind, request, rx }),
+        if enqueue_highlight_task(task) {
+            self.highlight_job = Some(HighlightJob {
+                kind,
+                request,
+                cancel,
+                rx,
+            });
+        } else {
             // No thread to be had: highlight here, as before #850.
-            Err(_) => {
-                let pass = run_highlight_pass(
-                    kind,
-                    self.lines.join("\n"),
-                    embedded_line_lens(&self.lines),
-                );
-                self.land_highlight_pass(pass, request);
-            }
+            let pass =
+                run_highlight_pass(kind, self.lines.join("\n"), embedded_line_lens(&self.lines));
+            self.land_highlight_pass(pass, request);
         }
     }
 
@@ -405,14 +411,99 @@ pub(super) fn scan_bracket_colors<S: AsRef<str>>(
 /// lands on a later tick instead of holding the keystroke.
 pub(super) const HIGHLIGHT_INLINE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
-/// A background syntax pass in flight (#850): the receiving end, and what it
-/// was started for.
+/// A background syntax pass in flight (#850): the receiving end, cancellation
+/// flag, and what it was started for. Dropping the job cancels any still-running
+/// tree-sitter parse immediately.
 pub(super) struct HighlightJob {
     kind: LangKind,
     /// `Editor::highlight_requests` when the pass started. A later request
     /// (an edit) makes its result stale, so another pass follows it.
     request: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     rx: std::sync::mpsc::Receiver<HighlightPass>,
+}
+
+impl Drop for HighlightJob {
+    fn drop(&mut self) {
+        self.cancel.store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct HighlightTask {
+    kind: LangKind,
+    text: String,
+    line_lens: Option<Vec<usize>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    tx: std::sync::mpsc::Sender<HighlightPass>,
+    #[cfg(test)]
+    palette: Option<crate::theme::SyntaxPalette>,
+}
+
+/// Dispatch a syntax highlight pass onto a small pool of persistent worker
+/// threads instead of spawning a fresh OS thread on every edit.
+fn enqueue_highlight_task(task: HighlightTask) -> bool {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Pool {
+        queue: Mutex<VecDeque<HighlightTask>>,
+        wake: Condvar,
+    }
+
+    static POOL: OnceLock<Option<std::sync::Arc<Pool>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let pool = std::sync::Arc::new(Pool {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        });
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 2))
+            .unwrap_or(1);
+        let mut started = 0usize;
+        for id in 0..workers {
+            let p = std::sync::Arc::clone(&pool);
+            if std::thread::Builder::new()
+                .name(format!("croft-highlight-{id}"))
+                .spawn(move || {
+                    loop {
+                        let task = {
+                            let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(t) = q.pop_front() {
+                                    break t;
+                                }
+                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if task.cancel.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                            continue;
+                        }
+                        #[cfg(test)]
+                        crate::highlight::set_thread_syntax_palette(task.palette);
+                        if let Some(pass) = run_highlight_pass_cancel(
+                            task.kind,
+                            task.text,
+                            task.line_lens,
+                            Some(&task.cancel),
+                        ) {
+                            let _ = task.tx.send(pass);
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started > 0).then_some(pool)
+    });
+    let Some(pool) = pool.as_ref() else {
+        return false;
+    };
+    let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(task);
+    pool.wake.notify_one();
+    true
 }
 
 /// The byte length of each of `lines`, when one of them holds a `\n` of its
@@ -436,14 +527,27 @@ pub(super) fn run_highlight_pass(
     text: String,
     line_lens: Option<Vec<usize>>,
 ) -> HighlightPass {
+    run_highlight_pass_cancel(kind, text, line_lens, None).expect("uncancelled pass returns Some")
+}
+
+fn run_highlight_pass_cancel(
+    kind: LangKind,
+    text: String,
+    line_lens: Option<Vec<usize>>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightPass> {
     let started = std::time::Instant::now();
     let line_starts = compute_line_starts(text.as_bytes());
-    let (mut spans, protected) = crate::highlight::highlight_text_with_protected(
+    let (mut spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
         &mut LangRegistry::new(),
         kind,
         text.as_bytes(),
         &line_starts,
-    );
+        cancel,
+    )?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+        return None;
+    }
     // A line can hold a `\n` of its own (one typed as a character), which
     // the grammar reads as a line break. Fold those pieces' spans back onto
     // their line, so the pass describes the editor's lines exactly: a pass
@@ -482,19 +586,27 @@ pub(super) fn run_highlight_pass(
         }
     };
     let mut brackets = scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected);
-    // The result lives as long as the tab (#1707): each line's list grew by
-    // doubling, which left about a third of it spare. Trimmed here, on the
-    // worker, rather than on the UI thread that keeps it.
-    spans.iter_mut().for_each(Vec::shrink_to_fit);
-    brackets.iter_mut().for_each(Vec::shrink_to_fit);
-    HighlightPass {
+    // The result lives as long as the tab (#1707): trim only vectors that
+    // actually have noticeable spare capacity to avoid thousands of no-op
+    // reallocs on huge files.
+    for v in &mut spans {
+        if v.capacity() > v.len() + 4 {
+            v.shrink_to_fit();
+        }
+    }
+    for v in &mut brackets {
+        if v.capacity() > v.len() + 4 {
+            v.shrink_to_fit();
+        }
+    }
+    Some(HighlightPass {
         kind,
         lines,
         spans,
         brackets,
         protected,
         cost: started.elapsed(),
-    }
+    })
 }
 
 /// How long [`carry_highlights`] may spend diffing the edited lines. An edit
@@ -541,6 +653,26 @@ pub(super) fn carry_highlights(
         .take_while(|(old, new)| *old == new.as_str())
         .count();
     let (old_end, new_end) = (base.len() - suffix, lines.len() - suffix);
+    // Single-line in-place edit fast path (99% of keystrokes): skip the
+    // Myers diff engine and intermediate `Vec<&str>` allocations entirely.
+    if old_end == prefix + 1 && new_end == prefix + 1 {
+        let old_line = base.get(prefix).unwrap_or("");
+        let new_line = lines[prefix].as_str();
+        let (mut s, mut b) = carry_changed_lines(
+            &[old_line],
+            &[new_line],
+            &spans[prefix..prefix + 1],
+            &brackets[prefix..prefix + 1],
+        );
+        if let Some(sp) = s.pop() {
+            spans[prefix] = sp;
+        }
+        if let Some(br) = b.pop() {
+            brackets[prefix] = br;
+        }
+        base.splice(prefix..prefix + 1, &[new_line]);
+        return true;
+    }
     let old: Vec<&str> = base.lines_in(prefix..old_end).collect();
     let new: Vec<&str> = lines[prefix..new_end].iter().map(String::as_str).collect();
     let (old_spans, old_brackets) = (&spans[prefix..old_end], &brackets[prefix..old_end]);
@@ -997,7 +1129,7 @@ pub(super) fn parse_hsl_color(line: &str, i: usize) -> Option<((u8, u8, u8), usi
 /// same reason [`BRACKET_SCAN_MAX_BYTES`] gates bracket colorization: a
 /// per-edit, per-line scan must not make typing in a huge file pay for it.
 /// Their visible lines are scanned at draw time instead.
-pub(super) const COLOR_SWATCH_SCAN_MAX_BYTES: usize = 1_000_000;
+pub(super) const COLOR_SWATCH_SCAN_MAX_BYTES: usize = 32 * 1024;
 
 /// Maximum byte margin around a visible row slice inspected by
 /// [`scan_color_swatches_in_window`] so literals straddling a wrap or

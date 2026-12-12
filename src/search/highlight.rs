@@ -3,6 +3,39 @@
 
 use super::*;
 
+use std::cell::RefCell;
+
+struct CachedPattern {
+    needle: String,
+    opts: SearchOpts,
+    pattern: Option<Pattern>,
+}
+
+thread_local! {
+    static PATTERN_CACHE: RefCell<Option<CachedPattern>> = const { RefCell::new(None) };
+}
+
+fn with_cached_pattern<R>(
+    needle: &str,
+    opts: SearchOpts,
+    f: impl FnOnce(Option<&Pattern>) -> R,
+) -> R {
+    PATTERN_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.opts == opts && c.needle == needle);
+        if !hit {
+            *slot = Some(CachedPattern {
+                needle: needle.to_string(),
+                opts,
+                pattern: Pattern::for_find(needle, opts),
+            });
+        }
+        f(slot.as_ref().and_then(|c| c.pattern.as_ref()))
+    })
+}
+
 /// Split `line` into `(segment, is_match)` runs against `needle` honouring
 /// the supplied `opts`, so highlights in result rows / the editor stay
 /// consistent with what `collect_matches_in_text` would actually match.
@@ -16,36 +49,93 @@ pub fn split_for_highlight(line: &str, needle: &str, opts: SearchOpts) -> Vec<(S
     if opts.use_regex {
         return split_for_highlight_regex(line, needle, opts);
     }
-    let (haystack, search_for): (String, String) = if opts.case_sensitive {
-        (line.to_string(), needle.to_string())
-    } else {
-        (line.to_lowercase(), needle.to_lowercase())
-    };
-    // Lowercasing that changes any character's byte length (`ẞ`, `İ`, the
-    // Kelvin sign) shifts every offset after it, even when the total length
-    // happens to come out equal: those lines go through the regex path,
-    // whose case folding matches on the original bytes.
+    if opts.case_sensitive {
+        return split_literal_borrowed(line, line, needle, opts.whole_word);
+    }
+    // Fast ASCII case-insensitive path avoids allocating lowercased copies
+    // of every line and skips the per-char UTF-8 byte-length shift scan.
+    if line.is_ascii() && needle.is_ascii() {
+        return split_literal_ascii_ci(line, needle, opts.whole_word);
+    }
     let shifts = |t: &str| {
-        t.chars()
-            .any(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() != c.len_utf8())
+        !t.is_ascii()
+            && t.chars()
+                .any(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() != c.len_utf8())
     };
-    if !opts.case_sensitive && (shifts(line) || shifts(needle)) {
+    if shifts(line) || shifts(needle) {
         let literal = SearchOpts {
             use_regex: true,
             ..opts
         };
         return split_for_highlight_regex(line, &regex::escape(needle), literal);
     }
+    let haystack = line.to_lowercase();
+    let search_for = needle.to_lowercase();
     if search_for.is_empty() {
         return vec![(line.to_string(), false)];
     }
+    split_literal_borrowed(line, &haystack, &search_for, opts.whole_word)
+}
+
+fn split_literal_borrowed(
+    line: &str,
+    haystack: &str,
+    search_for: &str,
+    whole_word: bool,
+) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut last = 0usize;
     let mut start = 0usize;
-    while let Some(rel) = haystack[start..].find(&search_for) {
+    while let Some(rel) = haystack[start..].find(search_for) {
         let abs = start + rel;
         let end = abs + search_for.len();
-        if opts.whole_word && !is_whole_word_match(&haystack, abs, end) {
+        if whole_word && !is_whole_word_match(haystack, abs, end) {
+            start = end;
+            continue;
+        }
+        if abs > last {
+            out.push((line[last..abs].to_string(), false));
+        }
+        out.push((line[abs..end].to_string(), true));
+        last = end;
+        start = end;
+    }
+    if last < line.len() {
+        out.push((line[last..].to_string(), false));
+    }
+    if out.is_empty() {
+        out.push((line.to_string(), false));
+    }
+    out
+}
+
+fn split_literal_ascii_ci(line: &str, needle: &str, whole_word: bool) -> Vec<(String, bool)> {
+    let hay = line.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.len() > hay.len() {
+        return vec![(line.to_string(), false)];
+    }
+    let first_lo = pat[0].to_ascii_lowercase();
+    let first_hi = pat[0].to_ascii_uppercase();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut last = 0usize;
+    let mut start = 0usize;
+    while start + pat.len() <= hay.len() {
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, &hay[start..hay.len() - pat.len() + 1])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &hay[start..hay.len() - pat.len() + 1])
+        };
+        let Some(rel) = rel else {
+            break;
+        };
+        let abs = start + rel;
+        let end = abs + pat.len();
+        if !hay[abs..end].eq_ignore_ascii_case(pat) {
+            start = abs + 1;
+            continue;
+        }
+        if whole_word && !is_whole_word_match(line, abs, end) {
             start = end;
             continue;
         }
@@ -70,33 +160,35 @@ pub(super) fn split_for_highlight_regex(
     needle: &str,
     opts: SearchOpts,
 ) -> Vec<(String, bool)> {
-    let Some(re) = Pattern::for_find(needle, opts) else {
-        return vec![(line.to_string(), false)];
-    };
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut last = 0usize;
-    for (start, end) in re.spans(line) {
-        if start > last {
-            out.push((line[last..start].to_string(), false));
-        }
-        // Zero-width matches (`\b`, `^`) still count as match positions —
-        // the replace preview inserts the expansion there, mirroring what
-        // `replace_in_text` writes — and `last` must advance regardless, or
-        // the text before the NEXT match re-emits and the row doubles
-        // ("foofoo" for `\b` on "foo"; #124 review).
-        if end == start {
-            out.push((String::new(), true));
+    with_cached_pattern(needle, opts, |re| {
+        let Some(re) = re else {
+            return vec![(line.to_string(), false)];
+        };
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let mut last = 0usize;
+        for (start, end) in re.spans(line) {
+            if start > last {
+                out.push((line[last..start].to_string(), false));
+            }
+            // Zero-width matches (`\b`, `^`) still count as match positions —
+            // the replace preview inserts the expansion there, mirroring what
+            // `replace_in_text` writes — and `last` must advance regardless, or
+            // the text before the NEXT match re-emits and the row doubles
+            // ("foofoo" for `\b` on "foo"; #124 review).
+            if end == start {
+                out.push((String::new(), true));
+                last = end;
+                continue;
+            }
+            out.push((line[start..end].to_string(), true));
             last = end;
-            continue;
         }
-        out.push((line[start..end].to_string(), true));
-        last = end;
-    }
-    if last < line.len() {
-        out.push((line[last..].to_string(), false));
-    }
-    if out.is_empty() {
-        out.push((line.to_string(), false));
-    }
-    out
+        if last < line.len() {
+            out.push((line[last..].to_string(), false));
+        }
+        if out.is_empty() {
+            out.push((line.to_string(), false));
+        }
+        out
+    })
 }

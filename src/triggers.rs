@@ -274,22 +274,6 @@ impl TriggerSet {
         self
     }
 
-    /// Every redact rule for `line`: the built-in ones first, when they are
-    /// on and the line has text they could match (every built-in shape
-    /// carries non-blank text; a blank row must not wait for their compile),
-    /// then the user's.
-    fn redact_rules<'a>(&'a self, line: &str) -> impl Iterator<Item = &'a Trigger> {
-        let builtin: &[Trigger] = if self.builtin_redactions && !line.trim().is_empty() {
-            &BUILTIN_REDACTIONS
-        } else {
-            &[]
-        };
-        builtin
-            .iter()
-            .chain(&self.triggers)
-            .filter(|t| t.action == TriggerAction::Redact)
-    }
-
     /// Whether any trigger paints (drives the render pass): highlight and
     /// redact both act on the visible rows.
     pub fn has_highlights(&self) -> bool {
@@ -328,66 +312,78 @@ impl TriggerSet {
 /// no prefix to anchor on, and masking every long base64 line would eat
 /// checksums and blobs. Compiled once per process, and shared by every
 /// trigger set that turns them on.
+static BUILTIN_REDACTION_PATTERNS: &[(&str, bool)] = &[
+    // AWS access key ids.
+    (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", false),
+    // AWS secret access keys, the actual credential: 40 base64
+    // chars with no prefix, so anchored on the name in the
+    // credentials file, env vars, STS / IAM JSON and the
+    // `aws configure` prompt (`AWS Secret Access Key [None]: `).
+    (
+        r#"(?i:secret[_ ]?access[_ ]?key)(?: \[[^\]]*\])?["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40,})"#,
+        false,
+    ),
+    // AWS session tokens (`aws_session_token`, STS `SessionToken`,
+    // boto's legacy `aws_security_token`).
+    (
+        r#"(?i:session_?token|security_?token)["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{100,})"#,
+        false,
+    ),
+    // OpenAI / Anthropic / OpenRouter-style secret keys: `sk-`, up
+    // to three short labels (`sk-proj-`, `sk-ant-api03-`, `sk-or-v1-`)
+    // and a long body. Entropy-gated: `sk-` also opens hyphenated
+    // prose ("sk-learn-preprocessingpipeline"), whose body is all
+    // lowercase letters.
+    (r"\bsk-(?:[A-Za-z0-9]{1,10}-){0,3}[A-Za-z0-9_]{16,}\b", true),
+    // GitHub tokens: classic (ghp_), OAuth (gho_), app (ghu_/ghs_/ghr_), fine-grained.
+    (
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
+        false,
+    ),
+    // Slack tokens.
+    (r"\bxox[abpors]-[A-Za-z0-9-]{10,}\b", false),
+    // GitLab tokens: personal (glpat-), deploy (gldt-), runner
+    // (glrt-), pipeline trigger (glptt-), OAuth app secret
+    // (gloas-), CI job (glcbt-).
+    (r"\bgl(?:pat|dt|rt|ptt|oas|cbt)-[A-Za-z0-9_-]{20,}", false),
+    // Stripe secret and restricted keys, live and test.
+    (r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}", false),
+    // Google API keys.
+    (r"\bAIza[0-9A-Za-z_-]{35,}", false),
+    // The password in a URL's userinfo (`postgres://user:pw@host`);
+    // the user and host stay readable. A raw `@` inside the password
+    // (`user:pa@ss@host`) is masked too: as URL parsers do, it runs
+    // to the last `@` before the path, query or fragment.
+    (r"://[^/\s:@]*:([^\s/?#]+)@", false),
+    // JWTs: three base64url segments, the first a JSON header.
+    (
+        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+        false,
+    ),
+    // `Authorization: Bearer <token>` in header or JSON form
+    // (`"Authorization": "Bearer …"`) - only the token is masked.
+    // Anchored on the header so "Bearer" as an English word never
+    // matches; a closing quote, comma or semicolon stays outside.
+    (
+        r#"(?i)\bauthorization"? *: *"?bearer +([^\s'",;]{16,})"#,
+        false,
+    ),
+];
+
+/// Compiled `RegexSet` prefilter over [`BUILTIN_REDACTION_PATTERNS`]: rejects
+/// non-secret terminal lines in a single multi-pattern DFA pass instead of
+/// running 12 individual regex engines on every row.
+static BUILTIN_REDACTIONS_SET: std::sync::LazyLock<regex::RegexSet> =
+    std::sync::LazyLock::new(|| {
+        regex::RegexSet::new(BUILTIN_REDACTION_PATTERNS.iter().map(|(p, _)| *p))
+            .expect("built-in redaction RegexSet compiles")
+    });
+
+/// Compiled per-pattern [`Trigger`] instances matching [`BUILTIN_REDACTION_PATTERNS`],
+/// indexed by the match IDs returned from [`BUILTIN_REDACTIONS_SET`]. Compiled
+/// once per process and shared by every trigger set that enables built-in redactions.
 static BUILTIN_REDACTIONS: std::sync::LazyLock<Vec<Trigger>> = std::sync::LazyLock::new(|| {
-    // (pattern, the span must carry a digit or an uppercase letter)
-    const PATTERNS: &[(&str, bool)] = &[
-        // AWS access key ids.
-        (r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b", false),
-        // AWS secret access keys, the actual credential: 40 base64
-        // chars with no prefix, so anchored on the name in the
-        // credentials file, env vars, STS / IAM JSON and the
-        // `aws configure` prompt (`AWS Secret Access Key [None]: `).
-        (
-            r#"(?i:secret[_ ]?access[_ ]?key)(?: \[[^\]]*\])?["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40,})"#,
-            false,
-        ),
-        // AWS session tokens (`aws_session_token`, STS `SessionToken`,
-        // boto's legacy `aws_security_token`).
-        (
-            r#"(?i:session_?token|security_?token)["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{100,})"#,
-            false,
-        ),
-        // OpenAI / Anthropic / OpenRouter-style secret keys: `sk-`, up
-        // to three short labels (`sk-proj-`, `sk-ant-api03-`, `sk-or-v1-`)
-        // and a long body. Entropy-gated: `sk-` also opens hyphenated
-        // prose ("sk-learn-preprocessingpipeline"), whose body is all
-        // lowercase letters.
-        (r"\bsk-(?:[A-Za-z0-9]{1,10}-){0,3}[A-Za-z0-9_]{16,}\b", true),
-        // GitHub tokens: classic (ghp_), OAuth (gho_), app (ghu_/ghs_/ghr_), fine-grained.
-        (
-            r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
-            false,
-        ),
-        // Slack tokens.
-        (r"\bxox[abpors]-[A-Za-z0-9-]{10,}\b", false),
-        // GitLab tokens: personal (glpat-), deploy (gldt-), runner
-        // (glrt-), pipeline trigger (glptt-), OAuth app secret
-        // (gloas-), CI job (glcbt-).
-        (r"\bgl(?:pat|dt|rt|ptt|oas|cbt)-[A-Za-z0-9_-]{20,}", false),
-        // Stripe secret and restricted keys, live and test.
-        (r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}", false),
-        // Google API keys.
-        (r"\bAIza[0-9A-Za-z_-]{35,}", false),
-        // The password in a URL's userinfo (`postgres://user:pw@host`);
-        // the user and host stay readable. A raw `@` inside the password
-        // (`user:pa@ss@host`) is masked too: as URL parsers do, it runs
-        // to the last `@` before the path, query or fragment.
-        (r"://[^/\s:@]*:([^\s/?#]+)@", false),
-        // JWTs: three base64url segments, the first a JSON header.
-        (
-            r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
-            false,
-        ),
-        // `Authorization: Bearer <token>` in header or JSON form
-        // (`"Authorization": "Bearer …"`) - only the token is masked.
-        // Anchored on the header so "Bearer" as an English word never
-        // matches; a closing quote, comma or semicolon stays outside.
-        (
-            r#"(?i)\bauthorization"? *: *"?bearer +([^\s'",;]{16,})"#,
-            false,
-        ),
-    ];
-    PATTERNS
+    BUILTIN_REDACTION_PATTERNS
         .iter()
         .map(|(r, needs_entropy)| Trigger {
             regex: Regex::new(r).expect("built-in redaction regex compiles"),
@@ -406,6 +402,7 @@ static BUILTIN_REDACTIONS: std::sync::LazyLock<Vec<Trigger>> = std::sync::LazyLo
 /// a fifth of the work every launch did before its first frame. A row that
 /// needs them sooner waits for that compile to finish.
 pub fn prewarm_builtin_redactions() {
+    std::sync::LazyLock::force(&BUILTIN_REDACTIONS_SET);
     std::sync::LazyLock::force(&BUILTIN_REDACTIONS);
 }
 
@@ -432,52 +429,55 @@ pub fn redact_spans(line: &str, set: &TriggerSet) -> Vec<RedactSpan> {
 /// pass can reuse its capacity across rows and frames.
 pub fn redact_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<RedactSpan>) {
     out.clear();
-    let mut push_match = |t: &Trigger, m: regex::Match<'_>| {
-        // The entropy test applies to an UNLABELLED match only: `sk-` plus
-        // a body that is all lowercase letters is a hyphenated word, but
-        // `sk-ant-api03-…` is a key shape whatever its body looks like.
-        // Masking a rare `sk-word-word` costs a click to reveal; missing
-        // a real key costs the transcript and history it lands in.
-        let labelled = m.as_str().matches('-').count() > 1;
-        let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
-        if m.as_str().is_empty()
-            || (t.needs_entropy
-                && !labelled
-                && !body
-                    .chars()
-                    .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
-        {
-            return;
-        }
-        let (start, len) = (
-            line[..m.start()].chars().count(),
-            m.as_str().chars().count(),
-        );
-        // Two rules naming the same secret (a `glpat-` token that is
-        // also a URL password, a JWT that is also a bearer token) give
-        // one span: the status chip counts secrets, not rules.
-        if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
-            dup.copy_masked |= t.copy_masked;
-            return;
-        }
-        out.push(RedactSpan {
-            start,
-            len,
-            copy_masked: t.copy_masked,
-        });
-    };
-    for t in set.redact_rules(line) {
+    if !set.has_redactions() {
+        return;
+    }
+    let mut run_rule = |t: &Trigger| {
+        let mut push_match = |m: regex::Match<'_>| {
+            // The entropy test applies to an UNLABELLED match only: `sk-` plus
+            // a body that is all lowercase letters is a hyphenated word, but
+            // `sk-ant-api03-…` is a key shape whatever its body looks like.
+            // Masking a rare `sk-word-word` costs a click to reveal; missing
+            // a real key costs the transcript and history it lands in.
+            let labelled = m.as_str().matches('-').count() > 1;
+            let body = m.as_str().rsplit('-').next().unwrap_or(m.as_str());
+            if m.as_str().is_empty()
+                || (t.needs_entropy
+                    && !labelled
+                    && !body
+                        .chars()
+                        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
+            {
+                return;
+            }
+            let (start, len) = (
+                line[..m.start()].chars().count(),
+                m.as_str().chars().count(),
+            );
+            // Two rules naming the same secret (a `glpat-` token that is
+            // also a URL password, a JWT that is also a bearer token) give
+            // one span: the status chip counts secrets, not rules.
+            if let Some(dup) = out.iter_mut().find(|s| s.start == start && s.len == len) {
+                dup.copy_masked |= t.copy_masked;
+                return;
+            }
+            out.push(RedactSpan {
+                start,
+                len,
+                copy_masked: t.copy_masked,
+            });
+        };
         // Skip allocating `CaptureLocations` on non-matching lines (the
         // common case on every terminal redraw) and on rules without capture
         // group 1.
         if t.regex.captures_len() == 1 {
             for m in t.regex.find_iter(line) {
-                push_match(t, m);
+                push_match(m);
             }
-            continue;
+            return;
         }
         if !t.regex.is_match(line) {
-            continue;
+            return;
         }
         for caps in t.regex.captures_iter(line) {
             let m = match caps.get(1) {
@@ -487,8 +487,21 @@ pub fn redact_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<RedactSpan>
                     None => continue,
                 },
             };
-            push_match(t, m);
+            push_match(m);
         }
+    };
+    if set.builtin_redactions && !line.trim().is_empty() && BUILTIN_REDACTIONS_SET.is_match(line) {
+        let rules = &*BUILTIN_REDACTIONS;
+        for idx in BUILTIN_REDACTIONS_SET.matches(line).iter() {
+            run_rule(&rules[idx]);
+        }
+    }
+    for t in set
+        .triggers
+        .iter()
+        .filter(|t| t.action == TriggerAction::Redact)
+    {
+        run_rule(t);
     }
 }
 

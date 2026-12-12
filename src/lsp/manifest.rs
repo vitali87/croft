@@ -530,23 +530,33 @@ pub struct ServerEntry {
 /// editor never waits for another thread to be scheduled. Parsing is pure,
 /// so every parse of a text gives the same answer.
 pub fn parse(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
-    type Parsed = Result<ExtensionManifest, toml::de::Error>;
+    parse_shared(src).map(|m| (*m).clone())
+}
+
+/// Like [`parse`], returning a shared [`std::sync::Arc`] so registries that
+/// inspect bundled manifests do not deep-clone every parsed manifest.
+pub fn parse_shared(src: &str) -> Result<std::sync::Arc<ExtensionManifest>, toml::de::Error> {
+    type Parsed = Result<std::sync::Arc<ExtensionManifest>, toml::de::Error>;
     static BUNDLED: [std::sync::OnceLock<Parsed>; BUNDLED_MANIFESTS.len()] =
         [const { std::sync::OnceLock::new() }; BUNDLED_MANIFESTS.len()];
     static OTHERS: std::sync::Mutex<BTreeMap<String, Parsed>> =
         std::sync::Mutex::new(BTreeMap::new());
-    if let Some(i) = BUNDLED_MANIFESTS.iter().position(|b| *b == src) {
+    let bundled_idx = BUNDLED_MANIFESTS
+        .iter()
+        .position(|b| std::ptr::eq(*b, src))
+        .or_else(|| BUNDLED_MANIFESTS.iter().position(|b| *b == src));
+    if let Some(i) = bundled_idx {
         if let Some(parsed) = BUNDLED[i].get() {
             return parsed.clone();
         }
-        let parsed = parse_uncached(src);
+        let parsed = parse_uncached(src).map(std::sync::Arc::new);
         let _ = BUNDLED[i].set(parsed.clone());
         return parsed;
     }
     if let Some(hit) = OTHERS.lock().ok().and_then(|m| m.get(src).cloned()) {
         return hit;
     }
-    let parsed = parse_uncached(src);
+    let parsed = parse_uncached(src).map(std::sync::Arc::new);
     if let Ok(mut m) = OTHERS.lock() {
         m.insert(src.to_string(), parsed.clone());
     }
@@ -558,7 +568,7 @@ pub fn parse(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
 /// built before the first frame find them parsed.
 pub fn prewarm_bundled() {
     for src in BUNDLED_MANIFESTS {
-        let _ = parse(src);
+        let _ = parse_shared(src);
     }
 }
 
@@ -675,12 +685,12 @@ pub struct ExtensionSummary {
 pub fn summaries(sources: &[&str]) -> Vec<ExtensionSummary> {
     sources
         .iter()
-        .filter_map(|s| parse(s).ok())
+        .filter_map(|s| parse_shared(s).ok())
         .filter(|m| !m.hidden)
         .map(|m| ExtensionSummary {
-            id: m.id,
-            name: m.name,
-            description: m.description,
+            id: m.id.clone(),
+            name: m.name.clone(),
+            description: m.description.clone(),
             builtin: m.builtin,
         })
         .collect()

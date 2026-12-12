@@ -376,11 +376,65 @@ impl Editor {
         if width == 0 {
             return 1;
         }
-        let len = self.line_char_len(line);
-        if len <= width && self.lines.get(line).is_none_or(|l| l.is_ascii()) {
-            1
-        } else {
-            self.line_segments(line, width).len()
+        let Some(text) = self.lines.get(line) else {
+            return 1;
+        };
+        if text.is_ascii() && text.len() <= width && !text.as_bytes().contains(&b'\t') {
+            return 1;
+        }
+        self.line_segments(line, width).len()
+    }
+
+    /// Fingerprint of the current collapsed-fold state so `WrapFenwick`
+    /// automatically rebuilds whenever folds open or close.
+    pub(super) fn wrap_fold_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        if self.hidden_ranges.is_empty() {
+            return 0;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hidden_ranges.hash(&mut h);
+        h.finish().max(1)
+    }
+
+    /// Ensure `self.wrap_fenwick` holds an up-to-date O(log N) Fenwick tree of
+    /// per-line visual row counts for `width`. Rebuilds in O(N) only on first
+    /// wrap, width change, fold change, or multi-line structural edit; single-
+    /// line typing updates it in O(log N) via `update_wrap_fenwick_line`.
+    pub(super) fn ensure_wrap_fenwick(&self, width: usize) {
+        let fold_sig = self.wrap_fold_sig();
+        let n = self.lines.len();
+        let fresh = self.wrap_fenwick.borrow().as_ref().is_some_and(|wf| {
+            wf.width == width
+                && wf.edit_seq == self.edit_seq
+                && wf.fold_sig == fold_sig
+                && wf.counts.len() == n
+        });
+        if fresh {
+            return;
+        }
+        let mut slot = self.wrap_fenwick.borrow_mut();
+        let mut wf = slot.take().unwrap_or_default();
+        wf.rebuild(n, width, self.edit_seq, fold_sig, |l| {
+            self.line_visual_rows(l, width)
+        });
+        *slot = Some(wf);
+    }
+
+    /// Update a single logical line in `self.wrap_fenwick` in O(log N) time
+    /// after an in-place single-line edit (typing, backspace, delete) so
+    /// keystrokes in large wrapped files never trigger an O(N) wrap rescan.
+    pub(super) fn update_wrap_fenwick_line(&mut self, row: usize) {
+        let fold_sig = self.wrap_fold_sig();
+        let n = self.lines.len();
+        let width_opt = self.wrap_fenwick.borrow().as_ref().and_then(|wf| {
+            (wf.fold_sig == fold_sig && wf.counts.len() == n && row < n).then_some(wf.width)
+        });
+        if let Some(width) = width_opt {
+            let new_rows = self.line_visual_rows(row, width);
+            if let Some(wf) = self.wrap_fenwick.borrow_mut().as_mut() {
+                wf.update_line(row, new_rows, self.edit_seq);
+            }
         }
     }
 
@@ -395,38 +449,36 @@ impl Editor {
         self.line_visual_rows(line, width) + self.box_rows_at_line(line, width)
     }
 
-    /// Total visual rows across the whole buffer. The text-only total is
-    /// cached per width; box rows are added fresh (boxes are few and can
-    /// change between frames without touching the buffer).
+    /// Total visual rows across the whole buffer. Uses the O(log N)-maintained
+    /// Fenwick tree total plus any comment boxes.
     pub(super) fn total_visual_rows(&mut self, width: usize) -> usize {
-        let text =
-            if let Some(&(_, total)) = self.wrap_total_cache.iter().find(|&&(w, _)| w == width) {
-                total
-            } else {
-                let total: usize = (0..self.lines.len())
-                    .map(|l| self.line_visual_rows(l, width))
-                    .sum();
-                self.wrap_total_cache.push((width, total));
-                total
-            };
+        self.ensure_wrap_fenwick(width);
+        let text = self.wrap_fenwick.borrow().as_ref().map_or(0, |wf| wf.total);
         text + self.box_rows_between(0, self.lines.len(), width)
     }
 
     /// Visual-row index of the current viewport top `(scroll, scroll_sub)`.
     pub(super) fn top_visual_row(&self, width: usize) -> usize {
-        (0..self.scroll)
-            .map(|l| self.group_visual_rows(l, width))
-            .sum::<usize>()
-            + self.scroll_sub
+        self.ensure_wrap_fenwick(width);
+        let text_before = self
+            .wrap_fenwick
+            .borrow()
+            .as_ref()
+            .map_or(0, |wf| wf.prefix_sum(self.scroll));
+        text_before + self.box_rows_between(0, self.scroll, width) + self.scroll_sub
     }
 
     /// Visual-row index of the segment containing the cursor. A box under
     /// the cursor's own line renders below its segments, so only boxes on
     /// earlier lines shift the cursor.
     pub(super) fn cursor_visual_row(&self, width: usize) -> usize {
-        let before: usize = (0..self.cursor_row)
-            .map(|l| self.group_visual_rows(l, width))
-            .sum();
+        self.ensure_wrap_fenwick(width);
+        let text_before = self
+            .wrap_fenwick
+            .borrow()
+            .as_ref()
+            .map_or(0, |wf| wf.prefix_sum(self.cursor_row));
+        let before = text_before + self.box_rows_between(0, self.cursor_row, width);
         before + self.segment_index_of_col(self.cursor_row, self.cursor_col, width)
     }
 
@@ -444,21 +496,61 @@ impl Editor {
             .unwrap_or(segs.len().saturating_sub(1))
     }
 
+    /// Locate `(line, row_within_group)` for global visual row `target` in
+    /// O(log N) using the Fenwick tree (falling back to box-aware search when
+    /// comment boxes are present). Returns `None` if `target` is past the end.
+    fn locate_visual_row(&self, target: usize, width: usize) -> Option<(usize, usize)> {
+        self.ensure_wrap_fenwick(width);
+        let n = self.lines.len();
+        if n == 0 {
+            return None;
+        }
+        if self.comment_boxes.is_empty() {
+            let wf = self.wrap_fenwick.borrow();
+            let wf = wf.as_ref()?;
+            return wf.find_line(target);
+        }
+        // Binary search over logical line index using O(log N) Fenwick prefix
+        // sums + comment-box rows (comment boxes are sparse, typically < 10).
+        let wf = self.wrap_fenwick.borrow();
+        let wf = wf.as_ref()?;
+        let total = wf.total + self.box_rows_between(0, n, width);
+        if target >= total {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = wf.prefix_sum(mid) + self.box_rows_between(0, mid, width);
+            if start <= target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // If `lo` is hidden (0 rows) and sits at the exact boundary `start == target`,
+        // advance to the first visible line with group rows > 0.
+        let mut line = lo;
+        while line < n {
+            let start = wf.prefix_sum(line) + self.box_rows_between(0, line, width);
+            let group = wf.counts[line] as usize + self.box_rows_at_line(line, width);
+            if group > 0 && start + group > target {
+                return Some((line, target - start));
+            }
+            line += 1;
+        }
+        None
+    }
+
     /// Point the viewport top at a global visual-row index, decomposing it back
     /// into `(scroll, scroll_sub)`. Parks at the last segment when `target`
     /// runs past the end of the buffer.
     pub(super) fn set_top_to_visual_row(&mut self, target: usize, width: usize) {
-        let mut acc = 0;
-        for line in 0..self.lines.len() {
-            let n = self.group_visual_rows(line, width);
-            if acc + n > target {
-                self.scroll = line;
-                // scroll_sub may point into the line's box region (past its
-                // segments); the layout builder starts mid-box then.
-                self.scroll_sub = target - acc;
-                return;
-            }
-            acc += n;
+        if let Some((line, sub)) = self.locate_visual_row(target, width) {
+            self.scroll = line;
+            self.scroll_sub = sub;
+            return;
         }
         self.scroll = self.lines.len().saturating_sub(1);
         self.scroll_sub = self.group_visual_rows(self.scroll, width).saturating_sub(1);
@@ -469,18 +561,10 @@ impl Editor {
     /// target inside a line's comment-box region snaps to that line's last
     /// segment (a box row has no buffer position of its own).
     pub(super) fn logical_pos_at_visual_row(&self, target: usize, width: usize) -> (usize, usize) {
-        let mut acc = 0;
-        for line in 0..self.lines.len() {
-            if self.is_line_hidden(line) {
-                continue;
-            }
+        if let Some((line, sub)) = self.locate_visual_row(target, width) {
             let segs = self.line_segments(line, width);
-            let group = segs.len() + self.box_rows_at_line(line, width);
-            if acc + group > target {
-                let idx = (target - acc).min(segs.len().saturating_sub(1));
-                return (line, segs[idx].0);
-            }
-            acc += group;
+            let idx = sub.min(segs.len().saturating_sub(1));
+            return (line, segs[idx].0);
         }
         (self.lines.len().saturating_sub(1), 0)
     }
@@ -491,16 +575,10 @@ impl Editor {
         if self.comment_boxes.is_empty() {
             return false;
         }
-        let mut acc = 0;
-        for line in 0..self.lines.len() {
-            let segs = self.line_visual_rows(line, width);
-            let group = self.group_visual_rows(line, width);
-            if acc + group > target {
-                return target - acc >= segs;
-            }
-            acc += group;
-        }
-        false
+        let Some((line, sub)) = self.locate_visual_row(target, width) else {
+            return false;
+        };
+        sub >= self.line_visual_rows(line, width)
     }
 
     /// Move the wrap viewport so the given visual row is at the top, clamped to
@@ -674,7 +752,55 @@ pub(super) fn is_wrap_break_after(c: char) -> bool {
 /// over-long token.
 pub(super) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
     if width == 0 {
-        return vec![(0, line.chars().count())];
+        return vec![(
+            0,
+            if line.is_ascii() {
+                line.len()
+            } else {
+                line.chars().count()
+            },
+        )];
+    }
+    // Fast path for printable ASCII without tabs: every byte is 1 char and 1
+    // display cell, skipping UAX #29 grapheme segmentation entirely.
+    if line.is_ascii() && !line.bytes().any(|b| b == b'\t' || b < 0x20 || b == 0x7f) {
+        let bytes = line.as_bytes();
+        if bytes.len() <= width {
+            return vec![(0, bytes.len())];
+        }
+        let mut segs = Vec::with_capacity(bytes.len() / width + 2);
+        let mut start = 0usize;
+        while start < bytes.len() {
+            if bytes.len() - start <= width {
+                segs.push((start, bytes.len()));
+                return segs;
+            }
+            let hard_end = start + width;
+            // Scan backwards from the hard limit for the rightmost break-after
+            // byte (strictly past `start`, matching `end > start + 1`).
+            let mut brk = None;
+            let mut i = hard_end;
+            while i > start + 1 {
+                let b = bytes[i - 1];
+                if b.is_ascii_whitespace()
+                    || matches!(
+                        b,
+                        b')' | b']' | b'}' | b'-' | b'/' | b',' | b'.' | b';' | b':' | b'?' | b'!'
+                    )
+                {
+                    brk = Some(i);
+                    break;
+                }
+                i -= 1;
+            }
+            let end = brk.unwrap_or(hard_end);
+            segs.push((start, end));
+            start = end;
+        }
+        if segs.is_empty() {
+            segs.push((0, 0));
+        }
+        return segs;
     }
     let mut segs = Vec::new();
     let (mut start, mut start_byte) = (0, 0);
@@ -713,5 +839,108 @@ pub(super) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
         (end, end_byte) = brk.unwrap_or((end, end_byte));
         segs.push((start, end));
         (start, start_byte) = (end, end_byte);
+    }
+}
+
+/// Binary Indexed Tree (Fenwick tree) of wrapped visual-row counts per logical
+/// line. Built in linear O(N) time on open/resize, updated in O(log N) on
+/// single-line typing, and queried in O(log N) for prefix sums and binary-
+/// lifting visual-row-to-line lookup.
+#[derive(Debug, Default)]
+pub(super) struct WrapFenwick {
+    pub(super) width: usize,
+    pub(super) edit_seq: u64,
+    pub(super) fold_sig: u64,
+    pub(super) total: usize,
+    pub(super) counts: Vec<u32>,
+    /// 1-indexed Fenwick tree (`bit.len() == counts.len() + 1`).
+    bit: Vec<usize>,
+}
+
+impl WrapFenwick {
+    pub(super) fn rebuild(
+        &mut self,
+        n: usize,
+        width: usize,
+        edit_seq: u64,
+        fold_sig: u64,
+        mut row_count: impl FnMut(usize) -> usize,
+    ) {
+        self.width = width;
+        self.edit_seq = edit_seq;
+        self.fold_sig = fold_sig;
+        self.counts.clear();
+        self.counts.reserve(n);
+        self.bit.clear();
+        self.bit.resize(n + 1, 0);
+        let mut total = 0usize;
+        for i in 0..n {
+            let c = row_count(i);
+            self.counts.push(c as u32);
+            self.bit[i + 1] = c;
+            total += c;
+        }
+        // Linear O(N) Fenwick construction.
+        for i in 1..=n {
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= n {
+                self.bit[parent] += self.bit[i];
+            }
+        }
+        self.total = total;
+    }
+
+    pub(super) fn update_line(&mut self, row: usize, new_count: usize, edit_seq: u64) {
+        self.edit_seq = edit_seq;
+        let old = self.counts[row] as usize;
+        if old == new_count {
+            return;
+        }
+        self.counts[row] = new_count as u32;
+        let delta = new_count as isize - old as isize;
+        self.total = self.total.wrapping_add_signed(delta);
+        let n = self.counts.len();
+        let mut i = row + 1;
+        while i <= n {
+            self.bit[i] = self.bit[i].wrapping_add_signed(delta);
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    /// Total visual rows of logical lines `0..end_exclusive` in O(log N).
+    pub(super) fn prefix_sum(&self, end_exclusive: usize) -> usize {
+        let mut i = end_exclusive.min(self.counts.len());
+        let mut sum = 0usize;
+        while i > 0 {
+            sum += self.bit[i];
+            i &= i - 1;
+        }
+        sum
+    }
+
+    /// Find the first logical line whose cumulative visual-row span strictly
+    /// exceeds `target`, returning `(line, target - prefix_sum(line))` in
+    /// O(log N) via Fenwick binary lifting.
+    pub(super) fn find_line(&self, target: usize) -> Option<(usize, usize)> {
+        if target >= self.total || self.counts.is_empty() {
+            return None;
+        }
+        let n = self.counts.len();
+        let mut idx = 0usize;
+        let mut acc = 0usize;
+        let mut step = 1usize << (usize::BITS - 1 - n.leading_zeros());
+        while step > 0 {
+            let next = idx + step;
+            if next <= n && acc + self.bit[next] <= target {
+                acc += self.bit[next];
+                idx = next;
+            }
+            step >>= 1;
+        }
+        if idx < n {
+            Some((idx, target - acc))
+        } else {
+            None
+        }
     }
 }

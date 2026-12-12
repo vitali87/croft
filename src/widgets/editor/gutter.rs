@@ -810,37 +810,61 @@ impl Editor {
         let Some(head) = self.git_head_lines.as_ref() else {
             return;
         };
-        // `build_diff_rows` pairs consecutive delete+insert into `Replaced`, so
-        // a bare `Removed` run is a real deletion: attach a `Deleted` marker to
-        // the next surviving line (the gutter's deletion boundary, VS Code-style).
-        let head: Vec<&str> = head.iter().collect();
-        let rows = crate::diff::build_diff_rows(&head, &self.lines);
+        let hl = head.len();
+        let ll = self.lines.len();
+        // Fast path: strip identical leading and trailing lines directly
+        // against `PackedLines` without allocating `Vec<&str>` or `Vec<DiffRow>`.
+        let prefix = head
+            .iter()
+            .zip(self.lines.iter())
+            .take_while(|(a, b)| *a == b.as_str())
+            .count();
+        if prefix == hl && prefix == ll {
+            return;
+        }
+        let max_suffix = hl.min(ll) - prefix;
+        let suffix = head
+            .iter()
+            .rev()
+            .zip(self.lines.iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| *a == b.as_str())
+            .count();
+        let h_end = hl - suffix;
+        let l_end = ll - suffix;
+        // Common single-line in-place edit: mark directly with zero diff work.
+        if h_end == prefix + 1 && l_end == prefix + 1 {
+            self.git_marks.insert(prefix, GitMark::Modified);
+            return;
+        }
+        // Only diff the trimmed changed band, shifting `right` indices by `+ prefix`.
+        let head_mid: Vec<&str> = head.lines_in(prefix..h_end).collect();
+        let rows = crate::diff::build_diff_rows(&head_mid, &self.lines[prefix..l_end]);
         let mut pending_delete = false;
         for row in &rows {
             match *row {
                 DiffRow::Added { right } => {
-                    self.git_marks.insert(right, GitMark::Added);
+                    self.git_marks.insert(prefix + right, GitMark::Added);
                     pending_delete = false;
                 }
                 DiffRow::Replaced { right, .. } => {
-                    self.git_marks.insert(right, GitMark::Modified);
+                    self.git_marks.insert(prefix + right, GitMark::Modified);
                     pending_delete = false;
                 }
                 DiffRow::Removed { .. } => pending_delete = true,
                 DiffRow::Equal { right, .. } => {
                     if pending_delete {
-                        self.git_marks.insert(right, GitMark::Deleted);
+                        self.git_marks.insert(prefix + right, GitMark::Deleted);
                         pending_delete = false;
                     }
                 }
             }
         }
-        // A deletion at end of file has no surviving line after it: mark the
-        // last line so a trailing removal still shows.
+        // A deletion at the end of the changed band attaches to the first
+        // surviving line of the common suffix (or the last line at EOF).
         if pending_delete && !self.lines.is_empty() {
-            self.git_marks
-                .entry(self.lines.len() - 1)
-                .or_insert(GitMark::Deleted);
+            let target = if l_end < ll { l_end } else { ll - 1 };
+            self.git_marks.entry(target).or_insert(GitMark::Deleted);
         }
     }
 
@@ -876,37 +900,16 @@ impl Editor {
         // mode the text rows come from a cache that only an edit or a width
         // change invalidates; comment-box rows (few) are added per call.
         let n = self.lines.len();
-        let (starts, boxes): (Vec<usize>, Vec<(usize, usize)>) = match wrap_width {
+        let boxes: Vec<(usize, usize)> = match wrap_width {
             Some(w) => {
-                let fresh = matches!(
-                    &self.ruler_starts_cache,
-                    Some((seq, cw, _)) if *seq == self.edit_seq && *cw == w
-                );
-                if !fresh {
-                    let mut acc = 0;
-                    let text: Vec<usize> = (0..=n)
-                        .map(|l| {
-                            let at = acc;
-                            if l < n {
-                                acc += self.line_visual_rows(l, w);
-                            }
-                            at
-                        })
-                        .collect();
-                    self.ruler_starts_cache = Some((self.edit_seq, w, text));
-                }
+                self.ensure_wrap_fenwick(w);
                 let mut boxes: Vec<(usize, usize)> = (0..self.comment_boxes.len())
                     .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
                     .collect();
                 boxes.sort_unstable();
-                let starts = self
-                    .ruler_starts_cache
-                    .as_ref()
-                    .map(|(_, _, t)| t.clone())
-                    .unwrap_or_default();
-                (starts, boxes)
+                boxes
             }
-            None => ((0..=n).collect(), Vec::new()),
+            None => Vec::new(),
         };
         // Box rows hang under their line, so they push down every later line.
         let box_rows_before = |line: usize| -> usize {
@@ -916,11 +919,19 @@ impl Editor {
                 .map(|(_, h)| h)
                 .sum()
         };
-        let total = (starts[n] + box_rows_before(n)).max(1);
+        let wf_borrow = self.wrap_fenwick.borrow();
+        let start_of = |line: usize| -> usize {
+            match wrap_width {
+                Some(_) => wf_borrow.as_ref().map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            }
+        };
+        let total = (start_of(n) + box_rows_before(n)).max(1);
+        drop(wf_borrow);
         let last = n - 1;
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
-        // `split_for_highlight` the same question with the same options.
+        // the same compiled matcher with the same options.
         let search_hits: Vec<usize> = match self.search_highlight.clone().filter(|n| !n.is_empty())
         {
             Some(needle) => {
@@ -930,19 +941,16 @@ impl Editor {
                     Some((seq, cn, co, _)) if *seq == self.edit_seq && *cn == needle && *co == opts
                 );
                 if !fresh {
-                    let hits = self
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, line)| {
-                            crate::search::split_for_highlight(line, &needle, opts)
-                                .iter()
-                                // A zero-width match (`^`, `\b`, `q*`) paints no
-                                // cell in the text, so it gets no tick either.
-                                .any(|(text, is_match)| *is_match && !text.is_empty())
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
+                    let hits = match crate::find::CompiledFind::new(&needle, opts) {
+                        Some(compiled) => self
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                            .map(|(i, _)| i)
+                            .collect(),
+                        None => Vec::new(),
+                    };
                     self.ruler_search_cache = Some((self.edit_seq, needle, opts, hits));
                 }
                 self.ruler_search_cache
@@ -953,9 +961,14 @@ impl Editor {
             None => Vec::new(),
         };
         self.refresh_git_marks();
+        let wf_borrow = self.wrap_fenwick.borrow();
         let mut put = |line: usize, mark: OverviewMark| {
             let line = line.min(last);
-            let row = ((starts[line] + box_rows_before(line)) * rows / total).min(rows - 1);
+            let start = match wrap_width {
+                Some(_) => wf_borrow.as_ref().map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            };
+            let row = ((start + box_rows_before(line)) * rows / total).min(rows - 1);
             out[row] = Some(out[row].map_or(mark, |cur: OverviewMark| cur.max(mark)));
         };
 

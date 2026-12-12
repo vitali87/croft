@@ -146,16 +146,17 @@ def run_tui(target, extra_args, keys=None):
         finally:
             os.close(m)
 
-scroll = [b"\x1b[6~"] * 10 + [b"j"] * 10
+scroll = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
+interactive = scroll + [b"\x06", b"f", b"n", b" ", b"\x1b", b"\x10", b"m", b"o", b"d", b"\x1b", b"x", b"\x1a"]
 with tempfile.TemporaryDirectory() as fx_dir:
     fx = ct.make_fixtures(fx_dir, ct.Path(repo_root))
     for target, extra, keys in [
         (fx["empty_ws"], ["--zen"], None),
         (fx["empty_ws"], [], None),
-        (fx["large_rs"], ["--zen"], scroll),
+        (fx["large_rs"], ["--zen"], interactive),
         (fx["large_cs"], ["--zen"], scroll),
-        (fx["large_cpp"], ["--zen"], None),
-        (fx["large_md"], ["--zen"], None),
+        (fx["large_cpp"], ["--zen"], scroll),
+        (fx["large_md"], ["--zen"], interactive),
         (fx["sqlite"], ["--zen"], None),
         (fx["csv"], ["--zen"], None),
         (fx["svg"], ["--zen"], None),
@@ -175,11 +176,11 @@ RUSTFLAGS="\
   -Ctarget-cpu=x86-64 \
   -Cstrip=none \
   -Cllvm-args=-pgso=true \
-  -Cllvm-args=-pgso-cutoff-instr-prof=999900 \
-  -Cllvm-args=-hot-callsite-threshold=300 \
-  -Cllvm-args=-locally-hot-callsite-threshold=150 \
-  -Cllvm-args=-inline-threshold=25 \
-  -Cllvm-args=-inlinehint-threshold=75 \
+  -Cllvm-args=-pgso-cutoff-instr-prof=990000 \
+  -Cllvm-args=-hot-callsite-threshold=400 \
+  -Cllvm-args=-locally-hot-callsite-threshold=225 \
+  -Cllvm-args=-inline-threshold=100 \
+  -Cllvm-args=-inlinehint-threshold=175 \
   -Clink-arg=-fuse-ld=lld \
   -Clink-arg=-Wl,--gc-sections \
   -Clink-arg=-Wl,-O2 \

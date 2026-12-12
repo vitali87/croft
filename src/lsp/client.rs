@@ -799,6 +799,30 @@ impl LspClient {
             .context("did_change")
     }
 
+    /// Incremental `textDocument/didChange` carrying only the minimal changed
+    /// UTF-16 `range` and replacement `text` for servers advertising
+    /// `TextDocumentSyncKind::INCREMENTAL`.
+    pub fn did_change_incremental(
+        &mut self,
+        uri: Url,
+        version: i32,
+        range: Range,
+        text: String,
+    ) -> Result<()> {
+        self.server
+            .notify::<lsp_types::lsp_notification!("textDocument/didChange")>(
+                DidChangeTextDocumentParams {
+                    text_document: VersionedTextDocumentIdentifier { uri, version },
+                    content_changes: vec![TextDocumentContentChangeEvent {
+                        range: Some(range),
+                        range_length: None,
+                        text,
+                    }],
+                },
+            )
+            .context("did_change_incremental")
+    }
+
     /// `textDocument/didSave`, carrying `text` only for a server whose
     /// `save` options set `includeText` (#854); the caller decides from the
     /// capability, and skips a server that never asked for saves at all.
@@ -1368,13 +1392,13 @@ impl LspRequests {
             .context("selection_range")
     }
 
-    /// `textDocument/inlayHint` over the whole document (`line_count` caps the
-    /// range end). VS Code requests per viewport and stitches; one whole-file
-    /// request per edit-batch is simpler and matches how croft already pulls
-    /// `semanticTokens/full`.
-    pub async fn inlay_hints(
+    /// `textDocument/inlayHint` scoped to `[start_line..end]`. Pass `start_line = 0`
+    /// for whole-document requests or a viewport window on large files so the
+    /// server only computes type hints around the visible lines.
+    pub async fn inlay_hints_range(
         &mut self,
         uri: Url,
+        start_line: u32,
         end: Position,
     ) -> Result<Option<Vec<lsp_types::InlayHint>>> {
         self.server
@@ -1383,7 +1407,7 @@ impl LspRequests {
                     text_document: TextDocumentIdentifier { uri },
                     range: Range {
                         start: Position {
-                            line: 0,
+                            line: start_line,
                             character: 0,
                         },
                         end,

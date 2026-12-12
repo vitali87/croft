@@ -14,6 +14,14 @@ impl PtyTerminal {
             return None;
         }
         let output_closed = self.reader_thread.as_ref().is_none_or(|h| h.is_finished());
+        if !output_closed && self.reaped_at.is_none() && !cfg!(test) {
+            if let Some(last) = self.last_exit_poll
+                && last.elapsed() < std::time::Duration::from_millis(1000)
+            {
+                return None;
+            }
+            self.last_exit_poll = Some(std::time::Instant::now());
+        }
         let code = self.backend.try_exit(output_closed)?;
         if !output_closed {
             let since = *self.reaped_at.get_or_insert_with(std::time::Instant::now);
@@ -29,6 +37,8 @@ impl PtyTerminal {
                 None => String::from("\r\n\x1b[2m[Process exited]\x1b[22m\r\n"),
             };
             Processor::<StdSyncHandler>::new().advance(&mut *self.term.lock(), footer.as_bytes());
+            self.pty_output_bytes
+                .fetch_add(footer.len() as u64, Ordering::Relaxed);
             self.pty_dirty.store(true, Ordering::Release);
         }
         Some(code)
@@ -50,8 +60,39 @@ impl PtyTerminal {
     pub fn host_socket(&self) -> Option<&std::path::Path> {
         match &self.backend {
             PaneBackend::Hosted { socket, .. } => Some(socket),
-            PaneBackend::Local { .. } => None,
+            PaneBackend::Local { .. } | PaneBackend::Deferred { .. } => None,
         }
+    }
+
+    /// True when this pane is a lightweight placeholder whose shell will be
+    /// spawned on demand when the terminal panel is first shown or written to.
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.backend, PaneBackend::Deferred { .. })
+    }
+
+    /// Spawn the underlying shell if this pane is still in [`PaneBackend::Deferred`].
+    pub fn ensure_started(&mut self) -> Result<()> {
+        let cwd = match &self.backend {
+            PaneBackend::Deferred { cwd } => cwd.clone(),
+            _ => return Ok(()),
+        };
+        let mut started = PtyTerminal::new(&cwd)?;
+        started.focused = self.focused;
+        started.theme = self.theme;
+        started.palette = self.palette;
+        started.show_timestamps = self.show_timestamps;
+        started.reveal_redactions = self.reveal_redactions;
+        if let Ok(t) = self.triggers.lock() {
+            started.set_triggers(t.clone());
+        }
+        if let Ok(w) = self.watch_set.lock() {
+            started.set_watch_set(w.clone());
+        }
+        if (self.cols, self.rows) != (started.cols, started.rows) {
+            started.resize(self.cols, self.rows);
+        }
+        *self = started;
+        Ok(())
     }
 }
 
@@ -65,6 +106,9 @@ pub(super) enum PaneSource {
 
 /// Who holds a pane's PTY.
 pub(super) enum PaneBackend {
+    /// Placeholder pane created when the terminal panel starts hidden (e.g.
+    /// `--zen`); spawns a real shell on demand via [`PtyTerminal::ensure_started`].
+    Deferred { cwd: std::path::PathBuf },
     /// croft: the PTY dies with croft.
     Local {
         master: Box<dyn MasterPty + Send>,
@@ -84,6 +128,7 @@ pub(super) enum PaneBackend {
 impl PaneBackend {
     pub(super) fn pid(&self) -> Option<u32> {
         match self {
+            PaneBackend::Deferred { .. } => None,
             PaneBackend::Local { child, .. } => child.process_id(),
             PaneBackend::Hosted { pid, .. } => *pid,
         }
@@ -94,6 +139,7 @@ impl PaneBackend {
     /// (the same value, read without the master).
     pub(super) fn process_group_leader(&self) -> Option<i32> {
         match self {
+            PaneBackend::Deferred { .. } => None,
             PaneBackend::Local { master, .. } => master.process_group_leader(),
             PaneBackend::Hosted { pid, .. } => pid.and_then(|p| foreground_group_of(p as i32)),
         }
@@ -101,6 +147,7 @@ impl PaneBackend {
 
     pub(super) fn resize(&self, cols: u16, rows: u16) {
         match self {
+            PaneBackend::Deferred { .. } => {}
             PaneBackend::Local { master, .. } => {
                 let _ = master.resize(PtySize {
                     cols,
@@ -124,6 +171,7 @@ impl PaneBackend {
     /// `output_closed`; a host gone without sending one gives `Some(None)`.
     pub(super) fn try_exit(&mut self, output_closed: bool) -> Option<Option<i32>> {
         match self {
+            PaneBackend::Deferred { .. } => None,
             PaneBackend::Local { child, .. } => {
                 let status = child.try_wait().ok()??;
                 Some(Some(status.exit_code() as i32))
@@ -136,6 +184,7 @@ impl PaneBackend {
     /// host too), then drop the connection so the demux thread ends.
     pub(super) fn end(&mut self) {
         match self {
+            PaneBackend::Deferred { .. } => {}
             PaneBackend::Local { child, .. } => {
                 // A shell already reaped is never signalled: its pid may
                 // name another process by now.

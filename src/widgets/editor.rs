@@ -385,10 +385,6 @@ pub struct Editor {
     /// re-running the search (a regex compile included) over the whole buffer
     /// per frame is input lag on a large file.
     ruler_search_cache: Option<(u64, String, crate::search::SearchOpts, Vec<usize>)>,
-    /// Overview ruler: each line's first visual row in wrap mode, text rows
-    /// only, keyed by `(edit_seq, wrap width)`. Comment-box rows are few and
-    /// change without an edit, so they are added at mapping time instead.
-    ruler_starts_cache: Option<(u64, usize, Vec<usize>)>,
     /// The caret's bracket-match highlight, keyed by `(edit_seq,
     /// highlight_generation, caret, protected_current)`: see
     /// `cached_bracket_match_pair`.
@@ -509,6 +505,10 @@ pub struct Editor {
     /// buffer changes (alongside `hscroll_content_cols`). Drives the vertical
     /// scrollbar's extent in wrap mode without an O(total chars) sweep/frame.
     wrap_total_cache: Vec<(usize, usize)>,
+    /// Fenwick tree (Binary Indexed Tree) of per-line wrapped row counts,
+    /// keyed by `(edit_seq, width, fold_sig)` for O(log N) prefix sums,
+    /// binary-lifting row lookups, and single-line typing updates.
+    wrap_fenwick: std::cell::RefCell<Option<WrapFenwick>>,
     /// Horizontal scroll offset in CHARACTERS. Long lines (e.g. minified
     /// JS, base64 blobs in HTML) need to scroll right so search hits and
     /// cursor positions deep in a line are reachable. The render slices
@@ -1189,7 +1189,6 @@ impl Editor {
             mirrored_step: None,
             mirror_caret: None,
             ruler_search_cache: None,
-            ruler_starts_cache: None,
             bracket_pair_cache: None,
             collab_synced_seq: 0,
             collab_doc_gen: 0,
@@ -1218,6 +1217,7 @@ impl Editor {
             scroll: 0,
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
+            wrap_fenwick: std::cell::RefCell::new(None),
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
@@ -1411,17 +1411,38 @@ impl Editor {
         self.sync_bookmarks_to_buffer();
     }
 
+    /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
+    /// modified in place without changing `self.lines.len()`: preserves and
+    /// updates `self.wrap_fenwick` in O(log N) instead of forcing an O(N) wrap
+    /// rebuild on the next render.
+    pub(super) fn mark_single_line_changed(&mut self, row: usize) {
+        self.mark_buffer_changed();
+        self.update_wrap_fenwick_line(row);
+    }
+
     #[cfg(test)]
     pub(crate) fn lines_for_test(&self) -> &[String] {
         &self.lines
     }
 
     fn line_char_len(&self, row: usize) -> usize {
-        self.lines.get(row).map(|s| s.chars().count()).unwrap_or(0)
+        self.lines
+            .get(row)
+            .map(|s| {
+                if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.chars().count()
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn byte_index(&self, row: usize, col: usize) -> usize {
         let line = &self.lines[row];
+        if line.is_ascii() {
+            return col.min(line.len());
+        }
         line.char_indices()
             .nth(col)
             .map(|(i, _)| i)

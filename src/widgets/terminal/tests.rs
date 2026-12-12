@@ -66,6 +66,8 @@ fn feed_pty(t: &PtyTerminal, bytes: &[u8]) {
     let mut p = Processor::<StdSyncHandler>::new();
     let mut term = t.term.lock();
     p.advance(&mut *term, bytes);
+    t.pty_output_bytes
+        .fetch_add(bytes.len().max(1) as u64, Ordering::Relaxed);
 }
 
 fn quiet_pty() -> (tempfile::TempDir, PtyTerminal) {
