@@ -102,10 +102,10 @@ async-lsp = { version = "0.2", default-features = false, features = ["stdio", "t
 lsp-types = { version = "0.95", features = ["proposed"] }
 tower = "0.5"
 tui-input = "0.15"
-plist = "1.9"
+plist = "1.10"
 notify = "8.2"
 notify-debouncer-full = "0.7"
-base64 = "0.22"
+base64 = "0.23"
 # Integrity for the remote extension index (src/mcp/registry_index.rs): `ring`
 # verifies the ed25519 signature over `index.json` against a baked public key,
 # and `sha2` checks each fetched manifest against the sha256 recorded in the
@@ -182,7 +182,7 @@ regex-syntax = "0.8"
 # direct dep adds no new version to the lock.
 url = "2"
 csv = "1.4"
-calamine = "0.38"
+calamine = "0.40"
 # xlsx WRITE path patches worksheet XML directly through `zip` + `quick-xml`
 # (see `src/sheet.rs`); `umya-spreadsheet` stays in `[dev-dependencies]` as
 # the test fixture / OOXML round-trip oracle.
@@ -210,11 +210,11 @@ tar = "0.4"
 # XML pull parsing for the docx/odt read-only preview (#181): walk
 # word/document.xml / content.xml paragraph runs. Already in the tree
 # transitively (calamine, umya-spreadsheet), so no new lock version.
-quick-xml = "0.39"
+quick-xml = "0.41"
 # OLE compound files for the Word 97-2003 `.doc` preview (#1979): a `.doc`
 # keeps its text in the WordDocument and table streams of one. Already in
 # the tree through calamine's `.xls` reader, so no new lock version.
-cfb = "0.14"
+cfb = "0.17"
 # Read-only SQLite browser (#182): tables page through the sheet grid.
 # `bundled` compiles sqlite3 in, so no system dependency on any target;
 # opened with SQLITE_OPEN_READONLY so a live application database is

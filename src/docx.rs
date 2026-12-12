@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 /// bytes a member may yield, which is why it is generous.
 pub const MAX_DOC_BYTES: u64 = 50 * 1024 * 1024;
 
+const CONTENT_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_1;
+const NORMALIZE_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_0;
+
 /// Pre-parse cap on the FILE, checked before `ZipArchive::new` (#506).
 ///
 /// A different limit from [`MAX_DOC_BYTES`], and conflating them is the bug
@@ -238,13 +241,13 @@ fn rel_targets(rels: &str) -> std::collections::HashMap<String, String> {
                     match a.key.local_name().as_ref() {
                         b"Id" => {
                             id = a
-                                .decode_and_unescape_value(dec)
+                                .decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                                 .ok()
                                 .map(|v| v.into_owned())
                         }
                         b"Target" => {
                             target = a
-                                .decode_and_unescape_value(dec)
+                                .decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                                 .ok()
                                 .map(|v| v.into_owned())
                         }
@@ -276,7 +279,12 @@ fn attr_count(
     e.attributes()
         .flatten()
         .find(|a| a.key.local_name().as_ref() == name)
-        .and_then(|a| a.decode_and_unescape_value(dec).ok()?.parse().ok())
+        .and_then(|a| {
+            a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+                .ok()?
+                .parse()
+                .ok()
+        })
         .unwrap_or(1)
         .clamp(1, MAX_REPEAT)
 }
@@ -377,7 +385,8 @@ fn docx_to_md(
                 b"pStyle" => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"val"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
+                            && let Ok(v) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                             && let Some(n) = v.strip_prefix("Heading")
                         {
                             heading = n.parse().unwrap_or(0);
@@ -400,7 +409,8 @@ fn docx_to_md(
                 b"blip" => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"embed"
-                            && let Ok(id) = a.decode_and_unescape_value(dec)
+                            && let Ok(id) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                             && let Some(member) = targets.get(id.as_ref())
                             && let Some(p) = extract_image(z, member, scratch, used_scratch)
                         {
@@ -457,7 +467,7 @@ fn docx_to_md(
                 _ => {}
             },
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
+                if let Ok(text) = t.xml_content(CONTENT_XML_VERSION) {
                     let text = md_escape(&text);
                     let styled = if bold && italic {
                         format!("***{text}***")
@@ -524,7 +534,8 @@ fn odt_to_md(
                     heading = 1;
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"outline-level"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
+                            && let Ok(v) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                         {
                             heading = v.parse().unwrap_or(1);
                         }
@@ -536,7 +547,8 @@ fn odt_to_md(
                 b"image" => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"href"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
+                            && let Ok(v) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                             && let Some(p) = extract_image(z, v.as_ref(), scratch, used_scratch)
                         {
                             para.push_str(&format!("![image]({})", p.display()));
@@ -609,7 +621,7 @@ fn odt_to_md(
                 _ => {}
             },
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
+                if let Ok(text) = t.xml_content(CONTENT_XML_VERSION) {
                     para.push_str(&md_escape(&text));
                 }
             }

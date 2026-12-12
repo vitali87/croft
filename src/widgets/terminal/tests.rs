@@ -2031,10 +2031,12 @@ fn forged_osc7_claims_from_dead_jobs_stay_untrusted() {
 fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     let tmp = tempfile::tempdir().unwrap();
     let go1 = tmp.path().join("go1");
+    let saturate = tmp.path().join("saturate");
     let go2 = tmp.path().join("go2");
     let script = format!(
-        "t=TAR; echo \"${{t}}GET-line\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 60; seq 1 5200; echo \"${{t}}GET-sat\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 6001 6060; sleep 30",
+        "t=TAR; echo \"${{t}}GET-line\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 60; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 5200; echo \"${{t}}GET-sat\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 6001 6060; sleep 30",
         go1.display(),
+        saturate.display(),
         go2.display(),
     );
     let mut term =
@@ -2077,6 +2079,7 @@ fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     );
 
     // Phase 2: saturated scrollback ring rotation.
+    std::fs::File::create(&saturate).unwrap();
     let mut waited = 0u32;
     let line2 = loop {
         let (lines, top) = term.grid_lines();
