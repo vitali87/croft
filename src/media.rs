@@ -5,7 +5,7 @@
 //! markdown through the preview machinery, with an optional poster
 //! frame via ffmpeg when it exists on PATH (the pdftoppm pattern).
 
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
 /// Bytes read from the head (and tail for some formats): headers only.
@@ -33,27 +33,32 @@ pub fn extension_is_media(ext: &str) -> bool {
 
 /// Parse what the head declares. `None` when nothing recognisable.
 pub fn probe(path: &Path) -> Option<MediaInfo> {
+    probe_deferred(path, false).map(|(info, _)| info)
+}
+
+/// Like [`probe`], optionally deferring any extra seek/read beyond `HEAD_BYTES`
+/// (such as an MP3 whose embedded ID3v2 cover art pushes the first MPEG frame
+/// past 512 KiB) so launch-path opens never add blocking disk I/O before
+/// croft's first frame (#1111). Returns `(info, needs_full_probe)`.
+pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, bool)> {
     let len = std::fs::metadata(path).ok()?.len();
     let mut head = vec![0u8; HEAD_BYTES.min(len as usize)];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
     if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        return parse_wav(&head, len);
+        return parse_wav(&head, len).map(|info| (info, false));
     }
     if head.starts_with(b"fLaC") {
-        return parse_flac(&head);
+        return parse_flac(&head).map(|info| (info, false));
     }
-    if head.starts_with(b"ID3")
-        || head.get(0..2) == Some(&[0xff, 0xfb])
-        || head.get(0..2) == Some(&[0xff, 0xf3])
-    {
-        return parse_mp3(&head, len);
+    if head.starts_with(b"ID3") || parse_mpeg_frame_header(&head, 0).is_some() {
+        return parse_mp3(&head, &mut f, len, defer_extra_io);
     }
     if head.get(4..8) == Some(b"ftyp") {
         let brand = head
             .get(8..12)
             .map(|b| String::from_utf8_lossy(b).trim().to_string());
-        return parse_mp4(&head, brand);
+        return parse_mp4(&head, brand).map(|info| (info, false));
     }
     None
 }
@@ -68,6 +73,24 @@ fn le16(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))
 }
 
+fn wav_format_tag_name(tag: u16) -> Option<&'static str> {
+    match tag {
+        1 => Some("PCM"),
+        3 => Some("IEEE float"),
+        6 => Some("A-law"),
+        7 => Some("mu-law"),
+        85 => Some("MP3"),
+        _ => None,
+    }
+}
+
+/// Tail 14 bytes of Microsoft's standard `KSDATAFORMAT_SUBTYPE_*` GUIDs
+/// (`{XXXXXXXX-0000-0010-8000-00AA00389B71}`), whose first two LE bytes carry
+/// the classic WAV format tag (#1111).
+const WAVE_SUBFORMAT_GUID_TAIL: [u8; 14] = [
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+
 fn parse_wav(head: &[u8], file_len: u64) -> Option<MediaInfo> {
     // Walk RIFF chunks for fmt and data.
     let mut i = 12usize;
@@ -81,13 +104,22 @@ fn parse_wav(head: &[u8], file_len: u64) -> Option<MediaInfo> {
         let id = &head[i..i + 4];
         let sz = le32(head, i + 4)? as usize;
         if id == b"fmt " {
-            info.codec = le16(head, i + 8).map(|tag| match tag {
-                1 => String::from("PCM"),
-                3 => String::from("IEEE float"),
-                6 => String::from("A-law"),
-                7 => String::from("mu-law"),
-                85 => String::from("MP3"),
-                other => format!("format tag {other}"),
+            info.codec = le16(head, i + 8).map(|tag| {
+                if tag == 0xfffe
+                    && sz >= 40
+                    && head.get(i + 34..i + 48) == Some(&WAVE_SUBFORMAT_GUID_TAIL)
+                    && let Some(sub_tag) = le16(head, i + 32)
+                {
+                    match wav_format_tag_name(sub_tag) {
+                        Some(name) => format!("{name} (extensible)"),
+                        None => format!("extensible format tag {sub_tag}"),
+                    }
+                } else {
+                    match wav_format_tag_name(tag) {
+                        Some(name) => String::from(name),
+                        None => format!("format tag {tag}"),
+                    }
+                }
             });
             info.channels = le16(head, i + 10);
             info.sample_rate = le32(head, i + 12);
@@ -125,26 +157,171 @@ fn parse_flac(head: &[u8]) -> Option<MediaInfo> {
     })
 }
 
-fn parse_mp3(head: &[u8], file_len: u64) -> Option<MediaInfo> {
+/// Decoded fields of one MPEG Layer III frame header (MPEG-1, MPEG-2, or
+/// MPEG-2.5, #1111).
+#[derive(Clone, Copy, Debug)]
+struct MpegFrameHeader {
+    mpeg1: bool,
+    version_bits: u8,
+    bitrate_kbps: u32,
+    sample_rate: u32,
+    channels: u16,
+    samples_per_frame: u32,
+    frame_len: usize,
+}
+
+fn parse_mpeg_frame_header(buf: &[u8], off: usize) -> Option<MpegFrameHeader> {
+    let b0 = *buf.get(off)?;
+    let b1 = *buf.get(off + 1)?;
+    let b2 = *buf.get(off + 2)?;
+    let b3 = *buf.get(off + 3)?;
+    if b0 != 0xff || (b1 & 0xe0) != 0xe0 {
+        return None;
+    }
+    let version_bits = (b1 >> 3) & 0x03;
+    let layer_bits = (b1 >> 1) & 0x03;
+    // Version 1 is reserved; only Layer III (`0b01`) is MP3.
+    if version_bits == 1 || layer_bits != 1 {
+        return None;
+    }
+    let mpeg1 = version_bits == 3;
+    const MPEG1_BITRATES: [u32; 16] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const MPEG2_BITRATES: [u32; 16] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    const MPEG1_RATES: [u32; 4] = [44100, 48000, 32000, 0];
+    const MPEG2_RATES: [u32; 4] = [22050, 24000, 16000, 0];
+    const MPEG25_RATES: [u32; 4] = [11025, 12000, 8000, 0];
+
+    let bitrate_kbps = if mpeg1 {
+        MPEG1_BITRATES[(b2 >> 4) as usize]
+    } else {
+        MPEG2_BITRATES[(b2 >> 4) as usize]
+    };
+    let rate_idx = ((b2 >> 2) & 0x03) as usize;
+    let sample_rate = match version_bits {
+        3 => MPEG1_RATES[rate_idx],
+        2 => MPEG2_RATES[rate_idx],
+        0 => MPEG25_RATES[rate_idx],
+        _ => 0,
+    };
+    if bitrate_kbps == 0 || sample_rate == 0 {
+        return None;
+    }
+    let padding = ((b2 >> 1) & 0x01) as usize;
+    let channels = if ((b3 >> 6) & 0x03) == 3 { 1 } else { 2 };
+    let samples_per_frame = if mpeg1 { 1152 } else { 576 };
+    let coeff = if mpeg1 { 144usize } else { 72usize };
+    let frame_len = coeff * (bitrate_kbps as usize) * 1000 / (sample_rate as usize) + padding;
+    if frame_len < 4 {
+        return None;
+    }
+    Some(MpegFrameHeader {
+        mpeg1,
+        version_bits,
+        bitrate_kbps,
+        sample_rate,
+        channels,
+        samples_per_frame,
+        frame_len,
+    })
+}
+
+/// Metadata carried by a `Xing`, `Info` (LAME CBR), or `VBRI` header frame.
+struct VbrTag {
+    is_cbr_info: bool,
+    frames: u32,
+    bytes: Option<u32>,
+}
+
+fn parse_vbr_tag(buf: &[u8], off: usize, hdr: MpegFrameHeader) -> Option<VbrTag> {
+    let side_info = match (hdr.mpeg1, hdr.channels) {
+        (true, 1) | (false, 2) => 17usize,
+        (true, _) => 32usize,
+        (false, _) => 9usize,
+    };
+    let xing_off = off + 4 + side_info;
+    if let Some(tag) = buf.get(xing_off..xing_off + 4)
+        && (tag == b"Xing" || tag == b"Info")
+    {
+        let flags = be32(buf, xing_off + 4)?;
+        let mut cursor = xing_off + 8;
+        let frames = if (flags & 0x01) != 0 {
+            let n = be32(buf, cursor)?;
+            cursor += 4;
+            n
+        } else {
+            return None;
+        };
+        let bytes = if (flags & 0x02) != 0 {
+            be32(buf, cursor)
+        } else {
+            None
+        };
+        if frames > 0 {
+            return Some(VbrTag {
+                is_cbr_info: tag == b"Info",
+                frames,
+                bytes,
+            });
+        }
+    }
+    let vbri_off = off + 36;
+    if buf.get(vbri_off..vbri_off + 4) == Some(b"VBRI") {
+        let bytes = be32(buf, vbri_off + 10);
+        let frames = be32(buf, vbri_off + 14)?;
+        if frames > 0 {
+            return Some(VbrTag {
+                is_cbr_info: false,
+                frames,
+                bytes,
+            });
+        }
+    }
+    None
+}
+
+fn synchsafe32(b: &[u8], i: usize) -> Option<u32> {
+    let s = b.get(i..i + 4)?;
+    Some(
+        (((s[0] & 0x7f) as u32) << 21)
+            | (((s[1] & 0x7f) as u32) << 14)
+            | (((s[2] & 0x7f) as u32) << 7)
+            | ((s[3] & 0x7f) as u32),
+    )
+}
+
+fn parse_mp3(
+    head: &[u8],
+    file: &mut std::fs::File,
+    file_len: u64,
+    defer_extra_io: bool,
+) -> Option<(MediaInfo, bool)> {
     let mut info = MediaInfo {
         format: String::from("MP3 (MPEG audio)"),
         codec: Some(String::from("MPEG Layer III")),
         ..Default::default()
     };
-    let mut off = 0usize;
+    let mut id3_end: u64 = 0;
     // The ten-byte ID3 header must be there before its size is read: a
     // truncated file starting `ID3` indexed past its end and crashed croft.
     if head.starts_with(b"ID3") && head.len() >= 10 {
-        let size = (((head[6] & 0x7f) as usize) << 21)
-            | (((head[7] & 0x7f) as usize) << 14)
-            | (((head[8] & 0x7f) as usize) << 7)
-            | ((head[9] & 0x7f) as usize);
+        let major = head[3];
+        let flags = head[5];
+        let size = synchsafe32(head, 6)? as usize;
+        let footer = if (flags & 0x10) != 0 { 10usize } else { 0usize };
         // Text frames: TIT2/TPE1/TALB, ID3v2.3+ layout.
         let mut i = 10usize;
         let end = (10 + size).min(head.len());
         while i + 10 < end {
             let id = &head[i..i + 4];
-            let fsz = be32(head, i + 4)? as usize;
+            let fsz = if major == 4 {
+                synchsafe32(head, i + 4)? as usize
+            } else {
+                be32(head, i + 4)? as usize
+            };
             if fsz == 0 || i + 10 + fsz > end {
                 break;
             }
@@ -181,29 +358,103 @@ fn parse_mp3(head: &[u8], file_len: u64) -> Option<MediaInfo> {
             }
             i += 10 + fsz;
         }
-        off = 10 + size;
+        id3_end = (10 + size + footer) as u64;
     }
-    // First MPEG frame header after the tag.
-    const BITRATES: [u32; 16] = [
-        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    const RATES: [u32; 4] = [44100, 48000, 32000, 0];
-    while off + 4 <= head.len() {
-        if head[off] == 0xff && (head[off + 1] & 0xe0) == 0xe0 {
-            let bitrate = BITRATES[(head[off + 2] >> 4) as usize];
-            let rate = RATES[((head[off + 2] >> 2) & 0x03) as usize];
-            if bitrate > 0 && rate > 0 {
-                info.bitrate_kbps = Some(bitrate);
-                info.sample_rate = Some(rate);
-                info.duration_s = Some(
-                    (file_len.saturating_sub(off as u64)) as f64 * 8.0 / (bitrate as f64 * 1000.0),
-                );
+
+    // When embedded cover art pushes the first MPEG frame past `HEAD_BYTES`
+    // (512 KB), seek past the ID3v2 tag to read a bounded frame-scan window
+    // instead of giving up (#1111). Before the first frame, defer that extra
+    // seek/read to a background job so launch never blocks on extra disk I/O.
+    const AUDIO_WINDOW: usize = 64 * 1024;
+    let mut sought_buf = Vec::new();
+    let mut deferred = false;
+    let (scan_buf, scan_base): (&[u8], u64) = if (id3_end as usize) < head.len() {
+        (&head[id3_end as usize..], id3_end)
+    } else if id3_end < file_len {
+        if defer_extra_io {
+            deferred = true;
+            (&[], id3_end)
+        } else {
+            let want = AUDIO_WINDOW.min((file_len - id3_end) as usize);
+            sought_buf.resize(want, 0);
+            if file.seek(SeekFrom::Start(id3_end)).is_ok()
+                && file.read_exact(&mut sought_buf).is_ok()
+            {
+                (&sought_buf, id3_end)
+            } else {
+                (&[], id3_end)
             }
-            break;
+        }
+    } else {
+        (&[], id3_end)
+    };
+
+    // Locate the first MPEG Layer III frame header, preferring one whose
+    // computed length lands on a matching second header (or carries a
+    // Xing/Info/VBRI tag) to reject false syncs inside padding.
+    let mut first_candidate: Option<(usize, MpegFrameHeader)> = None;
+    let mut chosen: Option<(usize, MpegFrameHeader)> = None;
+    let mut off = 0usize;
+    while off + 4 <= scan_buf.len() {
+        if let Some(hdr) = parse_mpeg_frame_header(scan_buf, off) {
+            if first_candidate.is_none() {
+                first_candidate = Some((off, hdr));
+            }
+            let has_vbr = parse_vbr_tag(scan_buf, off, hdr).is_some();
+            let next_matches = off + hdr.frame_len + 4 <= scan_buf.len()
+                && parse_mpeg_frame_header(scan_buf, off + hdr.frame_len).is_some_and(|next| {
+                    next.version_bits == hdr.version_bits && next.sample_rate == hdr.sample_rate
+                });
+            if has_vbr || next_matches {
+                chosen = Some((off, hdr));
+                break;
+            }
         }
         off += 1;
     }
-    Some(info)
+
+    if let Some((frame_off, hdr)) = chosen.or(first_candidate) {
+        let audio_start = scan_base + frame_off as u64;
+        info.sample_rate = Some(hdr.sample_rate);
+        info.channels = Some(hdr.channels);
+        if let Some(vbr) = parse_vbr_tag(scan_buf, frame_off, hdr) {
+            let duration_s =
+                (vbr.frames as f64) * (hdr.samples_per_frame as f64) / (hdr.sample_rate as f64);
+            info.duration_s = Some(duration_s);
+            // For LAME CBR `Info` frames, the metadata frame itself is often
+            // encoded at a smaller bitrate than the audio (e.g. 56 vs 64 kbps);
+            // take the audio bitrate from the next frame when available, else
+            // compute average bitrate from byte count and duration (#1111).
+            let next_cbr = if vbr.is_cbr_info {
+                parse_mpeg_frame_header(scan_buf, frame_off + hdr.frame_len)
+                    .filter(|n| {
+                        n.version_bits == hdr.version_bits && n.sample_rate == hdr.sample_rate
+                    })
+                    .map(|n| n.bitrate_kbps)
+            } else {
+                None
+            };
+            let avg_kbps = if duration_s > 0.0 {
+                let total_bytes = vbr
+                    .bytes
+                    .filter(|&b| b > 0)
+                    .map(u64::from)
+                    .unwrap_or_else(|| file_len.saturating_sub(audio_start));
+                let kbps = ((total_bytes as f64) * 8.0 / (duration_s * 1000.0)).round() as u32;
+                (kbps > 0).then_some(kbps)
+            } else {
+                None
+            };
+            info.bitrate_kbps = next_cbr.or(avg_kbps).or(Some(hdr.bitrate_kbps));
+        } else {
+            info.bitrate_kbps = Some(hdr.bitrate_kbps);
+            info.duration_s = Some(
+                (file_len.saturating_sub(audio_start)) as f64 * 8.0
+                    / (hdr.bitrate_kbps as f64 * 1000.0),
+            );
+        }
+    }
+    Some((info, deferred))
 }
 
 fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
@@ -365,8 +616,12 @@ pub fn to_markdown(path: &Path, info: &MediaInfo, scratch: &Path) -> String {
 /// How long ffmpeg may take to pull a video's poster frame.
 const POSTER_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Maximum encoded PNG bytes accepted from ffmpeg on stdout for a poster frame.
+const MAX_POSTER_BYTES: usize = 32 * 1024 * 1024;
+
 fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
+    crate::paths::ensure_private_dir(scratch).ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     let meta = std::fs::metadata(path).ok()?;
@@ -379,22 +634,35 @@ fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
         d.as_nanos().hash(&mut h);
     }
     let out = scratch.join(format!("poster-{:016x}.png", h.finish()));
-    if out.is_file() {
-        return Some(out);
+    // Never follow symlinks when checking the cache: a planted poster symlink
+    // would otherwise redirect reads to an arbitrary victim file.
+    match std::fs::symlink_metadata(&out) {
+        Ok(m) if m.file_type().is_symlink() => return None,
+        Ok(m) if m.is_file() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: geteuid has no preconditions and cannot fail.
+                if m.uid() != unsafe { libc::geteuid() } {
+                    return None;
+                }
+            }
+            return Some(out);
+        }
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
     }
-    std::fs::create_dir_all(scratch).ok()?;
-    let tmp = scratch.join(format!(
-        "tmp-{}-{:016x}.png",
-        std::process::id(),
-        h.finish()
-    ));
     // Bounded (#202 review): a wedged ffmpeg is killed at the limit, so it
     // cannot stall the open. First open of a given video only - the poster
-    // is hash-cached thereafter. Its output goes nowhere, never the
-    // inherited tty: this runs mid-session, and anything a child writes
-    // there paints raw bytes over the TUI frame.
-    let ok = crate::proc::Bounded {
-        stdout: crate::proc::Keep::Nothing,
+    // is hash-cached thereafter. ffmpeg writes PNG bytes to stdout rather than
+    // opening a path on disk (`-y <path>` follows symlinks), and croft writes
+    // the file itself with O_CREAT|O_EXCL (mode 0600) inside the verified
+    // 0700 scratch directory.
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::All {
+            cap: MAX_POSTER_BYTES,
+        },
         stderr: crate::proc::Keep::Nothing,
         apart: crate::proc::Apart::No,
         limit: POSTER_LIMIT,
@@ -402,19 +670,28 @@ fn poster_frame(path: &Path, scratch: &Path) -> Option<std::path::PathBuf> {
     }
     .run(
         std::process::Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "quiet", "-ss", "1", "-i"])
+            .args(["-loglevel", "quiet", "-ss", "1", "-i"])
             .arg(path)
-            .args(["-frames:v", "1"])
-            .arg(&tmp),
+            .args([
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "pipe:1",
+            ]),
     )
-    .is_ok_and(|ran| ran.status.success());
-    // Rename-on-success (#202 review): a killed or failed ffmpeg can
-    // leave a partial file, which must never be served from the cache.
-    if ok && tmp.is_file() && std::fs::rename(&tmp, &out).is_ok() {
-        return Some(out);
+    .ok()?;
+    if !ran.status.success() {
+        return None;
     }
-    let _ = std::fs::remove_file(&tmp);
-    None
+    let png = ran.stdout.into_bytes();
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    crate::paths::write_private_no_follow(scratch, &out, &png).ok()?;
+    Some(out)
 }
 
 #[cfg(test)]
@@ -579,5 +856,201 @@ mod tests {
         let p = tmp.path().join("x.mp3");
         std::fs::write(&p, b"nothing here").unwrap();
         assert!(probe(&p).is_none());
+    }
+
+    /// #1111: VBR MP3 with a Xing header uses frame count for duration and
+    /// average bitrate instead of dividing file size by the Xing frame bitrate.
+    #[test]
+    fn mp3_vbr_xing_and_lame_cbr_info_frames_compute_accurate_duration_and_bitrate() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1) VBR MPEG-1 stereo (44100 Hz, 1152 samples/frame): 1150 frames ≈ 30.04 s,
+        //    total audio bytes = 375_500 (~100 kbps), Xing header frame at 64 kbps.
+        let p_vbr = tmp.path().join("vbr.mp3");
+        let mut vbr = vec![0u8; 209]; // 64 kbps @ 44100 Hz frame = 208 B
+        vbr[0..4].copy_from_slice(&[0xff, 0xfb, 0x50, 0x00]); // MPEG-1 L3, idx 5 (64k), 44100, stereo
+        // Side info for MPEG-1 stereo = 32 -> Xing at +36
+        vbr[36..40].copy_from_slice(b"Xing");
+        vbr[40..44].copy_from_slice(&0x0000_0003u32.to_be_bytes()); // frames + bytes flags
+        vbr[44..48].copy_from_slice(&1150u32.to_be_bytes());
+        vbr[48..52].copy_from_slice(&375_500u32.to_be_bytes());
+        std::fs::write(&p_vbr, &vbr).unwrap();
+        let info = probe(&p_vbr).unwrap();
+        assert_eq!(info.sample_rate, Some(44100));
+        assert_eq!(info.channels, Some(2));
+        let want_dur = 1150.0 * 1152.0 / 44100.0;
+        assert!(
+            (info.duration_s.unwrap() - want_dur).abs() < 0.01,
+            "got {:?}",
+            info.duration_s
+        );
+        assert_eq!(info.bitrate_kbps, Some(100));
+
+        // 2) LAME CBR mono 64 kbps (125 s): first frame is 56 kbps `Info` at +21,
+        //    second frame at +182 is 64 kbps audio.
+        let p_cbr = tmp.path().join("cbr_lame.mp3");
+        let frames_125s = (125.0_f64 * 44100.0 / 1152.0).round() as u32; // 4785 frames
+        let frame0_len = 144 * 56_000 / 44100; // 182 B
+        let mut cbr = vec![0u8; frame0_len + 208];
+        // MPEG-1 L3, idx 4 (56 kbps), 44100 Hz, mono (0xC0)
+        cbr[0..4].copy_from_slice(&[0xff, 0xfb, 0x40, 0xc0]);
+        cbr[21..25].copy_from_slice(b"Info");
+        cbr[25..29].copy_from_slice(&0x0000_0001u32.to_be_bytes()); // frames flag
+        cbr[29..33].copy_from_slice(&frames_125s.to_be_bytes());
+        // Second frame at +182: MPEG-1 L3, idx 5 (64 kbps), 44100 Hz, mono
+        cbr[frame0_len..frame0_len + 4].copy_from_slice(&[0xff, 0xfb, 0x50, 0xc0]);
+        std::fs::write(&p_cbr, &cbr).unwrap();
+        let cbr_info = probe(&p_cbr).unwrap();
+        assert_eq!(cbr_info.sample_rate, Some(44100));
+        assert_eq!(cbr_info.channels, Some(1));
+        assert_eq!(cbr_info.bitrate_kbps, Some(64));
+        assert!(
+            (cbr_info.duration_s.unwrap() - 125.0).abs() < 0.1,
+            "got {:?}",
+            cbr_info.duration_s
+        );
+    }
+
+    /// #1111: MPEG-2 Layer III (22050 Hz, 32 kbps, mono) uses MPEG-2 tables
+    /// instead of MPEG-1 tables (which misread it as 44100 Hz / 96 kbps).
+    #[test]
+    fn mp3_mpeg2_22khz_uses_mpeg2_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("voice_22k.mp3");
+        // MPEG-2 (`version=2`, `layer=1`, no CRC -> 0xf3), bitrate idx 4 (32 kbps in MPEG-2),
+        // sample rate idx 0 (22050 Hz in MPEG-2), mono (0xc0).
+        let mut b = vec![0u8; 40_000]; // 10 s at 32 kbps = 40,000 B
+        b[0..4].copy_from_slice(&[0xff, 0xf3, 0x40, 0xc0]);
+        std::fs::write(&p, &b).unwrap();
+        let info = probe(&p).unwrap();
+        assert_eq!(info.sample_rate, Some(22050));
+        assert_eq!(info.bitrate_kbps, Some(32));
+        assert_eq!(info.channels, Some(1));
+        assert!(
+            (info.duration_s.unwrap() - 10.0).abs() < 0.1,
+            "got {:?}",
+            info.duration_s
+        );
+    }
+
+    /// #1111: MP3 with embedded cover art larger than `HEAD_BYTES` (512 KB)
+    /// seeks past the ID3v2 tag to read the first audio frame.
+    #[test]
+    fn mp3_with_large_id3v2_cover_art_still_probes_audio_frame() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("cover_art.mp3");
+        let tag_size: usize = 600 * 1024; // > 512 KB HEAD_BYTES
+        let mut b = Vec::with_capacity(10 + tag_size + 32_000);
+        b.extend_from_slice(b"ID3\x03\x00\x00");
+        b.extend_from_slice(&[
+            ((tag_size >> 21) & 0x7f) as u8,
+            ((tag_size >> 14) & 0x7f) as u8,
+            ((tag_size >> 7) & 0x7f) as u8,
+            (tag_size & 0x7f) as u8,
+        ]);
+        b.resize(10 + tag_size, 0);
+        // 128 kbps, 44100 Hz, stereo frame followed by 32,000 B (~2 s)
+        b.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+        b.resize(10 + tag_size + 32_000, 0);
+        std::fs::write(&p, &b).unwrap();
+        let (partial, deferred) = probe_deferred(&p, true).unwrap();
+        assert!(
+            deferred,
+            "large ID3v2 tag must defer extra seek/read when defer_extra_io is true"
+        );
+        assert!(
+            partial.sample_rate.is_none() && partial.duration_s.is_none(),
+            "deferred probe returns the partial card without blocking on extra disk I/O"
+        );
+        let (info, deferred) = probe_deferred(&p, false).unwrap();
+        assert!(!deferred);
+        assert_eq!(info.sample_rate, Some(44100));
+        assert_eq!(info.bitrate_kbps, Some(128));
+        assert!(
+            (info.duration_s.unwrap() - 2.0).abs() < 0.1,
+            "got {:?}",
+            info.duration_s
+        );
+    }
+
+    /// #1111: 24-bit WAV with `WAVE_FORMAT_EXTENSIBLE` (`0xFFFE`) resolves its
+    /// SubFormat GUID instead of reporting `format tag 65534`.
+    #[test]
+    fn wav_extensible_resolves_subformat_guid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("tone24.wav");
+        let sample_rate = 48_000u32;
+        let byte_rate = sample_rate * 3; // 24-bit mono
+        let data_len = byte_rate * 2; // 2 seconds
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(4 + 8 + 40 + 8 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVE");
+        b.extend_from_slice(b"fmt ");
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&0xfffeu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&sample_rate.to_le_bytes());
+        b.extend_from_slice(&byte_rate.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes()); // block align
+        b.extend_from_slice(&24u16.to_le_bytes()); // bits per sample
+        b.extend_from_slice(&22u16.to_le_bytes()); // cbSize
+        b.extend_from_slice(&24u16.to_le_bytes()); // valid bits
+        b.extend_from_slice(&4u32.to_le_bytes()); // channel mask
+        // SubFormat GUID: PCM (0x0001) + KSDATAFORMAT_SUBTYPE tail
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&WAVE_SUBFORMAT_GUID_TAIL);
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        std::fs::write(&p, &b).unwrap();
+        let info = probe(&p).unwrap();
+        assert_eq!(info.codec.as_deref(), Some("PCM (extensible)"));
+        assert_eq!(info.sample_rate, Some(48_000));
+        assert_eq!(info.channels, Some(1));
+        assert!((info.duration_s.unwrap() - 2.0).abs() < 0.01);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poster_frame_refuses_symlinked_scratch_and_planted_poster_symlink() {
+        use std::hash::{Hash as _, Hasher as _};
+        let tmp = tempfile::tempdir().unwrap();
+        let clip = tmp.path().join("clip.mp4");
+        std::fs::write(&clip, b"not-a-video").unwrap();
+        let victim = tmp.path().join("notes.md");
+        std::fs::write(&victim, "# victim notes\n").unwrap();
+
+        let meta = std::fs::metadata(&clip).unwrap();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        clip.hash(&mut h);
+        meta.len().hash(&mut h);
+        if let Ok(m) = meta.modified()
+            && let Ok(d) = m.duration_since(std::time::UNIX_EPOCH)
+        {
+            d.as_nanos().hash(&mut h);
+        }
+        let key = h.finish();
+
+        // Case 1: planted poster symlink must never be accepted as a cache hit.
+        let scratch = tmp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let poster_link = scratch.join(format!("poster-{key:016x}.png"));
+        std::os::unix::fs::symlink(&victim, &poster_link).unwrap();
+        assert!(
+            poster_frame(&clip, &scratch).is_none(),
+            "planted poster symlink must not redirect reads"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "# victim notes\n"
+        );
+
+        // Case 2: symlinked scratch dir must be refused.
+        let real_dir = tmp.path().join("real-dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_scratch = tmp.path().join("sym-scratch");
+        std::os::unix::fs::symlink(&real_dir, &sym_scratch).unwrap();
+        assert!(poster_frame(&clip, &sym_scratch).is_none());
     }
 }

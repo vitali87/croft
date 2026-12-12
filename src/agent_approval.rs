@@ -651,53 +651,6 @@ fn severity_rank(s: crate::lsp::manager::DiagnosticSeverity) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_edited_proposal_becomes_input_the_tool_already_takes() {
-        // #347: whatever the tool, running it with the new input yields
-        // exactly the edited text: checked by replaying it through
-        // `proposal_for`, the same apply the agent's tool does.
-        let before = "fn a() {}\nfn b() {}\n";
-        let edited = "fn a() {}\nfn c() {}\n";
-        let read = |_: &Path| Ok(before.to_string());
-        for (tool, input) in [
-            (
-                "Write",
-                serde_json::json!({"file_path": "x.rs", "content": "zzz"}),
-            ),
-            (
-                "Edit",
-                serde_json::json!({"file_path": "x.rs", "old_string": "b", "new_string": "q"}),
-            ),
-            (
-                "MultiEdit",
-                serde_json::json!({"file_path": "x.rs", "edits": [{"old_string": "a", "new_string": "q"}]}),
-            ),
-        ] {
-            let out = edited_input(tool, &input, Some(before), edited).unwrap();
-            let replay = proposal_for(tool, &out, Path::new("/w"), &read).unwrap();
-            assert_eq!(replay.after, edited, "{tool}: {out}");
-            assert_eq!(out["file_path"], "x.rs");
-        }
-        let err = edited_input(
-            "Edit",
-            &serde_json::json!({"file_path": "x.rs"}),
-            Some(""),
-            edited,
-        )
-        .unwrap_err();
-        assert!(err.contains("empty file"), "{err}");
-        // A Write of a new file is fine: it carries the whole text.
-        assert!(
-            edited_input(
-                "Write",
-                &serde_json::json!({"file_path": "n.rs", "content": ""}),
-                None,
-                "x"
-            )
-            .is_ok()
-        );
-    }
     use serde_json::json;
 
     fn disk(text: &'static str) -> impl Fn(&Path) -> std::io::Result<String> {
@@ -708,226 +661,205 @@ mod tests {
         Err(std::io::ErrorKind::NotFound.into())
     }
 
+    fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    /// #347: editing a proposal before approving produces tool input that
+    /// replays to the edited text for Write, Edit, and MultiEdit, while
+    /// refusing Edit of an empty file.
     #[test]
-    fn an_edit_replaces_its_one_match() {
-        let input =
+    fn an_edited_proposal_becomes_input_the_tool_already_takes() {
+        let before = "fn a() {}\nfn b() {}\n";
+        let edited = "fn a() {}\nfn c() {}\n";
+        let read = |_: &Path| Ok(before.to_string());
+        for (tool, input) in [
+            ("Write", json!({"file_path": "x.rs", "content": "zzz"})),
+            (
+                "Edit",
+                json!({"file_path": "x.rs", "old_string": "b", "new_string": "q"}),
+            ),
+            (
+                "MultiEdit",
+                json!({"file_path": "x.rs", "edits": [{"old_string": "a", "new_string": "q"}]}),
+            ),
+        ] {
+            let out = edited_input(tool, &input, Some(before), edited).unwrap();
+            let replay = proposal_for(tool, &out, Path::new("/w"), &read).unwrap();
+            assert_eq!(replay.after, edited, "{tool}: {out}");
+            assert_eq!(out["file_path"], "x.rs");
+        }
+        let err =
+            edited_input("Edit", &json!({"file_path": "x.rs"}), Some(""), edited).unwrap_err();
+        assert!(err.contains("empty file"), "{err}");
+        // A Write of a new file is fine: it carries the whole text.
+        assert!(
+            edited_input(
+                "Write",
+                &json!({"file_path": "n.rs", "content": ""}),
+                None,
+                "x",
+            )
+            .is_ok()
+        );
+    }
+
+    /// `proposal_for` applies Edit (single/replace_all), Write (create/replace
+    /// with relative path resolution), and sequential MultiEdit, and refuses
+    /// ambiguous, missing-match, missing-file, missing-path, or unknown tools.
+    #[test]
+    fn proposal_for_applies_edits_writes_and_rejects_invalid_inputs() {
+        let cwd = Path::new("/w");
+
+        // Edit: single match succeeds with full path, before, and after.
+        let edit_one =
             json!({"file_path": "/w/a.rs", "old_string": "let x = 1;", "new_string": "let x = 2;"});
         let p = proposal_for(
             "Edit",
-            &input,
-            Path::new("/w"),
+            &edit_one,
+            cwd,
             &disk("fn f() {\n    let x = 1;\n}\n"),
         )
         .unwrap();
         assert_eq!(p.path, PathBuf::from("/w/a.rs"));
         assert_eq!(p.before.as_deref(), Some("fn f() {\n    let x = 1;\n}\n"));
         assert_eq!(p.after, "fn f() {\n    let x = 2;\n}\n");
-    }
 
-    #[test]
-    fn an_ambiguous_or_missing_match_is_refused_unless_replace_all() {
-        let text = disk("a b a\n");
-        let one = json!({"file_path": "/w/a", "old_string": "a", "new_string": "c"});
-        assert!(proposal_for("Edit", &one, Path::new("/w"), &text).is_err());
+        // Edit: ambiguous or absent matches fail unless replace_all is set.
+        let dup = disk("a b a\n");
+        let ambig = json!({"file_path": "/w/a", "old_string": "a", "new_string": "c"});
+        assert!(proposal_for("Edit", &ambig, cwd, &dup).is_err());
         let all =
             json!({"file_path": "/w/a", "old_string": "a", "new_string": "c", "replace_all": true});
         assert_eq!(
-            proposal_for("Edit", &all, Path::new("/w"), &text)
-                .unwrap()
-                .after,
+            proposal_for("Edit", &all, cwd, &dup).unwrap().after,
             "c b c\n"
         );
         let absent = json!({"file_path": "/w/a", "old_string": "z", "new_string": "c"});
-        assert!(proposal_for("Edit", &absent, Path::new("/w"), &text).is_err());
-    }
+        assert!(proposal_for("Edit", &absent, cwd, &dup).is_err());
 
-    #[test]
-    fn a_write_creates_or_replaces_and_a_relative_path_is_under_cwd() {
-        let input = json!({"file_path": "new.txt", "content": "hi\n"});
-        let p = proposal_for("Write", &input, Path::new("/w"), &missing).unwrap();
-        assert_eq!(p.path, PathBuf::from("/w/new.txt"));
-        assert_eq!(p.before, None);
-        assert_eq!(p.after, "hi\n");
-        let p = proposal_for("Write", &input, Path::new("/w"), &disk("old\n")).unwrap();
-        assert_eq!(p.before.as_deref(), Some("old\n"));
-    }
+        // Write: relative path resolves under cwd; creates or overwrites.
+        let write = json!({"file_path": "new.txt", "content": "hi\n"});
+        let created = proposal_for("Write", &write, cwd, &missing).unwrap();
+        assert_eq!(created.path, PathBuf::from("/w/new.txt"));
+        assert_eq!(created.before, None);
+        assert_eq!(created.after, "hi\n");
+        let replaced = proposal_for("Write", &write, cwd, &disk("old\n")).unwrap();
+        assert_eq!(replaced.before.as_deref(), Some("old\n"));
 
-    #[test]
-    fn a_multi_edit_applies_its_edits_in_order() {
-        let input = json!({"file_path": "/w/a", "edits": [
+        // MultiEdit: applies edits sequentially and fails if any edit misses.
+        let multi = json!({"file_path": "/w/a", "edits": [
             {"old_string": "one", "new_string": "two"},
             {"old_string": "two two", "new_string": "three"},
         ]});
-        let p = proposal_for("MultiEdit", &input, Path::new("/w"), &disk("one two\n")).unwrap();
-        assert_eq!(p.after, "three\n");
-        let bad =
+        assert_eq!(
+            proposal_for("MultiEdit", &multi, cwd, &disk("one two\n"))
+                .unwrap()
+                .after,
+            "three\n"
+        );
+        let bad_multi =
             json!({"file_path": "/w/a", "edits": [{"old_string": "nope", "new_string": "x"}]});
-        assert!(proposal_for("MultiEdit", &bad, Path::new("/w"), &disk("one two\n")).is_err());
-    }
+        assert!(proposal_for("MultiEdit", &bad_multi, cwd, &disk("one two\n")).is_err());
 
-    #[test]
-    fn an_edit_of_a_missing_file_or_an_unknown_tool_is_refused() {
-        let input = json!({"file_path": "/w/a", "old_string": "a", "new_string": "b"});
-        assert!(proposal_for("Edit", &input, Path::new("/w"), &missing).is_err());
-        assert!(
-            proposal_for("Bash", &json!({"command": "ls"}), Path::new("/w"), &missing).is_err()
-        );
-        assert!(
-            proposal_for(
+        // Refusals: Edit of missing file, unknown tool, missing file_path.
+        for (label, tool, input) in [
+            (
+                "missing file",
                 "Edit",
-                &json!({"old_string": "a"}),
-                Path::new("/w"),
-                &missing
-            )
-            .is_err()
-        );
+                json!({"file_path": "/w/a", "old_string": "a", "new_string": "b"}),
+            ),
+            ("unknown tool", "Bash", json!({"command": "ls"})),
+            ("missing file_path", "Edit", json!({"old_string": "a"})),
+        ] {
+            assert!(
+                proposal_for(tool, &input, cwd, &missing).is_err(),
+                "{label} must be refused"
+            );
+        }
     }
 
-    fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
-    }
-
+    /// Popup keys stay inert during ARM_DELAY, then drive allow, plain/typed
+    /// deny, reason cancellation, and bounded diff scrolling.
     #[test]
-    fn keys_before_the_popup_is_armed_do_nothing() {
+    fn approval_ui_arming_decisions_reason_editing_and_scroll() {
         use crossterm::event::KeyCode;
+
         let t0 = Instant::now();
         let mut ui = ApprovalUi::new(t0);
         assert_eq!(
             ui.key(key(KeyCode::Enter), t0 + Duration::from_millis(50), 10),
-            None
+            None,
+            "ignored before armed"
         );
         assert_eq!(
             ui.key(key(KeyCode::Enter), t0 + ARM_DELAY, 10),
             Some(Decision::Allow)
         );
-    }
 
-    #[test]
-    fn deny_sends_the_typed_reason_or_the_default() {
-        use crossterm::event::KeyCode;
-        let t = Instant::now() + ARM_DELAY * 2;
-        let mut ui = ApprovalUi::new(Instant::now());
+        let armed = t0 + ARM_DELAY * 2;
+        let mut ui = ApprovalUi::new(t0);
         assert_eq!(
-            ui.key(key(KeyCode::Esc), t, 10),
+            ui.key(key(KeyCode::Esc), armed, 10),
             Some(Decision::Deny {
                 reason: DEFAULT_DENY.into()
             })
         );
-        let mut ui = ApprovalUi::new(Instant::now());
-        assert_eq!(ui.key(key(KeyCode::Char('r')), t, 10), None);
+
+        // Typing a deny reason: Backspace edits, Enter sends reason instead of approving.
+        let mut ui = ApprovalUi::new(t0);
+        assert_eq!(ui.key(key(KeyCode::Char('r')), armed, 10), None);
         for c in "use a helperx".chars() {
-            ui.key(key(KeyCode::Char(c)), t, 10);
+            ui.key(key(KeyCode::Char(c)), armed, 10);
         }
-        ui.key(key(KeyCode::Backspace), t, 10);
-        // Enter while typing sends the reason; it does not approve.
+        ui.key(key(KeyCode::Backspace), armed, 10);
         assert_eq!(
-            ui.key(key(KeyCode::Enter), t, 10),
+            ui.key(key(KeyCode::Enter), armed, 10),
             Some(Decision::Deny {
                 reason: "use a helper".into()
             })
         );
-        // Esc while typing backs out to the diff instead of denying.
-        let mut ui = ApprovalUi::new(Instant::now());
-        ui.key(key(KeyCode::Char('r')), t, 10);
-        assert_eq!(ui.key(key(KeyCode::Esc), t, 10), None);
-        assert!(ui.reason.is_none());
-    }
 
-    #[test]
-    fn scrolling_stays_within_the_diff() {
-        use crossterm::event::KeyCode;
-        let t = Instant::now() + ARM_DELAY * 2;
-        let mut ui = ApprovalUi::new(Instant::now());
-        ui.key(key(KeyCode::PageDown), t, 4);
+        // Esc while typing backs out to the diff instead of denying.
+        let mut ui = ApprovalUi::new(t0);
+        ui.key(key(KeyCode::Char('r')), armed, 10);
+        assert_eq!(ui.key(key(KeyCode::Esc), armed, 10), None);
+        assert!(ui.reason.is_none());
+
+        // Diff scrolling clamps within the diff rows.
+        ui.key(key(KeyCode::PageDown), armed, 4);
         assert_eq!(ui.scroll, 3);
-        ui.key(key(KeyCode::Up), t, 4);
+        ui.key(key(KeyCode::Up), armed, 4);
         assert_eq!(ui.scroll, 2);
-        ui.key(key(KeyCode::Home), t, 4);
+        ui.key(key(KeyCode::Home), armed, 4);
         assert_eq!(ui.scroll, 0);
     }
 
+    /// #347: each diff row knows its line in the PROPOSED file, which is
+    /// what a server's diagnostic about the proposal names.
     #[test]
-    fn diff_rows_mark_removed_and_added_lines() {
+    fn diff_rows_carry_their_line_in_the_proposed_file() {
         let p = Proposal {
-            path: "/w/a".into(),
-            before: Some("a\nb\nc\n".into()),
-            after: "a\nB\nc\n".into(),
+            path: PathBuf::from("a.py"),
+            before: Some(String::from("a\nb\nc\n")),
+            after: String::from("a\nB\nc\nd\n"),
         };
-        let rows = diff_rows(&p);
-        assert_eq!(rows[0].0, '@');
-        assert!(rows.contains(&('-', "b".into())));
-        assert!(rows.contains(&('+', "B".into())));
-        assert!(rows.contains(&(' ', "a".into())));
-    }
-
-    #[test]
-    fn a_request_is_queued_and_its_answer_reaches_the_hook() {
-        use std::io::{BufRead, Write};
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.rs");
-        std::fs::write(&file, "let x = 1;\n").unwrap();
-        let sock = dir.path().join("h.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut queue = VecDeque::new();
-        assert!(!accept_into(&listener, &mut queue), "nothing waiting yet");
-
-        let mut hook = UnixStream::connect(&sock).unwrap();
-        let req = EditRequest {
-            agent: "claude-code".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": file, "old_string": "1", "new_string": "2"}),
-            cwd: dir.path().into(),
-        };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-        assert!(accept_into(&listener, &mut queue));
-        assert_eq!(queue.len(), 1);
-        assert_eq!(queue[0].proposal.after, "let x = 2;\n");
-        // The hook stops waiting after its own window; so does the queue.
-        let now = Instant::now();
-        assert!(!queue[0].expired(now));
-        queue[0].arrived = now - ANSWER_WINDOW;
-        assert!(queue[0].expired(now));
-        queue[0].arrived = now;
-
-        queue.pop_front().unwrap().answer(&Decision::Deny {
-            reason: "no".into(),
-        });
-        let mut line = String::new();
-        std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-        let got: Decision = serde_json::from_str(line.trim()).unwrap();
+        let rows = diff_rows_numbered(&p);
+        let numbered: Vec<(char, &str, Option<usize>)> =
+            rows.iter().map(|(t, s, n)| (*t, s.as_str(), *n)).collect();
         assert_eq!(
-            got,
-            Decision::Deny {
-                reason: "no".into()
-            }
+            numbered,
+            [
+                ('@', "@@ -1 +1 @@", None),
+                (' ', "a", Some(0)),
+                ('-', "b", None),
+                ('+', "B", Some(1)),
+                (' ', "c", Some(2)),
+                ('+', "d", Some(3)),
+            ]
         );
-    }
-
-    #[test]
-    fn an_edit_that_cannot_be_previewed_is_answered_ask_at_once() {
-        use std::io::{BufRead, Write};
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("h.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut hook = UnixStream::connect(&sock).unwrap();
-        let req = EditRequest {
-            agent: "claude-code".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "missing.rs", "old_string": "a", "new_string": "b"}),
-            cwd: dir.path().into(),
-        };
-        writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
-        let mut queue = VecDeque::new();
-        assert!(!accept_into(&listener, &mut queue));
-        assert!(queue.is_empty());
-        let mut line = String::new();
-        std::io::BufReader::new(hook).read_line(&mut line).unwrap();
-        assert!(matches!(
-            serde_json::from_str(line.trim()).unwrap(),
-            Decision::Ask { .. }
-        ));
+        let plain: Vec<(char, String)> = rows.into_iter().map(|(t, s, _)| (t, s)).collect();
+        assert_eq!(diff_rows(&p), plain);
     }
 
     /// Queue one proposal for `file` through `listener`, as a hook would,
@@ -945,7 +877,7 @@ mod tests {
         let req = EditRequest {
             agent: "claude-code".into(),
             tool: "Edit".into(),
-            input: serde_json::json!({"file_path": file, "old_string": "1", "new_string": "2"}),
+            input: json!({"file_path": file, "old_string": "1", "new_string": "2"}),
             cwd: dir.into(),
         };
         writeln!(hook, "{}", serde_json::to_string(&req).unwrap()).unwrap();
@@ -987,23 +919,57 @@ mod tests {
         serde_json::from_str(line.trim()).unwrap()
     }
 
+    /// Valid hook requests are queued, expire after ANSWER_WINDOW, and relay
+    /// their decision back on the socket; unpreviewable edits answer Ask at once.
     #[test]
-    fn each_proposal_gets_its_own_token_and_starts_unnotified() {
+    fn hook_socket_queues_valid_requests_and_immediately_asks_on_unpreviewable() {
+        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("h.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut queue = VecDeque::new();
-        let _a = queue_one(&listener, &sock, dir.path(), &mut queue);
-        let _b = queue_one(&listener, &sock, dir.path(), &mut queue);
-        assert_eq!(queue[0].token.len(), 32);
-        assert!(queue[0].token.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(queue[0].token, queue[1].token);
-        assert!(!queue[0].notified && !queue[1].notified);
+        assert!(!accept_into(&listener, &mut queue), "nothing waiting yet");
+
+        // Unpreviewable edit (missing file) is answered Ask immediately without queueing.
+        let mut bad_hook = UnixStream::connect(&sock).unwrap();
+        let bad_req = EditRequest {
+            agent: "claude-code".into(),
+            tool: "Edit".into(),
+            input: json!({"file_path": "missing.rs", "old_string": "a", "new_string": "b"}),
+            cwd: dir.path().into(),
+        };
+        writeln!(bad_hook, "{}", serde_json::to_string(&bad_req).unwrap()).unwrap();
+        assert!(!accept_into(&listener, &mut queue));
+        assert!(queue.is_empty());
+        assert!(matches!(hook_answer(bad_hook), Decision::Ask { .. }));
+
+        // Valid edit is queued, tracks ANSWER_WINDOW expiry, and relays its answer.
+        let hook = queue_one(&listener, &sock, dir.path(), &mut queue);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].proposal.after, "let x = 2;\n");
+        let now = Instant::now();
+        assert!(!queue[0].expired(now));
+        queue[0].arrived = now - ANSWER_WINDOW;
+        assert!(queue[0].expired(now));
+        queue[0].arrived = now;
+
+        queue.pop_front().unwrap().answer(&Decision::Deny {
+            reason: "no".into(),
+        });
+        assert_eq!(
+            hook_answer(hook),
+            Decision::Deny {
+                reason: "no".into()
+            }
+        );
     }
 
+    /// #359: each proposal gets a distinct unnotified 128-bit hex token that
+    /// answers its own proposal once from outside the popup, rejecting wrong,
+    /// empty, replayed, or expired tokens.
     #[test]
-    fn a_token_answers_its_own_proposal_once_from_outside_the_popup() {
+    fn remote_decision_tokens_are_unique_single_use_and_expire() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("h.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -1013,7 +979,25 @@ mod tests {
         let second = queue_one(&listener, &sock, dir.path(), &mut queue);
         let (t1, t2) = (queue[0].token.clone(), queue[1].token.clone());
 
-        // The second proposal, not the head: a token names its own.
+        assert_eq!(t1.len(), 32);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert!(!queue[0].notified && !queue[1].notified);
+
+        // Wrong, empty, empty-against-empty (RNG failure), and expired tokens answer nothing.
+        let mut wrong = t1.clone();
+        wrong.replace_range(..1, if t1.starts_with('0') { "1" } else { "0" });
+        assert!(!decide(&listener, &sock, &mut queue, &wrong, true).ok);
+        assert!(!decide(&listener, &sock, &mut queue, "", true).ok);
+        queue[0].token.clear();
+        assert!(!decide(&listener, &sock, &mut queue, "", true).ok);
+        queue[0].token = t1.clone();
+        queue[0].arrived = Instant::now() - ANSWER_WINDOW;
+        assert!(!decide(&listener, &sock, &mut queue, &t1, true).ok);
+        assert_eq!(queue.len(), 2, "the app's own pass drops the expired one");
+        queue[0].arrived = Instant::now();
+
+        // Approve the second proposal (not the head): a token names its own.
         let reply = decide(&listener, &sock, &mut queue, &t2, true);
         assert!(reply.ok, "{reply:?}");
         assert!(reply.message.starts_with("approved the edit to "));
@@ -1021,12 +1005,13 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].token, t1);
 
-        // Single use: the same token again answers nothing.
+        // Single use: replaying t2 answers nothing.
         let again = decide(&listener, &sock, &mut queue, &t2, false);
         assert!(!again.ok);
         assert!(again.message.contains("already answered, or it expired"));
         assert_eq!(queue.len(), 1);
 
+        // Deny t1 via notification token.
         let deny = decide(&listener, &sock, &mut queue, &t1, false);
         assert!(deny.ok);
         assert_eq!(
@@ -1038,62 +1023,13 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    #[test]
-    fn a_wrong_empty_or_expired_token_answers_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("h.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let mut queue = VecDeque::new();
-        let _hook = queue_one(&listener, &sock, dir.path(), &mut queue);
-        let token = queue[0].token.clone();
-        let mut wrong = token.clone();
-        wrong.replace_range(..1, if token.starts_with('0') { "1" } else { "0" });
-        assert!(!decide(&listener, &sock, &mut queue, &wrong, true).ok);
-        assert!(!decide(&listener, &sock, &mut queue, "", true).ok);
-        // A proposal with no token (the RNG failed) is not matched by an
-        // empty one either.
-        queue[0].token.clear();
-        assert!(!decide(&listener, &sock, &mut queue, "", true).ok);
-        queue[0].token = token.clone();
-        // It expires with the proposal: past the hook's window, the hook
-        // has answered by itself.
-        queue[0].arrived = Instant::now() - ANSWER_WINDOW;
-        assert!(!decide(&listener, &sock, &mut queue, &token, true).ok);
-        assert_eq!(queue.len(), 1, "the app's own pass drops the expired one");
-    }
-
-    /// #347: each diff row knows its line in the PROPOSED file, which is
-    /// what a server's diagnostic about the proposal names.
-    #[test]
-    fn diff_rows_carry_their_line_in_the_proposed_file() {
-        let p = Proposal {
-            path: PathBuf::from("a.py"),
-            before: Some(String::from("a\nb\nc\n")),
-            after: String::from("a\nB\nc\nd\n"),
-        };
-        let rows = diff_rows_numbered(&p);
-        let numbered: Vec<(char, &str, Option<usize>)> =
-            rows.iter().map(|(t, s, n)| (*t, s.as_str(), *n)).collect();
-        assert_eq!(
-            numbered,
-            [
-                ('@', "@@ -1 +1 @@", None),
-                (' ', "a", Some(0)),
-                ('-', "b", None),
-                ('+', "B", Some(1)),
-                (' ', "c", Some(2)),
-                ('+', "d", Some(3)),
-            ]
-        );
-        assert_eq!(diff_rows(&p).len(), rows.len());
-    }
-
-    /// #347: the check's one-line verdict: waiting, clear, or the counts
-    /// and the worst problem first.
+    /// #347, #1102: the check's one-line verdict (waiting, timed out, clear, or
+    /// worst problem first) and push/pull deduplication only within one server.
     #[test]
     fn a_proposal_check_sums_up_what_the_servers_found() {
-        use crate::lsp::manager::{Diagnostic, DiagnosticSeverity as S};
+        use crate::lsp::manager::{
+            Diagnostic, DiagnosticSeverity as S, DiagnosticsUpdate, diagnostics_store_key,
+        };
         let d = |line: u32, severity: S, message: &str| Diagnostic {
             start_line: line,
             start_char: 0,
@@ -1139,27 +1075,9 @@ mod tests {
             "nope\nmore",
             "worst, then first"
         );
-    }
 
-    /// #1102: a finding a server both pushed and answered a pull with
-    /// counts once, but the same finding from two servers, or twice in one
-    /// server's report, counts each time, as in the editor and PROBLEMS.
-    #[test]
-    fn a_proposal_check_merges_a_findings_push_and_pull_only_within_one_server() {
-        use crate::lsp::manager::{
-            Diagnostic, DiagnosticSeverity as S, DiagnosticsUpdate, diagnostics_store_key,
-        };
-        let d = Diagnostic {
-            start_line: 2,
-            start_char: 0,
-            end_line: 2,
-            end_char: 1,
-            severity: S::Error,
-            message: "mismatched types".into(),
-            tags: Default::default(),
-            code: None,
-            origin: None,
-        };
+        // #1102: push and pull from one server count once; another server's or
+        // repeated findings in one server still count each time.
         let key = |server: &str, pulled| {
             diagnostics_store_key(&DiagnosticsUpdate {
                 path: PathBuf::from("a.rs"),
@@ -1168,25 +1086,25 @@ mod tests {
                 pulled,
             })
         };
-        let now = Instant::now();
-        let mut check = ProposalCheck {
+        let diag = d(2, S::Error, "mismatched types");
+        let mut dedup = ProposalCheck {
             arrived: now,
             started: now,
             path: PathBuf::from("a.rs"),
             opened: true,
             by_server: Default::default(),
         };
-        check
+        dedup
             .by_server
-            .insert(key("rust-analyzer", false), vec![d.clone()]);
-        check
+            .insert(key("rust-analyzer", false), vec![diag.clone()]);
+        dedup
             .by_server
-            .insert(key("rust-analyzer", true), vec![d.clone()]);
-        assert_eq!(check.diagnostics().len(), 1, "pushed and pulled: once");
-        check
+            .insert(key("rust-analyzer", true), vec![diag.clone()]);
+        assert_eq!(dedup.diagnostics().len(), 1, "pushed and pulled: once");
+        dedup
             .by_server
-            .insert(key("other-rust-server", false), vec![d.clone(), d.clone()]);
-        assert_eq!(check.diagnostics().len(), 3, "another server's: each");
-        assert_eq!(check.summary(now).split(' ').next(), Some("3"));
+            .insert(key("other-rust-server", false), vec![diag.clone(), diag]);
+        assert_eq!(dedup.diagnostics().len(), 3, "another server's: each");
+        assert_eq!(dedup.summary(now).split(' ').next(), Some("3"));
     }
 }

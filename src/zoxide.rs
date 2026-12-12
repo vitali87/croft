@@ -521,117 +521,85 @@ pub fn install_in_background() {
 mod tests {
     use super::*;
 
+    /// Tokenizes query needles for `zoxide query -l` and parses ranked path lines while
+    /// ignoring blank lines.
     #[test]
-    fn install_script_is_pkg_on_termux_and_curl_elsewhere() {
-        assert_eq!(
-            install_script(true),
-            TERMUX_INSTALL_SCRIPT,
-            "stock Termux has no curl, so the curl|sh installer can never run there; \
-             pkg is in every Termux bootstrap and installs to the always-executable $PREFIX/bin"
-        );
-        assert_eq!(
-            install_script(false),
-            INSTALL_SCRIPT,
-            "macOS/Linux keep the official cross-platform curl installer"
-        );
-    }
-
-    #[test]
-    fn query_args_splits_needle_into_keyword_tokens() {
+    fn query_args_and_output_parsing() {
         assert_eq!(
             query_args("foo bar"),
-            vec![
-                String::from("query"),
-                String::from("-l"),
-                String::from("foo"),
-                String::from("bar"),
-            ],
+            ["query", "-l", "foo", "bar"],
             "multi-word needles must become separate zoxide keyword args, mirroring `j foo bar`"
         );
-    }
-
-    #[test]
-    fn query_args_with_empty_needle_lists_everything() {
         assert_eq!(
             query_args("   "),
-            vec![String::from("query"), String::from("-l")],
+            ["query", "-l"],
             "a blank needle must yield `query -l` so the popup opens on the full frecency list"
         );
-    }
 
-    #[test]
-    fn parse_query_output_keeps_one_path_per_nonblank_line_in_order() {
         let out = "/Users/v/Documents/croft\n/Users/v/Documents\n\n/Users/v/.ssh\n";
         assert_eq!(
             parse_query_output(out),
-            vec![
+            [
                 PathBuf::from("/Users/v/Documents/croft"),
                 PathBuf::from("/Users/v/Documents"),
                 PathBuf::from("/Users/v/.ssh"),
             ],
             "blank lines must be dropped and zoxide's best-first order preserved"
         );
-    }
-
-    #[test]
-    fn parse_query_output_is_empty_for_no_matches() {
         assert!(parse_query_output("").is_empty());
         assert!(parse_query_output("\n  \n").is_empty());
     }
 
+    /// Computes OSA substring distance (single-edit adjacent transpositions with free
+    /// prefix/suffix) and tight clamped edit-distance thresholds.
     #[test]
-    fn osa_substring_distance_treats_adjacent_transposition_as_one_edit() {
-        let p: Vec<char> = "spilt".chars().collect();
-        let t: Vec<char> = "split".chars().collect();
-        assert_eq!(
-            osa_substring_distance(&p, &t),
-            1,
-            "a single adjacent swap (i<->l) must cost exactly one edit"
-        );
+    fn osa_distance_and_fuzzy_threshold() {
+        for (label, pat, txt, expected) in [
+            ("adjacent swap", "spilt", "split", 1),
+            ("swap inside basename", "spilt", "pr-split", 1),
+            ("exact substring", "split", "pr-split", 0),
+            ("empty pattern", "", "pr-split", 0),
+        ] {
+            let p: Vec<char> = pat.chars().collect();
+            let t: Vec<char> = txt.chars().collect();
+            assert_eq!(osa_substring_distance(&p, &t), expected, "{label}");
+        }
+
+        for (len, expected) in [(0, 1), (5, 1), (9, 3), (30, 3)] {
+            assert_eq!(fuzzy_threshold(len), expected, "threshold({len})");
+        }
     }
 
+    /// Recovers transposed typos against the final whitespace token, filters unrelated
+    /// directories, and sorts matches by edit distance then original frecency order.
     #[test]
-    fn osa_substring_distance_matches_token_inside_longer_basename() {
-        // The free prefix/suffix means `spilt` is found against the
-        // `split` buried in `pr-split` at the cost of the one transposition.
-        let p: Vec<char> = "spilt".chars().collect();
-        let t: Vec<char> = "pr-split".chars().collect();
-        assert_eq!(osa_substring_distance(&p, &t), 1);
-        // Exact substring is free.
-        let exact: Vec<char> = "split".chars().collect();
-        assert_eq!(osa_substring_distance(&exact, &t), 0);
-    }
-
-    #[test]
-    fn fuzzy_rank_recovers_transposed_typo_and_drops_unrelated_dirs() {
-        let dirs = vec![
+    fn fuzzy_rank_recovers_typos_and_breaks_ties_by_frecency() {
+        let dirs = [
             PathBuf::from("/home/u/documents"),
             PathBuf::from("/home/u/pr-split"),
             PathBuf::from("/home/u/node_modules"),
         ];
-        let ranked = fuzzy_rank("spilt", &dirs);
         assert_eq!(
-            ranked,
-            vec![PathBuf::from("/home/u/pr-split")],
+            fuzzy_rank("spilt", &dirs),
+            [PathBuf::from("/home/u/pr-split")],
             "the transposed needle must surface pr-split and only pr-split"
         );
-    }
+        assert_eq!(
+            fuzzy_rank("pr spilt", &dirs[1..2]),
+            [PathBuf::from("/home/u/pr-split")],
+            "only the last whitespace token drives basename matching"
+        );
+        assert!(fuzzy_rank("   ", &dirs).is_empty());
 
-    #[test]
-    fn fuzzy_rank_orders_by_distance_then_frecency() {
-        // `docs` is an exact substring (distance 0) of the first two; the
-        // earlier (more frecent) one must win the tie. `dosc` is a
-        // transposition (distance 1) so the exact hits rank ahead of it.
-        let dirs = vec![
+        let tied = [
             PathBuf::from("/a/docs"),       // rank 0, dist 0
             PathBuf::from("/b/my-docs"),    // rank 1, dist 0
             PathBuf::from("/c/dosc-stuff"), // rank 2, dist 1
             PathBuf::from("/d/unrelated"),  // dropped
         ];
-        let ranked = fuzzy_rank("docs", &dirs);
         assert_eq!(
-            ranked,
-            vec![
+            fuzzy_rank("docs", &tied),
+            [
                 PathBuf::from("/a/docs"),
                 PathBuf::from("/b/my-docs"),
                 PathBuf::from("/c/dosc-stuff"),
@@ -640,45 +608,31 @@ mod tests {
         );
     }
 
+    /// Resolves supported shells (`bash`/`zsh`), conventional rc files, hints, and
+    /// detects when a supported shell's rc still lacks a `zoxide init` line (#926).
     #[test]
-    fn fuzzy_rank_uses_only_the_last_whitespace_token() {
-        // Mirrors zoxide's "last keyword matches the final component":
-        // the leading `pr` token is ignored, `spilt` drives the match.
-        let dirs = vec![PathBuf::from("/home/u/pr-split")];
-        assert_eq!(fuzzy_rank("pr spilt", &dirs), dirs);
-    }
-
-    #[test]
-    fn fuzzy_threshold_is_tight_and_capped() {
-        assert_eq!(fuzzy_threshold(0), 1, "never below one edit");
-        assert_eq!(fuzzy_threshold(5), 1);
-        assert_eq!(fuzzy_threshold(9), 3);
-        assert_eq!(fuzzy_threshold(30), 3, "capped at three edits");
-    }
-
-    #[test]
-    fn supported_shell_maps_only_bash_and_zsh_by_basename() {
-        assert_eq!(supported_shell("/bin/zsh"), Some("zsh"));
-        assert_eq!(supported_shell("/usr/bin/bash"), Some("bash"));
-        assert_eq!(supported_shell("/opt/homebrew/bin/zsh"), Some("zsh"));
-        assert_eq!(
-            supported_shell("/usr/bin/fish"),
-            None,
-            "an unfamiliar shell must be skipped, not guessed"
-        );
-        assert_eq!(supported_shell("/bin/sh"), None);
-    }
-
-    #[test]
-    fn rc_file_name_targets_the_conventional_rc_per_shell() {
+    fn shell_rc_resolution_and_missing_hook_detection() {
+        for (path, expected) in [
+            ("/bin/zsh", Some("zsh")),
+            ("/usr/bin/bash", Some("bash")),
+            ("/opt/homebrew/bin/zsh", Some("zsh")),
+            ("/usr/bin/fish", None),
+            ("/bin/sh", None),
+        ] {
+            assert_eq!(supported_shell(path), expected, "shell {path}");
+        }
         assert_eq!(rc_file_name("zsh"), ".zshrc");
         assert_eq!(rc_file_name("bash"), ".bashrc");
-    }
 
-    /// #926: zoxide already on the host is offered the hook only for a
-    /// supported shell whose rc has no `zoxide init` line yet.
-    #[test]
-    fn missing_hook_rc_names_an_rc_without_a_zoxide_init_line() {
+        for (shell, expected) in [
+            (Some("/bin/bash"), Some("~/.bashrc")),
+            (Some("/bin/zsh"), Some("~/.zshrc")),
+            (Some("/usr/bin/fish"), None),
+            (None, None),
+        ] {
+            assert_eq!(rc_hint(shell).as_deref(), expected, "rc_hint({shell:?})");
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let (home, rc) = (Some(tmp.path()), tmp.path().join(".bashrc"));
         assert_eq!(
@@ -702,32 +656,10 @@ mod tests {
         assert_eq!(missing_hook_rc(Some("/bin/bash"), None), None);
     }
 
+    /// Generates the managed `j` hook block with PATH prepend and markers, and suppresses
+    /// duplicate appends for both user-wired and croft-managed rc contents.
     #[test]
-    fn rc_hint_names_the_rc_an_install_would_edit_or_none() {
-        assert_eq!(rc_hint(Some("/bin/bash")).as_deref(), Some("~/.bashrc"));
-        assert_eq!(rc_hint(Some("/bin/zsh")).as_deref(), Some("~/.zshrc"));
-        assert_eq!(rc_hint(Some("/usr/bin/fish")), None, "fish is never wired");
-        assert_eq!(rc_hint(None), None, "an unset $SHELL is never wired");
-    }
-
-    #[test]
-    fn failure_reason_is_the_installers_last_error_line() {
-        // #926: the line zoxide's install.sh ends on for an unpackaged arch.
-        let stderr = "info: downloading\n\
-                      Error: zoxide has not yet been packaged for your architecture (x86_64-unknown-linux-musl)\n\n";
-        assert_eq!(
-            failure_reason(stderr, "exit status: 1"),
-            "Error: zoxide has not yet been packaged for your architecture (x86_64-unknown-linux-musl)"
-        );
-        assert_eq!(
-            failure_reason(" \n", "exit status: 127"),
-            "the installer exited with exit status: 127",
-            "a silent failure still says how it ended"
-        );
-    }
-
-    #[test]
-    fn init_block_installs_the_hook_and_j_command_for_the_shell() {
+    fn init_block_and_idempotent_pending_guard() {
         let bash = init_block("bash");
         assert!(
             bash.contains("zoxide init bash --cmd j"),
@@ -743,35 +675,38 @@ mod tests {
             "a leading blank line keeps the block off the end of existing content"
         );
         assert!(init_block("zsh").contains("zoxide init zsh --cmd j"));
-    }
 
-    #[test]
-    fn pending_init_block_appends_when_rc_has_no_zoxide() {
-        let block = pending_init_block("bash", "# my bashrc\nalias ll='ls -la'\n");
-        assert!(block.is_some_and(|b| b.contains("zoxide init bash --cmd j")));
-    }
-
-    #[test]
-    fn pending_init_block_skips_when_user_already_wired_zoxide() {
-        // The Mac case: the user's own `~/.zshrc` line. croft must never
-        // append a duplicate on top of it.
-        let existing = "eval \"$(zoxide init zsh --cmd j)\"\n";
+        let pending = pending_init_block("bash", "# my bashrc\nalias ll='ls -la'\n");
+        assert!(pending.is_some_and(|b| b.contains("zoxide init bash --cmd j")));
         assert_eq!(
-            pending_init_block("zsh", existing),
+            pending_init_block("zsh", "eval \"$(zoxide init zsh --cmd j)\"\n"),
             None,
             "an existing user `zoxide init` line must suppress croft's block"
         );
-    }
-
-    #[test]
-    fn pending_init_block_is_idempotent_across_relaunches() {
-        // A second launch sees the block croft wrote on the first and must
-        // not append it again (the block itself contains `zoxide init`).
-        let once = init_block("bash");
         assert_eq!(
-            pending_init_block("bash", &once),
+            pending_init_block("bash", &bash),
             None,
             "croft's own block must suppress a second append"
+        );
+    }
+
+    /// Selects the Termux `pkg` vs cross-platform curl installer and extracts the last
+    /// non-blank stderr line (or exit status fallback) when installation fails (#926).
+    #[test]
+    fn installer_script_and_failure_reason() {
+        assert_eq!(install_script(true), TERMUX_INSTALL_SCRIPT);
+        assert_eq!(install_script(false), INSTALL_SCRIPT);
+
+        let stderr = "info: downloading\n\
+                      Error: zoxide has not yet been packaged for your architecture (x86_64-unknown-linux-musl)\n\n";
+        assert_eq!(
+            failure_reason(stderr, "exit status: 1"),
+            "Error: zoxide has not yet been packaged for your architecture (x86_64-unknown-linux-musl)"
+        );
+        assert_eq!(
+            failure_reason(" \n", "exit status: 127"),
+            "the installer exited with exit status: 127",
+            "a silent failure still says how it ended"
         );
     }
 }

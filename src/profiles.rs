@@ -55,10 +55,35 @@ fn set_active(name: Option<String>) {
     }
 }
 
+/// The built-in "no profile" label shown in Switch Profile; user-created
+/// profiles cannot reuse this name (case-insensitively) so the picker and
+/// status bar never show two indistinguishable "Default" entries (#1096).
+pub const DEFAULT_PROFILE_NAME: &str = "Default";
+
+/// Whether `name` collides with the reserved built-in `Default` profile.
+pub fn is_reserved_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(DEFAULT_PROFILE_NAME)
+}
+
+/// Label a user-created profile for display in the Switch Profile picker and
+/// status bar: if a user already created a profile directory named `Default`
+/// before that name was reserved (#1096), disambiguate it from the built-in
+/// `Default` entry without hiding or dropping their saved profile.
+pub fn display_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if is_reserved_name(name) {
+        std::borrow::Cow::Owned(format!("{name} (custom)"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// A profile name croft will use as a directory: non-empty, no path
 /// separators or dots at the front, nothing a shell would trip on.
+/// Note: `create_in` additionally refuses [`is_reserved_name`] (`Default`) for
+/// new profiles while keeping `valid_name` permissive so pre-existing saved
+/// profiles on disk continue to load (#1096).
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
+    !name.trim().is_empty()
         && name.len() <= 64
         && !name.starts_with('.')
         && name
@@ -132,6 +157,12 @@ fn create_in(
     name: &str,
     current: impl Fn(&str) -> PathBuf,
 ) -> std::io::Result<()> {
+    if is_reserved_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Default is the built-in profile; choose another name",
+        ));
+    }
     if !valid_name(name) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -191,9 +222,39 @@ mod tests {
         assert!(valid_name("Python"));
         assert!(valid_name("writing mode_2"));
         assert!(!valid_name(""));
+        assert!(!valid_name("   "));
         assert!(!valid_name("../etc"));
         assert!(!valid_name(".hidden"));
         assert!(!valid_name("a/b"));
+        assert!(is_reserved_name("Default"));
+        assert!(is_reserved_name("default"));
+        assert!(is_reserved_name("DEFAULT"));
+        assert!(is_reserved_name(" default "));
+        assert!(!is_reserved_name("Python"));
+    }
+
+    #[test]
+    fn creating_a_profile_named_default_is_refused_while_existing_ones_still_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        std::fs::create_dir(&current).unwrap();
+        let profiles = tmp.path().join("profiles");
+        for bad in ["Default", "default", "DEFAULT", " default "] {
+            let err = create_in(&profiles, bad, |f| current.join(f)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(
+                err.to_string().contains("Default is the built-in profile"),
+                "unexpected error for {bad:?}: {err}"
+            );
+            assert!(!profiles.join(bad.trim()).exists());
+        }
+        // A pre-existing directory named Default on disk keeps loading instead
+        // of silently disappearing on upgrade, and `display_name` distinguishes
+        // it from the built-in Default row.
+        std::fs::create_dir_all(profiles.join("Default")).unwrap();
+        assert_eq!(list_in(&profiles), vec![String::from("Default")]);
+        assert_eq!(display_name("Default"), "Default (custom)");
+        assert_eq!(display_name("Python"), "Python");
     }
 
     #[test]

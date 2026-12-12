@@ -244,22 +244,29 @@ impl App {
 
     /// Say why a test run the drain just ended has no verdict: the worker
     /// refused it (runner disabled after the entry check, its cases rolled
-    /// back), it was cancelled, or the test runner crashed (#2592).
-    pub(super) fn say_why_test_runs_ended(&mut self) {
+    /// back), it was cancelled, or the test runner crashed (#2592). Returns
+    /// `true` when it wrote a status update.
+    pub(super) fn say_why_test_runs_ended(&mut self) -> bool {
+        let mut changed = false;
         if self.testing.take_refusal() {
             self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+            changed = true;
         }
         if self.testing.take_cancelled() {
             self.status = String::from("Test run cancelled");
+            changed = true;
         }
         if self.testing.take_stopped() {
             self.status = String::from(TEST_RUNNER_CRASHED);
             claim_background_panic(crate::testing::worker::RUNNER_THREAD);
+            changed = true;
         }
         if self.test_worker.take_stopped() {
             self.status = String::from(TEST_RUNNER_STOPPED);
             claim_background_panic(crate::testing::worker::RUNNER_THREAD);
+            changed = true;
         }
+        changed
     }
 
     /// Testing: Cancel Test Run, `s` in the Testing view, or its Stop
@@ -486,7 +493,7 @@ impl App {
         if let Some(ok) = finished
             && self.testing.watch.finished(ok) == WatchNotice::NewlyRed
         {
-            self.status = match self.testing.first_failed() {
+            self.status = match self.testing.first_failed_in_watch() {
                 Some(name) => {
                     format!("Watched tests failed: {name} (Testing: Go to First Failure)")
                 }
@@ -1746,9 +1753,9 @@ impl App {
                             (dir.join(format!("{slug}-{stamp}.{ext}")), resp.body.clone())
                         }
                         crate::http_file::ResponseKind::Text(_) => {
-                            let (ext, doc) =
-                                crate::http_file::response_doc(&outcome.raw_line, &resp);
-                            (dir.join(format!("{slug}-{stamp}.{ext}")), doc.into_bytes())
+                            let (ext, bytes) =
+                                crate::http_file::response_doc_bytes(&outcome.raw_line, &resp);
+                            (dir.join(format!("{slug}-{stamp}.{ext}")), bytes)
                         }
                     };
                 if let Err(e) = std::fs::write(&file, &bytes) {

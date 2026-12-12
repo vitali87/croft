@@ -23,6 +23,7 @@ use tree_sitter::{Language, Parser, Point, Query, QueryCursor};
 
 use crate::highlight::LangKind;
 use crate::lsp::manager::{OutlineKind, OutlineSymbol};
+use crate::ts_pack::*;
 
 /// The outline of `lines` as the file at `path`, from its own syntax tree;
 /// empty for a language croft has no grammar for. Callable off the UI
@@ -340,227 +341,249 @@ const CSHARP_QUERY: &str = r#"
 mod tests {
     use super::*;
 
-    fn names_kinds_depths(syms: &[OutlineSymbol]) -> Vec<(String, OutlineKind, u16)> {
+    type Sym<'a> = (&'a str, OutlineKind, u16);
+
+    struct OutlineCase {
+        label: &'static str,
+        lang: LangKind,
+        src: &'static [u8],
+        exact: bool,
+        expected: &'static [Sym<'static>],
+    }
+
+    fn names_kinds_depths(syms: &[OutlineSymbol]) -> Vec<Sym<'_>> {
         syms.iter()
-            .map(|s| (s.name.clone(), s.kind, s.depth))
+            .map(|s| (s.name.as_str(), s.kind, s.depth))
             .collect()
     }
 
-    #[test]
-    fn rust_methods_nest_under_their_impl() {
-        let src = b"struct Foo { x: i32 }\n\nimpl Foo {\n    fn new() -> Self { Foo { x: 0 } }\n    fn get(&self) -> i32 { self.x }\n}\n\nfn free() {}\n";
-        let syms = symbols_for(LangKind::Rust, src);
-        let got = names_kinds_depths(&syms);
-        // Document order: struct (and its field) first, then the impl with its
-        // two methods nested, then the free function.
-        assert_eq!(got[0], ("Foo".into(), OutlineKind::Struct, 0));
-        assert_eq!(got[1], ("x".into(), OutlineKind::Field, 1));
-        assert_eq!(got[2], ("Foo".into(), OutlineKind::Class, 0));
-        assert_eq!(got[3], ("new".into(), OutlineKind::Function, 1));
-        assert_eq!(got[4], ("get".into(), OutlineKind::Function, 1));
-        assert_eq!(got[5], ("free".into(), OutlineKind::Function, 0));
+    fn check_cases(cases: &[OutlineCase]) {
+        for c in cases {
+            let syms = symbols_for(c.lang, c.src);
+            let got = names_kinds_depths(&syms);
+            if c.exact {
+                assert_eq!(got.as_slice(), c.expected, "{}", c.label);
+            } else {
+                for sym in c.expected {
+                    assert!(got.contains(sym), "{}: missing {sym:?} in {got:?}", c.label);
+                }
+            }
+        }
     }
 
+    /// Core bundled grammars extract nested outlines in document order.
     #[test]
-    fn rust_enum_variants_nest_under_enum() {
-        let src = b"enum Color {\n    Red,\n    Green,\n}\n";
-        let syms = symbols_for(LangKind::Rust, src);
-        let got = names_kinds_depths(&syms);
-        assert_eq!(got[0], ("Color".into(), OutlineKind::Enum, 0));
-        assert_eq!(got[1], ("Red".into(), OutlineKind::EnumMember, 1));
-        assert_eq!(got[2], ("Green".into(), OutlineKind::EnumMember, 1));
+    fn extracts_core_language_outlines() {
+        check_cases(&[
+            OutlineCase {
+                label: "rust struct/impl/enum",
+                lang: LangKind::Rust,
+                src: b"struct Foo { x: i32 }\n\nimpl Foo {\n    fn new() -> Self { Foo { x: 0 } }\n    fn get(&self) -> i32 { self.x }\n}\n\nenum Color {\n    Red,\n    Green,\n}\n\nfn free() {}\n",
+                exact: true,
+                expected: &[
+                    ("Foo", OutlineKind::Struct, 0),
+                    ("x", OutlineKind::Field, 1),
+                    ("Foo", OutlineKind::Class, 0),
+                    ("new", OutlineKind::Function, 1),
+                    ("get", OutlineKind::Function, 1),
+                    ("Color", OutlineKind::Enum, 0),
+                    ("Red", OutlineKind::EnumMember, 1),
+                    ("Green", OutlineKind::EnumMember, 1),
+                    ("free", OutlineKind::Function, 0),
+                ],
+            },
+            OutlineCase {
+                label: "python class and methods",
+                lang: LangKind::Python,
+                src: b"def top():\n    pass\n\nclass Greeter:\n    def __init__(self):\n        pass\n    def hi(self):\n        pass\n",
+                exact: true,
+                expected: &[
+                    ("top", OutlineKind::Function, 0),
+                    ("Greeter", OutlineKind::Class, 0),
+                    ("__init__", OutlineKind::Function, 1),
+                    ("hi", OutlineKind::Function, 1),
+                ],
+            },
+            OutlineCase {
+                label: "typescript interface and class",
+                lang: LangKind::TypeScript,
+                src: b"interface Shape { area(): number }\n\nclass Circle {\n  radius(): number { return 1; }\n}\n",
+                exact: false,
+                expected: &[
+                    ("Shape", OutlineKind::Interface, 0),
+                    ("Circle", OutlineKind::Class, 0),
+                    ("radius", OutlineKind::Method, 1),
+                ],
+            },
+            OutlineCase {
+                label: "go struct and methods",
+                lang: LangKind::Go,
+                src: b"package main\n\ntype Point struct {\n\tX int\n}\n\nfunc (p Point) Norm() int {\n\treturn p.X\n}\n\nfunc Free() {}\n",
+                exact: false,
+                expected: &[
+                    ("Point", OutlineKind::Struct, 0),
+                    ("Norm", OutlineKind::Method, 0),
+                    ("Free", OutlineKind::Function, 0),
+                ],
+            },
+            OutlineCase {
+                label: "lua functions and methods",
+                lang: LangKind::Lua,
+                src: b"function greet() end\nfunction Player.new() end\nfunction Player:move() end\nlocal Player = { jump = function() end }\nPlayer.attack = function() end\n",
+                exact: false,
+                expected: &[
+                    ("greet", OutlineKind::Function, 0),
+                    ("new", OutlineKind::Function, 0),
+                    ("move", OutlineKind::Method, 0),
+                    ("jump", OutlineKind::Function, 0),
+                    ("attack", OutlineKind::Function, 0),
+                ],
+            },
+            OutlineCase {
+                label: "codeql modules, classes and predicates",
+                lang: LangKind::Ql,
+                src: b"module Util {\n  predicate isSmall(int i) { i < 10 }\n}\n\nclass Small extends int {\n  Small() { this = 1 }\n  int twice() { result = this * 2 }\n}\n",
+                exact: false,
+                expected: &[
+                    ("Util", OutlineKind::Module, 0),
+                    ("isSmall", OutlineKind::Function, 1),
+                    ("Small", OutlineKind::Class, 0),
+                    ("twice", OutlineKind::Method, 1),
+                ],
+            },
+        ]);
     }
 
+    /// #1651: Java (classes, interfaces, enums, record compact constructors),
+    /// Ruby (nested modules/classes, `A::B`, singleton methods), and C#
+    /// (namespaces, classes, properties, interfaces, structs, enums).
     #[test]
-    fn python_methods_nest_under_class() {
-        let src = b"def top():\n    pass\n\nclass Greeter:\n    def __init__(self):\n        pass\n    def hi(self):\n        pass\n";
-        let syms = symbols_for(LangKind::Python, src);
-        let got = names_kinds_depths(&syms);
-        assert_eq!(got[0], ("top".into(), OutlineKind::Function, 0));
-        assert_eq!(got[1], ("Greeter".into(), OutlineKind::Class, 0));
-        assert_eq!(got[2], ("__init__".into(), OutlineKind::Function, 1));
-        assert_eq!(got[3], ("hi".into(), OutlineKind::Function, 1));
-    }
-
-    #[test]
-    fn typescript_surfaces_interfaces_and_classes() {
-        let src = b"interface Shape { area(): number }\n\nclass Circle {\n  radius(): number { return 1; }\n}\n";
-        let syms = symbols_for(LangKind::TypeScript, src);
-        let got = names_kinds_depths(&syms);
-        assert!(got.contains(&("Shape".into(), OutlineKind::Interface, 0)));
-        assert!(got.contains(&("Circle".into(), OutlineKind::Class, 0)));
-        assert!(got.contains(&("radius".into(), OutlineKind::Method, 1)));
-    }
-
-    #[test]
-    fn go_methods_and_types_are_extracted() {
-        let src = b"package main\n\ntype Point struct {\n\tX int\n}\n\nfunc (p Point) Norm() int {\n\treturn p.X\n}\n\nfunc Free() {}\n";
-        let syms = symbols_for(LangKind::Go, src);
-        let got = names_kinds_depths(&syms);
-        assert!(got.contains(&("Point".into(), OutlineKind::Struct, 0)));
-        assert!(got.contains(&("Norm".into(), OutlineKind::Method, 0)));
-        assert!(got.contains(&("Free".into(), OutlineKind::Function, 0)));
-    }
-
-    #[test]
-    fn lua_functions_and_methods_are_extracted() {
-        let src = b"function greet() end\nfunction Player.new() end\nfunction Player:move() end\nlocal Player = { jump = function() end }\nPlayer.attack = function() end\n";
-        let syms = symbols_for(LangKind::Lua, src);
-        let got = names_kinds_depths(&syms);
-        assert!(got.contains(&("greet".into(), OutlineKind::Function, 0)));
-        assert!(got.contains(&("new".into(), OutlineKind::Function, 0)));
-        assert!(got.contains(&("move".into(), OutlineKind::Method, 0)));
-        assert!(got.contains(&("jump".into(), OutlineKind::Function, 0)));
-        assert!(got.contains(&("attack".into(), OutlineKind::Function, 0)));
-    }
-
-    #[test]
-    fn codeql_predicates_classes_and_modules_are_extracted() {
-        let src = b"module Util {\n  predicate isSmall(int i) { i < 10 }\n}\n\nclass Small extends int {\n  Small() { this = 1 }\n  int twice() { result = this * 2 }\n}\n";
-        let syms = symbols_for(LangKind::Ql, src);
-        let got = names_kinds_depths(&syms);
-        assert!(got.contains(&("Util".into(), OutlineKind::Module, 0)));
-        assert!(got.contains(&("isSmall".into(), OutlineKind::Function, 1)));
-        assert!(got.contains(&("Small".into(), OutlineKind::Class, 0)));
-        assert!(got.contains(&("twice".into(), OutlineKind::Method, 1)));
-    }
-
-    /// #1651: the issue's `Cart.java`: the class, its field, constructor and
-    /// methods, in source order, nested under the class.
-    #[test]
-    fn java_classes_constructors_methods_and_fields_are_extracted() {
-        let src = b"public class Cart {\n    private int total;\n    public Cart(int total) { this.total = total; }\n    public int getTotal() { return total; }\n    public void addItem(int price) { this.total += price; }\n}\n\ninterface Priced { int price(); }\nenum Size { SMALL, LARGE }\n";
-        let got = names_kinds_depths(&symbols_for(LangKind::Java, src));
-        assert_eq!(
-            got,
-            vec![
-                ("Cart".into(), OutlineKind::Class, 0),
-                ("total".into(), OutlineKind::Field, 1),
-                ("Cart".into(), OutlineKind::Constructor, 1),
-                ("getTotal".into(), OutlineKind::Method, 1),
-                ("addItem".into(), OutlineKind::Method, 1),
-                ("Priced".into(), OutlineKind::Interface, 0),
-                ("price".into(), OutlineKind::Method, 1),
-                ("Size".into(), OutlineKind::Enum, 0),
-                ("SMALL".into(), OutlineKind::EnumMember, 1),
-                ("LARGE".into(), OutlineKind::EnumMember, 1),
-            ]
-        );
-    }
-
-    /// #1651: Ruby modules, classes (also `A::B`), instance and singleton
-    /// methods.
-    #[test]
-    fn ruby_modules_classes_and_methods_are_extracted() {
-        let src = b"module Shop\n  class Cart\n    def get_total\n      @total\n    end\n    def self.empty\n      new\n    end\n  end\nend\n\nclass Shop::Item\n  def price\n    1\n  end\nend\n";
-        let got = names_kinds_depths(&symbols_for(LangKind::Ruby, src));
-        assert_eq!(
-            got,
-            vec![
-                ("Shop".into(), OutlineKind::Module, 0),
-                ("Cart".into(), OutlineKind::Class, 1),
-                ("get_total".into(), OutlineKind::Method, 2),
-                ("empty".into(), OutlineKind::Method, 2),
-                ("Item".into(), OutlineKind::Class, 0),
-                ("price".into(), OutlineKind::Method, 1),
-            ]
-        );
-    }
-
-    /// #1651: a C# namespace with a class (field, property, constructor,
-    /// method), an interface, a struct and an enum.
-    #[test]
-    fn csharp_types_and_members_are_extracted() {
-        let src = b"namespace Shop {\n  public class Cart {\n    private int total;\n    public int Count { get; set; }\n    public Cart(int total) { this.total = total; }\n    public int GetTotal() { return total; }\n  }\n  interface IPriced { int Price(); }\n  struct Point { }\n  enum Size { Small, Large }\n}\n";
-        let got = names_kinds_depths(&symbols_for(LangKind::CSharp, src));
-        assert_eq!(
-            got,
-            vec![
-                ("Shop".into(), OutlineKind::Module, 0),
-                ("Cart".into(), OutlineKind::Class, 1),
-                ("total".into(), OutlineKind::Field, 2),
-                ("Count".into(), OutlineKind::Property, 2),
-                ("Cart".into(), OutlineKind::Constructor, 2),
-                ("GetTotal".into(), OutlineKind::Method, 2),
-                ("IPriced".into(), OutlineKind::Interface, 1),
-                ("Price".into(), OutlineKind::Method, 2),
-                ("Point".into(), OutlineKind::Struct, 1),
-                ("Size".into(), OutlineKind::Enum, 1),
-                ("Small".into(), OutlineKind::EnumMember, 2),
-                ("Large".into(), OutlineKind::EnumMember, 2),
-            ]
-        );
-    }
-
-    /// #1651 negative: a file of comments alone, or calls and expressions
-    /// with no definitions, has no symbols in any of the three.
-    #[test]
-    fn java_ruby_and_csharp_without_definitions_have_no_symbols() {
-        assert!(symbols_for(LangKind::Java, b"// just a note\n/* and another */\n").is_empty());
-        assert!(
-            symbols_for(LangKind::Ruby, b"# a note\nputs total\ncart.add_item(3)\n").is_empty()
-        );
-        assert!(symbols_for(LangKind::CSharp, b"// a note\nusing System;\n").is_empty());
+    fn extracts_java_ruby_and_csharp_outlines() {
+        check_cases(&[
+            OutlineCase {
+                label: "java classes, constructors, methods, fields, interfaces, enums",
+                lang: LangKind::Java,
+                src: b"public class Cart {\n    private int total;\n    public Cart(int total) { this.total = total; }\n    public int getTotal() { return total; }\n    public void addItem(int price) { this.total += price; }\n}\n\ninterface Priced { int price(); }\nenum Size { SMALL, LARGE }\n",
+                exact: true,
+                expected: &[
+                    ("Cart", OutlineKind::Class, 0),
+                    ("total", OutlineKind::Field, 1),
+                    ("Cart", OutlineKind::Constructor, 1),
+                    ("getTotal", OutlineKind::Method, 1),
+                    ("addItem", OutlineKind::Method, 1),
+                    ("Priced", OutlineKind::Interface, 0),
+                    ("price", OutlineKind::Method, 1),
+                    ("Size", OutlineKind::Enum, 0),
+                    ("SMALL", OutlineKind::EnumMember, 1),
+                    ("LARGE", OutlineKind::EnumMember, 1),
+                ],
+            },
+            OutlineCase {
+                label: "java record compact constructor",
+                lang: LangKind::Java,
+                src: b"record Range(int lo, int hi) {\n    Range {\n        if (lo > hi) throw new IllegalArgumentException();\n    }\n}\n",
+                exact: true,
+                expected: &[
+                    ("Range", OutlineKind::Class, 0),
+                    ("Range", OutlineKind::Constructor, 1),
+                ],
+            },
+            OutlineCase {
+                label: "ruby modules, classes, scoped classes and methods",
+                lang: LangKind::Ruby,
+                src: b"module Shop\n  class Cart\n    def get_total\n      @total\n    end\n    def self.empty\n      new\n    end\n  end\nend\n\nclass Shop::Item\n  def price\n    1\n  end\nend\n",
+                exact: true,
+                expected: &[
+                    ("Shop", OutlineKind::Module, 0),
+                    ("Cart", OutlineKind::Class, 1),
+                    ("get_total", OutlineKind::Method, 2),
+                    ("empty", OutlineKind::Method, 2),
+                    ("Item", OutlineKind::Class, 0),
+                    ("price", OutlineKind::Method, 1),
+                ],
+            },
+            OutlineCase {
+                label: "csharp namespace, types and members",
+                lang: LangKind::CSharp,
+                src: b"namespace Shop {\n  public class Cart {\n    private int total;\n    public int Count { get; set; }\n    public Cart(int total) { this.total = total; }\n    public int GetTotal() { return total; }\n  }\n  interface IPriced { int Price(); }\n  struct Point { }\n  enum Size { Small, Large }\n}\n",
+                exact: true,
+                expected: &[
+                    ("Shop", OutlineKind::Module, 0),
+                    ("Cart", OutlineKind::Class, 1),
+                    ("total", OutlineKind::Field, 2),
+                    ("Count", OutlineKind::Property, 2),
+                    ("Cart", OutlineKind::Constructor, 2),
+                    ("GetTotal", OutlineKind::Method, 2),
+                    ("IPriced", OutlineKind::Interface, 1),
+                    ("Price", OutlineKind::Method, 2),
+                    ("Point", OutlineKind::Struct, 1),
+                    ("Size", OutlineKind::Enum, 1),
+                    ("Small", OutlineKind::EnumMember, 2),
+                    ("Large", OutlineKind::EnumMember, 2),
+                ],
+            },
+        ]);
     }
 
     /// `int x, y;` is one declaration with two declarators: two sibling
     /// fields, neither nested under the other. Likewise in C#.
     #[test]
     fn multi_declarator_fields_are_siblings() {
-        let java = b"class P {\n    int x, y;\n    void m() {}\n}\n";
-        assert_eq!(
-            names_kinds_depths(&symbols_for(LangKind::Java, java)),
-            vec![
-                ("P".into(), OutlineKind::Class, 0),
-                ("x".into(), OutlineKind::Field, 1),
-                ("y".into(), OutlineKind::Field, 1),
-                ("m".into(), OutlineKind::Method, 1),
-            ]
-        );
-        let csharp = b"class P {\n    int x, y;\n    void M() {}\n}\n";
-        assert_eq!(
-            names_kinds_depths(&symbols_for(LangKind::CSharp, csharp)),
-            vec![
-                ("P".into(), OutlineKind::Class, 0),
-                ("x".into(), OutlineKind::Field, 1),
-                ("y".into(), OutlineKind::Field, 1),
-                ("M".into(), OutlineKind::Method, 1),
-            ]
-        );
+        check_cases(&[
+            OutlineCase {
+                label: "java multi-declarator fields",
+                lang: LangKind::Java,
+                src: b"class P {\n    int x, y;\n    void m() {}\n}\n",
+                exact: true,
+                expected: &[
+                    ("P", OutlineKind::Class, 0),
+                    ("x", OutlineKind::Field, 1),
+                    ("y", OutlineKind::Field, 1),
+                    ("m", OutlineKind::Method, 1),
+                ],
+            },
+            OutlineCase {
+                label: "csharp multi-declarator fields",
+                lang: LangKind::CSharp,
+                src: b"class P {\n    int x, y;\n    void M() {}\n}\n",
+                exact: true,
+                expected: &[
+                    ("P", OutlineKind::Class, 0),
+                    ("x", OutlineKind::Field, 1),
+                    ("y", OutlineKind::Field, 1),
+                    ("M", OutlineKind::Method, 1),
+                ],
+            },
+        ]);
     }
 
-    /// A record's compact constructor (`Range { ... }`, no parameter list)
-    /// is a constructor of the record.
+    /// #1651 negative: unsupported languages and files with only comments or
+    /// expressions yield no outline symbols.
     #[test]
-    fn java_record_compact_constructor_is_extracted() {
-        let src = b"record Range(int lo, int hi) {\n    Range {\n        if (lo > hi) throw new IllegalArgumentException();\n    }\n}\n";
-        assert_eq!(
-            names_kinds_depths(&symbols_for(LangKind::Java, src)),
-            vec![
-                ("Range".into(), OutlineKind::Class, 0),
-                ("Range".into(), OutlineKind::Constructor, 1),
-            ]
-        );
+    fn returns_empty_for_unsupported_or_definitionless_sources() {
+        for (lang, src) in [
+            (LangKind::Json, &b"{\"a\": 1}"[..]),
+            (LangKind::Java, b"// just a note\n/* and another */\n"),
+            (LangKind::Ruby, b"# a note\nputs total\ncart.add_item(3)\n"),
+            (LangKind::CSharp, b"// a note\nusing System;\n"),
+        ] {
+            assert!(symbols_for(lang, src).is_empty(), "{lang:?}");
+        }
     }
 
     /// `Gemfile`, `Rakefile` and friends have no extension but are Ruby, so
     /// the path-based entry point outlines them.
     #[test]
     fn extensionless_ruby_files_are_outlined_by_name() {
-        let lines = vec!["def build".to_string(), "end".to_string()];
+        let lines = ["def build".to_string(), "end".to_string()];
         for name in ["Gemfile", "Rakefile", "Guardfile", "Vagrantfile"] {
-            let got = names_kinds_depths(&symbols_for_lines(std::path::Path::new(name), &lines));
+            let syms = symbols_for_lines(std::path::Path::new(name), &lines);
             assert_eq!(
-                got,
-                vec![("build".into(), OutlineKind::Method, 0)],
+                names_kinds_depths(&syms).as_slice(),
+                &[("build", OutlineKind::Method, 0)],
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn unsupported_language_returns_empty() {
-        assert!(symbols_for(LangKind::Json, b"{\"a\": 1}").is_empty());
     }
 
     #[test]

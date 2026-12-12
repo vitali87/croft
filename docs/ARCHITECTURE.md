@@ -10,6 +10,8 @@ Spreadsheets are editable, not just previewed. CSV and TSV grids get a cell curs
 
 `portable_pty::native_pty_system().openpty(...)` allocates a pseudoterminal and `spawn_command(...)` runs `$SHELL` on the slave side. A background thread reads the master fd and feeds the bytes to an `alacritty_terminal` `Processor::<StdSyncHandler>`, which applies them to an `alacritty_terminal` `Term` that maintains the screen cell grid in memory. The render path walks `term.grid()[point]` for every cell in the pane and emits styled cells to the ratatui buffer with proper foreground / background / bold / italic / underline / reverse styles.
 
+The UI waits for terminal input, collaboration and local IPC sockets, and notifications from PTY readers and background workers. It shortens the wait for a pending terminal redraw or software cursor blink. A 64 ms fallback services timers and workers that still rely on periodic checks.
+
 Resizes call `master.resize(...)` and `term.resize(...)` so programs like `htop`, `vim`, or your shell prompt redraw to fit the pane. Keystrokes from `crossterm`'s `Event::Key` are translated back to the byte sequences real terminals send (arrow keys to `\x1b[A`, `Ctrl+letter` to `0x01..0x1a`, `Alt+x` to `\x1b<x>`) and written to the master writer.
 
 ## Project layout
@@ -29,7 +31,7 @@ src/
 │   ├── pair_provider.rs  `croft pair`'s provider flags: `--base-url` alone means ollama, which defaults to its local port
 │   ├── plot.rs           `croft plot`: a chart of stdin, as an inline image or as text, in the theme's colours
 │   ├── run.rs            running what was parsed: each subcommand handed to its code, or the workspace opened
-│   ├── terminal_setup.rs `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: setting up macOS terminals for croft
+│   ├── terminal_setup.rs `croft setup-terminal`, `setup-iterm2` and `setup-ghostty`: setting up macOS terminals and Linux Ghostty for croft
 │   ├── tests.rs          the command line's own tests
 │   ├── theme_import.rs   `croft theme-import`: converting a VS Code theme from a file or the marketplace, and installing it
 │   ├── typos.rs          a misspelled subcommand clap took as a folder, turned into an error that names the one meant
@@ -539,7 +541,7 @@ src/
     │   ├── empty_state.rs    the "No repository detected" card and its Git fork drawing
     │   ├── message.rs        the commit message box: typing, the caret across subject and body, git's prepared message, and clearing it
     │   ├── palette.rs        the panel's colours and glyphs, and the width of a row's action icons
-    │   ├── render.rs         drawing the panel: header, branch, message box, Commit button, change list and feedback
+    │   ├── render.rs         drawing the panel: header, branch, message box, Commit button, change list and feedback, with space reserved for the first change and its staging controls
     │   ├── repositories.rs   the multi-root REPOSITORIES overview: its rows, drawing them, and the click that picks one
     │   ├── tests.rs          the Source Control panel's own tests
     ├── symbol_picker.rs VS Code "Go to Symbol in Editor" (Cmd/Ctrl+Shift+O): a fuzzy picker over the active file's outline symbols (kind-iconed, depth-indented); a `:` prefix switches to Go to Line; the App jumps via go_to_definition
@@ -833,7 +835,7 @@ GitHub review threads rendered as the editor's comment boxes, behind "Review: Lo
 
 ### theme.rs
 
-The IDE color theme. A `Theme` is a palette — background, accent, selection, button, gradient flag, OSK colors, 16-color ANSI, and a `SyntaxPalette` of eight code-highlight colors — loaded as data from `[[themes]]` blocks in bundled and user extension manifests. Croft Black, Loch, Dark and Light ship in `assets/extensions/themes/` and are baked in. Croft Loch is the default a fresh config gets, and `Theme::LOCH` is a const fallback so croft is never themeless.
+The IDE color theme. A `Theme` is a palette — background, accent, selection, button, gradient flag, OSK colors, 16-color ANSI, and a `SyntaxPalette` of eight code-highlight colors — loaded as data from `[[themes]]` blocks in bundled and user extension manifests. Croft Black, Loch, Present, Dark and Light ship in `assets/extensions/themes/` and are baked in. Croft Loch is the default a fresh config gets, and `Theme::LOCH` is a const fallback so croft is never themeless.
 
 **Light themes.** `Theme::is_light` (background luma) flips the derived blends: sticky headers, ignored-file grey, occurrence tints, tab lift. `Theme::ui` adapts the legacy hardcoded dark-chrome constants — identity on every dark theme, a curated VS Code Light Modern mapping (plus a hue-keeping luminance-flip fallback) on light ones — so popups, pickers, sidebars and menus follow Croft Light without repainting dark themes. A theme declaring `high_contrast` (High Contrast and its light twin, #1548) takes a third path: chrome greys resolve to the pure foreground or background, tinted fills keep their color, and colored foregrounds are blended toward the foreground until they read at 7:1.
 
@@ -843,7 +845,9 @@ The IDE color theme. A `Theme` is a palette — background, accent, selection, b
 
 **Tab-strip chrome.** Strip background, inactive and active tab, hover lift and close pill are per-theme data too (`tab_*` manifest fields). The two built-ins pin their historical constants, and every other theme derives them from its palette — strip from `search`, active from `selection`, hover and pill from `accent` — so the tab bar follows the theme instead of staying navy.
 
-**Surfaces (Croft Loch).** A theme that declares `surfaces = true` draws the workbench as layered tones instead of boxed panes, VS Code 2026's structure: the editor and terminal on the theme background, the side bar, activity bar, tab strip, panel title row and status bar on `chrome`, overlays on `raised`, and a `hairline` where two meet (each derived from `background` when the manifest omits it). Panes keep `Borders::ALL`'s one-cell inset and paint it as padding through `widgets/surface.rs`, so every rect, hit target and content position is the same as under a boxed theme; only what the frame cells show changes. The workbench draws the seams in `App::paint_surface_seams`, because only the layout knows where two surfaces meet; the focused pane shows the brand gradient along its top edge instead of the gradient box; overlays get a one-eighth-block card edge and a one-cell shadow. `Theme::ui` moves croft's navy-tinted chrome vocabulary onto the theme's surfaces, the way it moves it onto VS Code Light Modern for a light theme.
+**Surfaces (Croft Loch / Croft Present).** A theme that declares `surfaces = true` draws the workbench as layered tones instead of boxed panes, VS Code 2026's structure: the editor and terminal on the theme background, the side bar, activity bar, tab strip, panel title row and status bar on `chrome`, overlays on `raised`, and a `hairline` where two meet (each derived from `background` when the manifest omits it). Panes keep `Borders::ALL`'s one-cell inset and paint it as padding through `widgets/surface.rs`, so every rect, hit target and content position is the same as under a boxed theme; only what the frame cells show changes. The workbench draws the seams in `App::paint_surface_seams`, because only the layout knows where two surfaces meet; the focused pane shows an accent rule along its top edge instead of the gradient box (sweeping the full teal-to-orange brand gradient under `ambient_glow`); overlays get a one-eighth-block card edge and a one-cell shadow. `Theme::ui` moves croft's navy-tinted chrome vocabulary onto the theme's surfaces, the way it moves it onto VS Code Light Modern for a light theme.
+
+**Ambient backdrop glow (Croft Present).** A theme declaring `ambient_glow = true` (with optional `glow_top_left` / `glow_bottom_right` hex peaks, defaulting to Croft's presentation teal `#102826` and warm amber `#24140a`) runs `widgets::surface::paint_ambient_backdrop` once per frame after all panes and the status bar paint and before modals draw. Using a C2-smooth zero-`sqrt` radial falloff `(1 - d^2)^3`, it blends the dual-corner glow into resting pane surfaces (canvas at full strength, chrome and neutral hover fills slightly attenuated to preserve surface hierarchy) while leaving semantic fills, raised popups and explicit ANSI backgrounds intact. On Kitty-protocol terminals, above-background inline icon and welcome canvases (`z >= 0`) bake transparent so they composite over the glowing cells, while deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) placements keep `Color::Reset` backgrounds so images remain visible beneath popups; the raster minimap tints its own background pixels from the same field (deferred past `startup_gate::first_frame_pending()` on launch).
 
 **Integrated terminal.** Each pane is prefilled with `theme.editor_bg()` before the grid paints, so default-bg cells show the theme background even on Ghostty and Kitty, which ignore the `SetColors` OSC that iTerm2 honors. Its 16-color ANSI palette comes from the theme's `ansi` array via `set_palette`.
 
@@ -1479,6 +1483,8 @@ Per-tool output parsers. All node IDs are normalised to `::` separators so one p
 Loopback-port detection behind the PORTS panel. A stateful output-stream scraper runs in the terminal reader thread, watching for URL banners and `listening on :PORT` lines and emitting each port once, alongside a low-cadence lsof/ss socket poll scoped to the shell's process subtree. The module also holds the Cmd/Ctrl+click URL resolver.
 
 **The bare-announce regex needs a colon or the word `port`.** An announce verb followed by a plain count is ordinary output — `running 289 tests`, `Started 15 workers` — and fabricating a port from it offers to forward one nothing is listening on.
+
+**Idle polling.** The app backs unchanged socket snapshots off from 3 seconds to a maximum of 30 seconds. PTY output (including shell integration marks), terminal creation/removal, changed snapshots, failed/crashed scans, and the PORTS `r` refresh reset the cadence. On Linux, a shell with no children and no socket descriptors can skip its scoped process and socket scans. Croft still checks machine-wide listeners to retire stale ports. A prompt does not prove that background descendants have exited, so polling never stops while terminals exist; silent delayed listeners remain discoverable within the capped interval.
 
 **Subtree scoping answers only one question.** It says what should be SURFACED, never what is still UP. `poll_all_listening` is the unscoped companion the reconciliation uses, and it returns `None` (no evidence) rather than an empty set when neither tool runs.
 

@@ -112,6 +112,7 @@ pub static SETTINGS: &[Setting] = &[
     user("problems_scope").values(Values::OneOf(&["whole_project", "open_files"])),
     user("problems_project_scope").values(Values::OneOf(&["auto", "on", "off"])),
     user("build_column_unit").values(Values::OneOf(&["display", "byte", "char"])),
+    user("column_select_mode").values(Values::OneOf(&["vscode", "shift_alt"])),
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
@@ -133,6 +134,7 @@ pub static SETTINGS: &[Setting] = &[
     workspace("disable_quick_suggestions"),
     workspace("disable_inline_values"),
     workspace("disable_save_before_debug"),
+    workspace("quick_open_preview"),
     user("vim_mode"),
     user("multi_cursor_persist"),
     workspace("render_whitespace").values(Values::OneOf(&["selection", "all", "none"])),
@@ -181,6 +183,7 @@ pub static SETTINGS: &[Setting] = &[
     user("review_ai_prefix").values(Values::OptionalText),
     user("screen_reader"),
     user("screen_reader_command").values(Values::OptionalText),
+    user("software_cursor_blink"),
     user("codeql_cli_path").values(Values::OptionalText),
     user("locale")
         .applies(Applies::NextStart)

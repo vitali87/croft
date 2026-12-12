@@ -177,7 +177,7 @@ fn stream_turn_with(
     // connection. Version 2's only knob was a fixed per-read timeout, which
     // parked a blocked read (plus a helper thread and the socket) for up to
     // that timeout past the deadline on a peer that just went silent.
-    let agent = ureq3::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(5)))
         // Never follow redirects: the x-api-key header would be replayed to
         // the redirect target, so a loopback endpoint answering 302 could
@@ -500,9 +500,9 @@ fn ceiling_msg() -> String {
 /// second connect timeout also arrives as `Error::Timeout` and must keep
 /// its own name ("timeout: connect") instead of claiming ten minutes
 /// passed after five seconds.
-fn error_detail(e: &ureq3::Error) -> String {
+fn error_detail(e: &ureq::Error) -> String {
     match e {
-        ureq3::Error::Timeout(ureq3::Timeout::Global | ureq3::Timeout::PerCall) => ceiling_msg(),
+        ureq::Error::Timeout(ureq::Timeout::Global | ureq::Timeout::PerCall) => ceiling_msg(),
         other => other.to_string(),
     }
 }
@@ -529,11 +529,11 @@ fn is_timeout(e: &std::io::Error) -> bool {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
     ) || e
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<ureq3::Error>())
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
         .is_some_and(|u| {
             matches!(
                 u,
-                ureq3::Error::Timeout(ureq3::Timeout::Global | ureq3::Timeout::PerCall)
+                ureq::Error::Timeout(ureq::Timeout::Global | ureq::Timeout::PerCall)
             )
         })
 }
@@ -569,12 +569,12 @@ mod tests {
     /// the 10 minute ceiling" after 5 seconds misnames the failure.
     #[test]
     fn a_connect_timeout_is_not_reported_as_the_turn_ceiling() {
-        let connect = error_detail(&ureq3::Error::Timeout(ureq3::Timeout::Connect));
+        let connect = error_detail(&ureq::Error::Timeout(ureq::Timeout::Connect));
         assert!(
             !connect.contains("ceiling"),
             "a connect timeout is not the turn ceiling: {connect}"
         );
-        let global = error_detail(&ureq3::Error::Timeout(ureq3::Timeout::Global));
+        let global = error_detail(&ureq::Error::Timeout(ureq::Timeout::Global));
         assert!(
             global.contains("ceiling"),
             "the global timeout IS the ceiling: {global}"

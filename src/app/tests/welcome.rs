@@ -9,150 +9,158 @@ fn note_fixture(
     crate::release_notes::ReleaseNote { kind, summary }
 }
 
+/// Pure welcome layout math: note summary wrapping, recents height accounting
+/// for continuation rows, Start-list column geometry, and Croft Loch vertical
+/// plan priorities.
 #[test]
-fn welcome_note_summary_wraps_long_lines() {
-    let n = note_fixture(
+fn welcome_layout_math_wrapping_columns_and_plan_priorities() {
+    let feat = note_fixture(
         crate::release_notes::NoteKind::Feature,
         "Code Actions and Quick Fix on Cmd+., aggregated across every running language server in the workspace",
     );
-    let lines = wrapped_welcome_note_summary(&n, 42);
+    let lines = wrapped_welcome_note_summary(&feat, 42);
     assert!(lines.len() > 1, "long highlight summaries should wrap");
     for line in &lines {
         assert!(line.chars().count() <= welcome_note_summary_width(42) as usize);
     }
-}
 
-#[test]
-fn welcome_recents_height_accounts_for_wrapped_note_rows() {
-    let n = note_fixture(
+    let fix = note_fixture(
         crate::release_notes::NoteKind::Fix,
         "A reasonably long highlight summary that will certainly wrap to more than a single line in a narrow column",
     );
-    let h = welcome_recents_height(&[n], 42);
-    // header + blank + at least two wrapped rows.
+    let h = welcome_recents_height(&[fix], 42);
     assert!(
         h > 1 + 1 + 1,
         "height must include wrapped continuation rows; got {h}"
     );
+
+    assert_eq!(welcome_start_columns(15, 20), (19, 39));
+    assert_eq!(welcome_start_columns(13, 0), (17, 13));
+
+    // A 21-row editor: wordmark, tagline, Start (heading and four rows),
+    // then a card of two whole notes and the "+N more" row: 21 rows.
+    let plan = loch_welcome_plan(21, true, 4, true, &[3, 3, 2, 3, 2]);
+    assert_eq!(plan.logo_y, 0);
+    assert_eq!(plan.logo_h, 1);
+    assert_eq!(plan.tagline_y, 2);
+    assert_eq!(plan.start_y, Some(4));
+    assert_eq!(plan.chip_y, None);
+    assert_eq!((plan.card_y, plan.card_h, plan.notes), (10, 11, 2));
+    // Too short for any note: the card goes, the rest is centred.
+    let plan = loch_welcome_plan(14, true, 4, true, &[3, 3]);
+    assert_eq!(plan.notes, 0);
+    assert_eq!(plan.logo_y, 2, "nine rows centred in fourteen");
+    // No room for the Start list: the tour chip takes its place.
+    let plan = loch_welcome_plan(6, true, 4, true, &[3]);
+    assert_eq!((plan.start_y, plan.chip_y), (None, Some(4)));
+    // Every note fits: the picture grows, capped at fourteen rows.
+    let plan = loch_welcome_plan(40, false, 4, true, &[3, 3]);
+    assert_eq!(plan.logo_h, 14);
+    assert_eq!(plan.notes, 2);
+    assert_eq!(plan.logo_y, (40 - (14 + 2 + 6 + 12)) / 2);
+    // Not every note fits: the picture keeps its floor and the card drops a note.
+    let plan = loch_welcome_plan(23, false, 4, true, &[3, 3]);
+    assert_eq!((plan.logo_h, plan.notes), (4, 1));
 }
 
-/// The user dislikes underlined text in the welcome panel: it adds visual
-/// noise. Assert the rendered buffer contains zero cells with the UNDERLINED
-/// modifier so this preference is enforced by the test suite.
+/// #954: Croft Loch's welcome screen renders inline Markdown (`**bold**` and
+/// `` `code` ``) without markers, paints the raised release card with quiet
+/// `+`/`•` marks and muted italic tagline, avoids underlines and the removed
+/// slogan footer, and clamps cleanly in an 80x25 terminal with many notes.
 #[test]
-fn welcome_panel_renders_without_any_underlined_cells() {
+fn welcome_panel_renders_markdown_release_card_without_underlines_slogan_or_overflow() {
+    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.welcome.set_test_notes(vec![
-        note_fixture(crate::release_notes::NoteKind::Feature, "Did a new thing"),
+        note_fixture(
+            crate::release_notes::NoteKind::Feature,
+            "Press **Add Database** or `Cmd+K V` to start",
+        ),
         note_fixture(crate::release_notes::NoteKind::Fix, "Fixed an old thing"),
     ]);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 30,
-    };
-    let backend = ratatui::backend::TestBackend::new(area.width, area.height);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
+    let area = Rect::new(0, 0, 120, 44);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
     term.draw(|f| app.render_welcome(f, area)).unwrap();
-    let buffer = term.backend().buffer();
+    let buf = term.backend().buffer();
+
+    let rows: Vec<String> = (0..area.height)
+        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect();
     for y in 0..area.height {
         for x in 0..area.width {
-            let cell = &buffer[(x, y)];
+            let cell = &buf[(x, y)];
             assert!(
                 !cell.modifier.contains(Modifier::UNDERLINED),
-                "cell at ({x}, {y}) symbol={:?} has UNDERLINED set; the welcome panel must render no underlines",
+                "cell at ({x}, {y}) symbol={:?} has UNDERLINED set",
                 cell.symbol()
             );
-        }
-    }
-}
-
-/// #954: a note written in Markdown shows its `**bold**` text bold and its
-/// `` `code` `` in the code colour, with none of the markers on the card.
-#[test]
-fn welcome_notes_draw_inline_markdown_without_its_markers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.welcome.set_test_notes(vec![note_fixture(
-        crate::release_notes::NoteKind::Feature,
-        "Press **Add Database** or `Cmd+K V` to start",
-    )]);
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 30,
-    };
-    let backend = ratatui::backend::TestBackend::new(area.width, area.height);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render_welcome(f, area)).unwrap();
-    let buffer = term.backend().buffer();
-    let rows: Vec<String> = (0..area.height)
-        .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
-        .collect();
-    let (y, row) = rows
-        .iter()
-        .enumerate()
-        .find(|(_, r)| r.contains("Press Add Database or Cmd+K V to start"))
-        .expect("the note is shown without its markers");
-    assert!(!rows.iter().any(|r| r.contains("**") || r.contains('`')));
-    let at = |needle: &str| row[..row.find(needle).unwrap()].chars().count() as u16;
-    let cell = |x: u16| &buffer[(x, y as u16)];
-    assert!(cell(at("Add")).modifier.contains(Modifier::BOLD));
-    assert!(!cell(at("Press")).modifier.contains(Modifier::BOLD));
-    assert_ne!(
-        cell(at("Cmd")).fg,
-        cell(at("Press")).fg,
-        "code is drawn in its own colour"
-    );
-}
-
-#[test]
-fn welcome_panel_does_not_paint_the_blazingly_fast_slogan_footer() {
-    // The user asked to drop the chevron-bracketed
-    // "Blazingly fast by design. Secure by default. Loved by developers."
-    // line. Render the welcome panel into a buffer and confirm none
-    // of the slogan fragments appear anywhere on the canvas.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 120,
-        height: 40,
-    };
-    let backend = ratatui::backend::TestBackend::new(area.width, area.height);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render_welcome(f, area)).unwrap();
-    let buffer = term.backend().buffer();
-    for y in 0..area.height {
-        let mut row = String::new();
-        for x in 0..area.width {
-            row.push_str(buffer[(x, y)].symbol());
+            let s = cell.symbol();
+            assert!(
+                s != "\u{f135}" && s != "\u{f188}",
+                "no rocket or bug at ({x},{y})"
+            );
         }
         for needle in [
             "Blazingly fast by design",
             "Secure by default",
             "Loved by developers",
+            "**",
+            "`",
         ] {
             assert!(
-                !row.contains(needle),
-                "welcome row {y} still carries removed slogan {needle:?}: {row:?}"
+                !rows[y as usize].contains(needle),
+                "welcome row {y} unexpectedly carries {needle:?}: {:?}",
+                rows[y as usize]
             );
         }
     }
-}
 
-#[test]
-fn render_welcome_does_not_panic_in_default_80x25_with_many_notes() {
-    // Repro for the index-(41,70) panic at startup: ratatui's initial
-    // backend size is 80x25 before the alt-screen reflow. With a long
-    // highlights list the box could compute taller than 25, run past the
-    // buffer, and panic inside set_string — so clamp to the area.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let find = |needle: &str| -> (u16, u16) {
+        for (y, row) in rows.iter().enumerate() {
+            if let Some(i) = row.find(needle) {
+                return (row[..i].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen");
+    };
+
+    // Croft Loch raised release card header, version, and quiet note marks.
+    let (hx, hy) = find("What's new");
+    assert_eq!(buf[(hx, hy)].fg, t.strong(), "heading outranks notes");
+    assert!(buf[(hx, hy)].modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(hx, hy)].bg, t.raised(), "on the raised card");
+    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let vx = rows[hy as usize]
+        .find(&version)
+        .expect("the version on the header row") as u16;
+    assert!(vx > hx + 10, "the version right-aligned on the header");
+    assert_eq!(buf[(vx, hy)].fg, t.muted());
+
+    // Inline markdown rendering + muted `+` feature mark.
+    let (fx, fy) = find("Press Add Database or Cmd+K V to start");
+    assert_eq!(buf[(fx - 2, fy)].symbol(), "+");
+    assert_eq!(buf[(fx - 2, fy)].fg, t.muted(), "a muted mark, not teal");
+    assert_eq!(buf[(fx, fy)].fg, t.text());
+    let row = &rows[fy as usize];
+    let at = |needle: &str| row[..row.find(needle).unwrap()].chars().count() as u16;
+    assert!(buf[(at("Add"), fy)].modifier.contains(Modifier::BOLD));
+    assert!(!buf[(at("Press"), fy)].modifier.contains(Modifier::BOLD));
+    assert_ne!(
+        buf[(at("Cmd"), fy)].fg,
+        buf[(at("Press"), fy)].fg,
+        "code is drawn in its own colour"
+    );
+
+    // Fix note mark + calm italic tagline.
+    let (bx, by) = find("Fixed an old thing");
+    assert_eq!(buf[(bx - 2, by)].symbol(), "\u{2022}");
+    assert_eq!(buf[(bx - 2, by)].fg, t.muted());
+    let (tx, ty) = find(App::WELCOME_TAGLINE_CALM);
+    assert_eq!(buf[(tx, ty)].fg, t.muted());
+    assert!(buf[(tx, ty)].modifier.contains(Modifier::ITALIC));
+
+    // Overflow clamp at ratatui's initial 80x25 size with 40 long notes.
     app.welcome.set_test_notes(
         (0..40)
             .map(|_| {
@@ -163,31 +171,98 @@ fn render_welcome_does_not_panic_in_default_80x25_with_many_notes() {
             })
             .collect(),
     );
-    let area = Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 25,
-    };
-    let backend = ratatui::backend::TestBackend::new(area.width, area.height);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render_welcome(f, area)).unwrap();
+    let small = Rect::new(0, 0, 80, 25);
+    let mut small_term =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 25)).unwrap();
+    small_term.draw(|f| app.render_welcome(f, small)).unwrap();
 }
 
+/// Croft Black frames the welcome area with a full line box (`─│┌┐└┘`) so
+/// the editor boundary is visible, whereas Croft Loch uses blank padding on
+/// the canvas with zero box-drawing glyphs anywhere inside.
 #[test]
-fn welcome_tagline_constant_is_present() {
-    assert!(WELCOME_TAGLINE.contains("LIGHTWEIGHT"));
-    assert!(WELCOME_TAGLINE.contains("BLAZINGLY FAST"));
-    assert!(WELCOME_TAGLINE.contains("DEVELOPERS"));
+fn welcome_frame_boxes_croft_black_and_uses_borderless_padding_on_loch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let area = Rect::new(40, 0, 80, 40);
+    let render = |theme: crate::theme::Theme| {
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.apply_theme(theme);
+        let backend = ratatui::backend::TestBackend::new(120, 40);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| app.render_welcome(f, area)).unwrap();
+        term.backend().buffer().clone()
+    };
+    let black = render(crate::theme::Theme::BLACK);
+    let loch = render(crate::theme::Theme::LOCH);
+
+    // Croft Black paints all four borders and corners.
+    let (left, right, top, bot) = (
+        area.x,
+        area.x + area.width - 1,
+        area.y,
+        area.y + area.height - 1,
+    );
+    let left_bars = ((top + 1)..bot)
+        .filter(|&y| black[(left, y)].symbol() == "│")
+        .count();
+    let right_bars = ((top + 1)..bot)
+        .filter(|&y| black[(right, y)].symbol() == "│")
+        .count();
+    let top_bars = ((left + 1)..right)
+        .filter(|&x| black[(x, top)].symbol() == "─")
+        .count();
+    let bot_bars = ((left + 1)..right)
+        .filter(|&x| black[(x, bot)].symbol() == "─")
+        .count();
+    let inner_h = (bot - top - 1) as usize;
+    let inner_w = (right - left - 1) as usize;
+    assert!(
+        left_bars >= inner_h / 2,
+        "left edge underpainted: {left_bars}"
+    );
+    assert!(
+        right_bars >= inner_h / 2,
+        "right edge underpainted: {right_bars}"
+    );
+    assert!(top_bars >= inner_w / 2, "top edge underpainted: {top_bars}");
+    assert!(
+        bot_bars >= inner_w / 2,
+        "bottom edge underpainted: {bot_bars}"
+    );
+    assert_eq!(black[(left, top)].symbol(), "┌");
+    assert_eq!(black[(right, top)].symbol(), "┐");
+    assert_eq!(black[(left, bot)].symbol(), "└");
+    assert_eq!(black[(right, bot)].symbol(), "┘");
+
+    // Croft Loch uses blank padding with zero box-drawing glyphs.
+    let cells = |r: Rect| {
+        (r.top()..r.bottom()).flat_map(move |y| (r.left()..r.right()).map(move |x| (x, y)))
+    };
+    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
+    let frame: Vec<(u16, u16)> = cells(area).filter(|&p| !inner.contains(p.into())).collect();
+    assert_eq!(
+        frame
+            .iter()
+            .filter(|&&p| "─│┌┐└┘".contains(loch[p].symbol()))
+            .count(),
+        0,
+        "no line box around Croft Loch's welcome"
+    );
+    for &(x, y) in frame.iter().filter(|p| p.1 > area.y) {
+        assert_eq!(loch[(x, y)].symbol(), " ", "padding at ({x}, {y})");
+    }
+    for (x, y) in cells(inner) {
+        assert!(
+            !"─│┌┐└┘╭╮╰╯".contains(loch[(x, y)].symbol()),
+            "a line-box glyph at ({x}, {y}) on Croft Loch's welcome"
+        );
+    }
 }
 
-/// #1843: the version never shares a cell with the logo or the tagline, at
-/// any window size and whatever height the release-note card takes. The
-/// logo's cells are the image's, edge to edge; the tagline's last column
-/// reaches the badge's first, and once painted over its corner. Croft
-/// Black boxes the version beside the logo; Croft Loch's picture logo sets it
-/// as a one-row pill on the box's middle row, in the same columns (the
-/// picture path is forced here: its cells stay blank while it bakes).
+/// #1843: the version never shares a cell with the logo or the tagline across
+/// window sizes and themes (boxed beside the logo on Croft Black, a one-row
+/// pill beside the picture logo on Croft Loch, or a centred pill two cells
+/// after Croft Loch's text wordmark).
 #[test]
 fn the_welcome_version_never_overlaps_the_logo_or_the_tagline() {
     let tmp = tempfile::tempdir().unwrap();
@@ -219,8 +294,6 @@ fn the_welcome_version_never_overlaps_the_logo_or_the_tagline() {
                         .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
                         .collect();
                     let logo = *app.overlays.welcome.layout().expect("laid out");
-                    // Beside the logo or in the row under it; the release-note
-                    // card further down names the version too.
                     let hits: Vec<(u16, u16)> = rows
                         .iter()
                         .enumerate()
@@ -287,43 +360,57 @@ fn the_welcome_version_never_overlaps_the_logo_or_the_tagline() {
             "the version under a narrow logo must be exercised"
         );
     }
+
+    // Croft Loch text wordmark path: version pill sits two cells after `cr<>ft`
+    // and the pair centres as one group across every width.
+    let pill_label = format!(" v{} ", env!("CARGO_PKG_VERSION"));
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for w in (30..=200).step_by(7) {
+        let area = Rect::new(0, 0, w, 36);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 36)).unwrap();
+        term.draw(|f| app.render_welcome(f, area)).unwrap();
+        let buf = term.backend().buffer();
+        let logo = *app.overlays.welcome.layout().expect("laid out");
+        assert_eq!((logo.cell_w, logo.cell_h), (6, 1), "the wordmark's cells");
+        let row: String = (0..w).map(|x| buf[(x, logo.cell_y)].symbol()).collect();
+        let mark_x = row.find("cr<>ft").expect("the wordmark") as u16;
+        assert_eq!(mark_x, logo.cell_x);
+        let cap = mark_x + 6 + 2;
+        assert_eq!(buf[(cap - 1, logo.cell_y)].symbol(), " ", "a 2-cell gap");
+        assert_eq!(buf[(cap, logo.cell_y)].symbol(), "\u{2590}", "pill cap");
+        let label: String = (cap + 1..cap + 1 + pill_label.len() as u16)
+            .map(|x| buf[(x, logo.cell_y)].symbol())
+            .collect();
+        assert_eq!(label, pill_label, "version inside the pill at {w}");
+        let end = cap + 1 + pill_label.len() as u16;
+        assert_eq!(buf[(end, logo.cell_y)].symbol(), "\u{258c}");
+        let (inner_l, inner_r) = (area.x + 1, area.right() - 1);
+        let (left, right) = (mark_x - inner_l, inner_r - (end + 1));
+        assert!(
+            left.abs_diff(right) <= 1,
+            "centred at {w}: {left} vs {right}"
+        );
+    }
 }
 
+/// The bundled welcome logo PNG is valid and decodable, and feeding it through
+/// `fit_image` + `build_inline_image_osc` yields an OSC-1337 PNG whose corner
+/// pixels match the theme's opaque editor background.
 #[test]
-fn welcome_logo_png_asset_is_present_and_decodable() {
-    // Regression guard for the welcome screen: the bundled logo asset
-    // must remain a valid PNG so the OSC-1337 path can bake it. If
-    // someone replaces it with a half-block fallback or empties the
-    // asset, this catches it on every CI run.
+fn welcome_image_bake_produces_osc1337_carrying_logo_pixels() {
     let bytes = crate::iterm2_inline::WELCOME_LOGO_PNG;
     assert!(bytes.len() > 1024, "welcome logo asset suspiciously small");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG file");
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+    let src = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("welcome logo PNG must decode");
-    assert!(img.width() > 0 && img.height() > 0);
-}
+    assert!(src.width() > 0 && src.height() > 0);
 
-#[test]
-fn welcome_image_bake_produces_osc1337_carrying_logo_pixels() {
-    // End-to-end regression for the welcome render path: feeding the
-    // bundled logo PNG through the same `fit_image` + `build_inline_image_osc`
-    // pipeline `render_welcome` uses must yield an OSC-1337 sequence
-    // that (a) starts with the iTerm2 introducer, (b) advertises the
-    // requested cell dimensions, and (c) carries an opaque canvas
-    // filled with `EDITOR_BG_RGB`. If anyone swaps OSC-1337 for a
-    // half-block or text fallback, this test will refuse to compile
-    // or fail the byte assertions.
-    let canvas_w = 48u32 * 8; // approx welcome cell w * cell pixel w
+    let canvas_w = 48u32 * 8;
     let canvas_h = 14u32 * 16;
     let bg_rgb = crate::theme::Theme::DARK_BLUE.editor_bg_rgb();
     let bg = image::Rgba([bg_rgb.0, bg_rgb.1, bg_rgb.2, 0xff]);
-    let baked = crate::iterm2_inline::fit_image(
-        crate::iterm2_inline::WELCOME_LOGO_PNG,
-        canvas_w,
-        canvas_h,
-        bg,
-    )
-    .expect("baked welcome PNG");
+    let baked =
+        crate::iterm2_inline::fit_image(bytes, canvas_w, canvas_h, bg).expect("baked welcome PNG");
     assert_eq!(
         &baked[..8],
         b"\x89PNG\r\n\x1a\n",
@@ -335,8 +422,6 @@ fn welcome_image_bake_produces_osc1337_carrying_logo_pixels() {
     assert!(osc.contains("width=48"));
     assert!(osc.contains("height=14"));
 
-    // Verify the canvas corner pixels are exactly the dark-blue theme bg so
-    // the welcome image bg matches the sRGB-decoded session bg.
     let img = image::load_from_memory_with_format(&baked, image::ImageFormat::Png)
         .unwrap()
         .to_rgba8();
@@ -366,12 +451,12 @@ fn cells_text(buf: &ratatui::buffer::Buffer, area: crate::app::WelcomeLayout) ->
     text
 }
 
-/// #1973: the frame that lays the welcome screen out never waits for its
-/// logo. The bake runs on a thread of its own, the logo's cells stay blank
-/// rather than flashing the text label, and the picture goes up once it
-/// lands.
+/// #1973: the welcome logo bakes off the UI thread (cells stay blank until
+/// the bake lands with matching dimensions and dirties the overlay), and when
+/// no inline image protocol is available it falls back to `"croft"` on Croft
+/// Black and `"cr<>ft"` (with brand-orange `<>`) on Croft Loch.
 #[test]
-fn the_welcome_logo_bakes_off_the_ui_thread() {
+fn welcome_logo_bakes_off_ui_thread_and_falls_back_without_protocol() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
@@ -399,10 +484,41 @@ fn the_welcome_logo_bakes_off_the_ui_thread() {
         "the logo was baked for another layout"
     );
     assert!(app.overlays.welcome.is_dirty(), "the logo is due on screen");
+
+    for (theme, label) in [
+        (crate::theme::Theme::BLACK, "croft"),
+        (crate::theme::Theme::LOCH, "cr<>ft"),
+    ] {
+        let mut fallback = App::new(tmp.path().to_path_buf()).unwrap();
+        fallback.apply_theme(theme);
+        fallback.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+        fallback.cell_pixel = Some((8, 16));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| fallback.render_welcome(f, f.area())).unwrap();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(500),
+            "the welcome logo bake to land",
+            || fallback.poll_welcome_bake(),
+        );
+        assert!(fallback.overlays.welcome.image_is_none());
+        term.draw(|f| fallback.render_welcome(f, f.area())).unwrap();
+        let logo = *fallback.overlays.welcome.layout().expect("laid out");
+        let buf = term.backend().buffer();
+        let text = cells_text(buf, logo);
+        assert!(text.contains(label), "{label:?} in {text:?}");
+        if theme.surfaces().is_some() {
+            let at = text.find("<>").unwrap();
+            let (x, y) = (
+                logo.cell_x + (at as u16 % logo.cell_w),
+                logo.cell_y + (at as u16 / logo.cell_w),
+            );
+            assert_eq!(buf[(x, y)].fg, crate::theme::BRAND_ORANGE);
+        }
+    }
 }
 
-/// A bake for a layout the welcome screen has since left is dropped: only
-/// the picture for the layout on screen ever goes up.
+/// #2927: a bake for a layout the welcome screen has since left is dropped:
+/// only the picture for the layout on screen ever goes up.
 #[test]
 fn a_welcome_logo_baked_for_an_old_layout_never_goes_up() {
     let tmp = tempfile::tempdir().unwrap();
@@ -416,11 +532,6 @@ fn a_welcome_logo_baked_for_an_old_layout_never_goes_up() {
     narrow.draw(|f| app.render_welcome(f, f.area())).unwrap();
     let new = *app.overlays.welcome.layout().expect("laid out");
     assert_ne!(old, new, "the two sizes must lay the logo out apart");
-    // Croft bakes one picture at a time, so two bakes run here in a row: the
-    // one for the old layout lands, is found stale and gives way to a bake
-    // for the new layout, and that one goes up. Each gets one bake's time
-    // (#2927). `landed` keeps a picture that went up early (a stale one, if
-    // the drop ever broke) for the assertion below instead of a time-out.
     let mut landed = false;
     crate::test_budget::await_spawned(
         std::time::Duration::from_millis(500),
@@ -449,57 +560,37 @@ fn a_welcome_logo_baked_for_an_old_layout_never_goes_up() {
     );
 }
 
-/// A logo that cannot be baked at all (no image protocol to send it with)
-/// falls back to the text label: the plain name on Croft Black, the
-/// `cr<>ft` wordmark on Croft Loch, its `<>` in the brand orange.
+/// `consume_welcome_image_clear` is a no-op while blank or never shown,
+/// consumes a reposition clear request while blank, and fires once when a
+/// file opens over a displayed welcome image.
 #[test]
-fn a_welcome_logo_that_fails_to_bake_falls_back_to_the_label() {
-    for (theme, label) in [
-        (crate::theme::Theme::BLACK, "croft"),
-        (crate::theme::Theme::LOCH, "cr<>ft"),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.apply_theme(theme);
-        app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
-        app.cell_pixel = Some((8, 16));
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        term.draw(|f| app.render_welcome(f, f.area())).unwrap();
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_millis(500),
-            "the welcome logo bake to land",
-            || app.poll_welcome_bake(),
-        );
-        assert!(app.overlays.welcome.image_is_none());
-        term.draw(|f| app.render_welcome(f, f.area())).unwrap();
-        let logo = *app.overlays.welcome.layout().expect("laid out");
-        let buf = term.backend().buffer();
-        let text = cells_text(buf, logo);
-        assert!(text.contains(label), "{label:?} in {text:?}");
-        if theme.surfaces().is_some() {
-            let at = text.find("<>").unwrap();
-            let (x, y) = (
-                logo.cell_x + (at as u16 % logo.cell_w),
-                logo.cell_y + (at as u16 / logo.cell_w),
-            );
-            assert_eq!(buf[(x, y)].fg, crate::theme::BRAND_ORANGE);
-        }
-    }
-}
-
-#[test]
-fn consume_welcome_image_clear_fires_once_when_editor_opens_a_file() {
-    // Repro for the "logo bleeds through under an open file" bug:
-    // after the welcome OSC-1337 has been written to iTerm, opening a
-    // file must signal a one-shot screen clear so ratatui repaints
-    // every cell on the next draw and iTerm's image cache for those
-    // cells is wiped.
+fn consume_welcome_image_clear_tracks_display_reposition_and_file_open() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.welcome.set_displayed(true);
     let f = tmp.path().join("hi.txt");
     std::fs::write(&f, "hi").unwrap();
+
+    // Blank editor with displayed welcome image: no clear.
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.overlays.welcome.set_displayed(true);
+    assert!(!app.consume_welcome_image_clear());
+    assert!(
+        app.overlays.welcome.is_displayed(),
+        "flag must NOT reset while image is still meant to show"
+    );
+
+    // Explicit reposition clear while blank consumes both flags.
+    app.overlays.welcome.request_clear();
+    assert!(app.consume_welcome_image_clear());
+    assert!(!app.overlays.welcome.is_displayed());
+    assert!(!app.overlays.welcome.clear_requested());
+
+    // Never displayed when a file opens: no clear.
+    app.overlays.welcome.set_displayed(false);
     app.editor.open_pinned(&f).unwrap();
+    assert!(!app.consume_welcome_image_clear());
+
+    // Displayed when a file is open: fires once and resets.
+    app.overlays.welcome.set_displayed(true);
     assert!(app.consume_welcome_image_clear(), "first call must fire");
     assert!(
         !app.overlays.welcome.is_displayed(),
@@ -511,288 +602,12 @@ fn consume_welcome_image_clear_fires_once_when_editor_opens_a_file() {
     );
 }
 
+/// Croft Loch's Start list sits above the card in its text column, aligns all
+/// keycaps four cells past the widest label, hugs its painted width with one
+/// cell of hover lift and click padding on each side, includes the tour row,
+/// and dispatches actions on click.
 #[test]
-fn consume_welcome_image_clear_is_noop_while_editor_pane_is_blank() {
-    // The image is still meant to be visible, so don't clear.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.welcome.set_displayed(true);
-    assert!(!app.consume_welcome_image_clear());
-    assert!(
-        app.overlays.welcome.is_displayed(),
-        "flag must NOT reset while image is still meant to show"
-    );
-}
-
-#[test]
-fn consume_welcome_image_clear_handles_reposition_request_while_blank() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.welcome.set_displayed(true);
-    app.overlays.welcome.request_clear();
-
-    assert!(app.consume_welcome_image_clear());
-    assert!(!app.overlays.welcome.is_displayed());
-    assert!(!app.overlays.welcome.clear_requested());
-}
-
-#[test]
-fn consume_welcome_image_clear_is_noop_when_image_was_never_shown() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.overlays.welcome.set_displayed(false);
-    let f = tmp.path().join("hi.txt");
-    std::fs::write(&f, "hi").unwrap();
-    app.editor.open_pinned(&f).unwrap();
-    assert!(!app.consume_welcome_image_clear());
-}
-
-#[test]
-fn welcome_paints_a_full_bordered_box_around_the_editor_area() {
-    // Without a visible envelope, users on the welcome page can't
-    // perceive that the explorer is resizable and can't see where the
-    // editor pane ends. Regression guard: the welcome render must
-    // paint a full Borders::ALL frame around `area` so all four edges
-    // are perceptible. On a boxed theme: Croft Loch's seams do that job.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.apply_theme(crate::theme::Theme::BLACK);
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    let area = ratatui::layout::Rect::new(40, 0, 80, 40);
-    term.draw(|f| app.render_welcome(f, area)).unwrap();
-    let buf = term.backend().buffer();
-    let left = area.x;
-    let right = area.x + area.width - 1;
-    let top = area.y;
-    let bot = area.y + area.height - 1;
-    // Vertical edges: left and right columns must be vertical bars on
-    // most rows (corners use ─/└/┌/┘).
-    let mut left_bars = 0;
-    let mut right_bars = 0;
-    for y in (top + 1)..bot {
-        if buf[(left, y)].symbol() == "│" {
-            left_bars += 1;
-        }
-        if buf[(right, y)].symbol() == "│" {
-            right_bars += 1;
-        }
-    }
-    let inner_h = (bot - top - 1) as usize;
-    assert!(
-        left_bars >= inner_h / 2,
-        "left edge underpainted: {left_bars}"
-    );
-    assert!(
-        right_bars >= inner_h / 2,
-        "right edge underpainted: {right_bars}"
-    );
-    // Horizontal edges: top and bottom rows must be horizontal bars on
-    // most columns.
-    let mut top_bars = 0;
-    let mut bot_bars = 0;
-    for x in (left + 1)..right {
-        if buf[(x, top)].symbol() == "─" {
-            top_bars += 1;
-        }
-        if buf[(x, bot)].symbol() == "─" {
-            bot_bars += 1;
-        }
-    }
-    let inner_w = (right - left - 1) as usize;
-    assert!(top_bars >= inner_w / 2, "top edge underpainted: {top_bars}");
-    assert!(
-        bot_bars >= inner_w / 2,
-        "bottom edge underpainted: {bot_bars}"
-    );
-    // Corners.
-    assert_eq!(buf[(left, top)].symbol(), "┌");
-    assert_eq!(buf[(right, top)].symbol(), "┐");
-    assert_eq!(buf[(left, bot)].symbol(), "└");
-    assert_eq!(buf[(right, bot)].symbol(), "┘");
-}
-
-/// Croft Loch draws the welcome page the way it draws an open editor: its
-/// frame is padding on the canvas, not a line box, and the page inside it
-/// is drawn in seams and surfaces too: no box-drawing glyph anywhere, the
-/// release card a raised surface rather than the gradient box.
-#[test]
-fn croft_loch_welcome_is_padding_on_the_canvas_with_the_boxed_inset() {
-    let tmp = tempfile::tempdir().unwrap();
-    let area = Rect::new(40, 0, 80, 40);
-    let render = |theme: crate::theme::Theme| {
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.apply_theme(theme);
-        let backend = ratatui::backend::TestBackend::new(120, 40);
-        let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| app.render_welcome(f, area)).unwrap();
-        term.backend().buffer().clone()
-    };
-    let black = render(crate::theme::Theme::BLACK);
-    let loch = render(crate::theme::Theme::LOCH);
-    let cells = |r: Rect| {
-        (r.top()..r.bottom()).flat_map(move |y| (r.left()..r.right()).map(move |x| (x, y)))
-    };
-    let inner = Rect::new(area.x + 1, area.y + 1, area.width - 2, area.height - 2);
-    let frame: Vec<(u16, u16)> = cells(area).filter(|&p| !inner.contains(p.into())).collect();
-    let lines = |b: &ratatui::buffer::Buffer| {
-        frame
-            .iter()
-            .filter(|&&p| "─│┌┐└┘".contains(b[p].symbol()))
-            .count()
-    };
-    assert!(lines(&black) > 0, "Croft Black keeps its box");
-    assert_eq!(lines(&loch), 0, "no line box around Croft Loch's welcome");
-    // Below the top row, which carries the layout icons, the frame is blank.
-    for &(x, y) in frame.iter().filter(|p| p.1 > area.y) {
-        assert_eq!(loch[(x, y)].symbol(), " ", "padding at ({x}, {y})");
-    }
-    for (x, y) in cells(inner) {
-        assert!(
-            !"─│┌┐└┘╭╮╰╯".contains(loch[(x, y)].symbol()),
-            "a line-box glyph at ({x}, {y}) on Croft Loch's welcome"
-        );
-    }
-}
-
-/// Croft Loch's release card: a raised surface with a quiet rim, headed
-/// "What's new" in the strong ink, bold (a heading outranks its notes), with
-/// the version right-aligned in the muted ink, its notes marked `+`
-/// (feature) and `•` (fix) in the muted ink rather than a rocket and a bug.
-#[test]
-fn croft_loch_release_card_is_a_raised_surface_with_quiet_marks() {
-    let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.welcome.set_test_notes(vec![
-        note_fixture(crate::release_notes::NoteKind::Feature, "Did a new thing"),
-        note_fixture(crate::release_notes::NoteKind::Fix, "Fixed an old thing"),
-    ]);
-    let area = Rect::new(0, 0, 120, 44);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 44)).unwrap();
-    term.draw(|f| app.render_welcome(f, area)).unwrap();
-    let buf = term.backend().buffer();
-    let find = |needle: &str| -> (u16, u16) {
-        for y in 0..area.height {
-            let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
-            if let Some(i) = row.find(needle) {
-                return (row[..i].chars().count() as u16, y);
-            }
-        }
-        panic!("{needle} not on screen");
-    };
-    let (hx, hy) = find("What's new");
-    assert_eq!(
-        buf[(hx, hy)].fg,
-        t.strong(),
-        "the heading outranks the notes"
-    );
-    assert!(buf[(hx, hy)].modifier.contains(Modifier::BOLD));
-    assert_eq!(buf[(hx, hy)].bg, t.raised(), "on the raised card");
-    let header: String = (0..area.width).map(|x| buf[(x, hy)].symbol()).collect();
-    let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let vx = header
-        .find(&version)
-        .expect("the version on the header row") as u16;
-    assert!(vx > hx + 10, "the version right-aligned on the header");
-    assert_eq!(buf[(vx, hy)].fg, t.muted());
-    let (fx, fy) = find("Did a new thing");
-    assert_eq!(buf[(fx - 2, fy)].symbol(), "+");
-    assert_eq!(buf[(fx - 2, fy)].fg, t.muted(), "a muted mark, not teal");
-    assert_eq!(buf[(fx, fy)].fg, t.text());
-    let (bx, by) = find("Fixed an old thing");
-    assert_eq!(buf[(bx - 2, by)].symbol(), "\u{2022}");
-    assert_eq!(buf[(bx - 2, by)].fg, t.muted());
-    for (x, y) in (0..area.height).flat_map(|y| (0..area.width).map(move |x| (x, y))) {
-        let s = buf[(x, y)].symbol();
-        assert!(
-            s != "\u{f135}" && s != "\u{f188}",
-            "no rocket or bug at ({x},{y})"
-        );
-    }
-    // The tagline is the calm one, muted and italic.
-    let (tx, ty) = find(App::WELCOME_TAGLINE_CALM);
-    assert_eq!(buf[(tx, ty)].fg, t.muted());
-    assert!(buf[(tx, ty)].modifier.contains(Modifier::ITALIC));
-}
-
-/// Croft Loch's welcome offers a Start list when the window has the
-/// height: each action with its chord as keycaps (the palette's own chord
-/// text), and a click runs it. The tour rides along as a row.
-#[test]
-fn croft_loch_welcome_start_list_shows_keycaps_and_runs_on_click() {
-    let tmp = tempfile::tempdir().unwrap();
-    let area = Rect::new(0, 0, 120, 50);
-    let draw = |app: &mut App| {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 50)).unwrap();
-        term.draw(|f| app.render_welcome(f, area)).unwrap();
-        term.backend().buffer().clone()
-    };
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.welcome.set_test_notes(long_test_note());
-    app.tour_done = false;
-    let buf = draw(&mut app);
-    let rows: Vec<String> = (0..area.height)
-        .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
-        .collect();
-    let row_of = |needle: &str| rows.iter().position(|r| r.contains(needle));
-    let start = row_of("Start").expect("the Start heading");
-    let new_file = row_of("New File").expect("a New File row");
-    let card = row_of("deliberately").expect("the card is whole");
-    assert!(
-        start < new_file && new_file < card,
-        "Start sits above the card"
-    );
-    assert!(rows[card..].iter().any(|r| r.contains("cardclip-endcap.")));
-    let quick = crate::widgets::command_palette::platform_hint("Cmd+P");
-    let (_, key) = quick.split_once('+').unwrap();
-    let go_to = row_of("Go to File").unwrap();
-    assert!(
-        rows[go_to].contains(&format!(" {key} ")),
-        "the chord as keycaps: {:?}",
-        rows[go_to]
-    );
-    // The tour is a row of the list, and its click target.
-    let tour = row_of("Take the Tour").unwrap();
-    assert_eq!(app.welcome_tour_button.y, tour as u16);
-    assert_eq!(
-        rows.iter().filter(|r| r.contains("Take the Tour")).count(),
-        1
-    );
-
-    let rects = app.welcome.start_rows().to_vec();
-    let palette = rects
-        .iter()
-        .find(|(_, a)| *a == crate::app::welcome::StartAction::CommandPalette)
-        .unwrap()
-        .0;
-    assert!(app.click_welcome_start(palette.x + 3, palette.y));
-    assert!(app.command_palette.is_some(), "the palette opened");
-    app.close_all_modals_for_test();
-    let go = rects
-        .iter()
-        .find(|(_, a)| {
-            *a == crate::app::welcome::StartAction::Command(
-                crate::widgets::command_palette::Command::QuickOpen,
-            )
-        })
-        .unwrap()
-        .0;
-    assert!(app.click_welcome_start(go.x + 3, go.y));
-    assert!(app.file_finder.is_some(), "Go to File opened the finder");
-    assert!(
-        !app.click_welcome_start(go.x + 3, go.y + 30),
-        "not on a row"
-    );
-}
-
-/// Croft Loch's Start list pairs each chord with its label: the list hangs
-/// from the card's text column, its keycaps in one column four cells past
-/// the widest label, and it is only as wide as that, not the card's whole
-/// column. Each row's lift and click rect is the painted list and a cell
-/// either side, nothing more. "Start" is a heading in the strong ink, bold.
-#[test]
-fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
+fn croft_loch_start_list_geometry_hover_and_click_actions() {
     let t = crate::theme::tones(crate::theme::Theme::LOCH).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -806,7 +621,6 @@ fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
         term.backend().buffer().clone()
     };
     let buf = draw(&mut app);
-    // One char per cell, so a char index is a column.
     let rows: Vec<String> = (0..h)
         .map(|y| {
             (0..w)
@@ -823,16 +637,34 @@ fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
         let r = &rows[y as usize];
         r[..r.find(needle).unwrap()].chars().count() as u16
     };
+
     let start = row_of("Start   ");
-    let x0 = col(start, "Start");
-    assert_eq!(
-        buf[(x0, start)].fg,
-        t.strong(),
-        "the heading outranks its rows"
+    let new_file = row_of("New File");
+    let card_body = row_of("deliberately");
+    assert!(
+        start < new_file && new_file < card_body,
+        "Start sits above the card"
     );
+    assert!(
+        rows[card_body as usize..]
+            .iter()
+            .any(|r| r.contains("cardclip-endcap."))
+    );
+
+    let x0 = col(start, "Start");
+    assert_eq!(buf[(x0, start)].fg, t.strong(), "heading outranks its rows");
     assert!(buf[(x0, start)].modifier.contains(Modifier::BOLD));
     let card = row_of("What's new");
     assert_eq!(col(card, "What's new"), x0, "the card's text column");
+
+    let quick = crate::widgets::command_palette::platform_hint("Cmd+P");
+    let (_, key_cap) = quick.split_once('+').unwrap();
+    let go_to = row_of("Go to File");
+    assert!(
+        rows[go_to as usize].contains(&format!(" {key_cap} ")),
+        "the chord as keycaps: {:?}",
+        rows[go_to as usize]
+    );
 
     let widest = "Command Palette".len() as u16;
     let keys_x = x0 + widest + 4;
@@ -849,8 +681,13 @@ fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
         );
     }
 
-    // Only as wide as it needs: the row rects end a cell past the last
-    // painted keycap, well inside the card's text column.
+    let tour = row_of("Take the Tour");
+    assert_eq!(app.welcome_tour_button.y, tour);
+    assert_eq!(
+        rows.iter().filter(|r| r.contains("Take the Tour")).count(),
+        1
+    );
+
     let painted_right = app
         .welcome
         .start_rows()
@@ -879,8 +716,7 @@ fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
         );
     }
 
-    // The lift is the rect: its last cell lifts, the cell past it does not,
-    // and a click lands exactly where the lift is.
+    // Hover lift matches the rect; clicking edges and actions behaves as expected.
     let palette = app
         .welcome
         .start_rows()
@@ -897,14 +733,25 @@ fn croft_loch_start_keycaps_sit_in_one_column_beside_the_labels() {
     assert!(!app.click_welcome_start(palette.right(), palette.y));
     assert!(app.click_welcome_start(palette.right() - 1, palette.y));
     assert!(app.command_palette.is_some(), "the palette opened");
-}
 
-/// The Start list's columns: the keycaps a fixed gap past the widest label,
-/// and the list as wide as the labels and keycaps, or the labels alone.
-#[test]
-fn welcome_start_columns_put_the_keycaps_a_gap_past_the_widest_label() {
-    assert_eq!(welcome_start_columns(15, 20), (19, 39));
-    assert_eq!(welcome_start_columns(13, 0), (17, 13));
+    app.close_all_modals_for_test();
+    let go = app
+        .welcome
+        .start_rows()
+        .iter()
+        .find(|(_, a)| {
+            *a == crate::app::welcome::StartAction::Command(
+                crate::widgets::command_palette::Command::QuickOpen,
+            )
+        })
+        .unwrap()
+        .0;
+    assert!(app.click_welcome_start(go.x + 3, go.y));
+    assert!(app.file_finder.is_some(), "Go to File opened the finder");
+    assert!(
+        !app.click_welcome_start(go.x + 3, go.y + 30),
+        "not on a row"
+    );
 }
 
 /// Five notes for the Croft Loch layout tests, each wrapping to a few rows
@@ -944,12 +791,12 @@ const FIVE_NOTE_ENDS: [&str; 5] = [
     "note-five-end.",
 ];
 
-/// Croft Loch's welcome keeps the Start list before the release card: in a
-/// short editor the card gives up notes, whole ones, and says how many with
-/// a "+N more" line, rather than the Start list giving way. The notes it
-/// keeps are the first ones, each ending inside the card.
+/// Croft Loch keeps the Start list ahead of the release card across heights
+/// 8..=50 (dropping whole trailing notes with a `+N more` footer), and in a
+/// full 140x36 layout with sidebar and terminal open aligns wordmark,
+/// tagline, Start list, and shortened card while answering mouse clicks.
 #[test]
-fn croft_loch_release_card_shortens_before_the_start_list_goes() {
+fn croft_loch_release_card_shortens_and_fits_short_editor() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.welcome.set_test_notes(five_test_notes());
@@ -964,9 +811,6 @@ fn croft_loch_release_card_shortens_before_the_start_list_goes() {
             .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        // Wordmark (1), tagline (2), Start heading and four rows (6): the
-        // Start list shows from 9 inner rows, the frame's two padding rows
-        // on top.
         assert_eq!(
             text.contains("New File"),
             h >= 11,
@@ -1000,100 +844,11 @@ fn croft_loch_release_card_shortens_before_the_start_list_goes() {
         }
     }
     assert!(seen_short, "a shortened card must be exercised");
-}
 
-/// The Croft Loch welcome plan's priorities: the wordmark, the tagline and
-/// the Start list first, the card shortened to whole notes after them, a
-/// tour chip where the Start list cannot fit, and the picture logo growing
-/// only once every note fits. Blocks sit one row apart, centred.
-#[test]
-fn croft_loch_welcome_plan_keeps_its_priorities() {
-    // A 21-row editor: wordmark, tagline, Start (heading and four rows),
-    // then a card of two whole notes and the "+N more" row: 21 rows.
-    let plan = loch_welcome_plan(21, true, 4, true, &[3, 3, 2, 3, 2]);
-    assert_eq!(plan.logo_y, 0);
-    assert_eq!(plan.logo_h, 1);
-    assert_eq!(plan.tagline_y, 2);
-    assert_eq!(plan.start_y, Some(4));
-    assert_eq!(plan.chip_y, None);
-    assert_eq!((plan.card_y, plan.card_h, plan.notes), (10, 11, 2));
-    // Too short for any note: the card goes, the rest is centred.
-    let plan = loch_welcome_plan(14, true, 4, true, &[3, 3]);
-    assert_eq!(plan.notes, 0);
-    assert_eq!(plan.logo_y, 2, "nine rows centred in fourteen");
-    // No room for the Start list: the tour chip takes its place.
-    let plan = loch_welcome_plan(6, true, 4, true, &[3]);
-    assert_eq!((plan.start_y, plan.chip_y), (None, Some(4)));
-    // Every note fits: the picture grows, capped at fourteen rows.
-    let plan = loch_welcome_plan(40, false, 4, true, &[3, 3]);
-    assert_eq!(plan.logo_h, 14);
-    assert_eq!(plan.notes, 2);
-    assert_eq!(plan.logo_y, (40 - (14 + 2 + 6 + 12)) / 2);
-    // Not every note fits: the picture keeps its floor and the card gives
-    // up a note.
-    let plan = loch_welcome_plan(23, false, 4, true, &[3, 3]);
-    assert_eq!((plan.logo_h, plan.notes), (4, 1));
-}
-
-/// Croft Loch's wordmark carries the version as a pill two cells after it,
-/// the pair centred as one group on the page's axis, at every width; the
-/// logo's cells are the wordmark's, so nothing else lands on them.
-#[test]
-fn croft_loch_version_pill_sits_two_cells_after_the_wordmark() {
-    let tmp = tempfile::tempdir().unwrap();
-    let version = format!(" v{} ", env!("CARGO_PKG_VERSION"));
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for w in (30..=200).step_by(7) {
-        let area = Rect::new(0, 0, w, 36);
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 36)).unwrap();
-        term.draw(|f| app.render_welcome(f, area)).unwrap();
-        let buf = term.backend().buffer();
-        let logo = *app.overlays.welcome.layout().expect("laid out");
-        assert_eq!((logo.cell_w, logo.cell_h), (6, 1), "the wordmark's cells");
-        let row: String = (0..w).map(|x| buf[(x, logo.cell_y)].symbol()).collect();
-        let mark_x = row.find("cr<>ft").expect("the wordmark") as u16;
-        assert_eq!(mark_x, logo.cell_x);
-        let cap = mark_x + 6 + 2;
-        assert_eq!(buf[(cap - 1, logo.cell_y)].symbol(), " ", "a 2-cell gap");
-        assert_eq!(
-            buf[(cap, logo.cell_y)].symbol(),
-            "\u{2590}",
-            "the pill's cap"
-        );
-        let label: String = (cap + 1..cap + 1 + version.len() as u16)
-            .map(|x| buf[(x, logo.cell_y)].symbol())
-            .collect();
-        assert_eq!(label, version, "the version inside the pill at {w}");
-        let end = cap + 1 + version.len() as u16;
-        assert_eq!(buf[(end, logo.cell_y)].symbol(), "\u{258c}");
-        // One group on the axis: as much room left of the wordmark as
-        // right of the pill, give or take the odd cell.
-        let (inner_l, inner_r) = (area.x + 1, area.right() - 1);
-        let (left, right) = (mark_x - inner_l, inner_r - (end + 1));
-        assert!(
-            left.abs_diff(right) <= 1,
-            "centred at {w}: {left} vs {right}"
-        );
-    }
-}
-
-/// At the screenshots' 140x36 with the side bar and the terminal panel open
-/// (an editor about twenty rows tall), Croft Loch's welcome shows the whole
-/// stack: the wordmark and version, the tagline, the Start list with the
-/// tour as its last row, and a release card shortened to whole notes with a
-/// "+N more" line, its blocks one blank row apart, centred on one axis but
-/// for the Start list, which hangs from the card's text column. The Start
-/// rows answer the mouse where they are painted.
-#[test]
-fn croft_loch_welcome_fits_a_short_editor_with_the_start_list() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.welcome.set_test_notes(five_test_notes());
-    app.tour_done = false;
+    // Full app render at 140x36 (sidebar and terminal panel open).
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
     term.draw(|f| app.render(f)).unwrap();
     let buf = term.backend().buffer().clone();
-    // One char per cell, so a char index is a column.
     let rows: Vec<String> = (0..36)
         .map(|y| {
             (0..140)
@@ -1119,15 +874,10 @@ fn croft_loch_welcome_fits_a_short_editor_with_the_start_list() {
         let y = row_of(label);
         assert!(start < y && y < tour, "{label} in the Start list");
     }
-    assert_eq!(
-        col(start, "Start"),
-        col(card, "What's new"),
-        "the Start list sits in the card's text column"
-    );
+    assert_eq!(col(start, "Start"), col(card, "What's new"));
     assert_eq!(tagline, mark + 2, "one blank row under the wordmark");
     assert_eq!(start, tagline + 2, "one blank row under the tagline");
     assert_eq!(tour, start + 4, "the tour is the list's last row");
-    // The card's top edge sits one blank row under the list.
     assert_eq!(
         card,
         tour + 3,
@@ -1140,20 +890,17 @@ fn croft_loch_welcome_fits_a_short_editor_with_the_start_list() {
     assert!((1..5).contains(&shown), "a shortened card: {shown} notes");
     row_of(&format!("+{} more", 5 - shown));
 
-    // One axis: the tagline and the card centre on the same column as the
-    // wordmark-and-version group (compared doubled, as first plus last
-    // column, so an odd width needs no rounding). The Start list hangs from
-    // the card's text column, as asserted above.
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let pill_end = col(mark, &version) + version.len() as u16 + 1;
     let axis = col(mark, "cr<>ft") + pill_end;
     let tagline_axis = col(tagline, "Lightweight") + col(tagline, "developers.") + 10;
     let card_version = col(card, &version) + version.len() as u16 - 1;
-    let card_end = card_version + u16::from(rows[card][..].contains(&format!("{version}+")));
+    let card_end = card_version + u16::from(rows[card].contains(&format!("{version}+")));
     let card_axis = col(card, "What's new") + card_end;
     for (what, c) in [("tagline", tagline_axis), ("card", card_axis)] {
         assert!(c.abs_diff(axis) <= 2, "the {what} centred: {c} vs {axis}");
     }
+
     let go = app
         .welcome
         .start_rows()
@@ -1165,14 +912,7 @@ fn croft_loch_welcome_fits_a_short_editor_with_the_start_list() {
         })
         .unwrap()
         .0;
-
-    // The Start rows' hit rects are the painted rows: a real click on Go
-    // to File opens the finder, and the tour row is the tour's button.
-    assert_eq!(
-        go.x,
-        col(start, "Start") - 1,
-        "a cell of lift left of the list"
-    );
+    assert_eq!(go.x, col(start, "Start") - 1);
     assert_eq!(go.y as usize, row_of("Go to File"));
     assert_eq!(app.welcome_tour_button.y as usize, tour);
     left_click(&mut app, go.x + 2, go.y);
@@ -1194,566 +934,38 @@ fn long_test_note() -> Vec<crate::release_notes::ReleaseNote> {
     }]
 }
 
+/// #99: the release-note card never clips its final line at default 140x40
+/// (the logo shrinks first) or across full-window widths 60..=180.
 #[test]
-fn welcome_release_note_never_clips_its_final_line() {
+fn welcome_release_note_never_clips_across_widths_or_default_140x40() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.welcome.set_test_notes(long_test_note());
-    // Give the card room: with the sidebar and panel up, narrow widths
-    // height-starve the welcome area and the card clamps legitimately —
-    // that clamp is not what this test pins. Full-window welcome isolates
-    // the wrap arithmetic.
+
+    // Default layout (sidebar and panel visible) at 140x40.
+    let screen = draw_screen(&mut app, 140, 40);
+    assert!(
+        screen.contains("deliberately"),
+        "precondition: the release-note card must paint at 140x40"
+    );
+    assert!(
+        screen.contains("cardclip-endcap."),
+        "at 140x40 the card clips its final line while the logo still occupies max height"
+    );
+
+    // Full-window welcome isolates measure-vs-paint wrap arithmetic across widths.
     app.show_tree = false;
     app.show_terminal = false;
-    // Sweep widths: the card clips only where the measure-time wrap and the
-    // paint-time wrap disagree on the line count, which is width-dependent.
     for width in (60u16..=180).step_by(2) {
-        let backend = ratatui::backend::TestBackend::new(width, 50);
-        let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let buf = term.backend().buffer().clone();
-        let a = buf.area;
-        let text: String = (a.y..a.y + a.height)
-            .map(|y| {
-                (a.x..a.x + a.width)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Skip widths where the card itself is absent (too narrow for
-        // the welcome stack) — only a partially painted card is a bug.
+        let text = draw_screen(&mut app, width, 50);
         if !text.contains("deliberately") {
             continue;
         }
         assert!(
             text.contains("cardclip-endcap."),
-            "at {width} cols the release-note card clips its final line \
-             (measure and paint must wrap at the same width)"
+            "at {width} cols the release-note card clips its final line"
         );
     }
-}
-
-#[test]
-fn welcome_logo_shrinks_before_the_release_note_card_clips() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.welcome.set_test_notes(long_test_note());
-    // Default layout — sidebar and panel visible — at a common window size.
-    // The welcome area is height-starved here, and the logo must yield rows
-    // (down to its 4-row minimum) before the card is allowed to clip: a
-    // full-height logo above a release note cut off mid-sentence is the
-    // wrong trade (#99, observed at 140x40).
-    let backend = ratatui::backend::TestBackend::new(140, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    let buf = term.backend().buffer().clone();
-    let a = buf.area;
-    let text: String = (a.y..a.y + a.height)
-        .map(|y| {
-            (a.x..a.x + a.width)
-                .map(|x| buf[(x, y)].symbol().to_string())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        text.contains("deliberately"),
-        "precondition: the release-note card must paint at 140x40"
-    );
-    assert!(
-        text.contains("cardclip-endcap."),
-        "at 140x40 the card clips its final line while the logo still \
-         occupies its maximum height — the logo must shrink first"
-    );
-}
-
-#[test]
-fn the_demo_tour_runs_in_a_scratch_project_and_esc_cleans_up() {
-    // #377: the tour never runs in the user's workspace, and Esc leaves a
-    // normal croft with no scratch files behind.
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        assert_ne!(scratch, tmp.path(), "not the user's workspace");
-        assert!(scratch.join(crate::tour::SCRATCH_MARKER).is_file());
-        assert_eq!(
-            app.editor.path.as_deref(),
-            Some(scratch.join("src/main.rs").as_path())
-        );
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let buf = term.backend().buffer();
-        let mut screen = String::new();
-        for y in 0..buf.area.height {
-            for x in 0..buf.area.width {
-                screen.push_str(buf[(x, y)].symbol());
-            }
-        }
-        assert!(
-            screen.contains("1/8"),
-            "the caption chip shows progress:\n{screen}"
-        );
-        // Enter advances the tour instead of typing into the file.
-        let lines = app.editor.lines.clone();
-        app.focus_pane(Pane::Editor);
-        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.tour.as_ref().unwrap().tour.index, 1);
-        assert_eq!(app.editor.lines, lines, "no newline typed into the sample");
-        app.close_all_modals_for_test();
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(app.tour.is_none(), "Esc leaves the tour");
-        assert_eq!(
-            app.workspace_root(),
-            tmp.path(),
-            "back in the original workspace"
-        );
-        assert!(!scratch.exists(), "the sample project is gone");
-    });
-}
-
-#[test]
-fn walking_the_whole_tour_ends_it_and_cleans_up() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        let mut steps = 0;
-        while app.tour.is_some() && steps < 40 {
-            app.close_all_modals_for_test();
-            app.advance_tour();
-            steps += 1;
-        }
-        assert!(app.tour.is_none(), "the tour ends");
-        assert_eq!(steps, 8, "one advance per step");
-        assert_eq!(app.workspace_root(), tmp.path());
-        assert!(!scratch.exists());
-    });
-}
-
-#[test]
-fn the_welcome_tour_button_starts_the_tour_and_goes_away_once_done() {
-    // #377: shown until the first completed or skipped tour, persisted.
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.config_dir = tmp.path().join("config");
-        app.tour_done = false;
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
-        term.draw(|f| app.render(f)).unwrap();
-        let button = app.welcome_tour_button;
-        assert!(button.width > 0, "the welcome panel offers the tour");
-        left_click(&mut app, button.x + 1, button.y);
-        assert!(app.tour.is_some(), "clicking starts it: {}", app.status);
-        app.close_all_modals_for_test();
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(app.tour_done, "a skipped tour counts as done");
-        let saved = crate::prefs::Prefs::load(&tmp.path().join("config").join("config.json"))
-            .unwrap_or_default();
-        assert!(saved.tour_done, "persisted in prefs");
-        // Back on the welcome screen, the button is gone.
-        while app.editor.tab_count() > 1 {
-            app.editor.close_active();
-        }
-        app.editor.close_active();
-        term.draw(|f| app.render(f)).unwrap();
-        assert_eq!(app.welcome_tour_button.width, 0, "not offered again");
-    });
-}
-
-#[test]
-fn take_the_tour_is_a_palette_command() {
-    use crate::widgets::command_palette::Command;
-    assert_eq!(
-        Command::from_id("help_take_the_tour"),
-        Some(Command::TakeTheTour)
-    );
-    assert_eq!(Command::TakeTheTour.title(), "Help: Take the Tour");
-}
-
-/// Starting the tour while it runs keeps the first one: a second start
-/// would record the first tour's scratch project as the way home, and the
-/// user's own workspace would be lost when it ended.
-#[test]
-fn starting_the_tour_again_while_it_runs_keeps_the_way_home() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        app.run_command(crate::widgets::command_palette::Command::TakeTheTour);
-        assert!(app.status.contains("already running"), "{}", app.status);
-        assert_eq!(app.workspace_root(), scratch);
-        app.finish_tour();
-        assert_eq!(
-            app.workspace_root(),
-            tmp.path(),
-            "back in the user's workspace"
-        );
-        assert!(!scratch.exists());
-    });
-}
-
-/// #377, as a user takes it: `croft demo`, then Enter and nothing else.
-/// Every popup a step opens takes its own Enter, and that Enter must do the
-/// harmless thing the caption says (open app.py, open the theme picker,
-/// keep the theme), never whatever sorts first (the marker file, or Move
-/// Line Up into the sample). The tour then ends with the sample's files as
-/// they were created, and no tab left naming a deleted file.
-#[test]
-fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        let mut opened = Vec::new();
-        let mut presses = 0;
-        let mut saw_theme_picker = false;
-        while app.tour.is_some() && presses < 30 {
-            if let Some(step) = app.tour.as_ref().and_then(|r| r.tour.current()) {
-                // The sample, as created, at every step: nothing typed into it.
-                for (rel, text) in crate::tour::sample_files() {
-                    if let Ok(on_disk) = std::fs::read_to_string(scratch.join(rel)) {
-                        assert_eq!(on_disk, text, "{rel} at {:?}", step.action);
-                    }
-                }
-            }
-            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-            presses += 1;
-            saw_theme_picker |= app.context_menu.is_some();
-            if let Some(path) = app.editor.path.clone()
-                && !opened.contains(&path)
-            {
-                opened.push(path);
-            }
-            let dirty: Vec<_> = app
-                .editor_layout
-                .all_groups(&app.editor)
-                .flat_map(|g| g.editors.iter())
-                .filter(|e| e.dirty)
-                .filter_map(|e| e.path.clone())
-                .collect();
-            assert!(dirty.is_empty(), "Enter #{presses} edited {dirty:?}");
-        }
-        assert!(app.tour.is_none(), "Enter alone finishes the tour");
-        assert!(presses <= 12, "{presses} presses for an 8-step tour");
-        assert!(
-            app.context_menu.is_none() && app.command_palette.is_none(),
-            "no picker the tour opened outlives it"
-        );
-        assert!(
-            saw_theme_picker,
-            "the palette's Enter opened the theme picker, and Enter closed it"
-        );
-        assert!(
-            opened.contains(&scratch.join("app.py")),
-            "Quick Open's Enter opened app.py: {opened:?}"
-        );
-        assert!(
-            !opened.contains(&scratch.join(crate::tour::SCRATCH_MARKER)),
-            "never the marker file: {opened:?}"
-        );
-        assert!(!scratch.exists(), "the sample project is gone");
-        assert_eq!(app.workspace_root(), tmp.path());
-        let left: Vec<_> = app
-            .editor_layout
-            .all_groups(&app.editor)
-            .flat_map(|g| g.editors.iter())
-            .filter_map(|e| e.path.clone())
-            .filter(|p| p.starts_with(&scratch))
-            .collect();
-        assert!(left.is_empty(), "tabs naming the deleted sample: {left:?}");
-    });
-}
-
-/// #863: at 80x24 every built-in step shows its whole caption and the keys
-/// that move the tour. One clamped line of progress, caption and keys cut
-/// the keys first, and the theme picker the palette step opens covered the
-/// caption's start.
-#[test]
-fn every_tour_caption_shows_whole_with_its_keys_at_80_columns() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Draw, then read the caption panel back off the screen: every
-        // row but the last is the wrapped caption, the last the keys.
-        let mut check = |app: &mut App, when: &str| {
-            let step = app.tour.as_ref().and_then(|r| r.tour.current()).unwrap();
-            let caption = step.caption_text();
-            let progress = app.tour.as_ref().unwrap().tour.progress();
-            term.draw(|f| app.render(f)).unwrap();
-            let buf = term.backend().buffer();
-            let (panel, _) = app.tour_caption_panel(buf.area).expect("a panel");
-            let row = |y: u16| {
-                (panel.x..panel.right())
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-            };
-            let body: Vec<String> = (panel.y..panel.bottom() - 1).map(row).collect();
-            assert_eq!(
-                words(&body.join(" ")),
-                words(&caption),
-                "{when}: the caption is cut: {body:#?}"
-            );
-            let keys = row(panel.bottom() - 1);
-            assert!(
-                keys.contains("Enter next \u{b7} Esc leave") && keys.contains(&progress),
-                "{when}: the keys row lost its hint: {keys:?}"
-            );
-            assert!(body.len() <= 3, "{when}: {} caption rows", body.len());
-            panel
-        };
-        let mut steps = 0;
-        let mut saw_picker = false;
-        while app.tour.is_some() && steps < 20 {
-            let action = app
-                .tour
-                .as_ref()
-                .unwrap()
-                .tour
-                .current()
-                .unwrap()
-                .action
-                .clone();
-            check(&mut app, &format!("{action:?}"));
-            if matches!(action, crate::tour::TourAction::Palette(_)) {
-                // Enter runs the typed command: the theme picker, a menu
-                // standing the frame's height along the left.
-                app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-                    .unwrap();
-                assert!(app.context_menu.is_some(), "the theme picker opened");
-                let panel = check(&mut app, "the theme picker");
-                let menu = app.menu_rect().unwrap();
-                assert!(
-                    !panel.intersects(menu),
-                    "the picker {menu:?} covers the caption {panel:?}"
-                );
-                saw_picker = true;
-            }
-            app.close_all_modals_for_test();
-            app.advance_tour();
-            steps += 1;
-        }
-        assert_eq!(steps, 8, "every built-in step was checked");
-        assert!(saw_picker, "the theme picker step was checked");
-    });
-}
-
-/// #377: Esc mid-tour closes the sample's tabs too, an edited one
-/// included, so no save can write a scratch file back.
-#[test]
-fn leaving_the_tour_closes_the_samples_tabs_even_edited_ones() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        app.focus_pane(Pane::Editor);
-        app.editor.insert_char('x');
-        assert!(app.editor.dirty);
-        app.split_editor();
-        app.close_all_modals_for_test();
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(app.tour.is_none());
-        assert!(!scratch.exists());
-        let left: Vec<_> = app
-            .editor_layout
-            .all_groups(&app.editor)
-            .flat_map(|g| g.editors.iter())
-            .filter_map(|e| e.path.clone())
-            .filter(|p| p.starts_with(&scratch))
-            .collect();
-        assert!(left.is_empty(), "tabs naming the deleted sample: {left:?}");
-    });
-}
-
-/// #863 regression, drawn through base APIs only: at 80x24 each step of the
-/// tour shows the keys that move it. The caption shared one clamped line
-/// with the progress and the keys, and the keys were cut at every step.
-#[test]
-fn the_tour_keys_show_at_every_step_at_80_columns() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let mut steps = 0;
-        while app.tour.is_some() && steps < 20 {
-            app.command_palette = None;
-            app.file_finder = None;
-            app.context_menu = None;
-            let screen = draw_screen(&mut app, 80, 24);
-            assert!(
-                screen.contains("Enter next \u{b7} Esc leave"),
-                "step {}: the keys are cut:\n{screen}",
-                steps + 1
-            );
-            app.advance_tour();
-            steps += 1;
-        }
-    });
-}
-
-/// #863 regression, drawn through base APIs only: the Quick Open step names
-/// this platform's modifier, `Ctrl+P` off macOS, where `Cmd+P` is a key that
-/// does nothing.
-#[test]
-fn the_tour_names_this_platform_s_modifier_on_screen() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        app.advance_tour();
-        app.file_finder = None;
-        let screen = draw_screen(&mut app, 200, 50);
-        let (want, not) = if cfg!(target_os = "macos") {
-            ("Cmd+P finds", "Ctrl+P finds")
-        } else {
-            ("Ctrl+P finds", "Cmd+P finds")
-        };
-        assert!(
-            screen.contains(want) && !screen.contains(not),
-            "the Quick Open caption names {want:?}:\n{screen}"
-        );
-        app.finish_tour();
-    });
-}
-
-/// #863 negative: the caption panel keeps out of a frame too small to hold
-/// it, and drawing the tour there does not panic.
-#[test]
-fn the_tour_caption_panel_stays_out_of_a_frame_too_small_for_it() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 24)).is_some());
-        assert!(app.tour_caption_panel(Rect::new(0, 0, 19, 24)).is_none());
-        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 3)).is_none());
-        for (w, h) in [(20, 4), (19, 24), (80, 3), (12, 2)] {
-            let _ = draw_screen(&mut app, w, h);
-        }
-        app.finish_tour();
-        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 24)).is_none());
-    });
-}
-
-/// #863 (issue comment): a tour ended by closing croft's terminal left its
-/// `croft-demo-<pid>-<stamp>` folder in the cache, and the next `croft demo`
-/// made its own beside it. Starting the tour now sweeps a marked folder
-/// whose croft is gone, and keeps this croft's own and an unmarked one.
-#[test]
-fn starting_the_tour_sweeps_a_dead_tour_s_scratch_folder() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let demo = croft_cache_dir().join("demo");
-        let make = |name: &str, marked: bool| {
-            let dir = demo.join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("README.md"), "# old tour\n").unwrap();
-            if marked {
-                std::fs::write(dir.join(crate::tour::SCRATCH_MARKER), "scratch\n").unwrap();
-            }
-            dir
-        };
-        // A pid above any kernel's pid_max: no such process.
-        let dead = make("croft-demo-2147483647-1", true);
-        let unmarked = make("croft-demo-2147483646-1", false);
-        let mine = make(&format!("croft-demo-{}-1", std::process::id()), true);
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        assert!(app.tour.is_some());
-        assert!(!dead.exists(), "the dead tour's folder is swept");
-        assert!(
-            unmarked.is_dir(),
-            "an unmarked folder is not croft's to delete"
-        );
-        assert!(mine.is_dir(), "this croft's own folder stays");
-        app.finish_tour();
-    });
-}
-
-/// #863: step 1 says Esc leaves the tour at any time and the keys row says
-/// "Esc leave", but with the theme picker a step opened, Esc closed only
-/// the picker. Esc with a modal the tour opened (the palette, Quick Open,
-/// the theme picker) now closes it and leaves the tour.
-#[test]
-fn esc_leaves_the_tour_from_a_picker_the_tour_opened() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.start_demo();
-        let scratch = app.workspace_root().to_path_buf();
-        let theme = app.theme;
-        // Enter through the steps until one has a picker up.
-        let mut presses = 0;
-        while app.context_menu.is_none() && app.tour.is_some() && presses < 20 {
-            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-                .unwrap();
-            presses += 1;
-        }
-        assert!(
-            app.context_menu.is_some(),
-            "fixture: the theme picker is up"
-        );
-        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert!(
-            app.tour.is_none(),
-            "Esc leaves the tour, as its keys row says"
-        );
-        assert!(app.context_menu.is_none(), "and the picker goes with it");
-        assert!(app.command_palette.is_none() && app.file_finder.is_none());
-        assert_eq!(app.theme, theme, "leaving picked no theme");
-        assert_eq!(app.workspace_root(), tmp.path());
-        assert!(!scratch.exists());
-    });
 }
 
 /// Steady-state redraws of the Croft Loch welcome page allocate nothing
@@ -1810,6 +1022,337 @@ fn redrawing_the_loch_welcome_panel_makes_no_heap_allocations() {
     assert!(!updated.contains("every frame"));
 }
 
+/// #377, #863: `Help: Take the Tour` is wired as a palette command, sweeps
+/// dead marked scratch folders while keeping live/unmarked ones, runs in a
+/// scratch workspace without mutating the sample on Enter, blocks re-entry
+/// while running, and on Esc closes even edited/split sample tabs and
+/// restores the original workspace.
+#[test]
+fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
+    use crate::widgets::command_palette::Command;
+    assert_eq!(
+        Command::from_id("help_take_the_tour"),
+        Some(Command::TakeTheTour)
+    );
+    assert_eq!(Command::TakeTheTour.title(), "Help: Take the Tour");
+
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let demo = croft_cache_dir().join("demo");
+        let make = |name: &str, marked: bool| {
+            let dir = demo.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("README.md"), "# old tour\n").unwrap();
+            if marked {
+                std::fs::write(dir.join(crate::tour::SCRATCH_MARKER), "scratch\n").unwrap();
+            }
+            dir
+        };
+        let dead = make("croft-demo-2147483647-1", true);
+        let unmarked = make("croft-demo-2147483646-1", false);
+        let mine = make(&format!("croft-demo-{}-1", std::process::id()), true);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.start_demo();
+
+        assert!(app.tour.is_some());
+        assert!(!dead.exists(), "the dead tour's folder is swept");
+        assert!(
+            unmarked.is_dir(),
+            "an unmarked folder is not croft's to delete"
+        );
+        assert!(mine.is_dir(), "this croft's own folder stays");
+
+        let scratch = app.workspace_root().to_path_buf();
+        assert_ne!(scratch, tmp.path(), "not the user's workspace");
+        assert!(scratch.join(crate::tour::SCRATCH_MARKER).is_file());
+        assert_eq!(
+            app.editor.path.as_deref(),
+            Some(scratch.join("src/main.rs").as_path())
+        );
+        let screen = draw_screen(&mut app, 140, 36);
+        assert!(
+            screen.contains("1/8"),
+            "caption chip shows progress:\n{screen}"
+        );
+
+        // Starting again while running refuses and preserves the way home.
+        app.run_command(Command::TakeTheTour);
+        assert!(app.status.contains("already running"), "{}", app.status);
+        assert_eq!(app.workspace_root(), scratch);
+
+        // Enter advances instead of typing into the sample buffer.
+        let lines = app.editor.lines.clone();
+        app.focus_pane(Pane::Editor);
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.tour.as_ref().unwrap().tour.index, 1);
+        assert_eq!(app.editor.lines, lines, "no newline typed into the sample");
+
+        // Esc closes even dirty & split sample tabs and cleans up scratch.
+        app.close_all_modals_for_test();
+        app.focus_pane(Pane::Editor);
+        app.editor.insert_char('x');
+        assert!(app.editor.dirty);
+        app.split_editor();
+        app.close_all_modals_for_test();
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.tour.is_none(), "Esc leaves the tour");
+        assert_eq!(
+            app.workspace_root(),
+            tmp.path(),
+            "back in original workspace"
+        );
+        assert!(!scratch.exists(), "the sample project is gone");
+        let left: Vec<_> = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|g| g.editors.iter())
+            .filter_map(|e| e.path.clone())
+            .filter(|p| p.starts_with(&scratch))
+            .collect();
+        assert!(left.is_empty(), "tabs naming the deleted sample: {left:?}");
+    });
+}
+
+/// #377, #863: clicking the welcome tour button starts the tour, pressing Esc
+/// while a tour-opened picker (theme picker) is up closes both picker and
+/// tour without changing the theme, persists `tour_done`, and hides the
+/// welcome button afterwards.
+#[test]
+fn welcome_tour_button_starts_tour_and_esc_from_picker_persists_done() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.config_dir = tmp.path().join("config");
+        app.tour_done = false;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 40)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        let button = app.welcome_tour_button;
+        assert!(button.width > 0, "the welcome panel offers the tour");
+        left_click(&mut app, button.x + 1, button.y);
+        assert!(app.tour.is_some(), "clicking starts it: {}", app.status);
+
+        let scratch = app.workspace_root().to_path_buf();
+        let theme = app.theme;
+        let mut presses = 0;
+        while app.context_menu.is_none() && app.tour.is_some() && presses < 20 {
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            presses += 1;
+        }
+        assert!(app.context_menu.is_some(), "fixture: theme picker is up");
+
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.tour.is_none(), "Esc leaves the tour from a picker");
+        assert!(app.context_menu.is_none(), "and the picker goes with it");
+        assert!(app.command_palette.is_none() && app.file_finder.is_none());
+        assert_eq!(app.theme, theme, "leaving picked no theme");
+        assert_eq!(app.workspace_root(), tmp.path());
+        assert!(!scratch.exists());
+
+        assert!(app.tour_done, "a skipped tour counts as done");
+        let saved = crate::prefs::Prefs::load(&tmp.path().join("config").join("config.json"))
+            .unwrap_or_default();
+        assert!(saved.tour_done, "persisted in prefs");
+        while app.editor.tab_count() > 1 {
+            app.editor.close_active();
+        }
+        app.editor.close_active();
+        term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.welcome_tour_button.width, 0, "not offered again");
+    });
+}
+
+/// #377, as a user takes it: `croft demo`, then Enter and nothing else.
+/// Every popup a step opens takes its own Enter, and that Enter must do the
+/// harmless thing the caption says (open app.py, open the theme picker,
+/// keep the theme), never whatever sorts first (the marker file, or Move
+/// Line Up into the sample). The tour then ends with the sample's files as
+/// they were created, and no tab left naming a deleted file.
+#[test]
+fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.start_demo();
+        let scratch = app.workspace_root().to_path_buf();
+        let mut opened = Vec::new();
+        let mut presses = 0;
+        let mut saw_theme_picker = false;
+        while app.tour.is_some() && presses < 30 {
+            if let Some(step) = app.tour.as_ref().and_then(|r| r.tour.current()) {
+                for (rel, text) in crate::tour::sample_files() {
+                    if let Ok(on_disk) = std::fs::read_to_string(scratch.join(rel)) {
+                        assert_eq!(on_disk, text, "{rel} at {:?}", step.action);
+                    }
+                }
+            }
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+            presses += 1;
+            saw_theme_picker |= app.context_menu.is_some();
+            if let Some(path) = app.editor.path.clone()
+                && !opened.contains(&path)
+            {
+                opened.push(path);
+            }
+            let dirty: Vec<_> = app
+                .editor_layout
+                .all_groups(&app.editor)
+                .flat_map(|g| g.editors.iter())
+                .filter(|e| e.dirty)
+                .filter_map(|e| e.path.clone())
+                .collect();
+            assert!(dirty.is_empty(), "Enter #{presses} edited {dirty:?}");
+        }
+        assert!(app.tour.is_none(), "Enter alone finishes the tour");
+        assert!(presses <= 12, "{presses} presses for an 8-step tour");
+        assert!(
+            app.context_menu.is_none() && app.command_palette.is_none(),
+            "no picker the tour opened outlives it"
+        );
+        assert!(
+            saw_theme_picker,
+            "the palette's Enter opened the theme picker, and Enter closed it"
+        );
+        assert!(
+            opened.contains(&scratch.join("app.py")),
+            "Quick Open's Enter opened app.py: {opened:?}"
+        );
+        assert!(
+            !opened.contains(&scratch.join(crate::tour::SCRATCH_MARKER)),
+            "never the marker file: {opened:?}"
+        );
+        assert!(!scratch.exists(), "the sample project is gone");
+        assert_eq!(app.workspace_root(), tmp.path());
+        let left: Vec<_> = app
+            .editor_layout
+            .all_groups(&app.editor)
+            .flat_map(|g| g.editors.iter())
+            .filter_map(|e| e.path.clone())
+            .filter(|p| p.starts_with(&scratch))
+            .collect();
+        assert!(left.is_empty(), "tabs naming the deleted sample: {left:?}");
+    });
+}
+
+/// #863: at 80x24 every built-in tour step shows its whole caption, progress,
+/// and keys without colliding with the theme picker; Quick Open names the
+/// platform's modifier (`Cmd+P` on macOS, `Ctrl+P` elsewhere); frames too
+/// small for the caption omit it without panicking; and walking all 8 steps
+/// finishes cleanly and deletes the scratch workspace.
+#[test]
+fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    with_relay_home(home.path(), || {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        let _settings = own_settings(&mut app);
+        app.start_demo();
+        let scratch = app.workspace_root().to_path_buf();
+
+        // Small-frame guard: omit caption panel when frame is too small.
+        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 24)).is_some());
+        assert!(app.tour_caption_panel(Rect::new(0, 0, 19, 24)).is_none());
+        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 3)).is_none());
+        for (w, h) in [(20, 4), (19, 24), (80, 3), (12, 2)] {
+            let _ = draw_screen(&mut app, w, h);
+        }
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut check = |app: &mut App, when: &str| {
+            let step = app.tour.as_ref().and_then(|r| r.tour.current()).unwrap();
+            let caption = step.caption_text();
+            let progress = app.tour.as_ref().unwrap().tour.progress();
+            term.draw(|f| app.render(f)).unwrap();
+            let buf = term.backend().buffer();
+            let (panel, _) = app.tour_caption_panel(buf.area).expect("a panel");
+            let row = |y: u16| {
+                (panel.x..panel.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            let body: Vec<String> = (panel.y..panel.bottom() - 1).map(row).collect();
+            assert_eq!(
+                words(&body.join(" ")),
+                words(&caption),
+                "{when}: the caption is cut: {body:#?}"
+            );
+            let keys = row(panel.bottom() - 1);
+            assert!(
+                keys.contains("Enter next \u{b7} Esc leave") && keys.contains(&progress),
+                "{when}: the keys row lost its hint: {keys:?}"
+            );
+            assert!(body.len() <= 3, "{when}: {} caption rows", body.len());
+            panel
+        };
+
+        let mut steps = 0;
+        let mut saw_picker = false;
+        let mut saw_platform_modifier = false;
+        while app.tour.is_some() && steps < 20 {
+            let action = app
+                .tour
+                .as_ref()
+                .unwrap()
+                .tour
+                .current()
+                .unwrap()
+                .action
+                .clone();
+            check(&mut app, &format!("{action:?}"));
+            if matches!(action, crate::tour::TourAction::Palette(_)) {
+                app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                assert!(app.context_menu.is_some(), "the theme picker opened");
+                let panel = check(&mut app, "the theme picker");
+                let menu = app.menu_rect().unwrap();
+                assert!(
+                    !panel.intersects(menu),
+                    "the picker {menu:?} covers the caption {panel:?}"
+                );
+                saw_picker = true;
+            }
+            app.close_all_modals_for_test();
+            if steps == 1 {
+                let screen = draw_screen(&mut app, 200, 50);
+                let (want, not) = if cfg!(target_os = "macos") {
+                    ("Cmd+P finds", "Ctrl+P finds")
+                } else {
+                    ("Ctrl+P finds", "Cmd+P finds")
+                };
+                assert!(
+                    screen.contains(want) && !screen.contains(not),
+                    "the Quick Open caption names {want:?}:\n{screen}"
+                );
+                saw_platform_modifier = true;
+            }
+            app.advance_tour();
+            steps += 1;
+        }
+        assert!(app.tour.is_none(), "the tour ends");
+        assert_eq!(steps, 8, "every built-in step was checked");
+        assert!(saw_picker, "the theme picker step was checked");
+        assert!(saw_platform_modifier, "the Quick Open modifier was checked");
+        assert_eq!(app.workspace_root(), tmp.path());
+        assert!(!scratch.exists());
+        assert!(app.tour_caption_panel(Rect::new(0, 0, 80, 24)).is_none());
+    });
+}
+
 fn start_foreground_stdin_app(term: &mut crate::widgets::terminal::PtyTerminal) {
     // Runs a foreground Python process that prints APP-READY (plus a decoy
     // error reference naming an existing sample file other than app.py) and
@@ -1856,8 +1399,13 @@ fn advance_tour_to(app: &mut App, want: impl Fn(&crate::tour::TourAction) -> boo
     panic!("tour never reached the requested step");
 }
 
+/// The tour opens a dedicated terminal when the user's active pane runs a
+/// foreground app, refuses to write into a tour terminal that later becomes
+/// busy (spawning a fresh second tour pane), reads `JumpToError` from its own
+/// pane rather than the user's decoy error, and closes every tour pane on
+/// finish without parking them in undo-close.
 #[test]
-fn tour_opens_a_new_terminal_when_active_terminal_runs_a_foreground_app() {
+fn tour_isolates_busy_user_and_tour_terminals_and_cleans_up_all_panes() {
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap();
     with_relay_home(home.path(), || {
@@ -1878,53 +1426,61 @@ fn tour_opens_a_new_terminal_when_active_terminal_runs_a_foreground_app() {
             2,
             "the tour must open a new terminal instead of reusing the busy app pane"
         );
-        let tour_uid = app.terminal().uid();
-        assert_ne!(
-            tour_uid, user_uid,
-            "active terminal must be the tour's own pane, not the running app"
-        );
+        let tour_uid_1 = app.terminal().uid();
+        assert_ne!(tour_uid_1, user_uid);
         if crate::proc::info::cwd_is_observable() {
             assert_eq!(
                 app.terminal().kernel_shell_cwd(),
-                Some(canonical_scratch.clone()),
+                Some(canonical_scratch),
                 "the tour terminal must start in the sample workspace"
             );
         }
 
-        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
-        assert_eq!(
-            app.terminal().uid(),
-            tour_uid,
-            "the Run step reuses the tour's own terminal"
-        );
-        let tour_idx = app
+        // User starts a foreground app inside the tour's own terminal before Run.
+        let tour_idx_1 = app
             .terminals
             .iter()
-            .position(|t| t.uid() == tour_uid)
+            .position(|t| t.uid() == tour_uid_1)
+            .unwrap();
+        start_foreground_stdin_app(&mut app.terminals[tour_idx_1]);
+
+        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        let tour_uid_2 = app.terminal().uid();
+        assert_ne!(
+            tour_uid_2, tour_uid_1,
+            "Run must refuse the busy tour terminal and open a fresh one"
+        );
+        assert_ne!(tour_uid_2, user_uid);
+        let tour_idx_2 = app
+            .terminals
+            .iter()
+            .position(|t| t.uid() == tour_uid_2)
             .unwrap();
         crate::test_budget::await_spawned(
             crate::test_budget::tests::SHELL_PAINT_BASE,
-            "py_compile error to appear in the tour terminal",
+            "py_compile error to appear in the second tour terminal",
             || {
-                let (lines, _) = app.terminals[tour_idx].grid_lines();
+                let (lines, _) = app.terminals[tour_idx_2].grid_lines();
                 lines.iter().any(|l| l.contains("SyntaxError"))
             },
         );
+        for (label, uid) in [("user", user_uid), ("busy tour", tour_uid_1)] {
+            let idx = app.terminals.iter().position(|t| t.uid() == uid).unwrap();
+            let (lines, _) = app.terminals[idx].grid_lines();
+            assert!(
+                !lines.iter().any(|l| l.contains("APP-GOT:")),
+                "no tour command bytes may reach the {label} pane:\n{}",
+                lines.join("\n")
+            );
+        }
+
+        // Switching back to the user pane (with its decoy error) still jumps
+        // to the tour terminal's app.py error.
         let user_idx = app
             .terminals
             .iter()
             .position(|t| t.uid() == user_uid)
             .unwrap();
-        let (user_lines, _) = app.terminals[user_idx].grid_lines();
-        assert!(
-            !user_lines.iter().any(|l| l.contains("APP-GOT:")),
-            "no tour command bytes may reach the foreground app:\n{}",
-            user_lines.join("\n")
-        );
-
-        // Even if the user clicks back to their app pane (which has a decoy
-        // File "web/index.html", line 1 error) while viewing README.md,
-        // JumpToError reads the tour terminal and opens app.py.
         app.open_at(&scratch.join("README.md"), 0, 0).unwrap();
         app.active_terminal = user_idx;
         advance_tour_to(&mut app, |a| {
@@ -1940,20 +1496,16 @@ fn tour_opens_a_new_terminal_when_active_terminal_runs_a_foreground_app() {
         assert_eq!(
             app.terminals.len(),
             1,
-            "finishing the tour closes the tour terminal"
+            "both tour terminals must be closed when the tour ends"
         );
-        assert_eq!(
-            app.terminals[0].uid(),
-            user_uid,
-            "the user's foreground app terminal survives intact"
-        );
+        assert_eq!(app.terminals[0].uid(), user_uid);
         assert_eq!(app.active_terminal, 0);
         assert!(app.show_terminal, "panel visibility is restored");
         assert!(
             app.closed_terminals
                 .iter()
-                .all(|p| p.term.uid() != tour_uid),
-            "tour terminal is ended, not parked in undo-close"
+                .all(|p| p.term.uid() != tour_uid_1 && p.term.uid() != tour_uid_2),
+            "neither tour terminal is left in undo-close"
         );
         let (user_lines_after, _) = app.terminals[0].grid_lines();
         assert!(
@@ -1966,6 +1518,9 @@ fn tour_opens_a_new_terminal_when_active_terminal_runs_a_foreground_app() {
     });
 }
 
+/// The tour opens a dedicated terminal, reuses it on `Run`, switches to the
+/// TERMINAL tab, leaves an idle user shell and its cwd untouched, and
+/// restores the prior bottom panel tab on finish.
 #[test]
 fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
     let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -2005,6 +1560,11 @@ fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
         );
 
         advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
+        assert_eq!(
+            app.terminal().uid(),
+            tour_uid,
+            "the Run step reuses the idle tour terminal"
+        );
         let tour_idx = app
             .terminals
             .iter()
@@ -2052,83 +1612,6 @@ fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
     });
 }
 
-/// Negative: if an app is started inside the tour's own terminal before a Run
-/// step, the tour refuses to write into that busy pane and opens a fresh one,
-/// cleaning up every pane it spawned when the tour ends.
-#[test]
-fn tour_run_refuses_to_write_into_busy_tour_terminal() {
-    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let home = tempfile::tempdir().unwrap();
-    with_relay_home(home.path(), || {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        let _settings = own_settings(&mut app);
-        app.show_terminal = true;
-        let user_uid = app.terminals[0].uid();
-
-        app.start_demo();
-        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Terminal));
-        let tour_uid_1 = app.terminal().uid();
-        assert_ne!(tour_uid_1, user_uid);
-
-        // User starts a foreground app inside the tour's own terminal before Run.
-        let tour_idx_1 = app
-            .terminals
-            .iter()
-            .position(|t| t.uid() == tour_uid_1)
-            .unwrap();
-        start_foreground_stdin_app(&mut app.terminals[tour_idx_1]);
-
-        advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
-        let tour_uid_2 = app.terminal().uid();
-        assert_ne!(
-            tour_uid_2, tour_uid_1,
-            "Run must refuse the busy tour terminal and open a fresh one"
-        );
-        assert_ne!(tour_uid_2, user_uid);
-
-        let tour_idx_2 = app
-            .terminals
-            .iter()
-            .position(|t| t.uid() == tour_uid_2)
-            .unwrap();
-        crate::test_budget::await_spawned(
-            crate::test_budget::tests::SHELL_PAINT_BASE,
-            "py_compile error to appear in the second tour terminal",
-            || {
-                let (lines, _) = app.terminals[tour_idx_2].grid_lines();
-                lines.iter().any(|l| l.contains("SyntaxError"))
-            },
-        );
-
-        let tour_idx_1 = app
-            .terminals
-            .iter()
-            .position(|t| t.uid() == tour_uid_1)
-            .unwrap();
-        let (busy_lines, _) = app.terminals[tour_idx_1].grid_lines();
-        assert!(
-            !busy_lines.iter().any(|l| l.contains("APP-GOT:")),
-            "no Run command bytes may reach the busy tour terminal:\n{}",
-            busy_lines.join("\n")
-        );
-
-        app.finish_tour();
-        assert_eq!(
-            app.terminals.len(),
-            1,
-            "both tour terminals must be closed when the tour ends"
-        );
-        assert_eq!(app.terminals[0].uid(), user_uid);
-        assert!(
-            app.closed_terminals
-                .iter()
-                .all(|p| p.term.uid() != tour_uid_1 && p.term.uid() != tour_uid_2),
-            "neither tour terminal is left in undo-close"
-        );
-    });
-}
-
 /// Negative: a hidden terminal running a launched program (`new_running`) is
 /// never replaced as a disposable startup shell and receives no tour input.
 #[test]
@@ -2140,7 +1623,7 @@ fn tour_does_not_replace_hidden_terminal_running_a_program() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.show_terminal = false;
-        let args = vec![
+        let args = [
             String::from("-u"),
             String::from("-c"),
             String::from(

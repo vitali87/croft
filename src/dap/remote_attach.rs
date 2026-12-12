@@ -218,110 +218,93 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Parse CPython version strings (banners, bare, 2-component, pre-release, invalid) and enforce the 3.14 PEP 768 gate.
     #[test]
-    fn parses_python_version_banner() {
-        assert_eq!(
-            PyVersion::parse("Python 3.14.2"),
-            Some(PyVersion {
-                major: 3,
-                minor: 14,
-                patch: 2
-            })
-        );
-    }
+    fn py_version_parse_and_attach_gate() {
+        let parse_cases = [
+            (
+                "Python 3.14.2",
+                Some(PyVersion {
+                    major: 3,
+                    minor: 14,
+                    patch: 2,
+                }),
+            ),
+            (
+                "3.13.2",
+                Some(PyVersion {
+                    major: 3,
+                    minor: 13,
+                    patch: 2,
+                }),
+            ),
+            (
+                "3.14",
+                Some(PyVersion {
+                    major: 3,
+                    minor: 14,
+                    patch: 0,
+                }),
+            ),
+            (
+                "Python 3.14.0a5",
+                Some(PyVersion {
+                    major: 3,
+                    minor: 14,
+                    patch: 0,
+                }),
+            ),
+            ("", None),
+            ("not a version", None),
+            ("python", None),
+        ];
+        for (input, expected) in parse_cases {
+            assert_eq!(PyVersion::parse(input), expected, "parse({input:?})");
+        }
 
-    #[test]
-    fn parses_bare_version_and_two_component_version() {
-        assert_eq!(
-            PyVersion::parse("3.13.2"),
-            Some(PyVersion {
-                major: 3,
-                minor: 13,
-                patch: 2
-            })
-        );
-        assert_eq!(
-            PyVersion::parse("3.14"),
-            Some(PyVersion {
-                major: 3,
-                minor: 14,
-                patch: 0
-            })
-        );
-    }
-
-    #[test]
-    fn tolerates_prerelease_suffix_on_patch() {
-        assert_eq!(
-            PyVersion::parse("Python 3.14.0a5"),
-            Some(PyVersion {
-                major: 3,
-                minor: 14,
-                patch: 0
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_non_version_strings() {
-        assert_eq!(PyVersion::parse(""), None);
-        assert_eq!(PyVersion::parse("not a version"), None);
-        assert_eq!(PyVersion::parse("python"), None);
-    }
-
-    #[test]
-    fn remote_attach_gate_is_3_14() {
         // 3.13 cannot be attached to; 3.14+ can. Proven empirically 2026-06-13.
-        assert!(!PyVersion::parse("3.13.2").unwrap().supports_remote_attach());
-        assert!(PyVersion::parse("3.14.0").unwrap().supports_remote_attach());
-        assert!(PyVersion::parse("3.14.2").unwrap().supports_remote_attach());
-        assert!(PyVersion::parse("3.15.0").unwrap().supports_remote_attach());
-        assert!(PyVersion::parse("4.0.0").unwrap().supports_remote_attach());
+        for (ver, expected) in [
+            ("3.13.2", false),
+            ("3.14.0", true),
+            ("3.14.2", true),
+            ("3.15.0", true),
+            ("4.0.0", true),
+        ] {
+            assert_eq!(
+                PyVersion::parse(ver).unwrap().supports_remote_attach(),
+                expected,
+                "supports_remote_attach({ver:?})"
+            );
+        }
     }
 
+    /// Elevation is always required on macOS and on Linux unless Yama ptrace_scope is 0.
     #[test]
-    fn macos_always_requires_elevation() {
-        // Regardless of any ptrace value, macOS needs root.
-        assert!(elevation_required(Platform::MacOs, None));
-        assert!(elevation_required(Platform::MacOs, Some(0)));
-        assert!(elevation_required(Platform::MacOs, Some(1)));
+    fn elevation_policy_by_platform_and_ptrace_scope() {
+        let cases = [
+            // Regardless of any ptrace value, macOS needs root.
+            (Platform::MacOs, None, true),
+            (Platform::MacOs, Some(0), true),
+            (Platform::MacOs, Some(1), true),
+            // Linux follows Yama ptrace_scope (0 = relaxed; unreadable = safe).
+            (Platform::Linux, Some(0), false),
+            (Platform::Linux, Some(1), true),
+            (Platform::Linux, Some(2), true),
+            (Platform::Linux, Some(3), true),
+            (Platform::Linux, None, true),
+        ];
+        for (platform, scope, expected) in cases {
+            assert_eq!(
+                elevation_required(platform, scope),
+                expected,
+                "elevation_required({platform:?}, {scope:?})"
+            );
+        }
     }
 
+    /// Planning an attach gates on 3.14+, applies platform elevation, and wraps elevated spawns in sudo.
     #[test]
-    fn linux_elevation_follows_ptrace_scope() {
-        assert!(!elevation_required(Platform::Linux, Some(0))); // fully relaxed
-        assert!(elevation_required(Platform::Linux, Some(1))); // default
-        assert!(elevation_required(Platform::Linux, Some(2)));
-        assert!(elevation_required(Platform::Linux, Some(3)));
-        assert!(elevation_required(Platform::Linux, None)); // unreadable -> safe
-    }
-
-    #[test]
-    fn command_line_without_elevation_runs_interpreter_directly() {
-        let plan = AttachPlan {
-            interpreter: PathBuf::from("/usr/bin/python3.14"),
-            pid: 4242,
-            elevate: false,
-        };
-        let (program, args) = plan.command_line();
-        assert_eq!(program, "/usr/bin/python3.14");
-        assert_eq!(args, vec!["-m", "pdb", "-p", "4242"]);
-    }
-
-    #[test]
-    fn command_line_with_elevation_wraps_in_sudo() {
-        let plan = AttachPlan {
-            interpreter: PathBuf::from("/opt/py/python3.14"),
-            pid: 99,
-            elevate: true,
-        };
-        let (program, args) = plan.command_line();
-        assert_eq!(program, "sudo");
-        assert_eq!(args, vec!["/opt/py/python3.14", "-m", "pdb", "-p", "99"]);
-    }
-
-    #[test]
-    fn plan_attach_rejects_pre_3_14_target() {
+    fn plan_attach_and_command_line() {
         let old = PyVersion::parse("3.13.2").unwrap();
         let err = plan_attach(
             old,
@@ -332,56 +315,62 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, AttachError::UnsupportedTarget(old));
-    }
 
-    #[test]
-    fn plan_attach_macos_elevates_even_with_supported_target() {
         let v = PyVersion::parse("3.14.2").unwrap();
-        let plan =
-            plan_attach(v, PathBuf::from("/x/python3.14"), 7, Platform::MacOs, None).unwrap();
-        assert!(plan.elevate);
-        assert_eq!(plan.pid, 7);
-    }
-
-    #[test]
-    fn plan_attach_linux_relaxed_ptrace_skips_sudo() {
-        let v = PyVersion::parse("3.14.2").unwrap();
-        let plan = plan_attach(
+        let elevated = plan_attach(
             v,
-            PathBuf::from("/x/python3.14"),
-            7,
+            PathBuf::from("/opt/py/python3.14"),
+            99,
+            Platform::MacOs,
+            None,
+        )
+        .unwrap();
+        assert!(elevated.elevate);
+        assert_eq!(elevated.pid, 99);
+        let (program, args) = elevated.command_line();
+        assert_eq!(program, "sudo");
+        assert_eq!(args, ["/opt/py/python3.14", "-m", "pdb", "-p", "99"]);
+
+        let direct = plan_attach(
+            v,
+            PathBuf::from("/usr/bin/python3.14"),
+            4242,
             Platform::Linux,
             Some(0),
         )
         .unwrap();
-        assert!(!plan.elevate);
+        assert!(!direct.elevate);
+        let (program, args) = direct.command_line();
+        assert_eq!(program, "/usr/bin/python3.14");
+        assert_eq!(args, ["-m", "pdb", "-p", "4242"]);
     }
 
+    /// Recognize CPython executables (including macOS framework and path overrides) while rejecting look-alikes.
     #[test]
-    fn recognizes_python_interpreters() {
-        assert!(is_python_process("python", None));
-        assert!(is_python_process("python3", None));
-        assert!(is_python_process("python3.14", None));
-        assert!(is_python_process("Python", None)); // macOS framework name
-        // Path basename wins over the (possibly generic) process name.
-        assert!(is_python_process(
-            "Python",
-            Some(Path::new("/Library/Frameworks/Python.framework/.../Python"))
-        ));
-        assert!(is_python_process(
-            "anything",
-            Some(Path::new("/usr/bin/python3.14"))
-        ));
-    }
-
-    #[test]
-    fn rejects_python_lookalikes() {
-        assert!(!is_python_process("pythonista", None));
-        assert!(!is_python_process("my_python_tool", None));
-        assert!(!is_python_process("node", None));
-        assert!(!is_python_process(
-            "python",
-            Some(Path::new("/usr/bin/node"))
-        ));
+    fn python_process_matching() {
+        let cases = [
+            ("python", None, true),
+            ("python3", None, true),
+            ("python3.14", None, true),
+            ("Python", None, true), // macOS framework name
+            // Path basename wins over the (possibly generic) process name.
+            (
+                "Python",
+                Some("/Library/Frameworks/Python.framework/.../Python"),
+                true,
+            ),
+            ("anything", Some("/usr/bin/python3.14"), true),
+            ("pythonista", None, false),
+            ("my_python_tool", None, false),
+            ("node", None, false),
+            ("python", Some("/usr/bin/node"), false),
+        ];
+        for (name, exe, expected) in cases {
+            assert_eq!(
+                is_python_process(name, exe.map(Path::new)),
+                expected,
+                "is_python_process({name:?}, {exe:?})"
+            );
+        }
     }
 }

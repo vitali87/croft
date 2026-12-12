@@ -187,9 +187,8 @@ Largest grammar sources today: C# (29 MB of C), SQL and C++ (17 MB each), Ruby
 
 ## Phases
 
-Each phase is a series of small pull requests (CONTRIBUTING.md asks for about
-400 changed lines at most). Each reports the binary size, release build time,
-time to first frame and keystroke latency before and after.
+Each phase is a series of small pull requests. Each reports the binary size,
+release build time, time to first frame and keystroke latency before and after.
 
 ### Phase 1: Untangle
 

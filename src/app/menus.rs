@@ -1173,7 +1173,7 @@ impl App {
                     .as_mut()
                     .is_some_and(|menu| menu.close_submenu());
                 if !closed {
-                    self.context_menu = None;
+                    self.dismiss_context_menu();
                 }
             }
             KeyCode::Up => {
@@ -1245,9 +1245,13 @@ impl App {
                     && let Some(action) = menu.cursor_action()
                 {
                     let dir = menu.target_dir.clone();
-                    self.context_menu = None;
+                    self.dismiss_context_menu();
                     self.dispatch_menu_action(action, dir);
                 }
+            }
+            KeyCode::Char(_) => {
+                self.status =
+                    String::from("Menu open: \u{2191}/\u{2193} Enter \u{00b7} Esc to close");
             }
             _ => {}
         }

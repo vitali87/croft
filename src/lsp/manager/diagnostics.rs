@@ -2,6 +2,7 @@
 //! whole workspace, with their result ids, debounce and timeouts.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// Severity of a diagnostic, normalised off the LSP `DiagnosticSeverity`
 /// wire enum. Drives the underline colour the editor paints (VS Code: red
@@ -573,7 +574,7 @@ pub(super) fn apply_workspace_report(
                 // which is how a fixed file loses its rows - the app's store
                 // removes the server's entry on exactly that. Skipping empties
                 // would leave the last report's problems on screen forever.
-                let _ = tx.send(DiagnosticsUpdate {
+                let _ = tx.send_to_ui(DiagnosticsUpdate {
                     path,
                     server: server.to_string(),
                     diagnostics,
@@ -655,7 +656,7 @@ impl DocumentPull {
             return;
         }
         for path in served {
-            let _ = tx.send(DiagnosticsUpdate {
+            let _ = tx.send_to_ui(DiagnosticsUpdate {
                 path,
                 server: self.name.clone(),
                 diagnostics: Vec::new(),
@@ -776,7 +777,7 @@ pub(super) fn spawn_document_pulls_within(
             let Some(items) = document_report_items(report) else {
                 return;
             };
-            let _ = tx.send(DiagnosticsUpdate {
+            let _ = tx.send_to_ui(DiagnosticsUpdate {
                 path: target.path.clone(),
                 server: target.name.clone(),
                 diagnostics: items

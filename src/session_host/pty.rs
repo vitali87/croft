@@ -36,6 +36,25 @@ impl MasterHandle {
             Self::Adopted(fd) => Some(*fd),
         }
     }
+
+    pub(super) fn current_size(&self) -> Option<(u16, u16)> {
+        match self {
+            Self::Spawned(master) => master
+                .get_size()
+                .ok()
+                .filter(|s| s.cols > 0 && s.rows > 0)
+                .map(|s| (s.cols, s.rows)),
+            Self::Adopted(fd) => {
+                let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+                let rc = unsafe { libc::ioctl(*fd, libc::TIOCGWINSZ, &mut ws) };
+                if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+                    Some((ws.ws_col, ws.ws_row))
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// The inner command, waitable from either lifetime: the image that spawned

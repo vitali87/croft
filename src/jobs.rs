@@ -9,6 +9,7 @@
 //! the `App` also kept could not tell the two apart, and whatever it showed
 //! as in progress stayed that way until a restart (#2562).
 
+use crate::idle_wait::SendToUi;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
@@ -85,7 +86,7 @@ impl<T: Send + 'static> Job<T> {
                 if start == Start::AfterFirstFrame {
                     crate::startup_gate::wait();
                 }
-                let _ = tx.send(work());
+                let _ = tx.send_to_ui(work());
             })?;
         Ok(Self { rx, unwanted: None })
     }
@@ -206,7 +207,7 @@ impl<T> Sink<T> {
     /// Send one update. False once the reader has gone, so long work can
     /// stop early.
     pub fn send(&self, update: T) -> bool {
-        self.tx.send(StreamItem::Update(update)).is_ok()
+        self.tx.send_to_ui(StreamItem::Update(update)).is_ok()
     }
 }
 
@@ -229,7 +230,7 @@ impl<T: Send + 'static> Stream<T> {
                 }
                 let sink = Sink { tx };
                 work(&sink);
-                let _ = sink.tx.send(StreamItem::End);
+                let _ = sink.tx.send_to_ui(StreamItem::End);
             })?;
         Ok(Self {
             rx,
@@ -523,7 +524,6 @@ fn start_worker_thread<Req: Send + 'static, Resp: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// Poll `job` until it has something other than `Pending` to say.
     fn settle<T>(job: &Job<T>) -> Poll<T> {
@@ -533,82 +533,6 @@ mod tests {
             !matches!(last, Poll::Pending)
         });
         last
-    }
-
-    #[test]
-    fn a_job_hands_back_its_result_on_a_thread_named_after_it() {
-        let job = Job::spawn("check-project", Start::Now, || {
-            std::thread::current().name().map(String::from)
-        })
-        .unwrap();
-        match settle(&job) {
-            Poll::Done(name) => assert_eq!(name.as_deref(), Some("check-project")),
-            _ => panic!("the job died"),
-        }
-    }
-
-    /// Letting go of a stoppable job tells its work, which can then stop;
-    /// a job that is kept never hears it.
-    #[test]
-    fn a_stoppable_job_hears_when_it_is_let_go_of() {
-        let (heard_tx, heard_rx) = std::sync::mpsc::channel();
-        let job: Job<()> = Job::spawn_stoppable("a-stoppable-job", Start::Now, move |unwanted| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !unwanted.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let _ = heard_tx.send(unwanted.load(std::sync::atomic::Ordering::Relaxed));
-        })
-        .unwrap();
-        assert!(heard_rx.try_recv().is_err(), "a kept job is still wanted");
-        drop(job);
-        let heard = heard_rx
-            .recv_timeout(crate::test_budget::spawn_budget(Duration::from_secs(5)))
-            .expect("the work ends");
-        assert!(heard, "the work heard it was no longer wanted");
-    }
-
-    /// #2562: a job whose work panics reads as dead, not as still running.
-    #[test]
-    fn a_job_whose_work_panics_reads_as_dead() {
-        let job: Job<()> = Job::spawn("a-job-that-panics", Start::Now, || {
-            panic!("the work crashed (on purpose, in a test)")
-        })
-        .unwrap();
-        assert!(matches!(settle(&job), Poll::Died));
-    }
-
-    /// #2609: a job's, a stream's and a worker's threads are the ones croft
-    /// recovers from; any other thread is not.
-    #[test]
-    fn jobs_streams_and_workers_run_on_supervised_threads() {
-        let job = Job::spawn("supervised-job", Start::Now, on_supervised_thread).unwrap();
-        assert!(matches!(settle(&job), Poll::Done(true)));
-        let mut stream = Stream::spawn("supervised-stream", Start::Now, |sink| {
-            sink.send(on_supervised_thread());
-        })
-        .unwrap();
-        assert_eq!(drain_stream(&mut stream), (vec![true], true));
-        let mut worker: Worker<(), bool> =
-            Worker::spawn("supervised-worker", Start::Now, |rx, tx| {
-                while rx.recv().is_ok() {
-                    let _ = tx.send(on_supervised_thread());
-                }
-            })
-            .unwrap();
-        worker.send(());
-        assert!(matches!(next(&mut worker), WorkerPoll::Answer(true)));
-        let plain = std::thread::spawn(on_supervised_thread).join().unwrap();
-        assert!(!plain, "a plain thread is not");
-    }
-
-    /// Outside a launch, as under test, a job held for the first frame
-    /// starts at once.
-    #[test]
-    fn a_job_held_for_the_first_frame_runs_at_once_outside_a_launch() {
-        let job = Job::spawn("after-first-frame", Start::AfterFirstFrame, || 42).unwrap();
-        assert!(matches!(settle(&job), Poll::Done(42)));
     }
 
     /// Every update `stream` sends until it ends or dies, then how it
@@ -630,62 +554,6 @@ mod tests {
             }
         });
         (updates, ended.expect("the stream finished"))
-    }
-
-    #[test]
-    fn a_stream_sends_its_updates_in_order_then_ends_on_a_thread_named_after_it() {
-        let mut stream = Stream::spawn("croft-update", Start::Now, |sink| {
-            sink.send(std::thread::current().name().map(String::from));
-            sink.send(None);
-        })
-        .unwrap();
-        let (updates, ended) = drain_stream(&mut stream);
-        assert_eq!(updates, vec![Some(String::from("croft-update")), None]);
-        assert!(ended, "the stream ended");
-    }
-
-    /// A stream whose work panics reads as dead once its updates are read,
-    /// not as work still going.
-    #[test]
-    fn a_stream_whose_work_panics_reads_as_dead_after_its_updates() {
-        let mut stream: Stream<u32> = Stream::spawn("a-stream-that-panics", Start::Now, |sink| {
-            sink.send(1);
-            panic!("the work crashed (on purpose, in a test)")
-        })
-        .unwrap();
-        let (updates, ended) = drain_stream(&mut stream);
-        assert_eq!(updates, vec![1]);
-        assert!(!ended, "the stream died");
-    }
-
-    /// #2605: a stream whose work crashed reads as dead while a helper
-    /// thread of the work's own still holds a clone of its sink.
-    #[test]
-    fn a_stream_whose_work_crashed_reads_as_dead_while_a_helper_holds_its_sink() {
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let mut stream: Stream<u32> = Stream::spawn("a-stream-with-a-helper", Start::Now, |sink| {
-            let helper = sink.clone();
-            std::thread::spawn(move || {
-                let _ = release_rx.recv();
-                helper.send(2);
-            });
-            sink.send(1);
-            panic!("the work crashed (on purpose, in a test)")
-        })
-        .unwrap();
-        let (updates, ended) = drain_stream(&mut stream);
-        assert_eq!(updates, vec![1]);
-        assert!(!ended, "the stream died, its helper still running");
-        let _ = release_tx.send(());
-    }
-
-    /// A test's running stream says what it was given, then nothing more.
-    #[test]
-    fn a_running_stream_stays_pending_after_its_updates() {
-        let mut stream = Stream::running([1, 2]);
-        assert!(matches!(stream.poll(), StreamPoll::Update(1)));
-        assert!(matches!(stream.poll(), StreamPoll::Update(2)));
-        assert!(matches!(stream.poll(), StreamPoll::Pending));
     }
 
     /// Poll `worker` until it has something other than `Idle` to say.
@@ -716,31 +584,176 @@ mod tests {
         .unwrap()
     }
 
+    /// Job naming, `Start::AfterFirstFrame`, stoppable cancellation, panic
+    /// detection (#2562), `Job::finished`, and thread supervision (#2609).
     #[test]
-    fn a_worker_answers_on_a_thread_named_after_it() {
-        let mut worker: Worker<(), Option<String>> =
+    fn job_lifecycle_naming_cancellation_panic_and_finished() {
+        let job = Job::spawn("check-project", Start::Now, || {
+            (
+                std::thread::current().name().map(String::from),
+                on_supervised_thread(),
+            )
+        })
+        .unwrap();
+        match settle(&job) {
+            Poll::Done((name, supervised)) => {
+                assert_eq!(name.as_deref(), Some("check-project"));
+                assert!(supervised, "jobs run on supervised threads");
+            }
+            _ => panic!("the job died"),
+        }
+        let plain = std::thread::spawn(on_supervised_thread).join().unwrap();
+        assert!(!plain, "a plain thread is not supervised");
+
+        // Outside a launch, as under test, a job held for the first frame starts at once.
+        let deferred = Job::spawn("after-first-frame", Start::AfterFirstFrame, || 42).unwrap();
+        assert!(matches!(settle(&deferred), Poll::Done(42)));
+
+        // Letting go of a stoppable job tells its work; a kept job never hears it.
+        let (heard_tx, heard_rx) = std::sync::mpsc::channel();
+        let stoppable: Job<()> =
+            Job::spawn_stoppable("a-stoppable-job", Start::Now, move |unwanted| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !unwanted.load(std::sync::atomic::Ordering::Relaxed)
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = heard_tx.send(unwanted.load(std::sync::atomic::Ordering::Relaxed));
+            })
+            .unwrap();
+        assert!(heard_rx.try_recv().is_err(), "a kept job is still wanted");
+        drop(stoppable);
+        let heard = heard_rx
+            .recv_timeout(crate::test_budget::spawn_budget(Duration::from_secs(5)))
+            .expect("the work ends");
+        assert!(heard, "the work heard it was no longer wanted");
+
+        // #2562: a job whose work panics reads as dead, not as still running.
+        let panicking: Job<()> = Job::spawn("a-job-that-panics", Start::Now, || {
+            panic!("the work crashed (on purpose, in a test)")
+        })
+        .unwrap();
+        assert!(matches!(settle(&panicking), Poll::Died));
+
+        let finished = Job::finished("done");
+        assert!(matches!(finished.poll(), Poll::Done("done")));
+        assert!(matches!(finished.poll(), Poll::Died));
+    }
+
+    /// Stream update ordering, thread naming, supervision (#2609), panic death
+    /// after buffered updates, and the `Stream::running` test helper.
+    #[test]
+    fn stream_ordering_naming_panic_and_running_helper() {
+        let mut stream = Stream::spawn("croft-update", Start::Now, |sink| {
+            sink.send(Some((
+                std::thread::current().name().map(String::from),
+                on_supervised_thread(),
+            )));
+            sink.send(None);
+        })
+        .unwrap();
+        let (updates, ended) = drain_stream(&mut stream);
+        assert_eq!(
+            updates,
+            [Some((Some(String::from("croft-update")), true)), None]
+        );
+        assert!(ended, "the stream ended");
+
+        let mut panicking: Stream<u32> =
+            Stream::spawn("a-stream-that-panics", Start::Now, |sink| {
+                sink.send(1);
+                panic!("the work crashed (on purpose, in a test)")
+            })
+            .unwrap();
+        let (updates, ended) = drain_stream(&mut panicking);
+        assert_eq!(updates, [1]);
+        assert!(!ended, "the stream died");
+
+        let mut running = Stream::running([1, 2]);
+        assert!(matches!(running.poll(), StreamPoll::Update(1)));
+        assert!(matches!(running.poll(), StreamPoll::Update(2)));
+        assert!(matches!(running.poll(), StreamPoll::Pending));
+    }
+
+    /// #2605: a stream whose work crashed reads as dead while a helper
+    /// thread of the work's own still holds a clone of its sink.
+    #[test]
+    fn a_stream_whose_work_crashed_reads_as_dead_while_a_helper_holds_its_sink() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let mut stream: Stream<u32> = Stream::spawn("a-stream-with-a-helper", Start::Now, |sink| {
+            let helper = sink.clone();
+            std::thread::spawn(move || {
+                let _ = release_rx.recv();
+                helper.send(2);
+            });
+            sink.send(1);
+            panic!("the work crashed (on purpose, in a test)")
+        })
+        .unwrap();
+        let (updates, ended) = drain_stream(&mut stream);
+        assert_eq!(updates, [1]);
+        assert!(!ended, "the stream died, its helper still running");
+        let _ = release_tx.send(());
+    }
+
+    /// Worker naming, supervision (#2609), crash restart and stop throttling
+    /// (#2589), and `restart_if_down` on an unpolled death (#2600).
+    #[test]
+    fn worker_naming_crash_recovery_stop_and_restart_if_down() {
+        let mut named: Worker<(), (Option<String>, bool)> =
             Worker::spawn("git-status", Start::Now, |rx, tx| {
                 for () in rx {
-                    let _ = tx.send(std::thread::current().name().map(String::from));
+                    let _ = tx.send((
+                        std::thread::current().name().map(String::from),
+                        on_supervised_thread(),
+                    ));
                 }
             })
             .unwrap();
-        worker.send(());
-        match next(&mut worker) {
-            WorkerPoll::Answer(name) => assert_eq!(name.as_deref(), Some("git-status")),
+        named.send(());
+        match next(&mut named) {
+            WorkerPoll::Answer((name, supervised)) => {
+                assert_eq!(name.as_deref(), Some("git-status"));
+                assert!(supervised, "workers run on supervised threads");
+            }
             other => panic!("got {other:?}"),
         }
-    }
 
-    /// #2589: a worker whose thread crashed is started again once, and the
-    /// fresh thread answers what is sent to it.
-    #[test]
-    fn a_worker_whose_thread_crashed_is_started_again() {
-        let mut worker = echo_crashing(1);
-        worker.send(1);
-        assert!(matches!(next(&mut worker), WorkerPoll::Restarted));
-        worker.send(2);
-        assert!(matches!(next(&mut worker), WorkerPoll::Answer(2)));
+        // #2589: a single crash restarts once and answers subsequent requests.
+        let mut once = echo_crashing(1);
+        once.send(1);
+        assert!(matches!(next(&mut once), WorkerPoll::Restarted));
+        once.send(2);
+        assert!(matches!(next(&mut once), WorkerPoll::Answer(2)));
+
+        // #2589: a second crash within the restart window stops until explicitly restarted.
+        let mut twice = echo_crashing(2);
+        twice.send(1);
+        assert!(matches!(next(&mut twice), WorkerPoll::Restarted));
+        twice.send(2);
+        assert!(matches!(next(&mut twice), WorkerPoll::Stopped));
+        assert!(twice.is_stopped());
+        assert!(matches!(twice.poll(), WorkerPoll::Idle), "it says so once");
+        assert!(twice.is_stopped(), "and stays stopped");
+        twice.restart().unwrap();
+        twice.send(3);
+        assert!(matches!(next(&mut twice), WorkerPoll::Answer(3)));
+
+        // #2600: a worker whose thread ended where no poll saw it restarts on request;
+        // a running one is left alone.
+        let mut unpolled = echo_crashing(1);
+        assert!(
+            !unpolled.restart_if_down().unwrap(),
+            "a running worker is left be"
+        );
+        unpolled.send(1);
+        crate::test_budget::await_spawned(Duration::from_secs(1), "the thread to end", || {
+            unpolled.has_ended()
+        });
+        assert!(unpolled.restart_if_down().unwrap());
+        unpolled.send(2);
+        assert!(matches!(next(&mut unpolled), WorkerPoll::Answer(2)));
     }
 
     /// #2592: a thread that hands a sender to a thread of its own and then
@@ -775,47 +788,5 @@ mod tests {
         worker.send(2);
         assert!(matches!(next(&mut worker), WorkerPoll::Answer(2)));
         let _ = let_go.send(());
-    }
-
-    /// #2589: a second crash soon after a restart stops the worker instead
-    /// of looping; an explicit restart starts it again.
-    #[test]
-    fn a_worker_that_crashes_again_stops_until_restarted() {
-        let mut worker = echo_crashing(2);
-        worker.send(1);
-        assert!(matches!(next(&mut worker), WorkerPoll::Restarted));
-        worker.send(2);
-        assert!(matches!(next(&mut worker), WorkerPoll::Stopped));
-        assert!(worker.is_stopped());
-        assert!(matches!(worker.poll(), WorkerPoll::Idle), "it says so once");
-        assert!(worker.is_stopped(), "and stays stopped");
-        worker.restart().unwrap();
-        worker.send(3);
-        assert!(matches!(next(&mut worker), WorkerPoll::Answer(3)));
-    }
-
-    /// Codex's finding on #2600: a worker whose thread ended where no poll
-    /// saw it is started again on request, and a running one is left be.
-    #[test]
-    fn a_worker_down_where_no_poll_saw_it_is_restarted_on_request() {
-        let mut worker = echo_crashing(1);
-        assert!(
-            !worker.restart_if_down().unwrap(),
-            "a running worker is left be"
-        );
-        worker.send(1);
-        crate::test_budget::await_spawned(Duration::from_secs(1), "the thread to end", || {
-            worker.has_ended()
-        });
-        assert!(worker.restart_if_down().unwrap());
-        worker.send(2);
-        assert!(matches!(next(&mut worker), WorkerPoll::Answer(2)));
-    }
-
-    #[test]
-    fn a_finished_job_reports_its_value_once() {
-        let job = Job::finished("done");
-        assert!(matches!(job.poll(), Poll::Done("done")));
-        assert!(matches!(job.poll(), Poll::Died));
     }
 }

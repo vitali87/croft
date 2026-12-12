@@ -341,9 +341,10 @@ impl HexView {
         text(q)
     }
 
-    /// Streaming forward search from `from` (exclusive of a match AT
-    /// `from` only when wrapping lands back on it), wrapping at EOF, byte
-    /// budget capped at [`FIND_SCAN_CAP`].
+    /// Streaming forward search over the effective bytes (disk overlaid with
+    /// pending unsaved edits) from `from` (exclusive of a match AT `from` only
+    /// when wrapping lands back on it), wrapping at EOF, byte budget capped at
+    /// [`FIND_SCAN_CAP`].
     pub fn find_forward(&mut self, needle: &[u8], from: u64) -> std::io::Result<FindOutcome> {
         if needle.is_empty() || self.file_len == 0 || needle.len() as u64 > self.file_len {
             return Ok(FindOutcome::NotFound);
@@ -365,6 +366,10 @@ impl HexView {
                 let mut chunk = vec![0u8; want];
                 self.handle.seek(SeekFrom::Start(pos))?;
                 self.handle.read_exact(&mut chunk)?;
+                let chunk_end = pos + want as u64;
+                for (&off, &b) in self.edits.range(pos..chunk_end) {
+                    chunk[(off - pos) as usize] = b;
+                }
                 scanned += want as u64;
                 let hay = if carry.is_empty() {
                     chunk.clone()
@@ -571,19 +576,19 @@ impl HexView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     fn view_over(bytes: &[u8]) -> (tempfile::TempDir, HexView) {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("blob.bin");
-        let mut f = File::create(&p).unwrap();
-        f.write_all(bytes).unwrap();
-        drop(f);
+        std::fs::write(&p, bytes).unwrap();
         (tmp, HexView::open(&p).unwrap())
     }
 
+    /// Overwrite edits overlay disk bytes, walk undo/redo/revert history,
+    /// refuse past-EOF offsets, pair hex nibbles high-first, and drop a
+    /// half-typed nibble when leaving its byte (#1142).
     #[test]
-    fn edits_overlay_disk_bytes_and_undo_redo_walk_the_history() {
+    fn editing_undo_redo_and_nibble_typing() {
         let (_t, mut v) = view_over(&[10, 20, 30, 40]);
         assert_eq!(v.effective_byte(1), Some(20));
         v.apply_edit(1, 99);
@@ -612,29 +617,22 @@ mod tests {
         );
         assert!(v.undo_edit());
         assert_eq!(v.effective_byte(2), Some(5), "revert itself is undoable");
-    }
 
-    #[test]
-    fn overwrite_mode_never_grows_the_file() {
+        // Overwrite mode never grows the file past EOF.
         let (_t, mut v) = view_over(&[1, 2, 3]);
         v.apply_edit(3, 9);
         v.apply_edit(100, 9);
         assert!(!v.has_edits(), "past-EOF edits are refused");
-    }
 
-    #[test]
-    fn hex_digit_typing_pairs_nibbles_high_first() {
+        // Hex digit typing pairs nibbles high-first.
         let (_t, mut v) = view_over(&[0u8; 8]);
         assert!(!v.type_hex_digit(0x4), "first nibble only latches");
         assert_eq!(v.pending_nibble, Some(0x4));
         assert!(v.type_hex_digit(0x1), "second nibble completes the byte");
         assert_eq!(v.effective_byte(0), Some(0x41));
         assert_eq!(v.pending_nibble, None);
-    }
 
-    #[test]
-    fn a_half_typed_byte_stays_on_the_byte_it_was_typed_on() {
-        // #1142: f, Right, 2 over 41 42 turned byte 1 into F2.
+        // #1142: leaving a byte drops its half-typed nibble; staying keeps it.
         let (_t, mut v) = view_over(b"ABCD");
         assert!(!v.type_hex_digit(0xf));
         v.move_cursor(1, false, 4);
@@ -656,14 +654,18 @@ mod tests {
         assert_eq!(v.pending_nibble, Some(0xf));
         assert!(v.type_hex_digit(0x2));
         assert_eq!(v.effective_byte(0), Some(0xf2));
+        assert_eq!(v.pending_nibble, None);
     }
 
+    /// Saving writes pending edits in place and refreshes the window; disk
+    /// refresh follows atomic-rename replacement and truncation.
     #[test]
-    fn save_edits_writes_in_place_and_the_view_reads_disk_truth() {
+    fn save_edits_and_refresh_from_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("blob.bin");
-        std::fs::write(&p, vec![0u8; 64]).unwrap();
+        std::fs::write(&p, [0u8; 64]).unwrap();
         let mut v = HexView::open(&p).unwrap();
+        assert_eq!(v.save_edits(&p).unwrap(), 0, "clean view writes nothing");
         v.apply_edit(0, 0xAA);
         v.apply_edit(63, 0xBB);
         let written = v.save_edits(&p).unwrap();
@@ -674,39 +676,55 @@ mod tests {
         assert_eq!(disk[63], 0xBB);
         assert_eq!(disk.len(), 64, "in-place: length untouched");
         assert_eq!(v.byte(0), Some(0xAA), "window refreshed from disk");
+
+        // Atomic-write style replace: new inode, shorter file.
+        let p2 = tmp.path().join("replaced.bin");
+        std::fs::write(&p2, [7u8; 4096]).unwrap();
+        let mut v = HexView::open(&p2).unwrap();
+        v.set_cursor(4000, false, 10);
+        let staging = tmp.path().join("replaced.new");
+        std::fs::write(&staging, [9u8; 100]).unwrap();
+        std::fs::rename(&staging, &p2).unwrap();
+        v.refresh_from_disk(&p2).unwrap();
+        assert_eq!(v.file_len, 100);
+        assert_eq!(v.cursor, 99, "cursor clamped into the new length");
+        assert_eq!(v.byte(0), Some(9), "window reads the NEW inode's bytes");
     }
 
+    /// Large files open with a bounded window, widen the offset column past
+    /// 4 GiB, and refill the window when scrolling far into the file.
     #[test]
-    fn opens_reading_only_a_window_of_a_large_file() {
+    fn windowed_reading_and_offset_width_on_large_files() {
+        let (_t, small) = view_over(&[0u8; 16]);
+        assert_eq!(small.offset_digits(), 8);
+
         let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("big.bin");
-        let f = File::create(&p).unwrap();
-        f.set_len(1 << 30).unwrap(); // 1 GiB sparse: instant, no data IO
+        let huge = tmp.path().join("huge.bin");
+        let f = File::create(&huge).unwrap();
+        let huge_len = (1u64 << 32) + 5; // >4 GiB sparse: instant, no data IO
+        f.set_len(huge_len).unwrap();
         drop(f);
-        let v = HexView::open(&p).unwrap();
-        assert_eq!(v.file_len, 1 << 30);
+        let v = HexView::open(&huge).unwrap();
+        assert_eq!(v.file_len, huge_len);
         assert!(v.window.len() <= WINDOW_BYTES);
         assert_eq!(v.byte(0), Some(0));
-    }
+        assert_eq!(v.offset_digits(), 9);
 
-    #[test]
-    fn scrolling_refills_the_window_around_the_viewport() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("big.bin");
-        let mut f = File::create(&p).unwrap();
-        // 2 MiB patterned so bytes identify their offset.
+        // 2 MiB patterned file: scrolling past the initial window refills it.
+        let patterned = tmp.path().join("big.bin");
         let data: Vec<u8> = (0..2 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-        f.write_all(&data).unwrap();
-        drop(f);
-        let mut v = HexView::open(&p).unwrap();
-        let far_row = (1_500_000u64) / MAX_BYTES_PER_ROW;
+        std::fs::write(&patterned, &data).unwrap();
+        let mut v = HexView::open(&patterned).unwrap();
+        let far_row = 1_500_000u64 / MAX_BYTES_PER_ROW;
         v.ensure_visible(far_row, 40);
         let off = far_row * MAX_BYTES_PER_ROW;
         assert_eq!(v.byte(off), Some((off % 251) as u8), "far byte resident");
     }
 
+    /// Cursor movement clamps, scrolls the viewport, manages forward/backward
+    /// selections, and stays parked on a single row for empty files.
     #[test]
-    fn cursor_moves_clamp_and_scroll_the_viewport() {
+    fn cursor_navigation_selection_and_empty_file() {
         let (_t, mut v) = view_over(&[0u8; 100]);
         v.move_cursor(-5, false, 4);
         assert_eq!(v.cursor, 0, "clamped at start");
@@ -717,10 +735,7 @@ mod tests {
             (v.top_row..v.top_row + 4).contains(&cursor_row),
             "viewport follows the cursor"
         );
-    }
 
-    #[test]
-    fn shift_extends_a_selection_and_plain_moves_drop_it() {
         let (_t, mut v) = view_over(&[0u8; 64]);
         v.move_cursor(10, false, 8);
         v.move_cursor(5, true, 8);
@@ -733,128 +748,170 @@ mod tests {
         );
         v.move_cursor(1, false, 8);
         assert_eq!(v.selection(), None, "plain move clears");
+
+        let (_t, mut empty) = view_over(&[]);
+        assert_eq!(empty.total_rows(), 1);
+        empty.move_cursor(5, false, 4);
+        assert_eq!(empty.cursor, 0);
+        assert!(empty.status_line().contains("0 bytes"));
     }
 
+    /// Find queries parse hex pairs vs literal text, honour quotes and text
+    /// column focus (#1644), and describe which reading was chosen.
     #[test]
-    fn parse_find_query_reads_hex_pairs_else_literal_ascii() {
-        let bytes = |q: &str| HexView::parse_find_query(q, false).map(|f| (f.needle, f.as_text));
-        assert_eq!(
-            bytes("de ad BE ef"),
-            Some((vec![0xde, 0xad, 0xbe, 0xef], false))
-        );
-        assert_eq!(bytes("cafe"), Some((vec![0xca, 0xfe], false)));
-        assert_eq!(
-            bytes("hello!"),
-            Some((b"hello!".to_vec(), true)),
-            "odd/non-hex falls back to ASCII"
-        );
-        assert_eq!(
-            bytes("abz"),
-            Some((b"abz".to_vec(), true)),
-            "non-hex chars force ASCII even at even length"
-        );
-        assert_eq!(bytes(""), None);
+    fn parse_and_describe_find_queries() {
+        type HexQueryCase<'a> = (&'a str, &'a str, bool, Option<(&'a [u8], bool)>);
+        let parse_cases: [HexQueryCase<'_>; 11] = [
+            (
+                "spaced hex pairs",
+                "de ad BE ef",
+                false,
+                Some((&[0xde, 0xad, 0xbe, 0xef], false)),
+            ),
+            ("compact hex", "cafe", false, Some((&[0xca, 0xfe], false))),
+            (
+                "non-hex falls back to ASCII",
+                "hello!",
+                false,
+                Some((b"hello!", true)),
+            ),
+            (
+                "odd/non-hex falls back to ASCII",
+                "abz",
+                false,
+                Some((b"abz", true)),
+            ),
+            ("empty hex query", "", false, None),
+            (
+                "quoted hex-shaped text (#1644)",
+                "\"1234\"",
+                false,
+                Some((b"1234", true)),
+            ),
+            (
+                "padded quoted hex-shaped text (#1644)",
+                " \"cafe\" ",
+                false,
+                Some((b"cafe", true)),
+            ),
+            (
+                "text-column hex-shaped text (#1644)",
+                "1234",
+                true,
+                Some((b"1234", true)),
+            ),
+            (
+                "quotes stripped in text column too",
+                "\"de ad\"",
+                true,
+                Some((b"de ad", true)),
+            ),
+            ("empty quotes", "\"\"", false, None),
+            ("empty text-column query", "", true, None),
+        ];
+        for (label, input, text_side, expected) in parse_cases {
+            let expected = expected.map(|(needle, as_text)| FindQuery {
+                needle: needle.to_vec(),
+                as_text,
+            });
+            assert_eq!(
+                HexView::parse_find_query(input, text_side),
+                expected,
+                "{label}"
+            );
+        }
+
+        let describe_cases = [
+            ("short bytes", "12 34", "bytes 12 34"),
+            ("quoted text", "\"1234\"", "text \"1234\""),
+            (
+                "truncated bytes past 8",
+                "00112233445566778899",
+                "bytes 00 11 22 33 44 55 66 77 \u{2026}",
+            ),
+        ];
+        for (label, input, expected) in describe_cases {
+            let q = HexView::parse_find_query(input, false).unwrap();
+            assert_eq!(q.describe(), expected, "{label}");
+        }
     }
 
-    /// #1644: hex-shaped text can be searched as text: in quotes, or from
-    /// the text column.
+    /// Streaming find crosses chunk boundaries, wraps around EOF, searches
+    /// unsaved edits over disk bytes, and reflects discarded edits.
     #[test]
-    fn hex_shaped_text_is_text_in_quotes_or_from_the_text_column() {
-        let text = |t: &str| {
-            Some(FindQuery {
-                needle: t.as_bytes().to_vec(),
-                as_text: true,
-            })
-        };
-        assert_eq!(HexView::parse_find_query("\"1234\"", false), text("1234"));
-        assert_eq!(HexView::parse_find_query(" \"cafe\" ", false), text("cafe"));
-        assert_eq!(HexView::parse_find_query("1234", true), text("1234"));
-        assert_eq!(
-            HexView::parse_find_query("\"de ad\"", true),
-            text("de ad"),
-            "quotes come off in the text column too"
-        );
-        assert_eq!(
-            HexView::parse_find_query("\"\"", false),
-            None,
-            "empty quotes"
-        );
-        assert_eq!(HexView::parse_find_query("", true), None);
-    }
-
-    #[test]
-    fn a_find_query_says_which_reading_it_got() {
-        let q = HexView::parse_find_query("12 34", false).unwrap();
-        assert_eq!(q.describe(), "bytes 12 34");
-        let q = HexView::parse_find_query("\"1234\"", false).unwrap();
-        assert_eq!(q.describe(), "text \"1234\"");
-        let q = HexView::parse_find_query("00112233445566778899", false).unwrap();
-        assert_eq!(q.describe(), "bytes 00 11 22 33 44 55 66 77 \u{2026}");
-    }
-
-    #[test]
-    fn find_streams_across_chunk_boundaries_and_wraps() {
+    fn find_streams_across_chunks_wraps_and_overlays_unsaved_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("hay.bin");
         let mut data = vec![0u8; 3 * FIND_CHUNK / 2];
-        // Straddle the first chunk boundary exactly.
-        let at = FIND_CHUNK - 2;
-        data[at..at + 4].copy_from_slice(b"NEED");
-        let mut f = File::create(&p).unwrap();
-        f.write_all(&data).unwrap();
-        drop(f);
+        data[0x200..0x20b].copy_from_slice(b"VERSION=1.0");
+        // Straddle the first chunk boundary exactly; the second half will also
+        // be overwritten via pending edits below.
+        let boundary = FIND_CHUNK - 2;
+        data[boundary..boundary + 4].copy_from_slice(b"ABxx");
+        std::fs::write(&p, &data).unwrap();
+
         let mut v = HexView::open(&p).unwrap();
-        match v.find_forward(b"NEED", 0).unwrap() {
-            FindOutcome::Found(off) => assert_eq!(off, at as u64),
-            _ => panic!("must find across the chunk boundary"),
-        }
-        // Wrap: searching from past the match circles around to it.
-        match v.find_forward(b"NEED", (at + 10) as u64).unwrap() {
-            FindOutcome::Found(off) => assert_eq!(off, at as u64),
-            _ => panic!("must wrap to a match before the start offset"),
-        }
-        match v.find_forward(b"ABSENT", 0).unwrap() {
-            FindOutcome::NotFound => {}
-            _ => panic!("absent needle reports NotFound"),
-        }
-    }
+        assert!(
+            matches!(v.find_forward(b"ABxx", 0).unwrap(), FindOutcome::Found(off) if off == boundary as u64),
+            "must find across the chunk boundary"
+        );
+        assert!(
+            matches!(v.find_forward(b"ABxx", (boundary + 10) as u64).unwrap(), FindOutcome::Found(off) if off == boundary as u64),
+            "must wrap to a match before the start offset"
+        );
+        assert!(
+            matches!(v.find_forward(b"ABSENT", 0).unwrap(), FindOutcome::NotFound),
+            "absent needle reports NotFound"
+        );
 
-    #[test]
-    fn refresh_from_disk_follows_truncation_and_rename() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("blob.bin");
-        std::fs::write(&p, vec![7u8; 4096]).unwrap();
-        let mut v = HexView::open(&p).unwrap();
-        v.set_cursor(4000, false, 10);
-        // Atomic-write style replace: new inode, shorter file.
-        let tmp2 = tmp.path().join("blob.new");
-        std::fs::write(&tmp2, vec![9u8; 100]).unwrap();
-        std::fs::rename(&tmp2, &p).unwrap();
-        v.refresh_from_disk(&p).unwrap();
-        assert_eq!(v.file_len, 100);
-        assert_eq!(v.cursor, 99, "cursor clamped into the new length");
-        assert_eq!(v.byte(0), Some(9), "window reads the NEW inode's bytes");
-    }
+        // Overwrite "1.0" with "2.5" and "xx" with "CD" across the chunk boundary.
+        v.apply_edit(0x208, b'2');
+        v.apply_edit(0x209, b'.');
+        v.apply_edit(0x20a, b'5');
+        v.apply_edit((boundary + 2) as u64, b'C');
+        v.apply_edit((boundary + 3) as u64, b'D');
 
-    #[test]
-    fn empty_file_still_has_one_row_and_a_parked_cursor() {
-        let (_t, mut v) = view_over(&[]);
-        assert_eq!(v.total_rows(), 1);
-        v.move_cursor(5, false, 4);
-        assert_eq!(v.cursor, 0);
-        assert!(v.status_line().contains("0 bytes"));
-    }
+        assert!(
+            matches!(
+                v.find_forward(b"VERSION=2.5", 0).unwrap(),
+                FindOutcome::Found(0x200)
+            ),
+            "must find unsaved edited text"
+        );
+        assert!(
+            matches!(
+                v.find_forward(b"VERSION=1.0", 0).unwrap(),
+                FindOutcome::NotFound
+            ),
+            "must not match overwritten disk text"
+        );
+        assert!(
+            matches!(
+                v.find_forward(b"VERSION=2.5", 0x201).unwrap(),
+                FindOutcome::Found(0x200)
+            ),
+            "must wrap to unsaved edited text"
+        );
+        assert!(
+            matches!(v.find_forward(b"ABCD", 0).unwrap(), FindOutcome::Found(off) if off == boundary as u64),
+            "must match needles straddling chunk boundary + unsaved edits"
+        );
 
-    #[test]
-    fn offset_digits_grow_past_4gb() {
-        let (_t, v) = view_over(&[0u8; 16]);
-        assert_eq!(v.offset_digits(), 8);
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("huge.bin");
-        let f = File::create(&p).unwrap();
-        f.set_len((1u64 << 32) + 5).unwrap();
-        drop(f);
-        let v = HexView::open(&p).unwrap();
-        assert_eq!(v.offset_digits(), 9);
+        // Discarding edits restores disk bytes to search results.
+        v.discard_edits();
+        assert!(
+            matches!(
+                v.find_forward(b"VERSION=1.0", 0).unwrap(),
+                FindOutcome::Found(0x200)
+            ),
+            "reverted edits must match disk bytes again"
+        );
+        assert!(
+            matches!(
+                v.find_forward(b"VERSION=2.5", 0).unwrap(),
+                FindOutcome::NotFound
+            ),
+            "reverted edits must not linger in search"
+        );
     }
 }

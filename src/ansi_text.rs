@@ -530,141 +530,69 @@ pub(crate) fn ansi_color_to_tui(
 mod tests {
     use super::*;
 
-    /// SGR 9 and 29 round-trip like the other attributes: a pane's
-    /// struck-through cells come back struck through in the rendered log.
-    #[test]
-    fn strikeout_is_set_by_9_and_cleared_by_29() {
-        let mut style = AnsiStyle::default();
-        let line = parse_line("\x1b[9mgone\x1b[29m kept", &mut style);
-        assert_eq!(line.text, "gone kept");
-        let gone = line
-            .spans
-            .iter()
-            .find(|s| s.start == 0)
-            .expect("a span for the struck run");
-        assert!(
-            gone.style.strikeout,
-            "SGR 9 sets strikeout: {:?}",
-            line.spans
-        );
-        let kept = line.spans.iter().find(|s| s.start >= 4);
-        assert!(
-            kept.is_none_or(|s| !s.style.strikeout),
-            "SGR 29 clears it: {:?}",
-            line.spans
-        );
-    }
-
     fn parse(raw: &str) -> AnsiLine {
         let mut st = AnsiStyle::default();
         parse_line(raw, &mut st)
     }
 
-    #[test]
-    fn plain_text_yields_one_unstyled_span() {
-        let l = parse("hello");
-        assert_eq!(l.text, "hello");
-        assert_eq!(l.spans.len(), 1);
-        assert_eq!(l.spans[0].style, AnsiStyle::default());
+    fn texts(lines: &[AnsiLine]) -> Vec<&str> {
+        lines.iter().map(|l| l.text.as_str()).collect()
     }
 
+    /// SGR plain text, basic/bright/256/truecolor sequences, resets (bare and
+    /// empty params), and cross-line style persistence all parse accurately.
     #[test]
-    fn basic_colors_map_to_palette_slots_and_text_is_stripped() {
-        let l = parse("\u{1b}[31mred\u{1b}[0m plain");
-        assert_eq!(l.text, "red plain", "escapes never reach the text");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Indexed(1)));
-        assert_eq!(&l.text[l.spans[0].start..l.spans[0].end], "red");
-        assert_eq!(l.spans[1].style, AnsiStyle::default());
-    }
+    fn sgr_colors_resets_and_cross_line_persistence() {
+        let plain = parse("hello");
+        assert_eq!(plain.text, "hello");
+        assert_eq!(plain.spans.len(), 1);
+        assert_eq!(plain.spans[0].style, AnsiStyle::default());
 
-    #[test]
-    fn bright_aliases_land_in_the_upper_palette_half() {
-        let l = parse("\u{1b}[91mbright\u{1b}[0m");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Indexed(9)));
-        let l = parse("\u{1b}[103mbg\u{1b}[0m");
-        assert_eq!(l.spans[0].style.bg, Some(AnsiColor::Indexed(11)));
-    }
+        let basic = parse("\u{1b}[31mred\u{1b}[0m plain");
+        assert_eq!(basic.text, "red plain", "escapes never reach the text");
+        assert_eq!(basic.spans[0].style.fg, Some(AnsiColor::Indexed(1)));
+        assert_eq!(&basic.text[basic.spans[0].start..basic.spans[0].end], "red");
+        assert_eq!(basic.spans[1].style, AnsiStyle::default());
 
-    #[test]
-    fn palette_and_truecolor_parse_with_their_parameters_consumed() {
-        let l = parse("\u{1b}[38;5;208morange\u{1b}[0m");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Palette256(208)));
-        let l = parse("\u{1b}[38;2;10;20;30mrgb\u{1b}[0m");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Rgb(10, 20, 30)));
-        // The low 16 stay symbolic even when spelled the 256-colour way, so
-        // the theme palette still owns them.
-        let l = parse("\u{1b}[38;5;3myellow\u{1b}[0m");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Indexed(3)));
-    }
-
-    #[test]
-    fn a_truecolor_sequence_does_not_swallow_following_attributes() {
-        // The r;g;b parameters must be consumed, or the `1` below would be
-        // read as a colour component and bold would be lost.
-        let l = parse("\u{1b}[38;2;1;2;3;1mx\u{1b}[0m");
-        assert_eq!(l.spans[0].style.fg, Some(AnsiColor::Rgb(1, 2, 3)));
-        assert!(l.spans[0].style.bold, "the trailing 1 is still bold");
-    }
-
-    #[test]
-    fn attributes_set_and_clear_independently() {
-        let l = parse("\u{1b}[1;3;4ma\u{1b}[23mb\u{1b}[24mc\u{1b}[22md");
-        assert!(l.spans[0].style.bold && l.spans[0].style.italic && l.spans[0].style.underline);
-        assert!(!l.spans[1].style.italic && l.spans[1].style.underline);
-        assert!(!l.spans[2].style.underline && l.spans[2].style.bold);
-        assert!(!l.spans[3].style.bold);
-    }
-
-    #[test]
-    fn non_sgr_escapes_are_stripped_not_rendered() {
-        // Cursor movement, erase-line, and OSC titles carry no meaning in a
-        // static buffer; none of them may leak into the text.
-        let l = parse("\u{1b}[2Ka\u{1b}[10;20Hb\u{1b}]0;title\u{7}c");
-        assert_eq!(l.text, "abc");
-        let l = parse("\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\");
-        assert_eq!(l.text, "link", "OSC-8 hyperlinks strip to their label");
-    }
-
-    #[test]
-    fn style_carries_across_lines_like_a_terminal() {
-        let mut st = AnsiStyle::default();
-        let a = parse_line("\u{1b}[31mred starts", &mut st);
-        let b = parse_line("still red", &mut st);
-        assert_eq!(a.spans[0].style.fg, Some(AnsiColor::Indexed(1)));
-        assert_eq!(
-            b.spans[0].style.fg,
-            Some(AnsiColor::Indexed(1)),
-            "no reset means the next line stays red"
-        );
-        let c = parse_line("\u{1b}[0mplain", &mut st);
-        assert_eq!(c.spans[0].style.fg, None);
-    }
-
-    #[test]
-    fn malformed_and_truncated_sequences_do_not_panic_or_eat_text() {
-        assert_eq!(parse("\u{1b}[999999999999m x").text, " x");
-        assert_eq!(parse("\u{1b}[38;5mtruncated").text, "truncated");
-        assert_eq!(parse("\u{1b}[38;2;1;2mshort").text, "short");
-        // A trailing ESC is real content, not the start of a sequence.
-        assert_eq!(parse("tail\u{1b}").text, "tail\u{1b}");
-        // Unterminated CSI at EOF: dropped, and nothing after it exists.
-        assert_eq!(parse("head\u{1b}[31").text, "head");
-    }
-
-    #[test]
-    fn multibyte_text_survives_slicing_at_escape_boundaries() {
-        let l = parse("héllo \u{1b}[31mwörld 🙂\u{1b}[0m ok");
-        assert_eq!(l.text, "héllo wörld 🙂 ok");
-        // Spans are byte offsets into the stripped text, so slicing them must
-        // land on char boundaries.
-        for s in &l.spans {
-            assert!(l.text.is_char_boundary(s.start) && l.text.is_char_boundary(s.end));
+        let fg_cases = [
+            (
+                "bright fg",
+                "\u{1b}[91mbright\u{1b}[0m",
+                AnsiColor::Indexed(9),
+            ),
+            (
+                "256-color",
+                "\u{1b}[38;5;208morange\u{1b}[0m",
+                AnsiColor::Palette256(208),
+            ),
+            // Low 16 stay symbolic even in 256-colour form so the theme owns them.
+            (
+                "256-color low 16",
+                "\u{1b}[38;5;3myellow\u{1b}[0m",
+                AnsiColor::Indexed(3),
+            ),
+            (
+                "truecolor",
+                "\u{1b}[38;2;10;20;30mrgb\u{1b}[0m",
+                AnsiColor::Rgb(10, 20, 30),
+            ),
+        ];
+        for (label, raw, expected_fg) in fg_cases {
+            let line = parse(raw);
+            assert_eq!(line.spans[0].style.fg, Some(expected_fg), "{label}");
         }
-        assert_eq!(&l.text[l.spans[1].start..l.spans[1].end], "wörld 🙂");
-    }
+        assert_eq!(
+            parse("\u{1b}[103mbg\u{1b}[0m").spans[0].style.bg,
+            Some(AnsiColor::Indexed(11)),
+            "bright bg"
+        );
 
-    #[test]
-    fn bare_and_empty_sgr_parameters_reset() {
+        // Truecolor consumes its r;g;b params without swallowing trailing bold.
+        let tc_bold = parse("\u{1b}[38;2;1;2;3;1mx\u{1b}[0m");
+        assert_eq!(tc_bold.spans[0].style.fg, Some(AnsiColor::Rgb(1, 2, 3)));
+        assert!(tc_bold.spans[0].style.bold, "trailing 1 is still bold");
+
+        // Bare `ESC[m` and leading empty parameter `ESC[;31m` both reset first.
         let mut st = AnsiStyle {
             bold: true,
             fg: Some(AnsiColor::Indexed(2)),
@@ -672,76 +600,145 @@ mod tests {
         };
         parse_line("\u{1b}[mx", &mut st);
         assert_eq!(st, AnsiStyle::default(), "ESC[m is a reset");
-        let l = parse("\u{1b}[1m\u{1b}[;31mx");
+        let empty_param = parse("\u{1b}[1m\u{1b}[;31mx");
+        let last_style = empty_param.spans.last().unwrap().style;
+        assert_eq!(last_style.fg, Some(AnsiColor::Indexed(1)));
+        assert!(!last_style.bold, "empty parameter reset bold before red");
+
+        // Style carries across lines like a terminal until reset.
+        let mut st = AnsiStyle::default();
+        let a = parse_line("\u{1b}[31mred starts", &mut st);
+        let b = parse_line("still red", &mut st);
+        let c = parse_line("\u{1b}[0mplain", &mut st);
+        assert_eq!(a.spans[0].style.fg, Some(AnsiColor::Indexed(1)));
+        assert_eq!(b.spans[0].style.fg, Some(AnsiColor::Indexed(1)));
+        assert_eq!(c.spans[0].style.fg, None);
+    }
+
+    /// Bold, italic, underline, and strikeout (SGR 9/29) set and clear
+    /// independently without disturbing other active attributes.
+    #[test]
+    fn sgr_attributes_set_and_clear_independently() {
+        let l = parse("\u{1b}[1;3;4;9ma\u{1b}[23mb\u{1b}[24mc\u{1b}[22md\u{1b}[29me");
+        assert_eq!(l.text, "abcde");
+        let s = |i: usize| l.spans[i].style;
+        assert!(s(0).bold && s(0).italic && s(0).underline && s(0).strikeout);
+        assert!(s(1).bold && !s(1).italic && s(1).underline && s(1).strikeout);
+        assert!(s(2).bold && !s(2).underline && s(2).strikeout);
+        assert!(!s(3).bold && s(3).strikeout);
+        assert!(!s(4).strikeout);
+    }
+
+    /// Non-SGR escapes (cursor, OSC/OSC-8, 2-byte) are stripped, malformed or
+    /// truncated sequences never panic or eat text, and UTF-8 boundaries hold.
+    #[test]
+    fn non_sgr_malformed_and_multibyte_escapes() {
+        let cases = [
+            (
+                "cursor, erase, OSC BEL",
+                "\u{1b}[2Ka\u{1b}[10;20Hb\u{1b}]0;title\u{7}c",
+                "abc",
+            ),
+            (
+                "OSC-8 ST hyperlink",
+                "\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\",
+                "link",
+            ),
+            ("real 2-byte escape", "\u{1b}7saved", "saved"),
+            ("overflow SGR param", "\u{1b}[999999999999m x", " x"),
+            ("truncated 256-color", "\u{1b}[38;5mtruncated", "truncated"),
+            ("short truecolor", "\u{1b}[38;2;1;2mshort", "short"),
+            ("trailing lone ESC kept", "tail\u{1b}", "tail\u{1b}"),
+            ("unterminated CSI at EOF dropped", "head\u{1b}[31", "head"),
+            // Stray ESC before non-ASCII UTF-8 is kept rather than panicking mid-char.
+            (
+                "ESC before 2-byte UTF-8",
+                "\u{1b}\u{e9} tail",
+                "\u{1b}\u{e9} tail",
+            ),
+            (
+                "ESC before 4-byte UTF-8",
+                "\u{1b}\u{1F642} tail",
+                "\u{1b}\u{1F642} tail",
+            ),
+        ];
+        for (label, raw, expected) in cases {
+            assert_eq!(parse(raw).text, expected, "{label}");
+        }
+
+        let utf8 = parse("héllo \u{1b}[31mwörld 🙂\u{1b}[0m ok");
+        assert_eq!(utf8.text, "héllo wörld 🙂 ok");
+        for span in &utf8.spans {
+            assert!(utf8.text.is_char_boundary(span.start) && utf8.text.is_char_boundary(span.end));
+        }
         assert_eq!(
-            l.spans.last().unwrap().style.fg,
-            Some(AnsiColor::Indexed(1))
-        );
-        assert!(
-            !l.spans.last().unwrap().style.bold,
-            "the empty parameter reset bold before red applied"
+            &utf8.text[utf8.spans[1].start..utf8.spans[1].end],
+            "wörld 🙂"
         );
     }
 
+    /// Sniffing requires an SGR sequence, and `unfinished_escape_len` holds
+    /// back only incomplete trailing escapes on the last line (#1501).
     #[test]
-    fn sniffing_requires_an_sgr_sequence_not_just_an_escape() {
-        assert!(looks_like_ansi("plain \u{1b}[31mred"));
-        assert!(looks_like_ansi("\u{1b}[1;32mok"));
-        assert!(
-            !looks_like_ansi("\u{1b}[2J\u{1b}[10;1H"),
-            "a screen recording is not a colour log"
-        );
-        assert!(!looks_like_ansi("no escapes here"));
-        assert!(!looks_like_ansi("\u{1b}[31"), "truncated is not a match");
+    fn looks_like_ansi_and_unfinished_escape_detection() {
+        let sniff_cases = [
+            ("plain + SGR", "plain \u{1b}[31mred", true),
+            ("compound SGR", "\u{1b}[1;32mok", true),
+            (
+                "cursor/erase screen recording",
+                "\u{1b}[2J\u{1b}[10;1H",
+                false,
+            ),
+            ("no escapes", "no escapes here", false),
+            ("truncated CSI", "\u{1b}[31", false),
+        ];
+        for (label, sample, expected) in sniff_cases {
+            assert_eq!(looks_like_ansi(sample), expected, "{label}");
+        }
+
+        let unfinished_cases = [
+            ("cut CSI param", "ok \u{1b}[3", 3),
+            ("cut CSI opener", "ok \u{1b}[", 2),
+            ("lone trailing ESC", "ok \u{1b}", 1),
+            ("unterminated OSC", "\u{1b}]0;title", 9),
+            ("cut CSI on last line", "a\n\u{1b}[1;3", 5),
+            ("empty", "", 0),
+            ("plain text", "plain [31m text", 0),
+            ("complete SGR", "\u{1b}[31mred\u{1b}[0m", 0),
+            ("complete OSC BEL", "\u{1b}]0;title\u{7}after", 0),
+            ("complete OSC ST", "\u{1b}]8;;x\u{1b}\\", 0),
+            ("cut CSI ended by newline", "\u{1b}[3\nnext", 0),
+        ];
+        for (label, raw, expected) in unfinished_cases {
+            assert_eq!(unfinished_escape_len(raw), expected, "{label}");
+        }
     }
 
+    /// `AnsiLine::plain` handles empty/non-empty text and `prefix` shifts
+    /// existing styled spans alongside the prepended text.
     #[test]
-    fn an_escape_before_a_multibyte_char_does_not_panic() {
-        // The two-byte-escape arm advanced past ESC + one byte
-        // unconditionally, landing inside a multi-byte character and
-        // panicking on the next slice.
-        // ESC before a non-ASCII byte is not an escape sequence at all, so
-        // the ESC is kept as content (same rule as a trailing ESC) and the
-        // character survives — the old code swallowed it, or panicked.
-        assert_eq!(parse("\u{1b}\u{e9} tail").text, "\u{1b}\u{e9} tail");
-        assert_eq!(parse("\u{1b}\u{1F642} tail").text, "\u{1b}\u{1F642} tail");
-        // A real two-byte escape still disappears.
-        assert_eq!(parse("\u{1b}7saved").text, "saved");
+    fn ansi_line_plain_and_prefix() {
+        let mut line = parse("\u{1b}[31mred\u{1b}[0m done");
+        line.prefix("[A] ");
+        assert_eq!(line.text, "[A] red done");
+        let red: Vec<&str> = line
+            .spans
+            .iter()
+            .filter(|s| s.style.fg == Some(AnsiColor::Indexed(1)))
+            .map(|s| &line.text[s.start..s.end])
+            .collect();
+        assert_eq!(red, ["red"]);
+        assert_eq!(line.spans[0].style, AnsiStyle::default());
+        assert!(AnsiLine::plain("").spans.is_empty());
+        assert_eq!(AnsiLine::plain("x").text, "x");
     }
 
-    /// #1501: a debug adapter cuts output anywhere, so the console holds back
-    /// a sequence the chunk ends inside of, and only that.
+    /// Streams assemble lines across chunks, preserve blank lines and `\r\n`,
+    /// rewrite in place on bare `\r`, and merge same-colour spans (#932).
     #[test]
-    fn an_unfinished_escape_at_the_end_is_measured() {
-        assert_eq!(unfinished_escape_len("ok \u{1b}[3"), 3);
-        assert_eq!(unfinished_escape_len("ok \u{1b}["), 2);
-        assert_eq!(unfinished_escape_len("ok \u{1b}"), 1);
-        assert_eq!(unfinished_escape_len("\u{1b}]0;title"), 9);
-        assert_eq!(unfinished_escape_len("a\n\u{1b}[1;3"), 5);
-    }
-
-    #[test]
-    fn a_finished_escape_or_plain_text_holds_nothing_back() {
-        assert_eq!(unfinished_escape_len(""), 0);
-        assert_eq!(unfinished_escape_len("plain [31m text"), 0);
-        assert_eq!(unfinished_escape_len("\u{1b}[31mred\u{1b}[0m"), 0);
-        assert_eq!(unfinished_escape_len("\u{1b}]0;title\u{7}after"), 0);
-        assert_eq!(unfinished_escape_len("\u{1b}]8;;x\u{1b}\\"), 0);
-        // A newline ends the line the cut sequence was on.
-        assert_eq!(unfinished_escape_len("\u{1b}[3\nnext"), 0);
-    }
-
-    fn texts(lines: &[AnsiLine]) -> Vec<&str> {
-        lines.iter().map(|l| l.text.as_str()).collect()
-    }
-
-    /// #932: a debug adapter's output event is a chunk, not a line. A line
-    /// cut between two chunks is one line, and an empty `print()` is a blank
-    /// line rather than nothing.
-    #[test]
-    fn a_stream_ends_lines_at_newlines_not_at_chunks() {
+    fn stream_chunks_carriage_return_and_color_continuity() {
         let mut stream = AnsiStream::default();
-        assert_eq!(texts(&stream.feed("print: i =")), Vec::<&str>::new());
+        assert!(texts(&stream.feed("print: i =")).is_empty());
         assert_eq!(stream.open_line().unwrap().text, "print: i =");
         let mut lines = stream.feed(" 0\n");
         assert_eq!(stream.open_line(), None);
@@ -752,49 +749,36 @@ mod tests {
         assert_eq!(texts(&stream.feed("a\n\nb\r\nc")), ["a", "", "b"]);
         assert_eq!(stream.finish().unwrap().text, "c");
         assert_eq!(stream.finish(), None);
-    }
 
-    /// #932: a carriage return rewrites the open line, so a progress bar
-    /// redraws in place, while `\r\n` only ends it.
-    #[test]
-    fn a_carriage_return_rewrites_the_open_line() {
-        let mut stream = AnsiStream::default();
+        // Carriage return redraws in place; bare `\r` keeps text until overwritten.
         stream.feed("\r 10%|#");
         stream.feed("\r 50%|#####");
         assert_eq!(stream.open_line().unwrap().text, " 50%|#####");
         stream.feed("\r");
-        assert_eq!(
-            stream.open_line().unwrap().text,
-            " 50%|#####",
-            "a bare \\r keeps the line until new text replaces it"
-        );
+        assert_eq!(stream.open_line().unwrap().text, " 50%|#####");
         assert_eq!(
             texts(&stream.feed("100%|##########\n")),
             ["100%|##########"]
         );
-        assert_eq!(texts(&stream.feed("done\r")), Vec::<&str>::new());
+        assert!(texts(&stream.feed("done\r")).is_empty());
         assert_eq!(texts(&stream.feed("\n")), ["done"]);
-    }
 
-    /// A colour carries across the chunks of one line, its runs joined.
-    #[test]
-    fn an_open_line_keeps_its_colour_across_chunks() {
-        let mut stream = AnsiStream::default();
+        // Colour carries across chunks of one line with adjacent runs merged.
         stream.feed("\u{1b}[31mred");
-        let line = stream.feed(" still\u{1b}[0m plain\n").remove(0);
-        assert_eq!(line.text, "red still plain");
-        assert_eq!(line.spans.len(), 2, "{:?}", line.spans);
+        let colored = stream.feed(" still\u{1b}[0m plain\n").remove(0);
+        assert_eq!(colored.text, "red still plain");
+        assert_eq!(colored.spans.len(), 2, "{:?}", colored.spans);
         assert_eq!(
-            (line.spans[0].end, line.spans[0].style.fg),
+            (colored.spans[0].end, colored.spans[0].style.fg),
             (9, Some(AnsiColor::Indexed(1)))
         );
-        assert_eq!(line.spans[1].style.fg, None);
+        assert_eq!(colored.spans[1].style.fg, None);
     }
 
-    /// A line that never ends is ended at the cap, so it cannot grow
-    /// without bound.
+    /// Runaway open lines and unterminated escapes are bounded at their caps so
+    /// streams never grow without limit and subsequent output still flows.
     #[test]
-    fn an_open_line_is_ended_at_the_cap() {
+    fn stream_enforces_open_line_and_escape_caps() {
         let mut stream = AnsiStream::default();
         let mut ended = Vec::new();
         for _ in 0..OPEN_LINE_CAP {
@@ -804,43 +788,19 @@ mod tests {
         assert_eq!(ended[0].text.len(), OPEN_LINE_CAP);
         assert_eq!(ended[0].spans.len(), 1, "one run, not one per dot");
         assert_eq!(stream.open_line(), None);
-    }
 
-    /// An escape that never ends (an OSC with no terminator) is held back
-    /// only up to its cap and then dropped, so it cannot grow without bound,
-    /// and the output after it still comes through.
-    #[test]
-    fn an_unfinished_escape_is_dropped_at_its_cap() {
-        let mut stream = AnsiStream::default();
-        stream.feed("\u{1b}]0;");
+        let mut esc_stream = AnsiStream::default();
+        esc_stream.feed("\u{1b}]0;");
         let chunk = "x".repeat(1024);
         for _ in 0..ESCAPE_CAP / chunk.len() + 2 {
-            stream.feed(&chunk);
+            esc_stream.feed(&chunk);
             assert!(
-                stream.cut.len() <= ESCAPE_CAP,
+                esc_stream.cut.len() <= ESCAPE_CAP,
                 "{} held back",
-                stream.cut.len()
+                esc_stream.cut.len()
             );
         }
-        let ended = stream.feed("done\n");
-        assert!(ended.last().unwrap().text.ends_with("done"));
-    }
-
-    #[test]
-    fn a_prefix_moves_the_spans_with_their_text() {
-        let mut style = AnsiStyle::default();
-        let mut line = parse_line("\u{1b}[31mred\u{1b}[0m done", &mut style);
-        line.prefix("[A] ");
-        assert_eq!(line.text, "[A] red done");
-        let red: Vec<&str> = line
-            .spans
-            .iter()
-            .filter(|s| s.style.fg == Some(AnsiColor::Indexed(1)))
-            .map(|s| &line.text[s.start..s.end])
-            .collect();
-        assert_eq!(red, vec!["red"]);
-        assert_eq!(line.spans[0].style, AnsiStyle::default());
-        assert_eq!(AnsiLine::plain("").spans, Vec::new());
-        assert_eq!(AnsiLine::plain("x").text, "x");
+        let flushed = esc_stream.feed("done\n");
+        assert!(flushed.last().unwrap().text.ends_with("done"));
     }
 }

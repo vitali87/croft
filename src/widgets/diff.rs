@@ -1796,115 +1796,10 @@ mod seat_group_tests {
     use super::*;
     use crate::provenance::Seat;
 
-    /// The lens paints each added line in its seat's hue, and paints
-    /// nothing on a line with no record (#349): the module invariant is that
-    /// an unwatched line is never credited, and a bar IS a credit.
-    #[test]
-    fn the_lens_paints_a_seat_bar_on_added_lines_only() {
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::Rect;
-        use ratatui::widgets::Widget as _;
-        let mut e = crate::widgets::editor::Editor::new();
-        let mut d = head_diff(&["kept"], &["kept", "mine", "nobody's"]);
-        // Line 0 is unchanged AND has a seat: without it, dropping the
-        // added-rows-only guard would leave the count unchanged and this
-        // test would pass on a renderer that marks unchanged lines too.
-        d.seats.record(0..1, Seat::Navigator);
-        d.seats.record(1..2, Seat::Me);
-        e.diff = Some(d);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut e).render(area, &mut buf);
-        let bar = |b: &Buffer| {
-            (0..area.height)
-                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
-                .filter(|&(x, y)| b[(x, y)].symbol() == "\u{258e}")
-                .count()
-        };
-        assert_eq!(bar(&buf), 0, "off, the lens paints nothing");
-        e.diff.as_mut().unwrap().group_by_seat = true;
-        let mut buf = Buffer::empty(area);
-        (&mut e).render(area, &mut buf);
-        assert_eq!(
-            bar(&buf),
-            1,
-            "exactly the one added line with a seat wears a bar"
-        );
-    }
-
-    /// The bars and the header count the same lines (#349 review): the
-    /// whitespace lens reclassifies a re-indented line as Equal, and if the
-    /// renderer keyed on that the header would report a line with no bar
-    /// beside it.
-    #[test]
-    fn the_bars_and_the_tally_agree_under_the_whitespace_lens() {
-        use ratatui::buffer::Buffer;
-        use ratatui::layout::Rect;
-        use ratatui::widgets::Widget as _;
-        let mut d = head_diff(&["  x"], &["    x"]);
-        d.seats.record(0..1, Seat::Me);
-        d.set_whitespace_mode(DiffWhitespace::All);
-        d.group_by_seat = true;
-        assert_eq!(
-            d.added_lines_by_seat(),
-            vec![(Some(Seat::Me), 1)],
-            "staging: the tally counts the re-indented line"
-        );
-        let mut e = crate::widgets::editor::Editor::new();
-        e.diff = Some(d);
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        (&mut e).render(area, &mut buf);
-        let bars = (0..area.height)
-            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
-            .filter(|&(x, y)| buf[(x, y)].symbol() == "\u{258e}")
-            .count();
-        assert_eq!(bars, 1, "and the renderer paints a bar for it");
-    }
-
-    /// A change that only removes lines reports that, rather than leaving
-    /// the header and status line trailing an empty label (#349 review).
-    #[test]
-    fn the_seat_summary_of_a_deletion_only_change_says_so() {
-        let d = head_diff(&["one", "two"], &["one"]);
-        assert_eq!(d.seat_summary(), "no added lines");
-    }
-
-    /// The header says which part of the change is whose (#349): a lens that
-    /// paints seats must name them, or a reader has colours and no key.
-    #[test]
-    fn the_seat_summary_reads_as_counts_per_seat() {
-        let mut d = head_diff(&["one"], &["one", "mine", "theirs", "nobody's"]);
-        d.seats.record(1..2, Seat::Me);
-        d.seats.record(2..3, Seat::Agent(String::from("pane 2")));
-        assert_eq!(
-            d.seat_summary(),
-            "you 1 \u{2022} agent (pane 2) 1 \u{2022} unrecorded 1"
-        );
-    }
-
-    /// A change nobody was watched making says so plainly rather than
-    /// naming a seat or reading as an empty summary.
-    #[test]
-    fn the_seat_summary_of_an_unrecorded_change_says_unrecorded() {
-        let d = head_diff(&["one"], &["one", "two"]);
-        assert_eq!(d.seat_summary(), "unrecorded 1");
-    }
-
     fn head_diff(left: &[&str], right: &[&str]) -> DiffData {
         let mut d = DiffData::build(
-            std::path::PathBuf::from("f.txt (HEAD)"),
-            std::path::PathBuf::from("f.txt"),
+            PathBuf::from("f.txt (HEAD)"),
+            PathBuf::from("f.txt"),
             left.iter().map(|s| (*s).to_string()).collect(),
             right.iter().map(|s| (*s).to_string()).collect(),
         );
@@ -1912,49 +1807,98 @@ mod seat_group_tests {
         d
     }
 
-    /// The lens answers "which part of this change is whose" (#349, the
-    /// issue's slice four): only the lines this change ADDED count, tallied
-    /// per seat, with unrecorded lines their own bucket rather than folded
-    /// into anyone's total.
+    /// The seat lens paints bars on seated added lines only (ignoring unchanged
+    /// and unrecorded lines), and agrees with the tally under `DiffWhitespace::All` (#349).
     #[test]
-    fn added_lines_are_tallied_by_seat() {
-        let mut d = head_diff(&["one"], &["one", "mine", "theirs", "nobody's"]);
-        // Line 0 is unchanged: its seat describes work this change did not do.
+    fn seat_lens_paints_bars_on_added_lines_and_agrees_with_whitespace_lens() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::widgets::Widget as _;
+
+        let bar_count = |e: &mut crate::widgets::editor::Editor, height: u16| {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height,
+            };
+            let mut buf = Buffer::empty(area);
+            e.render(area, &mut buf);
+            (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+                .filter(|&(x, y)| buf[(x, y)].symbol() == "\u{258e}")
+                .count()
+        };
+
+        let mut e = crate::widgets::editor::Editor::new();
+        let mut d = head_diff(&["kept"], &["kept", "mine", "nobody's"]);
+        // Line 0 is unchanged AND has a seat: must never wear a bar.
         d.seats.record(0..1, Seat::Navigator);
         d.seats.record(1..2, Seat::Me);
-        d.seats.record(2..3, Seat::Agent(String::from("pane 2")));
-        let tally = d.added_lines_by_seat();
+        e.diff = Some(d);
+        assert_eq!(bar_count(&mut e, 10), 0, "off, the lens paints nothing");
+        e.diff.as_mut().unwrap().group_by_seat = true;
         assert_eq!(
-            tally,
+            bar_count(&mut e, 10),
+            1,
+            "exactly the one added line with a seat wears a bar"
+        );
+
+        // Under the whitespace lens, a re-indented line still counts and wears its bar.
+        let mut ws = head_diff(&["  x"], &["    x"]);
+        ws.seats.record(0..1, Seat::Me);
+        ws.set_whitespace_mode(DiffWhitespace::All);
+        ws.group_by_seat = true;
+        assert_eq!(
+            ws.added_lines_by_seat(),
+            vec![(Some(Seat::Me), 1)],
+            "staging: the tally counts the re-indented line"
+        );
+        e.diff = Some(ws);
+        assert_eq!(
+            bar_count(&mut e, 6),
+            1,
+            "and the renderer paints a bar for it"
+        );
+    }
+
+    /// Seat tallies and summaries credit added and replaced lines per seat,
+    /// isolate unrecorded lines in their own bucket, and label deletion-only diffs (#349).
+    #[test]
+    fn seat_tally_and_summary_cover_mixed_unrecorded_replaced_and_deletion_only() {
+        let mut mixed = head_diff(&["one"], &["one", "mine", "theirs", "nobody's"]);
+        // Line 0 is unchanged: its seat describes work this change did not do.
+        mixed.seats.record(0..1, Seat::Navigator);
+        mixed.seats.record(1..2, Seat::Me);
+        mixed
+            .seats
+            .record(2..3, Seat::Agent(String::from("pane 2")));
+        assert_eq!(
+            mixed.added_lines_by_seat(),
             vec![
                 (Some(Seat::Me), 1),
                 (Some(Seat::Agent(String::from("pane 2"))), 1),
                 (None, 1),
-            ],
-            "each added line counts once, under its own seat: {tally:?}"
+            ]
         );
-    }
-
-    /// An added line nobody was watched typing is never credited (the
-    /// module invariant), and a diff with no map at all is all-unrecorded
-    /// rather than empty.
-    #[test]
-    fn added_lines_with_no_record_are_their_own_bucket() {
-        let d = head_diff(&["one"], &["one", "two", "three"]);
         assert_eq!(
-            d.added_lines_by_seat(),
-            vec![(None, 2)],
-            "no map means every added line is unrecorded, not absent"
+            mixed.seat_summary(),
+            "you 1 \u{2022} agent (pane 2) 1 \u{2022} unrecorded 1"
         );
-    }
 
-    /// A replaced line is an added line for this purpose: the right side
-    /// carries new text, and that text has an author.
-    #[test]
-    fn a_replaced_line_counts_as_added_for_its_seat() {
-        let mut d = head_diff(&["one", "two"], &["one", "rewritten"]);
-        d.seats.record(1..2, Seat::Me);
-        assert_eq!(d.added_lines_by_seat(), vec![(Some(Seat::Me), 1)]);
+        let unrecorded = head_diff(&["one"], &["one", "two", "three"]);
+        assert_eq!(unrecorded.added_lines_by_seat(), vec![(None, 2)]);
+        assert_eq!(
+            head_diff(&["one"], &["one", "two"]).seat_summary(),
+            "unrecorded 1"
+        );
+
+        let mut replaced = head_diff(&["one", "two"], &["one", "rewritten"]);
+        replaced.seats.record(1..2, Seat::Me);
+        assert_eq!(replaced.added_lines_by_seat(), vec![(Some(Seat::Me), 1)]);
+
+        let deleted_only = head_diff(&["one", "two"], &["one"]);
+        assert_eq!(deleted_only.seat_summary(), "no added lines");
     }
 }
 
@@ -2026,8 +1970,10 @@ mod tests {
         assert_rows_rebuild(&data.rows, &before, &after);
     }
 
+    /// Small edits get an exact diff, while an exhausted budget falls back to a
+    /// coarser diff that still reconstructs both sides losslessly (#1152).
     #[test]
-    fn a_small_change_still_gets_the_exact_diff() {
+    fn diff_budget_yields_exact_for_small_and_coarse_when_expired() {
         let (before, mut after) = lockfile_bump(500);
         after.clone_from(&before);
         after[1001] = String::from("      \"version\": \"9.9.9\",");
@@ -2051,10 +1997,7 @@ mod tests {
             }]
         );
         assert_rows_rebuild(&data.rows, &before, &after);
-    }
 
-    #[test]
-    fn a_diff_out_of_budget_is_coarser_but_still_both_texts() {
         let (before, after) = lockfile_bump(2_000);
         let (rows, coarse) = build_diff_rows_within(&before, &after, std::time::Duration::ZERO);
         assert!(coarse);
@@ -2063,8 +2006,8 @@ mod tests {
             build_diff_rows_within(&before, &after, std::time::Duration::from_secs(60));
         assert!(!coarse);
         assert_rows_rebuild(&exact, &before, &after);
-        let equal = |rows: &[DiffRow]| {
-            rows.iter()
+        let equal = |rs: &[DiffRow]| {
+            rs.iter()
                 .filter(|r| matches!(r, DiffRow::Equal { .. }))
                 .count()
         };
@@ -2076,8 +2019,10 @@ mod tests {
         s.iter().map(|x| x.to_string()).collect()
     }
 
+    /// Horizontal and vertical scroll helpers clamp at zero and bounds, and
+    /// `scroll_to_row` keeps two rows of context above the target.
     #[test]
-    fn horizontal_scroll_helpers_clamp_at_longest_line() {
+    fn scroll_helpers_clamp_horizontally_vertically_and_with_context() {
         let mut d = DiffData::build(
             PathBuf::from("/a"),
             PathBuf::from("/b"),
@@ -2094,10 +2039,7 @@ mod tests {
         assert_eq!(d.scroll_x, longest, "right scroll clamps at longest line");
         d.scroll_left_by(longest);
         assert_eq!(d.scroll_x, 0);
-    }
 
-    #[test]
-    fn scroll_helpers_clamp_at_zero_and_total() {
         let mut d = DiffData::build(
             PathBuf::from("/a"),
             PathBuf::from("/b"),
@@ -2106,7 +2048,7 @@ mod tests {
         );
         assert_eq!(d.scroll, 0);
         d.scroll_up_by(3);
-        assert_eq!(d.scroll, 0, "saturating sub at 0");
+        assert_eq!(d.scroll, 0);
         d.scroll_down_by(2);
         assert_eq!(d.scroll, 2);
         d.scroll_down_by(99);
@@ -2115,52 +2057,29 @@ mod tests {
         assert_eq!(d.scroll, 0);
         d.scroll_end();
         assert_eq!(d.scroll, d.rows.len());
+
+        d.scroll_to_row(2);
+        assert_eq!(d.scroll, 0, "row 2 with 2-row context lands scroll at 0");
+        d.scroll_to_row(7);
+        assert_eq!(d.scroll, 5);
     }
 
+    /// `jump_target` resolves single-file right lines, multi-file git-text
+    /// headers/hunks, removed rows with a real left file, and removed rows with
+    /// a synthetic HEAD label falling back to the working right file.
     #[test]
-    fn build_data_loads_paths_and_rows() {
-        let d = DiffData::build(
+    fn jump_target_resolves_paths_and_lines_across_diff_kinds() {
+        let root = Path::new("/repo");
+
+        let single = DiffData::build(
             PathBuf::from("/tmp/a.txt"),
             PathBuf::from("/tmp/b.txt"),
             lines(&["x", "y"]),
             lines(&["x", "Y"]),
         );
-        assert_eq!(d.total_rows(), 2);
-        assert_eq!(d.left_lines, lines(&["x", "y"]));
-        assert_eq!(d.right_lines, lines(&["x", "Y"]));
-        assert_eq!(d.scroll, 0);
-    }
+        let j = single.jump_target(1, root).unwrap();
+        assert_eq!((j.path, j.line), (PathBuf::from("/tmp/b.txt"), 2));
 
-    #[test]
-    fn caret_reports_the_selection_head_side_row_and_col() {
-        let mut d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["alpha", "bravo"]),
-            lines(&["alpha", "BRAVO"]),
-        );
-        assert_eq!(d.caret(), None, "no selection means no caret");
-        d.start_selection(DiffSide::Right, 1, 3);
-        assert_eq!(d.caret(), Some((DiffSide::Right, 1, 3)));
-        assert_eq!(d.caret_row(), Some(1));
-    }
-
-    #[test]
-    fn jump_target_single_file_maps_row_to_right_path_and_one_based_line() {
-        let d = DiffData::build(
-            PathBuf::from("/tmp/a.txt"),
-            PathBuf::from("/tmp/b.txt"),
-            lines(&["x", "y"]),
-            lines(&["x", "Y"]),
-        );
-        // Row 1 is the Replaced y -> Y row; its new-file line is index 1 + 1.
-        let j = d.jump_target(1, std::path::Path::new("/repo")).unwrap();
-        assert_eq!(j.path, PathBuf::from("/tmp/b.txt"));
-        assert_eq!(j.line, 2);
-    }
-
-    #[test]
-    fn jump_target_git_text_resolves_file_from_header_and_line_from_hunk() {
         let raw = concat!(
             "diff --git a/src/foo.rs b/src/foo.rs\n",
             "index 1111111..2222222 100644\n",
@@ -2173,136 +2092,133 @@ mod tests {
             "+new2\n",
             " keep2\n",
         );
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("git diff"), raw);
-        // Rows: 0 diff-header, 1 @@-header, 2 keep1(10), 3 old->new1(11),
-        // 4 +new2(12), 5 keep2(13).
-        let root = std::path::Path::new("/repo");
-        let added = d.jump_target(4, root).unwrap();
-        assert_eq!(added.path, PathBuf::from("/repo/src/foo.rs"));
-        assert_eq!(added.line, 12, "the +new2 row is new-file line 12");
-        let keep = d.jump_target(2, root).unwrap();
-        assert_eq!(keep.line, 10, "the first kept row is new-file line 10");
-        let replaced = d.jump_target(3, root).unwrap();
-        assert_eq!(replaced.line, 11);
-    }
+        let git_diff = DiffData::build_side_by_side_from_git_text(PathBuf::from("git diff"), raw);
+        // Rows: 0 diff-header, 1 @@-header, 2 keep1(10), 3 old->new1(11), 4 +new2(12), 5 keep2(13).
+        let added = git_diff.jump_target(4, root).unwrap();
+        assert_eq!(
+            (added.path, added.line),
+            (PathBuf::from("/repo/src/foo.rs"), 12)
+        );
+        assert_eq!(git_diff.jump_target(2, root).unwrap().line, 10);
+        assert_eq!(git_diff.jump_target(3, root).unwrap().line, 11);
 
-    #[test]
-    fn jump_target_removed_row_with_real_left_opens_the_left_file() {
-        let mut d = DiffData::build(
+        let mut real_left = DiffData::build(
             PathBuf::from("/tmp/a.txt"),
             PathBuf::from("/tmp/b.txt"),
             lines(&["keep", "gone"]),
             lines(&["keep"]),
         );
-        d.left_is_real_file = true;
-        // Rows: 0 Equal keep, 1 Removed gone (left index 1).
-        let j = d.jump_target(1, std::path::Path::new("/repo")).unwrap();
-        assert_eq!(j.path, PathBuf::from("/tmp/a.txt"));
-        assert_eq!(j.line, 2, "the removed line is left-file line 2");
-    }
+        real_left.left_is_real_file = true;
+        let j = real_left.jump_target(1, root).unwrap();
+        assert_eq!((j.path, j.line), (PathBuf::from("/tmp/a.txt"), 2));
 
-    #[test]
-    fn jump_target_removed_row_with_synthetic_left_opens_the_working_right_file() {
-        // HEAD-vs-working diff: the left "path" is only a label, the right is
-        // the real file. A removed line is gone from the working tree, so
-        // Enter must land in the real right file, not the label that ENOENTs.
-        let d = DiffData::build(
+        let head_label = DiffData::build(
             PathBuf::from("foo.txt (HEAD)"),
             PathBuf::from("/tmp/foo.txt"),
             lines(&["keep", "gone"]),
             lines(&["keep"]),
         );
-        let j = d.jump_target(1, std::path::Path::new("/repo")).unwrap();
         assert_eq!(
-            j.path,
+            head_label.jump_target(1, root).unwrap().path,
             PathBuf::from("/tmp/foo.txt"),
-            "left_is_real_file is false for a HEAD label, so the removed row resolves to the working file on the right"
+            "synthetic HEAD label resolves removed rows to the working right file"
         );
     }
 
+    /// `first_change_row`, `hunk_starts`, `hunk_range_at`, and `action_row`
+    /// locate contiguous change blocks and let hunk jumps override stale clicks.
     #[test]
-    fn first_change_row_skips_leading_equal_rows() {
+    fn hunk_discovery_and_action_row_navigation() {
+        let identical = DiffData::build(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b"]),
+            lines(&["a", "b"]),
+        );
+        assert_eq!(identical.first_change_row(), None);
+
         let d = DiffData::build(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b", "c", "d", "e", "f"]),
+            lines(&["a", "B", "c", "d", "E", "F"]),
+        );
+        assert_eq!(d.first_change_row(), Some(1));
+        assert_eq!(d.hunk_starts(), vec![1, 4]);
+        assert_eq!(d.hunk_range_at(1), Some((1, 1)));
+        assert_eq!(d.hunk_range_at(4), Some((4, 5)));
+        assert_eq!(d.hunk_range_at(5), Some((4, 5)));
+        // Context rows fall forward to the next hunk.
+        assert_eq!(d.hunk_range_at(2), Some((4, 5)));
+        assert_eq!(d.hunk_range_at(0), Some((1, 1)));
+
+        // Skipping multiple leading equals.
+        let leading = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b", "c", "d"]),
             lines(&["a", "b", "X", "d"]),
         );
-        assert_eq!(
-            d.first_change_row(),
-            Some(2),
-            "first change must skip the two leading Equal rows"
-        );
-    }
+        assert_eq!(leading.first_change_row(), Some(2));
 
-    #[test]
-    fn first_change_row_is_none_for_identical_inputs() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b"]),
-            lines(&["a", "b"]),
-        );
-        assert_eq!(d.first_change_row(), None);
-    }
-
-    #[test]
-    fn hunk_starts_lists_one_index_per_contiguous_change_block() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e", "f"]),
-            lines(&["a", "B", "c", "d", "E", "F"]),
-        );
-        // Hunk 1: row 1 (Replaced b→B), Hunk 2: rows 4-5 (Replaced e→E, f→F).
-        let starts = d.hunk_starts();
-        assert_eq!(starts.len(), 2);
-        assert_eq!(starts[0], 1);
-        assert_eq!(starts[1], 4);
-    }
-
-    #[test]
-    fn hunk_range_at_expands_to_the_contiguous_change_block() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e", "f"]),
-            lines(&["a", "B", "c", "d", "E", "F"]),
-        );
-        assert_eq!(d.hunk_range_at(1), Some((1, 1)));
-        assert_eq!(d.hunk_range_at(4), Some((4, 5)));
-        assert_eq!(d.hunk_range_at(5), Some((4, 5)));
-        // A context row falls forward to the next hunk, like Next Change.
-        assert_eq!(d.hunk_range_at(2), Some((4, 5)));
-        assert_eq!(d.hunk_range_at(0), Some((1, 1)));
-    }
-
-    #[test]
-    fn a_hunk_jump_after_a_click_moves_the_action_row() {
-        // Two hunks far apart; click on the first, then jump to the second.
-        // Stage/unstage/revert must act on the jump target, not the stale
-        // click, or `R` destroys a hunk the user is no longer looking at.
+        // Clicking hunk 1 then jumping to hunk 2 moves `action_row` to hunk 2.
         let left: Vec<String> = (1..=20).map(|i| format!("line{i}")).collect();
         let mut right = left.clone();
         right[1] = "LINE2".into();
         right[17] = "LINE18".into();
-        let mut d = DiffData::build(PathBuf::new(), PathBuf::new(), left, right);
-        d.start_selection(DiffSide::Right, 1, 0);
-        assert_eq!(d.action_row(), 1, "a click targets the clicked row");
-        d.jump_next_change();
+        let mut jump = DiffData::build(PathBuf::new(), PathBuf::new(), left, right);
+        jump.start_selection(DiffSide::Right, 1, 0);
+        assert_eq!(jump.action_row(), 1);
+        jump.jump_next_change();
         assert_eq!(
-            d.action_row(),
+            jump.action_row(),
             17,
             "the jump target must win over the stale click"
         );
     }
 
-    /// Stage a croft-built hunk patch with real `git apply` — the only
-    /// oracle that matters for the patch shape.
-    fn git_apply_check(root: &std::path::Path, patch: &str) -> Result<(), String> {
+    /// Next/previous change-row helpers advance across hunks, wrap at ends when
+    /// requested, and return `None` when the diff has no changes.
+    #[test]
+    fn next_and_prev_change_row_navigation_and_wrapping() {
+        let d = DiffData::build(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b", "c", "d", "e"]),
+            lines(&["a", "B", "c", "d", "E"]),
+        );
+        assert_eq!(d.next_change_row(0), Some(1));
+        assert_eq!(d.next_change_row(1), Some(4));
+        assert_eq!(d.next_change_row(4), None);
+
+        assert_eq!(d.prev_change_row(4), Some(1));
+        assert_eq!(d.prev_change_row(1), None);
+        assert_eq!(d.prev_change_row(0), None);
+
+        assert_eq!(d.next_change_row_wrap(0), Some(1));
+        assert_eq!(d.next_change_row_wrap(1), Some(4));
+        assert_eq!(d.next_change_row_wrap(4), Some(1));
+        assert_eq!(d.next_change_row_wrap(999), Some(1));
+
+        assert_eq!(d.prev_change_row_wrap(4), Some(1));
+        assert_eq!(d.prev_change_row_wrap(1), Some(4));
+        assert_eq!(d.prev_change_row_wrap(0), Some(4));
+
+        let same = DiffData::build(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b", "c"]),
+            lines(&["a", "b", "c"]),
+        );
+        assert_eq!(same.next_change_row_wrap(0), None);
+        assert_eq!(same.prev_change_row_wrap(0), None);
+    }
+
+    fn git_apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
         use std::io::Write;
         let mut child = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "apply", "--cached", "--check"])
+            .args(["-C", root.to_str().unwrap(), "apply"])
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2321,7 +2237,13 @@ mod tests {
         }
     }
 
-    fn git_repo_with(root: &std::path::Path, content: &str) {
+    /// Stage a croft-built hunk patch with real `git apply` — the only
+    /// oracle that matters for the patch shape.
+    fn git_apply_check(root: &Path, patch: &str) -> Result<(), String> {
+        git_apply(root, patch, &["--cached", "--check"])
+    }
+
+    fn git_repo_with(root: &Path, content: &str) {
         let run = |args: &[&str]| {
             let ok = crate::test_git::test_git_command()
                 .args(["-C", root.to_str().unwrap()])
@@ -2340,7 +2262,7 @@ mod tests {
         run(&["commit", "-q", "-m", "init"]);
     }
 
-    fn head_diff(root: &std::path::Path, head: &str, work: &str) -> DiffData {
+    fn head_diff(root: &Path, head: &str, work: &str) -> DiffData {
         DiffData::build_with_byte_check(
             PathBuf::new(),
             root.join("f.txt"),
@@ -2351,11 +2273,25 @@ mod tests {
         )
     }
 
-    /// #258: the headline case. A block that only changed indentation shows
-    /// zero changed rows with the toggle on, while a real edit inside the
-    /// reindented block still shows.
+    fn staged_text(root: &Path) -> String {
+        let out = crate::test_git::test_git_command()
+            .args(["-C", root.to_str().unwrap(), "show", ":f.txt"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// `Leading` collapses reindentation while keeping real edits and trailing/
+    /// internal whitespace changes; `All` collapses all whitespace; `Off`
+    /// restores the real diff without ever mutating `d.rows` (#258).
     #[test]
-    fn reindented_block_reads_as_unchanged_but_real_edits_still_show() {
+    fn whitespace_modes_filter_display_rows_without_mutating_real_rows() {
+        let changed = |rows: &[DiffRow]| {
+            rows.iter()
+                .filter(|r| !matches!(r, DiffRow::Equal { .. }))
+                .count()
+        };
+
         let head: Vec<String> = (0..20)
             .map(|i| {
                 if i == 7 {
@@ -2365,7 +2301,6 @@ mod tests {
                 }
             })
             .collect();
-        // Every line gains one indent level; line 7 also changes for real.
         let work: Vec<String> = head
             .iter()
             .enumerate()
@@ -2378,52 +2313,23 @@ mod tests {
             })
             .collect();
         let mut d = DiffData::build(PathBuf::from("HEAD"), PathBuf::from("f.rs"), head, work);
-        let changed = |rows: &[DiffRow]| {
-            rows.iter()
-                .filter(|r| !matches!(r, DiffRow::Equal { .. }))
-                .count()
-        };
         assert_eq!(changed(&d.rows), 20, "every line differs byte-wise");
-
         d.set_whitespace_mode(DiffWhitespace::Leading);
-        assert_eq!(
-            changed(d.display_rows()),
-            1,
-            "only the real edit survives ignoring indentation"
-        );
-        assert_eq!(
-            changed(&d.rows),
-            20,
-            "the REAL rows are untouched, so staging still sees every line"
-        );
-    }
+        assert_eq!(changed(d.display_rows()), 1, "only the real edit survives");
+        assert_eq!(changed(&d.rows), 20, "real rows stay untouched for staging");
 
-    /// Trailing-whitespace-only differences vanish under `All` but not under
-    /// `Leading`, which is the distinction between the two modes.
-    #[test]
-    fn all_mode_ignores_trailing_and_internal_whitespace_leading_does_not() {
-        let head = vec!["let a = 1;".to_string(), "let b  =  2;".to_string()];
-        let work = vec!["let a = 1;   ".to_string(), "let b = 2;".to_string()];
-        let mut d = DiffData::build(PathBuf::from("HEAD"), PathBuf::from("f.rs"), head, work);
-        let changed = |rows: &[DiffRow]| {
-            rows.iter()
-                .filter(|r| !matches!(r, DiffRow::Equal { .. }))
-                .count()
-        };
-        d.set_whitespace_mode(DiffWhitespace::Leading);
-        assert_eq!(
-            changed(d.display_rows()),
-            2,
-            "leading-only normalisation keeps trailing and internal changes"
+        let mut d = DiffData::build(
+            PathBuf::from("HEAD"),
+            PathBuf::from("f.rs"),
+            lines(&["let a = 1;", "let b  =  2;"]),
+            lines(&["let a = 1;   ", "let b = 2;"]),
         );
+        d.set_whitespace_mode(DiffWhitespace::Leading);
+        assert_eq!(changed(d.display_rows()), 2);
         d.set_whitespace_mode(DiffWhitespace::All);
-        assert_eq!(changed(d.display_rows()), 0, "all whitespace collapses");
+        assert_eq!(changed(d.display_rows()), 0);
         d.set_whitespace_mode(DiffWhitespace::Off);
-        assert_eq!(
-            changed(d.display_rows()),
-            2,
-            "turning it off restores the real diff"
-        );
+        assert_eq!(changed(d.display_rows()), 2);
     }
 
     /// The hard requirement from #258: what reaches the index must not depend
@@ -2457,55 +2363,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hunk_patches_apply_to_files_without_a_final_newline() {
-        // `str::lines()` erases the missing-newline fact, so the patch used
-        // to claim `b\n` against a file ending in `b` and git rejected it:
-        // every hunk within three context lines of EOF was dead.
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let (head, work) = ("a\nb", "a\nB");
-        git_repo_with(&root, head);
-        std::fs::write(root.join("f.txt"), work).unwrap();
-        let d = head_diff(&root, head, work);
-        let range = d.hunk_range_at(0).unwrap();
-        let patch = d.hunk_patch("f.txt", range);
-        if let Err(e) = git_apply_check(&root, &patch) {
-            panic!("git apply rejected the patch:\n{patch}\n{e}");
-        }
-    }
-
-    fn git_apply(root: &std::path::Path, patch: &str, args: &[&str]) -> Result<(), String> {
-        use std::io::Write;
-        let mut child = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "apply"])
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(patch.as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).into_owned())
-        }
-    }
-
-    fn staged_text(root: &std::path::Path) -> String {
-        let out = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "show", ":f.txt"])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    }
-
     /// #1232: stage the one hunk, then revert it from the work tree; the
     /// index must hold `work` and the file must go back to `head`, byte
     /// for byte.
@@ -2534,40 +2391,77 @@ mod tests {
         );
     }
 
+    /// Hunks touching files with or without final newlines stage into git and
+    /// revert back to HEAD byte-for-byte (#1232).
     #[test]
-    fn appending_to_a_file_without_a_final_newline_stages_and_reverts() {
-        stage_and_revert_round_trip("no newline end", "no newline end\nadded");
+    fn unterminated_eof_hunks_stage_and_revert_round_trip() {
+        for (head, work) in [
+            ("a\nb", "a\nB"),
+            ("no newline end", "no newline end\nadded"),
+            ("a", "a\nb\n"),
+            ("a\nb\nc", "a\nb"),
+            ("a\nb", "a\nb\n"),
+            ("a\nb", "A\nb"),
+            ("a\nb\n", "a\nb\nc\n"),
+        ] {
+            stage_and_revert_round_trip(head, work);
+        }
     }
 
+    /// Row classification and `\ No newline at end of file` markers distinguish
+    /// single-sided termination, shared unterminated EOF, and normal EOF (#1232).
     #[test]
-    fn appending_a_terminated_line_stages_and_reverts() {
-        stage_and_revert_round_trip("a", "a\nb\n");
-    }
-
-    #[test]
-    fn deleting_the_last_unterminated_line_stages_and_reverts() {
-        stage_and_revert_round_trip("a\nb\nc", "a\nb");
-    }
-
-    #[test]
-    fn adding_only_a_final_newline_stages_and_reverts() {
-        stage_and_revert_round_trip("a\nb", "a\nb\n");
-    }
-
-    #[test]
-    fn the_unterminated_line_shows_as_changed_when_one_side_ends_it() {
-        let d = DiffData::build_with_byte_check(
+    fn eof_newline_classification_in_rows_and_patches() {
+        let one_terminated = DiffData::build_with_byte_check(
             PathBuf::new(),
             PathBuf::new(),
-            vec!["a".into()],
-            vec!["a".into(), "b".into()],
+            lines(&["a"]),
+            lines(&["a", "b"]),
             Some("a"),
             Some("a\nb"),
         );
         assert!(
-            matches!(d.rows[0], DiffRow::Replaced { left: 0, right: 0 }),
+            matches!(
+                one_terminated.rows[0],
+                DiffRow::Replaced { left: 0, right: 0 }
+            ),
             "git counts `a` as changed: {:?}",
-            d.rows
+            one_terminated.rows
+        );
+
+        let both_unterminated = DiffData::build_with_byte_check(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b"]),
+            lines(&["A", "b"]),
+            Some("a\nb"),
+            Some("A\nb"),
+        );
+        assert!(matches!(both_unterminated.rows[1], DiffRow::Equal { .. }));
+        let patch =
+            both_unterminated.hunk_patch("f.txt", both_unterminated.hunk_range_at(0).unwrap());
+        assert!(
+            patch.ends_with(" b\n\\ No newline at end of file\n"),
+            "{patch}"
+        );
+
+        let both_terminated = DiffData::build_with_byte_check(
+            PathBuf::new(),
+            PathBuf::new(),
+            lines(&["a", "b"]),
+            lines(&["a", "b", "c"]),
+            Some("a\nb\n"),
+            Some("a\nb\nc\n"),
+        );
+        assert!(
+            both_terminated.rows[..2]
+                .iter()
+                .all(|r| matches!(r, DiffRow::Equal { .. }))
+        );
+        assert!(
+            !both_terminated
+                .hunk_patch("f.txt", both_terminated.hunk_range_at(2).unwrap())
+                .contains("-b")
         );
     }
 
@@ -2587,53 +2481,8 @@ mod tests {
     }
 
     #[test]
-    fn a_line_both_sides_leave_unterminated_stays_context() {
-        // Negative: an edit above the last line keeps `b` as context on
-        // both sides, as git does.
-        let d = DiffData::build_with_byte_check(
-            PathBuf::new(),
-            PathBuf::new(),
-            vec!["a".into(), "b".into()],
-            vec!["A".into(), "b".into()],
-            Some("a\nb"),
-            Some("A\nb"),
-        );
-        assert!(matches!(d.rows[1], DiffRow::Equal { .. }));
-        let patch = d.hunk_patch("f.txt", d.hunk_range_at(0).unwrap());
-        assert!(
-            patch.ends_with(" b\n\\ No newline at end of file\n"),
-            "{patch}"
-        );
-        stage_and_revert_round_trip("a\nb", "A\nb");
-    }
-
-    #[test]
-    fn terminated_last_lines_stay_context() {
-        // Negative: with a final newline on both sides nothing changes.
-        let d = DiffData::build_with_byte_check(
-            PathBuf::new(),
-            PathBuf::new(),
-            vec!["a".into(), "b".into()],
-            vec!["a".into(), "b".into(), "c".into()],
-            Some("a\nb\n"),
-            Some("a\nb\nc\n"),
-        );
-        assert!(
-            d.rows[..2]
-                .iter()
-                .all(|r| matches!(r, DiffRow::Equal { .. }))
-        );
-        assert!(
-            !d.hunk_patch("f.txt", d.hunk_range_at(2).unwrap())
-                .contains("-b")
-        );
-        stage_and_revert_round_trip("a\nb\n", "a\nb\nc\n");
-    }
-
-    #[test]
     fn hunk_patches_apply_to_crlf_files() {
-        // `str::lines()` also strips the `\r`, so a patch against a CRLF
-        // file never matched a single line of it.
+        // `str::lines()` strips `\r`, so patches must restore CRLF endings.
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (head, work) = (
@@ -2650,165 +2499,92 @@ mod tests {
         }
     }
 
-    /// The patch must not just LOOK right: git has to accept it and the
-    /// index must end up holding exactly the selected line. Runs a real
-    /// repo end to end (issue #214).
-    /// The risky shape: the patch opens on an UNSELECTED change (no
-    /// leading context to anchor the line numbers). git must still accept
-    /// it and stage only the selected line.
+    /// Real `git apply --cached` accepts `selected_lines_patch` and stages only
+    /// the selected row, including when the hunk opens on an unselected change (#214).
     #[test]
-    fn git_accepts_a_patch_that_opens_on_an_unselected_change() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let head = "a\nb\nc\n";
-        let work = "X\nY\nc\n";
-        git_repo_with(root, head);
-        std::fs::write(root.join("f.txt"), work).unwrap();
-        let d = head_diff(root, head, work);
-        // Rows 0 and 1 are both changes; select only the SECOND.
-        let patch = d.selected_lines_patch("f.txt", (1, 1)).unwrap();
-        if let Err(e) = git_apply_check(root, &patch) {
-            panic!("git rejected the patch:\n{patch}\n{e}");
+    fn git_stages_only_selected_lines_including_unselected_leading_change() {
+        for (label, head, work, range, want_staged) in [
+            (
+                "opens on unselected leading change",
+                "a\nb\nc\n",
+                "X\nY\nc\n",
+                (1, 1),
+                "a\nY\nc\n",
+            ),
+            (
+                "stages only first of two mid-hunk replacements",
+                "a\nb\nc\nd\n",
+                "a\nX\nY\nd\n",
+                (1, 1),
+                "a\nX\nc\nd\n",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            git_repo_with(root, head);
+            std::fs::write(root.join("f.txt"), work).unwrap();
+            let d = head_diff(root, head, work);
+            let patch = d.selected_lines_patch("f.txt", range).unwrap();
+            if let Err(e) = git_apply_check(root, &patch) {
+                panic!("{label}: git rejected the patch:\n{patch}\n{e}");
+            }
+            if let Err(e) = git_apply(root, &patch, &["--cached"]) {
+                panic!("{label}: git apply --cached failed:\n{patch}\n{e}");
+            }
+            assert_eq!(staged_text(root), want_staged, "{label}");
         }
-        let applied = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "apply", "--cached"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut c| {
-                use std::io::Write;
-                c.stdin.take().unwrap().write_all(patch.as_bytes())?;
-                c.wait()
-            })
-            .map(|st| st.success())
-            .unwrap_or(false);
-        assert!(applied, "git apply --cached must succeed for:\n{patch}");
-        let staged = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "show", ":f.txt"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&staged.stdout),
-            "a\nY\nc\n",
-            "the unselected first change must stay out of the index"
-        );
     }
 
+    /// `selected_lines_patch` isolates selected replacements, single additions,
+    /// and single deletions while returning `None` for context-only ranges (#214).
     #[test]
-    fn git_accepts_a_selected_lines_patch_and_stages_only_those_lines() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let head = "a\nb\nc\nd\n";
-        let work = "a\nX\nY\nd\n";
-        git_repo_with(root, head);
-        std::fs::write(root.join("f.txt"), work).unwrap();
-        let d = head_diff(root, head, work);
-        // Row 1 is b -> X; row 2 is c -> Y. Stage only the first.
-        let patch = d.selected_lines_patch("f.txt", (1, 1)).unwrap();
-        if let Err(e) = git_apply_check(root, &patch) {
-            panic!("git rejected the selected-lines patch:\n{patch}\n{e}");
-        }
-        let ok = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "apply", "--cached"])
-            .stdin(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut c| {
-                use std::io::Write;
-                c.stdin.take().unwrap().write_all(patch.as_bytes())?;
-                c.wait()
-            })
-            .map(|st| st.success())
-            .unwrap_or(false);
-        assert!(ok, "git apply --cached must succeed for:\n{patch}");
-        // The staged blob holds the FIRST change only: X applied, c intact.
-        let staged = crate::test_git::test_git_command()
-            .args(["-C", root.to_str().unwrap(), "show", ":f.txt"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&staged.stdout),
-            "a\nX\nc\nd\n",
-            "only the selected line may reach the index"
-        );
-    }
-
-    /// Issue #214: stage only the SELECTED lines. Rows outside the
-    /// selection must be represented as the index already has them: an
-    /// unselected `+` is dropped (it is not being staged), an unselected
-    /// `-` becomes context (that line still exists in HEAD).
-    #[test]
-    fn selected_lines_patch_keeps_unselected_changes_out_of_the_index() {
-        // HEAD: a b c d ; work: a X Y d  -> two independent changes.
-        let d = DiffData::build(
+    fn selected_lines_patch_formats_replacements_additions_deletions_and_context() {
+        let rep = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b", "c", "d"]),
             lines(&["a", "X", "Y", "d"]),
         );
-        // Select just the first changed row (b -> X).
-        let patch = d
-            .selected_lines_patch("f.txt", (1, 1))
-            .expect("the selection covers a change");
         assert_eq!(
-            patch, "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+X\n c\n d\n",
-            "only the selected replacement is staged; the unselected c->Y \
-             leaves c as context and drops Y"
+            rep.selected_lines_patch("f.txt", (1, 1)).unwrap(),
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+X\n c\n d\n"
         );
-    }
 
-    #[test]
-    fn selected_lines_patch_stages_one_added_line_of_several() {
-        let d = DiffData::build(
+        let add = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b"]),
             lines(&["a", "x", "y", "b"]),
         );
-        // Rows: 0 Equal(a), 1 Added(x), 2 Added(y), 3 Equal(b).
-        let patch = d
-            .selected_lines_patch("f.txt", (1, 1))
-            .expect("the selection covers the first addition");
         assert_eq!(
-            patch, "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n+x\n b\n",
-            "the unselected second addition must not reach the index"
+            add.selected_lines_patch("f.txt", (1, 1)).unwrap(),
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n+x\n b\n"
         );
-    }
 
-    #[test]
-    fn selected_lines_patch_stages_one_deletion_of_several() {
-        let d = DiffData::build(
+        let del = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b", "c", "d"]),
             lines(&["a", "d"]),
         );
-        // Rows: 0 Equal(a), 1 Removed(b), 2 Removed(c), 3 Equal(d).
-        let patch = d
-            .selected_lines_patch("f.txt", (1, 1))
-            .expect("the selection covers the first deletion");
         assert_eq!(
-            patch, "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,3 @@\n a\n-b\n c\n d\n",
-            "the unselected deletion stays in the index as context"
+            del.selected_lines_patch("f.txt", (1, 1)).unwrap(),
+            "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,3 @@\n a\n-b\n c\n d\n"
         );
-    }
 
-    #[test]
-    fn selected_lines_patch_is_none_without_a_change_in_range() {
-        let d = DiffData::build(
+        let ctx = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b", "c"]),
             lines(&["a", "B", "c"]),
         );
-        // Row 0 is context only.
-        assert!(d.selected_lines_patch("f.txt", (0, 0)).is_none());
+        assert!(ctx.selected_lines_patch("f.txt", (0, 0)).is_none());
     }
 
+    /// `hunk_patch` isolates a single requested hunk with 3 context lines and
+    /// formats pure additions and end-of-file deletions accurately.
     #[test]
-    fn hunk_patch_contains_only_the_requested_hunk() {
-        // 15 untouched lines between the two edits so their context
-        // windows cannot overlap.
+    fn hunk_patch_formats_isolated_hunks_additions_and_eof_deletions() {
         let left: Vec<String> = (1..=20).map(|i| format!("line{i}")).collect();
         let mut right = left.clone();
         right[1] = "LINE2".into();
@@ -2816,262 +2592,108 @@ mod tests {
         let d = DiffData::build(PathBuf::new(), PathBuf::new(), left, right);
         let range = d.hunk_range_at(1).unwrap();
         assert_eq!(range, (1, 1));
-        let patch = d.hunk_patch("src/x.rs", range);
         assert_eq!(
-            patch,
-            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1,5 +1,5 @@\n line1\n-line2\n+LINE2\n line3\n line4\n line5\n",
-            "the patch must carry only the first hunk with three context lines"
+            d.hunk_patch("src/x.rs", range),
+            "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1,5 +1,5 @@\n line1\n-line2\n+LINE2\n line3\n line4\n line5\n"
         );
-    }
 
-    #[test]
-    fn hunk_patch_handles_a_pure_addition() {
-        let d = DiffData::build(
+        let add = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b"]),
             lines(&["a", "x", "b"]),
         );
-        let range = d.hunk_range_at(0).unwrap();
-        let patch = d.hunk_patch("f.txt", range);
         assert_eq!(
-            patch,
+            add.hunk_patch("f.txt", add.hunk_range_at(0).unwrap()),
             "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n+x\n b\n"
         );
-    }
 
-    #[test]
-    fn hunk_patch_handles_a_deletion_at_end_of_file() {
-        let d = DiffData::build(
+        let del = DiffData::build(
             PathBuf::new(),
             PathBuf::new(),
             lines(&["a", "b", "c"]),
             lines(&["a", "b"]),
         );
-        let range = d.hunk_range_at(0).unwrap();
-        let patch = d.hunk_patch("f.txt", range);
         assert_eq!(
-            patch,
+            del.hunk_patch("f.txt", del.hunk_range_at(0).unwrap()),
             "--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,2 @@\n a\n b\n-c\n"
         );
     }
 
+    /// `build_with_byte_check` flags CRLF-only diffs while keeping the flag off
+    /// for lost final newlines (marked as changed rows), real edits, and equal inputs (#1232).
     #[test]
-    fn next_change_row_jumps_to_the_next_hunk_after_the_cursor() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e"]),
-            lines(&["a", "B", "c", "d", "E"]),
-        );
-        assert_eq!(d.next_change_row(0), Some(1));
-        assert_eq!(
-            d.next_change_row(1),
-            Some(4),
-            "must skip past the current hunk"
-        );
-        assert_eq!(d.next_change_row(4), None);
+    fn build_with_byte_check_distinguishes_crlf_lost_eof_real_edits_and_equal() {
+        let build = |l: &str, r: &str| {
+            DiffData::build_with_byte_check(
+                PathBuf::from("/x"),
+                PathBuf::from("/x"),
+                l.lines().map(str::to_string).collect(),
+                r.lines().map(str::to_string).collect(),
+                Some(l),
+                Some(r),
+            )
+        };
+
+        let crlf = build("alpha\nbeta\n", "alpha\r\nbeta\r\n");
+        assert!(crlf.bytes_differ_but_lines_equal);
+        assert!(crlf.rows.iter().all(|r| matches!(r, DiffRow::Equal { .. })));
+
+        // #1232: lost final newline is a changed line, not a byte-only banner.
+        let lost_eof = build("alpha\nbeta\n", "alpha\nbeta");
+        assert!(!lost_eof.bytes_differ_but_lines_equal);
+        assert!(matches!(lost_eof.rows[0], DiffRow::Equal { .. }));
+        assert!(matches!(
+            lost_eof.rows[1],
+            DiffRow::Replaced { left: 1, right: 1 }
+        ));
+        assert_eq!(lost_eof.hunk_range_at(1), Some((1, 1)));
+
+        assert!(!build("alpha\nbeta\n", "alpha\nBETA\n").bytes_differ_but_lines_equal);
+        assert!(!build("alpha\nbeta\n", "alpha\nbeta\n").bytes_differ_but_lines_equal);
     }
 
+    /// `build_unified_deletion` sets `unified` with `Removed`-only rows, while
+    /// standard side-by-side `DiffData::build` keeps `unified` off.
     #[test]
-    fn prev_change_row_jumps_to_the_previous_hunk_before_the_cursor() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e"]),
-            lines(&["a", "B", "c", "d", "E"]),
+    fn build_unified_deletion_and_standard_builders_set_unified_flag() {
+        let std = DiffData::build(
+            PathBuf::from("/tmp/a.txt"),
+            PathBuf::from("/tmp/b.txt"),
+            lines(&["x", "y"]),
+            lines(&["x", "Y"]),
         );
-        assert_eq!(d.prev_change_row(4), Some(1));
-        assert_eq!(d.prev_change_row(1), None);
-        assert_eq!(d.prev_change_row(0), None);
-    }
+        assert!(!std.unified);
+        assert_eq!(std.total_rows(), 2);
+        assert_eq!(std.left_lines, lines(&["x", "y"]));
+        assert_eq!(std.right_lines, lines(&["x", "Y"]));
+        assert_eq!(std.scroll, 0);
 
-    #[test]
-    fn next_change_row_wrap_loops_from_last_hunk_back_to_first() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e"]),
-            lines(&["a", "B", "c", "d", "E"]),
-        );
-        assert_eq!(d.next_change_row_wrap(0), Some(1));
-        assert_eq!(d.next_change_row_wrap(1), Some(4));
-        // Past the last hunk: wrap to the first instead of stalling.
-        assert_eq!(
-            d.next_change_row_wrap(4),
-            Some(1),
-            "at/past the last hunk the next ⟶ click must loop back to the first"
-        );
-        assert_eq!(d.next_change_row_wrap(999), Some(1));
-    }
-
-    #[test]
-    fn prev_change_row_wrap_loops_from_first_hunk_back_to_last() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e"]),
-            lines(&["a", "B", "c", "d", "E"]),
-        );
-        assert_eq!(d.prev_change_row_wrap(4), Some(1));
-        assert_eq!(
-            d.prev_change_row_wrap(1),
-            Some(4),
-            "at/before the first hunk the previous ⟵ click must loop to the last"
-        );
-        assert_eq!(d.prev_change_row_wrap(0), Some(4));
-    }
-
-    #[test]
-    fn change_row_wrap_returns_none_when_diff_has_no_changes() {
-        let d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c"]),
-            lines(&["a", "b", "c"]),
-        );
-        assert_eq!(d.next_change_row_wrap(0), None);
-        assert_eq!(d.prev_change_row_wrap(0), None);
-    }
-
-    #[test]
-    fn scroll_to_row_parks_two_rows_of_context_above_the_target() {
-        let mut d = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d", "e"]),
-            lines(&["a", "b", "C", "d", "e"]),
-        );
-        d.scroll_to_row(2);
-        assert_eq!(d.scroll, 0, "row 2 with 2-row context lands scroll at 0");
-        d.scroll_to_row(7);
-        assert_eq!(d.scroll, 5);
-    }
-
-    #[test]
-    fn build_with_byte_check_flags_a_crlf_only_difference() {
-        // Same lines on both sides but the working copy switched to CRLF.
-        // `.lines()` collapses the difference; the byte check catches it so
-        // the renderer can surface a banner.
-        let left_text = "alpha\nbeta\n";
-        let right_text = "alpha\r\nbeta\r\n";
-        let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
-        let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
-        let d = DiffData::build_with_byte_check(
-            PathBuf::from("/x"),
-            PathBuf::from("/x"),
-            left_lines,
-            right_lines,
-            Some(left_text),
-            Some(right_text),
-        );
-        assert!(
-            d.bytes_differ_but_lines_equal,
-            "a CRLF-only difference must set bytes_differ_but_lines_equal so the diff header explains why no red/green band paints"
-        );
-        assert!(
-            d.rows.iter().all(|r| matches!(r, DiffRow::Equal { .. })),
-            "the line-level diff is still entirely Equal rows — the flag is what tells the user the file is byte-different"
-        );
-    }
-
-    #[test]
-    fn a_lost_final_newline_is_a_changed_line_not_a_banner() {
-        // #1232: git shows `-beta` / `+beta` / `\ No newline`, so the view
-        // shows the row as changed and the hunk actions can reach it.
-        let d = DiffData::build_with_byte_check(
-            PathBuf::from("/x"),
-            PathBuf::from("/x"),
-            vec!["alpha".into(), "beta".into()],
-            vec!["alpha".into(), "beta".into()],
-            Some("alpha\nbeta\n"),
-            Some("alpha\nbeta"),
-        );
-        assert!(!d.bytes_differ_but_lines_equal);
-        assert!(matches!(d.rows[0], DiffRow::Equal { .. }));
-        assert!(matches!(d.rows[1], DiffRow::Replaced { left: 1, right: 1 }));
-        assert_eq!(d.hunk_range_at(1), Some((1, 1)));
-    }
-
-    #[test]
-    fn build_with_byte_check_leaves_flag_false_when_a_real_line_changes() {
-        let left_text = "alpha\nbeta\n";
-        let right_text = "alpha\nBETA\n";
-        let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
-        let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
-        let d = DiffData::build_with_byte_check(
-            PathBuf::from("/x"),
-            PathBuf::from("/x"),
-            left_lines,
-            right_lines,
-            Some(left_text),
-            Some(right_text),
-        );
-        assert!(
-            !d.bytes_differ_but_lines_equal,
-            "the flag must stay false when the diff has real Replaced rows — otherwise the header would lie that there's no line-level change"
-        );
-    }
-
-    #[test]
-    fn build_unified_deletion_emits_only_removed_rows_and_sets_unified_flag() {
-        let d = DiffData::build_unified_deletion(
+        let del = DiffData::build_unified_deletion(
             PathBuf::from("doomed.rs"),
             "fn main() {\n    println!(\"bye\");\n}\n",
         );
-        assert!(
-            d.unified,
-            "unified flag must be set so the renderer picks the single-column path"
-        );
+        assert!(del.unified);
+        assert_eq!(del.left_lines.len(), 3);
+        assert!(del.right_lines.is_empty());
         assert_eq!(
-            d.left_lines.len(),
-            3,
-            "three source lines must produce three rows"
-        );
-        assert!(d.right_lines.is_empty(), "deletion view has no right side");
-        assert_eq!(
-            d.rows,
+            del.rows,
             vec![
                 DiffRow::Removed { left: 0 },
                 DiffRow::Removed { left: 1 },
                 DiffRow::Removed { left: 2 },
-            ],
-            "every row must be Removed so all lines paint red with a `-` sign"
+            ]
         );
     }
 
+    /// Side-by-side git-text parsing pairs remove/add runs with overflow, skips
+    /// index/`---`/`+++` and combined-diff headers, preserves removed `--` lines
+    /// inside hunks, and renders a placeholder row for empty input.
     #[test]
-    fn standard_diff_builders_leave_unified_flag_off() {
-        let d = DiffData::build(PathBuf::new(), PathBuf::new(), lines(&["a"]), lines(&["b"]));
-        assert!(!d.unified, "side-by-side diffs must stay non-unified");
-    }
-
-    #[test]
-    fn build_with_byte_check_leaves_flag_false_when_bytes_are_identical() {
-        let text = "alpha\nbeta\n";
-        let lines_vec: Vec<String> = text.lines().map(str::to_string).collect();
-        let d = DiffData::build_with_byte_check(
-            PathBuf::from("/x"),
-            PathBuf::from("/x"),
-            lines_vec.clone(),
-            lines_vec,
-            Some(text),
-            Some(text),
-        );
-        assert!(!d.bytes_differ_but_lines_equal);
-    }
-
-    #[test]
-    fn build_side_by_side_from_git_text_pairs_remove_add_into_replaced() {
-        // A one-line edit (- old / + new) must collapse into a single
-        // Replaced row so the two sides align visually instead of
-        // producing a zigzag of Removed-above-Added.
+    fn build_side_by_side_from_git_text_pairs_hunks_skips_headers_and_handles_empty() {
         let raw = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n keep\n-old\n+new\n";
         let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), raw);
-        assert!(
-            !d.unified,
-            "side-by-side builder must clear the unified flag so the two-column renderer takes over"
-        );
+        assert!(!d.unified);
         let tags: Vec<&'static str> = d
             .rows
             .iter()
@@ -3082,32 +2704,21 @@ mod tests {
                 DiffRow::Replaced { .. } => "rep",
             })
             .collect();
-        // Expected after skipping index/---/+++ noise:
-        //   diff --git → Equal (file header)
-        //   @@ ...     → Equal (hunk header)
-        //    keep      → Equal (context)
-        //   -old / +new → paired into Replaced
-        //   trailing empty line → Equal
-        assert_eq!(
-            tags,
-            vec!["eq", "eq", "eq", "rep", "eq"],
-            "remove+add pair must collapse into one Replaced row; file/hunk headers stay as Equal markers"
-        );
-        assert!(
-            d.left_lines.iter().any(|s| s == "old"),
-            "removed body (without leading -) belongs in left_lines"
-        );
-        assert!(
-            d.right_lines.iter().any(|s| s == "new"),
-            "added body (without leading +) belongs in right_lines"
-        );
-    }
+        assert_eq!(tags, vec!["eq", "eq", "eq", "rep", "eq"]);
+        assert!(d.left_lines.iter().any(|s| s == "old"));
+        assert!(d.right_lines.iter().any(|s| s == "new"));
+        for side in [&d.left_lines, &d.right_lines] {
+            assert!(
+                !side.iter().any(|s| s.starts_with("index ")
+                    || s.starts_with("--- a/")
+                    || s.starts_with("+++ b/")),
+                "header noise skipped: {side:?}"
+            );
+        }
 
-    #[test]
-    fn build_side_by_side_from_git_text_overflow_runs_emit_extra_removed_or_added() {
-        // 3 removed + 1 added → 1 Replaced + 2 Removed (added side runs out).
-        let raw = "diff --git a/x b/x\n@@ -1,4 +1,2 @@\n keep\n-a\n-b\n-c\n+A\n other\n";
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), raw);
+        // 3 removed + 1 added -> 1 Replaced + 2 Removed.
+        let overflow = "diff --git a/x b/x\n@@ -1,4 +1,2 @@\n keep\n-a\n-b\n-c\n+A\n other\n";
+        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), overflow);
         let change_tags: Vec<&'static str> = d
             .rows
             .iter()
@@ -3118,18 +2729,36 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            change_tags,
-            vec!["rep", "rm", "rm"],
-            "unequal runs pair what they can then overflow with the longer side"
+        assert_eq!(change_tags, vec!["rep", "rm", "rm"]);
+
+        // Combined `diff --cc` headers after the first file are skipped too.
+        let combined = "diff --cc a.rs\nindex 1,2..3\n--- a/a.rs\n+++ b/a.rs\n@@@ -1,1 -1,1 +1,1 @@@\n  x\ndiff --cc b.rs\nindex 4,5..6\n--- a/b.rs\n+++ b/b.rs\n@@@ -1,1 -1,1 +1,1 @@@\n  y\n";
+        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("m"), combined);
+        let all: Vec<&String> = d.left_lines.iter().chain(&d.right_lines).collect();
+        assert!(
+            !all.iter()
+                .any(|l| l.contains("a/b.rs") || l.contains("index 4")),
+            "{all:?}"
         );
+
+        // A removed SQL comment (`--- old comment`) inside a hunk is preserved.
+        let sql = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n--- old comment\n select 1;\n";
+        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), sql);
+        assert!(d.left_lines.iter().any(|s| s == "-- old comment"));
+
+        // Empty diff text paints a single placeholder row.
+        let empty = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), "");
+        assert_eq!(empty.rows.len(), 1);
+        assert!(matches!(empty.rows[0], DiffRow::Equal { .. }));
+        assert_eq!(empty.left_lines, vec!["(no changes)".to_string()]);
+        assert!(!empty.unified);
     }
 
-    /// #2020: a `git diff` over several files colours each file's hunks
-    /// by that file's language, and leaves its header lines and a file with
-    /// no grammar in the plain diff colours.
+    /// Syntax colouring highlights each file by its own grammar across git-diff
+    /// hunks (including noprefix/mnemonicPrefix), real file pairs, and HEAD
+    /// labels inheriting the working file's language (#2020).
     #[test]
-    fn a_git_diff_colours_each_files_hunks_by_its_own_language() {
+    fn diff_syntax_colouring_matches_file_languages_and_git_headers() {
         let raw = "diff --git a/src/a.rs b/src/a.rs\n\
                    index 1..2 100644\n\
                    --- a/src/a.rs\n\
@@ -3144,36 +2773,35 @@ mod tests {
                    +fn still not code\n";
         let mut d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), raw);
         d.colour_syntax(None);
-        let at = |lines: &[String], text: &str| lines.iter().position(|l| l == text).unwrap();
-        let header = at(&d.left_lines, "diff --git a/src/a.rs b/src/a.rs");
+        let at = |ls: &[String], text: &str| ls.iter().position(|l| l == text).unwrap();
         assert!(
-            d.syntax.left(header).is_empty(),
-            "a file header is not code"
+            d.syntax
+                .left(at(&d.left_lines, "diff --git a/src/a.rs b/src/a.rs"))
+                .is_empty()
         );
-        let hunk = at(&d.left_lines, "@@ -1,2 +1,2 @@");
-        assert!(d.syntax.left(hunk).is_empty(), "a hunk header is not code");
-        let context = at(&d.left_lines, "fn main() {");
         assert!(
-            !d.syntax.left(context).is_empty(),
-            "Rust context is coloured"
+            d.syntax
+                .left(at(&d.left_lines, "@@ -1,2 +1,2 @@"))
+                .is_empty()
         );
-        let removed = at(&d.left_lines, "    let x = 1;");
+        assert!(!d.syntax.left(at(&d.left_lines, "fn main() {")).is_empty());
         assert!(
-            !d.syntax.left(removed).is_empty(),
-            "a removed Rust line too"
+            !d.syntax
+                .left(at(&d.left_lines, "    let x = 1;"))
+                .is_empty()
         );
-        let added = at(&d.right_lines, "    let x = 2;");
-        assert!(!d.syntax.right(added).is_empty(), "and an added one");
-        let txt = at(&d.left_lines, "fn not code");
-        assert!(d.syntax.left(txt).is_empty(), "a .txt file stays plain");
-        let txt = at(&d.right_lines, "fn still not code");
-        assert!(d.syntax.right(txt).is_empty());
-    }
+        assert!(
+            !d.syntax
+                .right(at(&d.right_lines, "    let x = 2;"))
+                .is_empty()
+        );
+        assert!(d.syntax.left(at(&d.left_lines, "fn not code")).is_empty());
+        assert!(
+            d.syntax
+                .right(at(&d.right_lines, "fn still not code"))
+                .is_empty()
+        );
 
-    /// #2020: headers written under `diff.noprefix` or `diff.mnemonicPrefix`
-    /// still name the file's language.
-    #[test]
-    fn a_git_diff_without_the_usual_prefixes_is_still_coloured() {
         for header in [
             "diff --git a.rs a.rs",
             "diff --git i/src/a.rs w/src/a.rs",
@@ -3183,320 +2811,173 @@ mod tests {
             let mut d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), &raw);
             d.colour_syntax(None);
             let removed = d.left_lines.iter().position(|l| l == "fn a() {}").unwrap();
-            assert!(!d.syntax.left(removed).is_empty(), "{header}: coloured");
+            assert!(!d.syntax.left(removed).is_empty(), "{header}");
+        }
+
+        // Two real files of different kinds colour independently.
+        let mut pair = DiffData::build(
+            PathBuf::from("old.rs"),
+            PathBuf::from("notes.txt"),
+            lines(&["fn a() {}"]),
+            lines(&["fn a() {}"]),
+        );
+        pair.left_is_real_file = true;
+        pair.colour_syntax(None);
+        assert!(!pair.syntax.left(0).is_empty());
+        assert!(pair.syntax.right(0).is_empty());
+
+        // Synthetic `(HEAD)` left side inherits the working file's grammar.
+        let mut head = DiffData::build(
+            PathBuf::from("src/a.rs (HEAD)"),
+            PathBuf::from("src/a.rs"),
+            lines(&["fn a() {}"]),
+            lines(&["fn b() {}"]),
+        );
+        head.colour_syntax(None);
+        assert!(!head.syntax.left(0).is_empty());
+        assert!(!head.syntax.right(0).is_empty());
+    }
+
+    /// `parse_diff_git_new_path` decodes octal-quoted paths, paths containing
+    /// ` b/`, UTF-8 characters straddling midpoint splits, and rejects headers
+    /// lacking a `b/` side (#1166).
+    #[test]
+    fn parse_diff_git_new_path_handles_quotes_spaces_utf8_midpoints_and_invalid() {
+        for (header, want) in [
+            (
+                r#"diff --git "a/\303\244.txt" "b/\303\244.txt""#,
+                Some("\u{e4}.txt"),
+            ),
+            ("diff --git a/my b/x b/my b/x", Some("my b/x")),
+            ("diff --git a/old.rs b/new.rs", Some("new.rs")),
+            ("diff --git a/aaaaa\u{1F600} b/x", Some("x")),
+            ("diff --git a/a\u{e9}\u{e9}\u{e9}\u{e9} b/x", Some("x")),
+            ("diff --git a/\u{1F600}\u{1F600}", None),
+            ("index 0000000..1111111", None),
+        ] {
+            assert_eq!(parse_diff_git_new_path(header).as_deref(), want, "{header}");
         }
     }
 
-    /// #2020: comparing two real files of different kinds colours each by
-    /// its own language: a text file beside a Rust one stays plain.
+    /// Selection text and caret helpers handle single-row substrings, multi-row
+    /// spans, blank opposite columns on Added rows, and zero-area clicks.
     #[test]
-    fn a_real_file_with_no_grammar_stays_plain_beside_one_with_a_grammar() {
-        let mut d = DiffData::build(
-            PathBuf::from("old.rs"),
-            PathBuf::from("notes.txt"),
-            vec![String::from("fn a() {}")],
-            vec![String::from("fn a() {}")],
-        );
-        d.left_is_real_file = true;
-        d.colour_syntax(None);
-        assert!(!d.syntax.left(0).is_empty(), "the Rust file is coloured");
-        assert!(d.syntax.right(0).is_empty(), "the text file is not");
-    }
-
-    /// #2020: the left of a Source Control diff is a `foo.rs (HEAD)` label,
-    /// which names no language of its own, so it takes the working file's.
-    #[test]
-    fn the_head_side_takes_the_working_files_language() {
-        let mut d = DiffData::build(
-            PathBuf::from("src/a.rs (HEAD)"),
-            PathBuf::from("src/a.rs"),
-            vec![String::from("fn a() {}")],
-            vec![String::from("fn b() {}")],
-        );
-        d.colour_syntax(None);
-        assert!(!d.syntax.left(0).is_empty(), "HEAD reads as Rust");
-        assert!(!d.syntax.right(0).is_empty());
-    }
-
-    #[test]
-    fn build_side_by_side_from_git_text_skips_index_and_dashdash_headers() {
-        let raw =
-            "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), raw);
-        // No row may carry "index ", "--- a/x", or "+++ b/x" in either side.
-        assert!(
-            !d.left_lines.iter().any(|s| s.starts_with("index ")
-                || s.starts_with("--- a/")
-                || s.starts_with("+++ b/")),
-            "index / --- / +++ noise must be skipped from left_lines: {:?}",
-            d.left_lines
-        );
-        assert!(
-            !d.right_lines.iter().any(|s| s.starts_with("index ")
-                || s.starts_with("--- a/")
-                || s.starts_with("+++ b/")),
-            "index / --- / +++ noise must be skipped from right_lines: {:?}",
-            d.right_lines
-        );
-    }
-
-    #[test]
-    fn combined_diff_headers_after_the_first_file_are_still_skipped() {
-        let raw = "diff --cc a.rs\nindex 1,2..3\n--- a/a.rs\n+++ b/a.rs\n@@@ -1,1 -1,1 +1,1 @@@\n  x\ndiff --cc b.rs\nindex 4,5..6\n--- a/b.rs\n+++ b/b.rs\n@@@ -1,1 -1,1 +1,1 @@@\n  y\n";
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("m"), raw);
-        let all: Vec<&String> = d.left_lines.iter().chain(&d.right_lines).collect();
-        assert!(
-            !all.iter()
-                .any(|l| l.contains("a/b.rs") || l.contains("index 4")),
-            "{all:?}"
-        );
-    }
-
-    #[test]
-    fn a_removed_line_starting_with_dashes_inside_a_hunk_is_shown() {
-        let raw = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,1 @@\n--- old comment\n select 1;\n";
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), raw);
-        assert!(
-            d.left_lines.iter().any(|s| s == "-- old comment"),
-            "{:?}",
-            d.left_lines
-        );
-    }
-
-    #[test]
-    fn the_new_path_is_read_from_quoted_and_space_b_slash_headers() {
-        assert_eq!(
-            parse_diff_git_new_path(r#"diff --git "a/\303\244.txt" "b/\303\244.txt""#).as_deref(),
-            Some("\u{e4}.txt")
-        );
-        assert_eq!(
-            parse_diff_git_new_path("diff --git a/my b/x b/my b/x").as_deref(),
-            Some("my b/x")
-        );
-        assert_eq!(
-            parse_diff_git_new_path("diff --git a/old.rs b/new.rs").as_deref(),
-            Some("new.rs")
-        );
-    }
-
-    #[test]
-    fn a_rename_whose_old_path_splits_a_character_at_the_midpoint_reads_the_new_path() {
-        // #1166: the midpoint window ends inside the emoji, so slicing it
-        // panicked and took the editor down.
-        assert_eq!(
-            parse_diff_git_new_path("diff --git a/aaaaa\u{1F600} b/x").as_deref(),
-            Some("x")
-        );
-        // Accented letters, two bytes each, straddling the window's end.
-        assert_eq!(
-            parse_diff_git_new_path("diff --git a/a\u{e9}\u{e9}\u{e9}\u{e9} b/x").as_deref(),
-            Some("x")
-        );
-    }
-
-    #[test]
-    fn a_header_with_no_b_side_still_yields_no_path() {
-        assert_eq!(
-            parse_diff_git_new_path("diff --git a/\u{1F600}\u{1F600}"),
-            None
-        );
-        assert_eq!(parse_diff_git_new_path("index 0000000..1111111"), None);
-    }
-
-    #[test]
-    fn build_side_by_side_from_git_text_empty_input_paints_placeholder_row() {
-        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("staged"), "");
-        assert_eq!(d.rows.len(), 1);
-        assert!(matches!(d.rows[0], DiffRow::Equal { .. }));
-        assert_eq!(d.left_lines, vec!["(no changes)".to_string()]);
-        assert!(!d.unified);
-    }
-
-    #[test]
-    fn selection_text_returns_substring_of_left_column_for_single_row_selection() {
-        let mut d = DiffData::build(
-            PathBuf::from("x"),
-            PathBuf::from("y"),
-            lines(&["alpha", "beta", "gamma"]),
-            lines(&["alpha", "BETA", "gamma"]),
-        );
-        // Row 1 is Replaced { left: 1, right: 1 }.
-        d.start_selection(DiffSide::Left, 1, 0);
-        d.extend_selection_to(1, 4);
-        assert_eq!(
-            d.selection_text().as_deref(),
-            Some("beta"),
-            "selecting cols 0..4 on the left column of a Replaced row must return the left line's first 4 chars"
-        );
-    }
-
-    #[test]
-    fn selection_text_returns_right_column_lines_across_multiple_rows() {
+    fn selection_text_and_caret_cover_columns_rows_blanks_and_zero_area() {
         let mut d = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
             lines(&["alpha", "beta", "gamma"]),
             lines(&["alpha", "BETA", "GAMMA"]),
         );
+        assert_eq!(d.caret(), None);
+        d.start_selection(DiffSide::Right, 1, 3);
+        assert_eq!(d.caret(), Some((DiffSide::Right, 1, 3)));
+        assert_eq!(d.caret_row(), Some(1));
+        assert!(
+            d.selection_text().is_none(),
+            "zero-area click yields no text"
+        );
+
+        // Single-row left selection on Replaced row.
+        d.start_selection(DiffSide::Left, 1, 0);
+        d.extend_selection_to(1, 4);
+        assert_eq!(d.selection_text().as_deref(), Some("beta"));
+
+        // Multi-row right selection concatenates right lines with newlines.
         d.start_selection(DiffSide::Right, 0, 0);
         d.extend_selection_to(2, 5);
-        assert_eq!(
-            d.selection_text().as_deref(),
-            Some("alpha\nBETA\nGAMMA"),
-            "multi-row right-column selection must concatenate the right_lines with newlines"
-        );
-    }
+        assert_eq!(d.selection_text().as_deref(), Some("alpha\nBETA\nGAMMA"));
 
-    #[test]
-    fn selection_text_skips_added_row_content_when_left_side_is_selected() {
-        let mut d = DiffData::build(
+        // Left selection over an Added row (blank on left) yields no text.
+        let mut added = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
             lines(&["alpha", "gamma"]),
             lines(&["alpha", "delta", "gamma"]),
         );
-        let added_row_idx = d
+        let idx = added
             .rows
             .iter()
             .position(|r| matches!(r, DiffRow::Added { .. }))
-            .expect("test fixture must contain an Added row");
-        d.start_selection(DiffSide::Left, added_row_idx, 0);
-        d.extend_selection_to(added_row_idx, 999);
-        assert!(
-            matches!(d.selection_text().as_deref(), None | Some("")),
-            "left-side selection over an Added row must yield no text — the left column is blank there"
-        );
+            .unwrap();
+        added.start_selection(DiffSide::Left, idx, 0);
+        added.extend_selection_to(idx, 999);
+        assert!(matches!(added.selection_text().as_deref(), None | Some("")));
     }
 
+    /// `select_word_at` snaps to word boundaries and clears selection on
+    /// punctuation or the blank side of an Added row.
     #[test]
-    fn select_word_at_snaps_to_left_column_word_boundaries() {
+    fn select_word_at_snaps_to_words_and_clears_on_punctuation_or_blanks() {
         let mut d = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
             lines(&["alpha bravo charlie", "second"]),
             lines(&["alpha BRAVO charlie", "second"]),
         );
-        // Click inside "bravo" on the left side, row 0.
         d.select_word_at(DiffSide::Left, 0, 8);
         let sel = d.selection.expect("word click must produce a selection");
-        assert_eq!(sel.side, DiffSide::Left);
-        assert_eq!(sel.anchor_row, 0);
-        assert_eq!(sel.head_row, 0);
-        assert_eq!(sel.anchor_col, 6);
-        assert_eq!(sel.head_col, 11);
         assert_eq!(
-            d.selection_text().as_deref(),
-            Some("bravo"),
-            "word selection must copy exactly the clicked word"
+            (
+                sel.side,
+                sel.anchor_row,
+                sel.head_row,
+                sel.anchor_col,
+                sel.head_col
+            ),
+            (DiffSide::Left, 0, 0, 6, 11)
         );
-    }
+        assert_eq!(d.selection_text().as_deref(), Some("bravo"));
 
-    #[test]
-    fn select_word_at_on_punctuation_clears_selection() {
-        let mut d = DiffData::build(
+        let mut punct = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
             lines(&["foo, bar"]),
             lines(&["foo, bar"]),
         );
-        d.select_word_at(DiffSide::Left, 0, 3);
-        assert!(
-            d.selection.is_none(),
-            "click on a non-word char (',') must NOT anchor a selection"
-        );
-    }
+        punct.select_word_at(DiffSide::Left, 0, 3);
+        assert!(punct.selection.is_none());
 
-    #[test]
-    fn select_word_at_on_added_row_left_side_clears() {
-        let mut d = DiffData::build(
+        let mut added = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
             lines(&["alpha", "gamma"]),
             lines(&["alpha", "BETA", "gamma"]),
         );
-        let added_row_idx = d
+        let idx = added
             .rows
             .iter()
             .position(|r| matches!(r, DiffRow::Added { .. }))
-            .expect("fixture must contain an Added row");
-        d.select_word_at(DiffSide::Left, added_row_idx, 0);
-        assert!(
-            d.selection.is_none(),
-            "double-clicking on the (blank) left side of an Added row must NOT anchor a phantom selection"
-        );
+            .unwrap();
+        added.select_word_at(DiffSide::Left, idx, 0);
+        assert!(added.selection.is_none());
     }
 
+    /// `selection_occurrence_needle` exposes a single-row word selection and
+    /// returns `None` for zero-area, multi-row, and whitespace-only selections.
     #[test]
-    fn selection_occurrence_needle_returns_single_row_word() {
+    fn selection_occurrence_needle_handles_words_zero_area_multi_row_and_whitespace() {
         let mut d = DiffData::build(
             PathBuf::from("x"),
             PathBuf::from("y"),
-            lines(&["alpha beta", "alpha gamma"]),
-            lines(&["alpha beta", "alpha gamma"]),
+            lines(&["alpha   beta", "alpha gamma"]),
+            lines(&["alpha   beta", "alpha gamma"]),
         );
         d.select_word_at(DiffSide::Left, 0, 0);
-        assert_eq!(
-            d.selection_occurrence_needle().as_deref(),
-            Some("alpha"),
-            "a single-row word selection must expose its text as the occurrence needle"
-        );
-    }
+        assert_eq!(d.selection_occurrence_needle().as_deref(), Some("alpha"));
 
-    #[test]
-    fn selection_occurrence_needle_is_none_for_zero_area_or_multi_row() {
-        let mut d = DiffData::build(
-            PathBuf::from("x"),
-            PathBuf::from("y"),
-            lines(&["alpha", "beta"]),
-            lines(&["alpha", "beta"]),
-        );
-        // Zero-area click: no occurrence highlight.
+        // Zero-area click.
         d.start_selection(DiffSide::Left, 0, 2);
-        assert_eq!(
-            d.selection_occurrence_needle(),
-            None,
-            "a click is not a word"
-        );
-        // Multi-row selection: VS Code only highlights single-line selections.
+        assert_eq!(d.selection_occurrence_needle(), None);
+
+        // Multi-row drag.
         d.start_selection(DiffSide::Left, 0, 0);
         d.extend_selection_to(1, 2);
-        assert_eq!(
-            d.selection_occurrence_needle(),
-            None,
-            "a multi-row selection must not drive occurrence highlighting"
-        );
-    }
+        assert_eq!(d.selection_occurrence_needle(), None);
 
-    #[test]
-    fn selection_occurrence_needle_skips_whitespace_only_selection() {
-        let mut d = DiffData::build(
-            PathBuf::from("x"),
-            PathBuf::from("y"),
-            lines(&["a   b"]),
-            lines(&["a   b"]),
-        );
-        // Select the run of spaces between the two words.
-        d.start_selection(DiffSide::Left, 0, 1);
-        d.extend_selection_to(0, 4);
-        assert_eq!(
-            d.selection_occurrence_needle(),
-            None,
-            "a whitespace-only selection must not highlight occurrences"
-        );
-    }
-
-    #[test]
-    fn zero_area_selection_yields_no_text() {
-        let mut d = DiffData::build(
-            PathBuf::from("x"),
-            PathBuf::from("y"),
-            lines(&["alpha"]),
-            lines(&["alpha"]),
-        );
-        d.start_selection(DiffSide::Left, 0, 2);
-        assert!(
-            d.selection_text().is_none(),
-            "a click without a drag must not produce copyable text"
-        );
+        // Whitespace-only selection.
+        d.start_selection(DiffSide::Left, 0, 5);
+        d.extend_selection_to(0, 8);
+        assert_eq!(d.selection_occurrence_needle(), None);
     }
 }

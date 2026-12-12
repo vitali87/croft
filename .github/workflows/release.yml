@@ -78,6 +78,12 @@ jobs:
         # From the checkout, so rust-toolchain.toml resolves the channel.
         run: rustup target add ${{ matrix.target }}
 
+      - name: Add llvm-tools for macOS PGO profile merging
+        # Ensures llvm-profdata matches the pinned rustc's exact LLVM version
+        # regardless of the runner image's Xcode Command Line Tools version.
+        if: endsWith(matrix.target, '-apple-darwin')
+        run: rustup component add llvm-tools
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
@@ -96,8 +102,10 @@ jobs:
             cargo zigbuild --profile release --locked --bin croft \
               --target ${{ matrix.target }}
           else
-            cargo build --profile release --locked --bin croft \
-              --target ${{ matrix.target }}
+            WORK_DIR="${RUNNER_TEMP:-/tmp}/croft-macos-pgo-${{ matrix.target }}" \
+              scripts/build_release_macos.sh \
+              --target "${{ matrix.target }}" \
+              --output "target/${{ matrix.target }}/release/croft"
           fi
 
       - name: The artifact must exist and be the right kind of binary
@@ -117,8 +125,16 @@ jobs:
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-musl)  file "$bin" | grep -qE 'ELF 64-bit LSB.*x86-64' ;;
             aarch64-unknown-linux-musl) file "$bin" | grep -qE 'ELF 64-bit LSB.*aarch64' ;;
-            x86_64-apple-darwin)        file "$bin" | grep -qE 'Mach-O 64-bit.*(x86_64|x86-64)' ;;
-            aarch64-apple-darwin)       file "$bin" | grep -qE 'Mach-O 64-bit.*arm64e?' ;;
+            x86_64-apple-darwin)
+              file "$bin" | grep -qE 'Mach-O 64-bit.*(x86_64|x86-64)'
+              codesign --verify --deep --strict --verbose=2 "$bin"
+              codesign -dv --verbose=2 "$bin" 2>&1 | grep -q 'runtime'
+              ;;
+            aarch64-apple-darwin)
+              file "$bin" | grep -qE 'Mach-O 64-bit.*arm64e?'
+              codesign --verify --deep --strict --verbose=2 "$bin"
+              codesign -dv --verbose=2 "$bin" 2>&1 | grep -q 'runtime'
+              ;;
             # A `case` with no match exits 0, so without this arm the whole
             # assertion becomes a silent no-op for any target the list does
             # not name - green step, unchecked artifact (#551). Adding a

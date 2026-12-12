@@ -399,9 +399,8 @@ pub fn histogram(ds: &Dataset, bins: usize) -> Dataset {
         let i = (((v - lo) / width) as usize).min(bins - 1);
         counts[i] += 1.0;
     }
-    let labels = (0..bins)
-        .map(|i| format_num(lo + width * i as f64))
-        .collect();
+    let edges: Vec<f64> = (0..bins).map(|i| lo + width * i as f64).collect();
+    let labels = format_axis(&edges);
     Dataset {
         labels: Some(labels),
         series: vec![Series {
@@ -411,17 +410,22 @@ pub fn histogram(ds: &Dataset, bins: usize) -> Dataset {
     }
 }
 
-/// A short human number: integers stay integers, the rest keep two
-/// decimals, and large magnitudes get a k/M suffix so axis labels fit.
+/// A short human number: integers stay integers, large magnitudes get a k/M/G
+/// or scientific suffix, and small magnitudes keep enough precision (or
+/// scientific notation below 1e-3) so values below 0.005 do not collapse to
+/// `"0.00"`, while staying within seven characters.
 pub fn format_num(v: f64) -> String {
     if !v.is_finite() {
         return String::from("-");
     }
     let a = v.abs();
+    if a == 0.0 {
+        return String::from("0");
+    }
     // Band edges sit where the rounded lower band would print the next
     // unit ("1000.0k"), so no label ever exceeds seven characters.
     if a >= 999_950_000_000.0 {
-        format!("{:.1e}", v)
+        format!("{v:.1e}")
     } else if a >= 999_950_000.0 {
         format!("{:.1}G", v / 1_000_000_000.0)
     } else if a >= 999_950.0 {
@@ -430,9 +434,72 @@ pub fn format_num(v: f64) -> String {
         format!("{:.1}k", v / 1_000.0)
     } else if v.fract() == 0.0 {
         format!("{v:.0}")
-    } else {
+    } else if a >= 0.1 {
         format!("{v:.2}")
+    } else if a >= 0.01 {
+        format!("{v:.3}")
+    } else if a >= 0.001 {
+        format!("{v:.4}")
+    } else {
+        format!("{v:.1e}")
     }
+}
+
+/// Format a sequence of axis ticks or histogram bin edges so adjacent distinct
+/// values never collapse to identical labels. Keeps [`format_num`] when it
+/// already separates every distinct adjacent pair; otherwise steps up decimal
+/// or scientific precision uniformly across the axis.
+fn format_axis(values: &[f64]) -> Vec<String> {
+    let initial: Vec<String> = values.iter().map(|&v| format_num(v)).collect();
+    let has_collision = |labels: &[String]| {
+        values.windows(2).zip(labels.windows(2)).any(|(vs, ls)| {
+            vs[0].is_finite() && vs[1].is_finite() && vs[0] != vs[1] && ls[0] == ls[1]
+        })
+    };
+    if !has_collision(&initial) {
+        return initial;
+    }
+    let max_abs = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0.0f64, f64::max);
+    let fmt_fixed = |v: f64, p: usize| {
+        if !v.is_finite() {
+            String::from("-")
+        } else if v == 0.0 {
+            String::from("0")
+        } else {
+            format!("{v:.p$}")
+        }
+    };
+    let fmt_sci = |v: f64, p: usize| {
+        if !v.is_finite() {
+            String::from("-")
+        } else if v == 0.0 {
+            String::from("0")
+        } else {
+            format!("{v:.p$e}")
+        }
+    };
+    if (0.001..1_000_000_000.0).contains(&max_abs) {
+        for p in 3..=6 {
+            let candidate: Vec<String> = values.iter().map(|&v| fmt_fixed(v, p)).collect();
+            if !has_collision(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    let mut best = initial;
+    for p in 2..=6 {
+        let candidate: Vec<String> = values.iter().map(|&v| fmt_sci(v, p)).collect();
+        best = candidate;
+        if !has_collision(&best) {
+            return best;
+        }
+    }
+    best
 }
 
 /// The dataset as drawn: a histogram bins the first series, a spark or
@@ -531,8 +598,23 @@ pub fn svg(
         _ => (lo, hi),
     };
     let span = if hi > lo { hi - lo } else { 1.0 };
-    let left = 48.0;
-    let right = w - 12.0;
+    let tick_vals: [f64; 5] = std::array::from_fn(|i| lo + span * i as f64 / 4.0);
+    let tick_labels = format_axis(&tick_vals);
+    let right = (w - 12.0).max(1.0);
+    let max_label_chars = tick_labels.iter().map(String::len).max().unwrap_or(0);
+    let desired_left = if max_label_chars > 7 {
+        (max_label_chars as f64 * 6.5 + 8.0).max(48.0)
+    } else {
+        48.0
+    };
+    // Keep a positive plotting width even on narrow SVGs with wide axis labels
+    // so polylines never invert or run outside the viewBox.
+    let max_left = if right > 20.0 {
+        right - 20.0
+    } else {
+        (right - 1.0).max(0.0)
+    };
+    let left = desired_left.min(max_left);
     let pad_b = if ds.labels.is_some() && kind != ChartKind::Spark {
         22.0
     } else {
@@ -545,8 +627,7 @@ pub fn svg(
     let plot_h = bottom - top;
     let y_of = |v: f64| bottom - (v - lo) / span * plot_h;
     // Gridlines and axis labels.
-    for i in 0..=4 {
-        let v = lo + span * i as f64 / 4.0;
+    for (v, label) in tick_vals.into_iter().zip(tick_labels.iter()) {
         let y = y_of(v);
         let _ = write!(
             out,
@@ -558,7 +639,7 @@ pub fn svg(
             r#"<text x="{}" y="{:.1}" text-anchor="end" fill="{fg}" font-size="10">{}</text>"#,
             left - 4.0,
             y + 3.5,
-            format_num(v)
+            label
         );
     }
     let n = ds.len();
@@ -780,7 +861,8 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             out.push('\n');
         }
         ChartKind::Line => {
-            let label_w = format_num(hi).len().max(format_num(lo).len()) + 1;
+            let y_labels = format_axis(&[hi, lo]);
+            let label_w = y_labels[0].len().max(y_labels[1].len()) + 1;
             let plot_cols = cols.saturating_sub(label_w).max(4);
             let span = if hi > lo { hi - lo } else { 1.0 };
             let (dw, dh) = (plot_cols * 2, rows * 4);
@@ -806,11 +888,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             }
             for (r, row) in grid.iter().enumerate() {
                 let label = if r == 0 {
-                    format_num(hi)
+                    y_labels[0].as_str()
                 } else if r + 1 == rows {
-                    format_num(lo)
+                    y_labels[1].as_str()
                 } else {
-                    String::new()
+                    ""
                 };
                 let _ = write!(out, "{label:>w$} ", w = label_w - 1);
                 for bits in row {
@@ -851,7 +933,8 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             let span = if hi > lo { hi - lo } else { 1.0 };
             let s = &ds.series[0];
             let n = s.values.len().max(1);
-            let label_w = format_num(hi).len().max(format_num(lo).len()) + 1;
+            let y_labels = format_axis(&[hi, lo]);
+            let label_w = y_labels[0].len().max(y_labels[1].len()) + 1;
             let plot_cols = cols.saturating_sub(label_w).max(4);
             // Bar plus its gap must fit `n` times, or the labels row is
             // dropped for a partial view.
@@ -879,11 +962,11 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
                 .collect();
             for r in 0..rows {
                 let label = if r == 0 {
-                    format_num(hi)
+                    y_labels[0].as_str()
                 } else if r + 1 == rows {
-                    format_num(lo)
+                    y_labels[1].as_str()
                 } else {
-                    String::new()
+                    ""
                 };
                 let _ = write!(out, "{label:>w$} ", w = label_w - 1);
                 let floor = ((rows - 1 - r) * 8) as isize;
@@ -906,16 +989,42 @@ pub fn text(ds: &Dataset, kind: ChartKind, title: Option<&str>, cols: u16, rows:
             if let Some(labels) = &ds.labels
                 && shown == n
             {
+                let cell = bar_w + gap;
+                let budget = cell.saturating_sub(gap).max(1);
+                let hist_clipped = kind == ChartKind::Hist
+                    && labels
+                        .iter()
+                        .take(shown)
+                        .any(|l| l.chars().map(display_width).sum::<usize>() > budget);
                 let _ = write!(out, "{:>w$} ", "", w = label_w - 1);
-                for l in labels.iter().take(shown) {
-                    let cell = bar_w + gap;
-                    let budget = cell.saturating_sub(gap).max(1);
-                    // Wide glyphs (CJK, emoji) take two columns: truncate and
-                    // pad by display width so labels stay under their bars.
-                    let (short, width) = clip_to_width(l, budget);
-                    out.push_str(&short);
-                    for _ in width..cell {
+                if hist_clipped && let Some(first) = labels.first() {
+                    // Histogram x-axis labels are numeric bin edges: clipping
+                    // every narrow bin to 1-2 columns collapses small numbers
+                    // to `"0. 0. 0."`. When per-bar cells are too narrow, show
+                    // the untruncated range ends under the histogram instead.
+                    let axis_cols = (shown * cell).saturating_sub(gap).clamp(2, plot_cols);
+                    let last = labels.last().filter(|_| labels.len() > 1);
+                    let last_w = last.map_or(0, |l| clip_to_width(l, (axis_cols - 1) / 2).1);
+                    let (first, first_w) =
+                        clip_to_width(first, axis_cols - usize::from(last.is_some()) - last_w);
+                    let (last, last_w) = match last {
+                        Some(l) => clip_to_width(l, axis_cols - 1 - first_w),
+                        None => (String::new(), 0),
+                    };
+                    out.push_str(&first);
+                    for _ in first_w..axis_cols - last_w {
                         out.push(' ');
+                    }
+                    out.push_str(&last);
+                } else {
+                    for l in labels.iter().take(shown) {
+                        // Wide glyphs (CJK, emoji) take two columns: truncate and
+                        // pad by display width so labels stay under their bars.
+                        let (short, width) = clip_to_width(l, budget);
+                        out.push_str(&short);
+                        for _ in width..cell {
+                            out.push(' ');
+                        }
                     }
                 }
                 out.push('\n');
@@ -1040,72 +1149,62 @@ mod tests {
         );
     }
 
-    /// Review finding: the text bar and spark paths draw the first series
-    /// only, while the SVG draws them all, and the text path is what a
-    /// non-TTY or `--text` run gets. Silently charting one column of six is
-    /// the common case, so the output says what it left out.
+    /// Number parsing accepts thousands separators only in valid 3-digit groups, and
+    /// delimiter voting handles mixed tabs/commas/spaces, single-column first rows,
+    /// and stray commas without misreading fields as numbers.
     #[test]
-    fn the_text_chart_names_the_series_it_does_not_draw() {
-        let d = ds("cpu,mem,disk\n1,2,3\n4,5,6\n");
-        assert_eq!(d.series.len(), 3);
+    fn parse_number_and_detect_delim_handle_separators_and_mixed_inputs() {
+        for (input, expected) in [
+            ("1,200", Some(1200.0)),
+            ("1,234,567.5", Some(1234567.5)),
+            ("-1_000", Some(-1000.0)),
+            ("12%", Some(12.0)),
+            ("1,2,3", None),
+            ("+1,000", Some(1000.0)),
+            ("0,100", None),
+            ("0.5", Some(0.5)),
+            ("1,,,2", None),
+            ("1_0_0", None),
+        ] {
+            assert_eq!(parse_number(input), expected, "{input}");
+        }
 
-        let out = text(&d, ChartKind::Bar, None, 40, 8);
-        assert!(
-            out.contains("cpu") && out.contains("2 more series"),
-            "the note must name what was drawn and how many were not: {out}"
-        );
+        struct DelimCase<'a> {
+            lines: &'a [&'a str],
+            expected: Delim,
+        }
+        for case in [
+            DelimCase {
+                lines: &["a\tb,c", "1\t2,3"],
+                expected: Delim::Tab,
+            },
+            DelimCase {
+                lines: &[],
+                expected: Delim::Space,
+            },
+            DelimCase {
+                lines: &["header", "1\t2", "3\t4"],
+                expected: Delim::Tab,
+            },
+            DelimCase {
+                lines: &["1,2", "3 4", "5 6"],
+                expected: Delim::Space,
+            },
+        ] {
+            assert_eq!(detect_delim(case.lines), case.expected, "{:?}", case.lines);
+        }
 
-        // A single series has nothing to report, and must not gain a note.
-        let one = ds("cpu\n1\n4\n");
-        let out = text(&one, ChartKind::Bar, None, 40, 8);
-        assert!(
-            !out.contains("more series"),
-            "a single-series chart drops nothing: {out}"
-        );
-    }
-
-    #[test]
-    fn separators_count_only_in_thousands_position() {
-        assert_eq!(parse_number("1,200"), Some(1200.0));
-        assert_eq!(parse_number("1,234,567.5"), Some(1234567.5));
-        assert_eq!(parse_number("-1_000"), Some(-1000.0));
-        assert_eq!(parse_number("12%"), Some(12.0));
-        assert_eq!(
-            parse_number("1,2,3"),
-            None,
-            "several fields, never one number"
-        );
-        assert_eq!(
-            parse_number("+1,000"),
-            Some(1000.0),
-            "an explicit plus is a sign"
-        );
-        assert_eq!(
-            parse_number("0,100"),
-            None,
-            "a leading zero is not a thousands group"
-        );
-        assert_eq!(parse_number("0.5"), Some(0.5));
-        assert_eq!(parse_number("1,,,2"), None);
-        assert_eq!(parse_number("1_0_0"), None);
         // A CSV whose first row is one column still splits on commas.
         let d = ds("10\n1,2\n3,4\n");
         assert_eq!(d.series.len(), 2, "{d:?}");
         assert_eq!(d.series[0].values, [10.0, 1.0, 3.0]);
         assert!(d.series[1].values[0].is_nan());
         assert_eq!(d.series[1].values[1..], [2.0, 4.0]);
+
         let err = parse("k,a\nx,1\ny,2\n", None, &["k".into()]).unwrap_err();
         assert!(err.contains("\"k\" is not numeric"), "{err}");
-        // Delimiter votes: a line with both a tab and a comma is a TSV (tabs
-        // win the tie), an empty sample is whitespace, and a TSV whose first
-        // line has no tab still reads as a TSV.
-        assert_eq!(detect_delim(&["a\tb,c", "1\t2,3"]), Delim::Tab);
-        assert_eq!(detect_delim(&[]), Delim::Space);
-        assert_eq!(detect_delim(&["header", "1\t2", "3\t4"]), Delim::Tab);
-        assert_eq!(detect_delim(&["1,2", "3 4", "5 6"]), Delim::Space);
-        // A whitespace file with one stray comma stays whitespace-separated:
-        // the stray line is one field, which makes the first column a label
-        // column rather than folding "3,4" into a number.
+
+        // A whitespace file with one stray comma stays whitespace-separated.
         let d = ds("1 2\n3,4\n");
         assert_eq!(
             d.labels.as_deref(),
@@ -1122,12 +1221,265 @@ mod tests {
         );
     }
 
-    /// The image and text charts agree on a zero bar, a spark keeps its
-    /// one-row aspect without a title, and downsampled bar labels stay
-    /// under their bars.
+    /// `parse` auto-detects plain numbers, CSV (with headers and quoted thousands),
+    /// TSV, whitespace, and JSON lines, skips all-empty delimiter columns (#1165),
+    /// resolves `--x`/`--y` by name or 0-based index, and reports clear errors.
     #[test]
-    fn svg_zero_bars_sparks_and_bucketed_labels() {
+    fn parse_handles_csv_tsv_whitespace_jsonl_empty_cols_and_xy_selection() {
+        let plain = ds("1\n2\n3.5\n");
+        assert_eq!(plain.labels, None);
+        assert_eq!(plain.series.len(), 1);
+        assert_eq!(plain.series[0].values, [1.0, 2.0, 3.5]);
+        assert_eq!(plain.series[0].name, "value");
+
+        let csv = ds("month,sales,returns\nJan,10,1\nFeb,\"1,200\",2\nMar,30,3\n");
+        assert_eq!(
+            csv.labels.as_deref(),
+            Some(&["Jan".to_string(), "Feb".into(), "Mar".into()][..])
+        );
+        assert_eq!(csv.series.len(), 2, "{csv:?}");
+        assert_eq!(csv.series[0].name, "sales");
+        assert_eq!(
+            csv.series[0].values,
+            [10.0, 1200.0, 30.0],
+            "quoted thousands parse"
+        );
+        assert_eq!(csv.series[1].values, [1.0, 2.0, 3.0]);
+
+        let tsv = ds("a\tb\n1\t2\n3\t4\n");
+        assert_eq!(tsv.series.len(), 2);
+        assert_eq!(tsv.series[1].values, [2.0, 4.0]);
+
+        let ws = ds("1 2\n3 4\n");
+        assert_eq!(ws.series[0].name, "col1");
+        assert_eq!(ws.series[1].values, [2.0, 4.0]);
+
+        let jsonl = ds("{\"t\":\"a\",\"v\":1}\n{\"t\":\"b\",\"v\":2,\"w\":5}\n");
+        assert_eq!(jsonl.labels.as_ref().map(Vec::len), Some(2));
+        assert_eq!(
+            jsonl
+                .series
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["v", "w"]
+        );
+        assert!(
+            jsonl.series[1].values[0].is_nan(),
+            "a key missing on an earlier row pads with NaN"
+        );
+
+        // #1165: leading and trailing empty columns are neither series nor labels.
+        let leading = ds(",month,revenue\n,Jan,120\n,Feb,340\n,Mar,210\n");
+        assert_eq!(
+            leading.labels.as_deref(),
+            Some(&["Jan".to_string(), "Feb".into(), "Mar".into()][..])
+        );
+        assert_eq!(leading.series.len(), 1, "{leading:?}");
+        assert_eq!(leading.series[0].name, "revenue");
+        assert_eq!(leading.series[0].values, [120.0, 340.0, 210.0]);
+        let trailing = ds("revenue,\n120,\n340,\n");
+        assert_eq!(trailing.labels, None);
+        assert_eq!(trailing.series.len(), 1, "{trailing:?}");
+        assert_eq!(trailing.series[0].name, "revenue");
+        let err = parse("a,b\n1,\n2,\n", None, &["b".into()]).unwrap_err();
+        assert!(err.contains("column \"b\" is not numeric"), "{err}");
+
+        // Explicit --x and --y by column name or 0-based index, plus error paths.
+        let by_name = parse("k,a,b\nx,1,2\ny,3,4\n", Some("k"), &["b".into()]).unwrap();
+        assert_eq!(by_name.series.len(), 1);
+        assert_eq!(by_name.series[0].name, "b");
+        assert_eq!(by_name.series[0].values, [2.0, 4.0]);
+        let by_idx = parse("1,2\n3,4\n", None, &["1".into()]).unwrap();
+        assert_eq!(
+            by_idx.series[0].values,
+            [2.0, 4.0],
+            "a bare index is a column"
+        );
+        let err = parse("a,b\n1,2\n", None, &["zz".into()]).unwrap_err();
+        assert!(
+            err.contains("no column \"zz\"") && err.contains("a, b"),
+            "{err}"
+        );
+        let err = parse("a,b\nx,y\n", None, &[]).unwrap_err();
+        assert!(err.contains("no numeric column"), "{err}");
+        assert!(parse("\n\n", None, &[]).unwrap_err().contains("no input"));
+    }
+
+    /// `ChartKind`, histogram binning, `format_num`, and `format_axis` keep small
+    /// magnitudes, narrow histograms, tight ranges, and narrow wide-tick SVGs distinct
+    /// and inside the viewBox.
+    #[test]
+    fn chart_kind_histogram_and_axis_formatting_keep_distinct_labels() {
+        assert_eq!("bar".parse::<ChartKind>(), Ok(ChartKind::Bar));
+        assert_eq!("Sparkline".parse::<ChartKind>(), Ok(ChartKind::Spark));
+        assert!(
+            "pie"
+                .parse::<ChartKind>()
+                .unwrap_err()
+                .contains("expected line, bar")
+        );
+
+        let h = histogram(&ds("1\n1\n2\n9\n10\n"), 3);
+        assert_eq!(h.series[0].values, [3.0, 0.0, 2.0]);
+        assert_eq!(h.labels.as_ref().map(Vec::len), Some(3));
+        let flat = histogram(&ds("5\n5\n5\n5\n"), 4);
+        assert_eq!(flat.series[0].values, [4.0], "constant data is one bin");
+        assert_eq!(flat.labels.as_deref(), Some(&[String::from("5")][..]));
+
+        for (v, expected) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1500.0, "1500"),
+            (12345.0, "12.3k"),
+            (2.5, "2.50"),
+            (999_999.0, "1.0M"),
+            (2.5e9, "2.5G"),
+            (0.0012, "0.0012"),
+            (0.0045, "0.0045"),
+            (-0.0012, "-0.0012"),
+            (0.00031, "3.1e-4"),
+            (1.2e-6, "1.2e-6"),
+        ] {
+            let formatted = format_num(v);
+            assert_eq!(formatted, expected, "v={v}");
+            assert!(formatted.len() <= 7, "v={v} -> {formatted}");
+        }
+        assert!(format_num(1e20).len() <= 7, "{}", format_num(1e20));
+        assert!(format_num(-0.00031).len() <= 7);
+
+        let small = ds("0.0012\n0.0034\n0.0021\n0.0045\n0.0018\n");
+        let line = text(&small, ChartKind::Line, None, 40, 6);
+        let rows: Vec<&str> = line.lines().collect();
+        assert!(
+            rows[0].trim_start().starts_with("0.0045"),
+            "top y label should not collapse to 0.00: {rows:?}"
+        );
+        assert!(
+            rows[5].trim_start().starts_with("0.0012"),
+            "bottom y label should not collapse to 0.00: {rows:?}"
+        );
+        let bar = text(&small, ChartKind::Bar, None, 40, 6);
+        let bar_top = bar.lines().next().unwrap();
+        assert!(
+            bar_top.trim_start().starts_with("0.0045"),
+            "bar top label: {bar_top:?}"
+        );
+
+        let lat_input: String = (0..200)
+            .map(|i| format!("{:.5}\n", 0.001 + (i as f64 / 199.0) * 0.004))
+            .collect();
+        let lat = ds(&lat_input);
+        let h = histogram(&lat, 15);
+        let h_labels = h.labels.as_ref().unwrap();
+        assert_eq!(h_labels.len(), 15);
+        assert!(
+            h_labels.windows(2).all(|w| w[0] != w[1]),
+            "histogram bin labels should be pairwise distinct: {h_labels:?}"
+        );
+        let hist_text = text(&lat, ChartKind::Hist, None, 50, 6);
+        let axis_line = hist_text.lines().last().unwrap();
+        assert!(
+            !axis_line.contains("0. 0."),
+            "narrow histogram must not truncate bin labels to repeated 0.: {axis_line:?}"
+        );
+        assert!(
+            axis_line.contains(&h_labels[0]) && axis_line.contains(h_labels.last().unwrap()),
+            "histogram axis should show distinct range ends ({} .. {}): {axis_line:?}",
+            h_labels[0],
+            h_labels.last().unwrap()
+        );
+
+        let tight = ds("1.0001\n1.0005\n1.0009\n");
+        let svg_out = svg(&tight, ChartKind::Line, None, 400, 200, &Palette::default());
+        assert!(
+            svg_out.contains(">1.0001<") && svg_out.contains(">1.0009<"),
+            "tight SVG axis should disambiguate ticks: {svg_out}"
+        );
+
+        let wide_ticks = ds("123456.1\n123456.2\n");
+        let narrow_svg = svg(
+            &wide_ticks,
+            ChartKind::Line,
+            None,
+            80,
+            100,
+            &Palette::default(),
+        );
+        let pts_start = narrow_svg.find("points=\"").unwrap() + "points=\"".len();
+        let pts_end = pts_start + narrow_svg[pts_start..].find('"').unwrap();
+        let xs: Vec<f64> = narrow_svg[pts_start..pts_end]
+            .split_whitespace()
+            .map(|pair| pair.split(',').next().unwrap().parse::<f64>().unwrap())
+            .collect();
+        assert_eq!(xs.len(), 2, "expected 2 plotted points: {xs:?}");
+        assert!(
+            xs[0] < xs[1] && xs[0] >= 0.0 && xs[1] <= 80.0,
+            "narrow SVG polyline must stay monotonic and inside viewBox: {xs:?}"
+        );
+    }
+
+    /// `bucket_range` partitions rows contiguously without gaps when downsampling
+    /// and stays non-empty even when slots outnumber rows.
+    #[test]
+    fn bucket_ranges_tile_rows_and_stay_non_empty() {
+        for (n, slots) in [(1081usize, 540usize), (1000, 540), (7, 3), (5, 5)] {
+            let mut next = 0;
+            for i in 0..slots {
+                let (a, b) = bucket_range(i, n, slots);
+                assert_eq!(
+                    a, next,
+                    "bucket {i} of {n}/{slots} starts where the last ended"
+                );
+                assert!(b > a, "bucket {i} of {n}/{slots} is not empty");
+                next = b;
+            }
+            assert_eq!(next, n, "{n}/{slots}: the last bucket ends at the last row");
+        }
+        for i in 0..7 {
+            let (a, b) = bucket_range(i, 3, 7);
+            assert!(b > a, "bucket {i} of 3/7 is empty");
+            assert!(a < 3, "bucket {i} of 3/7 starts past the last row");
+        }
+    }
+
+    /// SVG output escapes titles, applies palette colours, draws 1px zero bars,
+    /// drops titles on 20px sparks, shows `no data` for NaN-only series, and buckets
+    /// bar labels into ranges while deduplicating identical-label buckets.
+    #[test]
+    fn svg_renders_palette_zero_bars_sparks_and_bucketed_labels() {
         let p = Palette::default();
+        let d = ds("month,sales\nJan,10\nFeb,30\nMar,20\n");
+        let line = svg(&d, ChartKind::Line, Some("Sales & more"), 600, 300, &p);
+        assert!(line.starts_with("<svg") && line.ends_with("</svg>"));
+        assert!(line.contains("<polyline"), "{line}");
+        assert!(line.contains("Sales &amp; more"), "the title is escaped");
+        assert!(line.contains(&hex(p.series[0])) && line.contains(&hex(p.background)));
+
+        let bar = svg(&d, ChartKind::Bar, None, 600, 300, &p);
+        assert_eq!(
+            bar.matches("<rect").count(),
+            4,
+            "background plus one bar per point: {bar}"
+        );
+        assert!(
+            bar.contains(">Jan<") && bar.contains(">Mar<"),
+            "bars are labelled from the x column"
+        );
+
+        let nan_only = Dataset {
+            labels: None,
+            series: vec![Series {
+                name: "v".into(),
+                values: vec![f64::NAN],
+            }],
+        };
+        assert!(svg(&nan_only, ChartKind::Line, None, 200, 100, &p).contains("no data"));
+        assert!(
+            !nan_only.is_empty() && nan_only.len() == 1,
+            "a NaN-only series has a length but no range"
+        );
+
         let zeros = Dataset {
             labels: None,
             series: vec![Series {
@@ -1150,6 +1502,7 @@ mod tests {
             ["1.0", "1.0", "1.0"],
             "an exact zero still draws a pixel: {out}"
         );
+
         let spark = svg(&ds("1\n2\n3\n"), ChartKind::Spark, Some("t"), 600, 20, &p);
         assert!(
             spark.contains(r#"height="20""#),
@@ -1158,17 +1511,14 @@ mod tests {
         assert!(!spark.contains(">t<"), "no room for a title on one row");
         let titled = svg(&ds("1\n2\n3\n"), ChartKind::Line, Some("t"), 600, 40, &p);
         assert!(titled.contains(">t<"));
-        // 1000 labelled bars into a 600px chart: fewer rects than rows, and
-        // each label names the rows its bucket averages.
+
         let input: String = (0..1000).map(|i| format!("l{i},{i}\n")).collect();
-        let d = ds(&format!("label,v\n{input}"));
-        let out = svg(&d, ChartKind::Bar, None, 600, 300, &p);
+        let many = ds(&format!("label,v\n{input}"));
+        let out = svg(&many, ChartKind::Bar, None, 600, 300, &p);
         assert!(
             out.matches("<rect").count() < 1000,
             "bars bucket to the width"
         );
-        // 1000 rows into 540 slots: buckets alternate one and two rows, so
-        // single-row labels and range labels both appear.
         assert!(
             out.contains(">l0<"),
             "a one-row bucket keeps its label: {out}"
@@ -1177,31 +1527,24 @@ mod tests {
             out.contains("\u{2026}l"),
             "a two-row bucket is labelled by its range: {out}"
         );
-        let few = ds("k,v\na,1\nb,2\n");
-        let out = svg(&few, ChartKind::Bar, None, 600, 300, &p);
-        assert!(
-            out.contains(">a<") && out.contains(">b<"),
-            "single-row buckets keep their label"
+
+        let same_input: String = (0..1000).map(|i| format!("x,{i}\n")).collect();
+        let same = svg(
+            &ds(&format!("label,v\n{same_input}")),
+            ChartKind::Bar,
+            None,
+            600,
+            300,
+            &p,
         );
-        let wide = text(&ds("k,v\n日本語,2\nααα,1\n"), ChartKind::Bar, None, 20, 2);
-        let rows: Vec<&str> = wide.lines().collect();
-        let widths: Vec<usize> = rows
-            .iter()
-            .map(|r| r.chars().map(display_width).sum())
-            .collect();
-        assert!(
-            widths.iter().all(|w| *w == widths[0]),
-            "every row the same display width: {rows:?}"
-        );
+        assert!(same.contains(">x<"), "the shared label survives: {same}");
+        assert!(!same.contains("x\u{2026}x"), "no `x…x`: {same}");
     }
 
-    /// A height smaller than the axis padding (`--height 1` with labels, a
-    /// titled chart at 40px) must still draw inside the viewBox, for every
-    /// chart kind: each `y=`/`y1=`/`y2=` attribute and each polyline point
-    /// the SVG emits lies within `0..=h`, and a two-series line's legend
-    /// either fits or is left out.
+    /// Tiny SVG heights clamp all y coordinates inside `0..=h` across every chart kind,
+    /// and multi-series legends render either whole or not at all.
     #[test]
-    fn a_tiny_height_keeps_the_chart_inside_the_viewbox() {
+    fn svg_keeps_tiny_heights_in_viewbox_and_omits_partial_legends() {
         let p = Palette::default();
         let two = ds("label,a,b\nx,1,2\ny,3,4\nz,2,1\n");
         let kinds = [
@@ -1222,7 +1565,6 @@ mod tests {
                             .and_then(|v| v.trim_end_matches('"').parse().ok())
                     })
                     .collect();
-                // Polyline points are `x,y` pairs inside one attribute.
                 for pts in out.split("points=\"").skip(1) {
                     let pts = pts.split('"').next().unwrap_or("");
                     ys.extend(
@@ -1242,20 +1584,12 @@ mod tests {
                 }
             }
         }
-        // With room for it the legend is there.
-        let tall = svg(&two, ChartKind::Line, None, 600, 200, &p);
+        let tall_two = svg(&two, ChartKind::Line, None, 600, 200, &p);
         assert!(
-            tall.contains(">a<") && tall.contains(">b<"),
-            "legend at 200px: {tall}"
+            tall_two.contains(">a<") && tall_two.contains(">b<"),
+            "legend at 200px: {tall_two}"
         );
-    }
 
-    /// A legend is all or nothing: ten series at a height with room for
-    /// seven names shows no legend rather than a misleading prefix, and
-    /// at a height with room for all ten shows every name.
-    #[test]
-    fn a_legend_that_does_not_fit_whole_is_left_out_whole() {
-        let p = Palette::default();
         let header = (0..10)
             .map(|i| format!("s{i}"))
             .collect::<Vec<_>>()
@@ -1284,64 +1618,68 @@ mod tests {
         );
     }
 
+    /// Text fallback renders braille lines, single-row label-free sparks (#847),
+    /// zero-anchored positive/negative/zero bars, NaN `no data`, and an omission
+    /// note when multi-series bar charts draw only the first series.
     #[test]
-    fn a_bucket_of_identical_labels_wears_one_label() {
-        let p = Palette::default();
-        let input: String = (0..1000).map(|i| format!("x,{i}\n")).collect();
-        let out = svg(
-            &ds(&format!("label,v\n{input}")),
-            ChartKind::Bar,
-            None,
-            600,
-            300,
-            &p,
+    fn text_charts_draw_braille_spark_zero_bars_and_omission_note() {
+        let d = ds("month,sales\nJan,10\nFeb,30\nMar,20\n");
+        let line = text(&d, ChartKind::Line, None, 30, 4);
+        let rows: Vec<&str> = line.lines().collect();
+        assert_eq!(rows.len(), 5, "four chart rows and the labels: {rows:?}");
+        assert!(rows[0].trim_start().starts_with("30"), "{rows:?}");
+        assert!(rows[3].trim_start().starts_with("10"), "{rows:?}");
+        assert!(
+            rows[4].contains("Jan") && rows[4].contains("Mar"),
+            "{rows:?}"
         );
-        assert!(out.contains(">x<"), "the shared label survives: {out}");
-        assert!(!out.contains("x\u{2026}x"), "no `x…x`: {out}");
-    }
+        assert!(line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
 
-    /// The label range and the averaged bucket are one computation, so
-    /// every row lands in exactly one bucket - checked on a row count that
-    /// is not a multiple of the slot count, where the last bucket is the one
-    /// that goes wrong.
-    #[test]
-    fn bucket_ranges_tile_the_rows_exactly() {
-        for (n, slots) in [(1081usize, 540usize), (1000, 540), (7, 3), (5, 5)] {
-            let mut next = 0;
-            for i in 0..slots {
-                let (a, b) = bucket_range(i, n, slots);
-                assert_eq!(
-                    a, next,
-                    "bucket {i} of {n}/{slots} starts where the last ended"
-                );
-                assert!(b > a, "bucket {i} of {n}/{slots} is not empty");
-                next = b;
-            }
-            assert_eq!(next, n, "{n}/{slots}: the last bucket ends at the last row");
-        }
-    }
+        // #847: spark stays a single row of blocks with no labels row.
+        let spark = text(&d, ChartKind::Spark, None, 10, 1);
+        assert_eq!(spark, "▁█▅\n");
 
-    /// More slots than rows: the `.max(a + 1)` is what keeps every bucket
-    /// non-empty, so this is the case that pins it.
-    #[test]
-    fn a_bucket_is_never_empty_even_with_more_slots_than_rows() {
-        for i in 0..7 {
-            let (a, b) = bucket_range(i, 3, 7);
-            assert!(b > a, "bucket {i} of 3/7 is empty");
-            assert!(a < 3, "bucket {i} of 3/7 starts past the last row");
-        }
-    }
+        let bar = text(&d, ChartKind::Bar, Some("t"), 20, 3);
+        let rows: Vec<&str> = bar.lines().collect();
+        assert_eq!(rows[0], "t");
+        assert!(rows[1].contains('█') || rows[2].contains('█'), "{bar}");
+        assert!(
+            rows.last().unwrap().contains("Jan") && rows.last().unwrap().contains("Mar"),
+            "{bar}"
+        );
 
-    #[test]
-    fn text_bars_grow_from_zero_like_the_svg_does() {
-        let d = Dataset {
+        let nan_only = Dataset {
+            labels: None,
+            series: vec![Series {
+                name: "v".into(),
+                values: vec![f64::NAN],
+            }],
+        };
+        assert!(text(&nan_only, ChartKind::Line, None, 20, 3).contains("no data"));
+
+        // Multi-series bar text names what was drawn and how many series were omitted.
+        let multi = ds("cpu,mem,disk\n1,2,3\n4,5,6\n");
+        assert_eq!(multi.series.len(), 3);
+        let out = text(&multi, ChartKind::Bar, None, 40, 8);
+        assert!(
+            out.contains("cpu") && out.contains("2 more series"),
+            "the note must name what was drawn and how many were not: {out}"
+        );
+        let one = ds("cpu\n1\n4\n");
+        assert!(
+            !text(&one, ChartKind::Bar, None, 40, 8).contains("more series"),
+            "a single-series chart drops nothing"
+        );
+
+        // Bars grow from zero: negative bars hang down from the top zero row.
+        let neg = Dataset {
             labels: None,
             series: vec![Series {
                 name: "v".into(),
                 values: vec![-1.0, -5.0, -3.0],
             }],
         };
-        let rows: Vec<String> = text(&d, ChartKind::Bar, None, 30, 5)
+        let rows: Vec<String> = text(&neg, ChartKind::Bar, None, 30, 5)
             .lines()
             .map(str::to_string)
             .collect();
@@ -1350,8 +1688,6 @@ mod tests {
                 .filter(|r| r.chars().nth(col).is_some_and(|c| c != ' '))
                 .count()
         };
-        // Sample each bar's first column: the bars start where the zero
-        // row (row 0, every bar touches zero) shows its first block.
         let mut starts: Vec<usize> = Vec::new();
         let mut prev = ' ';
         for (i, c) in rows[0].chars().enumerate() {
@@ -1360,7 +1696,7 @@ mod tests {
             }
             prev = c;
         }
-        let starts: Vec<usize> = starts.into_iter().skip(1).collect(); // the "0" label
+        let starts: Vec<usize> = starts.into_iter().skip(1).collect();
         assert_eq!(starts.len(), 3, "three bars on the zero row: {rows:?}");
         let (a, b, c) = (ink(starts[0]), ink(starts[1]), ink(starts[2]));
         assert!(
@@ -1372,6 +1708,7 @@ mod tests {
             rows[0].trim_start().starts_with('0'),
             "zero is the top label: {rows:?}"
         );
+
         let mixed = Dataset {
             labels: None,
             series: vec![Series {
@@ -1380,200 +1717,10 @@ mod tests {
             }],
         };
         let t = text(&mixed, ChartKind::Bar, None, 30, 4);
-        // Bars start at columns 3, 10, 17 (a 3-wide label gutter, 6-wide
-        // bars, one-column gaps); the zero bar is the middle one.
         let zero_col_has_ink = t
             .lines()
             .any(|r| r.chars().nth(10).is_some_and(|c| "▁▂▃▄▅▆▇█".contains(c)));
         assert!(zero_col_has_ink, "an exact zero still shows a mark:\n{t}");
-    }
-
-    #[test]
-    fn plain_numbers_are_one_series() {
-        let d = ds("1\n2\n3.5\n");
-        assert_eq!(d.labels, None);
-        assert_eq!(d.series.len(), 1);
-        assert_eq!(d.series[0].values, [1.0, 2.0, 3.5]);
-        assert_eq!(d.series[0].name, "value");
-    }
-
-    #[test]
-    fn csv_with_a_header_labels_points_and_names_series() {
-        let d = ds("month,sales,returns\nJan,10,1\nFeb,\"1,200\",2\nMar,30,3\n");
-        assert_eq!(
-            d.labels.as_deref(),
-            Some(&["Jan".to_string(), "Feb".into(), "Mar".into()][..])
-        );
-        assert_eq!(d.series.len(), 2, "{d:?}");
-        assert_eq!(d.series[0].name, "sales");
-        assert_eq!(
-            d.series[0].values,
-            [10.0, 1200.0, 30.0],
-            "quoted thousands parse"
-        );
-        assert_eq!(d.series[1].values, [1.0, 2.0, 3.0]);
-    }
-
-    #[test]
-    fn tsv_whitespace_and_json_lines_all_parse() {
-        let t = ds("a\tb\n1\t2\n3\t4\n");
-        assert_eq!(t.series.len(), 2);
-        assert_eq!(t.series[1].values, [2.0, 4.0]);
-        let w = ds("1 2\n3 4\n");
-        assert_eq!(w.series[0].name, "col1");
-        assert_eq!(w.series[1].values, [2.0, 4.0]);
-        let j = ds("{\"t\":\"a\",\"v\":1}\n{\"t\":\"b\",\"v\":2,\"w\":5}\n");
-        assert_eq!(j.labels.as_deref().map(|l| l.len()), Some(2));
-        assert_eq!(
-            j.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["v", "w"]
-        );
-        assert!(
-            j.series[1].values[0].is_nan(),
-            "a key missing on an earlier row pads with NaN"
-        );
-    }
-
-    #[test]
-    fn a_column_empty_on_every_row_is_neither_a_series_nor_the_labels() {
-        // #1165: a leading delimiter on every line made the empty column the
-        // first series, so the bar chart drew nothing.
-        let d = ds(",month,revenue\n,Jan,120\n,Feb,340\n,Mar,210\n");
-        assert_eq!(
-            d.labels.as_deref(),
-            Some(&["Jan".to_string(), "Feb".into(), "Mar".into()][..])
-        );
-        assert_eq!(d.series.len(), 1, "{d:?}");
-        assert_eq!(d.series[0].name, "revenue");
-        assert_eq!(d.series[0].values, [120.0, 340.0, 210.0]);
-        // A trailing delimiter, with no label column at all.
-        let d = ds("revenue,\n120,\n340,\n");
-        assert_eq!(d.labels, None);
-        assert_eq!(d.series.len(), 1, "{d:?}");
-        assert_eq!(d.series[0].name, "revenue");
-        // Asked for by name, it is still not a numeric column.
-        let err = parse("a,b\n1,\n2,\n", None, &["b".into()]).unwrap_err();
-        assert!(err.contains("column \"b\" is not numeric"), "{err}");
-    }
-
-    #[test]
-    fn x_and_y_select_columns_by_name_or_index() {
-        let d = parse("k,a,b\nx,1,2\ny,3,4\n", Some("k"), &["b".into()]).unwrap();
-        assert_eq!(d.series.len(), 1);
-        assert_eq!(d.series[0].name, "b");
-        assert_eq!(d.series[0].values, [2.0, 4.0]);
-        let d = parse("1,2\n3,4\n", None, &["1".into()]).unwrap();
-        assert_eq!(d.series[0].values, [2.0, 4.0], "a bare index is a column");
-        let err = parse("a,b\n1,2\n", None, &["zz".into()]).unwrap_err();
-        assert!(
-            err.contains("no column \"zz\"") && err.contains("a, b"),
-            "{err}"
-        );
-        let err = parse("a,b\nx,y\n", None, &[]).unwrap_err();
-        assert!(err.contains("no numeric column"), "{err}");
-        assert!(parse("\n\n", None, &[]).unwrap_err().contains("no input"));
-    }
-
-    #[test]
-    fn chart_kinds_parse_and_a_histogram_bins_the_first_series() {
-        assert_eq!("bar".parse::<ChartKind>(), Ok(ChartKind::Bar));
-        assert_eq!("Sparkline".parse::<ChartKind>(), Ok(ChartKind::Spark));
-        assert!(
-            "pie"
-                .parse::<ChartKind>()
-                .unwrap_err()
-                .contains("expected line, bar")
-        );
-        let h = histogram(&ds("1\n1\n2\n9\n10\n"), 3);
-        assert_eq!(h.series[0].values, [3.0, 0.0, 2.0]);
-        assert_eq!(h.labels.as_deref().map(|l| l.len()), Some(3));
-        let flat = histogram(&ds("5\n5\n5\n5\n"), 4);
-        assert_eq!(flat.series[0].values, [4.0], "constant data is one bin");
-        assert_eq!(flat.labels.as_deref(), Some(&[String::from("5")][..]));
-        assert_eq!(format_num(1500.0), "1500");
-        assert_eq!(format_num(12345.0), "12.3k");
-        assert_eq!(format_num(2.5), "2.50");
-        assert_eq!(format_num(999_999.0), "1.0M");
-        assert_eq!(format_num(2.5e9), "2.5G");
-        assert!(format_num(1e20).len() <= 7, "{}", format_num(1e20));
-    }
-
-    #[test]
-    fn svg_draws_a_titled_polyline_or_labelled_bars_in_the_palette() {
-        let d = ds("month,sales\nJan,10\nFeb,30\nMar,20\n");
-        let p = Palette::default();
-        let line = svg(&d, ChartKind::Line, Some("Sales & more"), 600, 300, &p);
-        assert!(line.starts_with("<svg") && line.ends_with("</svg>"));
-        assert!(line.contains("<polyline"), "{line}");
-        assert!(line.contains("Sales &amp; more"), "the title is escaped");
-        assert!(line.contains(&hex(p.series[0])) && line.contains(&hex(p.background)));
-        let bar = svg(&d, ChartKind::Bar, None, 600, 300, &p);
-        assert_eq!(
-            bar.matches("<rect").count(),
-            4,
-            "background plus one bar per point: {bar}"
-        );
-        assert!(
-            bar.contains(">Jan<") && bar.contains(">Mar<"),
-            "bars are labelled from the x column"
-        );
-        let empty = Dataset {
-            labels: None,
-            series: vec![Series {
-                name: "v".into(),
-                values: vec![f64::NAN],
-            }],
-        };
-        assert!(svg(&empty, ChartKind::Line, None, 200, 100, &p).contains("no data"));
-        assert!(
-            !empty.is_empty() && empty.len() == 1,
-            "a NaN-only series has a length but no range"
-        );
-    }
-
-    #[test]
-    fn text_fallback_is_a_braille_line_a_block_spark_or_labelled_bars() {
-        let d = ds("month,sales\nJan,10\nFeb,30\nMar,20\n");
-        let line = text(&d, ChartKind::Line, None, 30, 4);
-        let rows: Vec<&str> = line.lines().collect();
-        assert_eq!(rows.len(), 5, "four chart rows and the labels: {rows:?}");
-        assert!(
-            rows[0].trim_start().starts_with("30"),
-            "top row carries the max: {rows:?}"
-        );
-        assert!(
-            rows[3].trim_start().starts_with("10"),
-            "bottom row carries the min: {rows:?}"
-        );
-        assert!(
-            rows[4].contains("Jan") && rows[4].contains("Mar"),
-            "the first and last labels sit under the line: {rows:?}"
-        );
-        assert!(
-            line.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
-            "braille dots were drawn: {line}"
-        );
-        let spark = text(&d, ChartKind::Spark, None, 10, 1);
-        assert_eq!(
-            spark, "▁█▅\n",
-            "one block per point, the minimum still a block"
-        );
-        let bar = text(&d, ChartKind::Bar, Some("t"), 20, 3);
-        let rows: Vec<&str> = bar.lines().collect();
-        assert_eq!(rows[0], "t");
-        assert!(rows[1].contains('█') || rows[2].contains('█'), "{bar}");
-        assert!(
-            rows.last().unwrap().contains("Jan") && rows.last().unwrap().contains("Mar"),
-            "{bar}"
-        );
-        let nan_only = Dataset {
-            labels: None,
-            series: vec![Series {
-                name: "v".into(),
-                values: vec![f64::NAN],
-            }],
-        };
-        assert!(text(&nan_only, ChartKind::Line, None, 20, 3).contains("no data"));
     }
 
     /// Which dot columns of a text line chart have any dot lit, read back
@@ -1598,24 +1745,18 @@ mod tests {
             .collect()
     }
 
-    /// #847: `seq 1 5 | croft plot --text` drew five vertical ticks about
-    /// fourteen columns apart, because each point filled only its own dot
-    /// column. The first point sits in dot column 0 and the last in the
-    /// last one, so a joined line lights every column in between.
+    /// #847: braille line segments join sparse rising, falling, and flat points across
+    /// columns, leave gaps across NaN values, and never connect distinct series.
     #[test]
-    fn a_line_with_fewer_points_than_columns_is_joined_not_ticks() {
+    fn text_line_joins_points_leaves_nan_gaps_and_isolates_series() {
         let chart = text(&ds("1\n2\n3\n4\n5\n"), ChartKind::Line, None, 60, 8);
         let lit = lit_dot_columns(&chart);
-        assert!(
-            lit.len() > 100,
-            "the chart is wide enough to show it: {chart}"
-        );
+        assert!(lit.len() > 100, "chart is wide enough to show it: {chart}");
         assert!(
             lit.iter().all(|&l| l),
-            "every dot column from the first point to the last is lit:\n{chart}"
+            "every dot column from first to last is lit:\n{chart}"
         );
 
-        // A falling line and a flat one join too.
         for input in ["5\n4\n1\n", "3\n3\n3\n"] {
             let chart = text(&ds(input), ChartKind::Line, None, 40, 6);
             assert!(
@@ -1624,7 +1765,6 @@ mod tests {
             );
         }
 
-        // A missing value is still a gap: the line does not jump across it.
         let gapped = Dataset {
             labels: None,
             series: vec![Series {
@@ -1637,102 +1777,100 @@ mod tests {
             lit_dot_columns(&chart).iter().any(|&l| !l),
             "the NaN leaves a gap:\n{chart}"
         );
+
+        let two = text(
+            &ds("low,high\n0,10\n0,10\n0,10\n"),
+            ChartKind::Line,
+            None,
+            30,
+            4,
+        );
+        let rows: Vec<&str> = two.lines().collect();
+        assert_eq!(rows.len(), 4, "{two}");
+        for middle in &rows[1..3] {
+            assert!(
+                middle
+                    .chars()
+                    .filter(|c| ('\u{2800}'..='\u{28ff}').contains(c))
+                    .all(|c| c == '\u{2800}'),
+                "no segment crosses between the series:\n{two}"
+            );
+        }
     }
 
-    /// #847: `--x` labelled the bar chart's bars but never the line chart,
-    /// so `--x date` changed nothing there. The first and last labels now
-    /// sit under the line's two ends.
+    /// #847: text labels align line ends (once for single points, omitted when unlabelled),
+    /// clip long and wide CJK glyphs by display width on line and bar charts, strip
+    /// terminal control characters, and expand tabs to spaces.
     #[test]
-    fn the_text_line_chart_is_labelled_at_both_ends() {
-        let input = "date,amount\n2026-01-01,5\n2026-01-02,9\n2026-01-03,2\n2026-01-04,7\n\
+    fn text_labels_align_ends_handle_wide_glyphs_and_sanitise_controls() {
+        let dated = "date,amount\n2026-01-01,5\n2026-01-02,9\n2026-01-03,2\n2026-01-04,7\n\
                      2026-01-05,4\n2026-01-06,8\n2026-01-07,3\n";
-        let d = parse(input, Some("date"), &["amount".to_string()]).unwrap();
+        let d = parse(dated, Some("date"), &["amount".to_string()]).unwrap();
         let chart = text(&d, ChartKind::Line, None, 60, 8);
         let rows: Vec<&str> = chart.lines().collect();
         assert_eq!(rows.len(), 9, "eight chart rows and the labels: {chart}");
         let labels = rows[8];
-        let chart_row = rows[0];
-        let plot_start = chart_row
+        let plot_start = rows[0]
             .find(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c))
             .unwrap();
-        assert_eq!(
-            labels.find("2026-01-01"),
-            Some(plot_start),
-            "the first label starts under the line's left end:\n{chart}"
-        );
-        assert!(
-            labels.ends_with("2026-01-07"),
-            "the last label ends under its right end:\n{chart}"
-        );
-        assert_eq!(
-            labels.chars().count(),
-            chart_row.chars().count(),
-            "the labels row is exactly as wide as the chart:\n{chart}"
-        );
+        assert_eq!(labels.find("2026-01-01"), Some(plot_start), "{chart}");
+        assert!(labels.ends_with("2026-01-07"), "{chart}");
+        assert_eq!(labels.chars().count(), rows[0].chars().count(), "{chart}");
 
-        // Labels too long to fit side by side are clipped, never overflow
-        // or run into each other.
         let long = "k,v\nthe-very-first-label-of-all,1\nthe-very-last-label-of-all,2\n";
         let chart = text(&ds(long), ChartKind::Line, None, 20, 3);
         let rows: Vec<&str> = chart.lines().collect();
         let labels = rows.last().unwrap();
-        assert_eq!(
-            labels.chars().count(),
-            rows[0].chars().count(),
-            "clipped to the chart's width:\n{chart}"
-        );
+        assert_eq!(labels.chars().count(), rows[0].chars().count(), "{chart}");
         let words: Vec<&str> = labels.split_whitespace().collect();
         assert_eq!(words.len(), 2, "a space parts the two labels:\n{chart}");
         assert!(
             "the-very-first-label-of-all".starts_with(words[0])
                 && "the-very-last-label-of-all".starts_with(words[1])
                 && words.iter().all(|w| w.len() >= 4),
-            "each label is a readable prefix of its own:\n{chart}"
+            "each label is a readable prefix:\n{chart}"
         );
 
-        // Unlabelled input gains no labels row.
         let bare = text(&ds("1\n2\n3\n"), ChartKind::Line, None, 20, 3);
         assert_eq!(bare.lines().count(), 3, "{bare}");
-    }
 
-    /// #847 guard: a one-point line has one label, and it is not printed
-    /// twice as both the first and the last.
-    #[test]
-    fn a_one_point_line_wears_its_label_once() {
-        let chart = text(&ds("k,v\nonly,5\n"), ChartKind::Line, None, 30, 3);
-        let labels = chart.lines().last().unwrap();
-        assert_eq!(labels.matches("only").count(), 1, "{chart}");
-        assert_eq!(labels.trim(), "only", "{chart}");
-    }
+        let single = text(&ds("k,v\nonly,5\n"), ChartKind::Line, None, 30, 3);
+        let single_labels = single.lines().last().unwrap();
+        assert_eq!(single_labels.matches("only").count(), 1, "{single}");
+        assert_eq!(single_labels.trim(), "only", "{single}");
 
-    /// #847 guard: the end labels are clipped by display width, so a wide
-    /// glyph never pushes the row past the chart, at any width down to the
-    /// narrowest chart `text` draws.
-    #[test]
-    fn line_end_labels_measure_wide_glyphs_and_never_overflow() {
-        let d = ds("k,v\n日本語の最初のラベル,1\n中,2\n最後の日本語ラベル,3\n");
+        // Wide glyphs clip by display width on both line and bar charts.
+        let width = |r: &str| r.chars().map(display_width).sum::<usize>();
+        let wide_line = ds("k,v\n日本語の最初のラベル,1\n中,2\n最後の日本語ラベル,3\n");
         for cols in 1..=30 {
-            let chart = text(&d, ChartKind::Line, None, cols, 3);
+            let chart = text(&wide_line, ChartKind::Line, None, cols, 3);
             let rows: Vec<&str> = chart.lines().collect();
-            assert_eq!(rows.len(), 4, "three chart rows and the labels:\n{chart}");
-            let width = |r: &str| r.chars().map(display_width).sum::<usize>();
+            assert_eq!(rows.len(), 4, "{chart}");
             assert!(
                 width(rows[3]) <= width(rows[0]),
-                "{cols} cols: labels row wider than the chart:\n{chart}"
+                "{cols} cols: labels row wider than chart:\n{chart}"
             );
         }
-    }
+        let wide_bar = text(&ds("k,v\n日本語,2\nααα,1\n"), ChartKind::Bar, None, 20, 2);
+        let brows: Vec<&str> = wide_bar.lines().collect();
+        let bwidths: Vec<usize> = brows.iter().copied().map(width).collect();
+        assert!(
+            bwidths.iter().all(|w| *w == bwidths[0]),
+            "every bar row shares display width: {brows:?}"
+        );
 
-    /// Review finding: a label is data from the CSV, so an ESC or BEL in it
-    /// reached the terminal as a command, under the bars and now under the
-    /// line's ends too.
-    #[test]
-    fn labels_reach_the_terminal_without_control_characters() {
-        let line = "k,v\n\u{1b}[2Jfirst,1\nlast\u{7},2\n";
-        let bars = "k,v\n\u{1b}]0;x\u{7}a,1\nb\u{1b}[31m,2\n";
+        // Control characters are stripped while printable text, Unicode, and tabs survive.
         for (input, kind, shown) in [
-            (line, ChartKind::Line, ["[2Jfirst", "last"]),
-            (bars, ChartKind::Bar, ["]0;xa", "b[31m"]),
+            (
+                "k,v\n\u{1b}[2Jfirst,1\nlast\u{7},2\n",
+                ChartKind::Line,
+                ["[2Jfirst", "last"],
+            ),
+            (
+                "k,v\n\u{1b}]0;x\u{7}a,1\nb\u{1b}[31m,2\n",
+                ChartKind::Bar,
+                ["]0;xa", "b[31m"],
+            ),
         ] {
             let chart = text(&ds(input), kind, None, 40, 4);
             assert!(
@@ -1745,63 +1883,20 @@ mod tests {
                 "{kind:?} keeps the rest of each label: {chart:?}"
             );
         }
-    }
 
-    #[test]
-    fn ordinary_labels_are_drawn_as_written_and_a_tab_as_a_space() {
-        // Short enough for a bar's six cells at this width.
-        let input = "k,v\ncafé№,1\nend\t½,2\n";
+        let unicode_tab = "k,v\ncafé№,1\nend\t½,2\n";
         for kind in [ChartKind::Line, ChartKind::Bar] {
-            let chart = text(&ds(input), kind, None, 40, 4);
+            let chart = text(&ds(unicode_tab), kind, None, 40, 4);
             let rows: Vec<&str> = chart.lines().collect();
             let labels = rows.last().unwrap();
             assert!(
                 labels.contains("café№") && labels.contains("end ½"),
-                "{kind:?}: a TAB is a space, every other character kept: {chart}"
+                "{kind:?}: TAB is a space, other chars kept: {chart}"
             );
             if kind == ChartKind::Line {
-                assert_eq!(
-                    labels.chars().count(),
-                    rows[0].chars().count(),
-                    "the labels row is as wide as the chart:\n{chart}"
-                );
+                assert_eq!(labels.chars().count(), rows[0].chars().count(), "{chart}");
             }
         }
-    }
-
-    /// #847 guard: points are joined within a series, never from one
-    /// series' last point to the next series' first. A low flat series and
-    /// a high flat one leave the rows between them empty.
-    #[test]
-    fn two_series_are_not_joined_to_each_other() {
-        let chart = text(
-            &ds("low,high\n0,10\n0,10\n0,10\n"),
-            ChartKind::Line,
-            None,
-            30,
-            4,
-        );
-        let rows: Vec<&str> = chart.lines().collect();
-        assert_eq!(rows.len(), 4, "{chart}");
-        for middle in &rows[1..3] {
-            assert!(
-                middle
-                    .chars()
-                    .filter(|c| ('\u{2800}'..='\u{28ff}').contains(c))
-                    .all(|c| c == '\u{2800}'),
-                "no segment crosses between the series:\n{chart}"
-            );
-        }
-    }
-
-    /// #847 guard: the end labels belong to the line chart only; a spark
-    /// with `--x` labels is still its single row of blocks.
-    #[test]
-    fn the_spark_gains_no_labels_row() {
-        let d = ds("month,sales\nJan,10\nFeb,30\nMar,20\n");
-        let spark = text(&d, ChartKind::Spark, None, 10, 1);
-        assert_eq!(spark.lines().count(), 1, "{spark}");
-        assert!(!spark.contains("Jan") && !spark.contains("Mar"), "{spark}");
     }
 
     /// The acceptance budget: 10k rows parse and render as text and SVG well
