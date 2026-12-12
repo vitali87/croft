@@ -1112,6 +1112,11 @@ impl App {
     /// owner answers the pilot's snapshot requests. Solo guests never host:
     /// the owner's croft does.
     pub(super) fn maybe_seat_navigator(&mut self) -> bool {
+        // Seating reads the conversation history and spawns the CLI: none of
+        // it belongs before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let due = self
             .pair
             .last_check
@@ -1126,8 +1131,14 @@ impl App {
         // observable transition. The record's BYTES are the signal (every
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
-        let raw = std::fs::read(&self.pair.record_path).ok();
-        if self.pair.last_record_raw != raw {
+        // An older croft's record moves over here, before the first read:
+        // only a missing record is worth the extra look.
+        let raw = std::fs::read(&self.pair.record_path).ok().or_else(|| {
+            crate::session::migrate_legacy_pair_record(&self.pair.record_path);
+            std::fs::read(&self.pair.record_path).ok()
+        });
+        let record_changed = self.pair.last_record_raw != raw;
+        if record_changed {
             if self.pair.last_record_raw.is_some() {
                 self.pair.navigator_down = false;
             }
@@ -1136,6 +1147,12 @@ impl App {
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        // The wire, reply cap, reasoning and timeout are read per request, so
+        // a rewritten record reaches a seat that is already running: following
+        // the "raise it with `croft pair --max-tokens`" advice needs no reseat.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(r.tuning.api.as_deref(), r.tuning.max_tokens);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`
@@ -1251,8 +1268,10 @@ impl App {
             provider: crate::pair::Provider::from_record(
                 record.provider.as_deref(),
                 record.base_url.as_deref(),
-            ),
+            )
+            .with_context(record.context),
         };
+        crate::pair::local::configure(record.tuning.api.as_deref(), record.tuning.max_tokens);
         #[cfg(test)]
         let spawned = match &self.pair.spawn_override {
             Some(spawn) => spawn(&cfg),
@@ -1602,6 +1621,13 @@ impl App {
             // CLI - with a model name claude does not even have.
             provider: current.as_ref().and_then(|r| r.provider.clone()),
             base_url: current.as_ref().and_then(|r| r.base_url.clone()),
+            // The declared window survives too: without it a toggled seat
+            // stops trimming and refusing oversized turns.
+            context: current.as_ref().and_then(|r| r.context),
+            tuning: current
+                .as_ref()
+                .map(|r| r.tuning.clone())
+                .unwrap_or_default(),
         };
         if let Some(dir) = self.pair.record_path.parent() {
             let _ = std::fs::create_dir_all(dir);

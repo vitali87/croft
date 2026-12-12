@@ -204,6 +204,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -267,6 +269,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -316,6 +320,8 @@ fn navigator_local_provider_mapping_and_toggle_preservation() {
             task: None,
             provider: Some(String::from("ollama")),
             base_url: Some(String::from("http://localhost:11500")),
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -325,7 +331,8 @@ fn navigator_local_provider_mapping_and_toggle_preservation() {
         *seen.borrow(),
         Some((
             crate::pair::Provider::Local {
-                base_url: "http://localhost:11500".into()
+                base_url: "http://localhost:11500".into(),
+                context: None,
             },
             Some(String::from("qwen3-coder:30b")),
         )),
@@ -396,6 +403,8 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
                 task: None,
                 provider: None,
                 base_url: None,
+                context: None,
+                tuning: Default::default(),
             },
         )
         .unwrap();
@@ -507,6 +516,8 @@ fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refus
         task: None,
         provider: None,
         base_url: None,
+        context: None,
+        tuning: Default::default(),
     };
     for root in [first.path(), second.path()] {
         crate::session::write_pair_record(&crate::session::pair_record_path(root), &record)

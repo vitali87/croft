@@ -279,6 +279,21 @@ pub enum CliCommand {
         /// to http://localhost:11434.
         #[arg(long)]
         base_url: Option<String>,
+        /// The local model's context window in tokens (what the server was
+        /// started with, e.g. 131072). croft trims the oldest part of the
+        /// conversation to stay inside it and refuses a turn that cannot fit.
+        #[arg(long, value_name = "TOKENS")]
+        context: Option<usize>,
+        /// Pin the local endpoint's wire: "openai" (`/chat/completions`) or
+        /// "anthropic" (`/messages`). Without it croft tries `/messages` and
+        /// switches on a route-level 404. Recorded with the workspace.
+        #[arg(long, value_parser = ["openai", "anthropic"])]
+        api: Option<String>,
+        /// The reply cap in tokens for the local endpoint (default 8192).
+        /// Reasoning models spend it on hidden thinking; raise it when a turn
+        /// ends "reply truncated". Recorded with the workspace.
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<u64>,
         /// Deactivate the navigator for the workspace instead.
         #[arg(long, default_value_t = false)]
         off: bool,

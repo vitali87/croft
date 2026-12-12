@@ -128,7 +128,42 @@ pub(crate) fn meta_path(socket: &Path) -> PathBuf {
 /// at startup) and seats the pilot in-process. Same keying as the other
 /// workspace sidecars.
 pub(crate) fn pair_record_path(workspace: &Path) -> PathBuf {
-    sessions_dir().join(format!("{}.pair.json", socket_name(workspace)))
+    // Pure path arithmetic: this runs while the app is built, before the
+    // first frame. An older croft's record moves over on first read instead
+    // (see [`read_pair_record`]).
+    pair_record_dir().join(format!("{}.pair.json", socket_name(workspace)))
+}
+
+/// A record an older croft left in the cache's sessions folder moves over
+/// once; the cache is what a cleaner deletes, the record is the user's own
+/// choice of backend.
+pub(crate) fn migrate_legacy_pair_record(path: &Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let legacy = sessions_dir().join(name);
+    if legacy == path || path.exists() || !legacy.is_file() {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::rename(&legacy, path).is_err() && std::fs::copy(&legacy, path).is_ok() {
+        let _ = std::fs::remove_file(&legacy);
+    }
+}
+
+/// Where the pair records live: `~/.local/state/croft/pair`, or the cache's
+/// sessions folder under test (which redirects the cache, not the state dir).
+fn pair_record_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        sessions_dir()
+    }
+    #[cfg(not(test))]
+    {
+        crate::paths::state_dir().join("pair")
+    }
 }
 
 /// Advisory lock guarding self-appointed navigator ownership for a workspace:
@@ -226,6 +261,27 @@ pub(crate) struct PairRecord {
     /// for keyed gateways stays in the environment (ANTHROPIC_AUTH_TOKEN).
     #[serde(default)]
     pub(crate) base_url: Option<String>,
+    /// The local model's context window in tokens (what the server was
+    /// started with, e.g. 131072). The navigator trims its history to stay
+    /// inside it and refuses a single turn that cannot fit.
+    #[serde(default)]
+    pub(crate) context: Option<usize>,
+    /// Wire and reply-cap settings for a local endpoint (never a token).
+    #[serde(default, flatten)]
+    pub(crate) tuning: PairTuning,
+}
+
+/// What `CROFT_PAIR_API` and `CROFT_PAIR_MAX_TOKENS` used to carry, kept with
+/// the workspace's record instead of the shell. The environment still wins
+/// when set, for a one-off override.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PairTuning {
+    /// "openai" or "anthropic" pins the wire; absent = probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) api: Option<String>,
+    /// Reply cap in tokens (`max_tokens`), for reasoning models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_tokens: Option<u64>,
 }
 
 pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
@@ -253,7 +309,14 @@ pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> 
 }
 
 pub(crate) fn read_pair_record(path: &Path) -> Option<PairRecord> {
-    let json = std::fs::read_to_string(path).ok()?;
+    let json = match std::fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            migrate_legacy_pair_record(path);
+            std::fs::read_to_string(path).ok()?
+        }
+        Err(_) => return None,
+    };
     serde_json::from_str(&json).ok()
 }
 
@@ -410,11 +473,85 @@ pub fn bind_socket_0600(socket: &Path) -> std::io::Result<std::os::unix::net::Un
 mod tests {
     use super::*;
 
-    /// Workspace socket paths key stably per workspace, stay distinct across
-    /// socket roles and workspaces, and the `ls` allowlist accepts only session
-    /// sockets.
+    /// An enabled→enabled rewrite must NEVER serialize byte-identically:
+    /// the App re-arms a downed navigator on record-content change, and the
+    /// clock alone cannot carry that guarantee (SystemTime can repeat for
+    /// rapid writes under coarse clock granularity). A per-write nonce
+    /// (pid + process-local counter) differs even when the clock stands
+    /// still.
+    /// The wire and reply cap persist beside the endpoint, flat in the JSON,
+    /// and a record written before they existed still reads.
     #[test]
-    fn socket_paths_and_session_allowlist() {
+    fn pair_record_keeps_the_wire_and_reply_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.pair.json");
+        let record = PairRecord {
+            model: Some("m".into()),
+            name: "local".into(),
+            enabled: true,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("https://h/v1".into()),
+            context: Some(131072),
+            tuning: PairTuning {
+                api: Some("openai".into()),
+                max_tokens: Some(16000),
+            },
+        };
+        write_pair_record(&path, &record).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["api"], "openai");
+        assert_eq!(v["max_tokens"], 16000);
+        assert_eq!(read_pair_record(&path), Some(record));
+        std::fs::write(
+            &path,
+            r#"{"model":null,"name":"nav","enabled":true,"provider":"local"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_pair_record(&path).unwrap().tuning,
+            PairTuning::default()
+        );
+    }
+
+    #[test]
+    fn every_pair_record_write_serializes_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pair.json");
+        let record = PairRecord {
+            model: None,
+            name: String::from("nav"),
+            enabled: true,
+            task: None,
+            provider: None,
+            base_url: None,
+            context: None,
+            tuning: Default::default(),
+        };
+        write_pair_record(&path, &record).unwrap();
+        let a = std::fs::read(&path).unwrap();
+        write_pair_record(&path, &record).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_ne!(a, b, "identical records must still write distinct bytes");
+        let va: serde_json::Value = serde_json::from_slice(&a).unwrap();
+        let vb: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(
+            va["write_nonce"].is_u64(),
+            "the nonce is part of the record"
+        );
+        assert_ne!(
+            va["write_nonce"], vb["write_nonce"],
+            "the nonce differs even when the clock stands still"
+        );
+        // The stamp fields stay invisible to the typed read path.
+        assert_eq!(read_pair_record(&path).as_ref(), Some(&record));
+    }
+
+    /// The `ls` filter accepts exactly what the session binders produce and
+    /// none of the other per-workspace sockets.
+    #[test]
+    fn only_the_session_socket_names_count_as_sessions() {
         let ws = Path::new("/work/repo");
         let sock = socket_path(ws);
         assert_eq!(sock, socket_path(ws));
@@ -619,6 +756,8 @@ mod tests {
             task: Some("look around".into()),
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         };
         write_pair_record(&path, &claude).unwrap();
         let a = std::fs::read(&path).unwrap();
@@ -641,6 +780,8 @@ mod tests {
             task: None,
             provider: Some("ollama".into()),
             base_url: Some("http://localhost:11434".into()),
+            context: None,
+            tuning: Default::default(),
         };
         write_pair_record(&path, &local).unwrap();
         assert_eq!(read_pair_record(&path), Some(local));
