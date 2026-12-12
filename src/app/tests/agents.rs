@@ -204,6 +204,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -267,6 +269,8 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             task: None,
             provider: None,
             base_url: None,
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -316,6 +320,8 @@ fn navigator_local_provider_mapping_and_toggle_preservation() {
             task: None,
             provider: Some(String::from("ollama")),
             base_url: Some(String::from("http://localhost:11500")),
+            context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -325,7 +331,8 @@ fn navigator_local_provider_mapping_and_toggle_preservation() {
         *seen.borrow(),
         Some((
             crate::pair::Provider::Local {
-                base_url: "http://localhost:11500".into()
+                base_url: "http://localhost:11500".into(),
+                context: None,
             },
             Some(String::from("qwen3-coder:30b")),
         )),
@@ -396,6 +403,8 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
                 task: None,
                 provider: None,
                 base_url: None,
+                context: None,
+                tuning: Default::default(),
             },
         )
         .unwrap();
@@ -507,6 +516,8 @@ fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refus
         task: None,
         provider: None,
         base_url: None,
+        context: None,
+        tuning: Default::default(),
     };
     for root in [first.path(), second.path()] {
         crate::session::write_pair_record(&crate::session::pair_record_path(root), &record)
@@ -610,6 +621,8 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
 
     let crate::app::agents_collab::PairState {
         host,
+        seated_for: _,
+        models_rx,
         record_path,
         socket,
         host_lock_path,
@@ -629,6 +642,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         spawn_override,
     } = &app.pair;
     assert!(host.is_none());
+    assert!(models_rx.is_none());
     assert_eq!(*record_path, crate::session::pair_record_path(b.path()));
     assert_eq!(*socket, crate::session::collab_socket_path(b.path()));
     assert_eq!(
@@ -3369,4 +3383,209 @@ fn edit_then_approve_and_dirty_tab_three_way_merge() {
         assert!(staged.is_empty(), "nothing staged");
         assert_eq!(read_edited(hook3)["content"], "one\ntheirs\nthree\n");
     });
+}
+
+/// "Navigator: Choose Model": the picker lists the endpoint's usable chat
+/// models with the seat's current one marked, and a pick is recorded.
+#[test]
+fn choosing_a_navigator_model_records_it_in_the_pair_record() {
+    use crate::pair::models::{ModelInfo, Wire};
+    let tmp = tempfile::tempdir().unwrap();
+    let _file = crate::pair::providers::FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    // No local seat configured: say so instead of fetching.
+    app.choose_navigator_model();
+    assert!(app.status.contains("local endpoint"), "{}", app.status);
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: Some("old".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://localhost:1".into()),
+            context: None,
+            tuning: Default::default(),
+        },
+    )
+    .unwrap();
+    let m = |id: &str, chat: bool, wire: Option<Wire>| ModelInfo {
+        id: id.into(),
+        chat,
+        wire,
+        wire_base: None,
+        context: Some(1_000_000),
+        output: None,
+        training: false,
+        free: false,
+    };
+    app.open_navigator_model_picker(&[crate::app::agents_collab::ServerModels {
+        name: String::new(),
+        base: "http://localhost:1".into(),
+        models: Ok(vec![
+            m("old", true, None),
+            m("new", true, Some(Wire::OpenAi)),
+            m("embed", false, None),
+            m("resp", true, Some(Wire::Unsupported("responses".into()))),
+        ]),
+    }]);
+    let picker = app.list_picker.as_ref().expect("picker opens");
+    assert_eq!(
+        picker.rows.len(),
+        2,
+        "embeddings and unsupported wires are left out"
+    );
+    assert!(
+        picker.rows[0].label.starts_with("● old"),
+        "{}",
+        picker.rows[0].label
+    );
+    assert!(
+        picker.rows[1].label.starts_with("  new"),
+        "{}",
+        picker.rows[1].label
+    );
+    // Columns line up: the context column ends at the same offset in both rows.
+    let end = |l: &str| l[..l.find("1M").unwrap()].chars().count() + 2;
+    assert_eq!(end(&picker.rows[0].label), end(&picker.rows[1].label));
+    app.set_navigator_model(&picker.rows[1].id.clone());
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("new"));
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("http://localhost:1"),
+        "the rest is kept"
+    );
+    assert!(app.status.contains("new"), "{}", app.status);
+}
+
+/// With a providers.toml the picker lists every server's models under its
+/// name, and choosing one switches the seat to that server's address and limits.
+#[test]
+fn choosing_a_model_on_another_server_moves_the_seat_there() {
+    use crate::pair::models::ModelInfo;
+    let _file = crate::pair::providers::FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    std::fs::write(
+        crate::pair::providers::path(),
+        "[fastflow]\nbase_url = \"http://127.0.0.1:52625/v1\"\ntimeout = 3600\n\n\
+         [opencode]\nbase_url = \"https://opencode.ai/inference/go/v1\"\nmax_tokens = 16384\n",
+    )
+    .unwrap();
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: Some("qwen".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://127.0.0.1:52625/v1".into()),
+            context: None,
+            tuning: crate::session::PairTuning {
+                timeout: Some(3600),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    let m = |id: &str| ModelInfo {
+        id: id.into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: None,
+        training: false,
+        free: false,
+    };
+    let server = |name: &str, base: &str, id: &str| crate::app::agents_collab::ServerModels {
+        name: name.into(),
+        base: base.into(),
+        models: Ok(vec![m(id)]),
+    };
+    app.open_navigator_model_picker(&[
+        server("fastflow", "http://127.0.0.1:52625/v1", "qwen"),
+        server(
+            "opencode",
+            "https://opencode.ai/inference/go/v1",
+            "glm-5.3-flash",
+        ),
+    ]);
+    let picker = app.list_picker.as_ref().expect("picker opens");
+    assert_eq!(picker.rows.len(), 2);
+    assert!(
+        picker.rows[0].label.starts_with("● fastflow"),
+        "{}",
+        picker.rows[0].label
+    );
+    assert!(
+        picker.rows[1].label.starts_with("  opencode"),
+        "{}",
+        picker.rows[1].label
+    );
+    let id = picker.rows[1].id.clone();
+    app.set_navigator_model(&id);
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("glm-5.3-flash"));
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("https://opencode.ai/inference/go/v1")
+    );
+    assert_eq!(record.tuning.max_tokens, Some(16384));
+    assert_eq!(
+        record.tuning.timeout, None,
+        "the other server's limits are dropped"
+    );
+    let _ = std::fs::remove_file(crate::pair::providers::path());
+}
+
+/// A record written by `croft pair` for a local server (provider "ollama", no
+/// wire pin) keeps its local backend for inline suggestions: its code does not
+/// go to the cloud because of a pin the user never made. A record that says
+/// the server speaks the OpenAI wire is left out, as the inline worker has no
+/// route for it.
+#[test]
+fn inline_suggestions_keep_an_unpinned_local_record_and_skip_an_openai_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.rs", "let x = \n");
+    let record = |api: Option<&str>| crate::session::PairRecord {
+        model: Some("qwen3-coder:30b".into()),
+        name: "navigator".into(),
+        enabled: true,
+        task: None,
+        provider: Some("ollama".into()),
+        base_url: Some("http://localhost:11434".into()),
+        context: None,
+        tuning: crate::session::PairTuning {
+            api: api.map(String::from),
+            ..Default::default()
+        },
+    };
+    let path = crate::session::pair_record_path(&app.tree.root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    crate::session::write_pair_record(&path, &record(None)).unwrap();
+    app.toggle_inline_suggestions();
+    assert!(matches!(
+        app.inline_config.as_ref().map(|c| &c.backend),
+        Some(crate::inline_complete::Backend::Local { .. })
+    ));
+    // Start over, then pin the record to the OpenAI wire.
+    app.inline_config = None;
+    app.inline_enabled = false;
+    crate::session::write_pair_record(&path, &record(Some("openai"))).unwrap();
+    app.toggle_inline_suggestions();
+    assert!(!matches!(
+        app.inline_config.as_ref().map(|c| &c.backend),
+        Some(crate::inline_complete::Backend::Local { .. })
+    ));
+    let _ = std::fs::remove_file(&path);
 }

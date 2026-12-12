@@ -23,6 +23,14 @@ croft ls                         # list running persistent sessions
 * Sessions started by an older croft under dtach keep reattaching through dtach
   until they end.
 
+### Navigator memory
+
+`croft pair` keeps the navigator's conversation between runs, per workspace and seat name. A
+`local` model gets its last three exchanges back (stored under croft's state directory, in
+`pair/`); older ones are dropped because each carried a now-stale copy of the buffer. The `claude`
+provider resumes its own session, so the CLI's usual context management applies. Set
+`CROFT_PAIR_HISTORY=fresh` to discard it and start over, or `CROFT_PAIR_HISTORY=off` to disable it.
+
 ## Shared sessions
 
 Several people (or several of your own windows) can `croft attach` the same
@@ -257,6 +265,63 @@ needs nothing extra: when `/v1/messages` answers a plain 404 ("Not Found", no mo
 body), croft retries the turn on `/v1/chat/completions` and remembers that for the session.
 `CROFT_PAIR_API=openai` (or `anthropic`) pins the wire and skips the probe. Reasoning models'
 `reasoning_content` is ignored; only the answer is fenced.
+
+**OpenCode gateway.** `https://opencode.ai/inference/go` (with or without `/v1`; a base that already has a version, like Gemini's `.../v1beta/openai`, is used as given) needs
+`ANTHROPIC_AUTH_TOKEN` (the only thing that stays in the environment) and `--api openai`. The gateway also demands an `x-opencode-session` header
+(without it: `MissingSessionID`); croft sends one opaque id per run to `opencode.ai` hosts only.
+Reasoning models spend the reply budget on hidden thinking; when a turn ends with "reply truncated", raise the
+cap with `--max-tokens` (default 8192, range 256-200000). `--api` and `--max-tokens` are saved in the workspace's
+`pair.json` (`~/.local/state/croft/pair/`); `CROFT_PAIR_API` / `CROFT_PAIR_MAX_TOKENS` override them for one run.
+
+**Model list.** The endpoint's own `GET /v1/models` is used two ways. The palette command **Navigator: Choose Model**
+lists the chat models it offers (context and output limits, `free`, and a warning when the provider trains on your
+requests) and reseats the navigator on the one you pick. And each turn reads the chosen model's entry: when the list
+names the model's wire and base URL (OpenCode does) croft uses them, and without an explicit `--max-tokens` it asks for
+the model's own output room (up to 65536) so reasoning does not eat the reply. A model on a wire croft does not speak
+(`responses`, `interactions`) is refused with a clear message. A plain OpenAI-style list (ids only) changes nothing.
+`CROFT_PAIR_MODELS=off` skips the lookup.
+
+**Servers list.** Write the servers once in `providers.toml` in croft's config directory (`~/.config/croft/` unless
+`XDG_CONFIG_HOME` says otherwise):
+
+```toml
+[fastflow]
+base_url = "http://127.0.0.1:52625/v1"
+timeout = 3600
+
+[opencode]
+base_url = "https://opencode.ai/inference/go/v1"
+key_env = "OPENCODE_API_KEY"   # the NAME of the variable that holds the key, never the key
+max_tokens = 16384
+```
+
+Each entry may also set `api` (`openai` or `anthropic`), `reasoning`, `timeout` and `context`. `croft pair --endpoint
+opencode --model glm-5.3-flash` seats the navigator on that server with its settings; flags given alongside win.
+**Navigator: Choose Model** then lists every server's models in one picker, each row led by its server's name, and
+choosing one moves the seat to that server's address and limits. A server's `key_env` key goes only to that server (by
+scheme, host and port); a server without one falls back to `ANTHROPIC_AUTH_TOKEN`. Without the file nothing changes.
+
+**Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
+list lookup uses 5 s to connect and 10 s overall). `croft pair --timeout <seconds>` (or `CROFT_PAIR_TIMEOUT`, recorded
+with the workspace) changes the ceiling: raise it for a slow local model, lower it for a cloud endpoint so a dead
+connection is given up on sooner. There is no separate idle or first-token timeout yet.
+
+**Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
+wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
+
+**Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
+the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
+and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the
+`<<<NOTE>>>` / `<<<EDIT>>>` protocol.
+
+**Context window.** A local model has a fixed window (whatever the server was started with) and
+croft cannot read it from every server, so declare it: `croft pair --provider local --model <m>
+--context 131072` (kept in the pair record; later `croft pair` runs inherit it). croft then keeps
+the conversation inside it: it estimates tokens pessimistically (about 3 bytes per token), drops the
+oldest exchanges first (whole, newest turn kept), reports the trim and a "context is N% full" warning
+at 80% in the OUTPUT panel, and refuses a single turn that cannot fit even alone, telling you to ask
+about a smaller selection or raise the
+limit. Room for the answer (up to 8192 tokens, a quarter of a small window) is always kept free.
 
 * Local turns go straight to `/v1/messages` with a minimal payload. The claude
   CLI's ~213 KB tool-schema prefill is exactly what local servers choke on.
