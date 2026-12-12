@@ -2304,3 +2304,46 @@ fn overwrite_mode_handles_line_end_and_grapheme_clusters() {
         .unwrap();
     assert_eq!(zwj.editor.lines[0], "\u{1F469}\u{200D}\u{1F4BB}a");
 }
+
+/// Clicking another comment box's reply field keeps the first box's unsent
+/// draft: focusing the first box again brings it back.
+#[test]
+fn clicking_another_comment_box_keeps_the_first_boxs_draft() {
+    use crate::widgets::editor::{CommentBox, CommentFocus, CommentHit};
+    let (mut app, _tmp, _col, _row) = app_with_open_file_and_editor_cell();
+    app.editor.comment_boxes = ["one", "two"]
+        .iter()
+        .enumerate()
+        .map(|(i, b)| CommentBox {
+            id: i as u64 + 1,
+            line: 0,
+            author: "navigator".into(),
+            body: (*b).into(),
+        })
+        .collect();
+    let area = ratatui::layout::Rect {
+        x: 30,
+        y: 2,
+        width: 70,
+        height: 20,
+    };
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(&mut app.editor, area, &mut buf);
+    let text_x = app.editor.last_inner.x + app.editor.last_gutter_width + 1;
+    let hits: Vec<_> = (area.y..area.y + area.height)
+        .map(|r| (r, app.editor.comment_box_hit(text_x + 6, r)))
+        .collect();
+    let second_reply = hits
+        .iter()
+        .find(|(_, h)| matches!(h, Some((2, CommentHit::Reply))))
+        .map(|(r, _)| *r)
+        .unwrap_or_else(|| panic!("the second box's footer: {hits:?} text_x={text_x}"));
+    app.editor.comment_focus = Some(CommentFocus {
+        id: 1,
+        reply: "unsent".into(),
+        cursor: 6,
+    });
+    left_click(&mut app, text_x + 6, second_reply);
+    assert_eq!(app.editor.comment_focus.as_ref().map(|f| f.id), Some(2));
+    assert_eq!(app.editor.focus_for_comment(1).reply, "unsent");
+}

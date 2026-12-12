@@ -2241,7 +2241,11 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
         expected
     );
 
-    host.append_to_note(id_a, "you: tell me more");
+    assert!(host.append_to_note(id_a, "you: tell me more"));
+    assert!(
+        !host.append_to_note(9999, "to a box that is gone"),
+        "a missing note reports the failed write"
+    );
     let expected = vec![
         first.clone(),
         (id_a, 0, "turn summary\nyou: tell me more".to_string()),

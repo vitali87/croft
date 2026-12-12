@@ -381,15 +381,18 @@ impl PairHost {
     }
 
     /// Append one line to a note's body (the driver replied in its box).
-    pub fn append_to_note(&self, id: u64, line: &str) {
-        // Bounded lock (see lock_briefly): losing the echo line in the box
-        // when the mutex stays held is cosmetic; the reply itself already
-        // went.
+    ///
+    /// Bounded lock (see lock_briefly). Returns whether the line landed: a
+    /// caller holding text that exists nowhere else (the navigator's answer)
+    /// must show it elsewhere when this is false; for the driver's own echo,
+    /// losing it is cosmetic, the reply itself already went.
+    pub fn append_to_note(&self, id: u64, line: &str) -> bool {
         if let Some(p) = &self.pilot
             && let Some(mut st) = lock_briefly(&p.state)
         {
-            st.append_to_note(id, line);
+            return st.append_to_note(id, line);
         }
+        false
     }
 
     /// Reply turn: the driver answered a note inside its comment box. The

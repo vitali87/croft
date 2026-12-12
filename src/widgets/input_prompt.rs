@@ -455,6 +455,24 @@ impl InputPrompt {
         self.cursor += 1;
     }
 
+    /// Insert `text` at the caret in one step (a paste): any selection goes,
+    /// the whole string lands at one byte offset and the caret advances by its
+    /// character count. Typing it char by char rescanned the value each time,
+    /// quadratic for a large paste.
+    pub fn push_str(&mut self, text: &str) {
+        if self.confirm {
+            return;
+        }
+        let text: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        if text.is_empty() {
+            return;
+        }
+        self.take_selection();
+        let at = self.byte_offset(self.cursor);
+        self.value.insert_str(at, &text);
+        self.cursor += text.chars().count();
+    }
+
     pub fn pop_char(&mut self) {
         if self.take_selection() || self.cursor == 0 {
             return;
@@ -605,6 +623,7 @@ pub fn render_input_prompt(
                 .fg(theme.ui(Color::Rgb(0x6c, 0x7d, 0x9c)))
                 .add_modifier(Modifier::ITALIC),
         );
+        prompt.last_caret = Some((inner.x, value_y));
     } else {
         let shown = if prompt.masked {
             "•".repeat(prompt.value.chars().count())
@@ -619,20 +638,21 @@ pub fn render_input_prompt(
         let before: String = shown.chars().skip(skip).take(cursor - skip).collect();
         let at: String = shown.chars().skip(cursor).take(1).collect();
         let after: String = shown.chars().skip(cursor + 1).collect();
-        let caret = if at.is_empty() { " ".to_string() } else { at };
         let mut value_style = Style::default().fg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)));
         if prompt.selected {
             value_style = value_style.bg(theme.ui(Color::Rgb(0x26, 0x4f, 0x78)));
         }
-        let caret_style = Style::default()
-            .fg(theme.ui(Color::Rgb(0x16, 0x18, 0x1f)))
-            .bg(theme.ui(Color::Rgb(0xec, 0xef, 0xf4)))
-            .add_modifier(Modifier::SLOW_BLINK);
+        // The terminal's own caret marks the position (`last_caret`): a
+        // painted block on top of it, and the editor's caret still blinking
+        // behind the box, were three carets for one field.
+        let lead_cells = u16::from(lead);
+        let caret_x = inner.x + lead_cells + u16::try_from(before.width()).unwrap_or(u16::MAX);
+        prompt.last_caret = Some((caret_x.min(inner.right().saturating_sub(1)), value_y));
         let dim = Style::default().fg(theme.ui(Color::Rgb(0x6c, 0x7d, 0x9c)));
         let line = Line::from(vec![
             Span::styled(if lead { "\u{2026}" } else { "" }, dim),
             Span::styled(before, value_style),
-            Span::styled(caret, caret_style),
+            Span::styled(at, value_style),
             Span::styled(after, value_style),
         ]);
         Widget::render(
@@ -782,6 +802,23 @@ mod tests {
 
     fn prefilled(value: &str) -> InputPrompt {
         InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value(value)
+    }
+
+    /// A paste lands in one step, at the caret, replacing a selection, and
+    /// leaves the caret after it in characters (not bytes).
+    #[test]
+    fn push_str_inserts_at_the_caret_in_one_step() {
+        let mut p = prefilled("ab");
+        p.cursor = 1;
+        p.selected = false;
+        p.push_str("中é\nx");
+        assert_eq!(p.value, "a中éxb");
+        assert_eq!(p.cursor, 4);
+        // A selected value is replaced.
+        let mut q = prefilled("old");
+        q.select_all();
+        q.push_str("new");
+        assert_eq!((q.value.as_str(), q.cursor), ("new", 3));
     }
 
     fn value_row(p: &mut InputPrompt, width: u16) -> String {
@@ -956,10 +993,9 @@ mod tests {
             "field is {}",
             right - left
         );
-        let caret = (left..right)
-            .find(|&x| buf[(x, r.y + 1)].modifier.contains(Modifier::SLOW_BLINK))
-            .expect("caret drawn inside the field");
-        assert!(caret < right);
+        let (caret, cy) = p.last_caret.expect("terminal caret inside the field");
+        assert_eq!(cy, r.y + 1);
+        assert!((left..right).contains(&caret));
         assert_eq!(buf[(left, r.y + 1)].symbol(), "\u{2026}");
         wide.move_cursor_home();
         assert!(value_row(&mut wide, 50).starts_with('\u{4e2d}'));

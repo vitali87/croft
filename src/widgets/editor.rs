@@ -503,6 +503,10 @@ pub struct Editor {
     /// through a paragraph that wraps to more rows than the pane is tall.
     /// Always 0 outside wrap mode.
     scroll_sub: usize,
+    /// The `edit_seq` the last frame saw: an edit since then brings the
+    /// caret's own row into view even when a tall comment box fills the
+    /// viewport (wheeling there deliberately hides the caret).
+    seen_edit_seq: u64,
     /// Cached total visual-row counts for soft-wrap, one `(width, total)` entry
     /// per width probed this frame (the renderer tests both the wide and the
     /// vbar-narrowed width, so a single slot would thrash). Cleared when the
@@ -660,6 +664,17 @@ pub struct Editor {
     /// The reply draft riding the focused box's footer field. While set,
     /// the App routes typing here instead of the buffer.
     pub comment_focus: Option<CommentFocus>,
+    /// Unsent reply drafts of boxes whose field lost focus (arrow keys, a
+    /// click elsewhere, Esc), by box id: leaving the field must not destroy
+    /// what was typed. Restored when the box is focused again, shown dimmed
+    /// in its footer meanwhile, dropped on send or when the box goes.
+    pub reply_drafts: std::collections::HashMap<u64, String>,
+    /// The box whose reply the navigator is answering right now; its footer
+    /// says so (instead of the "Reply" hint) until the answer lands.
+    pub comment_waiting: Option<u64>,
+    /// Screen cell of the focused reply field's caret, recorded by the last
+    /// paint so the terminal's own caret can sit in the field.
+    pub comment_caret: std::cell::Cell<Option<(u16, u16)>>,
     /// Enclosing scope header lines to pin at the top of the viewport (VS Code
     /// "Sticky Scroll"), outermost first, set by `App` from the outline scope
     /// chain of the top visible line. Empty disables the feature (e.g. wrap
@@ -1217,6 +1232,7 @@ impl Editor {
             provenance_overlay: false,
             scroll: 0,
             scroll_sub: 0,
+            seen_edit_seq: 0,
             wrap_total_cache: Vec::new(),
             scroll_col: 0,
             caret_scroll_allowed: false,
@@ -1256,6 +1272,9 @@ impl Editor {
             stream_stop_line: None,
             comment_boxes: Vec::new(),
             comment_focus: None,
+            comment_waiting: None,
+            comment_caret: std::cell::Cell::new(None),
+            reply_drafts: std::collections::HashMap::new(),
             sticky_lines: Vec::new(),
             sticky_click_rows: Vec::new(),
             box_anchor: None,
