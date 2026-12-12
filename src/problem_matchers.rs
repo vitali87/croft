@@ -905,8 +905,30 @@ impl WatchEngine {
 mod tests {
     use super::*;
 
+    /// gcc diagnostics, then eslint's default "stylish" report (#1240).
+    const GCC_THEN_ESLINT: &str = "bad.c:2:11: error: initialization of 'int' from 'char *'\nbad.c:3:10: error: 'y' undeclared\n\nweb/app.js\n  1:5  error  a is assigned a value but never used  no-unused-vars\n  2:5  error  b is assigned a value but never used  no-unused-vars\n\n\u{2716} 2 problems (2 errors, 0 warnings)\n";
+
+    /// A task matcher in the shape of the #1541 tests: `t`'s errors,
+    /// between `BUILD START` and `BUILD END`.
+    fn start_end_task(active_on_start: bool) -> Arc<CompiledMatcher> {
+        let json = serde_json::json!({
+            "owner": "t",
+            "pattern": { "regexp": "^(\\S+):(\\d+):(\\d+): (.+)$", "message": 4 },
+            "background": {
+                "activeOnStart": active_on_start,
+                "beginsPattern": "^BUILD START$",
+                "endsPattern": "^BUILD END$"
+            }
+        });
+        Arc::new(from_tasks_json(&json).unwrap())
+    }
+
+    /// #252: `matchers.json` loads named-group single-line and multi-line looping
+    /// matchers, gates commands by glob, warns on bad rows, and deduplicates
+    /// overlapping built-in diagnostics while keeping unrelated built-ins.
     #[test]
-    fn a_single_line_named_group_matcher_extracts_the_fields() {
+    fn matchers_json_loading_scanning_and_dedup() {
+        // Single-line named-group matcher with severity_map and applies_to glob.
         let set = MatcherSet::from_json(
             r##"[
   { "name": "mylint",
@@ -926,16 +948,23 @@ mod tests {
         assert_eq!(out[0].severity, DiagnosticSeverity::Error);
         assert_eq!(out[0].message, "undefined name 'x'");
         assert_eq!(out[0].source, "mylint");
-        // The applies_to glob gates the matcher off other commands.
         assert!(
             set.scan_batch("src/a.py:12:5 E undefined name 'x'\n", "cargo build")
                 .is_empty()
         );
-    }
 
-    #[test]
-    fn a_multi_line_matcher_with_a_looping_tail_handles_header_plus_rows() {
-        let set = MatcherSet::from_json(
+        for (pat, text, expected) in [
+            ("mylint*", "mylint src/", true),
+            ("*test*", "cargo test --all", true),
+            ("l?nt", "lint", true),
+            ("mylint*", "cargo build", false),
+            ("*", "anything at all", true),
+        ] {
+            assert_eq!(glob_match(pat, text), expected, "{pat:?} vs {text:?}");
+        }
+
+        // Multi-line header + looping tail.
+        let multi = MatcherSet::from_json(
             r##"[
   { "name": "homelint",
     "patterns": [
@@ -944,8 +973,8 @@ mod tests {
     ] }
 ]"##,
         );
-        assert!(set.warnings.is_empty(), "{:?}", set.warnings);
-        let out = set.scan_batch(
+        assert!(multi.warnings.is_empty(), "{:?}", multi.warnings);
+        let out = multi.scan_batch(
             "== src/main.c ==\n  3:1  warning  short name\n  9:2  error  bad cast\nnoise\n== src/util.c ==\n  1:1  error  oops\n",
             "homelint",
         );
@@ -955,11 +984,9 @@ mod tests {
         assert_eq!(out[1].message, "bad cast");
         assert_eq!(out[2].file, "src/util.c");
         assert_eq!((out[2].line, out[2].col), (0, 0));
-    }
 
-    #[test]
-    fn bad_rows_warn_once_and_never_reach_the_matcher_list() {
-        let set = MatcherSet::from_json(
+        // Bad/empty rows warn and are dropped; disabled rows are skipped.
+        let mixed = MatcherSet::from_json(
             r##"[
   { "name": "broken", "pattern": "((unclosed" },
   { "name": "empty" },
@@ -967,24 +994,19 @@ mod tests {
   { "name": "good", "pattern": "^(?P<file>\\S+): (?P<message>.+)$" }
 ]"##,
         );
-        assert_eq!(set.matchers.len(), 1, "{:?}", set.warnings);
-        assert_eq!(set.matchers[0].name, "good");
-        assert_eq!(set.warnings.len(), 2, "{:?}", set.warnings);
-        assert!(set.warnings[0].contains("broken"), "{:?}", set.warnings);
+        assert_eq!(mixed.matchers.len(), 1, "{:?}", mixed.warnings);
+        assert_eq!(mixed.matchers[0].name, "good");
+        assert_eq!(mixed.warnings.len(), 2, "{:?}", mixed.warnings);
+        assert!(mixed.warnings[0].contains("broken"), "{:?}", mixed.warnings);
         let garbage = MatcherSet::from_json("not json");
         assert!(garbage.matchers.is_empty());
         assert_eq!(garbage.warnings.len(), 1);
-    }
 
-    #[test]
-    fn custom_diags_suppress_duplicate_builtin_rows_but_builtins_still_run() {
-        // A custom matcher over a gcc-shaped line: the built-in GENERIC
-        // matcher would report the same location; only the custom row
-        // survives, while an untouched rustc block still comes through.
-        let set = MatcherSet::from_json(
+        // Custom rows suppress duplicate built-in locations; untouched built-ins pass through.
+        let cc = MatcherSet::from_json(
             r##"[ { "name": "cc", "pattern": "^(?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+): (?P<severity>\\w+): (?P<message>.+)$" } ]"##,
         );
-        let out = set.scan_batch(
+        let out = cc.scan_batch(
             "main.c:7:3: error: expected ';'\nerror[E0308]: mismatched types\n  --> src/lib.rs:2:1\n",
             "make",
         );
@@ -993,216 +1015,224 @@ mod tests {
         assert_eq!(out[1].source, "rustc");
     }
 
+    /// #252, #1594: well-known `$names` filter built-in rows to their own tool
+    /// (excluding mypy/other tools from `$gcc`), `$tsc-watch` carries background
+    /// delimiters, and unknown names return `None`.
     #[test]
-    fn well_known_names_map_onto_the_builtin_table_with_a_source_filter() {
-        let gcc = well_known("$gcc").unwrap();
-        let out = gcc
-            .scan_batch("main.c:7:3: error: expected ';'\nsrc/app.ts(4,10): error TS2322: nope\n");
-        assert_eq!(
-            out.len(),
-            1,
-            "$gcc must only report gcc-shaped rows: {out:?}"
-        );
-        assert_eq!(out[0].file, "main.c");
-        assert!(well_known("$tsc-watch").unwrap().background.is_some());
-        assert!(well_known("$made-up-name").is_none());
-    }
-
-    /// #1594: VS Code's `$go`, `$eslint-compact` and `$msCompile` are known,
-    /// each reporting its own tool's rows only, and `$gcc` does not pick up
-    /// mypy's column-less row.
-    #[test]
-    fn go_eslint_compact_and_ms_compile_are_well_known() {
+    fn well_known_matchers_filter_to_their_own_tool() {
         let mixed = "./main.go:4:6: declared and not used: unused\n\
                      web/a.js: line 2, col 1, Warning - Missing semicolon. (semi)\n\
                      Program.cs(3,1): error CS0103: The name 'x' does not exist\n\
                      main.c:7:3: error: expected ';'\n\
+                     src/app.ts(4,10): error TS2322: nope\n\
                      app.py:2: error: Incompatible types in assignment\n";
         for (name, file) in [
             ("$gcc", "main.c"),
             ("$go", "./main.go"),
             ("$eslint-compact", "web/a.js"),
             ("$msCompile", "Program.cs"),
+            ("$tsc", "src/app.ts"),
         ] {
             let out = well_known(name).unwrap().scan_batch(mixed);
             assert_eq!(out.len(), 1, "{name}: {out:?}");
             assert_eq!(out[0].file, file, "{name}");
         }
+        assert!(well_known("$tsc-watch").unwrap().background.is_some());
+        assert!(well_known("$made-up-name").is_none());
     }
 
-    /// #1594: a matcher name croft does not know is said in OUTPUT ·
-    /// Matchers instead of being dropped without a word.
+    /// #252, #1240, #1594: `from_tasks_json` translates `$names` (reporting
+    /// unknown names to OUTPUT · Matchers), inline VS Code objects with `base`
+    /// and `background`, and matcher arrays in any order.
     #[test]
-    fn an_unknown_task_matcher_name_is_reported() {
+    fn tasks_json_translates_names_objects_and_lists() {
+        assert_eq!(
+            from_tasks_json(&serde_json::json!("$gcc")).unwrap().name,
+            "gcc"
+        );
         assert!(from_tasks_json(&serde_json::json!("$nosuch-1594")).is_none());
         let lines = crate::output::snapshot("Matchers").unwrap_or_default();
         assert!(
             lines.iter().any(|l| l.text.contains("\"$nosuch-1594\"")),
             "{lines:?}"
         );
-    }
 
-    /// gcc diagnostics, then eslint's default "stylish" report (#1240).
-    const GCC_THEN_ESLINT: &str = "bad.c:2:11: error: initialization of 'int' from 'char *'\nbad.c:3:10: error: 'y' undeclared\n\nweb/app.js\n  1:5  error  a is assigned a value but never used  no-unused-vars\n  2:5  error  b is assigned a value but never used  no-unused-vars\n\n\u{2716} 2 problems (2 errors, 0 warnings)\n";
-
-    /// Every matcher in a tasks.json list runs, in either order, as in VS
-    /// Code: a compile-and-lint task reports both tools' errors.
-    #[test]
-    fn a_problem_matcher_list_runs_every_matcher() {
-        for list in [
-            serde_json::json!(["$gcc", "$eslint-stylish"]),
-            serde_json::json!(["$eslint-stylish", "$gcc"]),
-        ] {
-            let m = from_tasks_json(&list).unwrap();
-            let out = m.scan_batch(GCC_THEN_ESLINT);
-            let files: Vec<&str> = out.iter().map(|d| d.file.as_str()).collect();
-            assert_eq!(
-                files.iter().filter(|f| **f == "bad.c").count(),
-                2,
-                "{list}: {out:?}"
-            );
-            assert_eq!(
-                files.iter().filter(|f| **f == "web/app.js").count(),
-                2,
-                "{list}: {out:?}"
-            );
-        }
-    }
-
-    /// A background matcher anywhere in the list makes the task a watch
-    /// task, as in VS Code.
-    #[test]
-    fn a_background_matcher_anywhere_in_a_list_makes_a_watch_task() {
-        let m = from_tasks_json(&serde_json::json!(["$gcc", "$tsc-watch"])).unwrap();
-        assert!(m.background.is_some());
-    }
-
-    /// Entries that don't translate are skipped, and a single usable one is
-    /// exactly that matcher: no other tool's rows leak in.
-    #[test]
-    fn a_list_with_one_usable_matcher_reports_only_its_rows() {
-        let m = from_tasks_json(&serde_json::json!(["$nope", "$gcc"])).unwrap();
-        let out = m.scan_batch(GCC_THEN_ESLINT);
-        assert_eq!(out.len(), 2, "{out:?}");
-        assert!(out.iter().all(|d| d.file == "bad.c"));
-        assert!(from_tasks_json(&serde_json::json!(["$nope", "$also-nope"])).is_none());
-    }
-
-    #[test]
-    fn tasks_json_problem_matcher_values_translate() {
-        // A $name string.
-        let v: serde_json::Value = serde_json::json!("$gcc");
-        assert_eq!(from_tasks_json(&v).unwrap().name, "gcc");
-        // Unknown $name degrades to None (built-in scan takes over).
-        assert!(from_tasks_json(&serde_json::json!("$whatever")).is_none());
-        // An inline VS Code pattern object with numeric indices.
-        let v = serde_json::json!({
+        // Inline VS Code pattern object with numeric group indices.
+        let inline = serde_json::json!({
             "owner": "mytool",
             "pattern": {
                 "regexp": "^(.+?)\\|(\\d+)\\|(\\d+)\\|(error|warning)\\|(.+)$",
                 "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
             }
         });
-        let m = from_tasks_json(&v).unwrap();
+        let m = from_tasks_json(&inline).unwrap();
         let out = m.scan_batch("src/x.zig|4|2|warning|unused variable\n");
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].file, "src/x.zig");
         assert_eq!(out[0].severity, DiagnosticSeverity::Warning);
         assert_eq!(out[0].source, "mytool");
-        // An array picks the first usable entry.
-        let v = serde_json::json!(["$nope", "$rustc"]);
-        assert_eq!(from_tasks_json(&v).unwrap().name, "rustc");
-        // background with string patterns (VS Code allows both shapes).
-        let v = serde_json::json!({
+
+        // `base` plus string-shaped `background` patterns.
+        let based = serde_json::json!({
             "base": "$tsc",
             "background": { "beginsPattern": "Compiling…", "endsPattern": "Done\\." }
         });
-        let m = from_tasks_json(&v).unwrap();
+        let m = from_tasks_json(&based).unwrap();
         assert!(m.background.is_some());
         assert_eq!(m.builtin_filter, Some("tsc"));
+
+        // Array lists: every usable matcher runs in either order, any background
+        // entry makes a watch task, and unknown entries are skipped.
+        for list in [
+            serde_json::json!(["$gcc", "$eslint-stylish"]),
+            serde_json::json!(["$eslint-stylish", "$gcc"]),
+        ] {
+            let out = from_tasks_json(&list).unwrap().scan_batch(GCC_THEN_ESLINT);
+            assert_eq!(
+                out.iter().filter(|d| d.file == "bad.c").count(),
+                2,
+                "{list}: {out:?}"
+            );
+            assert_eq!(
+                out.iter().filter(|d| d.file == "web/app.js").count(),
+                2,
+                "{list}: {out:?}"
+            );
+        }
+        assert!(
+            from_tasks_json(&serde_json::json!(["$gcc", "$tsc-watch"]))
+                .unwrap()
+                .background
+                .is_some()
+        );
+        let single = from_tasks_json(&serde_json::json!(["$nope", "$gcc"]))
+            .unwrap()
+            .scan_batch(GCC_THEN_ESLINT);
+        assert_eq!(single.len(), 2, "{single:?}");
+        assert!(single.iter().all(|d| d.file == "bad.c"));
+        assert_eq!(
+            from_tasks_json(&serde_json::json!(["$nope", "$rustc"]))
+                .unwrap()
+                .name,
+            "rustc"
+        );
+        assert!(from_tasks_json(&serde_json::json!(["$nope", "$also-nope"])).is_none());
     }
 
+    /// #252: `WatchEngine` collects and republishes across cycles (including an
+    /// empty batch on clean compile), restarts on nested `begins`, isolates
+    /// task-owned panes from global matchers, and drops open windows on `reset`.
     #[test]
-    fn the_watch_engine_collects_between_begins_and_ends_and_republishes() {
-        let matcher = Arc::new(well_known("$tsc-watch").unwrap());
-        let set = WatchSet::default();
+    fn watch_engine_cycles_restart_exclusivity_and_reset() {
+        let tsc = Arc::new(well_known("$tsc-watch").unwrap());
+        let empty = WatchSet::default();
         let mut engine = WatchEngine::default();
-        let feed = |e: &mut WatchEngine, line: &str| e.feed(line, &set, Some(&matcher));
-        assert!(feed(&mut engine, "stray line").is_none());
-        assert!(feed(&mut engine, "Starting compilation in watch mode...").is_none());
-        assert!(feed(&mut engine, "src/app.ts(4,10): error TS2322: bad type.").is_none());
-        let batch = feed(&mut engine, "Found 1 error. Watching for file changes.").unwrap();
+        assert!(engine.feed("stray line", &empty, Some(&tsc)).is_none());
+        assert!(
+            engine
+                .feed("Starting compilation in watch mode...", &empty, Some(&tsc))
+                .is_none()
+        );
+        assert!(
+            engine
+                .feed(
+                    "src/app.ts(4,10): error TS2322: bad type.",
+                    &empty,
+                    Some(&tsc)
+                )
+                .is_none()
+        );
+        let batch = engine
+            .feed(
+                "Found 1 error. Watching for file changes.",
+                &empty,
+                Some(&tsc),
+            )
+            .unwrap();
         assert_eq!(batch.len(), 1, "{batch:?}");
         assert_eq!(batch[0].file, "src/app.ts");
-        // Next cycle: clean compile publishes an EMPTY batch, which is what
-        // clears the fixed errors from PROBLEMS.
         assert!(
-            feed(
-                &mut engine,
-                "File change detected. Starting incremental compilation..."
-            )
-            .is_none()
+            engine
+                .feed(
+                    "File change detected. Starting incremental compilation...",
+                    &empty,
+                    Some(&tsc)
+                )
+                .is_none()
         );
-        let batch = feed(&mut engine, "Found 0 errors. Watching for file changes.").unwrap();
-        assert!(batch.is_empty(), "{batch:?}");
-    }
+        let clean = engine
+            .feed(
+                "Found 0 errors. Watching for file changes.",
+                &empty,
+                Some(&tsc),
+            )
+            .unwrap();
+        assert!(clean.is_empty(), "clean compile clears PROBLEMS: {clean:?}");
 
-    #[test]
-    fn a_begins_inside_an_open_window_restarts_the_cycle() {
-        let set = MatcherSet::from_json(
+        let watch = MatcherSet::from_json(
             r##"[ { "name": "watchy",
                    "pattern": "^(?P<file>\\S+): (?P<message>.+)$",
                    "background": { "begins": "^BUILD START$", "ends": "^BUILD END$" } } ]"##,
-        );
-        let watch = set.watch_set();
+        )
+        .watch_set();
         assert_eq!(watch.matchers.len(), 1);
-        let mut engine = WatchEngine::default();
-        assert!(engine.feed("BUILD START", &watch, None).is_none());
-        assert!(engine.feed("stale.c: old error", &watch, None).is_none());
-        assert!(engine.feed("BUILD START", &watch, None).is_none());
-        assert!(engine.feed("fresh.c: new error", &watch, None).is_none());
-        let batch = engine.feed("BUILD END", &watch, None).unwrap();
-        assert_eq!(
-            batch.len(),
-            1,
-            "the restarted window dropped stale lines: {batch:?}"
-        );
+
+        // Nested `begins` restarts the window and drops stale lines.
+        let mut restarted = WatchEngine::default();
+        for line in [
+            "BUILD START",
+            "stale.c: old error",
+            "BUILD START",
+            "fresh.c: new error",
+        ] {
+            assert!(restarted.feed(line, &watch, None).is_none());
+        }
+        let batch = restarted.feed("BUILD END", &watch, None).unwrap();
+        assert_eq!(batch.len(), 1, "stale lines dropped: {batch:?}");
         assert_eq!(batch[0].file, "fresh.c");
+
+        // Task-owned pane excludes global watch matchers.
+        let mut owned = WatchEngine::default();
+        for line in ["BUILD START", "stale.c: err", "BUILD END"] {
+            assert!(
+                owned.feed(line, &watch, Some(&tsc)).is_none(),
+                "global matcher must not claim task pane"
+            );
+        }
+
+        // `reset()` mid-window discards stale lines.
+        let mut resettable = WatchEngine::default();
+        assert!(resettable.feed("BUILD START", &watch, None).is_none());
+        assert!(resettable.feed("a.c: boom", &watch, None).is_none());
+        resettable.reset();
+        assert!(resettable.feed("BUILD END", &watch, None).is_none());
     }
 
-    /// A task matcher in the shape of the #1541 tests: `t`'s errors,
-    /// between `BUILD START` and `BUILD END`.
-    fn start_end_task(active_on_start: bool) -> Arc<CompiledMatcher> {
-        let json = serde_json::json!({
-            "owner": "t",
-            "pattern": { "regexp": "^(\\S+):(\\d+):(\\d+): (.+)$", "message": 4 },
-            "background": {
-                "activeOnStart": active_on_start,
-                "beginsPattern": "^BUILD START$",
-                "endsPattern": "^BUILD END$"
-            }
-        });
-        Arc::new(from_tasks_json(&json).unwrap())
-    }
-
-    /// #1541: an `activeOnStart` task matcher opens its first window when
-    /// its command starts, so an initial build that prints only `ends`
-    /// still publishes; later cycles wait for `begins` again. Without the
-    /// flag the same lines publish nothing.
+    /// #1541: `activeOnStart` opens only the initial cycle without `begins`, and
+    /// task matchers hold lines until OSC `133;C` so tty and line-editor echoes
+    /// of the command line never publish a false cycle.
     #[test]
-    fn an_active_on_start_matcher_publishes_a_first_cycle_with_no_begins() {
+    fn watch_engine_active_on_start_and_echo_gating() {
         let watch = WatchSet::default();
-        let task = start_end_task(true);
+        let active = start_end_task(true);
         let mut engine = WatchEngine::default();
-        engine.assign(Some(&task), std::time::Instant::now());
-        engine.mark(true, Some(&task));
-        assert!(engine.feed("a.c:1:2: boom", &watch, Some(&task)).is_none());
-        let batch = engine.feed("BUILD END", &watch, Some(&task)).unwrap();
+        engine.assign(Some(&active), std::time::Instant::now());
+        engine.mark(true, Some(&active));
+        assert!(
+            engine
+                .feed("a.c:1:2: boom", &watch, Some(&active))
+                .is_none()
+        );
+        let batch = engine.feed("BUILD END", &watch, Some(&active)).unwrap();
         assert_eq!(batch.len(), 1, "{batch:?}");
         assert_eq!(batch[0].file, "a.c");
-        // The next cycle is an ordinary one: no begins, no window.
-        assert!(engine.feed("b.c:1:2: boom", &watch, Some(&task)).is_none());
-        assert!(engine.feed("BUILD END", &watch, Some(&task)).is_none());
+        // Later cycles require `begins` again.
+        assert!(
+            engine
+                .feed("b.c:1:2: boom", &watch, Some(&active))
+                .is_none()
+        );
+        assert!(engine.feed("BUILD END", &watch, Some(&active)).is_none());
 
         let lazy = start_end_task(false);
         let mut engine = WatchEngine::default();
@@ -1210,26 +1240,16 @@ mod tests {
         engine.mark(true, Some(&lazy));
         assert!(engine.feed("a.c:1:2: boom", &watch, Some(&lazy)).is_none());
         assert!(engine.feed("BUILD END", &watch, Some(&lazy)).is_none());
-    }
 
-    /// #1541: the shell echoes the task's command line before running it,
-    /// once from the tty and again from its line editor once the prompt is
-    /// up. A command line naming `begins` and `ends` published an empty
-    /// cycle from those echoes, which launched past a build with errors.
-    /// Lines before the command's `133;C` mark are not its output.
-    #[test]
-    fn a_task_matcher_ignores_the_echo_of_its_command_line() {
-        let watch = WatchSet::default();
+        // Echoed command lines before prompt and before `133;C` are ignored.
         let echo = "sh -c 'echo BUILD START; echo a.c:1:2: boom; echo BUILD END'";
-        for active in [false, true] {
-            let task = start_end_task(active);
+        for is_active in [false, true] {
+            let task = start_end_task(is_active);
             let mut engine = WatchEngine::default();
             engine.assign(Some(&task), std::time::Instant::now());
-            // The tty's echo, typed before the shell's first prompt.
             assert!(engine.feed("BUILD START", &watch, Some(&task)).is_none());
             assert!(engine.feed("BUILD END", &watch, Some(&task)).is_none());
             engine.mark(false, Some(&task));
-            // The line editor's, after the prompt.
             assert!(engine.feed(echo, &watch, Some(&task)).is_none());
             assert!(engine.feed("BUILD END", &watch, Some(&task)).is_none());
             assert_eq!(engine.deadline(), None, "a marked shell waits for 133;C");
@@ -1238,7 +1258,7 @@ mod tests {
                 assert!(engine.feed(line, &watch, Some(&task)).is_none());
             }
             let batch = engine.feed("BUILD END", &watch, Some(&task)).unwrap();
-            assert_eq!(batch.len(), 1, "active={active}: {batch:?}");
+            assert_eq!(batch.len(), 1, "active={is_active}: {batch:?}");
         }
     }
 
@@ -1272,49 +1292,5 @@ mod tests {
         assert!(engine.feed("b.c:1:2: boom", &watch, Some(&task)).is_none());
         let batch = engine.feed("BUILD END", &watch, Some(&task)).unwrap();
         assert_eq!(batch[0].file, "b.c", "{batch:?}");
-    }
-
-    #[test]
-    fn a_pane_matcher_excludes_global_watch_matchers_and_reset_drops_the_window() {
-        let set = MatcherSet::from_json(
-            r##"[ { "name": "globby",
-                   "pattern": "^(?P<file>\\S+): (?P<message>.+)$",
-                   "background": { "begins": "^GLOBAL START$", "ends": "^GLOBAL END$" } } ]"##,
-        );
-        let watch = set.watch_set();
-        let task = Arc::new(well_known("$tsc-watch").unwrap());
-        // Task-owned pane: a global begins must NOT open a window — the
-        // task matcher is exclusive, and a global publish would suppress
-        // the task's own FinishedCommand scan via the skip-once flag.
-        let mut engine = WatchEngine::default();
-        assert!(engine.feed("GLOBAL START", &watch, Some(&task)).is_none());
-        assert!(
-            engine.feed("stale.c: err", &watch, Some(&task)).is_none()
-                && engine.feed("GLOBAL END", &watch, Some(&task)).is_none(),
-            "no window ever opened on the task pane"
-        );
-        // Without a pane matcher the same lines publish normally.
-        let mut free = WatchEngine::default();
-        assert!(free.feed("GLOBAL START", &watch, None).is_none());
-        assert!(free.feed("a.c: boom", &watch, None).is_none());
-        assert_eq!(free.feed("GLOBAL END", &watch, None).unwrap().len(), 1);
-        // reset() mid-window: the interrupted cycle never publishes.
-        let mut resettable = WatchEngine::default();
-        assert!(resettable.feed("GLOBAL START", &watch, None).is_none());
-        assert!(resettable.feed("a.c: boom", &watch, None).is_none());
-        resettable.reset();
-        assert!(
-            resettable.feed("GLOBAL END", &watch, None).is_none(),
-            "the dropped window's ends must not scan stale lines"
-        );
-    }
-
-    #[test]
-    fn glob_matching_covers_star_and_question_mark() {
-        assert!(glob_match("mylint*", "mylint src/"));
-        assert!(glob_match("*test*", "cargo test --all"));
-        assert!(glob_match("l?nt", "lint"));
-        assert!(!glob_match("mylint*", "cargo build"));
-        assert!(glob_match("*", "anything at all"));
     }
 }

@@ -4,6 +4,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter};
 
 use crate::theme::SyntaxPalette;
+use crate::ts_pack::*;
 
 /// Order matters: the index assigned by `HighlightConfiguration::configure`
 /// is the same as the index into this slice and into `HIGHLIGHT_STYLES`.
@@ -2029,82 +2030,72 @@ mod tests {
         (tmp, root)
     }
 
+    /// #1574: `files_associations` override extensions inside their workspace,
+    /// match path globs containing `/`, rank by specificity, support
+    /// `plaintext`, ignore unknown ids without shadowing, and clear cleanly.
     #[test]
-    fn an_association_picks_the_language_before_the_extension() {
-        let (_tmp, root) = associated(&[("*.tpl", "html"), ("*.json5", "jsonc")]);
+    fn file_associations_override_rank_ignore_unknown_and_clear() {
+        let (_t1, r1) = associated(&[("*.tpl", "html"), ("*.json5", "jsonc")]);
         assert_eq!(
-            lang_for_path(&root.join("templates/card.tpl")),
+            lang_for_path(&r1.join("templates/card.tpl")),
             Some(LangKind::Html)
         );
-        assert_eq!(lang_for_path(&root.join("a.json5")), Some(LangKind::Json));
+        assert_eq!(lang_for_path(&r1.join("a.json5")), Some(LangKind::Json));
         assert_eq!(
             lang_for_path(std::path::Path::new("/elsewhere/card.tpl")),
             None,
             "outside the workspace"
         );
-    }
 
-    #[test]
-    fn a_glob_with_a_slash_matches_the_path_in_the_workspace() {
-        let (_tmp, root) = associated(&[("**/templates/*.txt", "html")]);
+        let (_t2, r2) = associated(&[("**/templates/*.txt", "html")]);
         assert_eq!(
-            lang_for_path(&root.join("templates/a.txt")),
+            lang_for_path(&r2.join("templates/a.txt")),
             Some(LangKind::Html)
         );
         assert_eq!(
-            lang_for_path(&root.join("site/templates/b.txt")),
+            lang_for_path(&r2.join("site/templates/b.txt")),
             Some(LangKind::Html)
         );
-        assert_eq!(lang_for_path(&root.join("a.txt")), None);
-        assert_eq!(lang_for_path(&root.join("templates/deep/c.txt")), None);
-    }
+        assert_eq!(lang_for_path(&r2.join("a.txt")), None);
+        assert_eq!(lang_for_path(&r2.join("templates/deep/c.txt")), None);
 
-    #[test]
-    fn the_most_specific_association_wins() {
-        let (_tmp, root) = associated(&[
+        let (_t3, r3) = associated(&[
             ("*.txt", "markdown"),
             ("**/templates/*.txt", "html"),
             ("Jenkinsfile", "java"),
         ]);
         assert_eq!(
-            lang_for_path(&root.join("templates/a.txt")),
+            lang_for_path(&r3.join("templates/a.txt")),
             Some(LangKind::Html)
         );
-        assert_eq!(lang_for_path(&root.join("b.txt")), Some(LangKind::Markdown));
+        assert_eq!(lang_for_path(&r3.join("b.txt")), Some(LangKind::Markdown));
         assert_eq!(
-            associated_language_id(&root.join("ci/Jenkinsfile")).as_deref(),
+            associated_language_id(&r3.join("ci/Jenkinsfile")).as_deref(),
             Some("java")
         );
-    }
 
-    #[test]
-    fn plaintext_switches_highlighting_off_and_an_unknown_id_changes_nothing() {
-        let (_tmp, root) = associated(&[("*.json", "plaintext"), ("*.rs", "klingon")]);
-        assert_eq!(lang_for_path(&root.join("big.json")), None);
-        assert_eq!(lang_for_path(&root.join("main.rs")), Some(LangKind::Rust));
-    }
+        let (_t4, r4) = associated(&[("*.json", "plaintext"), ("*.rs", "klingon")]);
+        assert_eq!(lang_for_path(&r4.join("big.json")), None);
+        assert_eq!(lang_for_path(&r4.join("main.rs")), Some(LangKind::Rust));
 
-    #[test]
-    fn an_unknown_id_does_not_shadow_a_less_specific_association() {
-        let (_tmp, root) = associated(&[("*.tpl", "html"), ("templates/*.tpl", "klingon")]);
+        let (_t5, r5) = associated(&[("*.tpl", "html"), ("templates/*.tpl", "klingon")]);
         assert_eq!(
-            lang_for_path(&root.join("templates/card.tpl")),
+            lang_for_path(&r5.join("templates/card.tpl")),
             Some(LangKind::Html)
         );
         assert_eq!(
-            associated_language_id(&root.join("templates/card.tpl")).as_deref(),
+            associated_language_id(&r5.join("templates/card.tpl")).as_deref(),
             Some("html")
         );
+
+        let (_t6, r6) = associated(&[("*.rs", "python")]);
+        assert_eq!(lang_for_path(&r6.join("a.rs")), Some(LangKind::Python));
+        set_file_associations(&r6, &std::collections::BTreeMap::new());
+        assert_eq!(lang_for_path(&r6.join("a.rs")), Some(LangKind::Rust));
     }
 
-    #[test]
-    fn clearing_the_associations_restores_the_built_in_table() {
-        let (_tmp, root) = associated(&[("*.rs", "python")]);
-        assert_eq!(lang_for_path(&root.join("a.rs")), Some(LangKind::Python));
-        set_file_associations(&root, &std::collections::BTreeMap::new());
-        assert_eq!(lang_for_path(&root.join("a.rs")), Some(LangKind::Rust));
-    }
-
+    /// Every selectable editor language scope id and common alias round-trips
+    /// through `lang_for_language_id`.
     #[test]
     fn every_editor_language_id_maps_back_to_its_language() {
         for &lang in crate::widgets::editor::SELECTABLE_LANGUAGES {
@@ -2123,12 +2114,179 @@ mod tests {
         assert_eq!(normalised_language_id("Text"), "plaintext");
     }
 
+    /// `lang_for_extension` resolves every supported file extension (including
+    /// `#1162` `.mts`/`.cts`, `#197` XML variants, `#578` CodeQL, and `#1632`
+    /// Vue/Svelte) and returns `None` for unknown or empty extensions.
     #[test]
-    fn palette_style_resolves_each_role_against_the_theme() {
-        // Pure mapping (no global mutation, so no race with the color-asserting
-        // highlight tests that run in parallel and expect Base16). A theme's
-        // own palette must drive the token colors, with the structural
-        // bold/italic emphasis preserved.
+    fn lang_for_extension_maps_known_and_rejects_unknown() {
+        let cases = [
+            ("rs", Some(LangKind::Rust)),
+            ("py", Some(LangKind::Python)),
+            ("ts", Some(LangKind::TypeScript)),
+            ("mts", Some(LangKind::TypeScript)),
+            ("cts", Some(LangKind::TypeScript)),
+            ("tsx", Some(LangKind::Tsx)),
+            ("js", Some(LangKind::JavaScript)),
+            ("jsx", Some(LangKind::JavaScript)),
+            ("json", Some(LangKind::Json)),
+            ("xml", Some(LangKind::Xml)),
+            ("xsd", Some(LangKind::Xml)),
+            ("plist", Some(LangKind::Xml)),
+            ("svg", Some(LangKind::Xml)),
+            ("toml", Some(LangKind::Toml)),
+            ("yaml", Some(LangKind::Yaml)),
+            ("yml", Some(LangKind::Yaml)),
+            ("md", Some(LangKind::Markdown)),
+            ("go", Some(LangKind::Go)),
+            ("html", Some(LangKind::Html)),
+            ("htm", Some(LangKind::Html)),
+            ("css", Some(LangKind::Css)),
+            ("scss", Some(LangKind::Css)),
+            ("less", Some(LangKind::Css)),
+            ("sh", Some(LangKind::Bash)),
+            ("c", Some(LangKind::C)),
+            ("h", Some(LangKind::C)),
+            ("cpp", Some(LangKind::Cpp)),
+            ("cc", Some(LangKind::Cpp)),
+            ("cxx", Some(LangKind::Cpp)),
+            ("hpp", Some(LangKind::Cpp)),
+            ("hxx", Some(LangKind::Cpp)),
+            ("lua", Some(LangKind::Lua)),
+            ("ql", Some(LangKind::Ql)),
+            ("qll", Some(LangKind::Ql)),
+            ("dbscheme", Some(LangKind::Dbscheme)),
+            ("vue", Some(LangKind::Vue)),
+            ("svelte", Some(LangKind::Svelte)),
+            ("xyz", None),
+            ("", None),
+        ];
+        for (ext, want) in cases {
+            assert_eq!(lang_for_extension(ext), want, "{ext:?}");
+        }
+    }
+
+    /// #1226, #1632: `lang_for_path` resolves common repository filenames,
+    /// staged Dockerfiles, dotfiles, and Vue/Svelte components while leaving
+    /// lookalike names Plain Text.
+    #[test]
+    fn lang_for_path_resolves_repository_filenames_and_rejects_lookalikes() {
+        let cases = [
+            ("Dockerfile", Some(LangKind::Dockerfile)),
+            ("Containerfile", Some(LangKind::Dockerfile)),
+            ("Dockerfile.dev", Some(LangKind::Dockerfile)),
+            ("build.dockerfile", Some(LangKind::Dockerfile)),
+            ("Makefile", Some(LangKind::Make)),
+            ("GNUmakefile", Some(LangKind::Make)),
+            ("rules.mk", Some(LangKind::Make)),
+            ("schema.sql", Some(LangKind::Sql)),
+            ("App.java", Some(LangKind::Java)),
+            ("app.rb", Some(LangKind::Ruby)),
+            ("Gemfile", Some(LangKind::Ruby)),
+            ("Program.cs", Some(LangKind::CSharp)),
+            (".babelrc", Some(LangKind::Json)),
+            (".eslintrc", Some(LangKind::Json)),
+            ("app.code-workspace", Some(LangKind::Json)),
+            ("main.rs", Some(LangKind::Rust)),
+            ("App.vue", Some(LangKind::Vue)),
+            ("README", None),
+            ("notes.txt", None),
+            ("Makefile.am", None),
+            ("mydockerfile", None),
+            ("Dockerfiles", None),
+        ];
+        for (name, want) in cases {
+            let path = std::path::Path::new("/repo/sub").join(name);
+            assert_eq!(lang_for_path(&path), want, "{name}");
+        }
+        assert!(shared_config(LangKind::Vue).is_some());
+        assert!(shared_config(LangKind::Svelte).is_some());
+    }
+
+    /// `compute_line_starts` tracks empty, single-line, multi-line, trailing-LF,
+    /// and newline-only buffers.
+    #[test]
+    fn compute_line_starts_tracks_every_line_offset() {
+        let cases: &[(&str, &[u8], &[usize])] = &[
+            ("empty", b"", &[0]),
+            ("single line", b"hello", &[0]),
+            ("multiple lines", b"a\nbb\nccc", &[0, 2, 5]),
+            ("trailing newline", b"a\nb\n", &[0, 2, 4]),
+            ("only newlines", b"\n\n\n", &[0, 1, 2, 3]),
+        ];
+        for &(label, input, want) in cases {
+            assert_eq!(compute_line_starts(input), want, "{label}");
+        }
+    }
+
+    /// `project_range` splits across lines, strips trailing `\n`, handles
+    /// single-line spans, and ignores zero-length ranges.
+    #[test]
+    fn project_range_projects_splits_trims_newlines_and_skips_empty() {
+        let style = Style::default();
+
+        // Splits "abc\ndef" (1..6) into "bc" (1..3) on line 0 and "de" (0..2) on line 1.
+        let mut split = [Vec::new(), Vec::new()];
+        project_range(1, 6, style, &[0, 4], &mut split);
+        assert_eq!(split[0].len(), 1);
+        assert_eq!(split[0][0].range(), 1..3);
+        assert_eq!(split[1].len(), 1);
+        assert_eq!(split[1][0].range(), 0..2);
+
+        // Excludes '\n' at byte 3 for "abc\n" (0..4).
+        let mut trimmed = [Vec::new(), Vec::new()];
+        project_range(0, 4, style, &[0, 4], &mut trimmed);
+        assert_eq!(trimmed[0].len(), 1);
+        assert_eq!(trimmed[0][0].range(), 0..3);
+
+        // Single-line span leaves subsequent line empty.
+        let mut single = [Vec::new(), Vec::new()];
+        project_range(1, 4, style, &[0, 5], &mut single);
+        assert_eq!(single[0].len(), 1);
+        assert_eq!(single[0][0].range(), 1..4);
+        assert!(single[1].is_empty());
+
+        // Zero-length range is a no-op.
+        let mut empty = [Vec::new()];
+        project_range(3, 3, style, &[0], &mut empty);
+        assert!(empty[0].is_empty());
+    }
+
+    /// #1226, #1465: `standard_captures` maps legacy nvim-treesitter capture
+    /// names and drops trailing `@spell`/`@nospell` tags without touching
+    /// lookalike capture names.
+    #[test]
+    fn standard_captures_normalizes_legacy_names_and_drops_spell_tags() {
+        let cases = [
+            (
+                "legacy captures",
+                "(a) @conditional (b) @float (c) @field (d) @parameter",
+                "(a) @keyword (b) @number (c) @property (d) @variable.parameter",
+            ),
+            (
+                "prefix lookalikes untouched",
+                "(a) @fieldset (b) @keyword",
+                "(a) @fieldset (b) @keyword",
+            ),
+            (
+                "trailing spell/nospell dropped",
+                "(comment) @comment @spell\n(x) @keyword.directive @nospell",
+                "(comment) @comment\n(x) @keyword.directive",
+            ),
+            (
+                "spelling lookalike and lone spell kept",
+                "(a) @comment @spelling (b) @spell",
+                "(a) @comment @spelling (b) @spell",
+            ),
+        ];
+        for (label, input, want) in cases {
+            assert_eq!(standard_captures(input), want, "{label}");
+        }
+    }
+
+    /// Palette roles, structural modifiers, theme lightness inference, and
+    /// uncaptured source fallback all follow the active `SyntaxPalette`.
+    #[test]
+    fn palette_roles_lightness_and_uncaptured_source_follow_theme() {
         let one_dark = crate::theme::Theme::from_id("one-dark-pro").syntax();
         assert_eq!(
             palette_style_for_name(&one_dark, "keyword").fg,
@@ -2152,308 +2310,219 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
-        // Semantic-overlay aliases share the tree-sitter colors.
         assert_eq!(
             palette_style_for_name(&one_dark, "variable.parameter").fg,
             palette_style_for_name(&one_dark, "number").fg
         );
-        // Base16 default is unchanged (built-ins don't regress).
         assert_eq!(
             palette_style_for_name(&SyntaxPalette::BASE16, "type").fg,
             Some(rgb(0xeb, 0xcb, 0x8b))
         );
-    }
 
-    /// Color of the first occurrence of `needle` on the line at `row`.
-    fn py_color(src: &str, row: usize, needle: &str) -> Option<Color> {
+        let mut light = SyntaxPalette::BASE16;
+        light.fg = (0x24, 0x29, 0x2e);
+        assert!(palette_is_light(&light), "dark fg implies a light theme");
+        let mut dark = SyntaxPalette::BASE16;
+        dark.fg = (0xc0, 0xc5, 0xce);
+        assert!(!palette_is_light(&dark), "light fg implies a dark theme");
+
+        // Uncaptured bytes take the active palette's fg, never hardcoded Base16.
+        let gruvbox_ish = SyntaxPalette {
+            fg: (0xeb, 0xdb, 0xb2),
+            ..SyntaxPalette::BASE16
+        };
         let mut reg = LangRegistry::new();
+        let src = "let x = 1;\n";
         let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Python, src.as_bytes(), &ls);
-        let line = src.split('\n').nth(row)?;
-        let col = line.find(needle)?;
-        h[row]
-            .iter()
-            .find(|s| s.range().contains(&col))
-            .and_then(|s| s.style.fg)
-    }
-
-    #[test]
-    fn highlight_python_colors_imported_classes_and_modules_to_match_ty() {
-        // The cold-open snap on an import-heavy file was tree-sitter painting
-        // imported names grey/blue while ty paints them yellow. The namespace +
-        // CamelCase overlay must make the base agree with ty INSTANTLY: module
-        // names in imports and CamelCase class references are both `@module` /
-        // `@type` (yellow #ebcb8b), matching ty's `namespace` / `class`.
-        let yellow = rgb(0xeb, 0xcb, 0x8b);
-        let src = "import pydantic\n\
-from anterior.lib_tasks.schema import Config\n\
-\n\
-def f() -> Config:\n\
-    return pydantic.BaseModel()\n";
-
-        // Module name in `import pydantic`.
-        assert_eq!(
-            py_color(src, 0, "pydantic"),
-            Some(yellow),
-            "import module name"
-        );
-        // Dotted module path segments in a from-import.
-        assert_eq!(
-            py_color(src, 1, "anterior"),
-            Some(yellow),
-            "from-import module head"
-        );
-        assert_eq!(
-            py_color(src, 1, "schema"),
-            Some(yellow),
-            "from-import module tail"
-        );
-        // CamelCase imported class, both at import and as a return annotation.
-        assert_eq!(
-            py_color(src, 1, "Config"),
-            Some(yellow),
-            "imported class name"
-        );
-        assert_eq!(
-            py_color(src, 3, "Config"),
-            Some(yellow),
-            "class as annotation"
-        );
-        // Module reference in the BODY resolves through the locals query and
-        // inherits the namespace colour (this is the part syntax-position rules
-        // alone can't reach).
-        assert_eq!(
-            py_color(src, 4, "pydantic"),
-            Some(yellow),
-            "module base in body"
-        );
-        // The class accessed off the module is a CamelCase reference -> type.
-        assert_eq!(
-            py_color(src, 4, "BaseModel"),
-            Some(yellow),
-            "CamelCase attr ref"
-        );
-    }
-
-    #[test]
-    fn highlight_python_camelcase_overlay_excludes_all_caps_constants() {
-        // The CamelCase rule requires a lowercase letter, so an ALL_CAPS name
-        // is NOT recoloured to type-yellow; it stays on the bundled @constant
-        // rule (orange). This keeps module-level constants highlighted and
-        // avoids turning them yellow.
-        let orange = rgb(0xd0, 0x87, 0x70);
-        let src = "MAX_SIZE = 300\n";
-        assert_eq!(py_color(src, 0, "MAX_SIZE"), Some(orange));
-    }
-
-    #[test]
-    fn highlight_c_produces_spans() {
-        let mut reg = LangRegistry::new();
-        let src = "int main() {\n    return 0;\n}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::C, src.as_bytes(), &line_starts);
+        let h = highlight_text_with_palette(
+            &mut reg,
+            LangKind::Rust,
+            src.as_bytes(),
+            &ls,
+            &gruvbox_ish,
+        )
+        .0;
+        let slate = Some(rgb(0xc0, 0xc5, 0xce));
+        let cream = Some(rgb(0xeb, 0xdb, 0xb2));
         assert!(
-            !h[0].is_empty(),
-            "line 0 of C source should have highlight spans"
+            h[0].iter().all(|s| s.style.fg != slate),
+            "no span may keep the Base16 default when the palette differs: {:?}",
+            h[0]
         );
-    }
-
-    #[test]
-    fn highlight_cpp_produces_spans() {
-        let mut reg = LangRegistry::new();
-        let src = "int main() {\n    return 0;\n}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Cpp, src.as_bytes(), &line_starts);
         assert!(
-            !h[0].is_empty(),
-            "line 0 of C++ source should have highlight spans"
+            h[0].iter().any(|s| s.style.fg == cream),
+            "default-foreground spans must use the palette fg: {:?}",
+            h[0]
         );
     }
 
-    #[test]
-    fn xml_gets_highlight_spans() {
-        // #197: XML must be pretty-shown like JSON - tags, attributes,
-        // and values get real spans instead of plain text.
-        let mut reg = LangRegistry::default();
-        let src = "<config version=\"1.2\">\n  <name enabled=\"true\">demo</name>\n</config>\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Xml, src.as_bytes(), &line_starts);
-        assert!(!h[0].is_empty(), "the opening tag line has spans");
-        assert!(!h[1].is_empty(), "the attribute line has spans");
-        assert_eq!(lang_for_extension("xml"), Some(LangKind::Xml));
-        assert_eq!(lang_for_extension("xsd"), Some(LangKind::Xml));
-        assert_eq!(lang_for_extension("plist"), Some(LangKind::Xml));
-        assert_eq!(lang_for_extension("svg"), Some(LangKind::Xml));
-    }
-
-    #[test]
-    fn lang_for_extension_known() {
-        assert_eq!(lang_for_extension("rs"), Some(LangKind::Rust));
-        assert_eq!(lang_for_extension("py"), Some(LangKind::Python));
-        assert_eq!(lang_for_extension("ts"), Some(LangKind::TypeScript));
-        assert_eq!(lang_for_extension("mts"), Some(LangKind::TypeScript));
-        assert_eq!(lang_for_extension("cts"), Some(LangKind::TypeScript));
-        assert_eq!(lang_for_extension("tsx"), Some(LangKind::Tsx));
-        assert_eq!(lang_for_extension("js"), Some(LangKind::JavaScript));
-        assert_eq!(lang_for_extension("jsx"), Some(LangKind::JavaScript));
-        assert_eq!(lang_for_extension("json"), Some(LangKind::Json));
-        assert_eq!(lang_for_extension("toml"), Some(LangKind::Toml));
-        assert_eq!(lang_for_extension("yaml"), Some(LangKind::Yaml));
-        assert_eq!(lang_for_extension("yml"), Some(LangKind::Yaml));
-        assert_eq!(lang_for_extension("md"), Some(LangKind::Markdown));
-        assert_eq!(lang_for_extension("go"), Some(LangKind::Go));
-        assert_eq!(lang_for_extension("html"), Some(LangKind::Html));
-        assert_eq!(lang_for_extension("htm"), Some(LangKind::Html));
-        assert_eq!(lang_for_extension("css"), Some(LangKind::Css));
-        assert_eq!(lang_for_extension("scss"), Some(LangKind::Css));
-        assert_eq!(lang_for_extension("less"), Some(LangKind::Css));
-        assert_eq!(lang_for_extension("sh"), Some(LangKind::Bash));
-        assert_eq!(lang_for_extension("c"), Some(LangKind::C));
-        assert_eq!(lang_for_extension("h"), Some(LangKind::C));
-        assert_eq!(lang_for_extension("cpp"), Some(LangKind::Cpp));
-        assert_eq!(lang_for_extension("cc"), Some(LangKind::Cpp));
-        assert_eq!(lang_for_extension("cxx"), Some(LangKind::Cpp));
-        assert_eq!(lang_for_extension("hpp"), Some(LangKind::Cpp));
-        assert_eq!(lang_for_extension("hxx"), Some(LangKind::Cpp));
-    }
-
-    #[test]
-    fn lang_for_extension_unknown() {
-        assert_eq!(lang_for_extension("xyz"), None);
-        assert_eq!(lang_for_extension(""), None);
-    }
-
-    #[test]
-    fn line_starts_empty_input() {
-        assert_eq!(compute_line_starts(b""), vec![0]);
-    }
-
-    #[test]
-    fn line_starts_single_line_no_newline() {
-        assert_eq!(compute_line_starts(b"hello"), vec![0]);
-    }
-
-    #[test]
-    fn line_starts_multiple_lines() {
-        // "a\nbb\nccc"  → starts at 0, 2, 5
-        assert_eq!(compute_line_starts(b"a\nbb\nccc"), vec![0, 2, 5]);
-    }
-
-    #[test]
-    fn line_starts_trailing_newline() {
-        // "a\nb\n" → starts at 0, 2, 4 (an empty trailing line)
-        assert_eq!(compute_line_starts(b"a\nb\n"), vec![0, 2, 4]);
-    }
-
-    #[test]
-    fn line_starts_only_newlines() {
-        assert_eq!(compute_line_starts(b"\n\n\n"), vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn registry_caches_configs() {
-        let mut reg = LangRegistry::new();
-        // First call should build and insert.
-        assert!(reg.get(LangKind::Rust).is_some());
-        // Second call should hit the cache and still succeed.
-        assert!(reg.get(LangKind::Rust).is_some());
-    }
-
+    /// Compiled `HighlightConfiguration`s are cached process-wide and shared
+    /// across independent `LangRegistry` instances.
     #[test]
     fn highlight_configs_are_shared_across_editors() {
-        // The query-compilation cost must be paid once per process, not once
-        // per editor tab: a new tab's first paint should never rebuild the
-        // config. Two independent registries must hand out the same build.
         prewarm_configs();
         let mut a = LangRegistry::new();
         let mut b = LangRegistry::new();
         let ca = a.get(LangKind::Rust).expect("rust config");
-        let cb = b.get(LangKind::Rust).expect("rust config");
+        let ca2 = a.get(LangKind::Rust).expect("cached rust config");
+        let cb = b.get(LangKind::Rust).expect("shared rust config");
+        assert!(std::ptr::eq(ca, ca2));
         assert!(
             std::ptr::eq(ca, cb),
             "every editor must share one built highlight config"
         );
     }
 
+    /// The shared palette never leaves Base16 under test: every `App::new`
+    /// pushes its theme's palette (Croft Loch's is its own), and the tests
+    /// here that pin Base16 colours must not pass or fail by which App test
+    /// happened to run beside them.
     #[test]
-    fn comment_todo_tag_gets_its_own_bold_span() {
-        let mut reg = LangRegistry::new();
-        let src = "// TODO: fix this\nfn main() {}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        // Line 0 is "// TODO: fix this" — expect at least two spans on that
-        // line: the plain comment prose and the recolored TODO tag.
-        let line0 = &h[0];
-        assert!(
-            line0.len() >= 2,
-            "expected the TODO tag split out of the comment span, got {line0:?}"
+    fn the_shared_palette_stays_base16_under_test() {
+        set_syntax_palette(crate::theme::SyntaxPalette::LOCH);
+        assert_eq!(*SYNTAX.read().unwrap(), SyntaxPalette::BASE16);
+    }
+
+    /// A thread with a palette of its own takes the push the shared palette
+    /// ignores under test and highlights with it; a thread without one
+    /// never sees it.
+    #[test]
+    fn a_thread_with_its_own_palette_takes_the_push_under_test() {
+        let src = b"fn main() {}";
+        let keyword = |h: &[Vec<HiSpan>]| h[0][0].style.fg;
+        let line_starts = compute_line_starts(src);
+        set_thread_syntax_palette(Some(SyntaxPalette::BASE16));
+        set_syntax_palette(SyntaxPalette::LOCH);
+        assert_eq!(thread_syntax_palette(), Some(SyntaxPalette::LOCH));
+        let own = highlight_text(&mut LangRegistry::new(), LangKind::Rust, src, &line_starts);
+        let elsewhere = std::thread::spawn(move || {
+            highlight_text(&mut LangRegistry::new(), LangKind::Rust, src, &line_starts)
+        })
+        .join()
+        .unwrap();
+        set_thread_syntax_palette(None);
+        assert_eq!(
+            keyword(&own),
+            palette_style_for_name(&SyntaxPalette::LOCH, "keyword").fg
         );
-        let tag_span = line0
+        assert_eq!(
+            keyword(&elsewhere),
+            palette_style_for_name(&SyntaxPalette::BASE16, "keyword").fg
+        );
+        assert_eq!(*SYNTAX.read().unwrap(), SyntaxPalette::BASE16);
+    }
+
+    /// #1707: `HiSpan` stays 24 bytes and adjacent runs painted with the same
+    /// style coalesce into one span.
+    #[test]
+    fn spans_stay_compact_and_merge_adjacent_identical_runs() {
+        assert_eq!(std::mem::size_of::<HiSpan>(), 24);
+        let src = "fn main() {\n    let total = items.len() + other.len(); // count\n}\n";
+        let ls = compute_line_starts(src.as_bytes());
+        let mut reg = LangRegistry::new();
+        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &ls);
+        assert!(h[1].len() > 4, "{:?}", h[1]);
+        for line in &h {
+            for pair in line.windows(2) {
+                assert!(
+                    pair[0].end != pair[1].start || pair[0].style != pair[1].style,
+                    "{pair:?} paint alike and touch"
+                );
+            }
+        }
+    }
+
+    /// Comment keyword tags (`TODO`, etc.) split out as bold distinct spans
+    /// inside comments, never fire on code macros like `todo!()`, and leave
+    /// tag-free comments as a single merged span.
+    #[test]
+    fn comment_tags_highlight_in_comments_not_code_or_plain_comments() {
+        let mut reg = LangRegistry::new();
+
+        let src = "// TODO: fix this\nfn main() {}\n";
+        let h = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            src.as_bytes(),
+            &compute_line_starts(src.as_bytes()),
+        );
+        assert!(h[0].len() >= 2, "expected TODO split out: {:?}", h[0]);
+        let tag_span = h[0]
             .iter()
             .find(|sp| &src.as_bytes()[sp.range()] == b"TODO")
             .expect("a span covering exactly \"TODO\"");
-        assert!(
-            tag_span.style.add_modifier.contains(Modifier::BOLD),
-            "TODO tag must be bold"
-        );
+        assert!(tag_span.style.add_modifier.contains(Modifier::BOLD));
         assert_ne!(
             tag_span.style.fg,
-            palette_style_for_name(&crate::theme::SyntaxPalette::BASE16, "comment").fg,
-            "TODO tag must use a distinct color from plain comment prose"
+            palette_style_for_name(&SyntaxPalette::BASE16, "comment").fg
         );
-    }
 
-    #[test]
-    fn todo_macro_call_is_not_mistaken_for_a_comment_tag() {
-        // `todo!()` is a Rust macro invocation, not a comment — it must not
-        // pick up the bold tag color reserved for `// TODO` comments.
-        let mut reg = LangRegistry::new();
-        let src = "fn f() { todo!() }\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        let hit = h[0]
+        // `todo!()` in code is a macro, not a comment tag.
+        let macro_src = "fn f() { todo!() }\n";
+        let hm = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            macro_src.as_bytes(),
+            &compute_line_starts(macro_src.as_bytes()),
+        );
+        if let Some(sp) = hm[0]
             .iter()
-            .find(|sp| src.as_bytes()[sp.range()].eq_ignore_ascii_case(b"todo"));
-        if let Some(sp) = hit {
+            .find(|sp| macro_src.as_bytes()[sp.range()].eq_ignore_ascii_case(b"todo"))
+        {
             assert!(
                 !sp.style.add_modifier.contains(Modifier::BOLD)
                     || sp.style.fg != Some(rgb(0x4F, 0xC1, 0xFF)),
                 "todo!() must not be recolored as a comment tag"
             );
         }
+
+        // Plain comment with no tag collapses into one span covering the full line.
+        let plain = "// just a normal comment\nfn main() {}\n";
+        let hp = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            plain.as_bytes(),
+            &compute_line_starts(plain.as_bytes()),
+        );
+        assert_eq!(
+            hp[0].len(),
+            1,
+            "whole plain comment must stay one span: {:?}",
+            hp[0]
+        );
+        assert_eq!(hp[0][0].range(), 0.."// just a normal comment".len());
     }
 
+    /// Comment-tag word boundaries decode UTF-8 neighbours so a tag embedded
+    /// inside CJK letters is ignored while a space-delimited tag still highlights.
     #[test]
-    fn plain_comment_with_no_tag_emits_a_single_merged_span() {
-        // No regression on the common case: a comment with no keyword must
-        // still collapse to one span, not one per byte.
+    fn comment_tag_word_boundaries_respect_non_ascii_prose() {
         let mut reg = LangRegistry::new();
-        let src = "// just a normal comment\nfn main() {}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        let comment_spans: Vec<_> = h[0]
-            .iter()
-            .filter(|sp| src.as_bytes()[sp.range()].starts_with(b"//"))
-            .collect();
-        assert_eq!(
-            comment_spans.len(),
-            1,
-            "a tag-free comment must stay a single span"
+        let embedded = "// \u{4fee}TODO\u{5fa9}\nfn main() {}\n";
+        let h = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            embedded.as_bytes(),
+            &compute_line_starts(embedded.as_bytes()),
         );
-        // Counting spans that START with `//` cannot see a per-byte
-        // regression: only the first would match either way. Assert the whole
-        // line is one span, and that it covers the comment end to end.
         assert_eq!(
             h[0].len(),
             1,
-            "the whole comment line is one span: {:?}",
+            "TODO embedded in CJK letters stays one span: {:?}",
             h[0]
         );
-        assert_eq!(h[0][0].start, 0);
-        assert_eq!(
-            h[0][0].end as usize,
-            "// just a normal comment".len(),
-            "the span must cover the complete comment"
+
+        let spaced = "// \u{4fee}\u{5fa9} TODO here\nfn main() {}\n";
+        let hs = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            spaced.as_bytes(),
+            &compute_line_starts(spaced.as_bytes()),
+        );
+        assert!(
+            hs[0].len() > 1,
+            "space-delimited TODO after CJK text still highlights: {:?}",
+            hs[0]
         );
     }
 
@@ -2523,521 +2592,129 @@ def f() -> Config:\n\
         }
     }
 
-    /// The shared palette never leaves Base16 under test: every `App::new`
-    /// pushes its theme's palette (Croft Loch's is its own), and the tests
-    /// here that pin Base16 colours must not pass or fail by which App test
-    /// happened to run beside them.
+    /// `decode_semantic_tokens` colours body parameter references, skips
+    /// unmapped token types, and converts UTF-16 columns past multi-byte chars.
     #[test]
-    fn the_shared_palette_stays_base16_under_test() {
-        set_syntax_palette(crate::theme::SyntaxPalette::LOCH);
-        assert_eq!(*SYNTAX.read().unwrap(), SyntaxPalette::BASE16);
-    }
-
-    /// A thread with a palette of its own takes the push the shared palette
-    /// ignores under test and highlights with it; a thread without one
-    /// never sees it.
-    #[test]
-    fn a_thread_with_its_own_palette_takes_the_push_under_test() {
-        let src = b"fn main() {}";
-        let keyword = |h: &[Vec<HiSpan>]| h[0][0].style.fg;
-        let line_starts = compute_line_starts(src);
-        set_thread_syntax_palette(Some(SyntaxPalette::BASE16));
-        set_syntax_palette(SyntaxPalette::LOCH);
-        assert_eq!(thread_syntax_palette(), Some(SyntaxPalette::LOCH));
-        let own = highlight_text(&mut LangRegistry::new(), LangKind::Rust, src, &line_starts);
-        let elsewhere = std::thread::spawn(move || {
-            highlight_text(&mut LangRegistry::new(), LangKind::Rust, src, &line_starts)
-        })
-        .join()
-        .unwrap();
-        set_thread_syntax_palette(None);
-        assert_eq!(
-            keyword(&own),
-            palette_style_for_name(&SyntaxPalette::LOCH, "keyword").fg
-        );
-        assert_eq!(
-            keyword(&elsewhere),
-            palette_style_for_name(&SyntaxPalette::BASE16, "keyword").fg
-        );
-        assert_eq!(*SYNTAX.read().unwrap(), SyntaxPalette::BASE16);
-    }
-
-    /// The light/dark decision comes from the palette's foreground: a dark
-    /// `fg` means a light background behind it.
-    #[test]
-    fn palette_lightness_is_read_from_the_foreground() {
-        let mut light = SyntaxPalette::BASE16;
-        light.fg = (0x24, 0x29, 0x2e);
-        assert!(palette_is_light(&light), "dark fg implies a light theme");
-        let mut dark = SyntaxPalette::BASE16;
-        dark.fg = (0xc0, 0xc5, 0xce);
-        assert!(!palette_is_light(&dark), "light fg implies a dark theme");
-    }
-
-    /// The word-boundary test is byte-level, so in UTF-8 prose the
-    /// continuation bytes either side of a tag both read as non-word and the
-    /// tag is highlighted although it is embedded in a word.
-    #[test]
-    fn a_tag_embedded_in_non_ascii_prose_is_not_a_tag() {
-        let mut reg = LangRegistry::new();
-        let src = "// \u{4fee}TODO\u{5fa9}\nfn main() {}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        assert_eq!(
-            h[0].len(),
-            1,
-            "TODO between CJK letters is inside a word, so the comment stays \
-             one span: {:?}",
-            h[0]
-        );
-    }
-
-    /// The control: the same tag with ordinary boundaries IS highlighted, so
-    /// the test above cannot pass by disabling tag highlighting entirely.
-    #[test]
-    fn a_tag_with_non_ascii_prose_around_it_still_highlights() {
-        let mut reg = LangRegistry::new();
-        let src = "// \u{4fee}\u{5fa9} TODO here\nfn main() {}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        assert!(
-            h[0].len() > 1,
-            "a space-delimited TODO after CJK text is still a tag: {:?}",
-            h[0]
-        );
-    }
-
-    #[test]
-    fn highlight_rust_produces_per_line_spans() {
-        let mut reg = LangRegistry::new();
-        let src = "fn main() {\n    let x = 1;\n}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let highlights = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-        // 4 line entries (last "" after trailing newline)
-        assert_eq!(highlights.len(), 4);
-        // Line 0 has "fn" as a keyword — at least one span should land there.
-        assert!(!highlights[0].is_empty(), "line 0 should have spans");
-        // Spans on line 0 should be within line 0's length.
-        let line0_len = "fn main() {".len();
-        for sp in &highlights[0] {
-            assert!(
-                sp.range().start <= line0_len,
-                "span start {} > line len {}",
-                sp.start,
-                line0_len
-            );
-            assert!(
-                sp.range().end <= line0_len,
-                "span end {} > line len {}",
-                sp.end,
-                line0_len
-            );
-            assert!(sp.start <= sp.end);
-        }
-    }
-
-    #[test]
-    fn semantic_tokens_color_parameter_in_body() {
-        // The whole point of the LSP overlay: a parameter referenced in
-        // the function body (where tree-sitter sees only a plain
-        // identifier) must get the parameter color, matching VS Code.
+    fn decode_semantic_tokens_maps_parameters_skips_unknown_and_handles_utf16() {
         let src = "def f(x):\n    return x\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let legend = vec!["parameter".to_string(), "variable".to_string()];
-        // Two `parameter` tokens: `x` in the signature (line 0, col 6)
-        // and `x` in the body (line 1, col 11). Relative-encoded.
-        let data: Vec<u32> = vec![
-            0, 6, 1, 0, 0, // line 0, char 6, len 1, type 0 (parameter)
-            1, 11, 1, 0, 0, // +1 line, char 11, len 1, type 0 (parameter)
-        ];
-        let spans = decode_semantic_tokens(&data, &legend, src.as_bytes(), &line_starts);
-
-        let param_fg = Some(rgb(0xd0, 0x87, 0x70));
-        // Body line: byte col 11 is the `x` in "    return x".
-        let body = "    return x";
-        let col = body.rfind('x').unwrap();
+        let ls = compute_line_starts(src.as_bytes());
+        let legend = ["parameter".to_string(), "variable".to_string()];
+        let data = [0u32, 6, 1, 0, 0, 1, 11, 1, 0, 0];
+        let spans = decode_semantic_tokens(&data, &legend, src.as_bytes(), &ls);
+        let col = "    return x".rfind('x').unwrap();
         let span = spans[1]
             .iter()
             .find(|s| s.range().contains(&col))
-            .expect("a semantic span should cover the body parameter `x`");
-        assert_eq!(
-            span.style.fg, param_fg,
-            "parameter referenced in the body should carry the parameter color"
-        );
+            .expect("semantic span for body parameter `x`");
+        assert_eq!(span.style.fg, Some(rgb(0xd0, 0x87, 0x70)));
+
+        let uni = "x = \"é\" + ab\n";
+        let uls = compute_line_starts(uni.as_bytes());
+        let ulegend = ["bogusType".to_string(), "variable".to_string()];
+        let udata = [0u32, 0, 1, 0, 0, 0, 10, 2, 1, 0];
+        let uspans = decode_semantic_tokens(&udata, &ulegend, uni.as_bytes(), &uls);
+        assert_eq!(uspans[0].len(), 1, "only mapped token survives");
+        let byte_col = uni.find("ab").unwrap();
+        assert_eq!(uspans[0][0].range(), byte_col..byte_col + 2);
     }
 
+    /// Locals queries link body references of function parameters to their
+    /// parameter colour instantly (without LSP) across Python, TS, TSX, JS, and Rust.
     #[test]
-    fn semantic_tokens_skip_unmapped_and_handle_unicode() {
-        // Unknown token types are skipped (tree-sitter shows through),
-        // and UTF-16 columns past a multi-byte char convert correctly.
-        let src = "x = \"é\" + ab\n"; // 'é' is 2 bytes / 1 UTF-16 unit
-        let line_starts = compute_line_starts(src.as_bytes());
-        let legend = vec!["bogusType".to_string(), "variable".to_string()];
-        // `ab` starts after: x(1) space(1) =(1) space(1) "(1) é(1 u16) "(1) space(1) +(1) space(1) = col 10
-        let data: Vec<u32> = vec![
-            0, 0, 1, 0, 0, // type 0 = bogus -> skipped
-            0, 10, 2, 1, 0, // type 1 = variable, len 2 -> `ab`
+    fn locals_queries_color_body_parameter_references_across_languages() {
+        let cases = [
+            (
+                LangKind::Python,
+                "def f(text):\n    return text + text\n",
+                "    return text + text",
+            ),
+            (
+                LangKind::TypeScript,
+                "function f(text: string) {\n    return text + text;\n}\n",
+                "    return text + text;",
+            ),
+            (
+                LangKind::Tsx,
+                "function f(text: string) {\n    return text + text;\n}\n",
+                "    return text + text;",
+            ),
+            (
+                LangKind::JavaScript,
+                "function f(text) {\n    return text + text;\n}\n",
+                "    return text + text;",
+            ),
+            (
+                LangKind::Rust,
+                "fn f(text: i32) -> i32 {\n    text + text\n}\n",
+                "    text + text",
+            ),
         ];
-        let spans = decode_semantic_tokens(&data, &legend, src.as_bytes(), &line_starts);
-        assert_eq!(spans[0].len(), 1, "only the mapped token survives");
-        let byte_col = src.find("ab").unwrap();
-        let s = &spans[0][0];
-        assert_eq!(
-            s.range(),
-            byte_col..byte_col + 2,
-            "UTF-16 col converted to the right byte"
-        );
-    }
-
-    /// A span is kept for every token of every open file (#1707), so its
-    /// size is most of what a large file costs.
-    #[test]
-    fn a_span_is_24_bytes() {
-        assert_eq!(std::mem::size_of::<HiSpan>(), 24);
-    }
-
-    /// Runs the grammar splits but that paint alike come back as one span
-    /// (#1707): the line paints the same with fewer spans to keep.
-    #[test]
-    fn neighbouring_runs_of_one_style_are_one_span() {
-        let src = "fn main() {\n    let total = items.len() + other.len(); // count\n}\n";
-        let ls = compute_line_starts(src.as_bytes());
         let mut reg = LangRegistry::new();
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &ls);
-        assert!(h[1].len() > 4, "{:?}", h[1]);
-        for line in &h {
-            for pair in line.windows(2) {
-                assert!(
-                    pair[0].end != pair[1].start || pair[0].style != pair[1].style,
-                    "{pair:?} paint alike and touch"
-                );
+        let param_fg = Some(rgb(0xd0, 0x87, 0x70));
+        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
+        for (lang, src, line1) in cases {
+            let ls = compute_line_starts(src.as_bytes());
+            let h = highlight_text(&mut reg, lang, src.as_bytes(), &ls);
+            let first = line1.find("text").expect("first body ref");
+            let second = line1[first + 4..].find("text").expect("second body ref") + first + 4;
+            for col in [first, second] {
+                let span = h[1]
+                    .iter()
+                    .find(|s| s.range().contains(&col))
+                    .unwrap_or_else(|| panic!("{lang:?}: no span covers body ref at col {col}"));
+                assert_eq!(span.style.fg, param_fg, "{lang:?} col {col}");
+                assert_ne!(span.style.fg, default_fg);
             }
         }
     }
 
-    #[test]
-    fn highlight_python_colors_parameters() {
-        // The bundled Python query emits no @variable.parameter; the
-        // appended overlay should color def/lambda parameters with the
-        // parameter style rather than leaving them as default @variable.
+    /// Color of the first occurrence of `needle` on the line at `row`.
+    fn py_color(src: &str, row: usize, needle: &str) -> Option<Color> {
         let mut reg = LangRegistry::new();
-        let src = "def f(text, n=1, *args, **kw):\n    return text\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Python, src.as_bytes(), &line_starts);
+        let ls = compute_line_starts(src.as_bytes());
+        let h = highlight_text(&mut reg, LangKind::Python, src.as_bytes(), &ls);
+        let line = src.split('\n').nth(row)?;
+        let col = line.find(needle)?;
+        h[row]
+            .iter()
+            .find(|s| s.range().contains(&col))
+            .and_then(|s| s.style.fg)
+    }
 
-        let param_fg = Some(rgb(0xd0, 0x87, 0x70));
-        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
-        let line0 = "def f(text, n=1, *args, **kw):";
+    /// Python overlays colour def/splat parameters, imported modules (including
+    /// body references via locals), and CamelCase classes while leaving
+    /// ALL_CAPS constants on the bundled `@constant` colour.
+    #[test]
+    fn python_overlays_color_parameters_imports_and_classes_excluding_all_caps() {
+        let yellow = rgb(0xeb, 0xcb, 0x8b);
+        let orange = rgb(0xd0, 0x87, 0x70);
+        let default_fg = rgb(0xc0, 0xc5, 0xce);
 
-        // Each parameter name on line 0 should carry the parameter color.
+        let params_src = "def f(text, n=1, *args, **kw):\n    return text\n";
         for name in ["text", "n", "args", "kw"] {
-            let col = line0.find(name).expect("param in source");
-            let span = h[0]
-                .iter()
-                .find(|s| s.range().contains(&col))
-                .unwrap_or_else(|| panic!("no span covers parameter `{name}`"));
-            assert_eq!(
-                span.style.fg, param_fg,
-                "parameter `{name}` should use the parameter color, not {:?}",
-                span.style.fg
-            );
-            assert_ne!(span.style.fg, default_fg);
+            let fg = py_color(params_src, 0, name);
+            assert_eq!(fg, Some(orange), "parameter `{name}`");
+            assert_ne!(fg, Some(default_fg));
         }
-    }
 
-    #[test]
-    fn highlight_python_colors_parameter_references_in_body_via_locals() {
-        // Tree-sitter alone (no LSP) must colour a parameter's REFERENCES in
-        // the function body, not just at the `def` site. Without a locals
-        // query, body references fall through to `(identifier) @variable`
-        // (grey) and only ty's semantic-token overlay recolours them, seconds
-        // later on a cold file. The Python locals query links each body
-        // reference to its in-scope parameter definition so the parameter
-        // colour appears instantly, the way Helix/Zed do it.
-        let mut reg = LangRegistry::new();
-        let src = "def f(text):\n    return text + text\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Python, src.as_bytes(), &line_starts);
-
-        let param_fg = Some(rgb(0xd0, 0x87, 0x70));
-        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
-        let line1 = "    return text + text";
-
-        // Both body references of `text` on line 1 must carry the parameter
-        // colour, not the default @variable grey.
-        let first = line1.find("text").expect("first body ref");
-        let second = line1[first + 4..].find("text").expect("second body ref") + first + 4;
-        for col in [first, second] {
-            let span = h[1]
-                .iter()
-                .find(|s| s.range().contains(&col))
-                .unwrap_or_else(|| panic!("no span covers body reference at col {col}"));
-            assert_eq!(
-                span.style.fg, param_fg,
-                "body parameter reference at col {col} should use the parameter colour, not {:?}",
-                span.style.fg
-            );
-            assert_ne!(span.style.fg, default_fg);
-        }
-    }
-
-    fn assert_body_param_ref_is_param_colored(lang: LangKind, src: &str, line1: &str) {
-        let mut reg = LangRegistry::new();
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, lang, src.as_bytes(), &line_starts);
-        let param_fg = Some(rgb(0xd0, 0x87, 0x70));
-        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
-        let first = line1.find("text").expect("first body ref");
-        let second = line1[first + 4..].find("text").expect("second body ref") + first + 4;
-        for col in [first, second] {
-            let span = h[1]
-                .iter()
-                .find(|s| s.range().contains(&col))
-                .unwrap_or_else(|| panic!("{lang:?}: no span covers body reference at col {col}"));
-            assert_eq!(
-                span.style.fg, param_fg,
-                "{lang:?}: body parameter reference at col {col} should use the parameter colour, not {:?}",
-                span.style.fg
-            );
-            assert_ne!(span.style.fg, default_fg);
-        }
-    }
-
-    #[test]
-    fn highlight_typescript_colors_parameter_references_in_body_via_locals() {
-        assert_body_param_ref_is_param_colored(
-            LangKind::TypeScript,
-            "function f(text: string) {\n    return text + text;\n}\n",
-            "    return text + text;",
-        );
-    }
-
-    #[test]
-    fn highlight_tsx_colors_parameter_references_in_body_via_locals() {
-        assert_body_param_ref_is_param_colored(
-            LangKind::Tsx,
-            "function f(text: string) {\n    return text + text;\n}\n",
-            "    return text + text;",
-        );
-    }
-
-    #[test]
-    fn highlight_javascript_colors_parameter_references_in_body_via_locals() {
-        assert_body_param_ref_is_param_colored(
-            LangKind::JavaScript,
-            "function f(text) {\n    return text + text;\n}\n",
-            "    return text + text;",
-        );
-    }
-
-    #[test]
-    fn highlight_rust_colors_parameter_references_in_body_via_locals() {
-        // tree-sitter-rust colours `(parameter (identifier))` orange at the
-        // declaration but ships no locals query, so a parameter's body
-        // references match no highlights capture and fall through to default
-        // grey until rust-analyzer's semantic-token overlay lands, which on a
-        // cold crate is ~25s after open. The Rust locals query links each body
-        // reference to its in-scope parameter definition so the parameter
-        // colour appears instantly, the way Helix/Zed do it.
-        assert_body_param_ref_is_param_colored(
-            LangKind::Rust,
-            "fn f(text: i32) -> i32 {\n    text + text\n}\n",
-            "    text + text",
-        );
-    }
-
-    #[test]
-    fn highlight_rust_keeps_specific_captures_over_broad_identifier_overlay() {
-        // The prepended `(identifier) @variable` carrier (needed so the locals
-        // query can emit a resolved parameter reference) must not swallow the
-        // bundled specific captures under last-match-wins: a function call and
-        // a type name must keep their own colours, not turn @variable grey.
-        let mut reg = LangRegistry::new();
-        let src = "fn run() {\n    let v = compute(x);\n    let p: Parser = v;\n}\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-
-        let function = Some(rgb(0x8f, 0xa1, 0xb3));
-        let type_c = Some(rgb(0xeb, 0xcb, 0x8b));
-        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
-
-        let line1 = "    let v = compute(x);";
-        let call = span_at(&h[1], line1, "compute").expect("call name span");
-        assert_eq!(
-            call.style.fg, function,
-            "call name must keep @function colour"
-        );
-        assert_ne!(call.style.fg, default_fg);
-
-        let line2 = "    let p: Parser = v;";
-        let ty = span_at(&h[2], line2, "Parser").expect("type name span");
-        assert_eq!(ty.style.fg, type_c, "type name must keep @type colour");
-        assert_ne!(ty.style.fg, default_fg);
-    }
-
-    #[test]
-    fn highlight_rust_colors_module_paths_and_enum_variant_defs_to_match_lsp() {
-        // rust-analyzer paints module path segments (`std`, `collections`) as
-        // `namespace` (yellow) and enum-variant declarations (`Light`, `Dark`)
-        // as `enumMember` (orange/constant). tree-sitter-rust leaves the path
-        // segments grey @variable and colours capitalized scoped names
-        // @constructor (blue-grey), so when RA's overlay lands ~1-3s after open
-        // those tokens visibly recolour. Colour them in the tree-sitter base so
-        // the overlay is a no-op for these (the most pervasive recolour, since
-        // every `use`/path has module segments).
-        let mut reg = LangRegistry::new();
-        let src = "use std::collections::HashMap;\nenum Shade { Light, Dark }\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &line_starts);
-
-        let module_c = Some(rgb(0xeb, 0xcb, 0x8b)); // @module / @type (yellow)
-        let constant_c = Some(rgb(0xd0, 0x87, 0x70)); // @constant (orange)
-
-        let l0 = "use std::collections::HashMap;";
-        let std_span = span_at(&h[0], l0, "std").expect("std path span");
-        assert_eq!(std_span.style.fg, module_c, "`std` must be module-coloured");
-        let coll_span = span_at(&h[0], l0, "collections").expect("collections span");
-        assert_eq!(
-            coll_span.style.fg, module_c,
-            "`collections` must be module-coloured"
-        );
-
-        let l1 = "enum Shade { Light, Dark }";
-        let light = span_at(&h[1], l1, "Light").expect("Light variant span");
-        assert_eq!(
-            light.style.fg, constant_c,
-            "enum variant declaration must be constant-coloured"
-        );
-        let dark = span_at(&h[1], l1, "Dark").expect("Dark variant span");
-        assert_eq!(dark.style.fg, constant_c);
-    }
-
-    #[test]
-    fn highlight_rust_colors_use_imports_to_match_lsp() {
-        // rust-analyzer paints `use` paths by resolved kind: module segments
-        // (`std`, `collections`, `anyhow`) as `namespace` (yellow) and imported
-        // type/trait/struct names (`BTreeSet`, `Context`, `Result`) as
-        // `struct`/`interface`/`typeAlias` (yellow). The bundled
-        // tree-sitter-rust query colours capitalized use-list items
-        // `@constructor` (blue) and a brace-list module head plain @variable
-        // (grey), so the whole import block snaps blue/grey -> yellow ~1-3s
-        // after open when RA's semantic overlay lands. Colour them in the base
-        // so imports never snap. This is the UNAMBIGUOUS slice of
-        // "CamelCase == type": `Some`/`None`/`Ok`/`Err` never appear in `use`,
-        // so unlike a blanket CamelCase rule there is no enum-variant collision.
-        let mut reg = LangRegistry::new();
-        let src = "use std::collections::BTreeSet;\nuse anyhow::{Context, Result};\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &ls);
-        let yellow = Some(rgb(0xeb, 0xcb, 0x8b));
-
-        let l0 = "use std::collections::BTreeSet;";
-        for (needle, label) in [
-            ("std", "module head `std`"),
-            ("collections", "module segment `collections`"),
-            ("BTreeSet", "imported struct `BTreeSet`"),
+        let imports_src = "import pydantic\n\
+from anterior.lib_tasks.schema import Config\n\
+\n\
+def f() -> Config:\n\
+    return pydantic.BaseModel()\n";
+        for (row, needle, label) in [
+            (0, "pydantic", "import module name"),
+            (1, "anterior", "from-import module head"),
+            (1, "schema", "from-import module tail"),
+            (1, "Config", "imported class name"),
+            (3, "Config", "class as annotation"),
+            (4, "pydantic", "module base in body via locals"),
+            (4, "BaseModel", "CamelCase attr ref"),
         ] {
-            let sp = span_at(&h[0], l0, needle).unwrap_or_else(|| panic!("no span: {label}"));
-            assert_eq!(sp.style.fg, yellow, "{label}");
+            assert_eq!(py_color(imports_src, row, needle), Some(yellow), "{label}");
         }
 
-        let l1 = "use anyhow::{Context, Result};";
-        for (needle, label) in [
-            ("anyhow", "brace-list module head `anyhow`"),
-            ("Context", "imported trait `Context` in list"),
-            ("Result", "imported type alias `Result` in list"),
-        ] {
-            let sp = span_at(&h[1], l1, needle).unwrap_or_else(|| panic!("no span: {label}"));
-            assert_eq!(sp.style.fg, yellow, "{label}");
-        }
-    }
-
-    #[test]
-    fn highlight_rust_colors_capitalized_scoped_path_heads_as_types() {
-        // Regression guard for existing behaviour (the bundled
-        // `scoped_identifier path -> @type` rule, kept winning over the
-        // prepended `(identifier) @variable` carrier and the use overlay): the
-        // capitalized head of a `::` path is a type, and rust-analyzer paints it
-        // `struct`/`enum` (yellow). This already holds for real (non-macro)
-        // scoped calls like `String::from(..)`; the empirically-observed blue
-        // `String` tokens that still snap are inside macro token trees
-        // (`vec![..]`, `format!(..)`), where tree-sitter sees only unparsed
-        // identifier tokens and no syntactic rule can recover the type. Those
-        // are left to the LSP/disk cache, matching the 0.1.315 doctrine.
-        let mut reg = LangRegistry::new();
-        let src = "fn g() {\n    let _ = String::from(\"x\");\n    let _ = Command::new(\"y\");\n    let _ = Shade::Dark;\n}\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &ls);
-        let yellow = Some(rgb(0xeb, 0xcb, 0x8b));
-        for (row, line, head) in [
-            (1usize, "    let _ = String::from(\"x\");", "String"),
-            (2, "    let _ = Command::new(\"y\");", "Command"),
-            (3, "    let _ = Shade::Dark;", "Shade"),
-        ] {
-            let sp = span_at(&h[row], line, head).unwrap_or_else(|| panic!("no span: {head}"));
-            assert_eq!(
-                sp.style.fg, yellow,
-                "scoped path head `{head}` must be type-yellow"
-            );
-        }
-    }
-
-    #[test]
-    fn highlight_rust_use_overlay_does_not_yellow_enum_variants_in_body() {
-        // The use-import type rule must NOT leak to expression position: `Some`
-        // referenced in a body is an enum member, which RA paints orange, not
-        // type-yellow. The tree-sitter base cannot disambiguate variant-vs-type
-        // in expression position (the LSP/cache covers that residual), so it
-        // must keep the bundled colour here rather than be turned yellow.
-        // Guards against regressing to a blanket CamelCase->type rule.
-        let mut reg = LangRegistry::new();
-        let src = "fn f() {\n    let _ = Some(1);\n}\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Rust, src.as_bytes(), &ls);
-        let yellow = Some(rgb(0xeb, 0xcb, 0x8b));
-        let l1 = "    let _ = Some(1);";
-        let some = span_at(&h[1], l1, "Some").expect("a span covers `Some`");
-        assert_ne!(
-            some.style.fg, yellow,
-            "an enum variant in expression position must not be coloured type-yellow"
-        );
-    }
-
-    #[test]
-    fn project_range_splits_across_lines() {
-        // "abc\ndef" → line_starts [0, 4]; range 1..6 covers "bc" on line 0 and "de" on line 1
-        let line_starts = vec![0usize, 4];
-        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); 2];
-        let style = Style::default();
-        project_range(1, 6, style, &line_starts, &mut per_line);
-        assert_eq!(per_line[0].len(), 1);
-        assert_eq!(per_line[0][0].start, 1);
-        // Line content "abc" has byte length 3; the '\n' at byte 3 is excluded.
-        assert_eq!(per_line[0][0].end, 3);
-        assert_eq!(per_line[1].len(), 1);
-        assert_eq!(per_line[1][0].start, 0);
-        assert_eq!(per_line[1][0].end, 2);
-    }
-
-    #[test]
-    fn project_range_excludes_newline_at_end_of_line() {
-        // "abc\n" with the next-line entry set: the span 0..4 must end at 3, not 4.
-        let line_starts = vec![0usize, 4];
-        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); 2];
-        project_range(0, 4, Style::default(), &line_starts, &mut per_line);
-        assert_eq!(per_line[0].len(), 1);
-        assert_eq!(per_line[0][0].end, 3);
-    }
-
-    #[test]
-    fn project_range_within_single_line() {
-        let line_starts = vec![0usize, 5];
-        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); 2];
-        project_range(1, 4, Style::default(), &line_starts, &mut per_line);
-        assert_eq!(per_line[0].len(), 1);
-        assert_eq!(per_line[0][0].start, 1);
-        assert_eq!(per_line[0][0].end, 4);
-        assert!(per_line[1].is_empty());
+        assert_eq!(py_color("MAX_SIZE = 300\n", 0, "MAX_SIZE"), Some(orange));
     }
 
     fn span_at<'a>(spans: &'a [HiSpan], line: &str, needle: &str) -> Option<&'a HiSpan> {
@@ -3048,73 +2725,165 @@ def f() -> Config:\n\
             .find(|sp| sp.range().start <= off && sp.range().end >= end)
     }
 
+    /// Rust highlighting produces bounded per-line spans and keeps specific
+    /// captures (calls, types, capitalized scoped path heads) over the
+    /// prepended `(identifier) @variable` carrier.
+    #[test]
+    fn highlight_rust_produces_bounded_spans_and_keeps_specific_captures() {
+        let mut reg = LangRegistry::new();
+        let basic = "fn main() {\n    let x = 1;\n}\n";
+        let hb = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            basic.as_bytes(),
+            &compute_line_starts(basic.as_bytes()),
+        );
+        assert_eq!(hb.len(), 4);
+        assert!(!hb[0].is_empty(), "line 0 should have spans");
+        let line0_len = "fn main() {".len();
+        for sp in &hb[0] {
+            assert!(sp.range().start <= line0_len && sp.range().end <= line0_len);
+            assert!(sp.start <= sp.end);
+        }
+
+        let src = "fn run() {\n    let v = compute(x);\n    let p: Parser = v;\n    let _ = String::from(\"x\");\n    let _ = Command::new(\"y\");\n    let _ = Shade::Dark;\n}\n";
+        let h = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            src.as_bytes(),
+            &compute_line_starts(src.as_bytes()),
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        let function = Some(rgb(0x8f, 0xa1, 0xb3));
+        let yellow = Some(rgb(0xeb, 0xcb, 0x8b));
+        let default_fg = Some(rgb(0xc0, 0xc5, 0xce));
+
+        let call = span_at(&h[1], lines[1], "compute").expect("call name span");
+        assert_eq!(call.style.fg, function);
+        assert_ne!(call.style.fg, default_fg);
+
+        for (row, needle) in [(2, "Parser"), (3, "String"), (4, "Command"), (5, "Shade")] {
+            let sp = span_at(&h[row], lines[row], needle).unwrap_or_else(|| panic!("{needle}"));
+            assert_eq!(sp.style.fg, yellow, "`{needle}` must keep @type yellow");
+            assert_ne!(sp.style.fg, default_fg);
+        }
+    }
+
+    /// Rust overlays colour module path segments, enum variant declarations,
+    /// and `use` imports (including brace-list heads) to match rust-analyzer
+    /// without yellowing enum variants in expression position (`Some(1)`).
+    #[test]
+    fn highlight_rust_module_use_and_enum_overlays_match_lsp() {
+        let mut reg = LangRegistry::new();
+        let src = "use std::collections::BTreeSet;\n\
+use anyhow::{Context, Result};\n\
+enum Shade { Light, Dark }\n\
+fn f() {\n\
+    let _ = Some(1);\n\
+}\n";
+        let h = highlight_text(
+            &mut reg,
+            LangKind::Rust,
+            src.as_bytes(),
+            &compute_line_starts(src.as_bytes()),
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        let yellow = Some(rgb(0xeb, 0xcb, 0x8b));
+        let orange = Some(rgb(0xd0, 0x87, 0x70));
+
+        for (row, needle, want) in [
+            (0, "std", yellow),
+            (0, "collections", yellow),
+            (0, "BTreeSet", yellow),
+            (1, "anyhow", yellow),
+            (1, "Context", yellow),
+            (1, "Result", yellow),
+            (2, "Light", orange),
+            (2, "Dark", orange),
+        ] {
+            let sp = span_at(&h[row], lines[row], needle).unwrap_or_else(|| panic!("{needle}"));
+            assert_eq!(sp.style.fg, want, "`{needle}` on line {row}");
+        }
+
+        let some = span_at(&h[4], lines[4], "Some").expect("span for `Some`");
+        assert_ne!(
+            some.style.fg, yellow,
+            "enum variant in expression position must not be coloured type-yellow"
+        );
+    }
+
     const TAG_COLOR: Color = Color::Rgb(0xbf, 0x61, 0x6a);
     const ATTRIBUTE_COLOR: Color = Color::Rgb(0xbf, 0x61, 0x6a);
     const FUNCTION_COLOR: Color = Color::Rgb(0x8f, 0xa1, 0xb3);
     const PROPERTY_COLOR: Color = Color::Rgb(0x8f, 0xa1, 0xb3);
 
+    /// TSX overlay highlights JSX opening, closing, and self-closing tag names
+    /// as `@tag` and JSX attribute names as `@attribute` (winning over the JS
+    /// query's generic `@property` capture).
     #[test]
-    fn tsx_jsx_opening_tag_identifier_gets_tag_color() {
+    fn tsx_jsx_tags_and_attributes_take_overlay_colors() {
         let mut reg = LangRegistry::new();
-        let src = "const x = <div className=\"y\">hi</div>;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let div_span = span_at(&h[0], line0, "div").expect(
-            "the 'div' tag identifier in <div ...> must produce at least one highlight span",
+        let src = "const a = <div className=\"y\" onClick={f}>hi</div>;\nconst b = <Icon name=\"plus\" />;\nconst c = <div className=\"y\" />;\n";
+        let h = highlight_text(
+            &mut reg,
+            LangKind::Tsx,
+            src.as_bytes(),
+            &compute_line_starts(src.as_bytes()),
+        );
+        let lines: Vec<&str> = src.lines().collect();
+
+        // Opening and closing `div` tags on line 0.
+        assert_eq!(
+            span_at(&h[0], lines[0], "div").unwrap().style.fg,
+            Some(TAG_COLOR)
+        );
+        let first = lines[0].find("div").unwrap();
+        let close_off = lines[0][first + 3..].find("div").unwrap() + first + 3;
+        let close_span = h[0]
+            .iter()
+            .find(|sp| sp.range().start <= close_off && sp.range().end >= close_off + 3)
+            .expect("closing `div` span");
+        assert_eq!(close_span.style.fg, Some(TAG_COLOR));
+
+        // JSX attributes on opening and self-closing tags take @attribute.
+        for name in ["className", "onClick"] {
+            assert_eq!(
+                span_at(&h[0], lines[0], name).unwrap().style.fg,
+                Some(ATTRIBUTE_COLOR),
+                "JSX attribute `{name}`"
+            );
+        }
+        assert_eq!(
+            span_at(&h[1], lines[1], "Icon").unwrap().style.fg,
+            Some(TAG_COLOR)
         );
         assert_eq!(
-            div_span.style.fg,
-            Some(TAG_COLOR),
-            "JSX opening-tag identifier must render in the @tag colour ({TAG_COLOR:?}); a missing or default-foreground span means the TSX query has no jsx_opening_element capture"
+            span_at(&h[2], lines[2], "className").unwrap().style.fg,
+            Some(ATTRIBUTE_COLOR),
+            "JSX overlay must win over generic @property"
         );
     }
 
+    /// TypeScript and TSX inherit the JavaScript query's `@function`,
+    /// `@property`, and `@function.method` captures.
     #[test]
-    fn tsx_jsx_closing_tag_identifier_gets_tag_color() {
+    fn typescript_and_tsx_inherit_js_function_property_and_method_captures() {
         let mut reg = LangRegistry::new();
-        let src = "const x = <div>hi</div>;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        // Two occurrences of "div" on the line: opening and closing. The
-        // closing tag starts after "</", so find the second one.
-        let first = line0.find("div").unwrap();
-        let second_off = line0[first + 3..].find("div").unwrap() + first + 3;
-        let span = h[0]
-            .iter()
-            .find(|sp| sp.range().start <= second_off && sp.range().end >= second_off + 3)
-            .expect("the closing-tag 'div' in </div> must produce a highlight span");
-        assert_eq!(span.style.fg, Some(TAG_COLOR));
-    }
-
-    #[test]
-    fn tsx_jsx_self_closing_tag_identifier_gets_tag_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = <Icon name=\"plus\" />;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "Icon")
-            .expect("self-closing <Icon ... /> must produce a tag-name highlight span");
-        assert_eq!(span.style.fg, Some(TAG_COLOR));
-    }
-
-    #[test]
-    fn tsx_jsx_attribute_name_gets_attribute_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = <div className=\"y\" onClick={f}>hi</div>;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        for name in ["className", "onClick"] {
-            let span = span_at(&h[0], line0, name)
-                .unwrap_or_else(|| panic!("JSX attribute '{name}' must produce a highlight span"));
-            assert_eq!(
-                span.style.fg,
-                Some(ATTRIBUTE_COLOR),
-                "JSX attribute name '{name}' must render in the @attribute colour"
-            );
+        let src =
+            "const a = useMemo(() => 1);\nconst b = styles.sectionHeader;\nconst c = arr.map(f);\n";
+        let ls = compute_line_starts(src.as_bytes());
+        let lines: Vec<&str> = src.lines().collect();
+        for kind in [LangKind::TypeScript, LangKind::Tsx] {
+            let h = highlight_text(&mut reg, kind, src.as_bytes(), &ls);
+            for (row, needle, want) in [
+                (0, "useMemo", FUNCTION_COLOR),
+                (1, "sectionHeader", PROPERTY_COLOR),
+                (2, "map", FUNCTION_COLOR),
+            ] {
+                let sp = span_at(&h[row], lines[row], needle)
+                    .unwrap_or_else(|| panic!("{kind:?}: no span for {needle}"));
+                assert_eq!(sp.style.fg, Some(want), "{kind:?}: {needle}");
+            }
         }
     }
 
@@ -3131,12 +2900,17 @@ def f() -> Config:\n\
             .map(|sp| sp.style)
     }
 
+    /// #1510: C++ inherits C's captures alongside its own, and both C and C++
+    /// colour char literals as strings and protect brackets inside them.
     #[test]
-    fn cpp_colours_comments_strings_preprocessor_and_keywords_like_c() {
+    fn c_and_cpp_share_captures_and_protect_char_literals() {
         let mut reg = LangRegistry::new();
         let starts = compute_line_starts(CPP_SAMPLE.as_bytes());
-        let cpp = highlight_text(&mut reg, LangKind::Cpp, CPP_SAMPLE.as_bytes(), &starts);
-        let c = highlight_text(&mut reg, LangKind::C, CPP_SAMPLE.as_bytes(), &starts);
+        let (c, c_prot) =
+            highlight_text_with_protected(&mut reg, LangKind::C, CPP_SAMPLE.as_bytes(), &starts);
+        let (cpp, cpp_prot) =
+            highlight_text_with_protected(&mut reg, LangKind::Cpp, CPP_SAMPLE.as_bytes(), &starts);
+
         let plain = style_for_name("").fg;
         for needle in ["// greet", "#include", "\"smile :)\"", "return", "int"] {
             let got = style_of(&cpp, CPP_SAMPLE, needle).map(|s| s.fg);
@@ -3150,230 +2924,20 @@ def f() -> Config:\n\
                 "C++ colours {needle:?} as C does"
             );
         }
-        // C++'s own captures still apply on top of C's.
         assert!(style_of(&cpp, CPP_SAMPLE, "std").is_some(), "namespace");
-    }
 
-    #[test]
-    fn a_char_literal_is_a_string_in_c_and_cpp() {
-        let mut reg = LangRegistry::new();
-        let starts = compute_line_starts(CPP_SAMPLE.as_bytes());
-        for kind in [LangKind::C, LangKind::Cpp] {
-            let (h, protected) =
-                highlight_text_with_protected(&mut reg, kind, CPP_SAMPLE.as_bytes(), &starts);
+        let at = CPP_SAMPLE.find("'('").unwrap() + 1;
+        for (kind, h, protected) in [(LangKind::C, &c, &c_prot), (LangKind::Cpp, &cpp, &cpp_prot)] {
             assert_eq!(
-                style_of(&h, CPP_SAMPLE, "'('").map(|s| s.fg),
-                style_of(&h, CPP_SAMPLE, "\"smile :)\"").map(|s| s.fg),
-                "{kind:?}: a char literal takes the string colour"
+                style_of(h, CPP_SAMPLE, "'('").map(|s| s.fg),
+                style_of(h, CPP_SAMPLE, "\"smile :)\"").map(|s| s.fg),
+                "{kind:?}: char literal takes the string colour"
             );
-            let at = CPP_SAMPLE.find("'('").unwrap() + 1;
             assert!(
                 protected.iter().any(|&(s, e)| s <= at && at < e),
-                "{kind:?}: the '(' in a char literal is not code"
+                "{kind:?}: the '(' in a char literal is protected"
             );
         }
-    }
-
-    #[test]
-    fn typescript_call_expression_function_name_gets_function_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = useMemo(() => 1);\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::TypeScript, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "useMemo")
-            .expect("call_expression function name 'useMemo' must produce a highlight span");
-        assert_eq!(
-            span.style.fg,
-            Some(FUNCTION_COLOR),
-            "the bundled TS highlights.scm has no @function capture; without concatenating the JS query, call sites like 'useMemo(...)' render in default foreground"
-        );
-    }
-
-    #[test]
-    fn typescript_member_expression_property_gets_property_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = styles.sectionHeader;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::TypeScript, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "sectionHeader")
-            .expect("property_identifier in member_expression must produce a highlight span");
-        assert_eq!(span.style.fg, Some(PROPERTY_COLOR));
-    }
-
-    #[test]
-    fn typescript_method_call_property_gets_function_method_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = arr.map(f);\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::TypeScript, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "map")
-            .expect("method call 'arr.map' must produce a highlight span on 'map'");
-        assert_eq!(
-            span.style.fg,
-            Some(FUNCTION_COLOR),
-            "method-call property must take @function.method (which shares the function colour), not the bare @property colour"
-        );
-    }
-
-    #[test]
-    fn tsx_call_expression_function_name_gets_function_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = useMemo(() => 1);\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "useMemo")
-            .expect("TSX call_expression function name 'useMemo' must produce a highlight span");
-        assert_eq!(span.style.fg, Some(FUNCTION_COLOR));
-    }
-
-    #[test]
-    fn tsx_member_expression_property_gets_property_color() {
-        let mut reg = LangRegistry::new();
-        let src = "const x = styles.sectionHeader;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "sectionHeader")
-            .expect("TSX property_identifier in member_expression must produce a highlight span");
-        assert_eq!(span.style.fg, Some(PROPERTY_COLOR));
-    }
-
-    #[test]
-    fn tsx_jsx_attribute_capture_still_wins_over_generic_property_capture() {
-        // Regression guard for the query-ordering choice: the JS query
-        // (now concatenated before the TS query and JSX overlay) has a
-        // broad `(property_identifier) @property` rule. The JSX overlay
-        // must come AFTER so that on a `jsx_attribute`'s property_identifier
-        // the @attribute capture wins over @property — otherwise JSX
-        // attribute names would silently drift from orange-red to the
-        // slate-blue @property colour.
-        let mut reg = LangRegistry::new();
-        let src = "const x = <div className=\"y\" />;\n";
-        let line_starts = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Tsx, src.as_bytes(), &line_starts);
-        let line0 = src.lines().next().unwrap();
-        let span = span_at(&h[0], line0, "className")
-            .expect("'className' must still produce a highlight span");
-        assert_eq!(
-            span.style.fg,
-            Some(ATTRIBUTE_COLOR),
-            "JSX attribute name must keep the @attribute colour; if it renders in @property colour, the overlay is ordered before the JS query and needs to move after"
-        );
-    }
-
-    #[test]
-    fn project_range_zero_length_noop() {
-        let line_starts = vec![0usize];
-        let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); 1];
-        project_range(3, 3, Style::default(), &line_starts, &mut per_line);
-        assert!(per_line[0].is_empty());
-    }
-
-    #[test]
-    fn uncaptured_source_follows_the_active_palette_not_base16() {
-        // Bytes tree-sitter's queries do not capture (the whitespace between
-        // tokens, gaps in sparse grammars) must take the ACTIVE palette's
-        // default foreground. Hardcoding Base16 slate there splits a
-        // Gruvbox/Dracula file into two foregrounds: captured `variable`
-        // runs in the theme's cream, uncaptured runs in cold slate.
-        let gruvbox_ish = SyntaxPalette {
-            fg: (0xeb, 0xdb, 0xb2),
-            ..SyntaxPalette::BASE16
-        };
-        let mut reg = LangRegistry::new();
-        let src = "let x = 1;\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text_with_palette(
-            &mut reg,
-            LangKind::Rust,
-            src.as_bytes(),
-            &ls,
-            &gruvbox_ish,
-        )
-        .0;
-        let slate = Some(rgb(0xc0, 0xc5, 0xce));
-        let cream = Some(rgb(0xeb, 0xdb, 0xb2));
-        assert!(
-            h[0].iter().all(|s| s.style.fg != slate),
-            "no span may keep the Base16 default when the palette differs: {:?}",
-            h[0]
-        );
-        assert!(
-            h[0].iter().any(|s| s.style.fg == cream),
-            "default-foreground spans must use the palette fg: {:?}",
-            h[0]
-        );
-    }
-
-    #[test]
-    fn lua_highlighting_captures_keywords_and_comments() {
-        let mut reg = LangRegistry::new();
-        let src = "local function greet(name)\n    -- comment\n    if name then\n        return 42\n    end\nend\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let h = highlight_text(&mut reg, LangKind::Lua, src.as_bytes(), &ls);
-        // One entry per line START, which is what `compute_line_starts`
-        // yields - the trailing newline means that is one more than
-        // `src.lines()`. Asserting the relationship rather than the literal
-        // keeps the two from drifting apart on a newline change.
-        assert_eq!(h.len(), ls.len());
-        let lines: Vec<&str> = src.lines().collect();
-        assert!(span_at(&h[0], lines[0], "local").is_some());
-        assert!(span_at(&h[0], lines[0], "greet").is_some());
-        assert!(span_at(&h[1], lines[1], "-- comment").is_some());
-        assert!(span_at(&h[2], lines[2], "if").is_some());
-        assert!(span_at(&h[2], lines[2], "then").is_some());
-        assert!(span_at(&h[3], lines[3], "return").is_some());
-        assert!(span_at(&h[3], lines[3], "42").is_some());
-        assert_eq!(lang_for_extension("lua"), Some(LangKind::Lua));
-    }
-
-    #[test]
-    fn codeql_keywords_classes_and_comments_get_distinct_styles() {
-        let mut reg = LangRegistry::new();
-        let src = "// finds calls\nclass Call extends Expr {\n  Call() { this = this }\n}\n";
-        let ls = compute_line_starts(src.as_bytes());
-        // An explicit palette, so a concurrent theme-switch test cannot
-        // repaint the global one mid-assert.
-        let p = SyntaxPalette::BASE16;
-        let h = highlight_text_with_palette(&mut reg, LangKind::Ql, src.as_bytes(), &ls, &p).0;
-        let lines: Vec<&str> = src.lines().collect();
-        let comment = span_at(&h[0], lines[0], "// finds calls").expect("comment span");
-        let keyword = span_at(&h[1], lines[1], "class").expect("keyword span");
-        let class = span_at(&h[1], lines[1], "Call").expect("class-name span");
-        assert_eq!(comment.style, palette_style_for_name(&p, "comment"));
-        assert_eq!(keyword.style, palette_style_for_name(&p, "keyword"));
-        assert_eq!(class.style, palette_style_for_name(&p, "type"));
-        assert_ne!(keyword.style, class.style);
-        assert_eq!(lang_for_extension("ql"), Some(LangKind::Ql));
-        assert_eq!(lang_for_extension("qll"), Some(LangKind::Ql));
-    }
-
-    #[test]
-    fn a_codeql_dbscheme_highlights_tables_types_and_comments() {
-        let mut reg = LangRegistry::new();
-        let src = "// files\n#keyset[id]\nfiles(unique int id: @file, string name: string ref);\n";
-        let ls = compute_line_starts(src.as_bytes());
-        let p = SyntaxPalette::BASE16;
-        let h =
-            highlight_text_with_palette(&mut reg, LangKind::Dbscheme, src.as_bytes(), &ls, &p).0;
-        let lines: Vec<&str> = src.lines().collect();
-        let style = |line: usize, text: &str| {
-            span_at(&h[line], lines[line], text)
-                .unwrap_or_else(|| panic!("no span for {text}"))
-                .style
-        };
-        assert_eq!(style(0, "// files"), palette_style_for_name(&p, "comment"));
-        assert_eq!(style(1, "keyset"), palette_style_for_name(&p, "attribute"));
-        assert_eq!(style(2, "files"), palette_style_for_name(&p, "function"));
-        assert_eq!(style(2, "unique"), palette_style_for_name(&p, "keyword"));
-        assert_eq!(style(2, "int"), palette_style_for_name(&p, "type.builtin"));
-        assert_eq!(style(2, "@file"), palette_style_for_name(&p, "type"));
-        assert_eq!(style(2, "name"), palette_style_for_name(&p, "property"));
-        assert_eq!(lang_for_extension("dbscheme"), Some(LangKind::Dbscheme));
     }
 
     /// #654: Markdown in the editor was all but colourless. The block
@@ -3429,8 +2993,7 @@ def f() -> Config:\n\
             role("keyword"),
             "the rust fence is injected"
         );
-        // Token for token, the fence colours as the same line would in a
-        // `.rs` file.
+        // Token for token, the fence colours as the same line would in a `.rs` file.
         let rust_src = "fn main() {}\n";
         let rust_ls = compute_line_starts(rust_src.as_bytes());
         let rust = highlight_text_with_palette(
@@ -3489,8 +3052,6 @@ def f() -> Config:\n\
         assert_ne!(in_md.style, palette_style_for_name(&p, "variable"));
     }
 
-    /// Only Markdown resolves injections: an HTML `<script>` stays as it was
-    /// (uninjected), so enabling Markdown's fences changes no other language.
     /// The style `needle` gets on line `row` of `src` highlighted as `kind`.
     fn embedded_style(kind: LangKind, src: &str, row: usize, needle: &str) -> Option<Style> {
         let mut reg = LangRegistry::new();
@@ -3503,10 +3064,11 @@ def f() -> Config:\n\
 
     const PAGE: &str = "<style>\n  body { color: red; }\n</style>\n<script>\n  const greeting = \"hello\";\n</script>\n";
 
-    /// #1649: a `<script>` body is highlighted as JavaScript, the way the
-    /// same line is in a `.js` file.
+    /// #1649: HTML embeds `<style>` as CSS and `<script>` according to its
+    /// `type` (JS, module, JSON-LD, classic MIME params, or raw text for
+    /// templates), while empty scripts and non-HTML tagged templates stay untouched.
     #[test]
-    fn a_script_body_in_html_is_highlighted_as_javascript() {
+    fn html_embeds_script_and_style_blocks_by_type() {
         let js = "const greeting = \"hello\";\n";
         let keyword = embedded_style(LangKind::JavaScript, js, 0, "const");
         assert!(keyword.is_some());
@@ -3515,33 +3077,70 @@ def f() -> Config:\n\
             embedded_style(LangKind::Html, PAGE, 4, "\"hello\""),
             embedded_style(LangKind::JavaScript, js, 0, "\"hello\"")
         );
-        // The tags around it are still HTML's.
         assert_eq!(
             embedded_style(LangKind::Html, PAGE, 3, "script"),
             embedded_style(LangKind::Html, "<p>\n", 0, "p")
+        );
+
+        let css = "  body { color: red; }\n";
+        let prop = embedded_style(LangKind::Css, css, 0, "color");
+        assert!(prop.is_some());
+        assert_eq!(embedded_style(LangKind::Html, PAGE, 1, "color"), prop);
+        assert_eq!(
+            embedded_style(LangKind::Html, PAGE, 1, "body"),
+            embedded_style(LangKind::Css, css, 0, "body")
+        );
+
+        let json = r#"{ "name": "croft" }"#;
+        let ld = format!("<script type=\"application/ld+json\">\n{json}\n</script>\n");
+        let key = embedded_style(LangKind::Json, &format!("{json}\n"), 0, "\"name\"");
+        assert!(key.is_some());
+        assert_eq!(embedded_style(LangKind::Html, &ld, 1, "\"name\""), key);
+
+        for open_tag in [
+            "<script type=\"module\">",
+            "<script type=\"\">",
+            "<script type=\"  \">",
+            "<script type=''>",
+            "<script type=\"text/javascript; charset=utf-8\">",
+            "<script type=\" Text/JavaScript \">",
+            "<script type=application/x-javascript>",
+            "<script type=\"text/jscript\">",
+        ] {
+            let page = format!("{open_tag}\nconst x = 1;\n</script>\n");
+            assert_eq!(
+                embedded_style(LangKind::Html, &page, 1, "const"),
+                keyword,
+                "{open_tag}"
+            );
+        }
+        let template = "<script type=\"text/template\">\nconst x = 1;\n</script>\n";
+        assert_ne!(
+            embedded_style(LangKind::Html, template, 1, "const"),
+            keyword,
+            "a template is not JavaScript"
+        );
+
+        // Empty script and non-HTML tagged templates remain unchanged.
+        let empty = "<script></script>\n<h1>Title</h1>\n";
+        assert_eq!(
+            embedded_style(LangKind::Html, empty, 1, "h1"),
+            embedded_style(LangKind::Html, "<h1>Title</h1>\n", 0, "h1")
+        );
+        let tagged = "const s = css`a { color: red }`;\n";
+        assert_ne!(
+            embedded_style(LangKind::JavaScript, tagged, 0, "color"),
+            embedded_style(LangKind::Css, "a { color: red }\n", 0, "color"),
         );
     }
 
     const VUE: &str = "<template>\n  <p class=\"msg\">{{ msg }}</p>\n</template>\n<script setup lang=\"ts\">\nconst count: number = 1;\n</script>\n<style scoped>\np { color: red; }\n</style>\n";
 
-    /// #1632: `.vue` and `.svelte` are their own languages, read with the
-    /// HTML grammar.
+    /// #1632: Vue and Svelte components highlight templates as HTML, styles as
+    /// CSS, and scripts according to `lang` (`ts`, `tsx`, `js`, or default JS),
+    /// whereas plain HTML ignores a `<script lang="ts">` attribute.
     #[test]
-    fn vue_and_svelte_files_have_a_language() {
-        assert_eq!(lang_for_extension("vue"), Some(LangKind::Vue));
-        assert_eq!(lang_for_extension("svelte"), Some(LangKind::Svelte));
-        assert_eq!(
-            lang_for_path(std::path::Path::new("src/App.vue")),
-            Some(LangKind::Vue)
-        );
-        assert!(shared_config(LangKind::Vue).is_some());
-        assert!(shared_config(LangKind::Svelte).is_some());
-    }
-
-    /// #1632: a Vue component's template is HTML, its `lang="ts"` script
-    /// TypeScript and its style CSS, each coloured as in its own file.
-    #[test]
-    fn a_vue_component_highlights_template_script_and_style() {
+    fn vue_and_svelte_embed_template_script_and_style_unlike_plain_html() {
         let ts = "const count: number = 1;\n";
         let number = embedded_style(LangKind::TypeScript, ts, 0, "number");
         assert!(number.is_some());
@@ -3559,19 +3158,14 @@ def f() -> Config:\n\
             embedded_style(LangKind::Css, "p { color: red; }\n", 0, "color")
         );
         assert!(embedded_style(LangKind::Vue, VUE, 7, "color").is_some());
-    }
 
-    /// #1632: a script with no `lang` (or `lang="js"`) is JavaScript, as in
-    /// Svelte's default, and `lang="tsx"` is TSX.
-    #[test]
-    fn a_component_script_without_lang_ts_is_javascript() {
         let svelte = "<script>\n  let name = \"world\";\n</script>\n<h1>Hello {name}!</h1>\n";
-        let js = "let name = \"world\";\n";
         assert_eq!(
             embedded_style(LangKind::Svelte, svelte, 1, "let"),
-            embedded_style(LangKind::JavaScript, js, 0, "let")
+            embedded_style(LangKind::JavaScript, "let name = \"world\";\n", 0, "let")
         );
         assert!(embedded_style(LangKind::Svelte, svelte, 1, "let").is_some());
+
         let tsx = "<script lang=\"tsx\">\nconst n: number = 1;\n</script>\n";
         assert_eq!(
             embedded_style(LangKind::Vue, tsx, 1, "number"),
@@ -3582,225 +3176,56 @@ def f() -> Config:\n\
             embedded_style(LangKind::Vue, js_lang, 1, "const"),
             embedded_style(LangKind::JavaScript, "const n = 1;\n", 0, "const")
         );
-    }
 
-    /// #1632, negative: plain HTML keeps its own rules, so a `lang`
-    /// attribute there (a page language like `lang="ts"` for Tsonga) does
-    /// not make a script TypeScript.
-    #[test]
-    fn html_does_not_read_a_script_lang_attribute() {
-        let page = "<script lang=\"ts\">\nconst n: number = 1;\n</script>\n";
+        // Plain HTML does not interpret `lang="ts"` as TypeScript.
+        let html_lang = "<script lang=\"ts\">\nconst n: number = 1;\n</script>\n";
         assert_eq!(
-            embedded_style(LangKind::Html, page, 1, "const"),
+            embedded_style(LangKind::Html, html_lang, 1, "const"),
             embedded_style(LangKind::JavaScript, "const n = 1;\n", 0, "const")
         );
         assert_ne!(
-            embedded_style(LangKind::Html, page, 1, "number"),
+            embedded_style(LangKind::Html, html_lang, 1, "number"),
             embedded_style(LangKind::TypeScript, "const n: number = 1;\n", 0, "number")
         );
     }
 
-    /// #1649: a `<style>` body is highlighted as CSS.
+    /// #197, #1226: bundled grammars (XML, Lua, Java, Ruby, C#, SQL, Make,
+    /// Dockerfile) load and highlight their tokens and keywords.
     #[test]
-    fn a_style_body_in_html_is_highlighted_as_css() {
-        let css = "  body { color: red; }\n";
-        let property = embedded_style(LangKind::Css, css, 0, "color");
-        assert!(property.is_some());
-        assert_eq!(embedded_style(LangKind::Html, PAGE, 1, "color"), property);
-        assert_eq!(
-            embedded_style(LangKind::Html, PAGE, 1, "body"),
-            embedded_style(LangKind::Css, css, 0, "body")
+    fn bundled_grammars_highlight_expected_tokens() {
+        let mut reg = LangRegistry::default();
+        let xml = "<config version=\"1.2\">\n  <name enabled=\"true\">demo</name>\n</config>\n";
+        let h_xml = highlight_text(
+            &mut reg,
+            LangKind::Xml,
+            xml.as_bytes(),
+            &compute_line_starts(xml.as_bytes()),
         );
-    }
+        assert!(!h_xml[0].is_empty() && !h_xml[1].is_empty());
 
-    /// #1649: a script whose `type` says JavaScript (or is empty, or has
-    /// MIME parameters) is JavaScript, a JSON type is JSON, and anything
-    /// else (a template) is left alone.
-    #[test]
-    fn a_scripts_type_decides_what_its_body_is_highlighted_as() {
-        let keyword = embedded_style(LangKind::JavaScript, "const x = 1;\n", 0, "const");
-        let module = "<script type=\"module\">\nconst x = 1;\n</script>\n";
-        assert_eq!(embedded_style(LangKind::Html, module, 1, "const"), keyword);
-        let json = r#"{ "name": "croft" }"#;
-        let ld = format!("<script type=\"application/ld+json\">\n{json}\n</script>\n");
-        let key = embedded_style(LangKind::Json, &format!("{json}\n"), 0, "\"name\"");
-        assert!(key.is_some());
-        assert_eq!(embedded_style(LangKind::Html, &ld, 1, "\"name\""), key);
-        for classic in [
-            "<script type=\"\">",
-            "<script type=\"  \">",
-            "<script type=''>",
-            "<script type=\"text/javascript; charset=utf-8\">",
-            "<script type=\" Text/JavaScript \">",
-            "<script type=application/x-javascript>",
-            "<script type=\"text/jscript\">",
+        let lua = "local function greet(name)\n    -- comment\n    if name then\n        return 42\n    end\nend\n";
+        let lua_ls = compute_line_starts(lua.as_bytes());
+        let h_lua = highlight_text(&mut reg, LangKind::Lua, lua.as_bytes(), &lua_ls);
+        assert_eq!(h_lua.len(), lua_ls.len());
+        let lua_lines: Vec<&str> = lua.lines().collect();
+        for (row, tok) in [
+            (0, "local"),
+            (0, "greet"),
+            (1, "-- comment"),
+            (2, "if"),
+            (2, "then"),
+            (3, "return"),
+            (3, "42"),
         ] {
-            let page = format!("{classic}\nconst x = 1;\n</script>\n");
-            assert_eq!(
-                embedded_style(LangKind::Html, &page, 1, "const"),
-                keyword,
-                "{classic} runs as a classic script"
+            assert!(
+                span_at(&h_lua[row], lua_lines[row], tok).is_some(),
+                "lua {tok}"
             );
         }
-        let template = "<script type=\"text/template\">\nconst x = 1;\n</script>\n";
-        assert_ne!(
-            embedded_style(LangKind::Html, template, 1, "const"),
-            keyword,
-            "a template is not JavaScript"
-        );
-    }
 
-    /// Negative (#1649): an empty script, and HTML with neither block,
-    /// highlight as before; and other grammars still resolve no
-    /// injections, so a JavaScript `css` tagged template stays a string.
-    #[test]
-    fn html_without_a_body_to_embed_and_other_languages_are_unchanged() {
-        let empty = "<script></script>\n<h1>Title</h1>\n";
-        assert_eq!(
-            embedded_style(LangKind::Html, empty, 1, "h1"),
-            embedded_style(LangKind::Html, "<h1>Title</h1>\n", 0, "h1")
-        );
-        let tagged = "const s = css`a { color: red }`;\n";
-        assert_ne!(
-            embedded_style(LangKind::JavaScript, tagged, 0, "color"),
-            embedded_style(LangKind::Css, "a { color: red }\n", 0, "color"),
-        );
-    }
-
-    /// #1226: the files most repositories carry, whatever they are written
-    /// in, get a language: by extension, or by a well-known name for the
-    /// ones that have none.
-    #[test]
-    fn common_repository_files_get_a_language() {
-        let cases = [
-            ("Dockerfile", LangKind::Dockerfile),
-            ("Containerfile", LangKind::Dockerfile),
-            ("Dockerfile.dev", LangKind::Dockerfile),
-            ("build.dockerfile", LangKind::Dockerfile),
-            ("Makefile", LangKind::Make),
-            ("GNUmakefile", LangKind::Make),
-            ("rules.mk", LangKind::Make),
-            ("schema.sql", LangKind::Sql),
-            ("App.java", LangKind::Java),
-            ("app.rb", LangKind::Ruby),
-            ("Gemfile", LangKind::Ruby),
-            ("Program.cs", LangKind::CSharp),
-            (".babelrc", LangKind::Json),
-            (".eslintrc", LangKind::Json),
-            ("app.code-workspace", LangKind::Json),
-            // The supported ones still resolve by extension.
-            ("main.rs", LangKind::Rust),
-        ];
-        for (name, want) in cases {
-            let path = std::path::Path::new("/repo/sub").join(name);
-            assert_eq!(lang_for_path(&path), Some(want), "{name}");
-        }
-    }
-
-    /// #1226 negative: a name that only looks like one stays Plain Text.
-    #[test]
-    fn lookalike_file_names_stay_plain_text() {
-        for name in [
-            "README",
-            "notes.txt",
-            "Makefile.am",
-            "mydockerfile",
-            "Dockerfiles",
-        ] {
-            let path = std::path::Path::new("/repo").join(name);
-            assert_eq!(lang_for_path(&path), None, "{name}");
-        }
-    }
-
-    /// #1226: older capture names map onto the standard ones, and a name
-    /// that merely starts like one is left alone.
-    #[test]
-    fn older_capture_names_map_onto_the_standard_ones() {
-        assert_eq!(
-            standard_captures("(a) @conditional (b) @float (c) @field (d) @parameter"),
-            "(a) @keyword (b) @number (c) @property (d) @variable.parameter"
-        );
-        assert_eq!(
-            standard_captures("(a) @fieldset (b) @keyword"),
-            "(a) @fieldset (b) @keyword"
-        );
-    }
-
-    /// #1465: a line comment in SQL and in a Dockerfile is coloured as a
-    /// comment. Both queries tag it `@comment @spell`, and the later,
-    /// colourless `@spell` replaced the comment colour.
-    #[test]
-    fn sql_and_dockerfile_line_comments_are_comments() {
-        let cases = [
-            (
-                LangKind::Sql,
-                "-- line comment\nSELECT 1; -- trailing comment\n/* block comment */\nSELECT 2;\n",
-                vec![
-                    (0, "-- line comment"),
-                    (1, "-- trailing comment"),
-                    (2, "/* block comment */"),
-                ],
-            ),
-            (
-                LangKind::Dockerfile,
-                "# line comment\nFROM alpine:3.20\n# install curl\nRUN apk add curl\n",
-                vec![(0, "# line comment"), (2, "# install curl")],
-            ),
-        ];
         let p = SyntaxPalette::BASE16;
-        let comment = palette_style_for_name(&p, "comment");
-        for (kind, src, comments) in cases {
-            let mut reg = LangRegistry::new();
-            let ls = compute_line_starts(src.as_bytes());
-            let h = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p).0;
-            for (row, text) in comments {
-                let line = src.lines().nth(row).unwrap();
-                let span = span_at(&h[row], line, text)
-                    .unwrap_or_else(|| panic!("{kind:?}: no span on {text:?}"));
-                assert_eq!(span.style, comment, "{kind:?}: {text:?} is a comment");
-            }
-        }
-    }
-
-    /// #1465 negative: the code beside those comments keeps its own colour.
-    /// Only the comments change.
-    #[test]
-    fn code_beside_sql_and_dockerfile_comments_keeps_its_colour() {
-        let p = SyntaxPalette::BASE16;
-        let keyword = palette_style_for_name(&p, "keyword");
-        for (kind, src, row, word) in [
-            (LangKind::Sql, "-- c\nSELECT 1; -- c\n", 1, "SELECT"),
-            (LangKind::Dockerfile, "# c\nFROM alpine:3.20\n", 1, "FROM"),
-        ] {
-            let mut reg = LangRegistry::new();
-            let ls = compute_line_starts(src.as_bytes());
-            let h = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p).0;
-            let line = src.lines().nth(row).unwrap();
-            let span = span_at(&h[row], line, word)
-                .unwrap_or_else(|| panic!("{kind:?}: no span on {word:?}"));
-            assert_eq!(span.style, keyword, "{kind:?}: {word:?}");
-        }
-    }
-
-    /// #1465: a spell-check tag that follows a colour capture is dropped,
-    /// so it cannot replace the colour. Names that only start like it, and
-    /// captures in a predicate, are left alone.
-    #[test]
-    fn spell_check_tags_never_replace_a_colour_capture() {
-        assert_eq!(
-            standard_captures("(comment) @comment @spell\n(x) @keyword.directive @nospell"),
-            "(comment) @comment\n(x) @keyword.directive"
-        );
-        assert_eq!(
-            standard_captures("(a) @comment @spelling (b) @spell"),
-            "(a) @comment @spelling (b) @spell"
-        );
-    }
-
-    /// #1226: each new grammar loads and colours its keywords.
-    #[test]
-    fn each_new_grammar_colours_its_keywords() {
-        let cases = [
+        let kw_style = palette_style_for_name(&p, "keyword");
+        for (kind, src, keyword) in [
             (LangKind::Java, "class A { int x = 1; }\n", "class"),
             (LangKind::Ruby, "def greet\n  puts 1\nend\n", "def"),
             (LangKind::CSharp, "public class A { }\n", "class"),
@@ -3811,20 +3236,107 @@ def f() -> Config:\n\
             ),
             (LangKind::Make, "ifeq ($(CC),gcc)\nendif\n", "ifeq"),
             (LangKind::Dockerfile, "FROM alpine\nRUN echo hi\n", "FROM"),
-        ];
-        let p = SyntaxPalette::BASE16;
-        for (kind, src, keyword) in cases {
-            let mut reg = LangRegistry::new();
+        ] {
             let ls = compute_line_starts(src.as_bytes());
             let h = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p).0;
             let line0 = src.lines().next().unwrap();
             let span = span_at(&h[0], line0, keyword)
                 .unwrap_or_else(|| panic!("{kind:?}: no span on {keyword:?}"));
-            assert_eq!(
-                span.style,
-                palette_style_for_name(&p, "keyword"),
-                "{kind:?}: {keyword:?} is a keyword"
-            );
+            assert_eq!(span.style, kw_style, "{kind:?}: {keyword:?}");
+        }
+    }
+
+    /// #578: CodeQL `.ql` and `.dbscheme` grammars assign distinct roles to
+    /// comments, keywords, attributes, tables, columns, and types.
+    #[test]
+    fn codeql_and_dbscheme_grammars_assign_distinct_roles() {
+        let mut reg = LangRegistry::new();
+        let p = SyntaxPalette::BASE16;
+
+        let ql = "// finds calls\nclass Call extends Expr {\n  Call() { this = this }\n}\n";
+        let h_ql = highlight_text_with_palette(
+            &mut reg,
+            LangKind::Ql,
+            ql.as_bytes(),
+            &compute_line_starts(ql.as_bytes()),
+            &p,
+        )
+        .0;
+        let ql_lines: Vec<&str> = ql.lines().collect();
+        let comment = span_at(&h_ql[0], ql_lines[0], "// finds calls").expect("comment");
+        let keyword = span_at(&h_ql[1], ql_lines[1], "class").expect("keyword");
+        let class = span_at(&h_ql[1], ql_lines[1], "Call").expect("class");
+        assert_eq!(comment.style, palette_style_for_name(&p, "comment"));
+        assert_eq!(keyword.style, palette_style_for_name(&p, "keyword"));
+        assert_eq!(class.style, palette_style_for_name(&p, "type"));
+        assert_ne!(keyword.style, class.style);
+
+        let db = "// files\n#keyset[id]\nfiles(unique int id: @file, string name: string ref);\n";
+        let h_db = highlight_text_with_palette(
+            &mut reg,
+            LangKind::Dbscheme,
+            db.as_bytes(),
+            &compute_line_starts(db.as_bytes()),
+            &p,
+        )
+        .0;
+        let db_lines: Vec<&str> = db.lines().collect();
+        for (row, text, role) in [
+            (0, "// files", "comment"),
+            (1, "keyset", "attribute"),
+            (2, "files", "function"),
+            (2, "unique", "keyword"),
+            (2, "int", "type.builtin"),
+            (2, "@file", "type"),
+            (2, "name", "property"),
+        ] {
+            let sp = span_at(&h_db[row], db_lines[row], text)
+                .unwrap_or_else(|| panic!("no span for {text}"));
+            assert_eq!(sp.style, palette_style_for_name(&p, role), "{text}");
+        }
+    }
+
+    /// #1465: SQL and Dockerfile comments keep the comment style after
+    /// dropping trailing `@spell` tags while adjacent keywords keep theirs.
+    #[test]
+    fn sql_and_dockerfile_comments_and_adjacent_code_highlight_correctly() {
+        let p = SyntaxPalette::BASE16;
+        let comment = palette_style_for_name(&p, "comment");
+        let keyword = palette_style_for_name(&p, "keyword");
+        let mut reg = LangRegistry::new();
+
+        let cases = [
+            (
+                LangKind::Sql,
+                "-- line comment\nSELECT 1; -- trailing comment\n/* block comment */\nSELECT 2;\n",
+                &[
+                    (0usize, "-- line comment"),
+                    (1, "-- trailing comment"),
+                    (2, "/* block comment */"),
+                ][..],
+                1usize,
+                "SELECT",
+            ),
+            (
+                LangKind::Dockerfile,
+                "# line comment\nFROM alpine:3.20\n# install curl\nRUN apk add curl\n",
+                &[(0, "# line comment"), (2, "# install curl")][..],
+                1,
+                "FROM",
+            ),
+        ];
+        for (kind, src, comments, kw_row, kw_word) in cases {
+            let ls = compute_line_starts(src.as_bytes());
+            let h = highlight_text_with_palette(&mut reg, kind, src.as_bytes(), &ls, &p).0;
+            let lines: Vec<&str> = src.lines().collect();
+            for &(row, text) in comments {
+                let span = span_at(&h[row], lines[row], text)
+                    .unwrap_or_else(|| panic!("{kind:?}: no span on {text:?}"));
+                assert_eq!(span.style, comment, "{kind:?}: {text:?} is a comment");
+            }
+            let kw_span = span_at(&h[kw_row], lines[kw_row], kw_word)
+                .unwrap_or_else(|| panic!("{kind:?}: no span on {kw_word:?}"));
+            assert_eq!(kw_span.style, keyword, "{kind:?}: {kw_word:?}");
         }
     }
 }

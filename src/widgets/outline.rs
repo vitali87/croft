@@ -540,7 +540,7 @@ impl OutlinePanel {
             spans.push(Span::raw("  ".repeat(depth)));
             spans.push(Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(cx.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.icon_fg(icon.color)),
             ));
             spans.push(Span::styled(
                 sym.name.clone(),
@@ -595,8 +595,37 @@ mod tests {
         }
     }
 
+    fn many(n: u32) -> Vec<OutlineSymbol> {
+        (0..n)
+            .map(|i| sym(&format!("f{i}"), OutlineKind::Function, 0, i, i))
+            .collect()
+    }
+
+    /// Render `p` into a `height`-row area at the origin.
+    fn render_rows(p: &mut OutlinePanel, height: u16) {
+        let area = Rect::new(0, 0, 30, height);
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+    }
+
+    fn rendered_text(p: &mut OutlinePanel, width: u16, height: u16) -> String {
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Desired height accounts for collapse state, the empty message row, and
+    /// the 50% cap of the shared region.
     #[test]
-    fn collapsed_is_header_plus_separator_expanded_grows() {
+    fn desired_height_tracks_collapse_content_and_half_cap() {
         let mut p = OutlinePanel::new();
         p.set_symbols(
             "a.rs".into(),
@@ -613,39 +642,49 @@ mod tests {
             3,
             "header + one symbol row + separator"
         );
+        p.set_symbols("a.rs".into(), vec![]);
+        assert_eq!(
+            p.desired_height(40),
+            3,
+            "header + one 'No symbols' row + separator"
+        );
+        p.set_symbols("a.rs".into(), many(50));
+        assert_eq!(
+            p.desired_height(20),
+            10,
+            "expanded caps at half the shared region"
+        );
     }
 
+    /// Wheel scrolling clamps to bounds and the scrollbar renders and jumps
+    /// only when the outline overflows the viewport.
     #[test]
-    fn expanded_caps_at_half_the_region() {
+    fn scrolling_clamps_and_scrollbar_tracks_overflow() {
+        let area = Rect::new(0, 0, 24, 6);
         let mut p = OutlinePanel::new();
-        let syms: Vec<_> = (0..50)
-            .map(|i| sym(&format!("f{i}"), OutlineKind::Function, 0, i, i))
-            .collect();
-        p.set_symbols("a.rs".into(), syms);
         p.toggle_collapse();
-        // A 50-symbol outline wants far more than 20 rows, but must never take
-        // more than half the shared region, leaving the other half to the tree.
-        assert_eq!(p.desired_height(20), 10);
-    }
 
-    #[test]
-    fn wheel_scroll_clamps_to_the_last_row() {
-        let mut p = OutlinePanel::new();
-        let syms: Vec<_> = (0..50)
-            .map(|i| sym(&format!("f{i}"), OutlineKind::Function, 0, i, i))
-            .collect();
-        p.set_symbols("a.rs".into(), syms);
-        p.toggle_collapse();
-        // Render at 20 rows tall (cap 10 → 9 symbol rows after header), so the
-        // viewport holds 9 of the 50 symbols.
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 10,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
+        // Body holds 4 rows; 3 symbols fit, so no bar is drawn.
+        p.set_symbols("a.rs".into(), many(3));
+        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        assert_eq!(
+            p.last_scrollbar,
+            Rect::default(),
+            "no scrollbar while the whole outline fits"
+        );
+
+        // 50 symbols overflow the 4-row body, so the bar shows on the right edge.
+        p.set_symbols("a.rs".into(), many(50));
+        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        assert_ne!(p.last_scrollbar, Rect::default(), "scrollbar on overflow");
+        assert_eq!(p.last_scrollbar.width, 1);
+        assert_eq!(
+            p.last_scrollbar.x,
+            area.x + area.width - 1,
+            "bar hugs the right edge"
+        );
+
+        render_rows(&mut p, 10);
         p.scroll_up(3);
         assert_eq!(p.scroll, 0, "cannot scroll above the first symbol");
         p.scroll_down(1000);
@@ -654,22 +693,22 @@ mod tests {
             50 - p.viewport_rows as usize,
             "scrolling stops with the last symbol at the viewport top"
         );
+
+        let tall = Rect::new(0, 0, 24, 12);
+        p.set_symbols("b.rs".into(), many(100));
+        p.draw(&ViewCx::default(), tall, &mut Buffer::empty(tall));
+        let bar = p.last_scrollbar;
+        assert!(bar.height > 0, "bar must have rendered");
+        p.scroll_to_bar_y(bar.y + bar.height - 1);
+        assert!(p.scroll > 0, "clicking low on the track scrolls down");
+        p.scroll_to_bar_y(bar.y);
+        assert_eq!(p.scroll, 0, "clicking the top returns to the first symbol");
     }
 
+    /// Caret tracking picks the innermost enclosing symbol, suppresses
+    /// redundant redraws, and resets when switching files.
     #[test]
-    fn empty_expanded_shows_one_message_row() {
-        let mut p = OutlinePanel::new();
-        p.set_symbols("a.rs".into(), vec![]);
-        p.toggle_collapse();
-        assert_eq!(
-            p.desired_height(40),
-            3,
-            "header + one 'No symbols' row + separator"
-        );
-    }
-
-    #[test]
-    fn follow_caret_picks_innermost_symbol() {
+    fn follow_caret_selects_innermost_and_resets_on_file_switch() {
         let mut p = OutlinePanel::new();
         p.set_symbols(
             "a.rs".into(),
@@ -683,13 +722,36 @@ mod tests {
         assert!(p.follow_caret(2));
         assert_eq!(p.current, Some(0), "only the class encloses line 2");
         assert!(!p.follow_caret(2), "no change returns false");
+
+        p.scroll = 3;
+        p.set_symbols(
+            "b.rs".into(),
+            vec![sym("g", OutlineKind::Function, 0, 0, 5)],
+        );
+        assert_eq!(p.scroll, 0);
+        assert_eq!(p.current, None);
     }
 
-    /// Render `p` into a `height`-row area at the origin.
-    fn render_rows(p: &mut OutlinePanel, height: u16) {
-        let area = Rect::new(0, 0, 30, height);
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
+    /// Row hit-testing maps visible rows to symbols and `jump_target` carries
+    /// the symbol's selection position.
+    #[test]
+    fn row_at_and_jump_target_map_clicks_to_symbols() {
+        let mut p = OutlinePanel::new();
+        let mut first = sym("a", OutlineKind::Function, 0, 12, 30);
+        first.character = 4;
+        p.set_symbols(
+            "a.rs".into(),
+            vec![first, sym("b", OutlineKind::Function, 0, 31, 35)],
+        );
+        p.toggle_collapse();
+        render_rows(&mut p, 6);
+        // header at y=0, first symbol row at y=1.
+        assert_eq!(p.row_at(0), None, "header row is not a symbol");
+        assert_eq!(p.row_at(1), Some(0));
+        assert_eq!(p.row_at(2), Some(1));
+        assert_eq!(p.row_at(3), None, "below the last symbol");
+        assert_eq!(p.jump_target(0), Some(("a.rs".into(), 12, 4)));
+        assert_eq!(p.jump_target(9), None);
     }
 
     /// #2751: a wheel step and a click read in the same burst: the click
@@ -710,8 +772,10 @@ mod tests {
         assert_eq!(p.row_at(y), drawn, "the row drawn there");
     }
 
+    /// #1326: swapped views keep independent scroll offsets, catch up with
+    /// caret moves on swap-in, and reset to top after a file switch.
     #[test]
-    fn a_swapped_in_view_keeps_its_own_scroll() {
+    fn swapped_views_keep_independent_scroll_and_catch_up() {
         let mut p = OutlinePanel::new();
         p.toggle_collapse();
         p.set_symbols("a.rs".into(), many(50));
@@ -724,29 +788,20 @@ mod tests {
         assert_eq!(p.scroll, 0, "the first view did not move");
         p.swap_view(&mut other);
         assert_eq!(p.scroll, 7, "the second view kept its offset");
-    }
+        p.swap_view(&mut other);
 
-    #[test]
-    fn a_swapped_out_view_follows_the_caret_and_the_file_when_swapped_back() {
-        let mut p = OutlinePanel::new();
-        p.toggle_collapse();
-        p.set_symbols("a.rs".into(), many(50));
-        render_rows(&mut p, 10);
-        let mut other = OutlineView::default();
-        p.swap_view(&mut other);
-        render_rows(&mut p, 10);
-        p.swap_view(&mut other);
         // The caret moves to symbol 30 while the other view is swapped out.
         assert!(p.follow_caret(30));
         assert!(p.scroll > 0, "the active view followed");
         p.swap_view(&mut other);
         assert!(
             p.row_at(p.first_row_y).is_some_and(|i| i <= 30)
+                && p.scroll <= 30
                 && 30 < p.scroll + p.visible_rows as usize,
             "the other view scrolls symbol 30 into sight when swapped in"
         );
-        p.scroll_up(1000);
         p.swap_view(&mut other);
+
         // A file switch while it is swapped out puts it back at the top, but
         // a wheel-scroll since its last catch-up is not undone.
         p.set_symbols("b.rs".into(), many(50));
@@ -758,172 +813,35 @@ mod tests {
         assert_eq!(p.scroll, 5, "no caret move, so no pull back");
     }
 
+    /// Empty-body status text distinguishes welcome ("No symbols"), pending
+    /// LSP ("Loading"), and #2587 parse failures until new symbols land.
     #[test]
-    fn switching_files_resets_scroll_and_current() {
-        let mut p = OutlinePanel::new();
-        p.set_symbols(
-            "a.rs".into(),
-            vec![sym("f", OutlineKind::Function, 0, 0, 5)],
-        );
-        p.follow_caret(2);
-        p.scroll = 3;
-        p.set_symbols(
-            "b.rs".into(),
-            vec![sym("g", OutlineKind::Function, 0, 0, 5)],
-        );
-        assert_eq!(p.scroll, 0);
-        assert_eq!(p.current, None);
-    }
-
-    #[test]
-    fn row_at_maps_clicks_to_symbols() {
-        let mut p = OutlinePanel::new();
-        p.set_symbols(
-            "a.rs".into(),
-            vec![
-                sym("a", OutlineKind::Function, 0, 0, 1),
-                sym("b", OutlineKind::Function, 0, 2, 3),
-            ],
-        );
-        p.toggle_collapse();
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 30,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        // header at y=0, first symbol row at y=1.
-        assert_eq!(p.row_at(0), None, "header row is not a symbol");
-        assert_eq!(p.row_at(1), Some(0));
-        assert_eq!(p.row_at(2), Some(1));
-        assert_eq!(p.row_at(3), None, "below the last symbol");
-    }
-
-    fn rendered_text(p: &mut OutlinePanel, width: u16, height: u16) -> String {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        let mut out = String::new();
-        for y in 0..height {
-            for x in 0..width {
-                out.push_str(buf[(x, y)].symbol());
-            }
-            out.push('\n');
-        }
-        out
-    }
-
-    #[test]
-    fn no_open_file_shows_no_symbols_not_loading() {
-        // On the welcome screen (no active editor) there is nothing to load, so
-        // the expanded panel must read "No symbols", never spin on "Loading".
+    fn empty_body_status_messages_reflect_loading_and_failure_states() {
         let mut p = OutlinePanel::new();
         p.toggle_collapse();
-        let text = rendered_text(&mut p, 24, 6);
-        assert!(text.contains("No symbols"), "got:\n{text}");
-        assert!(!text.contains("Loading"), "got:\n{text}");
-    }
 
-    #[test]
-    fn loading_shows_only_while_an_active_file_awaits_symbols() {
-        // A served file whose symbols have not arrived yet is the one case that
-        // legitimately reads "Loading".
-        let mut p = OutlinePanel::new();
+        let text = rendered_text(&mut p, 32, 6);
+        assert!(text.contains("No symbols"), "welcome screen got:\n{text}");
+        assert!(!text.contains("Loading"), "welcome screen got:\n{text}");
+
         p.set_syntax_symbols("a.rs".into(), vec![], true);
-        p.toggle_collapse();
-        let text = rendered_text(&mut p, 24, 6);
-        assert!(text.contains("Loading"), "got:\n{text}");
-    }
+        let text = rendered_text(&mut p, 32, 6);
+        assert!(text.contains("Loading"), "pending LSP got:\n{text}");
 
-    /// #2587: an outline that could not be read says so, and the next
-    /// symbols for the file replace the message.
-    #[test]
-    fn a_failed_outline_says_so_until_symbols_land() {
-        let mut p = OutlinePanel::new();
         p.set_failed("a.rs".into());
-        p.toggle_collapse();
         let text = rendered_text(&mut p, 32, 6);
-        assert!(text.contains("Could not read the outline"), "got:\n{text}");
-        assert!(!text.contains("Loading"), "got:\n{text}");
+        assert!(
+            text.contains("Could not read the outline"),
+            "failed outline got:\n{text}"
+        );
+        assert!(!text.contains("Loading"), "failed outline got:\n{text}");
+
         p.set_syntax_symbols("a.rs".into(), vec![], true);
         let text = rendered_text(&mut p, 32, 6);
-        assert!(text.contains("Loading"), "got:\n{text}");
-    }
+        assert!(text.contains("Loading"), "retry after failure got:\n{text}");
 
-    fn many(n: u32) -> Vec<OutlineSymbol> {
-        (0..n)
-            .map(|i| sym(&format!("f{i}"), OutlineKind::Function, 0, i, i))
-            .collect()
-    }
-
-    #[test]
-    fn scrollbar_appears_only_when_the_outline_overflows() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 24,
-            height: 6,
-        };
-        // Body holds 4 rows; 3 symbols fit, so no bar is drawn.
-        let mut p = OutlinePanel::new();
-        p.set_symbols("a.rs".into(), many(3));
-        p.toggle_collapse();
-        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        assert_eq!(
-            p.last_scrollbar,
-            Rect::default(),
-            "no scrollbar while the whole outline fits"
-        );
-
-        // 50 symbols overflow the 4-row body, so the bar shows on the rightmost
-        // column of the body.
-        let mut p = OutlinePanel::new();
-        p.set_symbols("a.rs".into(), many(50));
-        p.toggle_collapse();
-        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        assert_ne!(p.last_scrollbar, Rect::default(), "scrollbar on overflow");
-        assert_eq!(p.last_scrollbar.width, 1);
-        assert_eq!(
-            p.last_scrollbar.x,
-            area.x + area.width - 1,
-            "bar hugs the right edge"
-        );
-    }
-
-    #[test]
-    fn clicking_the_scrollbar_track_jumps_the_scroll() {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 24,
-            height: 12,
-        };
-        let mut p = OutlinePanel::new();
-        p.set_symbols("a.rs".into(), many(100));
-        p.toggle_collapse();
-        p.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
-        let bar = p.last_scrollbar;
-        assert!(bar.height > 0, "bar must have rendered");
-        p.scroll_to_bar_y(bar.y + bar.height - 1);
-        assert!(p.scroll > 0, "clicking low on the track scrolls down");
-        p.scroll_to_bar_y(bar.y);
-        assert_eq!(p.scroll, 0, "clicking the top returns to the first symbol");
-    }
-
-    #[test]
-    fn jump_target_carries_selection_position() {
-        let mut p = OutlinePanel::new();
-        let mut s = sym("f", OutlineKind::Function, 0, 12, 30);
-        s.character = 4;
-        p.set_symbols("a.rs".into(), vec![s]);
-        assert_eq!(p.jump_target(0), Some(("a.rs".into(), 12, 4)));
-        assert_eq!(p.jump_target(9), None);
+        p.set_symbols("a.rs".into(), vec![]);
+        let text = rendered_text(&mut p, 32, 6);
+        assert!(text.contains("No symbols"), "empty LSP reply got:\n{text}");
     }
 }

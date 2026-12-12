@@ -628,8 +628,9 @@ impl Widget for &mut PtyTerminal {
                 .find(|d| d.line < top_row && d.output_start <= top_row && top_row < d.output_end)
                 .and_then(|d| {
                     let (l, c) = d.input?;
-                    (d.output_start > l)
-                        .then(|| extract_selection_text(&term, l, c, d.output_start - 1, cols_last))
+                    (d.output_start > l).then(|| {
+                        extract_visible_selection_text(&term, l, c, d.output_start - 1, cols_last)
+                    })
                 })
                 .or_else(|| {
                     let ms = self.marks.lock().unwrap();
@@ -642,7 +643,7 @@ impl Widget for &mut PtyTerminal {
                     let now = self.clock_now(&term);
                     let last = ms.last().unwrap();
                     let c_line = last.line_rec - (now - last.clock_rec) as i32;
-                    (c_line < top_row).then(|| last_command_input_text(&term, &ms, now))
+                    (c_line < top_row).then(|| last_command_input_text(&term, &ms, now).0)
                 })
                 .filter(|t| !t.trim().is_empty());
             if let Some(text) = header {

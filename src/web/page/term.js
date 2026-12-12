@@ -746,8 +746,24 @@
     return this.modes.bracketedPaste ? '\x1b[200~' + text + '\x1b[201~' : text;
   };
 
+  // Whether a keydown event is a platform paste shortcut that must pass
+  // through to the browser so its `paste` event delivers the browser's
+  // clipboard instead of sending a key chord to croft (#1116).
+  function isPasteShortcut(ev, isMac) {
+    if (!ev) return false;
+    var key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    var isV = key === 'v' || ev.code === 'KeyV';
+    if (isMac) {
+      return !!(ev.metaKey && !ev.ctrlKey && !ev.altKey && isV);
+    }
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && isV) return true;
+    if (ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key === 'Insert') return true;
+    return false;
+  }
+
   var api = {
-    Terminal: Terminal, charWidth: charWidth, DEFAULT: DEFAULT, TRUE: TRUE,
+    Terminal: Terminal, charWidth: charWidth, isPasteShortcut: isPasteShortcut,
+    DEFAULT: DEFAULT, TRUE: TRUE,
     BOLD: BOLD, DIM: DIM, ITALIC: ITALIC, UNDERLINE: UNDERLINE, INVERSE: INVERSE,
     HIDDEN: HIDDEN, STRIKE: STRIKE
   };

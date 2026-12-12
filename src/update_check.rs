@@ -346,11 +346,14 @@ fn crate_version_published(version: &str) -> Option<bool> {
     let url = format!("{CRATES_IO_VERSION_URL}/{version}");
     let resp = http_agent(&url)
         .get(&url)
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call();
     match resp {
-        Ok(resp) => Some(crate_version_listed(&resp.into_string().ok()?, version)),
-        Err(ureq::Error::Status(404, _)) => Some(false),
+        Ok(mut resp) => Some(crate_version_listed(
+            &resp.body_mut().read_to_string().ok()?,
+            version,
+        )),
+        Err(ureq::Error::StatusCode(404)) => Some(false),
         Err(_) => None,
     }
 }
@@ -365,17 +368,17 @@ fn fetch_latest() -> Option<Option<Release>> {
 /// [`fetch_latest`] saying why it could not ask (#1844): the newest release
 /// this install can stage, `None` when there is none, or the reason.
 pub fn fetch_latest_checked() -> Result<Option<Release>, String> {
-    let resp = http_agent(RELEASES_LATEST_URL)
+    let mut resp = http_agent(RELEASES_LATEST_URL)
         .get(RELEASES_LATEST_URL)
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", concat!("croft/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| match e {
-            ureq::Error::Transport(_) => String::from(OFFLINE_REASON),
-            ureq::Error::Status(code, _) => format!("GitHub answered {code}"),
+            ureq::Error::StatusCode(code) => format!("GitHub answered {code}"),
+            _ => String::from(OFFLINE_REASON),
         })?;
     let unreadable = || String::from("GitHub's answer could not be read");
-    let body = resp.into_string().map_err(|_| unreadable())?;
+    let body = resp.body_mut().read_to_string().map_err(|_| unreadable())?;
     latest_from_release_json(&body).ok_or_else(unreadable)?;
     let triple =
         prebuilt_triple().filter(|_| crate::remote_prebuilt::eligible(env!("CARGO_MANIFEST_DIR")));
@@ -849,63 +852,242 @@ fn apply_staged_at(staged: &Path, target: &Path, tmp: &Path) -> std::io::Result<
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_binary_in_a_homebrew_cellar_is_homebrew_owned() {
-        for p in [
-            "/opt/homebrew/Cellar/croft/0.1.961/bin/croft",
-            "/usr/local/Cellar/croft/0.1.961/bin/croft",
-            "/home/linuxbrew/.linuxbrew/Cellar/croft/0.1.961/bin/croft",
-        ] {
-            assert_eq!(install_source(Path::new(p)), InstallSource::Homebrew, "{p}");
-        }
-    }
+    /// #1579: GitHub's v0.2.28 release with its macOS and Linux archives.
+    const RELEASE_0_2_28: &str = r#"{"tag_name":"v0.2.28","assets":[
+        {"name":"croft-aarch64-apple-darwin.tar.gz"},
+        {"name":"croft-x86_64-apple-darwin.tar.gz"},
+        {"name":"croft-x86_64-unknown-linux-musl.tar.gz"},
+        {"name":"croft-aarch64-unknown-linux-musl.tar.gz"},
+        {"name":"SHA256SUMS"},
+        {"name":"SHA256SUMS.sigstore.json"}]}"#;
 
+    /// Classifies Homebrew Cellar installs vs self-managed binaries, and maps
+    /// supported macOS/Linux OS+arch pairs to prebuilt release triples (#1579).
     #[test]
-    fn other_installs_are_self_managed() {
-        for p in [
-            "/Users/me/.cargo/bin/croft",
-            "/usr/local/bin/croft",
+    fn install_source_and_prebuilt_targets() {
+        for (path, expected) in [
+            (
+                "/opt/homebrew/Cellar/croft/0.1.961/bin/croft",
+                InstallSource::Homebrew,
+            ),
+            (
+                "/usr/local/Cellar/croft/0.1.961/bin/croft",
+                InstallSource::Homebrew,
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/croft/0.1.961/bin/croft",
+                InstallSource::Homebrew,
+            ),
+            ("/Users/me/.cargo/bin/croft", InstallSource::SelfManaged),
+            ("/usr/local/bin/croft", InstallSource::SelfManaged),
             // Another formula's Cellar is not ours, and a folder merely named
             // Cellar outside a Homebrew layout is not Homebrew.
-            "/opt/homebrew/Cellar/other/1.0/bin/croft",
-            "/Users/me/Cellar/notes/croft",
-            "/Users/me/Cellar/croft/target/release/croft",
-            "/Users/me/code/croft/target/release/croft",
-        ] {
-            assert_eq!(
-                install_source(Path::new(p)),
+            (
+                "/opt/homebrew/Cellar/other/1.0/bin/croft",
                 InstallSource::SelfManaged,
-                "{p}"
-            );
+            ),
+            ("/Users/me/Cellar/notes/croft", InstallSource::SelfManaged),
+            (
+                "/Users/me/Cellar/croft/target/release/croft",
+                InstallSource::SelfManaged,
+            ),
+            (
+                "/Users/me/code/croft/target/release/croft",
+                InstallSource::SelfManaged,
+            ),
+        ] {
+            assert_eq!(install_source(Path::new(path)), expected, "{path}");
+        }
+
+        for (os, arch, expected) in [
+            ("macos", "aarch64", Some("aarch64-apple-darwin")),
+            ("macos", "x86_64", Some("x86_64-apple-darwin")),
+            ("linux", "x86_64", Some("x86_64-unknown-linux-musl")),
+            ("linux", "aarch64", Some("aarch64-unknown-linux-musl")),
+            ("macos", "powerpc", None),
+            ("windows", "x86_64", None),
+            ("freebsd", "x86_64", None),
+        ] {
+            assert_eq!(prebuilt_triple_for(os, arch), expected, "{os}/{arch}");
         }
     }
 
+    /// Parses semver tags numerically, extracts GitHub release tags, formats
+    /// popup dates, and reads release publication date and per-target archive size.
     #[test]
-    fn versions_parse_with_or_without_the_v_and_compare_numerically() {
-        assert_eq!(parse_version("v0.1.800"), Some((0, 1, 800)));
-        assert_eq!(parse_version("0.1.9"), Some((0, 1, 9)));
-        assert_eq!(parse_version("0.1"), None);
-        assert_eq!(parse_version("0.1.9-dirty"), None);
-        assert!(is_newer("0.1.800", "0.1.799"));
-        assert!(is_newer("0.2.0", "0.1.999"), "numeric, not lexical");
-        assert!(!is_newer("0.1.799", "0.1.799"));
-        assert!(!is_newer("garbage", "0.1.799"), "unparseable never nags");
+    fn version_date_and_release_metadata_parsing() {
+        for (raw, expected) in [
+            ("v0.1.800", Some((0, 1, 800))),
+            ("0.1.9", Some((0, 1, 9))),
+            ("0.1", None),
+            ("0.1.9-dirty", None),
+        ] {
+            assert_eq!(parse_version(raw), expected, "{raw}");
+        }
+        for (label, candidate, current, expected) in [
+            ("patch bump", "0.1.800", "0.1.799", true),
+            ("numeric, not lexical", "0.2.0", "0.1.999", true),
+            ("equal versions", "0.1.799", "0.1.799", false),
+            ("unparseable never nags", "garbage", "0.1.799", false),
+        ] {
+            assert_eq!(is_newer(candidate, current), expected, "{label}");
+        }
+
+        for (json, expected) in [
+            (
+                r#"{"tag_name":"v0.1.900","name":"croft v0.1.900","assets":[]}"#,
+                Some("0.1.900"),
+            ),
+            (r#"{"message":"Not Found"}"#, None),
+            ("not json", None),
+        ] {
+            assert_eq!(
+                latest_from_release_json(json).as_deref(),
+                expected,
+                "{json}"
+            );
+        }
+
+        for (date, expected) in [
+            ("2026-03-03", Some("Mar 3, 2026")),
+            ("2026-12-31", Some("Dec 31, 2026")),
+            ("2026-13-01", None),
+            ("2026-00-10", None),
+            ("2026-01-32", None),
+            ("26-01-01", None),
+            ("2026-1-1", None),
+            ("soon", None),
+        ] {
+            assert_eq!(date_label(date).as_deref(), expected, "{date}");
+        }
+
+        let json = r#"{"tag_name":"v0.2.90","published_at":"2026-03-03T17:04:11Z","assets":[
+            {"name":"croft-x86_64-apple-darwin.tar.gz","size":33700000},
+            {"name":"croft-x86_64-unknown-linux-musl.tar.gz","size":21329278},
+            {"name":"SHA256SUMS","size":828},
+            {"name":"SHA256SUMS.sigstore.json","size":10119}]}"#;
+        assert_eq!(
+            release_details(json, "0.2.90".into(), Some("x86_64-apple-darwin")),
+            Release {
+                version: "0.2.90".into(),
+                published: Some("2026-03-03".into()),
+                size: Some(33_700_000),
+            }
+        );
+        let built = release_details(json, "0.2.90".into(), None);
+        assert_eq!(
+            (built.published.as_deref(), built.size),
+            (Some("2026-03-03"), None)
+        );
+        let elsewhere = release_details(json, "0.2.90".into(), Some("riscv64gc-unknown-linux-gnu"));
+        assert_eq!(elsewhere.size, None, "no archive for this machine");
+        assert_eq!(
+            release_details(r#"{"published_at":"soon"}"#, "1.0.0".into(), None),
+            Release::from("1.0.0"),
+            "an unreadable date is left out"
+        );
     }
 
+    /// #1579: a release is offered only when a verified archive for this target
+    /// or an unyanked crates.io version exists, and crates.io failures stay `None`.
     #[test]
-    fn the_release_tag_is_read_from_github_json() {
-        let json = r#"{"tag_name":"v0.1.900","name":"croft v0.1.900","assets":[]}"#;
-        assert_eq!(latest_from_release_json(json).as_deref(), Some("0.1.900"));
-        assert_eq!(latest_from_release_json(r#"{"message":"Not Found"}"#), None);
-        assert_eq!(latest_from_release_json("not json"), None);
+    fn installable_release_checks_archives_and_crates_io() {
+        let listed = r#"{"version":{"num":"0.2.28","yanked":false}}"#;
+        for (label, json, ver, expected) in [
+            ("listed unyanked", listed, "0.2.28", true),
+            ("another version", listed, "0.2.29", false),
+            (
+                "yanked version",
+                r#"{"version":{"num":"0.2.28","yanked":true}}"#,
+                "0.2.28",
+                false,
+            ),
+            (
+                "missing version error",
+                r#"{"errors":[{"detail":"crate `croft-software` does not have a version `0.2.28`"}]}"#,
+                "0.2.28",
+                false,
+            ),
+            ("non-json html", "<html>", "0.2.28", false),
+        ] {
+            assert_eq!(crate_version_listed(json, ver), expected, "{label}");
+        }
+
+        let not_on_crates_io = |_: &str| Some(false);
+        assert_eq!(
+            installable_release(RELEASE_0_2_28, None, &not_on_crates_io),
+            Some(None)
+        );
+        assert_eq!(
+            installable_release(
+                RELEASE_0_2_28,
+                Some("riscv64gc-unknown-linux-gnu"),
+                &not_on_crates_io
+            ),
+            Some(None),
+            "an archive for some other machine does not count"
+        );
+
+        let asked = std::cell::RefCell::new(Vec::new());
+        let on_crates_io = |v: &str| {
+            asked.borrow_mut().push(v.to_string());
+            Some(v == "0.2.28")
+        };
+        assert_eq!(
+            installable_release(RELEASE_0_2_28, None, &on_crates_io),
+            Some(Some("0.2.28".to_string()))
+        );
+        assert_eq!(
+            *asked.borrow(),
+            ["0.2.28"],
+            "crates.io is asked for the tag"
+        );
+
+        for triple in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-musl",
+        ] {
+            assert_eq!(
+                installable_release(RELEASE_0_2_28, Some(triple), &not_on_crates_io),
+                Some(Some("0.2.28".to_string())),
+                "{triple}"
+            );
+        }
+
+        // An archive without SHA256SUMS or its sigstore bundle is not usable.
+        let unsummed =
+            r#"{"tag_name":"v0.2.29","assets":[{"name":"croft-x86_64-apple-darwin.tar.gz"}]}"#;
+        let unsigned = r#"{"tag_name":"v0.2.29","assets":[
+            {"name":"croft-x86_64-apple-darwin.tar.gz"},{"name":"SHA256SUMS"}]}"#;
+        assert_eq!(
+            installable_release(unsummed, Some("x86_64-apple-darwin"), &not_on_crates_io),
+            Some(None)
+        );
+        assert_eq!(
+            installable_release(unsigned, Some("x86_64-apple-darwin"), &not_on_crates_io),
+            Some(None)
+        );
+        assert_eq!(
+            installable_release("not json", None, &|_| Some(true)),
+            Some(None)
+        );
+
+        // A crates.io failure propagates as `None`, unless a matching archive bypasses it.
+        assert_eq!(installable_release(RELEASE_0_2_28, None, &|_| None), None);
+        assert_eq!(
+            installable_release(RELEASE_0_2_28, Some("x86_64-apple-darwin"), &|_| None),
+            Some(Some("0.2.28".to_string()))
+        );
     }
 
+    /// Cache throttling (`should_query`), offer filtering (`offer_from`),
+    /// `dismiss` persistence, detail replacement, and legacy JSON compatibility.
     #[test]
-    fn the_network_is_asked_once_a_day() {
+    fn cache_throttle_offers_dismiss_and_details() {
         let fresh = CheckCache {
             checked_at: 1_000_000,
             latest: Some("0.1.5".into()),
-            dismissed: None,
             ..CheckCache::default()
         };
         assert!(!should_query(&fresh, 1_000_000 + 3600));
@@ -918,17 +1100,13 @@ mod tests {
             should_query(&fresh, 1_000_000 - 60),
             "a stamp from the future is stale, not a gag"
         );
-    }
 
-    #[test]
-    fn an_offer_needs_a_newer_undismissed_release() {
         let mut cache = CheckCache {
             checked_at: 1,
             latest: Some("0.1.5".into()),
-            dismissed: None,
             ..CheckCache::default()
         };
-        let offered = |cache: &CheckCache| offer_from(cache, "0.1.4").map(|r| r.version);
+        let offered = |c: &CheckCache| offer_from(c, "0.1.4").map(|r| r.version);
         assert_eq!(offered(&cache).as_deref(), Some("0.1.5"));
         assert_eq!(offer_from(&cache, "0.1.5"), None, "already current");
         assert_eq!(offer_from(&cache, "0.1.6"), None, "ahead of the release");
@@ -940,263 +1118,104 @@ mod tests {
             Some("0.1.6"),
             "a newer release than the dismissed one is offered"
         );
-    }
 
-    #[test]
-    fn dismiss_persists_through_the_cache_file() {
+        // A new answer replaces details with the version so stale sizes never linger.
+        let mut details = CheckCache::default();
+        details.set_latest(Some(Release {
+            version: "0.2.90".into(),
+            published: Some("2026-03-03".into()),
+            size: Some(1),
+        }));
+        details.set_latest(Some(Release::from("0.2.91")));
+        assert_eq!(details.latest_release(), Some(Release::from("0.2.91")));
+        details.set_latest(None);
+        assert_eq!(details, CheckCache::default());
+
+        // Persistence: dismiss preserves other fields, missing dir loads default,
+        // and legacy cache files without published/size still load.
         let dir = tempfile::tempdir().unwrap();
         CheckCache {
             checked_at: 7,
             latest: Some("0.1.5".into()),
-            dismissed: None,
             ..CheckCache::default()
         }
         .save(dir.path())
         .unwrap();
         dismiss(dir.path(), "0.1.5").unwrap();
-        let cache = CheckCache::load(dir.path());
-        assert_eq!(cache.dismissed.as_deref(), Some("0.1.5"));
+        let loaded = CheckCache::load(dir.path());
+        assert_eq!(loaded.dismissed.as_deref(), Some("0.1.5"));
         assert_eq!(
-            cache.latest.as_deref(),
+            loaded.latest.as_deref(),
             Some("0.1.5"),
             "dismiss keeps the rest"
         );
-        assert_eq!(cache.checked_at, 7);
+        assert_eq!(loaded.checked_at, 7);
         assert_eq!(
             CheckCache::load(&dir.path().join("nowhere")),
             CheckCache::default(),
             "a missing file is an empty cache"
         );
+        std::fs::write(
+            dir.path().join(CACHE_FILE),
+            r#"{"checked_at":5,"latest":"0.2.90","dismissed":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            CheckCache::load(dir.path()).latest_release(),
+            Some(Release::from("0.2.90"))
+        );
     }
 
-    /// A failed or blocked request is throttled like a successful one:
-    /// the stamp advances so the next launch does not pay the timeout
-    /// again, and the empty answer never offers anything.
+    /// Background checks stamp failed attempts so they throttle for a day,
+    /// clear stale cached offers on an uninstallable answer (#1579), and
+    /// keep stale cached offers when the network request fails (#1579).
     #[test]
-    fn a_failed_check_is_stamped_and_not_retried_until_the_interval() {
-        let dir = tempfile::tempdir().unwrap();
-        let check = UpdateCheck::start_with(dir.path().to_path_buf(), "0.1.0".into(), || None);
+    fn background_check_throttles_failures_and_updates_cached_offers() {
+        let failed_dir = tempfile::tempdir().unwrap();
+        let check =
+            UpdateCheck::start_with(failed_dir.path().to_path_buf(), "0.1.0".into(), || None);
         assert_eq!(check.wait(), None);
-        let cache = CheckCache::load(dir.path());
+        let cache = CheckCache::load(failed_dir.path());
         assert!(cache.checked_at > 0, "the failed attempt is stamped");
         assert_eq!(cache.latest, None);
         assert!(
             !should_query(&cache, cache.checked_at + 60),
             "not asked again for a day"
         );
-        // A later successful fetch after the interval offers normally.
-        let check = UpdateCheck::start_with(dir.path().to_path_buf(), "0.1.0".into(), || {
-            Some(Some("0.2.0".into()))
-        });
+        let throttled =
+            UpdateCheck::start_with(failed_dir.path().to_path_buf(), "0.1.0".into(), || {
+                Some(Some("0.2.0".into()))
+            });
         assert_eq!(
-            check.wait(),
+            throttled.wait(),
             None,
             "inside the interval the cache answers, and it is empty"
         );
-    }
 
-    #[test]
-    fn apply_refuses_a_planted_symlink_at_the_temp_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("staged");
-        std::fs::write(&staged, b"new").unwrap();
-        let target = dir.path().join("bin").join("croft");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"old").unwrap();
-        let victim = dir.path().join("victim");
-        std::fs::write(&victim, b"precious").unwrap();
-        // The temp name carries a clock nonce, so plant the symlink at the
-        // exact name the next call will use by exercising the helper.
-        let tmp = temp_name(target.parent().unwrap());
-        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
-        assert!(
-            apply_staged_at(&staged, &target, &tmp).is_err(),
-            "an existing entry is refused"
-        );
-        assert_eq!(
-            std::fs::read(&victim).unwrap(),
-            b"precious",
-            "the symlink target is untouched"
-        );
-        assert_eq!(std::fs::read(&target).unwrap(), b"old");
-    }
-
-    #[test]
-    fn staging_builds_the_published_crate_into_the_cache_root() {
-        let cmd = stage_command(PathBuf::from("/x/cargo"), "0.1.900", Path::new("/c/staged"));
-        assert_eq!(cmd.get_program(), "/x/cargo");
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(
-            args,
-            [
-                "install",
-                "croft-software",
-                "--version",
-                "0.1.900",
-                "--locked",
-                "--root",
-                "/c/staged"
-            ]
-        );
-        assert_eq!(
-            staged_binary_path(Path::new("/c")),
-            PathBuf::from("/c/staged/bin/croft")
-        );
-    }
-
-    #[test]
-    fn apply_copies_the_staged_binary_over_the_target_executably() {
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("staged").join("bin").join("croft");
-        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
-        std::fs::write(&staged, b"#!/bin/sh\necho new\n").unwrap();
-        let target = dir.path().join("bin").join("croft");
-        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        std::fs::write(&target, b"old").unwrap();
-        apply_staged(&staged, &target).unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"#!/bin/sh\necho new\n");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-            assert_eq!(mode & 0o111, 0o111, "executable by everyone: {mode:o}");
+        let clear_dir = tempfile::tempdir().unwrap();
+        CheckCache {
+            checked_at: 1,
+            latest: Some("0.2.28".into()),
+            ..CheckCache::default()
         }
-        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".croft-update-")
-            })
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "no temp file survives a successful swap"
-        );
-        assert!(
-            apply_staged(&dir.path().join("missing"), &target).is_err(),
-            "a missing staged binary is an error, not a silent no-op"
-        );
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            b"#!/bin/sh\necho new\n",
-            "the failed apply left the target alone"
-        );
-    }
-    #[test]
-    fn a_release_binary_is_staged_without_building() {
-        use crate::remote_prebuilt::{NotPublished, Signature};
-        let tmp = tempfile::tempdir().unwrap();
-        let release = tmp.path().join("release-croft");
-        std::fs::write(&release, b"release bytes").unwrap();
-        let staged = tmp.path().join("staged/bin/croft");
-        let built = std::cell::Cell::new(0);
-        let build = || {
-            built.set(built.get() + 1);
-            std::process::Command::new("sh")
-                .args(["-c", "echo compiled; exit 0"])
-                .output()
-        };
-        let asked = std::cell::RefCell::new(Vec::new());
-        let found = |v: &str, t: &str| {
-            asked.borrow_mut().push(format!("{v} {t}"));
-            Ok((release.clone(), Signature::Verified))
-        };
-        let (event, log) = stage_update(
-            "0.2.0",
-            &staged,
-            Some(("x86_64-unknown-linux-musl", &found)),
-            &build,
-        );
-        assert_eq!(event, UpdateEvent::Ready);
-        assert_eq!(std::fs::read(&staged).unwrap(), b"release bytes");
-        assert_eq!(built.get(), 0, "no compile");
-        assert_eq!(*asked.borrow(), ["0.2.0 x86_64-unknown-linux-musl"]);
-        assert!(log.contains("signature verified"), "{log}");
+        .save(clear_dir.path())
+        .unwrap();
+        let check = UpdateCheck::start_with(clear_dir.path().to_path_buf(), "0.2.3".into(), || {
+            Some(None)
+        });
+        assert_eq!(check.wait(), None);
+        assert_eq!(CheckCache::load(clear_dir.path()).latest, None);
 
-        // No binary for that release: build as before.
-        let missing = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
-            Err(anyhow::Error::new(NotPublished(String::from("x"))))
-        };
-        let (event, log) = stage_update("0.2.1", &staged, Some(("t", &missing)), &build);
-        assert_eq!((event, built.get()), (UpdateEvent::Ready, 1));
-        assert!(
-            log.contains("v0.2.1 has no release binary for t; building instead"),
-            "{log}"
-        );
-        assert!(log.contains("compiled"), "{log}");
-
-        // A release that fails its checks is refused, and built instead.
-        let forged = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
-            anyhow::bail!("does not match SHA256SUMS")
-        };
-        let (_, log) = stage_update("0.2.2", &staged, Some(("t", &forged)), &build);
-        assert!(log.contains("refused (does not match SHA256SUMS)"), "{log}");
-        assert_eq!(built.get(), 2);
-
-        // No release target (macOS, a source build): only the build.
-        let failing = || {
-            std::process::Command::new("sh")
-                .args(["-c", "echo broken >&2; exit 1"])
-                .output()
-        };
-        let (event, log) = stage_update("0.2.3", &staged, None, &failing);
-        assert_eq!(event, UpdateEvent::Failed);
-        assert!(log.contains("broken"), "{log}");
-    }
-
-    /// #1844: a release server out of reach is not crates.io out of reach
-    /// (cargo honours a proxy this client does not), so the build still
-    /// runs. When it cannot run either, the network is named as the reason.
-    #[test]
-    fn an_unreachable_release_server_still_builds_and_names_the_network_if_that_fails() {
-        use crate::remote_prebuilt::{Signature, Unreachable};
-        let tmp = tempfile::tempdir().unwrap();
-        let staged = tmp.path().join("staged/bin/croft");
-        let offline = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
-            Err(Unreachable {
-                url: String::from(
-                    "https://github.com/vitali87/croft/releases/download/v9/SHA256SUMS",
-                ),
-                detail: String::from("Dns Failed: resolve dns name 'github.com:443'"),
-            }
-            .into())
-        };
-        let built = std::cell::Cell::new(0);
-        let build = || {
-            built.set(built.get() + 1);
-            std::process::Command::new("true").output()
-        };
-        let (event, _) = stage_update("9.0.0", &staged, Some(("t", &offline)), &build);
-        assert_eq!(event, UpdateEvent::Ready, "crates.io was reachable");
-        assert_eq!(built.get(), 1);
-
-        let no_cargo = || -> std::io::Result<std::process::Output> {
-            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
-        };
-        let (event, log) = stage_update("9.0.0", &staged, Some(("t", &offline)), &no_cargo);
-        assert_eq!(event, UpdateEvent::Failed);
-        assert_eq!(failure_reason(&log), OFFLINE_REASON, "{log}");
-    }
-
-    /// #1844: the popup says why a staging failed in a few words.
-    #[test]
-    fn a_failure_reason_names_the_network_cargo_or_the_build() {
-        let cargo_offline = "    Updating crates.io index\nwarning: spurious network error \
-                             (3 tries remaining): [6] Couldn't resolve host name";
-        assert_eq!(failure_reason(cargo_offline), OFFLINE_REASON);
-        assert!(
-            failure_reason("failed to run cargo: No such file or directory")
-                .starts_with("cargo was not found")
-        );
-        assert_eq!(
-            failure_reason("error[E0425]: cannot find value"),
-            "the build failed"
-        );
+        let keep_dir = tempfile::tempdir().unwrap();
+        CheckCache {
+            checked_at: 1,
+            latest: Some("0.2.28".into()),
+            ..CheckCache::default()
+        }
+        .save(keep_dir.path())
+        .unwrap();
+        let check = UpdateCheck::start_with(keep_dir.path().to_path_buf(), "0.2.3".into(), || None);
+        assert_eq!(check.wait().map(|r| r.version).as_deref(), Some("0.2.28"));
     }
 
     /// #1844: a check the user asks for always asks, says when it could
@@ -1247,250 +1266,207 @@ mod tests {
         );
     }
 
-    /// #1579: GitHub's v0.2.28 release with its macOS and Linux archives.
-    const RELEASE_0_2_28: &str = r#"{"tag_name":"v0.2.28","assets":[
-        {"name":"croft-aarch64-apple-darwin.tar.gz"},
-        {"name":"croft-x86_64-apple-darwin.tar.gz"},
-        {"name":"croft-x86_64-unknown-linux-musl.tar.gz"},
-        {"name":"croft-aarch64-unknown-linux-musl.tar.gz"},
-        {"name":"SHA256SUMS"},
-        {"name":"SHA256SUMS.sigstore.json"}]}"#;
-
-    /// #1579: the issue's case. v0.2.28 is tagged but crates.io stops at
-    /// 0.2.3, so a machine with no release target could only run a
-    /// `cargo install --version 0.2.28` that fails: nothing is offered.
+    /// Verifies `stage_command` / `staged_binary_path` layout and that
+    /// `stage_update` copies a verified release binary without compiling while
+    /// falling back to cargo when unpublished, refused, or without a target.
     #[test]
-    fn a_release_with_no_crate_and_no_archive_for_this_machine_is_not_offered() {
-        let not_on_crates_io = |_: &str| Some(false);
+    fn stage_update_prefers_verified_prebuilt_and_falls_back_to_build() {
+        use crate::remote_prebuilt::{NotPublished, Signature};
+        let cmd = stage_command(PathBuf::from("/x/cargo"), "0.1.900", Path::new("/c/staged"));
+        assert_eq!(cmd.get_program(), "/x/cargo");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
-            installable_release(RELEASE_0_2_28, None, &not_on_crates_io),
-            Some(None)
+            args,
+            [
+                "install",
+                "croft-software",
+                "--version",
+                "0.1.900",
+                "--locked",
+                "--root",
+                "/c/staged"
+            ]
         );
         assert_eq!(
-            installable_release(
-                RELEASE_0_2_28,
-                Some("riscv64gc-unknown-linux-gnu"),
-                &not_on_crates_io
-            ),
-            Some(None),
-            "an archive for some other machine does not count"
+            staged_binary_path(Path::new("/c")),
+            PathBuf::from("/c/staged/bin/croft")
         );
-    }
 
-    /// #1579: either route makes the release installable: its archive for
-    /// this machine, or the version on crates.io.
-    #[test]
-    fn a_release_is_offered_when_its_archive_or_its_crate_exists() {
-        let asked = std::cell::RefCell::new(Vec::new());
-        let on_crates_io = |v: &str| {
-            asked.borrow_mut().push(v.to_string());
-            Some(v == "0.2.28")
+        let tmp = tempfile::tempdir().unwrap();
+        let release = tmp.path().join("release-croft");
+        std::fs::write(&release, b"release bytes").unwrap();
+        let staged = tmp.path().join("staged/bin/croft");
+        let built = std::cell::Cell::new(0);
+        let build = || {
+            built.set(built.get() + 1);
+            std::process::Command::new("sh")
+                .args(["-c", "echo compiled; exit 0"])
+                .output()
         };
-        assert_eq!(
-            installable_release(RELEASE_0_2_28, None, &on_crates_io),
-            Some(Some("0.2.28".to_string()))
+        let asked = std::cell::RefCell::new(Vec::new());
+        let found = |v: &str, t: &str| {
+            asked.borrow_mut().push(format!("{v} {t}"));
+            Ok((release.clone(), Signature::Verified))
+        };
+        let (event, log) = stage_update(
+            "0.2.0",
+            &staged,
+            Some(("x86_64-unknown-linux-musl", &found)),
+            &build,
         );
-        assert_eq!(
-            *asked.borrow(),
-            ["0.2.28"],
-            "crates.io is asked for the tag"
+        assert_eq!(event, UpdateEvent::Ready);
+        assert_eq!(std::fs::read(&staged).unwrap(), b"release bytes");
+        assert_eq!(built.get(), 0, "no compile");
+        assert_eq!(*asked.borrow(), ["0.2.0 x86_64-unknown-linux-musl"]);
+        assert!(log.contains("signature verified"), "{log}");
+
+        // No binary for that release: build as before.
+        let missing = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
+            Err(anyhow::Error::new(NotPublished(String::from("x"))))
+        };
+        let (event, log) = stage_update("0.2.1", &staged, Some(("t", &missing)), &build);
+        assert_eq!((event, built.get()), (UpdateEvent::Ready, 1));
+        assert!(
+            log.contains("v0.2.1 has no release binary for t; building instead"),
+            "{log}"
         );
-        for triple in [
-            "aarch64-apple-darwin",
-            "x86_64-apple-darwin",
-            "x86_64-unknown-linux-musl",
-        ] {
-            assert_eq!(
-                installable_release(RELEASE_0_2_28, Some(triple), &|_| Some(false)),
-                Some(Some("0.2.28".to_string())),
-                "{triple}"
-            );
-        }
-        // An archive without the checksums `stage_update` verifies is not one.
-        let unsummed =
-            r#"{"tag_name":"v0.2.29","assets":[{"name":"croft-x86_64-apple-darwin.tar.gz"}]}"#;
-        assert_eq!(
-            installable_release(unsummed, Some("x86_64-apple-darwin"), &|_| Some(false)),
-            Some(None)
-        );
-        // Nor without the signature bundle `remote_prebuilt` refuses to go
-        // without: only the crate route is left, and here it is missing.
-        let unsigned = r#"{"tag_name":"v0.2.29","assets":[
-            {"name":"croft-x86_64-apple-darwin.tar.gz"},{"name":"SHA256SUMS"}]}"#;
-        assert_eq!(
-            installable_release(unsigned, Some("x86_64-apple-darwin"), &|_| Some(false)),
-            Some(None)
-        );
-        assert_eq!(
-            installable_release("not json", None, &|_| Some(true)),
-            Some(None)
-        );
+        assert!(log.contains("compiled"), "{log}");
+
+        // A release that fails its checks is refused, and built instead.
+        let forged = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
+            anyhow::bail!("does not match SHA256SUMS")
+        };
+        let (_, log) = stage_update("0.2.2", &staged, Some(("t", &forged)), &build);
+        assert!(log.contains("refused (does not match SHA256SUMS)"), "{log}");
+        assert_eq!(built.get(), 2);
+
+        // No release target (source build): only the build runs.
+        let failing = || {
+            std::process::Command::new("sh")
+                .args(["-c", "echo broken >&2; exit 1"])
+                .output()
+        };
+        let (event, log) = stage_update("0.2.3", &staged, None, &failing);
+        assert_eq!(event, UpdateEvent::Failed);
+        assert!(log.contains("broken"), "{log}");
     }
 
-    /// A crates.io request that fails is a failed check, not a "no": the
-    /// caller keeps its cached offer instead of clearing it for a day.
+    /// #1844: an unreachable release server still falls back to cargo, and
+    /// `failure_reason` distinguishes offline, missing cargo, and build errors.
     #[test]
-    fn a_crates_io_failure_is_not_an_uninstallable_answer() {
-        assert_eq!(installable_release(RELEASE_0_2_28, None, &|_| None), None);
-        // An archive for this machine needs no crates.io answer at all.
-        assert_eq!(
-            installable_release(RELEASE_0_2_28, Some("x86_64-apple-darwin"), &|_| None),
-            Some(Some("0.2.28".to_string()))
-        );
-    }
-
-    /// The popup's Released and Size rows come from the release JSON the
-    /// check already fetched: the size only when staging downloads this
-    /// machine's archive, since a crates.io build downloads something else.
-    #[test]
-    fn release_details_read_the_date_and_this_machines_archive_size() {
-        let json = r#"{"tag_name":"v0.2.90","published_at":"2026-03-03T17:04:11Z","assets":[
-            {"name":"croft-x86_64-apple-darwin.tar.gz","size":33700000},
-            {"name":"croft-x86_64-unknown-linux-musl.tar.gz","size":21329278},
-            {"name":"SHA256SUMS","size":828},
-            {"name":"SHA256SUMS.sigstore.json","size":10119}]}"#;
-        let details = release_details(json, "0.2.90".into(), Some("x86_64-apple-darwin"));
-        assert_eq!(
-            details,
-            Release {
-                version: "0.2.90".into(),
-                published: Some("2026-03-03".into()),
-                size: Some(33_700_000),
+    fn stage_update_unreachable_fallback_and_failure_reasons() {
+        use crate::remote_prebuilt::{Signature, Unreachable};
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join("staged/bin/croft");
+        let offline = |_: &str, _: &str| -> anyhow::Result<(PathBuf, Signature)> {
+            Err(Unreachable {
+                url: String::from(
+                    "https://github.com/vitali87/croft/releases/download/v9/SHA256SUMS",
+                ),
+                detail: String::from("Dns Failed: resolve dns name 'github.com:443'"),
             }
+            .into())
+        };
+        let built = std::cell::Cell::new(0);
+        let build = || {
+            built.set(built.get() + 1);
+            std::process::Command::new("true").output()
+        };
+        let (event, _) = stage_update("9.0.0", &staged, Some(("t", &offline)), &build);
+        assert_eq!(event, UpdateEvent::Ready, "crates.io was reachable");
+        assert_eq!(built.get(), 1);
+
+        let no_cargo = || -> std::io::Result<std::process::Output> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let (event, log) = stage_update("9.0.0", &staged, Some(("t", &offline)), &no_cargo);
+        assert_eq!(event, UpdateEvent::Failed);
+        assert_eq!(failure_reason(&log), OFFLINE_REASON, "{log}");
+
+        let cargo_offline = "    Updating crates.io index\nwarning: spurious network error \
+                             (3 tries remaining): [6] Couldn't resolve host name";
+        assert_eq!(failure_reason(cargo_offline), OFFLINE_REASON);
+        assert!(
+            failure_reason("failed to run cargo: No such file or directory")
+                .starts_with("cargo was not found")
         );
-        let built = release_details(json, "0.2.90".into(), None);
         assert_eq!(
-            (built.published.as_deref(), built.size),
-            (Some("2026-03-03"), None)
-        );
-        let elsewhere = release_details(json, "0.2.90".into(), Some("riscv64gc-unknown-linux-gnu"));
-        assert_eq!(elsewhere.size, None, "no archive for this machine");
-        let bare = release_details(r#"{"published_at":"soon"}"#, "1.0.0".into(), None);
-        assert_eq!(
-            bare,
-            Release::from("1.0.0"),
-            "an unreadable date is left out"
+            failure_reason("error[E0425]: cannot find value"),
+            "the build failed"
         );
     }
 
+    /// Atomic binary replacement sets executable permissions, cleans up temp
+    /// files, and leaves the installed target untouched on error.
     #[test]
-    fn dates_read_the_way_the_popup_writes_them() {
-        assert_eq!(date_label("2026-03-03").as_deref(), Some("Mar 3, 2026"));
-        assert_eq!(date_label("2026-12-31").as_deref(), Some("Dec 31, 2026"));
-        for bad in [
-            "2026-13-01",
-            "2026-00-10",
-            "2026-01-32",
-            "26-01-01",
-            "2026-1-1",
-            "soon",
-        ] {
-            assert_eq!(date_label(bad), None, "{bad}");
-        }
-    }
-
-    /// A new answer replaces the details with the version, so a size read
-    /// for one release is never shown beside another.
-    #[test]
-    fn the_cache_keeps_details_with_their_version() {
-        let mut cache = CheckCache::default();
-        cache.set_latest(Some(Release {
-            version: "0.2.90".into(),
-            published: Some("2026-03-03".into()),
-            size: Some(1),
-        }));
-        cache.set_latest(Some(Release::from("0.2.91")));
-        assert_eq!(cache.latest_release(), Some(Release::from("0.2.91")));
-        cache.set_latest(None);
-        assert_eq!(cache, CheckCache::default());
-        // A cache written before the details existed still loads.
+    fn apply_copies_the_staged_binary_over_the_target_executably() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(CACHE_FILE),
-            r#"{"checked_at":5,"latest":"0.2.90","dismissed":null}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            CheckCache::load(dir.path()).latest_release(),
-            Some(Release::from("0.2.90"))
-        );
-    }
-
-    #[test]
-    fn crates_io_says_which_versions_cargo_can_install() {
-        let listed = r#"{"version":{"num":"0.2.28","yanked":false}}"#;
-        assert!(crate_version_listed(listed, "0.2.28"));
-        assert!(!crate_version_listed(listed, "0.2.29"), "another version");
-        assert!(!crate_version_listed(
-            r#"{"version":{"num":"0.2.28","yanked":true}}"#,
-            "0.2.28"
-        ));
-        assert!(!crate_version_listed(
-            r#"{"errors":[{"detail":"crate `croft-software` does not have a version `0.2.28`"}]}"#,
-            "0.2.28"
-        ));
-        assert!(!crate_version_listed("<html>", "0.2.28"));
-    }
-
-    /// #1579: macOS stages the release's own archive, as Linux does, so it
-    /// no longer depends on crates.io keeping up with every tag.
-    #[test]
-    fn macos_and_linux_have_release_targets() {
-        assert_eq!(
-            prebuilt_triple_for("macos", "aarch64"),
-            Some("aarch64-apple-darwin")
-        );
-        assert_eq!(
-            prebuilt_triple_for("macos", "x86_64"),
-            Some("x86_64-apple-darwin")
-        );
-        assert_eq!(
-            prebuilt_triple_for("linux", "x86_64"),
-            Some("x86_64-unknown-linux-musl")
-        );
-        assert_eq!(
-            prebuilt_triple_for("linux", "aarch64"),
-            Some("aarch64-unknown-linux-musl")
-        );
-        assert_eq!(prebuilt_triple_for("macos", "powerpc"), None);
-        assert_eq!(prebuilt_triple_for("windows", "x86_64"), None);
-        assert_eq!(prebuilt_triple_for("freebsd", "x86_64"), None);
-    }
-
-    /// #1579: a version cached before croft asked whether it can be
-    /// installed is dropped once the check says it cannot, rather than
-    /// being offered from the cache every day.
-    #[test]
-    fn an_uninstallable_answer_clears_a_cached_offer() {
-        let dir = tempfile::tempdir().unwrap();
-        CheckCache {
-            checked_at: 1,
-            latest: Some("0.2.28".into()),
-            dismissed: None,
-            ..CheckCache::default()
+        let staged = dir.path().join("staged").join("bin").join("croft");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"#!/bin/sh\necho new\n").unwrap();
+        let target = dir.path().join("bin").join("croft");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        apply_staged(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"#!/bin/sh\necho new\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "executable by everyone: {mode:o}");
         }
-        .save(dir.path())
-        .unwrap();
-        let check =
-            UpdateCheck::start_with(dir.path().to_path_buf(), "0.2.3".into(), || Some(None));
-        assert_eq!(check.wait(), None);
-        assert_eq!(CheckCache::load(dir.path()).latest, None);
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".croft-update-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file survives a successful swap"
+        );
+        assert!(
+            apply_staged(&dir.path().join("missing"), &target).is_err(),
+            "a missing staged binary is an error, not a silent no-op"
+        );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"#!/bin/sh\necho new\n",
+            "the failed apply left the target alone"
+        );
     }
 
-    /// #1579 negative: a request that fails keeps what the cache knew, as
-    /// before; only an answer replaces it.
+    /// Security regression: exclusive temp creation refuses a pre-planted
+    /// symlink so neither the symlink victim nor the target is overwritten.
     #[test]
-    fn a_failed_request_keeps_the_cached_offer() {
+    fn apply_refuses_a_planted_symlink_at_the_temp_name() {
         let dir = tempfile::tempdir().unwrap();
-        CheckCache {
-            checked_at: 1,
-            latest: Some("0.2.28".into()),
-            dismissed: None,
-            ..CheckCache::default()
-        }
-        .save(dir.path())
-        .unwrap();
-        let check = UpdateCheck::start_with(dir.path().to_path_buf(), "0.2.3".into(), || None);
-        assert_eq!(check.wait().map(|r| r.version).as_deref(), Some("0.2.28"));
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, b"new").unwrap();
+        let target = dir.path().join("bin").join("croft");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        // The temp name carries a clock nonce, so plant the symlink at the
+        // exact name the next call will use by exercising the helper.
+        let tmp = temp_name(target.parent().unwrap());
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert!(
+            apply_staged_at(&staged, &target, &tmp).is_err(),
+            "an existing entry is refused"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"precious",
+            "the symlink target is untouched"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
     }
 }

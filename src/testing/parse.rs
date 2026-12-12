@@ -50,30 +50,134 @@ const PYTEST_OUTCOMES: [(&str, TestStatus); 6] = [
     (" XPASS", TestStatus::Passed),
 ];
 
+/// Whether `s` is a pytest node ID (`file.py::test` or
+/// `file.py::test[param with spaces]`). Whitespace is allowed only inside the
+/// trailing `[...]` parametrize suffix in the test-name portion (after `::`),
+/// so brackets in directory names (`tests/[unit]/test_a.py::test_a`) stay
+/// valid while session chrome and prose are still rejected.
+fn is_pytest_node_id(s: &str) -> bool {
+    let Some(test_start) = s
+        .find(".py::")
+        .map(|i| i + ".py::".len())
+        .or_else(|| s.find("::").map(|i| i + "::".len()))
+    else {
+        return false;
+    };
+    let test_part = &s[test_start..];
+    if test_part.is_empty() {
+        return false;
+    }
+    match test_part.find('[') {
+        Some(open) => {
+            let head = &s[..test_start + open];
+            !head.contains(char::is_whitespace) && s.ends_with(']')
+        }
+        None => !s.contains(char::is_whitespace),
+    }
+}
+
+/// Whether `inner` (the trimmed content inside trailing `[...]`) is pytest's
+/// progress percentage (`50%`) or `console_output_style = count` (`1/10`).
+fn is_pytest_progress_bracket(inner: &str) -> bool {
+    let t = inner.trim();
+    if let Some(pct) = t.strip_suffix('%') {
+        let p = pct.trim();
+        return !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some((done, total)) = t.split_once('/') {
+        let (d, tot) = (done.trim(), total.trim());
+        return !d.is_empty()
+            && !tot.is_empty()
+            && d.bytes().all(|b| b.is_ascii_digit())
+            && tot.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Whether `tok` is a pytest `console_output_style = times` duration token
+/// (e.g. `598.1us`, `1.23ms`, `0.12s`, `42ns`, `1.5m`, `12µs`).
+fn is_pytest_duration(tok: &str) -> bool {
+    let num = tok
+        .strip_suffix("ms")
+        .or_else(|| tok.strip_suffix("us"))
+        .or_else(|| tok.strip_suffix("µs"))
+        .or_else(|| tok.strip_suffix("μs"))
+        .or_else(|| tok.strip_suffix("ns"))
+        .or_else(|| tok.strip_suffix('s'))
+        .or_else(|| tok.strip_suffix('m'))
+        .or_else(|| tok.strip_suffix('h'));
+    let Some(num) = num else {
+        return false;
+    };
+    !num.is_empty()
+        && num.bytes().any(|b| b.is_ascii_digit())
+        && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Whether the trimmed text after `<OUTCOME>` on a `pytest -v` line is valid
+/// pytest trailing chrome: empty, a `[ NN%]` / `[N/M]` progress indicator, a
+/// `console_output_style = times` duration (`598.1us`), or a parenthesised
+/// `(reason)` with any of those trailing indicators. Rejects trailing
+/// fragments like `[foo] FAILED [100%]` when an outcome word appears inside a
+/// spaced parameter ID.
+fn is_pytest_outcome_tail(tail: &str) -> bool {
+    let mut rest = tail.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(inner) = rest.strip_suffix(']')
+        && let Some((prefix, bracket)) = inner.rsplit_once('[')
+        && (prefix.is_empty() || prefix.ends_with(' '))
+        && is_pytest_progress_bracket(bracket)
+    {
+        rest = prefix.trim_end();
+    }
+    if !rest.is_empty() {
+        let (prefix, last) = match rest.rsplit_once(' ') {
+            Some((p, l)) => (p.trim_end(), l),
+            None => ("", rest),
+        };
+        if is_pytest_duration(last) {
+            rest = prefix;
+        }
+    }
+    rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')'))
+}
+
 /// Parse a single line of `pytest -v` output into a [`TestCase`], or `None`
 /// when the line is not a per-test result (session chrome, tracebacks, the
 /// short-summary lines). A result line is `<node-id> <OUTCOME>` optionally
-/// followed by a reason and the `[ NN%]` progress: the node ID must contain
-/// `::` and no whitespace, which excludes prose that happens to name a test.
-/// Under pytest-xdist the line is `[gwN] [ NN%] <OUTCOME> <node-id>` instead
-/// (#1503); see [`parse_xdist_line`].
+/// followed by a `(reason)` and the `[ NN%]` progress: the node ID must
+/// contain `::` and have no whitespace outside its trailing `[...]`
+/// parametrize suffix, which keeps spaced IDs (`test_words[hello world]`)
+/// while excluding prose that happens to name a test. Under pytest-xdist the
+/// line is `[gwN] [ NN%] <OUTCOME> <node-id>` instead (#1503); see
+/// [`parse_xdist_line`].
 pub fn parse_pytest_line(line: &str) -> Option<TestCase> {
     if let Some(case) = parse_xdist_line(line) {
         return Some(case);
     }
+    let mut best: Option<(usize, &str, TestStatus)> = None;
     for (word, status) in PYTEST_OUTCOMES {
-        if let Some((name, rest)) = line.split_once(word)
-            && name.contains("::")
-            && !name.contains(char::is_whitespace)
-            && (rest.is_empty() || rest.starts_with(' '))
-        {
-            return Some(TestCase {
-                name: name.to_string(),
-                status,
-            });
+        for (idx, _) in line.match_indices(word) {
+            let name = &line[..idx];
+            let rest = &line[idx + word.len()..];
+            let tail = rest.trim();
+            if is_pytest_node_id(name)
+                && (rest.is_empty() || rest.starts_with(' '))
+                && is_pytest_outcome_tail(tail)
+                && best.is_none_or(|(best_idx, _, _)| idx < best_idx)
+            {
+                best = Some((idx, name, status));
+                break;
+            }
         }
     }
-    None
+    best.map(|(_, name, status)| TestCase {
+        name: name.to_string(),
+        status,
+    })
 }
 
 /// A pytest-xdist `-v` result (#1503): pytest's terminal reporter writes a
@@ -123,9 +227,10 @@ fn xdist_node_id(rest: &str) -> Option<&str> {
 
 /// Parse a single line of `pytest --collect-only -q` output into a discovered
 /// node ID, or `None` for the blank line and the `N tests collected in Xs`
-/// tally (both contain whitespace or lack the `::` a node ID always has).
+/// tally (which lack `::` or have whitespace outside a `[...]` parametrize
+/// suffix).
 pub fn parse_pytest_collect_line(line: &str) -> Option<String> {
-    (line.contains("::") && !line.contains(char::is_whitespace)).then(|| line.to_string())
+    is_pytest_node_id(line).then(|| line.to_string())
 }
 
 /// The extensions a JS/TS test file can carry. A vitest ID's first ` > `
@@ -418,6 +523,121 @@ mod tests {
         assert!(parse_pytest_line("tests/test_sample.py:7: AssertionError").is_none());
         assert!(parse_pytest_line("collecting ... collected 7 items").is_none());
         assert!(parse_pytest_line("").is_none());
+    }
+
+    #[test]
+    fn pytest_parametrize_ids_with_spaces_are_discovered_and_reported() {
+        // Discovery (`pytest --collect-only -q`).
+        for id in [
+            "tests/unit/test_text.py::test_words[hello world]",
+            "tests/unit/test_text.py::test_words[a b c]",
+            "tests/unit/test_text.py::test_sizes[big input]",
+            "tests/unit/test_text.py::test_nested[a [b] c]",
+            "tests/unit/test_text.py::test_brackets[]]",
+            "tests/[unit]/test_a.py::test_a",
+            "tests[old]/test_simple.py::test_ok",
+            "tests[old]/test_simple.py::test_ok[hello world]",
+        ] {
+            assert_eq!(parse_pytest_collect_line(id).as_deref(), Some(id));
+        }
+        assert!(parse_pytest_collect_line("WARNING: foo::bar [not an id]").is_none());
+        assert!(parse_pytest_collect_line("tests/unit/test_text.py::test_a[unclosed").is_none());
+
+        // Verbose results (`pytest -v`).
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_words[hello world] PASSED                [ 25%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_words[hello world]");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_sizes[big input] FAILED                  [ 50%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_sizes[big input]");
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_msg[status PASSED] FAILED                [ 75%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_msg[status PASSED]");
+        assert_eq!(c.status, TestStatus::Failed);
+
+        // Outcome-like tokens inside a spaced parameter ID must not spoof an
+        // earlier verdict or truncate the node ID.
+        let c = parse_pytest_line(
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo] FAILED           [100%]",
+        )
+        .unwrap();
+        assert_eq!(
+            c.name,
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo]"
+        );
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line(
+            "tests/test_a.py::test_a[foo] PASSED [bar] FAILED                       [100%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/test_a.py::test_a[foo] PASSED [bar]");
+        assert_eq!(c.status, TestStatus::Failed);
+
+        // Brackets in directory names stay valid in verbose results too.
+        let c = parse_pytest_line("tests/[unit]/test_a.py::test_a PASSED                  [ 50%]")
+            .unwrap();
+        assert_eq!(c.name, "tests/[unit]/test_a.py::test_a");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests[old]/test_simple.py::test_ok[hello world] PASSED                 [100%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests[old]/test_simple.py::test_ok[hello world]");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests/unit/test_text.py::test_a[hello world] SKIPPED (see [foo] PASSED) [100%]",
+        )
+        .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_a[hello world]");
+        assert_eq!(c.status, TestStatus::Skipped);
+
+        // `console_output_style = count` (`[1/1]`) and `times` (`598.1us`).
+        let c = parse_pytest_line("tests/test_sample.py::test_ok PASSED [1/1]").unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_ok");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c =
+            parse_pytest_line("tests/unit/test_text.py::test_words[hello world] PASSED [ 1/10]")
+                .unwrap();
+        assert_eq!(c.name, "tests/unit/test_text.py::test_words[hello world]");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line("tests/test_sample.py::test_ok PASSED 598.1us").unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_ok");
+        assert_eq!(c.status, TestStatus::Passed);
+
+        let c = parse_pytest_line(
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo] FAILED 1.23ms",
+        )
+        .unwrap();
+        assert_eq!(
+            c.name,
+            "tests/test_ids.py::test_bar[hello world] PASSED [foo]"
+        );
+        assert_eq!(c.status, TestStatus::Failed);
+
+        let c = parse_pytest_line("tests/test_sample.py::test_skip SKIPPED (not now) 12us [1/3]")
+            .unwrap();
+        assert_eq!(c.name, "tests/test_sample.py::test_skip");
+        assert_eq!(c.status, TestStatus::Skipped);
+
+        assert!(
+            parse_pytest_line("See tests/unit/test_text.py::test_words[hello world] PASSED here")
+                .is_none()
+        );
     }
 
     /// #1503: under pytest-xdist (`-n auto` in addopts) `pytest -v` prints

@@ -101,8 +101,13 @@ pub enum CliCommand {
     /// external dependency); sessions started by an older croft under dtach keep
     /// reattaching through dtach until they end.
     Attach {
-        /// Workspace folder to open (defaults to the current directory).
+        /// Workspace folder to open (defaults to the current directory), or a
+        /// live session ID shown by `croft ls`.
         path: Option<PathBuf>,
+        /// Reattach to a specific live session ID shown by `croft ls` (for
+        /// example a detached per-window session like `0db7-a1b2`).
+        #[arg(long, conflicts_with_all = ["solo", "path"])]
+        session: Option<String>,
         /// Open an independent viewport on the workspace instead of joining
         /// the shared screen: your own croft process (scroll and navigate
         /// freely) with edits to shared files replicated between
@@ -194,6 +199,10 @@ pub enum CliCommand {
         /// Workspace recorded in the session sidecar for `croft ls`.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// End the inner croft when the last local terminal window closes
+        /// without an explicit detach (`Cmd+K Shift+Q`).
+        #[arg(long, default_value_t = false)]
+        ephemeral: bool,
         /// The inner command after `--` (the real croft invocation).
         #[arg(last = true)]
         inner: Vec<String>,
@@ -477,9 +486,9 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Configure Ghostty for Croft: forward every croft chord (Cmd+T, Cmd+W,
-    /// Cmd+[ / Cmd+], Cmd+1..9, etc.) to croft as a CSI-u sequence instead of
-    /// letting Ghostty's own keybinds (new_tab, goto_tab, ...) swallow them.
+    /// Configure Ghostty for Croft: forward croft chords as CSI-u sequences
+    /// instead of letting Ghostty's own keybinds swallow them (`Cmd` chords on
+    /// macOS; colliding `Ctrl+Shift` chords on Linux).
     SetupGhostty {
         /// Skip confirmation prompt
         #[arg(short, long, default_value_t = false)]
@@ -538,4 +547,26 @@ pub enum CliCommand {
         #[arg(short, long, default_value_t = false)]
         yes: bool,
     },
+    /// Sign this machine into Croft Cloud so running croft instances appear in
+    /// your remote web dashboard (end-to-end encrypted).
+    Login {
+        /// Control plane URL (default: https://app.croft.software, or CROFT_CLOUD_URL).
+        #[arg(long)]
+        server: Option<String>,
+        /// Display name for this machine in the dashboard (default: hostname).
+        #[arg(long)]
+        name: Option<String>,
+        /// E2E Vault Passphrase (prefer the interactive prompt or CROFT_VAULT_PASSPHRASE).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Do not auto-host plain `croft` launches (only sync explicit `croft attach` sessions).
+        #[arg(long, default_value_t = false)]
+        no_auto_host: bool,
+    },
+    /// Sign this machine out of Croft Cloud, revoke its device token, and stop the daemon.
+    Logout,
+    /// Show Croft Cloud sign-in and daemon status for this machine.
+    Status,
+    /// Run the background Croft Cloud connector daemon for this machine.
+    Daemon,
 }

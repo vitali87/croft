@@ -18,6 +18,11 @@ impl CursorBlink {
         self.anchor = Instant::now();
     }
 
+    pub fn until_next_phase(&self) -> Duration {
+        let nanos = self.anchor.elapsed().as_nanos() % HALF.as_nanos();
+        HALF - Duration::from_nanos(nanos as u64)
+    }
+
     pub fn visible_phase(&self) -> bool {
         let elapsed = self.anchor.elapsed();
         let phases = (elapsed.as_millis() / HALF.as_millis()) as u64;

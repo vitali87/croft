@@ -25,6 +25,9 @@ impl Cli {
         ) {
             return Ok(());
         }
+        if self.command.is_none() {
+            crate::cold_pager::trigger_prewarm();
+        }
         // macOS launchd starts croft with a 256-fd soft limit; the editor's
         // PTYs/watchers/LSPs and especially the spawned cross-link (~250
         // rlibs open at once) need far more. Children inherit the raise.
@@ -59,7 +62,11 @@ impl Cli {
                     crate::remote::RemoteOutcome::Exited => Ok(()),
                 }
             }
-            Some(CliCommand::Attach { path, solo }) => crate::session_cli::attach(path, solo),
+            Some(CliCommand::Attach {
+                path,
+                session,
+                solo,
+            }) => crate::session_cli::attach(path, session, solo),
             Some(CliCommand::Record { path, out, stop }) => {
                 crate::session_record::record(path, out, stop)
             }
@@ -115,6 +122,7 @@ impl Cli {
                 serve,
                 socket,
                 workspace,
+                ephemeral,
                 inner,
             }) => {
                 if probe {
@@ -122,7 +130,18 @@ impl Cli {
                 }
                 let socket = socket.context("session-host requires --socket")?;
                 let code = if serve {
-                    crate::session_host::serve(&socket, workspace.as_deref(), &inner)?
+                    crate::session_host::serve_with_options(
+                        &socket,
+                        workspace.as_deref(),
+                        &inner,
+                        ephemeral,
+                    )?
+                } else if ephemeral {
+                    crate::session_host::attach_or_create_ephemeral(
+                        &socket,
+                        workspace.as_deref(),
+                        &inner,
+                    )?
                 } else {
                     crate::session_host::attach_or_create(&socket, workspace.as_deref(), &inner)?
                 };
@@ -606,6 +625,15 @@ impl Cli {
             Some(CliCommand::InstallLauncher { path, user, yes }) => {
                 install_launcher(path, user, yes)
             }
+            Some(CliCommand::Login {
+                server,
+                name,
+                passphrase,
+                no_auto_host,
+            }) => crate::cloud::auth::login(server, name, passphrase, !no_auto_host),
+            Some(CliCommand::Logout) => crate::cloud::auth::logout(),
+            Some(CliCommand::Status) => crate::cloud::auth::status(),
+            Some(CliCommand::Daemon) => crate::cloud::daemon::run(),
             None => {
                 let path = self
                     .path
@@ -613,6 +641,21 @@ impl Cli {
                 let cwd = std::env::current_dir().context("reading the current directory")?;
                 let (path, open_file, open_at) = split_launch_location(&path, self.open_file, &cwd);
                 let (path, open_file, folders) = resolve_workspace(&path, open_file)?;
+                if !self.inner_hosted
+                    && open_at.is_none()
+                    && folders.is_empty()
+                    && std::io::IsTerminal::is_terminal(&std::io::stdin())
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                    && let Some(persist_on_close) = crate::cloud::auto_host_persist_on_close()
+                {
+                    return crate::cloud::run_auto_hosted(
+                        &path,
+                        open_file.as_deref(),
+                        self.zen,
+                        self.restore_session.as_deref(),
+                        persist_on_close,
+                    );
+                }
                 crate::app::run(
                     path,
                     self.restore_session,

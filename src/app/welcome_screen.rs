@@ -1591,7 +1591,7 @@ impl App {
         Some(WelcomeBakeKey {
             layout: *self.overlays.welcome.layout()?,
             cell: self.cell_pixel?,
-            bg: self.theme_bg_pixel(),
+            bg: self.welcome_bg_pixel(),
             light: self.theme.is_light(),
             protocol: self.inline_protocol,
         })

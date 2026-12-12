@@ -1290,6 +1290,15 @@ impl App {
         self.terminals.iter().map(|t| t.peek_pending_bytes()).sum()
     }
 
+    /// Monotonic wrapping sum of all PTY output bytes read across open
+    /// terminals, independent of `drain_terminals_dirty`.
+    pub(super) fn total_terminals_output_bytes(&self) -> u64 {
+        self.terminals
+            .iter()
+            .map(|t| t.total_output_bytes())
+            .fold(0u64, u64::wrapping_add)
+    }
+
     pub(super) fn terminal_at_pos(&self, col: u16, row: u16) -> Option<usize> {
         self.terminals
             .iter()
@@ -1629,35 +1638,44 @@ impl App {
             for f in t.drain_finished_commands() {
                 // Empty output included (#1488): see the scan loop below.
                 build_scans.push((t.uid(), f.cwd.clone(), f.cmd.clone(), f.output.clone()));
-                // Durable command history: every finished command with a
-                // known text is recorded (cwd, exit, duration, timestamp)
-                // for the Ctrl+Shift+R cross-session search.
-                if !f.cmd.trim().is_empty() {
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    self.command_history
-                        .append(crate::command_history::HistoryEntry {
-                            // The durable history is on disk and cross-
-                            // session: a typed `export KEY=…` is masked
-                            // like any other persisted text (#360).
-                            cmd: crate::triggers::mask_text(f.cmd.trim(), &self.triggers, false),
-                            cwd: f
-                                .cwd
-                                .as_deref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
-                            host: f.host.clone().unwrap_or_default(),
-                            exit: f.exit,
-                            dur_ms: f.dur.as_millis() as u64,
-                            ts,
-                        });
-                }
-                if let Some(p) = self.pending_debug_launch.as_ref()
-                    && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
-                {
-                    settled_launch = Some(f.exit);
+                // Durable command history and debug-launch settlement require
+                // OSC 133 marks authenticated by this pane's per-spawn nonce,
+                // so untrusted program output cannot poison cross-session
+                // history, hijack autosuggestions, or forge build success.
+                if f.authenticated {
+                    let clean_cmd = crate::command_history::sanitize_history_command(&f.cmd);
+                    if !clean_cmd.is_empty() {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        // Use the completion-time cwd/host already verified against
+                        // the kernel at 133;D in the reader thread (so a later `cd`
+                        // before UI drain cannot misattribute earlier completions).
+                        let cwd = f
+                            .cwd
+                            .as_deref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let host = f.host.clone().unwrap_or_default();
+                        self.command_history
+                            .append(crate::command_history::HistoryEntry {
+                                // The durable history is on disk and cross-
+                                // session: a typed `export KEY=…` is masked
+                                // like any other persisted text (#360).
+                                cmd: crate::triggers::mask_text(&clean_cmd, &self.triggers, false),
+                                cwd,
+                                host,
+                                exit: f.exit,
+                                dur_ms: f.dur.as_millis() as u64,
+                                ts,
+                            });
+                    }
+                    if let Some(p) = self.pending_debug_launch.as_ref()
+                        && finished_settles_pending(t.uid(), &f.cmd, p.pane, &p.command)
+                    {
+                        settled_launch = Some(f.exit);
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.

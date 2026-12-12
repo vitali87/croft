@@ -256,6 +256,33 @@ impl ListPicker {
         self.selected = self.visible_count().saturating_sub(1);
     }
 
+    /// Restore a saved filter query, caret, selection, and scroll offset after
+    /// rebuilding the picker's rows (e.g. toggling a row in the Settings hub).
+    /// Prefers the row with `preferred_id` if it still matches the filter;
+    /// otherwise clamps `fallback_selected` into the remaining matches.
+    pub fn restore_view(
+        &mut self,
+        query: String,
+        cursor: usize,
+        preferred_id: &str,
+        fallback_selected: usize,
+        scroll: usize,
+    ) {
+        self.cursor = cursor.min(picker_query::char_count(&query));
+        self.query = query;
+        let matches = self.matches();
+        if matches.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        self.selected = matches
+            .iter()
+            .position(|&row_idx| self.rows[row_idx].id == preferred_id)
+            .unwrap_or_else(|| fallback_selected.min(matches.len() - 1));
+        self.scroll = scroll.min(self.selected);
+    }
+
     /// The matched-row index at screen row `y`, if `y` lands on a visible row.
     /// The renderer records the rows it drew the list in (`last_list`), so
     /// this and it stay in lock-step whatever the theme's anatomy. Used to

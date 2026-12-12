@@ -19,6 +19,7 @@ use ratatui::{
 
 use crate::icons::for_outline_kind;
 use crate::lsp::manager::WorkspaceSymbolItem;
+use crate::widgets::file_finder::fuzzy_score;
 use crate::widgets::picker_colours;
 use crate::widgets::picker_query;
 
@@ -55,12 +56,15 @@ impl WorkspaceSymbolPicker {
         }
     }
 
-    /// Install the newest reply's rows. Every reply answers a different
-    /// query (stale ones are dropped upstream), so the selection restarts
-    /// at the top: keeping row 5 of the previous set would hand Enter a
-    /// symbol the user never picked.
+    /// Install the newest reply's rows, ranked against the active query (#1120)
+    /// so exact, prefix, word-boundary, substring, and subsequence matches
+    /// appear in relevance order regardless of the order language servers
+    /// returned them, and non-matching rows are dropped. Every reply answers a
+    /// different query (stale ones are dropped upstream), so the selection
+    /// restarts at the top: keeping row 5 of the previous set would hand Enter
+    /// a symbol the user never picked.
     pub fn set_results(&mut self, results: Vec<WorkspaceSymbolItem>) {
-        self.results = results;
+        self.results = rank_workspace_symbols(&self.query, results);
         self.loading = false;
         self.selected = 0;
         self.scroll = 0;
@@ -122,6 +126,178 @@ impl WorkspaceSymbolPicker {
         let idx = self.scroll + (y - list_top) as usize;
         (idx < self.results.len()).then_some(idx)
     }
+}
+
+/// Match quality tier for [`rank_workspace_symbols`] (#1120), ordered from
+/// weakest to strongest so `Ord` puts better matches higher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SymbolTier {
+    /// Fuzzy/substring match against `"<container>.<name>"` when `name` alone
+    /// did not match (e.g. `#Session.get`).
+    Qualified,
+    /// Ordered fuzzy subsequence match on `name` (e.g. `digest_auth_algo` for `get`).
+    Subsequence,
+    /// Contiguous substring match inside `name` not starting on a word boundary
+    /// (e.g. `target` for `get`).
+    Substring,
+    /// Contiguous substring match starting on a separator (`_`, `-`, `.`, `:`,
+    /// `/`, space) or camelCase boundary (e.g. `test_get_x` or `httpGet`).
+    WordBoundary,
+    /// Prefix match on `name` (e.g. `get_adapter` for `get`).
+    Prefix,
+    /// Exact case-insensitive match on `name` (e.g. `GET` for `get`).
+    ExactCaseFold,
+    /// Exact case-sensitive match on `name` (e.g. `get` for `get`).
+    Exact,
+}
+
+/// Whether byte offset `byte_idx` in `original` begins on a word or camelCase
+/// boundary (`_`, `-`, `.`, `:`, `/`, whitespace, or lowercase→uppercase).
+fn is_symbol_boundary(original: &str, byte_idx: usize) -> bool {
+    if byte_idx == 0 {
+        return true;
+    }
+    let Some(prev) = original[..byte_idx].chars().next_back() else {
+        return true;
+    };
+    if matches!(prev, '_' | '-' | '.' | ':' | '/' | ' ') {
+        return true;
+    }
+    let Some(curr) = original[byte_idx..].chars().next() else {
+        return false;
+    };
+    prev.is_lowercase() && curr.is_uppercase()
+}
+
+/// Find whether `needle_lower` appears as a contiguous substring in
+/// `name_lower`, returning `Some((at_boundary, exact_case, match_char_pos))`
+/// preferring a word/camelCase-boundary hit over a mid-word hit.
+fn find_substring_hit(
+    original: &str,
+    name_lower: &str,
+    query: &str,
+    needle_lower: &str,
+) -> Option<(bool, bool, usize)> {
+    // Map lowercase match byte offset back to char index so boundary/case
+    // checks stay UTF-8 safe even when `to_lowercase()` changes byte widths.
+    let orig_chars: Vec<(usize, char)> = original.char_indices().collect();
+    let lower_chars: Vec<char> = name_lower.chars().collect();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let query_chars: Vec<char> = query.chars().collect();
+    if needle_chars.is_empty() || needle_chars.len() > lower_chars.len() {
+        return None;
+    }
+    let mut best: Option<(bool, bool, usize)> = None;
+    let same_len = orig_chars.len() == lower_chars.len();
+    for start in 0..=lower_chars.len() - needle_chars.len() {
+        if lower_chars[start..start + needle_chars.len()] != needle_chars[..] {
+            continue;
+        }
+        let at_boundary = if same_len {
+            is_symbol_boundary(original, orig_chars[start].0)
+        } else {
+            start == 0 || matches!(lower_chars[start - 1], '_' | '-' | '.' | ':' | '/' | ' ')
+        };
+        let exact_case = same_len
+            && query_chars.len() == needle_chars.len()
+            && orig_chars[start..start + needle_chars.len()]
+                .iter()
+                .zip(query_chars.iter())
+                .all(|((_, a), b)| a == b);
+        let cand = (at_boundary, exact_case, start);
+        let better = match best {
+            None => true,
+            Some((b_bnd, b_case, b_pos)) => {
+                (at_boundary, exact_case, std::cmp::Reverse(start))
+                    > (b_bnd, b_case, std::cmp::Reverse(b_pos))
+            }
+        };
+        if better {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Score one workspace symbol against `query` (`needle` already lower-cased),
+/// returning `None` when the symbol does not match at all (#1120).
+fn score_workspace_symbol(
+    query: &str,
+    needle: &str,
+    item: &WorkspaceSymbolItem,
+) -> Option<(SymbolTier, i32, std::cmp::Reverse<usize>)> {
+    let name_lower = item.name.to_lowercase();
+    let name_len = item.name.chars().count();
+    if item.name == query {
+        return Some((SymbolTier::Exact, 0, std::cmp::Reverse(name_len)));
+    }
+    if name_lower == needle {
+        return Some((SymbolTier::ExactCaseFold, 0, std::cmp::Reverse(name_len)));
+    }
+    if name_lower.starts_with(needle) {
+        let case_bonus = if item.name.starts_with(query) { 1 } else { 0 };
+        return Some((SymbolTier::Prefix, case_bonus, std::cmp::Reverse(name_len)));
+    }
+    if let Some((at_boundary, exact_case, pos)) =
+        find_substring_hit(&item.name, &name_lower, query, needle)
+    {
+        let tier = if at_boundary {
+            SymbolTier::WordBoundary
+        } else {
+            SymbolTier::Substring
+        };
+        let bonus = if exact_case { 100 } else { 0 } - (pos as i32).min(99);
+        return Some((tier, bonus, std::cmp::Reverse(name_len)));
+    }
+    if let Some(score) = fuzzy_score(needle, &name_lower, 0) {
+        return Some((SymbolTier::Subsequence, score, std::cmp::Reverse(name_len)));
+    }
+    if let Some(container) = item.container.as_deref().filter(|c| !c.is_empty()) {
+        let qualified = format!("{container}.{}", item.name);
+        let q_lower = qualified.to_lowercase();
+        let name_start = container.to_lowercase().len() + 1;
+        if let Some(score) = fuzzy_score(needle, &q_lower, name_start) {
+            return Some((SymbolTier::Qualified, score, std::cmp::Reverse(name_len)));
+        }
+        if needle.contains(' ') {
+            let spaced = format!("{container} {}", item.name).to_lowercase();
+            if let Some(score) = fuzzy_score(needle, &spaced, name_start) {
+                return Some((SymbolTier::Qualified, score, std::cmp::Reverse(name_len)));
+            }
+        }
+    }
+    None
+}
+
+type ScoredSymbol = (
+    (SymbolTier, i32, std::cmp::Reverse<usize>),
+    usize,
+    WorkspaceSymbolItem,
+);
+
+/// Filter and rank workspace symbol results against `query` (#1120): exact
+/// matches first, then prefixes, word-boundary substrings, inner substrings,
+/// fuzzy subsequences, and qualified `container.name` matches; ties keep
+/// original server order. Empty queries pass through untouched.
+pub(crate) fn rank_workspace_symbols(
+    query: &str,
+    results: Vec<WorkspaceSymbolItem>,
+) -> Vec<WorkspaceSymbolItem> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return results;
+    }
+    let needle = trimmed.to_lowercase();
+    let mut scored: Vec<ScoredSymbol> = results
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let score = score_workspace_symbol(trimmed, &needle, &item)?;
+            Some((score, idx, item))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// A result path shown workspace-relative when possible, absolute otherwise.
@@ -288,19 +464,19 @@ pub fn render_workspace_symbols(
             Some(t) => (
                 Style::default().fg(if is_selected { t.strong() } else { t.text() }),
                 Style::default().fg(t.muted()),
-                Style::default().fg(theme.ui(icon.color)),
+                Style::default().fg(theme.icon_fg(icon.color)),
             ),
             None if is_selected => (
                 Style::default().bg(sel_bg).fg(theme.ui(Color::White)),
                 Style::default()
                     .bg(sel_bg)
                     .fg(theme.ui(picker_colours::DETAIL_BRIGHT)),
-                Style::default().bg(sel_bg).fg(theme.ui(icon.color)),
+                Style::default().bg(sel_bg).fg(theme.icon_fg(icon.color)),
             ),
             None => (
                 Style::default().fg(theme.ui(picker_colours::TEXT)),
                 Style::default().fg(theme.ui(picker_colours::DETAIL)),
-                Style::default().fg(theme.ui(icon.color)),
+                Style::default().fg(theme.icon_fg(icon.color)),
             ),
         };
         let prefix = if is_selected && tones.is_none() {
@@ -390,5 +566,46 @@ mod tests {
             "/elsewhere/x.rs",
             "paths outside the root stay absolute"
         );
+    }
+
+    /// #1120: Go to Symbol in Workspace ranks exact, prefix, word-boundary,
+    /// substring, and subsequence matches in relevance order regardless of the
+    /// order language servers returned them, drops non-matching rows, and
+    /// supports qualified `Container.member` queries.
+    #[test]
+    fn workspace_symbols_rank_exact_prefix_boundary_and_subsequence() {
+        let mut p = WorkspaceSymbolPicker::new(PathBuf::from("/w"), "get");
+        let mut session_get = item("get", "/w/src/requests/sessions.py");
+        session_get.container = Some(String::from("Session"));
+        p.set_results(vec![
+            item("unrelated_fn", "/w/src/other.py"),
+            item("digest_auth_algo", "/w/src/auth.py"),
+            item("target", "/w/src/utils.py"),
+            item("test_get_x", "/w/tests/test_requests.py"),
+            item("get_adapter", "/w/src/sessions.py"),
+            session_get,
+        ]);
+        let names: Vec<&str> = p.results.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "get",
+                "get_adapter",
+                "test_get_x",
+                "target",
+                "digest_auth_algo"
+            ],
+            "exact > prefix > word-boundary > substring > subsequence; unrelated dropped"
+        );
+
+        // Qualified `Container.member` query still matches via container + name.
+        let mut q = WorkspaceSymbolPicker::new(PathBuf::from("/w"), "Session.get");
+        let mut s_get = item("get", "/w/src/sessions.py");
+        s_get.container = Some(String::from("Session"));
+        let mut other_get = item("get", "/w/src/api.py");
+        other_get.container = Some(String::from("Api"));
+        q.set_results(vec![other_get, s_get]);
+        assert_eq!(q.results.len(), 1);
+        assert_eq!(q.results[0].container.as_deref(), Some("Session"));
     }
 }

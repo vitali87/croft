@@ -165,7 +165,7 @@ pub(crate) fn parse(body: &str) -> Vec<ModelInfo> {
 /// `GET <base>/v1/models`, with the turn's credentials and session header.
 pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
     use super::local::{auth_for, endpoint_url, session_id, wants_session_header};
-    let agent = ureq3::Agent::config_builder()
+    let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)

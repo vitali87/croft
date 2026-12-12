@@ -1,6 +1,7 @@
 //! Symbols: a document's outline, and workspace symbol search.
 
 use super::*;
+use crate::idle_wait::SendToUi;
 
 /// The kind of an outline symbol, normalised off the LSP `SymbolKind` wire
 /// enum so the Outline widget never depends on `lsp-types`. Mirrors VS Code's
@@ -166,7 +167,7 @@ impl WorkerState {
             Err(NoServer::Unsupported) => {
                 // No symbol provider: send an empty outline so the panel shows
                 // "No symbols" rather than a stale tree from a previous file.
-                let _ = tx.send(DocumentSymbolsResult {
+                let _ = tx.send_to_ui(DocumentSymbolsResult {
                     path,
                     seq,
                     symbols: Vec::new(),
@@ -196,7 +197,7 @@ impl WorkerState {
                 "document_symbol response server={server_name} count={}",
                 symbols.len()
             ));
-            let _ = tx.send(DocumentSymbolsResult {
+            let _ = tx.send_to_ui(DocumentSymbolsResult {
                 path: path_clone,
                 seq,
                 symbols,
@@ -221,7 +222,7 @@ impl WorkerState {
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         if picked.is_empty() {
-            let _ = tx.send(WorkspaceSymbolsResult {
+            let _ = tx.send_to_ui(WorkspaceSymbolsResult {
                 request_id,
                 symbols: Vec::new(),
                 unsupported: true,
@@ -253,7 +254,7 @@ impl WorkerState {
                 "workspace symbols response id={request_id} count={}",
                 symbols.len()
             ));
-            let _ = tx.send(WorkspaceSymbolsResult {
+            let _ = tx.send_to_ui(WorkspaceSymbolsResult {
                 request_id,
                 symbols,
                 unsupported: false,
