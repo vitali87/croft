@@ -473,12 +473,6 @@ pub fn bind_socket_0600(socket: &Path) -> std::io::Result<std::os::unix::net::Un
 mod tests {
     use super::*;
 
-    /// An enabled→enabled rewrite must NEVER serialize byte-identically:
-    /// the App re-arms a downed navigator on record-content change, and the
-    /// clock alone cannot carry that guarantee (SystemTime can repeat for
-    /// rapid writes under coarse clock granularity). A per-write nonce
-    /// (pid + process-local counter) differs even when the clock stands
-    /// still.
     /// The wire and reply cap persist beside the endpoint, flat in the JSON,
     /// and a record written before they existed still reads.
     #[test]
@@ -515,6 +509,12 @@ mod tests {
         );
     }
 
+    /// An enabled→enabled rewrite must NEVER serialize byte-identically:
+    /// the App re-arms a downed navigator on record-content change, and the
+    /// clock alone cannot carry that guarantee (SystemTime can repeat for
+    /// rapid writes under coarse clock granularity). A per-write nonce
+    /// (pid + process-local counter) differs even when the clock stands
+    /// still.
     #[test]
     fn every_pair_record_write_serializes_differently() {
         let dir = tempfile::tempdir().unwrap();
