@@ -199,6 +199,7 @@ impl Widget for &mut PtyTerminal {
         // highlight's amber tint rather than once per cell.
         let tones = crate::theme::tones(self.theme);
         for y in 0..rows {
+            let mut sym_buf = String::new();
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
             // (the same text the find bar searched); the colmap translates
@@ -345,7 +346,6 @@ impl Widget for &mut PtyTerminal {
                     }
                 }
             }
-            let mut sym_buf = String::new();
             for x in 0..cols {
                 let line_idx = (y as i32) - (display_offset as i32);
                 let p = Point::new(Line(line_idx), Column(x as usize));
