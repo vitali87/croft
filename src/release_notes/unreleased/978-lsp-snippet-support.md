@@ -1,1 +1,0 @@
-fix: Advertise `snippetSupport: true` during LSP initialization so `vscode-json-language-server`, `vscode-css-language-server`, and `vscode-html-language-server` register completions, and group accepted snippet completions into a single undo step (#978).

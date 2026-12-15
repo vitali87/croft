@@ -608,541 +608,6 @@ pub fn budget() -> &'static RewindBudget {
 mod tests {
     use super::*;
 
-    /// The cap is on bytes, and it holds under a flood of tiny writes.
-    ///
-    /// The acceptance criterion from #357: "memory stays under the configured
-    /// cap on a `yes`-style flood". A frame-counted buffer passes a test like
-    /// this while using unbounded memory, so the assertion is on `bytes()`.
-    #[test]
-    fn a_flood_of_small_writes_stays_under_the_cap() {
-        let mut b = RewindBuffer::new(1024);
-        for i in 0..10_000u64 {
-            b.push(i, b"y\n");
-        }
-        assert!(
-            b.bytes() <= 1024,
-            "the buffer grew past its cap: {} bytes",
-            b.bytes()
-        );
-        // And it did not simply throw everything away.
-        assert!(!b.is_empty(), "the buffer evicted everything");
-    }
-
-    /// A single write larger than the whole budget is truncated, not dropped.
-    ///
-    /// Dropping it would leave the replay with a gap where a large `cat`
-    /// happened; keeping its tail shows a shortened write, which a reader can
-    /// interpret.
-    #[test]
-    fn a_write_larger_than_the_budget_keeps_its_tail() {
-        // Room for one frame of 16 payload bytes.
-        let mut b = RewindBuffer::new(frame_cost(16));
-        // DISTINGUISHABLE payload: every byte differs, so the assertion can
-        // tell the tail from the head. A uniform `[b'x'; 100]` would pass
-        // just as happily against a slice taken from the wrong end.
-        let big: Vec<u8> = (0u8..100).collect();
-        b.push(1, &big);
-        assert_eq!(
-            b.bytes(),
-            frame_cost(16),
-            "a huge write must be clamped to the budget"
-        );
-        assert!(!b.is_empty(), "it must not vanish entirely");
-
-        let (_, frames) = b.replay_from(u64::MAX);
-        let kept: Vec<u8> = frames.iter().flat_map(|f| f.data.clone()).collect();
-        assert_eq!(
-            kept,
-            (84u8..100).collect::<Vec<u8>>(),
-            "the LAST 16 bytes must survive, not the first: a replay shows \
-             what the command most recently printed"
-        );
-    }
-
-    /// Eviction is oldest-first, so the buffer keeps the RECENT past.
-    ///
-    /// A rewind scrubber that kept the oldest bytes and dropped the newest
-    /// would be exactly backwards: the whole point is the last few minutes.
-    #[test]
-    fn eviction_drops_the_oldest_output_first() {
-        // Room for two 5-byte frames.
-        let mut b = RewindBuffer::new(2 * frame_cost(5));
-        b.push(1, b"aaaaa");
-        b.push(2, b"bbbbb");
-        b.push(3, b"ccccc");
-        let (_, frames) = b.replay_from(3);
-        let kept: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert!(
-            !kept.contains(&b"aaaaa".as_slice()),
-            "the oldest write should have been evicted: {kept:?}"
-        );
-        assert!(
-            kept.contains(&b"ccccc".as_slice()),
-            "the newest write must survive: {kept:?}"
-        );
-    }
-
-    /// Replay starts from the newest keyframe at or before the target.
-    ///
-    /// Replaying from the beginning is correct but unboundedly slow; replaying
-    /// from an arbitrary offset renders a screen that never existed. The
-    /// keyframe is what makes a bounded replay also an exact one.
-    #[test]
-    fn replay_starts_from_the_newest_keyframe_at_or_before_the_target() {
-        let mut b = RewindBuffer::new(1 << 20);
-        b.push(10, b"one");
-        b.push_keyframe(20, vec![String::from("screen at 20")]);
-        b.push(30, b"two");
-        b.push_keyframe(40, vec![String::from("screen at 40")]);
-        b.push(50, b"three");
-
-        let (kf, frames) = b.replay_from(50);
-        assert_eq!(
-            kf.map(|k| k.at_ms),
-            Some(40),
-            "must pick the newest keyframe at or before the target"
-        );
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(
-            data,
-            vec![b"three".as_slice()],
-            "only the frames after that keyframe are replayed"
-        );
-
-        // Scrubbing further back picks the earlier keyframe.
-        let (kf, frames) = b.replay_from(35);
-        assert_eq!(kf.map(|k| k.at_ms), Some(20));
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(data, vec![b"two".as_slice()]);
-
-        // The boundary itself: "at or before" must include AT. A search using
-        // `<` rather than `<=` survives every other test in this module — it
-        // falls back to None and replays from a blank screen, reaching the
-        // right result by a slower path — so only an equality case catches it.
-        let (kf_eq, frames_eq) = b.replay_from(20);
-        assert_eq!(
-            kf_eq.map(|k| k.at_ms),
-            Some(20),
-            "a keyframe exactly AT the target must be selected, not skipped"
-        );
-        // No frames come back: the range is [start, at_ms] = [20, 20], and
-        // "two" landed at 30. The KEYFRAME selection is what this case pins;
-        // asserting the frames too would only restate the range filter, which
-        // `replay_from(35)` above already covers. (I first asserted ["two"]
-        // here by copying that case without re-deriving it for a different
-        // target -- the empty result is correct.)
-        let data_eq: Vec<&[u8]> = frames_eq.iter().map(|f| f.data.as_slice()).collect();
-        assert!(
-            data_eq.is_empty(),
-            "the replay range is [20, 20]; \"two\" at 30 is outside it: {data_eq:?}"
-        );
-    }
-
-    /// A frame in the same millisecond as the keyframe is replayed, not skipped.
-    ///
-    /// The keyframe is rendered from the output strictly before it, so a frame
-    /// sharing its timestamp is not yet reflected in that screen. Excluding it
-    /// would silently lose that output from every replay through the keyframe
-    /// — a wrong screen rather than a slow one.
-    #[test]
-    fn a_frame_sharing_the_keyframes_timestamp_is_still_replayed() {
-        let mut b = RewindBuffer::new(1 << 20);
-        b.push_keyframe(20, vec![String::from("screen at 20")]);
-        b.push(20, b"same tick");
-        let (kf, frames) = b.replay_from(30);
-        assert_eq!(kf.map(|k| k.at_ms), Some(20));
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(
-            data,
-            vec![b"same tick".as_slice()],
-            "the co-timestamped frame must not be swallowed by the keyframe"
-        );
-    }
-
-    /// Before any keyframe, replay reports none and starts from blank.
-    #[test]
-    fn a_target_before_every_keyframe_replays_from_blank() {
-        let mut b = RewindBuffer::new(1 << 20);
-        b.push(10, b"early");
-        b.push_keyframe(20, vec![String::from("later")]);
-        let (kf, frames) = b.replay_from(15);
-        assert!(kf.is_none(), "no keyframe precedes the target");
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(data, vec![b"early".as_slice()]);
-    }
-
-    /// Keyframes whose frames have aged out do not outlive them.
-    ///
-    /// A keyframe with no surviving frames after it would let `replay_from`
-    /// choose a start point with a gap behind the remaining output, rendering
-    /// a screen that never existed. One keyframe at or before the oldest frame
-    /// is kept, because a scrub to the very start replays from it.
-    #[test]
-    fn keyframes_do_not_outlive_the_frames_they_precede() {
-        // Room for the three keyframes and two of the frames, so the third
-        // frame is what evicts the first. Keyframes count against the cap
-        // (#694); a bare 10 bytes would now refuse every screen.
-        let kf_bytes = ["ancient", "old", "recent"]
-            .iter()
-            .map(|s| keyframe_cost(&[String::from(*s)]))
-            .sum::<usize>();
-        let mut b = RewindBuffer::new(kf_bytes + 2 * frame_cost(5));
-        b.push_keyframe(1, vec![String::from("ancient")]);
-        b.push(2, b"aaaaa");
-        b.push_keyframe(3, vec![String::from("old")]);
-        b.push(4, b"bbbbb");
-        b.push_keyframe(5, vec![String::from("recent")]);
-        // Evicts the frame at 2, so the keyframes at 1 and 3 are stale.
-        b.push(6, b"ccccc");
-
-        let (kf, _) = b.replay_from(6);
-        assert_eq!(
-            kf.map(|k| k.screen[0].as_str()),
-            Some("recent"),
-            "replay must not start from a keyframe whose frames are gone"
-        );
-        assert!(
-            b.keyframes.len() <= 2,
-            "stale keyframes accumulated: {:?}",
-            b.keyframes.iter().map(|k| k.at_ms).collect::<Vec<_>>()
-        );
-    }
-
-    /// Replay never starts from a keyframe with evicted output after it.
-    ///
-    /// The sweep used to keep the LAST keyframe unconditionally, so a lone
-    /// stale one survived however far it sat before the oldest frame. A
-    /// backward scrub then replayed that keyframe plus the frames after the
-    /// gap, silently rendering a screen that never existed — the precise
-    /// failure the sweep exists to prevent, reachable through the public API
-    /// alone. Asserted at a MIDDLE target: checking only the newest one
-    /// picks the newest keyframe and never sees the gap.
-    #[test]
-    fn replay_never_starts_from_a_keyframe_with_evicted_frames_after_it() {
-        // Room for the keyframe and two 5-byte frames.
-        let mut b = RewindBuffer::new(keyframe_cost(&[String::from("t=1")]) + 2 * frame_cost(5));
-        b.push_keyframe(1, vec![String::from("t=1")]);
-        b.push(2, b"aaaaa");
-        b.push(3, b"bbbbb");
-        // Evicts the frame at 2, so the keyframe at 1 now has a hole after it.
-        b.push(4, b"ccccc");
-
-        let oldest = b.span_ms().expect("frames remain").0;
-        let (kf, _) = b.replay_from(4);
-        assert!(
-            kf.is_none_or(|k| k.at_ms >= oldest),
-            "replay starts at keyframe {:?} but the oldest surviving frame is \
-             {oldest}: the output between them was evicted",
-            kf.map(|k| k.at_ms)
-        );
-
-        // POSITIVE CONTROL. The assertion above short-circuits on `None`, so
-        // it is satisfied by a buffer that simply never offers a keyframe at
-        // all — it proves no BAD start point is returned, not that a good one
-        // still is. Without this half, a sweep that discarded every keyframe
-        // would pass, which is exactly the regression that reached review.
-        let mut b = RewindBuffer::new(1 << 20);
-        b.push_keyframe(10, vec![String::from("valid")]);
-        b.push(20, b"x");
-        b.push(30, b"y");
-        let (kf, _) = b.replay_from(30);
-        assert_eq!(
-            kf.map(|k| k.at_ms),
-            Some(10),
-            "an unorphaned keyframe must still be offered as a start point"
-        );
-    }
-
-    /// Eviction inside ONE millisecond still invalidates the keyframe.
-    ///
-    /// A timestamp cannot see this: the evicted frame, the survivors and the
-    /// keyframe all share `at_ms`, so any `<` comparison says the keyframe is
-    /// fine while output that followed it has gone. The records carry a
-    /// sequence number for exactly this case — bursts of output routinely
-    /// land within one millisecond, so this is the common shape, not a
-    /// contrived one.
-    #[test]
-    fn eviction_within_one_millisecond_still_invalidates_the_keyframe() {
-        // Room for the keyframe and three 5-byte frames.
-        let mut b = RewindBuffer::new(
-            keyframe_cost(&[String::from("before any output")]) + 3 * frame_cost(5),
-        );
-        b.push_keyframe(5, vec![String::from("before any output")]);
-        b.push(5, b"aaaaa");
-        b.push(5, b"bbbbb");
-        b.push(5, b"ccccc");
-        // Evicts "aaaaa", which followed the keyframe and is not in it.
-        b.push(5, b"ddddd");
-
-        let (kf, frames) = b.replay_from(5);
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert!(
-            !data.contains(&b"aaaaa".as_slice()),
-            "precondition: aaaaa must have been evicted, or this proves nothing"
-        );
-        assert!(
-            kf.is_none(),
-            "the keyframe was kept although output recorded after it was \
-             evicted: replaying it plus {data:?} shows a screen that never \
-             existed"
-        );
-    }
-
-    /// Timestamps that go backwards are not silently swallowed.
-    ///
-    /// Every read assumes `frames` is ordered by `at_ms`. The pane now feeds
-    /// a monotonic clock so this cannot arise there, but `push` is public and
-    /// a caller with a wall clock would otherwise lose output with no signal:
-    /// the frame lands before its predecessors and falls outside both
-    /// `span_ms` and every `replay_from` window.
-    #[test]
-    fn a_backwards_timestamp_is_clamped_rather_than_hidden() {
-        let mut b = RewindBuffer::new(1 << 20);
-        b.push(1000, b"first");
-        b.push(500, b"clock stepped back");
-        b.push(1100, b"after");
-
-        let (_, frames) = b.replay_from(u64::MAX);
-        let seen: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert!(
-            seen.contains(&b"clock stepped back".as_slice()),
-            "output recorded across a backward step became unreachable: {seen:?}"
-        );
-        // The span must COVER every frame, not merely be non-inverted: taken
-        // positionally it reports (1000, 1100) while a frame sits at 500,
-        // and a scrubber sizing its timeline from that cannot address it.
-        let (start, end) = b.span_ms().expect("frames remain");
-        assert_eq!(
-            (start, end),
-            (500, 1100),
-            "the span must cover the earliest and latest frame, not the first \
-             and last recorded"
-        );
-    }
-
-    /// A write spanning several keyframe intervals does not lose the surplus.
-    #[test]
-    fn a_multi_interval_write_keeps_its_remainder() {
-        let mut b = RewindBuffer::new(1 << 30);
-        assert!(
-            b.push(1, &[b'x'; KEYFRAME_INTERVAL_BYTES * 3]),
-            "three intervals in one write must ask for a keyframe"
-        );
-        // The surplus carries: two intervals' worth is still outstanding, so
-        // two more requests are owed before the count restarts.
-        assert!(
-            b.push(2, b"x"),
-            "the remainder from the big write was discarded"
-        );
-        assert!(b.push(3, b"x"), "the second owed keyframe was discarded");
-        // Negative control: three intervals owe exactly three, not more.
-        assert!(
-            !b.push(4, b"x"),
-            "a fourth keyframe was requested for three intervals of output"
-        );
-    }
-
-    /// SEVERAL adjacent stale keyframes are all swept, not just the last.
-    ///
-    /// The trailing `if` in `drop_orphan_keyframes` removes one stale
-    /// keyframe; the `while` above it is what removes a RUN of them. Nothing
-    /// else in this module builds that state, so deleting the loop leaves
-    /// every other test green while orphans accumulate — measured: a brute
-    /// force over 16384 push/keyframe interleavings retains 7900 of them
-    /// without it.
-    ///
-    /// Several keyframes taken back to back with no frames between them is
-    /// the ordinary shape here: the reader asks for a keyframe when a write
-    /// crosses the interval, and a burst of large writes asks repeatedly
-    /// before the next frame lands.
-    #[test]
-    fn a_run_of_stale_keyframes_is_swept_not_just_the_newest() {
-        // Room for the three keyframes and two 8-byte frames, so the third
-        // frame evicts the first.
-        let kf_bytes = 3 * keyframe_cost(&[String::from("s1")]);
-        let mut b = RewindBuffer::new(kf_bytes + 2 * frame_cost(8));
-        b.push(10, b"aaaaaaaa");
-        // Three keyframes back to back, all describing screens that only the
-        // first frame can reach.
-        b.push_keyframe(11, vec![String::from("s1")]);
-        b.push_keyframe(12, vec![String::from("s2")]);
-        b.push_keyframe(13, vec![String::from("s3")]);
-        b.push(20, b"bbbbbbbb");
-        b.push(30, b"cccccccc");
-
-        // PRESENCE half, so the count assertion cannot pass over an empty
-        // buffer: the surviving frames are the two most recent writes.
-        let (kf, frames) = b.replay_from(u64::MAX);
-        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(
-            data,
-            vec![b"bbbbbbbb".as_slice(), b"cccccccc".as_slice()],
-            "the two newest writes must survive in the 16-byte budget"
-        );
-        // Every keyframe predates the oldest surviving frame, so none is a
-        // valid start point and at most one may be retained.
-        assert!(
-            b.keyframe_count() <= 1,
-            "a run of stale keyframes was left behind: {} retained",
-            b.keyframe_count()
-        );
-        // And the one that may remain must not claim to describe a screen
-        // reachable from the surviving frames.
-        if let Some(k) = kf {
-            assert!(
-                k.seq + 1 >= frames[0].seq,
-                "retained keyframe seq {} is orphaned before frame seq {}",
-                k.seq,
-                frames[0].seq
-            );
-        }
-    }
-
-    /// With NO surviving frames, keyframes still collapse to the newest.
-    ///
-    /// `drop_orphan_keyframes` has two arms, and the sibling test above only
-    /// covers the frames-present one. This is the `else` arm, reached when no
-    /// frame survives: the collapse loop there is the ONLY thing bounding the
-    /// keyframe deque, and deleting it leaves the whole rewind suite green
-    /// while keyframes grow without limit — each holding a full screen.
-    ///
-    /// Its one reachable state is a keyframe taken before any output has
-    /// arrived, at an ordinary capacity. Frames "ageing out" does NOT reach
-    /// it — eviction is byte-capped rather than age-based and always leaves
-    /// the just-pushed frame, so a buffer that has held frames never returns
-    /// to empty. A zero capacity used to reach it too; since keyframes count
-    /// against the cap (#694) a zero capacity stores none, pinned below.
-    #[test]
-    fn keyframes_collapse_to_the_newest_when_no_frames_survive() {
-        let mut b = RewindBuffer::new(1 << 20);
-        for i in 0..5u64 {
-            b.push_keyframe(i, vec![format!("pre{i}")]);
-        }
-        assert!(
-            b.is_empty(),
-            "precondition: no output has arrived, so there are no frames"
-        );
-        assert_eq!(
-            b.keyframe_count(),
-            1,
-            "keyframes must collapse to the newest when no frame survives"
-        );
-        // PRESENCE half: pin WHICH keyframe survived. A count of 1 alone
-        // cannot tell "kept the newest" from "kept the oldest" — the two are
-        // indistinguishable by count, and only the newest is a valid start
-        // point for output arriving next.
-        let (kf, _) = b.replay_from(u64::MAX);
-        assert_eq!(
-            kf.map(|k| k.screen.clone()),
-            Some(vec![String::from("pre4")]),
-            "the newest pre-output keyframe must be the one retained"
-        );
-        assert_eq!(
-            b.bytes(),
-            keyframe_cost(&[String::from("pre4")]),
-            "the collapsed keyframes must give their bytes back"
-        );
-
-        // Capacity 0 holds nothing, keyframes included: a disabled buffer
-        // that still kept a screen would be neither off nor useful.
-        let mut b = RewindBuffer::new(0);
-        for i in 0..5u64 {
-            b.push(i, b"never retained");
-            b.push_keyframe(i, vec![format!("k{i}")]);
-        }
-        assert!(b.is_empty());
-        assert_eq!(b.keyframe_count(), 0);
-        assert_eq!(b.bytes(), 0);
-    }
-
-    /// Empty writes must not accumulate frames the cap can never evict.
-    ///
-    /// When `bytes` summed payload lengths alone, a zero-length write added
-    /// a `Frame` while adding nothing to the figure that triggers eviction,
-    /// so repeated empty pushes grew `frames` without bound, in a buffer
-    /// whose entire purpose is to be bounded. Every frame is now charged its
-    /// slots too, but an empty one is still refused: it records nothing. The reader cannot emit one today (`Ok(0) => break` ends the
-    /// loop), but `push` is public and the replay half will add callers.
-    #[test]
-    fn empty_writes_do_not_accumulate_unevictable_frames() {
-        let mut b = RewindBuffer::new(1 << 20);
-        for _ in 0..10_000 {
-            b.push(1, b"");
-        }
-        assert!(
-            b.is_empty(),
-            "empty writes must record nothing at all, not unevictable frames"
-        );
-        assert_eq!(b.bytes(), 0);
-
-        // PRESENCE half: a real write still records, so the guard rejects
-        // only the empty case rather than everything.
-        b.push(2, b"real");
-        let (_, frames) = b.replay_from(u64::MAX);
-        let kept: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
-        assert_eq!(
-            kept,
-            vec![b"real".as_slice()],
-            "a non-empty write must still be recorded"
-        );
-    }
-
-    /// A zero capacity records nothing rather than panicking.
-    #[test]
-    fn a_zero_capacity_buffer_records_nothing() {
-        let mut b = RewindBuffer::new(0);
-        assert!(!b.push(1, b"anything"));
-        assert!(b.is_empty());
-        assert_eq!(b.bytes(), 0);
-        assert_eq!(b.span_ms(), None);
-    }
-
-    /// The span is the range a scrubber can address.
-    #[test]
-    fn the_span_reports_the_rewindable_range() {
-        let mut b = RewindBuffer::new(1 << 20);
-        assert_eq!(b.span_ms(), None, "an empty buffer spans nothing");
-        b.push(100, b"a");
-        b.push(900, b"b");
-        assert_eq!(b.span_ms(), Some((100, 900)));
-    }
-
-    /// The keyframe request fires on bytes, not on frame count.
-    ///
-    /// Asserted through the public signal rather than the private counter, so
-    /// the test still means something if the accounting changes.
-    #[test]
-    fn a_keyframe_is_requested_once_the_byte_interval_is_passed() {
-        let mut b = RewindBuffer::new(1 << 30);
-        let chunk = vec![b'x'; 1024];
-        let mut asked = 0;
-        // Just over one interval's worth of output.
-        for i in 0..(KEYFRAME_INTERVAL_BYTES / 1024) as u64 + 1 {
-            if b.push(i, &chunk) {
-                asked += 1;
-            }
-        }
-        assert_eq!(asked, 1, "exactly one keyframe should have been requested");
-
-        // Many small writes totalling less than an interval ask for none.
-        let mut b = RewindBuffer::new(1 << 30);
-        let mut asked = 0;
-        for i in 0..1000u64 {
-            if b.push(i, b"y\n") {
-                asked += 1;
-            }
-        }
-        assert_eq!(asked, 0, "2 KB of output must not trigger a keyframe");
-
-        // The boundary is `>=`, so a write landing EXACTLY on the interval
-        // asks. Mutating it to `>` survives every other test here.
-        let mut b2 = RewindBuffer::new(1 << 20);
-        assert!(
-            b2.push(1, &vec![b'x'; KEYFRAME_INTERVAL_BYTES]),
-            "a write landing exactly on the interval must ask for a keyframe"
-        );
-    }
-
     /// What the buffer holds, summed from the records themselves, to check
     /// the running `bytes` counter against.
     fn recount(b: &RewindBuffer) -> usize {
@@ -1157,44 +622,295 @@ mod tests {
         vec!["x".repeat(width); rows]
     }
 
-    /// #694: keyframes count toward the cap, so they cannot pile up on top
-    /// of a full frame budget.
-    ///
-    /// The first version capped frame payloads only. Pushing a screen per
-    /// interval then grew memory by a whole screen each time while `bytes()`
-    /// reported the buffer within its cap.
+    /// Fill a buffer from the budget with more than its share.
+    fn flood(buf: &Arc<Mutex<RewindBuffer>>, bytes: usize) {
+        let mut b = buf.lock().unwrap();
+        for i in 0..(bytes / 1024) as u64 {
+            b.push(i, &[b'q'; 1024]);
+        }
+    }
+
+    /// #357: byte cap holds under a flood of small writes, eviction is
+    /// oldest-first, and a write larger than the budget keeps its tail.
     #[test]
-    fn keyframes_count_toward_the_cap() {
+    fn push_caps_bytes_evicts_oldest_and_truncates_oversized_tail() {
+        let mut b = RewindBuffer::new(1024);
+        for i in 0..10_000u64 {
+            b.push(i, b"y\n");
+        }
+        assert!(b.bytes() <= 1024, "grew past cap: {} bytes", b.bytes());
+        assert!(!b.is_empty(), "flood must not evict everything");
+
+        // Oversized write with distinguishable bytes keeps the LAST 16 bytes.
+        let mut b = RewindBuffer::new(frame_cost(16));
+        let big: Vec<u8> = (0u8..100).collect();
+        b.push(1, &big);
+        assert_eq!(b.bytes(), frame_cost(16));
+        assert!(!b.is_empty());
+        let (_, frames) = b.replay_from(u64::MAX);
+        let kept: Vec<u8> = frames.iter().flat_map(|f| f.data.clone()).collect();
+        assert_eq!(kept, (84u8..100).collect::<Vec<u8>>());
+
+        // Eviction drops the oldest write first and retains the newest.
+        let mut b = RewindBuffer::new(2 * frame_cost(5));
+        b.push(1, b"aaaaa");
+        b.push(2, b"bbbbb");
+        b.push(3, b"ccccc");
+        let (_, frames) = b.replay_from(3);
+        let kept: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert!(!kept.contains(&b"aaaaa".as_slice()), "{kept:?}");
+        assert!(kept.contains(&b"ccccc".as_slice()), "{kept:?}");
+    }
+
+    /// #735: empty writes, zero capacity, and sub-frame capacities record
+    /// nothing while every fitting capacity keeps the exact largest payload.
+    #[test]
+    fn degenerate_writes_and_small_capacities() {
+        let mut b = RewindBuffer::new(1 << 20);
+        for _ in 0..10_000 {
+            b.push(1, b"");
+        }
+        assert!(b.is_empty());
+        assert_eq!(b.bytes(), 0);
+        // Presence control: real output still records.
+        b.push(2, b"real");
+        let (_, frames) = b.replay_from(u64::MAX);
+        let kept: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(kept, [b"real".as_slice()]);
+
+        // Zero capacity records nothing and reports no span.
+        let mut zero = RewindBuffer::new(0);
+        assert!(!zero.push(1, b"anything"));
+        assert!(zero.is_empty());
+        assert_eq!(zero.bytes(), 0);
+        assert_eq!(zero.span_ms(), None);
+
+        // Exact payload limit across small capacities, and below one frame.
+        for cap in 0..600 {
+            let mut b = RewindBuffer::new(cap);
+            b.push(1, &[b'x'; 1000]);
+            assert!(b.bytes() <= cap, "cap {cap}: charged {}", b.bytes());
+            if let Some(len) = b.frames.front().map(|f| f.data.len()) {
+                assert!(
+                    frame_cost(len + 1) > cap,
+                    "cap {cap}: {len} bytes kept, one more fits"
+                );
+            }
+        }
+        let mut tiny = RewindBuffer::new(FRAME_OVERHEAD);
+        assert!(!tiny.push(1, b"x"));
+        assert!(tiny.is_empty());
+        assert_eq!(tiny.bytes(), 0);
+    }
+
+    /// `replay_from` selects the newest keyframe at or before the target,
+    /// includes co-timestamped frames, and replays from blank before any keyframe.
+    #[test]
+    fn replay_selects_keyframe_and_handles_boundaries() {
+        let mut b = RewindBuffer::new(1 << 20);
+        b.push(10, b"one");
+        b.push_keyframe(20, vec![String::from("screen at 20")]);
+        b.push(30, b"two");
+        b.push_keyframe(40, vec![String::from("screen at 40")]);
+        b.push(50, b"three");
+
+        let (kf, frames) = b.replay_from(50);
+        assert_eq!(kf.map(|k| k.at_ms), Some(40));
+        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(data, [b"three".as_slice()]);
+
+        let (kf, frames) = b.replay_from(35);
+        assert_eq!(kf.map(|k| k.at_ms), Some(20));
+        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(data, [b"two".as_slice()]);
+
+        // Exact boundary (`<=`, not `<`): target AT keyframe selects it with no frames.
+        let (kf_eq, frames_eq) = b.replay_from(20);
+        assert_eq!(kf_eq.map(|k| k.at_ms), Some(20));
+        assert!(frames_eq.is_empty());
+
+        // Target before every keyframe falls back to blank.
+        let (kf_early, frames_early) = b.replay_from(15);
+        assert!(kf_early.is_none());
+        let data: Vec<&[u8]> = frames_early.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(data, [b"one".as_slice()]);
+
+        // Co-timestamped frame after a keyframe is included in replay.
+        let mut same_tick = RewindBuffer::new(1 << 20);
+        same_tick.push_keyframe(20, vec![String::from("screen at 20")]);
+        same_tick.push(20, b"same tick");
+        let (kf, frames) = same_tick.replay_from(30);
+        assert_eq!(kf.map(|k| k.at_ms), Some(20));
+        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(data, [b"same tick".as_slice()]);
+    }
+
+    /// `span_ms` reports `None` when empty, `(oldest, newest)` normally, and
+    /// still covers backwards-timestamped frames without hiding them from replay.
+    #[test]
+    fn span_ms_and_backwards_timestamps() {
+        let mut b = RewindBuffer::new(1 << 20);
+        assert_eq!(b.span_ms(), None);
+        b.push(100, b"a");
+        b.push(900, b"b");
+        assert_eq!(b.span_ms(), Some((100, 900)));
+
+        let mut b = RewindBuffer::new(1 << 20);
+        b.push(1000, b"first");
+        b.push(500, b"clock stepped back");
+        b.push(1100, b"after");
+        let (_, frames) = b.replay_from(u64::MAX);
+        let seen: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert!(seen.contains(&b"clock stepped back".as_slice()), "{seen:?}");
+        assert_eq!(b.span_ms(), Some((500, 1100)));
+    }
+
+    /// Keyframe requests fire on retained byte intervals (including exact `>=`
+    /// boundary) rather than frame count, and carry multi-interval surplus.
+    #[test]
+    fn keyframe_interval_triggers_and_carries_surplus() {
+        let mut b = RewindBuffer::new(1 << 30);
+        let chunk = [b'x'; 1024];
+        let mut asked = 0;
+        for i in 0..(KEYFRAME_INTERVAL_BYTES / 1024) as u64 + 1 {
+            if b.push(i, &chunk) {
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 1, "one interval of output asks once");
+
+        let mut b = RewindBuffer::new(1 << 30);
+        let mut asked = 0;
+        for i in 0..1000u64 {
+            if b.push(i, b"y\n") {
+                asked += 1;
+            }
+        }
+        assert_eq!(asked, 0, "2 KB must not trigger a keyframe");
+
+        // Exact boundary (`>=`).
+        let mut exact = RewindBuffer::new(1 << 20);
+        assert!(exact.push(1, &[b'x'; KEYFRAME_INTERVAL_BYTES]));
+
+        // Multi-interval write carries the remaining intervals as surplus.
+        let mut multi = RewindBuffer::new(1 << 30);
+        assert!(multi.push(1, &[b'x'; KEYFRAME_INTERVAL_BYTES * 3]));
+        assert!(multi.push(2, b"x"), "second owed keyframe");
+        assert!(multi.push(3, b"x"), "third owed keyframe");
+        assert!(!multi.push(4, b"x"), "no fourth keyframe owed");
+    }
+
+    /// Orphaned keyframes (interleaved, lone trailing, same-millisecond burst,
+    /// or adjacent run) are swept when output after them is evicted so replay
+    /// never crosses a gap, while unorphaned keyframes remain valid.
+    #[test]
+    fn orphan_keyframes_are_swept_across_evictions_bursts_and_runs() {
+        // Interleaved keyframes: evicting frame 2 invalidates keyframes 1 and 3.
+        let kf_bytes = ["ancient", "old", "recent"]
+            .iter()
+            .map(|s| keyframe_cost(&[String::from(*s)]))
+            .sum::<usize>();
+        let mut b = RewindBuffer::new(kf_bytes + 2 * frame_cost(5));
+        b.push_keyframe(1, vec![String::from("ancient")]);
+        b.push(2, b"aaaaa");
+        b.push_keyframe(3, vec![String::from("old")]);
+        b.push(4, b"bbbbb");
+        b.push_keyframe(5, vec![String::from("recent")]);
+        b.push(6, b"ccccc");
+        let (kf, _) = b.replay_from(6);
+        assert_eq!(kf.map(|k| k.screen[0].as_str()), Some("recent"));
+        assert!(b.keyframes.len() <= 2);
+
+        // Lone stale keyframe is dropped (never kept unconditionally); positive control keeps valid one.
+        let mut b = RewindBuffer::new(keyframe_cost(&[String::from("t=1")]) + 2 * frame_cost(5));
+        b.push_keyframe(1, vec![String::from("t=1")]);
+        b.push(2, b"aaaaa");
+        b.push(3, b"bbbbb");
+        b.push(4, b"ccccc");
+        let oldest = b.span_ms().expect("frames remain").0;
+        let (kf, _) = b.replay_from(4);
+        assert!(kf.is_none_or(|k| k.at_ms >= oldest));
+
+        let mut valid = RewindBuffer::new(1 << 20);
+        valid.push_keyframe(10, vec![String::from("valid")]);
+        valid.push(20, b"x");
+        valid.push(30, b"y");
+        assert_eq!(valid.replay_from(30).0.map(|k| k.at_ms), Some(10));
+
+        // Same-millisecond burst: sequence number invalidates the keyframe despite equal `at_ms`.
+        let mut burst = RewindBuffer::new(
+            keyframe_cost(&[String::from("before any output")]) + 3 * frame_cost(5),
+        );
+        burst.push_keyframe(5, vec![String::from("before any output")]);
+        burst.push(5, b"aaaaa");
+        burst.push(5, b"bbbbb");
+        burst.push(5, b"ccccc");
+        burst.push(5, b"ddddd");
+        let (kf, frames) = burst.replay_from(5);
+        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert!(!data.contains(&b"aaaaa".as_slice()), "precondition");
+        assert!(kf.is_none(), "same-ms evicted output must drop keyframe");
+
+        // Adjacent run of stale keyframes is swept completely by the `while` loop.
+        let kf_bytes = 3 * keyframe_cost(&[String::from("s1")]);
+        let mut run = RewindBuffer::new(kf_bytes + 2 * frame_cost(8));
+        run.push(10, b"aaaaaaaa");
+        run.push_keyframe(11, vec![String::from("s1")]);
+        run.push_keyframe(12, vec![String::from("s2")]);
+        run.push_keyframe(13, vec![String::from("s3")]);
+        run.push(20, b"bbbbbbbb");
+        run.push(30, b"cccccccc");
+        let (kf, frames) = run.replay_from(u64::MAX);
+        let data: Vec<&[u8]> = frames.iter().map(|f| f.data.as_slice()).collect();
+        assert_eq!(data, [b"bbbbbbbb".as_slice(), b"cccccccc".as_slice()]);
+        assert!(run.keyframe_count() <= 1, "{} left", run.keyframe_count());
+        if let Some(k) = kf {
+            assert!(k.seq + 1 >= frames[0].seq);
+        }
+    }
+
+    /// With NO surviving frames, keyframes still collapse to the newest, and
+    /// capacity 0 stores neither frames nor keyframes (#694).
+    #[test]
+    fn keyframes_collapse_to_the_newest_when_no_frames_survive() {
+        let mut b = RewindBuffer::new(1 << 20);
+        for i in 0..5u64 {
+            b.push_keyframe(i, vec![format!("pre{i}")]);
+        }
+        assert!(b.is_empty());
+        assert_eq!(b.keyframe_count(), 1);
+        let (kf, _) = b.replay_from(u64::MAX);
+        assert_eq!(
+            kf.map(|k| k.screen.clone()),
+            Some(vec![String::from("pre4")])
+        );
+        assert_eq!(b.bytes(), keyframe_cost(&[String::from("pre4")]));
+
+        let mut b = RewindBuffer::new(0);
+        for i in 0..5u64 {
+            b.push(i, b"never retained");
+            b.push_keyframe(i, vec![format!("k{i}")]);
+        }
+        assert!(b.is_empty());
+        assert_eq!(b.keyframe_count(), 0);
+        assert_eq!(b.bytes(), 0);
+    }
+
+    /// #694: keyframes count toward the cap, evict old frames to fit, refuse
+    /// oversized screens without losing frames, and trim/empty via `set_capacity`.
+    #[test]
+    fn keyframe_accounting_eviction_and_set_capacity() {
         let cap = 64 * 1024;
         let mut b = RewindBuffer::new(cap);
         for i in 0..2_000u64 {
             b.push(i, &[b'y'; 512]);
-            // A 24-row, 80-column screen: about 2.5 KB with row headers.
             b.push_keyframe(i, screen(24, 80));
         }
-        assert!(
-            b.bytes() <= cap,
-            "frames plus keyframes grew past the cap: {} > {cap}",
-            b.bytes()
-        );
-        assert_eq!(
-            b.bytes(),
-            recount(&b),
-            "the running total drifted from what is actually held"
-        );
-        // PRESENCE half: the keyframes were counted, not simply refused.
-        assert!(b.keyframe_count() > 0, "no keyframe survived at all");
-        assert!(
-            b.keyframe_count() < 2_000,
-            "keyframes accumulated without bound: {}",
-            b.keyframe_count()
-        );
-    }
+        assert!(b.bytes() <= cap);
+        assert_eq!(b.bytes(), recount(&b));
+        assert!(b.keyframe_count() > 0 && b.keyframe_count() < 2_000);
 
-    /// Storing a keyframe makes room by evicting the OLDEST frames, and the
-    /// newest frame survives it.
-    #[test]
-    fn a_keyframe_evicts_old_output_to_make_room() {
+        // Keyframe evicts oldest frame while keeping the newest.
         let kf = screen(2, 10);
         let cap = 3 * frame_cost(10) + keyframe_cost(&kf);
         let mut b = RewindBuffer::new(cap);
@@ -1205,31 +921,18 @@ mod tests {
         b.push_keyframe(5, kf);
         assert!(b.bytes() <= cap);
         assert_eq!(b.bytes(), recount(&b));
-        assert_eq!(b.keyframe_count(), 1, "the keyframe was stored");
+        assert_eq!(b.keyframe_count(), 1);
         let kept: Vec<u8> = b.frames.iter().map(|f| f.data[0]).collect();
-        assert!(!kept.contains(&b'a'), "the oldest frame must go: {kept:?}");
-        assert!(kept.contains(&b'd'), "the newest frame must stay: {kept:?}");
-    }
+        assert!(!kept.contains(&b'a') && kept.contains(&b'd'), "{kept:?}");
 
-    /// A screen bigger than the whole budget is refused, not stored at the
-    /// cost of every frame.
-    #[test]
-    fn a_keyframe_larger_than_the_budget_is_not_stored() {
+        // Oversized keyframe is refused without evicting existing output.
         let mut b = RewindBuffer::new(200);
         b.push(1, b"output worth keeping");
         b.push_keyframe(2, screen(10, 80));
-        assert_eq!(b.keyframe_count(), 0, "an oversized keyframe was stored");
-        let (_, frames) = b.replay_from(u64::MAX);
-        assert_eq!(
-            frames.len(),
-            1,
-            "refusing the keyframe must not cost the output it would have evicted"
-        );
-    }
+        assert_eq!(b.keyframe_count(), 0);
+        assert_eq!(b.replay_from(u64::MAX).1.len(), 1);
 
-    /// Lowering the cap trims at once, keyframes included; zero empties it.
-    #[test]
-    fn set_capacity_trims_immediately_and_zero_empties() {
+        // `set_capacity` trims immediately, handles sub-frame cap, and zero empties.
         let mut b = RewindBuffer::new(1 << 20);
         for i in 0..100u64 {
             b.push(i, &[b'z'; 1000]);
@@ -1237,13 +940,10 @@ mod tests {
         }
         let before = b.bytes();
         b.set_capacity(10_000);
-        assert!(b.bytes() <= 10_000, "{} bytes after shrinking", b.bytes());
-        assert!(b.bytes() < before);
+        assert!(b.bytes() <= 10_000 && b.bytes() < before);
         assert_eq!(b.bytes(), recount(&b));
-        assert!(!b.is_empty(), "shrinking must keep the recent past");
+        assert!(!b.is_empty());
 
-        // Below a single frame: nothing fits, so nothing is left — and the
-        // counter agrees.
         b.set_capacity(10);
         assert_eq!(b.bytes(), recount(&b));
         assert!(b.bytes() <= 10);
@@ -1252,139 +952,13 @@ mod tests {
         assert!(b.is_empty());
         assert_eq!(b.keyframe_count(), 0);
         assert_eq!(b.bytes(), 0);
-        assert!(!b.push(1, b"after"), "a zero cap records nothing");
+        assert!(!b.push(1, b"after"));
     }
 
-    /// Fill a buffer from the budget with more than its share.
-    fn flood(buf: &Arc<Mutex<RewindBuffer>>, bytes: usize) {
-        let mut b = buf.lock().unwrap();
-        for i in 0..(bytes / 1024) as u64 {
-            b.push(i, &[b'q'; 1024]);
-        }
-    }
-
-    /// #694: the budget is one figure for every pane, not a per-pane cap.
-    ///
-    /// Ten flooding panes under a per-pane cap hold ten caps. Under the
-    /// shared budget they hold one, and opening another pane trims the
-    /// existing ones BEFORE it records, so the sum never overshoots.
-    #[test]
-    fn the_budget_is_shared_across_panes() {
-        let total = 1024 * 1024;
-        let budget = RewindBudget::new(total);
-        let panes: Vec<_> = (0..10).map(|_| budget.register()).collect();
-        for p in &panes {
-            flood(p, total);
-        }
-        assert!(
-            budget.held_bytes() <= total,
-            "ten panes hold {} against a shared {total}",
-            budget.held_bytes()
-        );
-        // PRESENCE: every pane kept something, so the bound is a split and
-        // not one pane starving the rest.
-        for p in &panes {
-            assert!(!p.lock().unwrap().is_empty(), "a pane was starved");
-        }
-
-        // An eleventh pane: the ten are trimmed to the smaller share first.
-        let extra = budget.register();
-        assert!(budget.held_bytes() <= total);
-        flood(&extra, total);
-        assert!(
-            budget.held_bytes() <= total,
-            "the new pane pushed the total over: {}",
-            budget.held_bytes()
-        );
-        assert_eq!(budget.pane_count(), 11);
-        assert_eq!(panes[0].lock().unwrap().capacity(), total / 11);
-    }
-
-    /// Closing a pane frees its buffer now and returns its share.
-    #[test]
-    fn releasing_a_pane_frees_it_and_returns_its_share() {
-        let total = 1024 * 1024;
-        let budget = RewindBudget::new(total);
-        let a = budget.register();
-        let b = budget.register();
-        flood(&a, total);
-        assert_eq!(b.lock().unwrap().capacity(), total / 2);
-
-        // The reader thread's clone of `a` can outlive the pane: releasing
-        // must empty the buffer rather than wait for the last handle.
-        let reader_clone = a.clone();
-        budget.release(&a);
-        assert!(reader_clone.lock().unwrap().is_empty());
-        assert_eq!(reader_clone.lock().unwrap().capacity(), 0);
-        assert_eq!(budget.pane_count(), 1);
-        assert_eq!(
-            b.lock().unwrap().capacity(),
-            total,
-            "the survivor must get the freed share back"
-        );
-    }
-
-    /// A settings edit re-splits the new total across open panes.
-    #[test]
-    fn set_total_resizes_every_pane() {
-        let budget = RewindBudget::new(1 << 20);
-        let a = budget.register();
-        let b = budget.register();
-        flood(&a, 1 << 20);
-        budget.set_total(4096);
-        assert_eq!(budget.total(), 4096);
-        assert_eq!(a.lock().unwrap().capacity(), 2048);
-        assert_eq!(b.lock().unwrap().capacity(), 2048);
-        assert!(budget.held_bytes() <= 4096);
-        budget.set_total(0);
-        assert_eq!(budget.held_bytes(), 0, "a zero total turns rewind off");
-    }
-
-    /// Unset is off until something can show what was recorded (#1342); 0
-    /// is off; values are megabytes and clamped.
-    #[test]
-    fn the_setting_maps_to_a_budget() {
-        assert_eq!(configured_budget_bytes(None), 0);
-        assert_eq!(configured_budget_bytes(Some(0)), 0);
-        assert_eq!(configured_budget_bytes(Some(32)), 32 << 20);
-        assert_eq!(
-            configured_budget_bytes(Some(usize::MAX)),
-            MAX_BUDGET_MB.saturating_mul(1 << 20),
-            "an absurd value must clamp, not overflow"
-        );
-    }
-
-    /// #1342: no Session: Rewind exists to show the buffer, so with no
-    /// setting a pane records nothing and holds no memory for it.
-    #[test]
-    fn with_no_setting_a_pane_records_nothing() {
-        let budget = RewindBudget::new(configured_budget_bytes(None));
-        let rb = budget.register();
-        rb.lock().unwrap().push(1, b"a long build log");
-        assert!(rb.lock().unwrap().is_empty());
-        assert_eq!(budget.held_bytes(), 0);
-    }
-
-    #[test]
-    fn an_explicit_setting_still_records() {
-        let budget = RewindBudget::new(configured_budget_bytes(Some(64)));
-        let rb = budget.register();
-        rb.lock().unwrap().push(1, b"a long build log");
-        assert!(!rb.lock().unwrap().is_empty());
-        assert!(budget.held_bytes() > 0);
-    }
-
-    /// #694 review: output that trickles in a byte at a time must not cost
-    /// forty times what the cap says.
-    ///
-    /// Charging payload alone let 4 Mi one-byte frames sit in a 1 MiB buffer
-    /// while their slots alone took ~160 MiB. The bound is asserted on the
-    /// slots actually held, not on `bytes()`, which is what was wrong.
+    /// #694 review, #735: one-byte frames are charged their deque slots and
+    /// minimum heap chunks, and big writes / shrinking / zero cap release slots.
     #[test]
     fn one_byte_frames_are_charged_their_slot() {
-        // #735: what is really held, measured rather than restated from the
-        // charging formula: the slot array's CAPACITY, and each payload's
-        // allocation at no less than malloc's minimum chunk.
         let held = |b: &RewindBuffer| {
             b.frames.capacity() * std::mem::size_of::<Frame>()
                 + b.frames
@@ -1411,14 +985,13 @@ mod tests {
             held(&b)
         );
         assert_eq!(b.bytes(), recount(&b));
-        // PRESENCE: the buffer still keeps the recent past.
         assert!(b.frames.len() > 1000, "only {} frames kept", b.frames.len());
 
-        // Big writes evicting the trickle give its slots back rather than
-        // leaving thousands of empty ones uncharged.
+        // Big writes evicting the trickle release the deque's slot array.
         let slots_before = b.frames.capacity();
+        let big = vec![b'x'; cap / 8];
         for i in 0..8u64 {
-            b.push((4 << 20) + i, &vec![b'x'; cap / 8]);
+            b.push((4 << 20) + i, &big);
         }
         assert!(
             b.frames.capacity() < slots_before / 100,
@@ -1427,7 +1000,7 @@ mod tests {
         );
         assert!(held(&b) <= cap, "{} held after big writes", held(&b));
 
-        // So does a shrinking share, and turning rewind off.
+        // Shrinking share and turning rewind off also release slots.
         let mut b = RewindBuffer::new(cap);
         for i in 0..20_000u64 {
             b.push(i, b".");
@@ -1444,26 +1017,76 @@ mod tests {
         assert_eq!(b.frames.capacity(), 0, "turning rewind off frees the slots");
     }
 
-    /// A cap smaller than one frame's bookkeeping records nothing, rather
-    /// than a frame whose payload is truncated to nothing.
+    /// #694: `RewindBudget` splits its cap evenly across panes, trims on
+    /// register, frees released panes even with surviving clones, and resizes
+    /// all panes on `set_total`.
     #[test]
-    fn a_cap_below_one_frame_records_nothing() {
-        // #735: the payload limit is exact — the largest payload whose
-        // charge fits, never one byte more.
-        for cap in 0..600 {
-            let mut b = RewindBuffer::new(cap);
-            b.push(1, &[b'x'; 1000]);
-            assert!(b.bytes() <= cap, "cap {cap}: charged {}", b.bytes());
-            if let Some(len) = b.frames.front().map(|f| f.data.len()) {
-                assert!(
-                    frame_cost(len + 1) > cap,
-                    "cap {cap}: {len} bytes kept, one more fits"
-                );
-            }
+    fn rewind_budget_splits_releases_and_resizes_across_panes() {
+        let total = 1024 * 1024;
+        let budget = RewindBudget::new(total);
+        let panes: Vec<_> = (0..10).map(|_| budget.register()).collect();
+        for p in &panes {
+            flood(p, total);
         }
-        let mut b = RewindBuffer::new(FRAME_OVERHEAD);
-        assert!(!b.push(1, b"x"));
-        assert!(b.is_empty());
-        assert_eq!(b.bytes(), 0);
+        assert!(budget.held_bytes() <= total);
+        for p in &panes {
+            assert!(!p.lock().unwrap().is_empty(), "a pane was starved");
+        }
+
+        let extra = budget.register();
+        assert!(budget.held_bytes() <= total);
+        flood(&extra, total);
+        assert!(budget.held_bytes() <= total);
+        assert_eq!(budget.pane_count(), 11);
+        assert_eq!(panes[0].lock().unwrap().capacity(), total / 11);
+
+        // Releasing a pane empties it immediately and returns its share.
+        let budget = RewindBudget::new(total);
+        let a = budget.register();
+        let b = budget.register();
+        flood(&a, total);
+        assert_eq!(b.lock().unwrap().capacity(), total / 2);
+        let reader_clone = a.clone();
+        budget.release(&a);
+        assert!(reader_clone.lock().unwrap().is_empty());
+        assert_eq!(reader_clone.lock().unwrap().capacity(), 0);
+        assert_eq!(budget.pane_count(), 1);
+        assert_eq!(b.lock().unwrap().capacity(), total);
+
+        // `set_total` re-splits across open panes and 0 turns rewind off.
+        let c = budget.register();
+        flood(&b, total);
+        budget.set_total(4096);
+        assert_eq!(budget.total(), 4096);
+        assert_eq!(b.lock().unwrap().capacity(), 2048);
+        assert_eq!(c.lock().unwrap().capacity(), 2048);
+        assert!(budget.held_bytes() <= 4096);
+        budget.set_total(0);
+        assert_eq!(budget.held_bytes(), 0);
+    }
+
+    /// #1342: `configured_budget_bytes` maps unset/0 to off and clamps MB
+    /// values, governing whether registered panes record output.
+    #[test]
+    fn configured_budget_setting_maps_and_controls_recording() {
+        assert_eq!(configured_budget_bytes(None), 0);
+        assert_eq!(configured_budget_bytes(Some(0)), 0);
+        assert_eq!(configured_budget_bytes(Some(32)), 32 << 20);
+        assert_eq!(
+            configured_budget_bytes(Some(usize::MAX)),
+            MAX_BUDGET_MB.saturating_mul(1 << 20)
+        );
+
+        let off = RewindBudget::new(configured_budget_bytes(None));
+        let rb = off.register();
+        rb.lock().unwrap().push(1, b"a long build log");
+        assert!(rb.lock().unwrap().is_empty());
+        assert_eq!(off.held_bytes(), 0);
+
+        let on = RewindBudget::new(configured_budget_bytes(Some(64)));
+        let rb = on.register();
+        rb.lock().unwrap().push(1, b"a long build log");
+        assert!(!rb.lock().unwrap().is_empty());
+        assert!(on.held_bytes() > 0);
     }
 }

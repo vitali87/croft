@@ -690,7 +690,7 @@ impl SourceControlPanel {
                     let mut badge_style = Style::default()
                         .fg(badge_color(entry.kind, cx.theme))
                         .add_modifier(Modifier::BOLD);
-                    let mut icon_style = Style::default().fg(cx.theme.ui(icon.color));
+                    let mut icon_style = Style::default().fg(cx.theme.icon_fg(icon.color));
                     let mut path_style = Style::default().fg(cx.theme.ui(Color::White));
                     if let Some(bg) = row_bg {
                         badge_style = badge_style.bg(bg);
