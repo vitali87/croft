@@ -417,128 +417,64 @@ impl Thread {
 mod tests {
     use super::*;
 
+    /// Parsing review threads (#366): current vs outdated anchors, replies
+    /// joining their root, file-level and resolved entries, multi-file paths,
+    /// and graceful degradation on missing or malformed payloads.
     #[test]
-    fn diff_paths_with_spaces_non_ascii_and_plus_lines_are_read_right() {
-        let spaced = "diff --git a/my file.rs b/my file.rs\n--- a/my file.rs\t\n+++ b/my file.rs\t\n@@ -1,1 +1,2 @@\n a\n+b\n";
-        assert_eq!(commentable_lines(spaced, "my file.rs").len(), 2);
-        let quoted = "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n--- \"a/caf\\303\\251.rs\"\n+++ \"b/caf\\303\\251.rs\"\n@@ -1,1 +1,1 @@\n-a\n+b\n";
-        assert_eq!(commentable_lines(quoted, "café.rs").len(), 1);
-        let plus = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,3 @@\n a\n+++ b\n+c\n";
-        let got = commentable_lines(plus, "x");
-        assert_eq!(got, [1, 2, 3].into_iter().collect());
-        let other = "diff --git a/o b/o\n--- a/o\n+++ b/o\n@@ -1,1 +1,2 @@\n a\n+++ b/target.rs\n@@ -9,1 +10,1 @@\n z\n";
-        assert!(commentable_lines(other, "target.rs").is_empty());
-    }
-
-    /// A CURRENT line anchors trustworthily; an OUTDATED one is anchored but
-    /// marked.
-    ///
-    /// This is the whole feature's honesty. GitHub nulls `line` once the
-    /// branch moves under a comment while keeping `original_line`, so using
-    /// the second as if it were the first silently attaches someone's
-    /// objection to whatever code now occupies that number — which after a
-    /// rebase is routinely a different function.
-    #[test]
-    fn an_outdated_thread_is_marked_rather_than_placed_silently() {
+    fn parse_threads_anchors_replies_resolution_and_degradation() {
         let json = r#"[
           {"id":1,"path":"src/a.rs","line":42,"original_line":10,
-           "user":{"login":"ada"},"body":"this leaks"},
-          {"id":2,"path":"src/a.rs","line":null,"original_line":7,
-           "user":{"login":"bob"},"body":"stale point"}
+           "user":{"login":"ada"},"body":"why?"},
+          {"id":2,"path":"src/a.rs","line":42,"in_reply_to_id":1,
+           "user":{"login":"bob"},"body":"because"},
+          {"id":3,"path":"src/a.rs","line":null,"original_line":7,
+           "user":{"login":"bob"},"body":"stale point"},
+          {"id":4,"path":"src/b.rs","line":null,"original_line":null,
+           "user":{"login":"cy"},"body":"whole-file thought"},
+          {"id":5,"path":"src/b.rs","line":5,"resolved":true,
+           "user":{"login":"eve"},"body":"done"}
         ]"#;
         let threads = parse_threads(json);
-        assert_eq!(threads.len(), 2);
+        assert_eq!(threads.len(), 4);
 
-        // Current: `line` wins over `original_line`, and converts to 0-based.
+        // Current: `line` wins over `original_line`, converts to 0-based, and folds replies.
+        assert_eq!(threads[0].path, "src/a.rs");
         assert_eq!(threads[0].anchor, Anchor::At(41));
-        assert!(
-            !threads[0].title_for(usize::MAX).contains("outdated"),
-            "a current thread must not be labelled outdated: {}",
-            threads[0].title_for(usize::MAX)
-        );
+        assert_eq!(threads[0].body, "why?\n\nbob: because");
+        assert!(!threads[0].title_for(usize::MAX).contains("outdated"));
 
-        // Outdated: placed from `original_line`, and SAID so.
+        // Outdated: placed from `original_line` and marked in its title.
         assert_eq!(threads[1].anchor, Anchor::Outdated(6));
-        assert!(
-            threads[1].title_for(usize::MAX).contains("outdated"),
-            "an outdated thread must say so in its title: {}",
-            threads[1].title_for(usize::MAX)
-        );
-        assert!(
-            threads[1].title_for(usize::MAX).contains("bob"),
-            "and name its author"
-        );
-    }
+        assert!(threads[1].title_for(usize::MAX).contains("outdated"));
+        assert!(threads[1].title_for(usize::MAX).contains("bob"));
 
-    #[test]
-    fn replies_join_their_root_thread() {
-        let json = r#"[
-          {"id":1,"path":"a.rs","line":3,"user":{"login":"ada"},"body":"why?"},
-          {"id":2,"path":"a.rs","line":3,"in_reply_to_id":1,"user":{"login":"bob"},"body":"because"},
-          {"id":3,"path":"a.rs","line":9,"user":{"login":"cy"},"body":"typo"}
-        ]"#;
-        let t = parse_threads(json);
-        assert_eq!(t.len(), 2);
-        assert_eq!(t[0].body, "why?\n\nbob: because");
-    }
+        // File-level: unplaceable comment goes to line 0 with a note, never dropped.
+        assert_eq!(threads[2].path, "src/b.rs");
+        assert_eq!(threads[2].anchor, Anchor::FileLevel);
+        assert_eq!(threads[2].box_line(100), 0);
+        assert!(threads[2].title_for(usize::MAX).contains("on the file"));
 
-    #[test]
-    fn the_threads_query_pages_until_the_last_page() {
-        let more = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#;
-        let last = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"C2"},"nodes":[]}}}}}"#;
-        assert_eq!(next_page(more).as_deref(), Some("C1"));
-        assert_eq!(next_page(last), None);
-        assert!(THREADS_QUERY.contains("after:$after"));
-    }
+        // Resolved: still kept and marked as resolved.
+        assert!(threads[3].resolved);
+        assert!(threads[3].title_for(usize::MAX).contains("resolved"));
 
-    #[test]
-    fn thread_states_come_from_graphql_keyed_by_first_comment() {
-        let json = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
-          {"id":"PRRT_a","isResolved":true,"comments":{"nodes":[{"databaseId":11}]}},
-          {"id":"PRRT_b","isResolved":false,"comments":{"nodes":[{"databaseId":12}]}}
-        ]}}}}}"#;
-        let s = parse_thread_states(json);
-        assert_eq!(s.get(&11), Some(&(String::from("PRRT_a"), true)));
-        assert_eq!(s.get(&12).map(|x| x.1), Some(false));
-    }
+        // Sparse fields degrade with safe defaults; line 0 counts as no line.
+        let sparse = &parse_threads(r#"[{"id":5,"path":"src/d.rs","line":3}]"#)[0];
+        assert_eq!(sparse.anchor, Anchor::At(2));
+        assert_eq!(sparse.author, "someone");
+        assert_eq!(sparse.body, "");
+        assert!(!sparse.resolved);
+        let zero = &parse_threads(r#"[{"id":7,"path":"x","line":0,"original_line":0}]"#)[0];
+        assert_eq!(zero.anchor, Anchor::FileLevel);
 
-    #[test]
-    fn commentable_lines_are_the_new_side_of_the_files_hunks() {
-        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n@@ -20,2 +21,2 @@ fn f()\n x\n+y\ndiff --git a/z.rs b/z.rs\n--- a/z.rs\n+++ b/z.rs\n@@ -1 +1 @@\n+q\n";
-        let mut got: Vec<usize> = commentable_lines(diff, "x.rs").into_iter().collect();
-        got.sort();
-        assert_eq!(got, vec![1, 2, 3, 4, 21, 22]);
-        assert_eq!(commentable_lines(diff, "z.rs").len(), 1);
-        assert!(commentable_lines(diff, "nope.rs").is_empty());
-    }
-
-    #[test]
-    fn off_diff_comments_move_into_the_summary() {
-        let pending = vec![
-            PendingComment {
-                path: "a.rs".into(),
-                line: 4,
-                body: "inline".into(),
-            },
-            PendingComment {
-                path: "a.rs".into(),
-                line: 99,
-                body: "far away".into(),
-            },
-        ];
-        let v = review_payload(
-            ReviewEvent::RequestChanges,
-            "Looks close.",
-            &pending,
-            &|_, l| l == 5,
-        );
-        assert_eq!(v["event"], "REQUEST_CHANGES");
-        assert_eq!(v["comments"].as_array().unwrap().len(), 1);
-        assert_eq!(v["comments"][0]["line"], 5);
-        assert_eq!(v["comments"][0]["side"], "RIGHT");
-        let body = v["body"].as_str().unwrap();
-        assert!(body.starts_with("Looks close."));
-        assert!(body.contains("`a.rs:100`: far away"), "{body}");
+        for (label, raw) in [
+            ("missing path", r#"[{"id":6,"line":3}]"#),
+            ("invalid json", "not json"),
+            ("non-array json", r#"{"message":"Not Found"}"#),
+            ("empty list", "[]"),
+        ] {
+            assert!(parse_threads(raw).is_empty(), "{label}");
+        }
     }
 
     /// A REAL payload from the REST endpoint, trimmed but not reshaped.
@@ -584,184 +520,144 @@ mod tests {
         assert_ne!(t.box_line(100), 0);
     }
 
-    /// A thread with no line at all is shown on the file, not dropped.
-    ///
-    /// A review comment the reviewer never sees is the failure this feature
-    /// exists to prevent, so an unplaceable one goes to the top of the file
-    /// with a note rather than being filtered out.
+    /// Clamped and unclamped thread titles and `box_line` positions across
+    /// current, outdated, file-level, and resolved anchors.
     #[test]
-    fn a_thread_with_no_line_becomes_a_file_level_box() {
-        let json = r#"[
-          {"id":3,"path":"src/b.rs","line":null,"original_line":null,
-           "user":{"login":"cy"},"body":"whole-file thought"}
-        ]"#;
-        let threads = parse_threads(json);
-        assert_eq!(threads.len(), 1, "an unplaceable thread must not vanish");
-        assert_eq!(threads[0].anchor, Anchor::FileLevel);
-        assert_eq!(threads[0].box_line(100), 0);
-        assert!(threads[0].title_for(usize::MAX).contains("on the file"));
-    }
-
-    /// A clamped thread names the line it was really on.
-    ///
-    /// Two outdated threads from far apart both land on the last line, and
-    /// stacked boxes otherwise give no hint their anchors differed at all.
-    #[test]
-    fn a_clamped_thread_says_where_it_was() {
-        let far = Thread {
+    fn thread_title_and_box_line_clamping_across_anchor_kinds() {
+        let mk = |anchor, resolved| Thread {
             id: 1,
             author: String::from("ada"),
             body: String::new(),
             path: String::from("a.rs"),
-            anchor: Anchor::Outdated(5000),
-            resolved: false,
+            anchor,
+            resolved,
         };
-        let near = Thread {
-            anchor: Anchor::Outdated(6000),
-            ..far.clone()
-        };
-        // Both clamp onto the same row of a 100-line file...
-        assert_eq!(far.box_line(100), near.box_line(100));
-        // ...so the title is the only thing telling them apart.
-        assert!(
-            far.title_for(100).contains("was line 5001"),
-            "{}",
-            far.title_for(100)
-        );
-        assert!(
-            near.title_for(100).contains("was line 6001"),
-            "{}",
-            near.title_for(100)
-        );
-        assert_ne!(far.title_for(100), near.title_for(100));
-
-        // In a buffer long enough to hold it, the box IS where it says, so
-        // repeating the line would be noise.
-        assert!(
-            !far.title_for(9000).contains("was line"),
-            "{}",
-            far.title_for(9000)
-        );
+        let cases = [
+            ("current in-bounds", mk(Anchor::At(9), false), 100, 9, "ada"),
+            (
+                "current clamped",
+                mk(Anchor::At(9), false),
+                3,
+                2,
+                "ada \u{b7} was line 10",
+            ),
+            (
+                "outdated in-bounds",
+                mk(Anchor::Outdated(5000), false),
+                9000,
+                5000,
+                "ada \u{b7} outdated",
+            ),
+            (
+                "outdated clamped far",
+                mk(Anchor::Outdated(5000), false),
+                100,
+                99,
+                "ada \u{b7} outdated \u{b7} was line 5001",
+            ),
+            (
+                "outdated clamped near",
+                mk(Anchor::Outdated(6000), false),
+                100,
+                99,
+                "ada \u{b7} outdated \u{b7} was line 6001",
+            ),
+            (
+                "outdated empty buffer",
+                mk(Anchor::Outdated(3999), false),
+                0,
+                0,
+                "ada \u{b7} outdated \u{b7} was line 4000",
+            ),
+            (
+                "file-level",
+                mk(Anchor::FileLevel, false),
+                100,
+                0,
+                "ada \u{b7} on the file",
+            ),
+            (
+                "resolved current",
+                mk(Anchor::At(4), true),
+                100,
+                4,
+                "ada \u{b7} resolved",
+            ),
+        ];
+        for (label, thread, buf_lines, want_line, want_title) in cases {
+            assert_eq!(thread.box_line(buf_lines), want_line, "{label}: box_line");
+            assert_eq!(thread.title_for(buf_lines), want_title, "{label}: title");
+        }
     }
 
-    /// A CURRENT anchor that is clamped also says where it was.
-    ///
-    /// Not only an outdated one: the buffer is whatever the user has edited
-    /// it to since the threads were loaded, so any line can end up past the
-    /// end. Without this the box silently stacks on the last line with a
-    /// bare author name, which is the same indistinguishable pile the
-    /// outdated case already avoids.
+    /// GraphQL thread resolution states keyed by first comment and cursor
+    /// pagination through `THREADS_QUERY`.
     #[test]
-    fn a_clamped_current_thread_also_says_where_it_was() {
-        let t = Thread {
-            id: 1,
-            author: String::from("ada"),
-            body: String::from("b"),
-            path: String::from("a.rs"),
-            anchor: Anchor::At(9),
-            resolved: false,
-        };
-        // Buffer shrank to 3 lines: the anchor is past the end.
-        let title = t.title_for(3);
-        assert!(
-            title.contains("was line 10"),
-            "a clamped current anchor must name its line: {title:?}"
-        );
-        assert!(
-            !title.contains("outdated"),
-            "it is clamped, not outdated: {title:?}"
-        );
-        // The separator keeps the title readable rather than leaving a bare
-        // comma where the `outdated` clause used to be.
-        assert_eq!(title, "ada \u{b7} was line 10", "malformed title");
-        // Still inside the buffer: no clamp, so nothing to say.
-        assert_eq!(t.title_for(100), "ada");
+    fn graphql_thread_states_and_pagination() {
+        let states_json = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+          {"id":"PRRT_a","isResolved":true,"comments":{"nodes":[{"databaseId":11}]}},
+          {"id":"PRRT_b","isResolved":false,"comments":{"nodes":[{"databaseId":12}]}}
+        ]}}}}}"#;
+        let s = parse_thread_states(states_json);
+        assert_eq!(s.get(&11), Some(&(String::from("PRRT_a"), true)));
+        assert_eq!(s.get(&12).map(|x| x.1), Some(false));
+        assert!(parse_thread_states("not json").is_empty());
+
+        let more = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":true,"endCursor":"C1"},"nodes":[]}}}}}"#;
+        let last = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":"C2"},"nodes":[]}}}}}"#;
+        assert_eq!(next_page(more).as_deref(), Some("C1"));
+        assert_eq!(next_page(last), None);
+        assert!(THREADS_QUERY.contains("after:$after"));
     }
 
-    /// A line past the end of a shrunken file is clamped into view.
-    ///
-    /// An outdated line can point past a file that has since lost lines, and
-    /// a box at line 4000 of a 100-line file is invisible — which is the
-    /// same as losing the comment.
+    /// Unified diff commentable-line extraction (multi-hunk, spaced and
+    /// C-quoted UTF-8 paths, `+++` lines inside hunks) and `review_payload`
+    /// moving off-diff comments into the review summary.
     #[test]
-    fn a_line_past_the_end_is_clamped_into_view() {
-        let json = r#"[
-          {"id":4,"path":"src/c.rs","line":null,"original_line":4000,
-           "user":{"login":"dee"},"body":"was here"}
-        ]"#;
-        let t = &parse_threads(json)[0];
-        assert_eq!(t.anchor, Anchor::Outdated(3999));
-        assert_eq!(t.box_line(100), 99, "clamped to the last line");
-        assert_eq!(t.box_line(0), 0, "an empty buffer has no line to clamp to");
-    }
+    fn diff_commentable_lines_and_review_payload() {
+        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,4 @@\n a\n-b\n+c\n+d\n e\n@@ -20,2 +21,2 @@ fn f()\n x\n+y\ndiff --git a/z.rs b/z.rs\n--- a/z.rs\n+++ b/z.rs\n@@ -1 +1 @@\n+q\n";
+        let mut got: Vec<usize> = commentable_lines(diff, "x.rs").into_iter().collect();
+        got.sort();
+        assert_eq!(got, [1, 2, 3, 4, 21, 22]);
+        assert_eq!(commentable_lines(diff, "z.rs").len(), 1);
+        assert!(commentable_lines(diff, "nope.rs").is_empty());
 
-    /// Missing and malformed fields degrade rather than panic or vanish.
-    #[test]
-    fn a_sparse_or_broken_payload_degrades_gracefully() {
-        // No `user` and no `body`: still a thread, with a placeholder author.
-        let json = r#"[{"id":5,"path":"src/d.rs","line":3}]"#;
-        let t = &parse_threads(json)[0];
-        assert_eq!(t.anchor, Anchor::At(2));
-        assert_eq!(t.author, "someone");
-        assert_eq!(t.body, "");
-        assert!(
-            !t.resolved,
-            "an absent `resolved` must not hide a live thread"
+        let spaced = "diff --git a/my file.rs b/my file.rs\n--- a/my file.rs\t\n+++ b/my file.rs\t\n@@ -1,1 +1,2 @@\n a\n+b\n";
+        assert_eq!(commentable_lines(spaced, "my file.rs").len(), 2);
+        let quoted = "diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n--- \"a/caf\\303\\251.rs\"\n+++ \"b/caf\\303\\251.rs\"\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+        assert_eq!(commentable_lines(quoted, "café.rs").len(), 1);
+        let plus = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,1 +1,3 @@\n a\n+++ b\n+c\n";
+        assert_eq!(
+            commentable_lines(plus, "x"),
+            [1, 2, 3].into_iter().collect()
         );
+        let other = "diff --git a/o b/o\n--- a/o\n+++ b/o\n@@ -1,1 +1,2 @@\n a\n+++ b/target.rs\n@@ -9,1 +10,1 @@\n z\n";
+        assert!(commentable_lines(other, "target.rs").is_empty());
 
-        // No `path` is not about a file, so it cannot become a box.
-        assert!(parse_threads(r#"[{"id":6,"line":3}]"#).is_empty());
-        // Line 0 does not exist in a 1-based API; treat it as no line.
-        let t = &parse_threads(r#"[{"id":7,"path":"x","line":0,"original_line":0}]"#)[0];
-        assert_eq!(t.anchor, Anchor::FileLevel);
-
-        // Not JSON, and JSON that is not a list.
-        assert!(parse_threads("not json").is_empty());
-        assert!(parse_threads(r#"{"message":"Not Found"}"#).is_empty());
-        assert!(parse_threads("[]").is_empty());
-    }
-
-    /// Threads are filtered to ONE file, and the filter is on the path the
-    /// API reports.
-    ///
-    /// A review's comments span the whole PR. Hanging another file's
-    /// objections off this buffer's line numbers puts them against
-    /// unrelated code — the same failure as placing an outdated thread
-    /// silently, arriving through the other axis. Asserted with two files
-    /// whose comments sit at DIFFERENT lines, so a filter that let the
-    /// wrong file through would land a box at a line the right file never
-    /// had a comment on.
-    #[test]
-    fn threads_are_filtered_to_the_file_being_viewed() {
-        let json = r#"[
-          {"id":1,"path":"src/a.rs","line":5,"user":{"login":"ada"},"body":"here"},
-          {"id":2,"path":"src/b.rs","line":90,"user":{"login":"bob"},"body":"elsewhere"},
-          {"id":3,"path":"src/a.rs","line":7,"user":{"login":"cy"},"body":"also here"}
-        ]"#;
-        let all = parse_threads(json);
-        assert_eq!(all.len(), 3);
-
-        let mine: Vec<&Thread> = all.iter().filter(|t| t.path == "src/a.rs").collect();
-        assert_eq!(mine.len(), 2, "only this file's threads");
-        assert_eq!(mine[0].anchor, Anchor::At(4));
-        assert_eq!(mine[1].anchor, Anchor::At(6));
-        assert!(
-            !mine.iter().any(|t| t.body == "elsewhere"),
-            "another file's comment reached this buffer"
+        let pending = [
+            PendingComment {
+                path: "a.rs".into(),
+                line: 4,
+                body: "inline".into(),
+            },
+            PendingComment {
+                path: "a.rs".into(),
+                line: 99,
+                body: "far away".into(),
+            },
+        ];
+        let v = review_payload(
+            ReviewEvent::RequestChanges,
+            "Looks close.",
+            &pending,
+            &|_, l| l == 5,
         );
-    }
-
-    /// A resolved thread still renders, and says it is resolved.
-    #[test]
-    fn a_resolved_thread_renders_dimmed_rather_than_hidden() {
-        let json = r#"[{"id":8,"path":"x","line":5,"resolved":true,
-                        "user":{"login":"eve"},"body":"done"}]"#;
-        let t = &parse_threads(json)[0];
-        assert!(t.resolved);
-        assert!(
-            t.title_for(usize::MAX).contains("resolved"),
-            "what was already dealt with is part of reading a review: {}",
-            t.title_for(usize::MAX)
-        );
+        assert_eq!(v["event"], "REQUEST_CHANGES");
+        assert_eq!(v["comments"].as_array().unwrap().len(), 1);
+        assert_eq!(v["comments"][0]["line"], 5);
+        assert_eq!(v["comments"][0]["side"], "RIGHT");
+        let body = v["body"].as_str().unwrap();
+        assert!(body.starts_with("Looks close."));
+        assert!(body.contains("`a.rs:100`: far away"), "{body}");
     }
 }
