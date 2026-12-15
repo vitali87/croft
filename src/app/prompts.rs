@@ -1813,6 +1813,7 @@ impl App {
                     } else {
                         format!("Renamed terminal to {name}")
                     };
+                    self.terminal_session_unrestored = false;
                     self.save_terminal_session();
                 }
             }

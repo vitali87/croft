@@ -135,6 +135,7 @@ impl PtyTerminal {
             // while it holds `term`, so dropping the lock first would let a
             // line printed in between keep its row on screen but lose it here.
             self.capture_rows.lock().unwrap().rows.clear();
+            self.pty_output_bytes.fetch_add(1, Ordering::Release);
         }
         // The content the images and OSC 133 marks anchored to is gone;
         // keeping either leaves overlays (a floating picture, phantom
@@ -142,6 +143,7 @@ impl PtyTerminal {
         // the fresh prompt.
         self.images.lock().unwrap().clear();
         self.marks.lock().unwrap().clear();
+        self.render_scratch.cached_key = None;
         self.pty_dirty.store(true, Ordering::Release);
     }
 

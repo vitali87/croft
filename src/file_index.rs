@@ -113,6 +113,34 @@ fn normal_component_count(path: &Path) -> usize {
 /// The depth bound is what lets a run straddle a workspace root: the head of
 /// the run may lie in the root's own path as long as its tail does not.
 fn has_component_run(path: &Path, run: &[&str], min_end: usize) -> bool {
+    if run.is_empty() {
+        return false;
+    }
+    // Zero-allocation sliding window over normal path components.
+    // All NOISE_PATH_RUNS entries have length <= 3; fall back cleanly if longer.
+    let mut ring: [&std::ffi::OsStr; 8] = [std::ffi::OsStr::new(""); 8];
+    if run.len() <= ring.len() {
+        let len = run.len();
+        let mut count = 0usize;
+        for c in path.components() {
+            let std::path::Component::Normal(s) = c else {
+                continue;
+            };
+            ring[count % len] = s;
+            count += 1;
+            if count >= len && count > min_end {
+                let start = count % len;
+                let matched = run
+                    .iter()
+                    .enumerate()
+                    .all(|(k, want)| ring[(start + k) % len] == std::ffi::OsStr::new(want));
+                if matched {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     let comps: Vec<&std::ffi::OsStr> = path
         .components()
         .filter_map(|c| match c {
@@ -289,12 +317,36 @@ pub fn build_multi_file_index(roots: &[PathBuf]) -> Vec<FileEntry> {
     out
 }
 
+/// Per-worker accumulator that flushes its collected entries into the shared
+/// output once when the worker finishes, avoiding per-file mutex contention.
+struct ThreadCollector {
+    local: Vec<FileEntry>,
+    shared: Arc<Mutex<Vec<FileEntry>>>,
+}
+
+impl Drop for ThreadCollector {
+    fn drop(&mut self) {
+        if !self.local.is_empty()
+            && let Ok(mut g) = self.shared.lock()
+        {
+            g.append(&mut self.local);
+        }
+    }
+}
+
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
 /// the macOS exclusion rules against a fake home without mutating `$HOME`.
 fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
     let collected: Arc<Mutex<Vec<FileEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let root_buf = root.to_path_buf();
-    let filter_root = root.to_path_buf();
+    let root_depth = normal_component_count(root);
+    // Only keep blocked paths that can actually be reached under `root`
+    // (either `b` descends from `root` or `root` already lies inside `b`).
+    // Cuts 22 `Path::starts_with` checks per walked entry to 0 for normal repos.
+    let active_blocked: Vec<PathBuf> = blocked
+        .into_iter()
+        .filter(|b| b.starts_with(root) || root.starts_with(b))
+        .collect();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
@@ -312,13 +364,16 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
             if is_noise_dir(entry.file_name()) {
                 return false;
             }
-            if has_noise_path_run(entry.path(), &filter_root) {
+            if NOISE_PATH_RUNS
+                .iter()
+                .any(|r| has_component_run(entry.path(), r, root_depth))
+            {
                 return false;
             }
             // Hard-skip macOS app-data containers so readdir does not
             // trip a TCC consent prompt on every launch. starts_with
             // matches both the container root and any descendant.
-            for b in &blocked {
+            for b in &active_blocked {
                 if entry.path().starts_with(b) {
                     return false;
                 }
@@ -327,7 +382,10 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
         })
         .build_parallel();
     walker.run(|| {
-        let collected = collected.clone();
+        let mut collector = ThreadCollector {
+            local: Vec::with_capacity(256),
+            shared: collected.clone(),
+        };
         let root_buf = root_buf.clone();
         Box::new(move |entry| {
             let entry = match entry {
@@ -339,22 +397,31 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
             }
             let path = entry.path().to_path_buf();
             let rel_path = path.strip_prefix(&root_buf).unwrap_or(&path);
-            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let rel = match rel_path.to_string_lossy() {
+                std::borrow::Cow::Borrowed(s) if !s.contains('\\') => s.to_string(),
+                other => other.replace('\\', "/"),
+            };
             if rel.is_empty() {
                 return WalkState::Continue;
             }
-            let rel_lower = rel.to_lowercase();
+            let rel_lower = if rel.is_ascii() {
+                rel.to_ascii_lowercase()
+            } else {
+                rel.to_lowercase()
+            };
             let filename_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
-            let filename_start_lower = rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
-            if let Ok(mut g) = collected.lock() {
-                g.push(FileEntry {
-                    path,
-                    rel,
-                    rel_lower,
-                    filename_start,
-                    filename_start_lower,
-                });
-            }
+            let filename_start_lower = if rel.is_ascii() {
+                filename_start
+            } else {
+                rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0)
+            };
+            collector.local.push(FileEntry {
+                path,
+                rel,
+                rel_lower,
+                filename_start,
+                filename_start_lower,
+            });
             WalkState::Continue
         })
     });

@@ -225,10 +225,32 @@ impl Widget for &mut PtyTerminal {
             .map(|(c0, l, c, n)| (l - (self.clock_now(&term) - c0) as i32, c, n));
 
         let reveal_redactions = self.reveal_redactions;
-        let mut redacted_spans = 0usize;
+        let pty_gen = self.pty_output_bytes.load(Ordering::Acquire);
+        let cache_key = (
+            pty_gen,
+            display_offset,
+            alt_screen,
+            reveal_redactions,
+            Arc::as_ptr(&trigger_set) as usize,
+            cols,
+            rows,
+        );
+        let trig_cache_hit = self.render_scratch.cached_key == Some(cache_key);
+        let mut redacted_spans = if trig_cache_hit {
+            self.render_scratch.cached_redacted_spans
+        } else {
+            self.render_scratch.cached_rows.clear();
+            if trigger_set.has_highlights() {
+                self.render_scratch
+                    .cached_rows
+                    .resize_with(rows as usize, || None);
+            }
+            0usize
+        };
         // Croft Loch's inks and fills, looked up once per frame for the find
         // highlight's amber tint rather than once per cell.
         let tones = crate::theme::tones(self.theme);
+        let grid = term.grid();
         for y in 0..rows {
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
@@ -288,13 +310,10 @@ impl Widget for &mut PtyTerminal {
                     }
                     Some((span, label))
                 });
-            // Trigger highlights on this row: per-cell fg/bg from the first
-            // matching highlight trigger. Painted under the find highlight
-            // and quick-select labels, which both win. Scratch buffers on
-            // `self.render_scratch` are reused across rows and frames, and
-            // `trig_paint` is filled only on rows with an actual match.
-            let mut has_trig_paint = false;
-            if trigger_set.has_highlights() {
+            // Trigger highlights & redactions on this row: cached per viewport
+            // generation in `render_scratch.cached_rows` so redraws driven by
+            // editor keystrokes skip all row text extraction and regexes.
+            if !trig_cache_hit && trigger_set.has_highlights() {
                 let scratch = &mut self.render_scratch;
                 row_text_and_cols_into(
                     &term,
@@ -302,6 +321,7 @@ impl Widget for &mut PtyTerminal {
                     &mut scratch.row_text,
                     &mut scratch.colmap,
                 );
+                let mut has_row_trig = false;
                 crate::triggers::highlight_spans_into(
                     &scratch.row_text,
                     &trigger_set,
@@ -310,7 +330,7 @@ impl Widget for &mut PtyTerminal {
                 if !scratch.hi_spans.is_empty() {
                     scratch.trig_paint.clear();
                     scratch.trig_paint.resize(cols as usize, None);
-                    has_trig_paint = true;
+                    has_row_trig = true;
                     for s in &scratch.hi_spans {
                         let fg = s.fg.map(|(r, g, b)| Color::Rgb(r, g, b));
                         let bg = s.bg.map(|(r, g, b)| Color::Rgb(r, g, b));
@@ -354,10 +374,10 @@ impl Widget for &mut PtyTerminal {
                             if s.start >= offset {
                                 redacted_spans += 1;
                             }
-                            if !has_trig_paint {
+                            if !has_row_trig {
                                 scratch.trig_paint.clear();
                                 scratch.trig_paint.resize(cols as usize, None);
-                                has_trig_paint = true;
+                                has_row_trig = true;
                             }
                             for k in lo - offset..hi - offset {
                                 if let Some(&col) = scratch.colmap.get(k) {
@@ -372,11 +392,19 @@ impl Widget for &mut PtyTerminal {
                         }
                     }
                 }
+                if has_row_trig {
+                    scratch.cached_rows[y as usize] = Some(scratch.trig_paint.clone());
+                }
             }
+            let cached_trig_row = self
+                .render_scratch
+                .cached_rows
+                .get(y as usize)
+                .and_then(Option::as_deref);
+            let line_idx = row_line_idx;
+            let grid_row = &grid[Line(line_idx)];
             for x in 0..cols {
-                let line_idx = (y as i32) - (display_offset as i32);
-                let p = Point::new(Line(line_idx), Column(x as usize));
-                let cell = &term.grid()[p];
+                let cell = &grid_row[Column(x as usize)];
                 let mut display_char = cell_glyph(cell.c);
                 let mut style = Style::default();
                 if let Some(c) = ansi_to_ratatui(cell.fg, &self.palette) {
@@ -418,8 +446,8 @@ impl Widget for &mut PtyTerminal {
                 // Trigger highlight: the user's per-trigger colours over the
                 // matched span. Cursor / selection / find / quick-select all
                 // paint after this, so they stay visible on top.
-                if has_trig_paint
-                    && let Some(Some(cell)) = self.render_scratch.trig_paint.get(x as usize)
+                if let Some(trig_row) = cached_trig_row
+                    && let Some(Some(cell)) = trig_row.get(x as usize)
                 {
                     if let Some(c) = cell.fg {
                         style = style.fg(c);
@@ -532,6 +560,10 @@ impl Widget for &mut PtyTerminal {
                 target.set_symbol(display_char.encode_utf8(&mut tmp));
                 target.set_style(style);
             }
+        }
+        if !trig_cache_hit {
+            self.render_scratch.cached_key = Some(cache_key);
+            self.render_scratch.cached_redacted_spans = redacted_spans;
         }
         self.redacted_on_screen = redacted_spans;
         // OSC 9;4 progress gauge along the bottom border (Ghostty/WezTerm
