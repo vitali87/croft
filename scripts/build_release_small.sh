@@ -8,7 +8,7 @@
 #   6. Size and zero-fault CLI verification (`CROFT_PAGER_STATS=1`)
 #
 # Usage:
-#   scripts/build_release_small.sh [output_binary]
+#   scripts/build_release_small.sh [--print-flags] [output_binary]
 #
 # Environment overrides:
 #   WORK_DIR   Scratch directory for intermediate PGO/relink artifacts
@@ -18,7 +18,77 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_BIN="${1:-$REPO_ROOT/target/release/croft}"
+TARGET="x86_64-unknown-linux-gnu"
+PRINT_FLAGS=0
+OUT_ARG=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --print-flags)
+      PRINT_FLAGS=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,17p' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    -*)
+      echo "error: unknown flag: $1" >&2
+      exit 2
+      ;;
+    *)
+      if [ -z "$OUT_ARG" ]; then
+        OUT_ARG="$1"
+        shift
+      else
+        echo "error: unexpected argument: $1" >&2
+        exit 2
+      fi
+      ;;
+  esac
+done
+
+OUT_BIN="${OUT_ARG:-$REPO_ROOT/target/release/croft}"
+JOBS="${JOBS:-2}"
+ROUNDS="${ROUNDS:-10}"
+
+build_pgo_gen_flags() {
+  local prof_dir="$1"
+  printf '%s' "-Cprofile-generate=$prof_dir -C target-cpu=x86-64"
+}
+
+build_pgo_use_flags() {
+  local profdata="$1"
+  local repro_tar="$2"
+  printf '%s' "\
+-Cprofile-use=$profdata \
+-Ctarget-cpu=x86-64 \
+-Cstrip=none \
+-Cllvm-args=-pgso=true \
+-Cllvm-args=-pgso-cutoff-instr-prof=999900 \
+-Cllvm-args=-hot-callsite-threshold=300 \
+-Cllvm-args=-locally-hot-callsite-threshold=150 \
+-Cllvm-args=-inline-threshold=25 \
+-Cllvm-args=-inlinehint-threshold=75 \
+-Cllvm-args=-enable-merge-functions=true \
+-Clink-arg=-fuse-ld=lld \
+-Clink-arg=-Wl,--gc-sections \
+-Clink-arg=-Wl,-O2 \
+-Clink-arg=-Wl,-z,pack-relative-relocs \
+-Clink-arg=-Wl,--icf=all \
+-Clink-arg=-Wl,-T,$REPO_ROOT/scripts/cold_split.lds \
+-Clink-arg=-Wl,--reproduce=$repro_tar"
+}
+
+if [ "$PRINT_FLAGS" -eq 1 ]; then
+  PREVIEW_WORK="${WORK_DIR:-/tmp/croft-release-small}"
+  echo "TARGET=$TARGET"
+  echo "OUT_BIN=$OUT_BIN"
+  echo "PGO_GEN_RUSTFLAGS=$(build_pgo_gen_flags "$PREVIEW_WORK/prof-raw")"
+  echo "PGO_USE_RUSTFLAGS=$(build_pgo_use_flags "$PREVIEW_WORK/merged.profdata" "$PREVIEW_WORK/croft-repro.tar")"
+  exit 0
+fi
+
 AUTO_WORK_DIR=0
 if [ -z "${WORK_DIR:-}" ]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/croft-release-small.XXXXXX")"
@@ -27,8 +97,6 @@ else
   mkdir -p "$WORK_DIR"
 fi
 WORK_DIR="$(cd "$WORK_DIR" && pwd)"
-JOBS="${JOBS:-2}"
-ROUNDS="${ROUNDS:-10}"
 
 LOCK_DIR=""
 STAGING_BIN=""
@@ -61,7 +129,6 @@ else
 fi
 
 SYSROOT="$(rustc --print sysroot)"
-TARGET="x86_64-unknown-linux-gnu"
 LLVM_PROFDATA="$SYSROOT/lib/rustlib/$TARGET/bin/llvm-profdata"
 LLD="$SYSROOT/lib/rustlib/$TARGET/bin/gcc-ld/ld.lld"
 
@@ -74,14 +141,17 @@ mkdir -p "$WORK_DIR/prof-raw" "$WORK_DIR/prof-cli" "$WORK_DIR/conv"
 rm -rf "$WORK_DIR/prof-raw"/* "$WORK_DIR/prof-cli"/*
 
 echo "==> [1/6] Building PGO-instrumented binary (jobs=$JOBS)..."
-RUSTFLAGS="-Cprofile-generate=$WORK_DIR/prof-raw -C target-cpu=x86-64" \
+CARGO_PROFILE_RELEASE_LTO=false \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+CARGO_PROFILE_RELEASE_STRIP=false \
+RUSTFLAGS="$(build_pgo_gen_flags "$WORK_DIR/prof-raw")" \
   cargo build --release --locked --bin croft --target "$TARGET" \
   --target-dir "$WORK_DIR/target-pgo-gen" -j "$JOBS"
 GEN_BIN="$WORK_DIR/target-pgo-gen/$TARGET/release/croft"
 
 echo "==> [2/6] Collecting CLI + TUI PGO profiles..."
 python3 - "$GEN_BIN" "$REPO_ROOT" "$WORK_DIR" <<'PY'
-import fcntl, os, pty, select, shutil, struct, subprocess, sys, tempfile, termios, time
+import fcntl, glob, os, pty, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 sys.path.insert(0, os.path.join(sys.argv[2], "scripts"))
 import converge_tiers as ct
 
@@ -89,26 +159,52 @@ gen_bin, repo_root, work_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 cli_dir = os.path.join(work_dir, "prof-cli")
 tui_dir = os.path.join(work_dir, "prof-raw")
 
-def run_cli(args, stdin_bytes=None):
+def safe_write(fd, data):
+    try:
+        os.write(fd, data)
+        return True
+    except OSError:
+        return False
+
+def list_nonempty_profraw(directory):
+    return {
+        p for p in glob.glob(os.path.join(directory, "*.profraw"))
+        if os.path.isfile(p) and os.path.getsize(p) > 0
+    }
+
+def run_cli(name, args, stdin_bytes=None):
+    before = list_nonempty_profraw(cli_dir)
     env = os.environ.copy()
-    env["LLVM_PROFILE_FILE"] = os.path.join(cli_dir, "cli-%p-%m.profraw")
-    subprocess.run([gen_bin, *args], input=stdin_bytes, env=env,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    env["LLVM_PROFILE_FILE"] = os.path.join(cli_dir, f"cli-{name}-%p-%m.profraw")
+    subprocess.run(
+        [gen_bin, *args],
+        input=stdin_bytes,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    after = list_nonempty_profraw(cli_dir)
+    if not (after - before):
+        raise RuntimeError(f"CLI PGO workload {name!r} produced no non-empty .profraw")
 
 plot_data = ("\n".join(str(i % 1000) for i in range(100_000)) + "\n").encode()
-for argv, sin in [
-    (["--version"], None),
-    (["--build-info"], None),
-    (["--help"], None),
-    (["session-host", "--probe"], None),
-    (["plot", "--text"], plot_data),
+for cname, argv, sin in [
+    ("version", ["--version"], None),
+    ("build_info", ["--build-info"], None),
+    ("help", ["--help"], None),
+    ("session_probe", ["session-host", "--probe"], None),
+    ("plot_100k", ["plot", "--text"], plot_data),
 ]:
-    run_cli(argv, sin)
+    run_cli(cname, argv, sin)
 
-def run_tui(target, extra_args, keys=None):
-    with tempfile.TemporaryDirectory() as td:
+def run_tui(name, target, extra_args, keys=None):
+    before = list_nonempty_profraw(tui_dir)
+    td = tempfile.mkdtemp(prefix="croft-pgo-tui-")
+    t0 = time.monotonic()
+    try:
         env = os.environ.copy()
-        env["LLVM_PROFILE_FILE"] = os.path.join(tui_dir, "tui-%p-%m.profraw")
+        env["LLVM_PROFILE_FILE"] = os.path.join(tui_dir, f"tui-{name}-%p-%m.profraw")
         env["HOME"] = td
         env["XDG_CONFIG_HOME"] = os.path.join(td, "config")
         env["XDG_CACHE_HOME"] = os.path.join(td, "cache")
@@ -116,12 +212,19 @@ def run_tui(target, extra_args, keys=None):
         env["TERM"] = "xterm-256color"
         m, s = pty.openpty()
         fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        p = subprocess.Popen([gen_bin, target, *extra_args], stdin=s, stdout=s, stderr=s,
-                             env=env, close_fds=True, preexec_fn=os.setsid)
+        p = subprocess.Popen(
+            [gen_bin, target, *extra_args],
+            stdin=s,
+            stdout=s,
+            stderr=s,
+            env=env,
+            close_fds=True,
+            preexec_fn=os.setsid,
+        )
         os.close(s)
-        buf = b""; ans = False; sent = False; t0 = time.monotonic()
+        buf = b""; ans = False; sent = False; last_quit_at = 0.0
         try:
-            while time.monotonic() - t0 < 6.0:
+            while time.monotonic() - t0 < 12.0:
                 if p.poll() is not None:
                     break
                 r, _, _ = select.select([m], [], [], 0.04)
@@ -131,37 +234,72 @@ def run_tui(target, extra_args, keys=None):
                     if not ch: break
                     buf += ch
                     if not ans and b"\x1b[c" in buf:
-                        os.write(m, b"\x1b[?62;c"); ans = True
-                    if not sent and len(buf) > 512 and time.monotonic() - t0 > 0.35:
-                        sent = True
-                        for k in (keys or []):
-                            os.write(m, k); time.sleep(0.03)
-                        time.sleep(0.15)
-                        os.write(m, b"\x11")
+                        if not safe_write(m, b"\x1b[?62;c"):
+                            break
+                        ans = True
+                now = time.monotonic()
+                if not sent and len(buf) > 512 and now - t0 > 0.35:
+                    sent = True
+                    for k in (keys or []):
+                        if not safe_write(m, k):
+                            break
+                        time.sleep(0.03)
+                    time.sleep(0.15)
+                    safe_write(m, b"\x11")
+                    last_quit_at = time.monotonic()
+                elif sent and p.poll() is None and now - last_quit_at >= 0.35:
+                    # A first-run message card (e.g. UNSUPPORTED TERMINAL under
+                    # xterm-256color) consumes the first keystroke to dismiss;
+                    # re-sending Ctrl+Q exits promptly instead of stalling 12s.
+                    if not safe_write(m, b"\x11"):
+                        break
+                    last_quit_at = now
             if p.poll() is None:
-                os.write(m, b"\x11")
-                try: p.wait(timeout=2.0)
+                safe_write(m, b"\x11")
+                try:
+                    p.wait(timeout=2.5)
                 except subprocess.TimeoutExpired:
-                    p.terminate(); p.wait(timeout=2.0)
+                    try:
+                        os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                    except OSError:
+                        pass
+                    try:
+                        p.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                        p.wait()
         finally:
             os.close(m)
+        rc = p.returncode if p.returncode is not None else -1
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    added = list_nonempty_profraw(tui_dir) - before
+    dt = time.monotonic() - t0
+    print(f"  [pgo-train] {name:12s} exit={rc} profiles={len(added)} ({dt:.2f}s)", flush=True)
+    if rc != 0:
+        raise RuntimeError(f"TUI PGO workload {name!r} exited non-zero: {rc}")
+    if not added:
+        raise RuntimeError(f"TUI PGO workload {name!r} produced no non-empty .profraw")
 
-scroll = [b"\x1b[6~"] * 10 + [b"j"] * 10
+scroll = list(ct.SCROLL_KEYS)
 with tempfile.TemporaryDirectory() as fx_dir:
     fx = ct.make_fixtures(fx_dir, ct.Path(repo_root))
-    for target, extra, keys in [
-        (fx["empty_ws"], ["--zen"], None),
-        (fx["empty_ws"], [], None),
-        (fx["large_rs"], ["--zen"], scroll),
-        (fx["large_cs"], ["--zen"], scroll),
-        (fx["large_cpp"], ["--zen"], None),
-        (fx["large_md"], ["--zen"], None),
-        (fx["sqlite"], ["--zen"], None),
-        (fx["csv"], ["--zen"], None),
-        (fx["svg"], ["--zen"], None),
-        (fx["tgz"], ["--zen"], None),
+    for wname, target, extra, keys in [
+        ("empty_zen", fx["empty_ws"], ["--zen"], None),
+        ("empty_norm", fx["empty_ws"], [], None),
+        ("large_rs", fx["large_rs"], ["--zen"], scroll),
+        ("large_cs", fx["large_cs"], ["--zen"], scroll),
+        ("large_cpp", fx["large_cpp"], ["--zen"], None),
+        ("large_md", fx["large_md"], ["--zen"], None),
+        ("sqlite", fx["sqlite"], ["--zen"], None),
+        ("csv", fx["csv"], ["--zen"], None),
+        ("svg", fx["svg"], ["--zen"], None),
+        ("tgz", fx["tgz"], ["--zen"], None),
     ]:
-        run_tui(target, extra, keys)
+        run_tui(wname, target, extra, keys)
 PY
 
 "$LLVM_PROFDATA" merge -o "$WORK_DIR/cli.profdata" "$WORK_DIR"/prof-cli/*.profraw
@@ -170,23 +308,7 @@ PY
 echo "==> [3/6] Building PGO + PGSO release binary with linker reproducer..."
 REPRO_TAR="$WORK_DIR/croft-repro.tar"
 rm -f "$REPRO_TAR"
-RUSTFLAGS="\
-  -Cprofile-use=$WORK_DIR/merged.profdata \
-  -Ctarget-cpu=x86-64 \
-  -Cstrip=none \
-  -Cllvm-args=-pgso=true \
-  -Cllvm-args=-pgso-cutoff-instr-prof=999900 \
-  -Cllvm-args=-hot-callsite-threshold=300 \
-  -Cllvm-args=-locally-hot-callsite-threshold=150 \
-  -Cllvm-args=-inline-threshold=25 \
-  -Cllvm-args=-inlinehint-threshold=75 \
-  -Clink-arg=-fuse-ld=lld \
-  -Clink-arg=-Wl,--gc-sections \
-  -Clink-arg=-Wl,-O2 \
-  -Clink-arg=-Wl,-z,pack-relative-relocs \
-  -Clink-arg=-Wl,--icf=all \
-  -Clink-arg=-Wl,-T,$REPO_ROOT/scripts/cold_split.lds \
-  -Clink-arg=-Wl,--reproduce=$REPRO_TAR" \
+RUSTFLAGS="$(build_pgo_use_flags "$WORK_DIR/merged.profdata" "$REPRO_TAR")" \
   cargo build --release --locked --bin croft --target "$TARGET" \
   --target-dir "$WORK_DIR/target-pgo-use" -j "$JOBS"
 
@@ -254,6 +376,17 @@ for cmd in "--version" "--build-info" "--help" "session-host --probe"; do
     exit 1
   fi
 done
+
+if ! STATS="$(python3 -c 'print("\n".join(str(i % 1000) for i in range(100000)))' | CROFT_PAGER_STATS=1 "$STAGING_BIN" plot --text 2>&1 >/dev/null)"; then
+  echo "error: CLI verification command failed: plot --text" >&2
+  echo "  output: $STATS" >&2
+  exit 1
+fi
+echo "  CLI [plot --text]: $STATS"
+if ! printf '%s\n' "$STATS" | grep -Eq 'faults=0([[:space:]]|$)'; then
+  echo "error: missing or non-zero pager faults=0 stats on CLI command: plot --text" >&2
+  exit 1
+fi
 
 mv -f "$STAGING_BIN" "$OUT_BIN"
 STAGING_BIN=""

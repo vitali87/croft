@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -309,6 +310,57 @@ class TrainValidation(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.isfile(args.output))
+
+    def test_run_tui_workload_exits_quiet_tui_without_hitting_timeout(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="croft-quiet-tui-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        prof_dir = os.path.join(tmp, "prof")
+        os.makedirs(prof_dir, exist_ok=True)
+        fake_tui = os.path.join(tmp, "quiet-tui")
+        # Mimic a TUI that paints its initial frame (>512 bytes) in <0.35s,
+        # goes quiet, swallows the first Ctrl+Q to dismiss a first-run message
+        # card (like UNSUPPORTED TERMINAL under xterm-256color), and exits
+        # cleanly on the follow-up Ctrl+Q.
+        Path(fake_tui).write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, termios, tty\n"
+            "fd = sys.stdin.fileno()\n"
+            "old = termios.tcgetattr(fd)\n"
+            "try:\n"
+            "    tty.setraw(fd)\n"
+            "    sys.stdout.buffer.write(b'X' * 1024)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    ctrl_q = 0\n"
+            "    while True:\n"
+            "        ch = sys.stdin.buffer.read(1)\n"
+            "        if not ch:\n"
+            "            break\n"
+            "        if ch == b'\\x11':\n"
+            "            ctrl_q += 1\n"
+            "            if ctrl_q >= 2:\n"
+            "                break\n"
+            "finally:\n"
+            "    termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_tui, stat.S_IRWXU)
+
+        t0 = time.monotonic()
+        rc = mpt.run_tui_workload(
+            fake_tui,
+            tmp,
+            [],
+            prof_dir,
+            keys=None,
+            timeout_s=8.0,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertLess(
+            elapsed,
+            3.0,
+            f"quiet TUI stalled until timeout ({elapsed:.2f}s)",
+        )
 
 
 if __name__ == "__main__":

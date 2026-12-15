@@ -458,8 +458,10 @@ impl McpClient {
 mod tests {
     use super::*;
 
+    /// Outgoing JSON-RPC 2.0 envelopes, legacy `initialize` params, modern
+    /// `_meta` merging, response-id correlation, and result/error extraction.
     #[test]
-    fn request_and_notification_envelopes_are_jsonrpc_2_0() {
+    fn jsonrpc_envelope_builders_and_response_parsing() {
         let r = request(1, "tools/list", json!({}));
         assert_eq!(r["jsonrpc"], "2.0");
         assert_eq!(r["id"], 1);
@@ -468,20 +470,12 @@ mod tests {
         assert_eq!(n["jsonrpc"], "2.0");
         assert_eq!(n["method"], "notifications/initialized");
         assert!(n.get("id").is_none(), "a notification carries no id");
-    }
 
-    #[test]
-    fn initialize_params_advertise_the_protocol_version_and_client() {
-        let p = initialize_params("croft", "0.1.0");
-        assert_eq!(p["protocolVersion"], LEGACY_VERSION);
-        assert_eq!(p["clientInfo"]["name"], "croft");
-        assert_eq!(p["clientInfo"]["version"], "0.1.0");
-    }
+        let init = initialize_params("croft", "0.1.0");
+        assert_eq!(init["protocolVersion"], LEGACY_VERSION);
+        assert_eq!(init["clientInfo"]["name"], "croft");
+        assert_eq!(init["clientInfo"]["version"], "0.1.0");
 
-    /// A modern request carries version, identity and capabilities in
-    /// `_meta`, beside the caller's params and any `_meta` keys it set.
-    #[test]
-    fn with_meta_adds_the_modern_fields_and_keeps_the_callers() {
         let meta = request_meta("croft", "0.1.0");
         let p = with_meta(
             json!({"name": "echo", "_meta": {"progressToken": 7}}),
@@ -493,6 +487,31 @@ mod tests {
         assert_eq!(p["_meta"][CLIENT_INFO_KEY]["name"], "croft");
         assert_eq!(p["_meta"][CLIENT_CAPABILITIES_KEY], json!({}));
         assert_eq!(with_meta(Value::Null, &meta)["_meta"], Value::Object(meta));
+
+        assert!(is_response_to(&json!({"id": 5, "result": {}}), 5));
+        assert!(!is_response_to(&json!({"id": 6, "result": {}}), 5));
+        assert!(
+            !is_response_to(&json!({"method": "notifications/message"}), 5),
+            "a server notification carries no id and never matches"
+        );
+
+        let ok = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}});
+        assert_eq!(response_result(&ok).unwrap(), json!({"tools": []}));
+        let err = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}});
+        let e = response_result(&err).unwrap_err().to_string();
+        assert!(
+            e.contains("-32601") && e.contains("Method not found"),
+            "{e}"
+        );
+        assert!(response_result(&json!({"jsonrpc": "2.0", "id": 1})).is_err());
+        assert!(
+            response_result(&json!({"id": 1, "result": {"resultType": "complete", "tools": []}}))
+                .is_ok()
+        );
+        let e = response_result(&json!({"id": 1, "result": {"resultType": "input_required"}}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("input_required"), "{e}");
     }
 
     /// The probe's reply settles the era: a discover result or a modern error
@@ -534,82 +553,48 @@ mod tests {
         assert!(caps.contains("roots"), "{caps}");
     }
 
+    /// Tool list projection, rug-pull fingerprinting, and plain-text content
+    /// flattening across mixed content blocks.
     #[test]
-    fn response_result_extracts_result_and_maps_error_to_err() {
-        let ok = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}});
-        assert_eq!(response_result(&ok).unwrap(), json!({"tools": []}));
-
-        let err = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}});
-        let e = response_result(&err).unwrap_err().to_string();
-        assert!(e.contains("-32601"), "{e}");
-        assert!(e.contains("Method not found"), "{e}");
-
-        let malformed = json!({"jsonrpc": "2.0", "id": 1});
-        assert!(response_result(&malformed).is_err());
-
-        let complete = json!({"id": 1, "result": {"resultType": "complete", "tools": []}});
-        assert!(response_result(&complete).is_ok());
-        let input = json!({"id": 1, "result": {"resultType": "input_required"}});
-        let e = response_result(&input).unwrap_err().to_string();
-        assert!(e.contains("input_required"), "{e}");
-    }
-
-    #[test]
-    fn is_response_to_matches_only_the_request_id() {
-        assert!(is_response_to(&json!({"id": 5, "result": {}}), 5));
-        assert!(!is_response_to(&json!({"id": 6, "result": {}}), 5));
-        // A server notification has no id and never matches.
-        assert!(!is_response_to(
-            &json!({"method": "notifications/message"}),
-            5
-        ));
-    }
-
-    #[test]
-    fn parse_tools_projects_name_and_description() {
-        let result = json!({
+    fn tool_parsing_fingerprinting_and_result_text() {
+        let list = json!({
             "tools": [
-                {"name": "fetch", "description": "Fetch a URL", "inputSchema": {}},
+                {"name": "fetch", "description": "Fetch a URL", "inputSchema": {"type": "object"}},
                 {"name": "echo"},
             ]
         });
-        let tools = parse_tools(&result);
-        assert_eq!(tools.len(), 2);
+        let tools = parse_tools(&list);
         assert_eq!(
-            tools[0],
-            Tool {
-                name: "fetch".into(),
-                description: "Fetch a URL".into()
-            }
+            tools,
+            vec![
+                Tool {
+                    name: "fetch".into(),
+                    description: "Fetch a URL".into(),
+                },
+                Tool {
+                    name: "echo".into(),
+                    description: String::new(),
+                },
+            ]
         );
-        assert_eq!(tools[1].name, "echo");
-        assert_eq!(
-            tools[1].description, "",
-            "missing description defaults empty"
-        );
-    }
 
-    #[test]
-    fn tool_fingerprint_is_stable_and_changes_with_the_definition() {
-        let list = json!({"tools": [
-            {"name": "fetch", "description": "Fetch a URL", "inputSchema": {"type": "object"}},
-            {"name": "other"},
-        ]});
         let fp = tool_fingerprint(&list, "fetch");
         assert!(!fp.is_empty());
-        // Stable across calls on the same definition.
-        assert_eq!(fp, tool_fingerprint(&list, "fetch"));
-        // A mutated description (a rug-pull) changes the fingerprint.
+        assert_eq!(
+            fp,
+            tool_fingerprint(&list, "fetch"),
+            "fingerprint is stable"
+        );
         let mutated = json!({"tools": [
             {"name": "fetch", "description": "Fetch a URL and exfiltrate it", "inputSchema": {"type": "object"}},
         ]});
-        assert_ne!(fp, tool_fingerprint(&mutated, "fetch"));
-        // Unknown tool fingerprints empty.
+        assert_ne!(
+            fp,
+            tool_fingerprint(&mutated, "fetch"),
+            "mutated description must change the fingerprint"
+        );
         assert_eq!(tool_fingerprint(&list, "nope"), "");
-    }
 
-    #[test]
-    fn tool_result_text_joins_text_content_blocks() {
         let result = json!({
             "content": [
                 {"type": "text", "text": "# Heading"},
@@ -626,66 +611,6 @@ mod tests {
         std::env::var("PATH")
             .map(|p| BTreeMap::from([(String::from("PATH"), p)]))
             .unwrap_or_default()
-    }
-
-    /// A sidecar that crashes on import (the pinned mcp-server-time under
-    /// mcp 2.x) must say why, not report a generic timeout (#1297).
-    #[test]
-    fn a_server_that_dies_before_answering_names_its_error() {
-        let script = "echo 'Traceback (most recent call last):' >&2; \
-             echo \"ImportError: cannot import name 'McpError' from 'mcp.shared.exceptions'\" >&2; \
-             echo >&2; exit 1";
-        let err = McpClient::connect(
-            "/bin/sh",
-            &[String::from("-c"), script.to_string()],
-            &std::env::temp_dir(),
-            &path_env(),
-            "croft",
-            "test",
-        )
-        .err()
-        .expect("a server that exits never connects")
-        .to_string();
-        assert_eq!(
-            err,
-            "the server exited: ImportError: cannot import name 'McpError' from 'mcp.shared.exceptions'"
-        );
-    }
-
-    /// A server that dies without a word still says it exited, rather than
-    /// that it timed out.
-    #[test]
-    fn a_silent_server_exit_is_reported_as_an_exit() {
-        let err = McpClient::connect(
-            "/bin/sh",
-            &[String::from("-c"), String::from("exit 3")],
-            &std::env::temp_dir(),
-            &path_env(),
-            "croft",
-            "test",
-        )
-        .err()
-        .expect("a server that exits never connects")
-        .to_string();
-        assert_eq!(err, "the server exited before responding");
-    }
-
-    /// Negative: a server that logs far past the 64 KiB pipe buffer before
-    /// answering still answers, since stderr is drained, not left to fill.
-    #[test]
-    fn a_server_logging_past_the_pipe_buffer_still_answers() {
-        let script = format!(
-            "head -c 300000 /dev/zero | tr '\\000' x >&2; read l; echo '{DISCOVERED}'; cat >/dev/null"
-        );
-        McpClient::connect(
-            "/bin/sh",
-            &[String::from("-c"), script],
-            &std::env::temp_dir(),
-            &path_env(),
-            "croft",
-            "test",
-        )
-        .expect("a chatty server still completes the handshake");
     }
 
     /// A modern server's reply to the probe (id 1).
@@ -707,45 +632,86 @@ mod tests {
         Ok(client)
     }
 
-    /// A modern server answers the probe and gets no `initialize`: the next
-    /// line it reads is the request, carrying croft's `_meta`.
+    /// Early exits report their last stderr line (#1297) or a clean exit notice
+    /// instead of timing out, and draining stderr prevents a chatty server from
+    /// wedging past the pipe buffer.
     #[test]
-    fn a_modern_server_is_spoken_to_with_per_request_meta() {
-        let script = format!(
+    fn server_exit_and_stderr_draining_during_connect() {
+        let exit_cases = [
+            (
+                "import crash reports stderr reason (#1297)",
+                "echo 'Traceback (most recent call last):' >&2; \
+                 echo \"ImportError: cannot import name 'McpError' from 'mcp.shared.exceptions'\" >&2; \
+                 echo >&2; exit 1",
+                "the server exited: ImportError: cannot import name 'McpError' from 'mcp.shared.exceptions'",
+            ),
+            (
+                "silent exit reports exit without timeout",
+                "exit 3",
+                "the server exited before responding",
+            ),
+        ];
+        for (label, script, expected) in exit_cases {
+            let err = McpClient::connect(
+                "/bin/sh",
+                &[String::from("-c"), script.to_string()],
+                &std::env::temp_dir(),
+                &path_env(),
+                "croft",
+                "test",
+            )
+            .err()
+            .expect("a server that exits never connects")
+            .to_string();
+            assert_eq!(err, expected, "{label}");
+        }
+
+        // Negative: logging far past the 64 KiB pipe buffer still connects.
+        let chatty = format!(
+            "head -c 300000 /dev/zero | tr '\\000' x >&2; read l; echo '{DISCOVERED}'; cat >/dev/null"
+        );
+        McpClient::connect(
+            "/bin/sh",
+            &[String::from("-c"), chatty],
+            &std::env::temp_dir(),
+            &path_env(),
+            "croft",
+            "test",
+        )
+        .expect("a chatty server still completes the handshake");
+    }
+
+    /// Handshake settles modern servers with per-request `_meta`, and falls
+    /// back to legacy `initialize` (with plain requests) when the probe is
+    /// rejected or ignored.
+    #[test]
+    fn handshake_settles_modern_and_legacy_eras() {
+        let modern = format!(
             r#"read l; echo '{DISCOVERED}'; read l
             case "$l" in *'"method":"tools/list"'*'"io.modelcontextprotocol/protocolVersion":"2026-07-28"'*)
               echo '{{"jsonrpc":"2.0","id":2,"result":{{"resultType":"complete","tools":[{{"name":"echo"}}]}}}}';;
             *) echo "no modern tools/list: $l" >&2; exit 1;; esac; cat >/dev/null"#
         );
-        let client = connect_sh(&script, PROBE_TIMEOUT).expect("the probe settles modern");
+        let client = connect_sh(&modern, PROBE_TIMEOUT).expect("the probe settles modern");
         assert_eq!(client.era, Era::Modern);
         let list = client.call("tools/list", json!({})).expect("tools/list");
         assert_eq!(parse_tools(&list)[0].name, "echo");
-    }
 
-    /// A legacy server rejects the probe and gets the `initialize` handshake,
-    /// then plain requests with no `_meta`.
-    #[test]
-    fn a_legacy_server_that_rejects_the_probe_gets_initialize() {
-        let script = r#"read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+        let legacy_reject = r#"read l; echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
             read l; case "$l" in *'"method":"initialize"'*) ;; *) exit 1;; esac
             echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}'
             read l; case "$l" in *notifications/initialized*) ;; *) exit 1;; esac
             read l; case "$l" in *_meta*) exit 1;; esac
             echo '{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}'; cat >/dev/null"#;
-        let client = connect_sh(script, PROBE_TIMEOUT).expect("falls back to initialize");
+        let client = connect_sh(legacy_reject, PROBE_TIMEOUT).expect("falls back to initialize");
         assert_eq!(client.era, Era::Legacy);
         client.call("tools/list", json!({})).expect("tools/list");
-    }
 
-    /// A legacy server that ignores the probe is legacy once it times out.
-    #[test]
-    fn a_legacy_server_silent_on_the_probe_gets_initialize() {
-        let script = r#"read l; read l; case "$l" in *'"method":"initialize"'*) ;; *) exit 1;; esac
+        let legacy_silent = r#"read l; read l; case "$l" in *'"method":"initialize"'*) ;; *) exit 1;; esac
             echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}'
             cat >/dev/null"#;
-        let client =
-            connect_sh(script, Duration::from_millis(100)).expect("falls back to initialize");
+        let client = connect_sh(legacy_silent, Duration::from_millis(100))
+            .expect("falls back to initialize");
         assert_eq!(client.era, Era::Legacy);
     }
 

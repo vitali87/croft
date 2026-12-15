@@ -347,6 +347,8 @@ mod tests {
         slice(&lines, &r).to_string()
     }
 
+    /// `locate` handles charOffset-only regions, moved and unmoved snippets,
+    /// and binary-only regions (#577).
     #[test]
     fn locate_follows_offsets_and_moved_snippets() {
         let kind = ColumnKind::UnicodeCodePoints;
@@ -374,6 +376,8 @@ mod tests {
         );
     }
 
+    /// `locate` falls back to a moved `contextRegion` (§3.29.5) when the
+    /// region's own snippet is gone, and to the stated position without one.
     #[test]
     fn locate_follows_a_moved_context_region_when_the_snippet_is_gone() {
         let kind = ColumnKind::UnicodeCodePoints;
@@ -393,266 +397,232 @@ mod tests {
         );
     }
 
-    // ── run-level settings ──────────────────────────────────────────────
-
+    /// Run-level defaults (`columnKind`, `newlineSequences`) and greedy line
+    /// splitting (§3.14.26–27).
     #[test]
-    fn column_kind_defaults_to_utf16() {
-        assert_eq!(column_kind(&run("{}")), ColumnKind::Utf16CodeUnits);
-        assert_eq!(
-            column_kind(&run(r#"{"columnKind":"unicodeCodePoints"}"#)),
-            ColumnKind::UnicodeCodePoints
-        );
-        assert_eq!(
-            column_kind(&run(r#"{"columnKind":"utf16CodeUnits"}"#)),
-            ColumnKind::Utf16CodeUnits
-        );
-    }
+    fn run_settings_and_greedy_line_splitting() {
+        for (json, expected) in [
+            ("{}", ColumnKind::Utf16CodeUnits),
+            (
+                r#"{"columnKind":"unicodeCodePoints"}"#,
+                ColumnKind::UnicodeCodePoints,
+            ),
+            (
+                r#"{"columnKind":"utf16CodeUnits"}"#,
+                ColumnKind::Utf16CodeUnits,
+            ),
+        ] {
+            assert_eq!(column_kind(&run(json)), expected, "{json}");
+        }
 
-    #[test]
-    fn newline_sequences_default() {
         assert_eq!(newline_sequences(&run("{}")), crlf());
         assert_eq!(
             newline_sequences(&run(r#"{"newlineSequences":["\n"," "]}"#)),
-            vec!["\n".to_string(), "\u{2028}".to_string()]
+            ["\n", "\u{2028}"]
         );
-    }
 
-    #[test]
-    fn lines_split_greedily() {
         assert_eq!(Lines::new(SPEC, &crlf()).count(), 4);
         // With "\r" listed before "\r\n", "\r\n" is two breaks.
-        let odd = vec!["\r".to_string(), "\n".to_string()];
+        let odd = ["\r".to_string(), "\n".to_string()];
         assert_eq!(Lines::new("a\r\nb", &odd).count(), 3);
         // No trailing newline: the last line still counts.
         assert_eq!(Lines::new("a\nb", &crlf()).count(), 2);
     }
 
-    // ── §3.30.2 examples ────────────────────────────────────────────────
-
+    /// SARIF §3.30.2 examples, line-over-offset precedence, and preserved
+    /// leading whitespace.
     #[test]
-    fn example_1_line_column() {
-        assert_eq!(
-            text_of(
+    fn spec_examples_resolve_line_column_and_char_offset_regions() {
+        let cases = [
+            (
+                "example 1 line/column",
                 SPEC,
-                r#"{"startLine":1,"startColumn":2,"endLine":1,"endColumn":4}"#
+                r#"{"startLine":1,"startColumn":2,"endLine":1,"endColumn":4}"#,
+                "bc",
             ),
-            "bc"
-        );
-    }
-
-    #[test]
-    fn example_1_char_offset() {
-        assert_eq!(text_of(SPEC, r#"{"charOffset":1,"charLength":2}"#), "bc");
-    }
-
-    #[test]
-    fn example_3_whole_line_without_newline() {
-        assert_eq!(text_of(SPEC, r#"{"startLine":2}"#), "efg");
-    }
-
-    #[test]
-    fn example_4_two_lines() {
-        assert_eq!(
-            text_of(SPEC, r#"{"startLine":2,"endLine":3}"#),
-            "efg\r\nhijk"
-        );
-    }
-
-    #[test]
-    fn example_5_line_with_its_newline() {
-        assert_eq!(
-            text_of(SPEC, r#"{"startLine":2,"endLine":3,"endColumn":1}"#),
-            "efg\r\n"
-        );
-    }
-
-    #[test]
-    fn example_6_insertion_point() {
-        let lines = Lines::new(SPEC, &crlf());
-        let r = text_range(
-            &region(r#"{"startLine":1,"startColumn":2,"endColumn":2}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
-        )
-        .unwrap();
-        assert_eq!(r.start, Pos { line: 0, col: 1 });
-        assert_eq!(r.end, r.start);
-        let r = text_range(
-            &region(r#"{"charOffset":1}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
-        )
-        .unwrap();
-        assert_eq!(
-            (r.start, r.end),
-            (Pos { line: 0, col: 1 }, Pos { line: 0, col: 1 })
-        );
-    }
-
-    #[test]
-    fn example_8_end_of_file() {
-        let lines = Lines::new(SPEC, &crlf());
-        let r = text_range(
-            &region(r#"{"charOffset":22,"charLength":0}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
-        )
-        .unwrap();
-        assert!(!r.clamped);
-        assert_eq!(slice(&lines, &r), "");
-        assert_eq!(r.start, Pos { line: 4, col: 0 });
-    }
-
-    #[test]
-    fn line_properties_win_over_char_offset() {
-        // §3.30.2: startLine > 0 makes it a line/column region.
-        assert_eq!(
-            text_of(SPEC, r#"{"startLine":3,"charOffset":0,"charLength":2}"#),
-            "hijk"
-        );
-    }
-
-    // ── column units ────────────────────────────────────────────────────
-
-    #[test]
-    fn utf16_columns_count_surrogate_pairs_twice() {
-        // "😀" is one code point, two UTF-16 units.
-        let text = "a😀bc\n";
-        let lines = Lines::new(text, &crlf());
-        let r = text_range(
-            &region(r#"{"startLine":1,"startColumn":4,"endColumn":5}"#),
-            &lines,
-            ColumnKind::Utf16CodeUnits,
-        )
-        .unwrap();
-        assert_eq!(slice(&lines, &r), "b");
-        assert_eq!(r.start, Pos { line: 0, col: 2 });
-    }
-
-    #[test]
-    fn code_point_columns_count_surrogate_pairs_once() {
-        let text = "a😀bc\n";
-        let lines = Lines::new(text, &crlf());
-        let r = text_range(
-            &region(r#"{"startLine":1,"startColumn":3,"endColumn":4}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
-        )
-        .unwrap();
-        assert_eq!(slice(&lines, &r), "b");
-    }
-
-    #[test]
-    fn utf16_char_offset() {
-        let text = "😀x";
-        let lines = Lines::new(text, &crlf());
-        let r = text_range(
-            &region(r#"{"charOffset":2,"charLength":1}"#),
-            &lines,
-            ColumnKind::Utf16CodeUnits,
-        )
-        .unwrap();
-        assert_eq!(slice(&lines, &r), "x");
-    }
-
-    #[test]
-    fn leading_whitespace_is_not_skipped() {
-        // VS Code pushes startColumn past indentation; the spec does not.
-        assert_eq!(
-            text_of(
+            (
+                "example 1 charOffset",
+                SPEC,
+                r#"{"charOffset":1,"charLength":2}"#,
+                "bc",
+            ),
+            (
+                "example 3 whole line without newline",
+                SPEC,
+                r#"{"startLine":2}"#,
+                "efg",
+            ),
+            (
+                "example 4 two lines",
+                SPEC,
+                r#"{"startLine":2,"endLine":3}"#,
+                "efg\r\nhijk",
+            ),
+            (
+                "example 5 line with its newline",
+                SPEC,
+                r#"{"startLine":2,"endLine":3,"endColumn":1}"#,
+                "efg\r\n",
+            ),
+            (
+                "startLine wins over charOffset",
+                SPEC,
+                r#"{"startLine":3,"charOffset":0,"charLength":2}"#,
+                "hijk",
+            ),
+            (
+                "leading whitespace is not skipped",
                 "    let x;\n",
-                r#"{"startLine":1,"startColumn":1,"endColumn":5}"#
+                r#"{"startLine":1,"startColumn":1,"endColumn":5}"#,
+                "    ",
             ),
-            "    "
-        );
+        ];
+        for (label, text, json, expected) in cases {
+            assert_eq!(text_of(text, json), expected, "{label}");
+        }
     }
 
-    // ── out of range ────────────────────────────────────────────────────
-
+    /// Insertion points (§3.30.2 examples 6 & 8), out-of-range line/column
+    /// clamping, and binary-only regions.
     #[test]
-    fn line_past_end_is_clamped_and_flagged() {
-        let lines = Lines::new("one\ntwo\n", &crlf());
-        let r = text_range(
-            &region(r#"{"startLine":9}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
+    fn insertion_points_eof_and_out_of_range_clamping() {
+        let spec_lines = Lines::new(SPEC, &crlf());
+        let kind = ColumnKind::UnicodeCodePoints;
+
+        for (label, json) in [
+            (
+                "example 6 line/col",
+                r#"{"startLine":1,"startColumn":2,"endColumn":2}"#,
+            ),
+            ("example 6 charOffset", r#"{"charOffset":1}"#),
+        ] {
+            let r = text_range(&region(json), &spec_lines, kind).unwrap();
+            assert_eq!(
+                (r.start, r.end),
+                (Pos { line: 0, col: 1 }, Pos { line: 0, col: 1 }),
+                "{label}"
+            );
+        }
+
+        // Example 8: exact EOF insertion point is valid and unclamped.
+        let eof = text_range(
+            &region(r#"{"charOffset":22,"charLength":0}"#),
+            &spec_lines,
+            kind,
         )
         .unwrap();
-        assert!(r.clamped);
-        assert!(r.start.line < 3);
-    }
+        assert!(!eof.clamped);
+        assert_eq!(slice(&spec_lines, &eof), "");
+        assert_eq!(eof.start, Pos { line: 4, col: 0 });
 
-    #[test]
-    fn column_past_end_of_line_is_clamped() {
-        let lines = Lines::new("one\ntwo\n", &crlf());
-        let r = text_range(
+        // Out-of-range line and column clamp and set `clamped`.
+        let short = Lines::new("one\ntwo\n", &crlf());
+        let past_line = text_range(&region(r#"{"startLine":9}"#), &short, kind).unwrap();
+        assert!(past_line.clamped);
+        assert!(past_line.start.line < 3);
+
+        let past_col = text_range(
             &region(r#"{"startLine":1,"startColumn":2,"endColumn":40}"#),
-            &lines,
-            ColumnKind::UnicodeCodePoints,
+            &short,
+            kind,
         )
         .unwrap();
-        assert!(r.clamped);
-        assert_eq!(slice(&lines, &r), "ne");
-    }
+        assert!(past_col.clamped);
+        assert_eq!(slice(&short, &past_col), "ne");
 
-    #[test]
-    fn binary_only_region_has_no_text_range() {
-        let lines = Lines::new(SPEC, &crlf());
+        // Binary-only regions have no text range.
         assert!(
             text_range(
                 &region(r#"{"byteOffset":4}"#),
-                &lines,
+                &spec_lines,
                 ColumnKind::Utf16CodeUnits
             )
             .is_none()
         );
     }
 
-    // ── re-anchoring ────────────────────────────────────────────────────
-
+    /// UTF-16 columns and offsets count surrogate pairs as two units while
+    /// Unicode code points count them as one.
     #[test]
-    fn reanchor_follows_a_moved_snippet() {
-        // The log was written when `bad()` was on line 2; two lines were
-        // inserted above it since.
-        let text = "fn a() {}\n// new\n// new\n    bad();\n";
-        let lines = Lines::new(text, &crlf());
+    fn column_units_handle_utf16_surrogate_pairs_and_code_points() {
+        let cases = [
+            (
+                "utf16 line/column",
+                "a😀bc\n",
+                r#"{"startLine":1,"startColumn":4,"endColumn":5}"#,
+                ColumnKind::Utf16CodeUnits,
+                "b",
+                Pos { line: 0, col: 2 },
+            ),
+            (
+                "code-point line/column",
+                "a😀bc\n",
+                r#"{"startLine":1,"startColumn":3,"endColumn":4}"#,
+                ColumnKind::UnicodeCodePoints,
+                "b",
+                Pos { line: 0, col: 2 },
+            ),
+            (
+                "utf16 charOffset",
+                "😀x",
+                r#"{"charOffset":2,"charLength":1}"#,
+                ColumnKind::Utf16CodeUnits,
+                "x",
+                Pos { line: 0, col: 1 },
+            ),
+        ];
+        for (label, text, json, kind, expected_slice, expected_start) in cases {
+            let lines = Lines::new(text, &crlf());
+            let r = text_range(&region(json), &lines, kind).unwrap();
+            assert_eq!(slice(&lines, &r), expected_slice, "{label}");
+            assert_eq!(r.start, expected_start, "{label}");
+        }
+    }
+
+    /// `reanchor` follows moved single- and multi-line snippets, prefers the
+    /// nearest occurrence, and returns `None` when matching, missing, or absent.
+    #[test]
+    fn reanchor_finds_nearest_moved_snippet_or_returns_none() {
+        let kind = ColumnKind::UnicodeCodePoints;
+
+        let drifted = Lines::new("fn a() {}\n// new\n// new\n    bad();\n", &crlf());
         let r =
             region(r#"{"startLine":2,"startColumn":5,"endColumn":11,"snippet":{"text":"bad();"}}"#);
-        let moved = reanchor(&r, &lines, ColumnKind::UnicodeCodePoints).unwrap();
+        let moved = reanchor(&r, &drifted, kind).unwrap();
         assert_eq!(moved.start, Pos { line: 3, col: 4 });
-        assert_eq!(slice(&lines, &moved), "bad();");
-    }
+        assert_eq!(slice(&drifted, &moved), "bad();");
 
-    #[test]
-    fn reanchor_prefers_the_nearest_occurrence() {
-        let text = "x();\nfiller\nfiller\nfiller\nfiller\nfiller\nstated\nx();\n";
-        let lines = Lines::new(text, &crlf());
-        // Stated on line 7 ("stated"); the x() on line 8 is nearer than line 1.
+        // Stated on line 7 ("stated"); the `x();` on line 8 is nearer than line 1.
+        let dup = Lines::new(
+            "x();\nfiller\nfiller\nfiller\nfiller\nfiller\nstated\nx();\n",
+            &crlf(),
+        );
         let r =
             region(r#"{"startLine":7,"startColumn":1,"endColumn":5,"snippet":{"text":"x();"}}"#);
-        let moved = reanchor(&r, &lines, ColumnKind::UnicodeCodePoints).unwrap();
-        assert_eq!(moved.start.line, 7);
-    }
+        assert_eq!(reanchor(&r, &dup, kind).unwrap().start.line, 7);
 
-    #[test]
-    fn reanchor_is_none_when_already_matching_or_gone() {
-        let lines = Lines::new("ok();\n", &crlf());
-        let here =
-            region(r#"{"startLine":1,"startColumn":1,"endColumn":6,"snippet":{"text":"ok();"}}"#);
-        assert!(reanchor(&here, &lines, ColumnKind::UnicodeCodePoints).is_none());
-        let gone = region(r#"{"startLine":1,"snippet":{"text":"missing"}}"#);
-        assert!(reanchor(&gone, &lines, ColumnKind::UnicodeCodePoints).is_none());
-        let none = region(r#"{"startLine":1}"#);
-        assert!(reanchor(&none, &lines, ColumnKind::UnicodeCodePoints).is_none());
-    }
-
-    #[test]
-    fn reanchor_multiline_snippet() {
-        let text = "a\nb\nfoo(\n  1)\n";
-        let lines = Lines::new(text, &crlf());
+        let multi = Lines::new("a\nb\nfoo(\n  1)\n", &crlf());
         let r = region(r#"{"startLine":1,"endLine":2,"snippet":{"text":"foo(\n  1)"}}"#);
-        let moved = reanchor(&r, &lines, ColumnKind::UnicodeCodePoints).unwrap();
+        let moved = reanchor(&r, &multi, kind).unwrap();
         assert_eq!(moved.start, Pos { line: 2, col: 0 });
         assert_eq!(moved.end, Pos { line: 3, col: 4 });
+
+        let unchanged = Lines::new("ok();\n", &crlf());
+        for (label, json) in [
+            (
+                "already matching",
+                r#"{"startLine":1,"startColumn":1,"endColumn":6,"snippet":{"text":"ok();"}}"#,
+            ),
+            (
+                "snippet gone",
+                r#"{"startLine":1,"snippet":{"text":"missing"}}"#,
+            ),
+            ("no snippet", r#"{"startLine":1}"#),
+        ] {
+            assert!(
+                reanchor(&region(json), &unchanged, kind).is_none(),
+                "{label}"
+            );
+        }
     }
 }
