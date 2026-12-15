@@ -2075,6 +2075,263 @@ mod tests {
         );
     }
 
+    /// #1081: Makefiles skip `::=`/`:::=` assignments and `define ... endef`
+    /// blocks while emitting every target on multi-target and `::` rules;
+    /// justfiles include quiet `@recipe:` rules (including `@build:` as build)
+    /// while hiding `[private]` and `_name` recipes.
+    #[test]
+    fn makefile_and_justfile_parsers_handle_assignments_defines_multi_targets_and_quiet_private() {
+        let mk = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mk.path().join("Makefile"),
+            "\
+SHELL := /bin/bash
+VERSION ::= 1.2.3
+IMMEDIATE :::= 4.5.6
+IMAGE ?= myapp
+PATH = /usr/bin:/bin
+
+define USAGE
+Targets:
+build: compile everything
+endef
+export USAGE
+
+.PHONY: all build test lint fmt deps deploy help
+
+all: build
+
+build test: deps
+\t@echo running $@
+
+deps:
+\t@echo deps
+
+lint fmt:
+\t@echo $@ ok
+
+deploy::
+\t@echo deploying
+
+help:
+\t@echo \"$$USAGE\"
+",
+        )
+        .unwrap();
+        let mk_cmds = commands(mk.path());
+        assert_eq!(
+            mk_cmds,
+            vec![
+                "make all",
+                "make build",
+                "make test",
+                "make deps",
+                "make lint",
+                "make fmt",
+                "make deploy",
+                "make help",
+            ]
+        );
+        let mk_tasks = discover_tasks(mk.path());
+        assert!(
+            mk_tasks
+                .iter()
+                .find(|t| t.command == "make build")
+                .unwrap()
+                .is_build
+        );
+
+        let jf = tempfile::tempdir().unwrap();
+        std::fs::write(
+            jf.path().join("justfile"),
+            "\
+set dotenv-load
+
+version := \"1.2.3\"
+alias b := build
+
+# List recipes
+default:
+    @just --list
+
+# Build quietly
+@build:
+    echo building {{version}}
+
+# Run tests
+test *args: build
+    echo testing {{args}}
+
+[private]
+helper:
+    echo helper
+
+[group('ci'), private]
+@quiet_helper:
+    echo secret
+
+_cleanup:
+    echo cleanup
+
+@_quiet_cleanup:
+    echo secret cleanup
+
+[private]
+alias h := helper
+
+[doc(\"not, private\")]
+[group('ci')]
+@lint:
+    echo linting
+",
+        )
+        .unwrap();
+        let jf_tasks = discover_tasks(jf.path());
+        let jf_cmds: Vec<String> = jf_tasks.iter().map(|t| t.command.clone()).collect();
+        assert_eq!(
+            jf_cmds,
+            vec!["just default", "just build", "just test", "just lint"]
+        );
+        assert!(
+            jf_tasks
+                .iter()
+                .find(|t| t.command == "just build")
+                .unwrap()
+                .is_build,
+            "quiet @build: must still be detected as the build task"
+        );
+    }
+
+    /// #1081 edge cases: ordinary `define = value` / `define += value`
+    /// assignments do not swallow later rules, nested `define` blocks stay
+    /// hidden until the outer `endef` while tab-prefixed `define`/`endef`
+    /// lines in a body or recipe stay literal text, grouped rules (`a b &:`)
+    /// do not emit a bogus `make &` task, computed target heads
+    /// (`$(addprefix ...)`) are skipped whole, and targets literally named
+    /// `include:` / `vpath:` still resolve as tasks while multi-token
+    /// directives (`vpath %.c a:b`) do not.
+    #[test]
+    fn makefile_parser_handles_define_assignments_nesting_grouped_rules_and_directive_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define = value
+define += extra
+define OUTER
+define INNER
+nested_fake:
+endef
+outer_fake:
+endef
+define SCRIPT_TAB_DEFINE
+\tdefine helper
+endef
+define SCRIPT_TAB_ENDEF
+\tendef
+script_fake:
+endef
+define SCRIPT_EXPORT_NESTED
+export define HELPER
+override define HELPER2
+private define HELPER3
+endef
+SCRIPT_CONT = echo hello \\
+define not_a_define_block
+define \\
+CONT_HEADER
+cont_header_fake:
+endef
+recipe_define:
+\tdefine not_a_block
+$(addprefix app-, build fake):
+\t@true
+vpath %.c src:lib
+include:
+\t@true
+vpath:
+\t@true
+foo bar &:
+\t@true
+real_build:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in [
+            "make recipe_define",
+            "make include",
+            "make vpath",
+            "make foo",
+            "make bar",
+            "make real_build",
+        ] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        for bogus in [
+            "make &",
+            "make build",
+            "make fake",
+            "make app-,",
+            "make nested_fake",
+            "make outer_fake",
+            "make script_fake",
+            "make cont_header_fake",
+        ] {
+            assert!(
+                !labels.contains(&bogus.to_string()),
+                "bogus task {bogus} leaked into {labels:?}"
+            );
+        }
+    }
+
+    /// #1081: inside a `define` body a backslash-continued line swallows the
+    /// next physical line, as GNU Make reads the body by logical lines. A
+    /// `define` or `endef` there is variable text, so it neither nests a
+    /// block (hiding every later target) nor closes one early (leaking the
+    /// body's text as targets).
+    #[test]
+    fn makefile_define_body_continuations_hide_no_directives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define SCRIPT
+echo hello \\
+define helper
+endef
+build:
+\t@echo built
+define CONT_ENDEF
+echo a \\
+more \\
+endef
+inner_fake:
+endef
+after:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in ["make build", "make after"] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        assert!(
+            !labels.contains(&"make inner_fake".to_string()),
+            "a continued `endef` closed the body early: {labels:?}"
+        );
+    }
+
     /// Empty workspaces yield no tasks; Makefile, justfile, package.json (with
     /// lockfile runner), and Cargo.toml each discover their convention tasks.
     #[test]
@@ -2858,263 +3115,6 @@ mod tests {
         assert_eq!(
             cmd("tsc: build - tsconfig.empty.json"),
             Some("tsc -p tsconfig.empty.json")
-        );
-    }
-
-    /// #1081: Makefiles skip `::=`/`:::=` assignments and `define ... endef`
-    /// blocks while emitting every target on multi-target and `::` rules;
-    /// justfiles include quiet `@recipe:` rules (including `@build:` as build)
-    /// while hiding `[private]` and `_name` recipes.
-    #[test]
-    fn makefile_and_justfile_parsers_handle_assignments_defines_multi_targets_and_quiet_private() {
-        let mk = tempfile::tempdir().unwrap();
-        std::fs::write(
-            mk.path().join("Makefile"),
-            "\
-SHELL := /bin/bash
-VERSION ::= 1.2.3
-IMMEDIATE :::= 4.5.6
-IMAGE ?= myapp
-PATH = /usr/bin:/bin
-
-define USAGE
-Targets:
-build: compile everything
-endef
-export USAGE
-
-.PHONY: all build test lint fmt deps deploy help
-
-all: build
-
-build test: deps
-\t@echo running $@
-
-deps:
-\t@echo deps
-
-lint fmt:
-\t@echo $@ ok
-
-deploy::
-\t@echo deploying
-
-help:
-\t@echo \"$$USAGE\"
-",
-        )
-        .unwrap();
-        let mk_cmds = commands(mk.path());
-        assert_eq!(
-            mk_cmds,
-            vec![
-                "make all",
-                "make build",
-                "make test",
-                "make deps",
-                "make lint",
-                "make fmt",
-                "make deploy",
-                "make help",
-            ]
-        );
-        let mk_tasks = discover_tasks(mk.path());
-        assert!(
-            mk_tasks
-                .iter()
-                .find(|t| t.command == "make build")
-                .unwrap()
-                .is_build
-        );
-
-        let jf = tempfile::tempdir().unwrap();
-        std::fs::write(
-            jf.path().join("justfile"),
-            "\
-set dotenv-load
-
-version := \"1.2.3\"
-alias b := build
-
-# List recipes
-default:
-    @just --list
-
-# Build quietly
-@build:
-    echo building {{version}}
-
-# Run tests
-test *args: build
-    echo testing {{args}}
-
-[private]
-helper:
-    echo helper
-
-[group('ci'), private]
-@quiet_helper:
-    echo secret
-
-_cleanup:
-    echo cleanup
-
-@_quiet_cleanup:
-    echo secret cleanup
-
-[private]
-alias h := helper
-
-[doc(\"not, private\")]
-[group('ci')]
-@lint:
-    echo linting
-",
-        )
-        .unwrap();
-        let jf_tasks = discover_tasks(jf.path());
-        let jf_cmds: Vec<String> = jf_tasks.iter().map(|t| t.command.clone()).collect();
-        assert_eq!(
-            jf_cmds,
-            vec!["just default", "just build", "just test", "just lint"]
-        );
-        assert!(
-            jf_tasks
-                .iter()
-                .find(|t| t.command == "just build")
-                .unwrap()
-                .is_build,
-            "quiet @build: must still be detected as the build task"
-        );
-    }
-
-    /// #1081 edge cases: ordinary `define = value` / `define += value`
-    /// assignments do not swallow later rules, nested `define` blocks stay
-    /// hidden until the outer `endef` while tab-prefixed `define`/`endef`
-    /// lines in a body or recipe stay literal text, grouped rules (`a b &:`)
-    /// do not emit a bogus `make &` task, computed target heads
-    /// (`$(addprefix ...)`) are skipped whole, and targets literally named
-    /// `include:` / `vpath:` still resolve as tasks while multi-token
-    /// directives (`vpath %.c a:b`) do not.
-    #[test]
-    fn makefile_parser_handles_define_assignments_nesting_grouped_rules_and_directive_targets() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path();
-        std::fs::write(
-            p.join("Makefile"),
-            "\
-define = value
-define += extra
-define OUTER
-define INNER
-nested_fake:
-endef
-outer_fake:
-endef
-define SCRIPT_TAB_DEFINE
-\tdefine helper
-endef
-define SCRIPT_TAB_ENDEF
-\tendef
-script_fake:
-endef
-define SCRIPT_EXPORT_NESTED
-export define HELPER
-override define HELPER2
-private define HELPER3
-endef
-SCRIPT_CONT = echo hello \\
-define not_a_define_block
-define \\
-CONT_HEADER
-cont_header_fake:
-endef
-recipe_define:
-\tdefine not_a_block
-$(addprefix app-, build fake):
-\t@true
-vpath %.c src:lib
-include:
-\t@true
-vpath:
-\t@true
-foo bar &:
-\t@true
-real_build:
-\t@true
-",
-        )
-        .unwrap();
-        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
-        for want in [
-            "make recipe_define",
-            "make include",
-            "make vpath",
-            "make foo",
-            "make bar",
-            "make real_build",
-        ] {
-            assert!(
-                labels.contains(&want.to_string()),
-                "missing {want} in {labels:?}"
-            );
-        }
-        for bogus in [
-            "make &",
-            "make build",
-            "make fake",
-            "make app-,",
-            "make nested_fake",
-            "make outer_fake",
-            "make script_fake",
-            "make cont_header_fake",
-        ] {
-            assert!(
-                !labels.contains(&bogus.to_string()),
-                "bogus task {bogus} leaked into {labels:?}"
-            );
-        }
-    }
-
-    /// #1081: inside a `define` body a backslash-continued line swallows the
-    /// next physical line, as GNU Make reads the body by logical lines. A
-    /// `define` or `endef` there is variable text, so it neither nests a
-    /// block (hiding every later target) nor closes one early (leaking the
-    /// body's text as targets).
-    #[test]
-    fn makefile_define_body_continuations_hide_no_directives() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path();
-        std::fs::write(
-            p.join("Makefile"),
-            "\
-define SCRIPT
-echo hello \\
-define helper
-endef
-build:
-\t@echo built
-define CONT_ENDEF
-echo a \\
-more \\
-endef
-inner_fake:
-endef
-after:
-\t@true
-",
-        )
-        .unwrap();
-        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
-        for want in ["make build", "make after"] {
-            assert!(
-                labels.contains(&want.to_string()),
-                "missing {want} in {labels:?}"
-            );
-        }
-        assert!(
-            !labels.contains(&"make inner_fake".to_string()),
-            "a continued `endef` closed the body early: {labels:?}"
         );
     }
 }
