@@ -1981,6 +1981,15 @@ impl App {
                     popup.scroll_by(-3);
                     return;
                 }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if popup
+                        .more_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.follow_tail();
+                    }
+                    return;
+                }
                 _ => {}
             }
         }
