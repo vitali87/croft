@@ -46,6 +46,25 @@ pub(super) fn named_to_ratatui(n: NamedColor, palette: &[(u8, u8, u8); 16]) -> O
     }
 }
 
+/// Width reserved at the right edge of a terminal pane when timestamps are
+/// shown (#953): 1 separator cell plus up to 10 cells for `"⚠ HH:MM:SS"`.
+pub(super) const TIMESTAMP_GUTTER_COLS: u16 = 11;
+
+/// Columns reserved for the right-hand timestamp gutter (#953): `0` when
+/// timestamps are off, an alt-screen app owns the viewport, or the pane is too
+/// narrow to spare the gutter while keeping readable output.
+pub(super) fn timestamp_gutter_width(
+    show_timestamps: bool,
+    alt_screen: bool,
+    inner_width: u16,
+) -> u16 {
+    if show_timestamps && !alt_screen && inner_width > TIMESTAMP_GUTTER_COLS + 4 {
+        TIMESTAMP_GUTTER_COLS
+    } else {
+        0
+    }
+}
+
 impl PtyTerminal {
     /// The ink of a command that went well (a finished command's dot, a
     /// normal OSC 9;4 gauge): VS Code's blue on a boxed theme; on Croft Loch
@@ -115,8 +134,15 @@ impl Widget for &mut PtyTerminal {
         } else if self.focused && self.focus_gradient && self.accent.is_none() {
             crate::gradient::paint_gradient_box_heavy(buf, area);
         }
+        let alt_screen_now = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
+        let ts_gutter = timestamp_gutter_width(self.show_timestamps, alt_screen_now, inner.width);
+        let cols = inner.width.saturating_sub(ts_gutter);
+        let rows = inner.height;
         self.last_area = area;
-        self.last_inner = inner;
+        self.last_inner = Rect {
+            width: cols,
+            ..inner
+        };
         // Re-anchor the selection / copy-cursor to the content they were
         // made on before painting, so the highlight scrolls WITH streaming
         // output instead of sitting at fixed screen rows while text slides
@@ -137,9 +163,14 @@ impl Widget for &mut PtyTerminal {
             }
         });
 
-        let cols = inner.width;
-        let rows = inner.height;
-        self.resize(cols, rows);
+        // The gutter opening or closing re-wraps the rows rather than
+        // clipping them, so no text printed before it hides behind it.
+        if ts_gutter == self.ts_gutter {
+            self.resize(cols, rows);
+        } else {
+            self.ts_gutter = ts_gutter;
+            self.resize_for_gutter(cols, rows);
+        }
 
         // Snapshot before taking the term lock: command_decorations locks
         // the term itself and FairMutex is not reentrant.
@@ -555,11 +586,25 @@ impl Widget for &mut PtyTerminal {
                 cell.set_style(Style::default().fg(color));
             }
         }
-        // Timestamps gutter: the arrival clock of each stamped row hugs the
-        // right edge (iTerm2's Show Timestamps), amber with a warning mark
-        // when the row landed a long stall after its predecessor. Chrome
-        // over content, painted only while the palette toggle is on.
-        if self.show_timestamps && !alt_screen && inner.width > 14 {
+        // Timestamps gutter (#953): reserve a dedicated right-hand gutter
+        // (`inner.width - cols == ts_gutter`) so the PTY wraps at `cols` and
+        // `HH:MM:SS` / `⚠ HH:MM:SS` never paints over the tail of full-width
+        // output. Blank rows below the live cursor (e.g. after `clear`) skip
+        // stale arrival stamps.
+        if ts_gutter > 0 && !alt_screen {
+            let gutter_x = inner.x + cols;
+            let gutter_base = if surfaces {
+                Style::default().bg(self.theme.editor_bg())
+            } else {
+                Style::default()
+            };
+            for y in 0..rows {
+                for gx in gutter_x..inner.x + inner.width {
+                    let cell = &mut buf[(gx, inner.y + y)];
+                    cell.set_symbol(" ");
+                    cell.set_style(gutter_base);
+                }
+            }
             // Row ids are `clock + grid line` — content-stable through
             // scrollback saturation, matching the reader thread's stamps.
             // Clock before line_times: the shared lock order is
@@ -567,7 +612,15 @@ impl Widget for &mut PtyTerminal {
             let clock_now = self.clock_now(&term);
             let lt = self.line_times.lock().unwrap();
             for y in 0..rows {
-                let abs = clock_now + (y as i32 - display_offset as i32) as i64;
+                let row_line_idx = (y as i32) - (display_offset as i32);
+                let row_blank = (0..cols).all(|col| {
+                    let ch = term.grid()[Point::new(Line(row_line_idx), Column(col as usize))].c;
+                    ch == ' ' || ch == '\0'
+                });
+                if row_blank && row_line_idx > cursor_point.line.0 {
+                    continue;
+                }
+                let abs = clock_now + row_line_idx as i64;
                 let Some(&ms) = lt.get(&abs) else { continue };
                 let prev = lt.range(..abs).next_back().map(|(_, &v)| v);
                 let stalled = prev.is_some_and(|p| ms.saturating_sub(p) >= STALL_GAP_MS);
@@ -576,10 +629,10 @@ impl Widget for &mut PtyTerminal {
                     text = format!("\u{26a0} {text}");
                 }
                 let tw = text.chars().count() as u16;
-                if tw >= inner.width {
+                if tw > ts_gutter {
                     continue;
                 }
-                let x0 = inner.x + inner.width - tw;
+                let x0 = (inner.x + inner.width - tw).max(gutter_x);
                 let fg = if stalled {
                     self.theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b))
                 } else {
@@ -589,7 +642,7 @@ impl Widget for &mut PtyTerminal {
                     let cell = &mut buf[(x0 + j as u16, inner.y + y)];
                     let mut tmpc = [0u8; 4];
                     cell.set_symbol(c.encode_utf8(&mut tmpc));
-                    cell.set_style(Style::default().fg(fg));
+                    cell.set_style(gutter_base.fg(fg));
                 }
             }
         }
