@@ -273,6 +273,7 @@ def run_tui_workload(
         buf = b""
         answered_da1 = False
         sent_keys = False
+        last_quit_at = 0.0
         t0 = time.monotonic()
         try:
             while time.monotonic() - t0 < timeout_s:
@@ -291,14 +292,23 @@ def run_tui_workload(
                         if not safe_write(master_fd, b"\x1b[?62;c"):
                             break
                         answered_da1 = True
-                    if not sent_keys and len(buf) > 512 and time.monotonic() - t0 > 0.35:
-                        sent_keys = True
-                        for key in keys or []:
-                            if not safe_write(master_fd, key):
-                                break
-                            time.sleep(0.03)
-                        time.sleep(0.15)
-                        safe_write(master_fd, b"\x11")
+                now = time.monotonic()
+                if not sent_keys and len(buf) > 512 and now - t0 > 0.35:
+                    sent_keys = True
+                    for key in keys or []:
+                        if not safe_write(master_fd, key):
+                            break
+                        time.sleep(0.03)
+                    time.sleep(0.15)
+                    safe_write(master_fd, b"\x11")
+                    last_quit_at = time.monotonic()
+                elif sent_keys and proc.poll() is None and now - last_quit_at >= 0.35:
+                    # A first-run message card (e.g. UNSUPPORTED TERMINAL under
+                    # xterm-256color) consumes the first keystroke to dismiss;
+                    # re-sending Ctrl+Q exits promptly instead of stalling.
+                    if not safe_write(master_fd, b"\x11"):
+                        break
+                    last_quit_at = now
             if proc.poll() is None:
                 safe_write(master_fd, b"\x11")
                 try:
