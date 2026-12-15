@@ -508,11 +508,10 @@ pub fn write_template(path: &std::path::Path, lang: &str) -> std::io::Result<(us
 mod tests {
     use super::*;
 
+    /// `write_template` keeps existing translations, leaves another run's temp
+    /// file untouched, and leaves no temp file behind after writing (#1148).
     #[test]
-    fn a_write_leaves_another_runs_temp_file_alone() {
-        // Two overlapping `--write` runs once shared `fr.json.croft-tmp`:
-        // one renamed it over the translation while the other was still
-        // writing into it.
+    fn write_template_is_atomic_and_isolated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fr.json");
         std::fs::write(&path, "{\"File: Save\": \"Enregistrer\"}").unwrap();
@@ -526,12 +525,26 @@ mod tests {
         let map: HashMap<String, String> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(map["File: Save"], "Enregistrer");
+
+        let clean = dir.path().join("clean");
+        let fresh = clean.join("fr.json");
+        write_template(&fresh, "fr").unwrap();
+        write_template(&fresh, "fr").unwrap();
+        let names: Vec<_> = std::fs::read_dir(&clean)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["fr.json"]);
     }
 
+    /// `write_template` never follows symlinks planted at predictable temp
+    /// names and preserves existing file permissions on Unix (#1148).
     #[cfg(unix)]
     #[test]
-    fn a_write_never_follows_a_link_planted_at_its_temp_name() {
+    fn write_template_keeps_mode_and_refuses_temp_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
+
         let path = dir.path().join("fr.json");
         let target = dir.path().join("elsewhere");
         std::fs::write(&target, "untouched").unwrap();
@@ -548,47 +561,29 @@ mod tests {
                 .unwrap()
                 .contains("File: Save")
         );
-    }
 
-    #[test]
-    fn a_write_leaves_no_temp_file_behind() {
-        // Negative: the temp file is the one renamed into place.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fr.json");
-        write_template(&path, "fr").unwrap();
-        write_template(&path, "fr").unwrap();
-        let names: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["fr.json"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_write_keeps_the_files_permissions() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fr.json");
-        std::fs::write(&path, "{}").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        write_template(&path, "fr").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let keep = dir.path().join("keep.json");
+        std::fs::write(&keep, "{}").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_template(&keep, "fr").unwrap();
+        let mode = std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
+    /// Locale strings normalize to a language code (`en`/`C`/`POSIX` -> `None`),
+    /// and an explicit `locale` setting overrides the environment.
     #[test]
-    fn locales_reduce_to_a_language_and_english_means_none() {
-        assert_eq!(language_of("de_DE.UTF-8").as_deref(), Some("de"));
-        assert_eq!(language_of("es").as_deref(), Some("es"));
-        assert_eq!(language_of("pt-BR").as_deref(), Some("pt"));
-        assert_eq!(language_of("en_US.UTF-8"), None);
-        assert_eq!(language_of("C.UTF-8"), None);
-        assert_eq!(language_of("POSIX"), None);
-    }
-
-    #[test]
-    fn the_setting_wins_over_the_environment() {
+    fn locale_parsing_and_language_selection() {
+        for (raw, want) in [
+            ("de_DE.UTF-8", Some("de")),
+            ("es", Some("es")),
+            ("pt-BR", Some("pt")),
+            ("en_US.UTF-8", None),
+            ("C.UTF-8", None),
+            ("POSIX", None),
+        ] {
+            assert_eq!(language_of(raw).as_deref(), want, "{raw}");
+        }
         let env = |k: &str| match k {
             "LANG" => Some("es_ES.UTF-8".to_string()),
             "LC_ALL" => Some(String::new()),
@@ -599,62 +594,54 @@ mod tests {
         assert_eq!(pick_language(Some("en"), &env), None);
     }
 
-    /// A German desktop with no `locale` setting.
-    fn german_env(k: &str) -> Option<String> {
-        (k == "LANG").then(|| String::from("de_DE.UTF-8"))
-    }
-
-    fn no_user_file(_: &str) -> Option<String> {
-        None
-    }
-
-    fn translated(c: &Option<Catalog>, s: &str) -> String {
-        c.as_ref()
-            .map_or(s.to_string(), |c| c.lookup(s).into_owned())
-    }
-
-    /// #1629: the system locale alone no longer switches on a starter
-    /// catalog, so a German desktop gets one language, English, not a palette
-    /// that flips between "Datei: Speichern" and "View: Pin Editor".
+    /// #1629: environment locales do not activate partial starter catalogs,
+    /// while explicit settings and user catalog files do; English/C/POSIX and
+    /// unset locales load nothing, and coverage matches the template size.
     #[test]
-    fn the_environment_does_not_switch_on_a_partial_catalog() {
+    fn startup_catalog_policy_and_coverage_gate() {
+        let german_env = |k: &str| (k == "LANG").then(|| String::from("de_DE.UTF-8"));
+        let spanish_env = |k: &str| (k == "LC_ALL").then(|| String::from("es_ES.UTF-8"));
+        let no_user_file = |_: &str| None;
+        let tr_in = |c: Option<&Catalog>, s: &str| {
+            c.map_or_else(|| s.to_string(), |c| c.lookup(s).into_owned())
+        };
+
+        // Environment alone stays English for starter catalogs.
         let c = startup_catalog(None, &german_env, &no_user_file);
         assert!(c.is_none(), "an 18% catalog must not load from LANG alone");
-        assert_eq!(translated(&c, "File: Save"), "File: Save");
-        assert_eq!(translated(&c, "View: Pin Editor"), "View: Pin Editor");
-        let spanish = |k: &str| (k == "LC_ALL").then(|| String::from("es_ES.UTF-8"));
-        assert!(startup_catalog(Some(""), &spanish, &no_user_file).is_none());
-    }
+        assert_eq!(tr_in(c.as_ref(), "File: Save"), "File: Save");
+        assert_eq!(tr_in(c.as_ref(), "View: Pin Editor"), "View: Pin Editor");
+        assert!(startup_catalog(Some(""), &spanish_env, &no_user_file).is_none());
 
-    /// Asking for the language by name still loads the starter catalog.
-    #[test]
-    fn the_locale_setting_still_loads_a_partial_catalog() {
+        // Explicit setting loads the starter catalog.
         let c = startup_catalog(Some("de"), &german_env, &no_user_file);
-        assert_eq!(translated(&c, "File: Save"), "Datei: Speichern");
-        let c = startup_catalog(Some("es"), &|_| None, &no_user_file);
-        assert!(c.is_some());
-    }
+        assert_eq!(tr_in(c.as_ref(), "File: Save"), "Datei: Speichern");
+        assert!(startup_catalog(Some("es"), &|_| None, &no_user_file).is_some());
 
-    /// A catalog file of the user's own for the environment's language is
-    /// opting in, so it loads, over the built-in entries.
-    #[test]
-    fn a_user_catalog_for_the_environments_language_is_honoured() {
+        // User catalog file for the environment's language opts in over built-in entries.
         let user = |lang: &str| {
             (lang == "de")
                 .then(|| String::from(r#"{"View: Pin Editor": "Ansicht: Editor anheften"}"#))
         };
         let c = startup_catalog(None, &german_env, &user);
         assert_eq!(
-            translated(&c, "View: Pin Editor"),
+            tr_in(c.as_ref(), "View: Pin Editor"),
             "Ansicht: Editor anheften"
         );
-        assert_eq!(translated(&c, "File: Save"), "Datei: Speichern");
-    }
+        assert_eq!(tr_in(c.as_ref(), "File: Save"), "Datei: Speichern");
 
-    /// The gate is coverage of what the template lists, and the starter
-    /// catalogs are well under it; a complete catalog would pass.
-    #[test]
-    fn coverage_is_measured_against_the_template() {
+        // English, C, POSIX, and unset locales load nothing either way.
+        for value in ["en_US.UTF-8", "C", "POSIX"] {
+            let env = |k: &str| (k == "LANG").then(|| value.to_string());
+            assert!(
+                startup_catalog(None, &env, &no_user_file).is_none(),
+                "{value}"
+            );
+        }
+        assert!(startup_catalog(None, &|_| None, &no_user_file).is_none());
+        assert!(startup_catalog(Some("en"), &german_env, &no_user_file).is_none());
+
+        // Coverage is measured against the template, and starter catalogs sit below the gate.
         for lang in ["de", "es"] {
             let (done, total) = built_in_coverage(lang);
             assert!(done > 0 && total > done, "{lang}: {done}/{total}");
@@ -665,140 +652,35 @@ mod tests {
         }
         assert_eq!(built_in_coverage("fr").0, 0, "no French catalog ships");
         let total = built_in_coverage("de").1;
-        let template: HashMap<String, String> =
+        let tmpl: HashMap<String, String> =
             serde_json::from_str(&template("de", None, TRANSLATABLE)).unwrap();
-        assert_eq!(
-            template.len(),
-            total,
-            "the same strings locale-template lists"
-        );
+        assert_eq!(tmpl.len(), total, "the same strings locale-template lists");
     }
 
-    /// Negative: English, C and no locale at all load nothing either way.
+    /// Catalog lookup handles exact keys, `{}` patterns, empty/unknown
+    /// pass-through, user overrides, and thread-local test isolation (#1583).
     #[test]
-    fn english_and_unset_locales_load_nothing() {
-        for value in ["en_US.UTF-8", "C", "POSIX"] {
-            let env = |k: &str| (k == "LANG").then(|| value.to_string());
-            assert!(
-                startup_catalog(None, &env, &no_user_file).is_none(),
-                "{value}"
-            );
-        }
-        assert!(startup_catalog(None, &|_| None, &no_user_file).is_none());
-        assert!(startup_catalog(Some("en"), &german_env, &no_user_file).is_none());
-    }
-
-    #[test]
-    fn exact_entries_and_patterns_translate_and_the_rest_passes_through() {
+    fn catalog_lookup_overrides_and_thread_local_isolation() {
         let mut c = Catalog::default();
         c.add_json(r#"{"New File": "Neue Datei", "Saved {}": "Gespeichert: {}", "Empty": ""}"#);
-        assert_eq!(c.lookup("New File"), "Neue Datei");
-        assert_eq!(c.lookup("Saved main.rs"), "Gespeichert: main.rs");
-        assert_eq!(
-            c.lookup("Saved "),
-            "Saved ",
-            "a pattern needs its variable part"
-        );
-        assert_eq!(
-            c.lookup("Empty"),
-            "Empty",
-            "an empty translation is untranslated"
-        );
-        assert_eq!(c.lookup("Something else"), "Something else");
-    }
+        for (input, want, msg) in [
+            ("New File", "Neue Datei", "exact match"),
+            ("Saved main.rs", "Gespeichert: main.rs", "pattern match"),
+            ("Saved ", "Saved ", "a pattern needs its variable part"),
+            ("Empty", "Empty", "an empty translation is untranslated"),
+            ("Something else", "Something else", "unknown passes through"),
+        ] {
+            assert_eq!(c.lookup(input), want, "{msg}");
+        }
 
-    #[test]
-    fn a_user_file_overrides_the_built_in_catalog() {
-        let c = catalog_for("de", Some(r#"{"New File": "Datei anlegen"}"#));
-        assert_eq!(c.lookup("New File"), "Datei anlegen");
+        let overridden = catalog_for("de", Some(r#"{"New File": "Datei anlegen"}"#));
+        assert_eq!(overridden.lookup("New File"), "Datei anlegen");
         assert_ne!(
-            c.lookup("New Folder"),
+            overridden.lookup("New Folder"),
             "New Folder",
             "built-in entries remain"
         );
-    }
 
-    #[test]
-    fn built_in_catalogs_parse_and_have_matching_placeholders() {
-        for (lang, json) in BUILT_IN {
-            let map: HashMap<String, String> =
-                serde_json::from_str(json).unwrap_or_else(|e| panic!("{lang}: {e}"));
-            assert!(!map.is_empty(), "{lang} is empty");
-            for (k, v) in &map {
-                assert_eq!(
-                    k.matches("{}").count(),
-                    v.matches("{}").count(),
-                    "{lang}: {k} -> {v}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn the_template_lists_palette_titles_with_known_translations_filled() {
-        let t = template("de", None, &["New File"]);
-        let map: HashMap<String, String> = serde_json::from_str(&t).unwrap();
-        assert_eq!(map.get("New File").map(String::as_str), Some("Neue Datei"));
-        assert!(map.contains_key("File: Save"));
-    }
-
-    /// #849: a language with no built-in catalog got the palette titles
-    /// only, missing every other string `tr` translates (Close, New File,
-    /// `Saved {}`, ...), since those keys came from `lang`'s own catalog.
-    #[test]
-    fn a_new_languages_template_lists_every_built_in_key() {
-        let fresh: HashMap<String, String> =
-            serde_json::from_str(&template("xx", None, &[])).unwrap();
-        for (lang, json) in BUILT_IN {
-            let map: HashMap<String, String> = serde_json::from_str(json).unwrap();
-            for key in map.keys() {
-                assert!(
-                    fresh.contains_key(key),
-                    "{lang}'s {key:?} is missing from a new language's template"
-                );
-            }
-        }
-        assert!(
-            fresh.values().all(String::is_empty),
-            "a language with no catalog has nothing to fill in"
-        );
-        let de: HashMap<String, String> = serde_json::from_str(&template("de", None, &[])).unwrap();
-        assert_eq!(
-            de.len(),
-            fresh.len(),
-            "every language's template lists the same strings"
-        );
-    }
-
-    /// #1583: the frame's own titles are offered to a translator, and the
-    /// built-in catalogs translate them.
-    #[test]
-    fn the_template_offers_the_frames_titles() {
-        let fresh: HashMap<String, String> =
-            serde_json::from_str(&template("xx", None, TRANSLATABLE)).unwrap();
-        let de: HashMap<String, String> =
-            serde_json::from_str(&template("de", None, TRANSLATABLE)).unwrap();
-        for title in [
-            "EXPLORER",
-            "OUTLINE",
-            "SOURCE CONTROL",
-            "PROBLEMS",
-            "OUTPUT",
-            "UNSAVED CHANGES",
-            "DISCARD CHANGES?",
-            "Command Palette — Esc to close, ↑/↓ to navigate, Enter to run",
-        ] {
-            assert!(fresh.contains_key(title), "{title:?}");
-        }
-        assert_eq!(de["PROBLEMS"], "PROBLEME");
-        assert_eq!(de["OUTPUT"], "AUSGABE");
-        assert_eq!(de["OUTLINE"], "GLIEDERUNG");
-    }
-
-    /// #1583 negative: a test catalog is this thread's alone and ends with
-    /// its closure.
-    #[test]
-    fn a_test_catalog_ends_with_its_closure() {
         let inside = with_test_catalog(r#"{"PROBLEMS": "PROBLEME"}"#, || {
             tr("PROBLEMS").into_owned()
         });
@@ -812,11 +694,23 @@ mod tests {
         assert_eq!(other, "PROBLEMS");
     }
 
-    /// #849 guard: `TRANSLATABLE` holds what the palette does not. A palette
-    /// title listed again, or an entry listed twice, is a second copy to keep
-    /// in step, so neither is allowed; nor is a blank or padded entry.
+    /// Built-in catalogs parse with matching `{}` placeholder counts, and
+    /// `TRANSLATABLE` has no duplicates, palette titles, or blank/padded entries (#849).
     #[test]
-    fn translatable_repeats_no_palette_title_and_no_entry() {
+    fn built_in_catalogs_and_translatable_list_invariants() {
+        for (lang, json) in BUILT_IN {
+            let map: HashMap<String, String> =
+                serde_json::from_str(json).unwrap_or_else(|e| panic!("{lang}: {e}"));
+            assert!(!map.is_empty(), "{lang} is empty");
+            for (k, v) in &map {
+                assert_eq!(
+                    k.matches("{}").count(),
+                    v.matches("{}").count(),
+                    "{lang}: {k} -> {v}"
+                );
+            }
+        }
+
         let palette: std::collections::HashSet<&str> = crate::command_registry::ALL_COMMANDS
             .iter()
             .map(|c| c.title())
@@ -832,62 +726,96 @@ mod tests {
         }
     }
 
-    /// #849 guard: offering every translatable string prefills nothing it
-    /// should not. A new language's template is all blanks, and a built-in
-    /// language prefills an entry only from its own exact translation, never
-    /// from a pattern: `Opened {}` would otherwise fill in a label that
-    /// merely starts with `Opened `.
+    /// #849/#1583: templates list palette titles, every built-in key, and frame
+    /// titles, leaving unknown languages blank and prefilling each built-in
+    /// language only from its own exact translations.
     #[test]
-    fn translatable_strings_are_offered_blank_unless_the_catalog_has_them() {
-        let fresh: HashMap<String, String> =
+    fn template_completeness_and_language_isolation() {
+        let fresh_base: HashMap<String, String> =
+            serde_json::from_str(&template("xx", None, &[])).unwrap();
+        assert!(fresh_base.contains_key("File: Save"));
+        for (lang, json) in BUILT_IN {
+            let map: HashMap<String, String> = serde_json::from_str(json).unwrap();
+            for key in map.keys() {
+                assert!(
+                    fresh_base.contains_key(key),
+                    "{lang}'s {key:?} is missing from a new language's template"
+                );
+            }
+        }
+        assert!(
+            fresh_base.values().all(String::is_empty),
+            "a language with no catalog has nothing to fill in"
+        );
+        let de_base: HashMap<String, String> =
+            serde_json::from_str(&template("de", None, &[])).unwrap();
+        assert_eq!(
+            de_base.len(),
+            fresh_base.len(),
+            "every language's template lists the same strings"
+        );
+
+        let fresh_all: HashMap<String, String> =
             serde_json::from_str(&template("xx", None, TRANSLATABLE)).unwrap();
         for s in TRANSLATABLE {
-            assert_eq!(fresh.get(*s).map(String::as_str), Some(""), "{s:?}");
+            assert_eq!(fresh_all.get(*s).map(String::as_str), Some(""), "{s:?}");
         }
-        assert!(fresh.values().all(String::is_empty));
+        assert!(fresh_all.values().all(String::is_empty));
+        for title in [
+            "EXPLORER",
+            "OUTLINE",
+            "SOURCE CONTROL",
+            "PROBLEMS",
+            "OUTPUT",
+            "UNSAVED CHANGES",
+            "DISCARD CHANGES?",
+            "Command Palette — Esc to close, ↑/↓ to navigate, Enter to run",
+        ] {
+            assert!(fresh_all.contains_key(title), "{title:?}");
+        }
+
         for (lang, json) in BUILT_IN {
             let own: HashMap<String, String> = serde_json::from_str(json).unwrap();
-            let t: HashMap<String, String> =
+            let t_base: HashMap<String, String> =
+                serde_json::from_str(&template(lang, None, &[])).unwrap();
+            for (key, translation) in &own {
+                let want = if translation == key { "" } else { translation };
+                assert_eq!(
+                    t_base.get(key).map(String::as_str),
+                    Some(want),
+                    "{lang}'s own {key:?}"
+                );
+            }
+            for (other, other_json) in BUILT_IN.iter().filter(|(l, _)| l != lang) {
+                let theirs: HashMap<String, String> = serde_json::from_str(other_json).unwrap();
+                for key in theirs.keys().filter(|k| !own.contains_key(*k)) {
+                    assert_eq!(
+                        t_base.get(key).map(String::as_str),
+                        Some(""),
+                        "{lang}'s template must offer {other}'s {key:?} blank"
+                    );
+                }
+            }
+            let t_all: HashMap<String, String> =
                 serde_json::from_str(&template(lang, None, TRANSLATABLE)).unwrap();
             for s in TRANSLATABLE {
                 let want = own
                     .get(*s)
                     .filter(|v| v.as_str() != *s)
                     .map_or("", String::as_str);
-                assert_eq!(t.get(*s).map(String::as_str), Some(want), "{lang}: {s:?}");
-            }
-        }
-    }
-
-    /// #849 guard: the keys come from every built-in catalog, the values
-    /// only from `lang`'s own. German's template carries German, never
-    /// another catalog's translation of the same string, and a string only
-    /// another language translates is offered blank.
-    #[test]
-    fn a_template_fills_in_only_its_own_languages_translations() {
-        for (lang, json) in BUILT_IN {
-            let own: HashMap<String, String> = serde_json::from_str(json).unwrap();
-            let t: HashMap<String, String> =
-                serde_json::from_str(&template(lang, None, &[])).unwrap();
-            for (key, translation) in &own {
-                // A translation spelled like the English is offered blank.
-                let want = if translation == key { "" } else { translation };
                 assert_eq!(
-                    t.get(key).map(String::as_str),
+                    t_all.get(*s).map(String::as_str),
                     Some(want),
-                    "{lang}'s own {key:?}"
+                    "{lang}: {s:?}"
                 );
             }
-            for (other, json) in BUILT_IN.iter().filter(|(l, _)| l != lang) {
-                let theirs: HashMap<String, String> = serde_json::from_str(json).unwrap();
-                for key in theirs.keys().filter(|k| !own.contains_key(*k)) {
-                    assert_eq!(
-                        t.get(key).map(String::as_str),
-                        Some(""),
-                        "{lang}'s template must offer {other}'s {key:?} blank"
-                    );
-                }
-            }
         }
+
+        let de_all: HashMap<String, String> =
+            serde_json::from_str(&template("de", None, TRANSLATABLE)).unwrap();
+        assert_eq!(de_all["New File"], "Neue Datei");
+        assert_eq!(de_all["PROBLEMS"], "PROBLEME");
+        assert_eq!(de_all["OUTPUT"], "AUSGABE");
+        assert_eq!(de_all["OUTLINE"], "GLIEDERUNG");
     }
 }

@@ -1471,6 +1471,10 @@ mod tests {
             .collect()
     }
 
+    fn task_commands(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|t| t.command.as_str()).collect()
+    }
+
     /// The words a shell line splits into, and the cwd/env it sets up, as a
     /// real `sh` sees them: the program is swapped for a printer, so each
     /// argument comes back bracketed.
@@ -1483,6 +1487,115 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// A workspace whose `.vscode/tasks.json` is `json`, with `sub` and
+    /// `other` folders, and its real path (what `pwd` prints).
+    fn tasks_workspace(json: &str) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".vscode", "sub", "other"] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        }
+        std::fs::write(tmp.path().join(".vscode/tasks.json"), json).unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        (tmp, root)
+    }
+
+    fn ctx_at(root: &Path) -> crate::dap::configs::SubstCtx {
+        crate::dap::configs::SubstCtx {
+            workspace_folder: root.to_path_buf(),
+            file: None,
+            inputs: Default::default(),
+            folders: Vec::new(),
+        }
+    }
+
+    /// What `label`'s command line prints when `sh` runs it in `root`.
+    fn run_task(root: &Path, label: &str) -> String {
+        let tasks = discover_tasks(root);
+        let task = tasks
+            .iter()
+            .find(|t| t.label == label)
+            .unwrap_or_else(|| panic!("no task {label} in {tasks:?}"));
+        let line = task.command_line(&ctx_at(root)).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .current_dir(root)
+            .env_remove("GREETING")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The commands with every runner on PATH, or none.
+    fn py_commands(root: &Path, on_path: bool) -> Vec<String> {
+        let tools: &[&str] = if on_path {
+            &["uv", "poetry", "pdm"]
+        } else {
+            &[]
+        };
+        py_commands_with(root, tools)
+    }
+
+    /// The commands with only `tools` on PATH.
+    fn py_commands_with(root: &Path, tools: &[&str]) -> Vec<String> {
+        pyproject_tasks_on(root, &|tool: &str| tools.contains(&tool))
+            .into_iter()
+            .map(|t| {
+                assert_eq!(t.label, t.command);
+                t.command
+            })
+            .collect()
+    }
+
+    const POETRY_PYPROJECT: &str = "[tool.poetry]\nname = \"calc\"\nversion = \"0.1.0\"\n\n[tool.poetry.group.dev.dependencies]\npytest = \"^8\"\n\n[tool.poetry.scripts]\ncalc = \"calc:main\"\n";
+
+    /// A workspace with `package.json` scripts and the given tasks.json.
+    fn npm_workspace(tasks_json: &str) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{ "name": "demo", "scripts": { "build": "echo FULL-PROD-BUILD", "compile": "echo quick-compile" } }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(tmp.path().join(".vscode/tasks.json"), tasks_json).unwrap();
+        tmp
+    }
+
+    /// The #1515 repro: an npm workspaces repo whose scripts live in its
+    /// packages, plus whatever `extra` files a test adds.
+    fn js_monorepo(root_manifest: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = tmp.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        write("package.json", root_manifest);
+        write(
+            "packages/web/package.json",
+            r#"{ "name": "web", "scripts": { "dev": "echo web-dev", "build": "echo web-build" } }"#,
+        );
+        write(
+            "packages/api/package.json",
+            r#"{ "name": "api", "scripts": { "start": "echo api-start", "test": "echo api-test" } }"#,
+        );
+        for (rel, text) in extra {
+            write(rel, text);
+        }
+        tmp
+    }
+
+    /// The tasks' labels, sorted: script order follows the JSON map's.
+    fn labels(tasks: &[Task]) -> Vec<&str> {
+        let mut out: Vec<&str> = tasks.iter().map(|t| t.label.as_str()).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// #1424: tasks.json command lines expand `${workspaceFolder}`/`${file}`
+    /// safely without shell injection, preserve empty/spaced arguments, leave
+    /// shell variables intact, apply `options.cwd`/`env`, and reject missing
+    /// inputs or active files.
     #[test]
     fn a_tasks_json_line_expands_variables_quotes_args_and_applies_options() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1525,8 +1638,6 @@ mod tests {
                 ws.join("a;touch${IFS}pwned.rs").display()
             )
         );
-        // A shell-line command: the file stays one word and runs nothing;
-        // an unset env var is empty; `${HOME}` is left for the shell.
         let line = task("line").command_line(&ctx).unwrap();
         assert!(line.contains("${HOME}"), "{line}");
         let words = shell_words(&line, "python3");
@@ -1556,58 +1667,6 @@ mod tests {
         assert!(
             task("build").command_line(&no_file).is_err(),
             "${{file}} with no file"
-        );
-    }
-
-    /// A workspace whose `.vscode/tasks.json` is `json`, with `sub` and
-    /// `other` folders, and its real path (what `pwd` prints).
-    fn tasks_workspace(json: &str) -> (tempfile::TempDir, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        for dir in [".vscode", "sub", "other"] {
-            std::fs::create_dir(tmp.path().join(dir)).unwrap();
-        }
-        std::fs::write(tmp.path().join(".vscode/tasks.json"), json).unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        (tmp, root)
-    }
-
-    /// What `label`'s command line prints when `sh` runs it in `root`.
-    fn run_task(root: &Path, label: &str) -> String {
-        let tasks = discover_tasks(root);
-        let task = tasks
-            .iter()
-            .find(|t| t.label == label)
-            .unwrap_or_else(|| panic!("no task {label} in {tasks:?}"));
-        let line = task.command_line(&ctx_at(root)).unwrap();
-        let out = std::process::Command::new("sh")
-            .args(["-c", &line])
-            .current_dir(root)
-            .env_remove("GREETING")
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    /// #1441: the top-level `options` apply to every task; a task's own
-    /// `cwd` wins, and its `env` merges over the shared one key by key.
-    #[test]
-    fn top_level_options_apply_to_every_task_and_a_tasks_own_win() {
-        let (_tmp, root) = tasks_workspace(
-            r#"{ "version": "2.0.0",
-                 "options": { "cwd": "${workspaceFolder}/sub", "env": { "GREETING": "hi", "A": "1", "B": "1" } },
-                 "tasks": [
-                   { "label": "where", "type": "shell", "command": "pwd; echo \"GREETING=$GREETING A=$A B=$B\"" },
-                   { "label": "own", "type": "shell", "command": "pwd; echo \"A=$A B=$B\"",
-                     "options": { "cwd": "${workspaceFolder}/other", "env": { "B": "2" } } }
-                 ] }"#,
-        );
-        assert_eq!(
-            run_task(&root, "where"),
-            format!("{}\nGREETING=hi A=1 B=1\n", root.join("sub").display())
-        );
-        assert_eq!(
-            run_task(&root, "own"),
-            format!("{}\nA=1 B=2\n", root.join("other").display())
         );
     }
 
@@ -1653,12 +1712,30 @@ mod tests {
         assert_eq!(tool.command, "'my tool' --v", "the picker shows it quoted");
     }
 
-    /// #1441: a task with no command of its own runs the top-level one, with
-    /// the top-level `args` and then its own; a `dependsOn` task stays
-    /// compound.
+    /// #1441: top-level `options`, `command`, and `args` apply to tasks that
+    /// omit them (keeping `dependsOn` compound), task-level options override
+    /// key by key, and non-word commands/args are dropped.
     #[test]
-    fn a_task_without_a_command_runs_the_top_level_one() {
-        let (_tmp, root) = tasks_workspace(
+    fn tasks_json_top_level_inheritance_and_odd_words() {
+        let (_tmp1, root1) = tasks_workspace(
+            r#"{ "version": "2.0.0",
+                 "options": { "cwd": "${workspaceFolder}/sub", "env": { "GREETING": "hi", "A": "1", "B": "1" } },
+                 "tasks": [
+                   { "label": "where", "type": "shell", "command": "pwd; echo \"GREETING=$GREETING A=$A B=$B\"" },
+                   { "label": "own", "type": "shell", "command": "pwd; echo \"A=$A B=$B\"",
+                     "options": { "cwd": "${workspaceFolder}/other", "env": { "B": "2" } } }
+                 ] }"#,
+        );
+        assert_eq!(
+            run_task(&root1, "where"),
+            format!("{}\nGREETING=hi A=1 B=1\n", root1.join("sub").display())
+        );
+        assert_eq!(
+            run_task(&root1, "own"),
+            format!("{}\nA=1 B=2\n", root1.join("other").display())
+        );
+
+        let (_tmp2, root2) = tasks_workspace(
             r#"{ "version": "2.0.0", "command": "echo", "args": ["top"], "type": "shell",
                  "tasks": [
                    { "label": "mine", "args": ["mine"] },
@@ -1668,30 +1745,24 @@ mod tests {
                    { "label": "own", "command": "echo own" }
                  ] }"#,
         );
-        assert_eq!(run_task(&root, "mine"), "top mine\n", "top args first");
-        assert_eq!(run_task(&root, "none"), "top\n", "empty args add nothing");
-        assert_eq!(run_task(&root, "bare"), "top\n");
+        assert_eq!(run_task(&root2, "mine"), "top mine\n", "top args first");
+        assert_eq!(run_task(&root2, "none"), "top\n", "empty args add nothing");
+        assert_eq!(run_task(&root2, "bare"), "top\n");
         assert_eq!(
-            run_task(&root, "own"),
+            run_task(&root2, "own"),
             "own\n",
-            "its own command, no top args"
+            "own command drops top args"
         );
-        let tasks = discover_tasks(&root);
-        let both = tasks.iter().find(|t| t.label == "both").unwrap();
+        let tasks2 = discover_tasks(&root2);
+        let both = tasks2.iter().find(|t| t.label == "both").unwrap();
         assert!(
-            both.command_line(&ctx_at(&root))
+            both.command_line(&ctx_at(&root2))
                 .unwrap_err()
                 .contains("dependsOn"),
-            "a compound task does not run the top-level command"
+            "compound task must not inherit top-level command"
         );
-    }
 
-    /// #1441, negative: a file with no top level runs each task as written,
-    /// in the workspace root, and words that are neither a string nor an
-    /// object with a string `value` are still dropped.
-    #[test]
-    fn without_a_top_level_tasks_run_as_written_and_odd_words_are_dropped() {
-        let (_tmp, root) = tasks_workspace(
+        let (_tmp3, root3) = tasks_workspace(
             r#"{ "version": "2.0.0", "tasks": [
                  { "label": "plain", "type": "shell", "command": "pwd" },
                  { "label": "odd", "type": "shell", "command": "echo",
@@ -1699,185 +1770,250 @@ mod tests {
                  { "label": "numeric", "command": 42 }
                ] }"#,
         );
-        let tasks = discover_tasks(&root);
-        let plain = tasks.iter().find(|t| t.label == "plain").unwrap();
-        assert_eq!(plain.command_line(&ctx_at(&root)).unwrap(), "pwd");
-        assert_eq!(run_task(&root, "plain"), format!("{}\n", root.display()));
-        assert_eq!(run_task(&root, "odd"), "a b\n");
-        assert!(
-            !tasks.iter().any(|t| t.label == "numeric"),
-            "a command that is no word is no task: {tasks:?}"
+        let tasks3 = discover_tasks(&root3);
+        let plain = tasks3.iter().find(|t| t.label == "plain").unwrap();
+        assert_eq!(plain.command_line(&ctx_at(&root3)).unwrap(), "pwd");
+        assert_eq!(run_task(&root3, "plain"), format!("{}\n", root3.display()));
+        assert_eq!(run_task(&root3, "odd"), "a b\n");
+        assert!(!tasks3.iter().any(|t| t.label == "numeric"));
+    }
+
+    /// #252, #1541: JSONC tasks.json preserves `isBackground` and raw
+    /// `problemMatcher`, and an explicit `isDefault` build task wins over both
+    /// earlier build-group entries and Makefile build targets.
+    #[test]
+    fn tasks_json_metadata_comments_and_default_build_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(
+            tmp.path().join(".vscode/tasks.json"),
+            r#"{
+              // VS Code allows comments and trailing commas
+              "version": "2.0.0",
+              "tasks": [
+                { "label": "watch", "command": "tsc --watch", "isBackground": true },
+                { "label": "odd", "command": "tsc", "isBackground": "yes" },
+                { "label": "cc", "command": "make", "problemMatcher": "$gcc" },
+                { "label": "build A", "type": "shell", "command": "make a", "group": "build" },
+                { "label": "full build", "type": "shell", "command": "nix", "args": ["build"],
+                  "group": { "kind": "build", "isDefault": true }, /* default */ },
+              ],
+            }"#,
+        )
+        .unwrap();
+        let tasks = discover_tasks(tmp.path());
+        let find = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+
+        assert!(find("watch").is_background);
+        assert!(!find("cc").is_background);
+        assert!(!find("odd").is_background);
+        assert_eq!(find("cc").problem_matcher, Some(serde_json::json!("$gcc")));
+        assert_eq!(find("watch").problem_matcher, None);
+
+        let full = find("full build");
+        assert_eq!(full.command, "nix build");
+        assert!(full.is_build);
+        assert_eq!(
+            default_build_task(&tasks).unwrap().label,
+            "full build",
+            "explicit isDefault outranks earlier build group and Makefile"
         );
     }
 
+    /// #1185: npm provider tasks respect lockfile runner, `path`, and default
+    /// build status; unsupported providers and `dependsOn` tasks stay listed
+    /// and refuse with a reason; bare entries without command/provider are skipped.
     #[test]
-    fn discovers_makefile_targets_and_skips_machinery() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn tasks_json_provider_compound_and_bare_entries() {
+        let tmp_default = npm_workspace(
+            r#"{ "version": "2.0.0", "tasks": [
+                { "type": "npm", "script": "compile", "group": { "kind": "build", "isDefault": true },
+                  "problemMatcher": [], "label": "npm: compile" } ] }"#,
+        );
+        let tasks = discover_tasks(tmp_default.path());
+        let build = default_build_task(&tasks).unwrap();
+        assert_eq!(build.label, "npm: compile");
+        assert_eq!(
+            build.command_line(&ctx_at(tmp_default.path())).unwrap(),
+            "npm run compile"
+        );
+
+        let tmp_path = npm_workspace(
+            r#"{ "tasks": [ { "type": "npm", "script": "compile", "path": "packages/app/" } ] }"#,
+        );
+        std::fs::write(tmp_path.path().join("pnpm-lock.yaml"), "").unwrap();
+        let path_tasks = discover_tasks(tmp_path.path());
+        let t = path_tasks
+            .iter()
+            .find(|t| t.source == "tasks.json")
+            .unwrap();
+        assert_eq!(t.label, "npm: compile - packages/app");
+        let line = t.command_line(&ctx_at(tmp_path.path())).unwrap();
+        assert!(
+            line.starts_with("(cd ")
+                && line.contains("/packages/app")
+                && line.ends_with(" && pnpm run compile)"),
+            "{line}"
+        );
+
+        let tmp_refused = npm_workspace(
+            r#"{ "tasks": [
+                { "type": "typescript", "tsconfig": "tsconfig.json", "group": { "kind": "build", "isDefault": true } },
+                { "label": "Build all", "dependsOn": ["lint", "compile"] } ] }"#,
+        );
+        let refused_tasks = discover_tasks(tmp_refused.path());
+        let build_refused = default_build_task(&refused_tasks).unwrap();
+        assert_eq!(build_refused.label, "typescript task");
+        let err = build_refused
+            .command_line(&ctx_at(tmp_refused.path()))
+            .unwrap_err();
+        assert!(err.contains("type \"typescript\""), "{err}");
+        let all = refused_tasks
+            .iter()
+            .find(|t| t.label == "Build all")
+            .unwrap();
+        assert!(
+            all.command_line(&ctx_at(tmp_refused.path()))
+                .unwrap_err()
+                .contains("dependsOn")
+        );
+
+        let tmp_bare = npm_workspace(
+            r#"{ "tasks": [ { "label": "nothing" }, { "label": "shell-only", "type": "shell" },
+                { "label": "lint", "type": "shell", "command": "eslint", "args": ["src"] } ] }"#,
+        );
+        let bare_tasks = discover_tasks(tmp_bare.path());
+        assert!(
+            !bare_tasks
+                .iter()
+                .any(|t| t.label == "nothing" || t.label == "shell-only")
+        );
+        let lint = bare_tasks.iter().find(|t| t.label == "lint").unwrap();
+        assert_eq!(
+            lint.command_line(&ctx_at(tmp_bare.path())).unwrap(),
+            "eslint src"
+        );
+        assert_eq!(
+            default_build_task(&bare_tasks).unwrap().label,
+            "npm run build"
+        );
+    }
+
+    /// Empty workspaces yield no tasks; Makefile, justfile, package.json (with
+    /// lockfile runner), and Cargo.toml each discover their convention tasks.
+    #[test]
+    fn discovers_makefile_justfile_package_json_and_cargo_conventions() {
+        let empty = tempfile::tempdir().unwrap();
+        assert!(discover_tasks(empty.path()).is_empty());
+
+        let make_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("Makefile"),
-            "CC := gcc\n\
-             .PHONY: build test\n\
-             build: src/main.c\n\
-             \tgcc -o app src/main.c\n\
-             test:\n\
-             \t./run-tests\n\
-             %.o: %.c\n\
-             \t$(CC) -c $<\n",
+            make_dir.path().join("Makefile"),
+            "CC := gcc\n.PHONY: build test\nbuild: src/main.c\n\tgcc -o app src/main.c\ntest:\n\t./run-tests\n%.o: %.c\n\t$(CC) -c $<\n",
         )
         .unwrap();
-        let cmds = commands(tmp.path());
-        assert!(cmds.contains(&"make build".to_string()), "{cmds:?}");
-        assert!(cmds.contains(&"make test".to_string()), "{cmds:?}");
+        let make_cmds = commands(make_dir.path());
         assert!(
-            !cmds
+            make_cmds.contains(&"make build".to_string()),
+            "{make_cmds:?}"
+        );
+        assert!(
+            make_cmds.contains(&"make test".to_string()),
+            "{make_cmds:?}"
+        );
+        assert!(
+            !make_cmds
                 .iter()
                 .any(|c| c.contains('%') || c.contains(".PHONY") || c.contains("CC")),
-            "pattern rules, special targets, and variables are not tasks: {cmds:?}"
+            "{make_cmds:?}"
         );
-        let tasks = discover_tasks(tmp.path());
-        let build = tasks.iter().find(|t| t.command == "make build").unwrap();
-        assert!(build.is_build, "a target named build is the build task");
-    }
+        assert!(
+            discover_tasks(make_dir.path())
+                .iter()
+                .any(|t| t.command == "make build" && t.is_build)
+        );
 
-    #[test]
-    fn discovers_justfile_recipes() {
-        let tmp = tempfile::tempdir().unwrap();
+        let just_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("justfile"),
-            "set shell := [\"bash\", \"-c\"]\n\
-             version := \"1.0\"\n\
-             # deploy everything\n\
-             deploy target=\"prod\":\n\
-             \techo deploying\n\
-             lint:\n\
-             \tcargo clippy\n",
+            just_dir.path().join("justfile"),
+            "set shell := [\"bash\", \"-c\"]\nversion := \"1.0\"\n# deploy everything\ndeploy target=\"prod\":\n\techo deploying\nlint:\n\tcargo clippy\n",
         )
         .unwrap();
-        let cmds = commands(tmp.path());
-        assert!(cmds.contains(&"just deploy".to_string()), "{cmds:?}");
-        assert!(cmds.contains(&"just lint".to_string()), "{cmds:?}");
+        let just_cmds = commands(just_dir.path());
         assert!(
-            !cmds
+            just_cmds.contains(&"just deploy".to_string()),
+            "{just_cmds:?}"
+        );
+        assert!(
+            just_cmds.contains(&"just lint".to_string()),
+            "{just_cmds:?}"
+        );
+        assert!(
+            !just_cmds
                 .iter()
                 .any(|c| c.contains("version") || c.contains("set ")),
-            "assignments and settings are not recipes: {cmds:?}"
+            "{just_cmds:?}"
         );
-    }
 
-    #[test]
-    fn package_json_scripts_use_the_lockfiles_runner() {
-        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("package.json"),
+            pkg_dir.path().join("package.json"),
             r#"{"name":"x","scripts":{"build":"tsc","dev":"vite"}}"#,
         )
         .unwrap();
-        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
-        let cmds = commands(tmp.path());
-        assert!(cmds.contains(&"pnpm run build".to_string()), "{cmds:?}");
-        assert!(cmds.contains(&"pnpm run dev".to_string()), "{cmds:?}");
-        let tasks = discover_tasks(tmp.path());
+        std::fs::write(pkg_dir.path().join("pnpm-lock.yaml"), "").unwrap();
+        let pkg_tasks = discover_tasks(pkg_dir.path());
         assert!(
-            tasks
+            pkg_tasks
                 .iter()
-                .any(|t| t.command == "pnpm run build" && t.is_build),
-            "the build script is the build task"
+                .any(|t| t.command == "pnpm run build" && t.is_build)
         );
-    }
+        assert!(pkg_tasks.iter().any(|t| t.command == "pnpm run dev"));
 
-    /// #1541: `isBackground` marks a watcher; absent, or not a bool, it
-    /// is an ordinary task.
-    #[test]
-    fn tasks_json_is_background_marks_a_watcher() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
+        let cargo_dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{ "tasks": [
-  { "label": "watch", "command": "tsc --watch", "isBackground": true },
-  { "label": "build", "command": "tsc" },
-  { "label": "odd", "command": "tsc", "isBackground": "yes" }
-] }"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let background = |label: &str| {
-            tasks
-                .iter()
-                .find(|t| t.label == label)
-                .unwrap()
-                .is_background
-        };
-        assert!(background("watch"));
-        assert!(!background("build"));
-        assert!(!background("odd"));
-    }
-
-    #[test]
-    fn tasks_json_problem_matcher_rides_along_raw() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
-        std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{ "tasks": [
-  { "label": "cc", "command": "make", "problemMatcher": "$gcc" },
-  { "label": "plain", "command": "true" }
-] }"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let cc = tasks.iter().find(|t| t.label == "cc").unwrap();
-        assert_eq!(
-            cc.problem_matcher,
-            Some(serde_json::json!("$gcc")),
-            "the raw problemMatcher value travels with the task"
-        );
-        let plain = tasks.iter().find(|t| t.label == "plain").unwrap();
-        assert_eq!(plain.problem_matcher, None);
-    }
-
-    #[test]
-    fn cargo_projects_get_the_standard_verbs() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("Cargo.toml"),
+            cargo_dir.path().join("Cargo.toml"),
             "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let cmds: Vec<&str> = tasks.iter().map(|t| t.command.as_str()).collect();
-        assert!(cmds.contains(&"cargo build"), "{cmds:?}");
-        assert!(cmds.contains(&"cargo test"), "{cmds:?}");
+        let cargo_tasks = discover_tasks(cargo_dir.path());
         assert!(
-            tasks
+            cargo_tasks
                 .iter()
-                .any(|t| t.command == "cargo build" && t.is_build),
-            "cargo build is the build task"
+                .any(|t| t.command == "cargo build" && t.is_build)
         );
+        assert!(cargo_tasks.iter().any(|t| t.command == "cargo test"));
     }
 
-    fn task_commands(tasks: &[Task]) -> Vec<&str> {
-        tasks.iter().map(|t| t.command.as_str()).collect()
-    }
-
-    /// #1361: a Go module builds, tests and vets every package, runs a
-    /// root `package main`, and sends errors through `$go`.
+    /// #1361: Go modules get build/test/vet with `$go` matcher plus `go run .`
+    /// only for root `package main` (ignoring tests, comments, `go:build ignore`),
+    /// and bare Go/C files without manifests emit no tasks.
     #[test]
-    fn a_go_module_gets_build_test_vet_and_run() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn go_module_tasks_detect_main_library_and_missing_manifests() {
+        let no_manifest = tempfile::tempdir().unwrap();
+        std::fs::write(no_manifest.path().join("main.go"), "package main\n").unwrap();
         std::fs::write(
-            tmp.path().join("go.mod"),
+            no_manifest.path().join("main.c"),
+            "int main(void){return 0;}\n",
+        )
+        .unwrap();
+        assert!(discover_tasks(no_manifest.path()).is_empty());
+
+        let app = tempfile::tempdir().unwrap();
+        std::fs::write(
+            app.path().join("go.mod"),
             "module example.com/hello\n\ngo 1.22\n",
         )
         .unwrap();
         std::fs::write(
-            tmp.path().join("main.go"),
+            app.path().join("main.go"),
             "// Command hello.\npackage main\n\nfunc main() {}\n",
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
+        let app_tasks = discover_tasks(app.path());
         assert_eq!(
-            task_commands(&tasks),
+            task_commands(&app_tasks),
             [
                 "go build ./...",
                 "go test ./...",
@@ -1885,90 +2021,81 @@ mod tests {
                 "go run ."
             ]
         );
-        let build = default_build_task(&tasks).unwrap();
-        assert_eq!(build.command, "go build ./...");
+        assert_eq!(
+            default_build_task(&app_tasks).unwrap().command,
+            "go build ./..."
+        );
         assert!(
-            tasks
+            app_tasks
                 .iter()
                 .all(|t| t.problem_matcher == Some(serde_json::json!("$go")))
         );
         assert!(crate::problem_matchers::from_tasks_json(&serde_json::json!("$go")).is_some());
-    }
 
-    /// #1361, negative: a library module (no root `package main`; a test
-    /// file's package does not count) gets no `go run .`.
-    #[test]
-    fn a_go_library_has_no_run_task() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("go.mod"), "module example.com/lib\n").unwrap();
-        std::fs::write(tmp.path().join("lib.go"), "package lib\n").unwrap();
-        std::fs::write(tmp.path().join("main_test.go"), "package main\n").unwrap();
-        // Comment text and an ignored generator file do not count either.
+        let lib = tempfile::tempdir().unwrap();
+        std::fs::write(lib.path().join("go.mod"), "module example.com/lib\n").unwrap();
+        std::fs::write(lib.path().join("lib.go"), "package lib\n").unwrap();
+        std::fs::write(lib.path().join("main_test.go"), "package main\n").unwrap();
         std::fs::write(
-            tmp.path().join("doc.go"),
+            lib.path().join("doc.go"),
             "/*\nUsage:\npackage main\n*/\npackage lib\n",
         )
         .unwrap();
         std::fs::write(
-            tmp.path().join("gen.go"),
+            lib.path().join("gen.go"),
             "//go:build ignore\n\npackage main\n",
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
         assert_eq!(
-            task_commands(&tasks),
+            task_commands(&discover_tasks(lib.path())),
             ["go build ./...", "go test ./...", "go vet ./..."]
         );
     }
 
-    /// #1361: a CMake project configures, builds and tests in `build`; on
-    /// a fresh checkout the build task configures first.
+    /// #1361: CMake projects configure before building until `CMakeCache.txt`
+    /// exists, attach `$gcc`, and follow `compile_commands.json` symlinks.
     #[test]
-    fn a_cmake_project_builds_in_its_build_folder() {
+    fn cmake_build_folder_cache_and_clangd_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("CMakeLists.txt"),
             "cmake_minimum_required(VERSION 3.20)\nproject(hi C)\nadd_executable(hi main.c)\n",
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
+        let fresh = discover_tasks(tmp.path());
         assert_eq!(
-            task_commands(&tasks),
+            task_commands(&fresh),
             [
                 "cmake -S . -B build",
                 "cmake -S . -B build && cmake --build build",
                 "ctest --test-dir build"
             ]
         );
-        let build = default_build_task(&tasks).unwrap();
-        assert_eq!(build.problem_matcher, Some(serde_json::json!("$gcc")));
-        // Configured: the build task only builds.
+        assert_eq!(
+            default_build_task(&fresh).unwrap().problem_matcher,
+            Some(serde_json::json!("$gcc"))
+        );
+
         std::fs::create_dir_all(tmp.path().join("build")).unwrap();
         std::fs::write(tmp.path().join("build/CMakeCache.txt"), "").unwrap();
-        let tasks = discover_tasks(tmp.path());
+        let configured = discover_tasks(tmp.path());
         assert_eq!(
-            default_build_task(&tasks).unwrap().command,
+            default_build_task(&configured).unwrap().command,
             "cmake --build build"
         );
-    }
 
-    /// #1361: the folder `compile_commands.json` already points into is
-    /// the build folder.
-    #[test]
-    fn a_cmake_project_keeps_the_build_folder_clangd_uses() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join("out/debug")).unwrap();
-        std::fs::write(tmp.path().join("out/debug/compile_commands.json"), "[]").unwrap();
-        std::fs::write(tmp.path().join("out/debug/CMakeCache.txt"), "").unwrap();
+        let linked = tempfile::tempdir().unwrap();
+        std::fs::write(linked.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
+        std::fs::create_dir_all(linked.path().join("out/debug")).unwrap();
+        std::fs::write(linked.path().join("out/debug/compile_commands.json"), "[]").unwrap();
+        std::fs::write(linked.path().join("out/debug/CMakeCache.txt"), "").unwrap();
         std::os::unix::fs::symlink(
             "out/debug/compile_commands.json",
-            tmp.path().join("compile_commands.json"),
+            linked.path().join("compile_commands.json"),
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
         assert_eq!(
-            task_commands(&tasks),
+            task_commands(&discover_tasks(linked.path())),
             [
                 "cmake -S . -B out/debug",
                 "cmake --build out/debug",
@@ -1977,10 +2104,11 @@ mod tests {
         );
     }
 
-    /// #1361: `CMakePresets.json` presets are used, the first visible
-    /// configure preset and the build and test presets made for it.
+    /// #1361: `CMakePresets.json` picks the first enabled visible configure
+    /// preset, pairs its build/test presets or falls back to `binaryDir`,
+    /// inherits `binaryDir`, and skips host-disabled presets.
     #[test]
-    fn cmake_presets_are_used_when_the_project_has_them() {
+    fn cmake_presets_selection_inheritance_and_host_conditions() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
         std::fs::write(
@@ -1995,25 +2123,24 @@ mod tests {
               "testPresets": [{"name": "dev-test", "configurePreset": "dev"}]}"#,
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        // Not configured yet: the build task configures first.
         assert_eq!(
-            task_commands(&tasks),
+            task_commands(&discover_tasks(tmp.path())),
             [
                 "cmake --preset dev",
                 "cmake --preset dev && cmake --build --preset dev-build",
                 "ctest --preset dev-test"
             ]
         );
+
         std::fs::create_dir_all(tmp.path().join("out/dev")).unwrap();
         std::fs::write(tmp.path().join("out/dev/CMakeCache.txt"), "").unwrap();
-        let tasks = discover_tasks(tmp.path());
+        let configured = discover_tasks(tmp.path());
         assert_eq!(
-            default_build_task(&tasks).unwrap().command,
+            default_build_task(&configured).unwrap().command,
             "cmake --build --preset dev-build"
         );
-        // A configure preset with no build or test preset of its own
-        // builds and tests its binaryDir.
+
+        // Configure preset without build/test presets uses binaryDir directly.
         std::fs::write(
             tmp.path().join("CMakePresets.json"),
             r#"{"version": 3, "configurePresets": [{"name": "dev", "binaryDir": "${sourceDir}/out/${presetName}"}]}"#,
@@ -2027,16 +2154,12 @@ mod tests {
                 "ctest --test-dir out/dev"
             ]
         );
-    }
 
-    /// #1361: a configure preset's binaryDir may come from the hidden
-    /// base it inherits.
-    #[test]
-    fn cmake_presets_inherit_the_build_folder() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
+        // Inherited binaryDir from hidden base preset.
+        let inherited = tempfile::tempdir().unwrap();
+        std::fs::write(inherited.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
         std::fs::write(
-            tmp.path().join("CMakePresets.json"),
+            inherited.path().join("CMakePresets.json"),
             r#"{"version": 3, "configurePresets": [
                 {"name": "base", "hidden": true, "binaryDir": "${sourceDir}/out/${presetName}"},
                 {"name": "dev", "inherits": ["base"]}
@@ -2044,23 +2167,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            task_commands(&discover_tasks(tmp.path())),
+            task_commands(&discover_tasks(inherited.path())),
             [
                 "cmake --preset dev",
                 "cmake --preset dev && cmake --build out/dev",
                 "ctest --test-dir out/dev"
             ]
         );
-    }
 
-    /// #1361: a preset its condition disables on this host is skipped for
-    /// the next enabled one.
-    #[test]
-    fn cmake_presets_skip_ones_disabled_on_this_host() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("CMakeLists.txt"), "project(hi)\n").unwrap();
+        // Host conditions skip disabled presets (including inherited conditions).
         std::fs::write(
-            tmp.path().join("CMakePresets.json"),
+            inherited.path().join("CMakePresets.json"),
             r#"{"version": 3, "configurePresets": [
                 {"name": "never", "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Plan9"}},
                 {"name": "off", "condition": {"type": "const", "value": false}},
@@ -2071,56 +2188,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            task_commands(&discover_tasks(tmp.path()))[0],
+            task_commands(&discover_tasks(inherited.path()))[0],
             "cmake --preset here"
         );
     }
 
-    /// #1361, negative: neither source speaks without its file.
+    /// #336: deduplication collapses only exact `(label, command)` pairs (first
+    /// source winning), preserves relabelled convention tasks, keeps distinct
+    /// commands under a reused label in declaration order, and labels
+    /// label-less entries by their full command line.
     #[test]
-    fn no_go_or_cmake_tasks_without_their_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("main.go"), "package main\n").unwrap();
-        std::fs::write(tmp.path().join("main.c"), "int main(void){return 0;}\n").unwrap();
-        assert!(discover_tasks(tmp.path()).is_empty());
-    }
-
-    /// Everything that looks a task up does so by label, so de-duplication
-    /// must key on labels too: a tasks.json entry that reuses a convention
-    /// source's command line under its own name must not make the
-    /// convention label unfindable (#336).
-    #[test]
-    fn a_relabelled_command_keeps_the_convention_label_findable() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn task_deduplication_and_label_less_entries() {
+        let relabel = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("Cargo.toml"),
+            relabel.path().join("Cargo.toml"),
             "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(relabel.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
+        std::fs::create_dir_all(relabel.path().join(".vscode")).unwrap();
         std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{ "tasks": [ { "label": "Build Project", "type": "shell", "command": "cargo build" } ] }"#,
+            relabel.path().join(".vscode/tasks.json"),
+            r#"{ "tasks": [
+              { "label": "Build Project", "type": "shell", "command": "cargo build" },
+              { "label": "make build", "type": "shell", "command": "make build" },
+              { "label": "Build", "type": "shell", "command": "make build" },
+              { "label": "Dup", "type": "shell", "command": "make a" },
+              { "label": "Dup", "type": "shell", "command": "make b" }
+            ] }"#,
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let labels: Vec<&str> = tasks.iter().map(|t| t.label.as_str()).collect();
-        assert!(labels.contains(&"Build Project"), "{labels:?}");
-        assert!(
-            labels.contains(&"cargo build"),
-            "the Cargo label must survive a tasks.json entry with the same command: {labels:?}"
-        );
-    }
+        let tasks = discover_tasks(relabel.path());
+        let rows: Vec<(&str, &str, &str)> = tasks
+            .iter()
+            .map(|t| (t.label.as_str(), t.command.as_str(), t.source.as_str()))
+            .collect();
+        assert!(rows.iter().any(|r| r.0 == "Build Project"));
+        assert!(rows.iter().any(|r| r.0 == "cargo build"), "{rows:?}");
+        let make_repeats: Vec<_> = rows
+            .iter()
+            .filter(|r| (r.0, r.1) == ("make build", "make build"))
+            .collect();
+        assert_eq!(make_repeats.len(), 1, "exact repeat collapses: {rows:?}");
+        assert_eq!(make_repeats[0].2, "tasks.json", "first source wins");
+        assert!(rows.iter().any(|r| (r.0, r.1) == ("Build", "make build")));
 
-    /// A label-less tasks.json entry is labelled by its whole command line
-    /// (VS Code's rule), so several entries sharing a program stay distinct
-    /// tasks instead of collapsing to one bare "npm".
-    #[test]
-    fn label_less_entries_sharing_a_program_stay_distinct() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+        let dups: Vec<&str> = tasks
+            .iter()
+            .filter(|t| t.label == "Dup")
+            .map(|t| t.command.as_str())
+            .collect();
+        assert_eq!(
+            dups,
+            ["make a", "make b"],
+            "reused label keeps both commands"
+        );
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|t| t.label == "Dup")
+                .map(|t| t.command.as_str()),
+            Some("make a")
+        );
+
+        let labelless = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(labelless.path().join(".vscode")).unwrap();
         std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
+            labelless.path().join(".vscode/tasks.json"),
             r#"{ "tasks": [
               { "type": "shell", "command": "npm", "args": ["run", "build"] },
               { "type": "shell", "command": "npm", "args": ["run", "test"] },
@@ -2128,223 +2262,92 @@ mod tests {
             ] }"#,
         )
         .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let pairs: Vec<(&str, &str)> = tasks
-            .iter()
-            .map(|t| (t.label.as_str(), t.command.as_str()))
+        let pairs: Vec<(String, String)> = discover_tasks(labelless.path())
+            .into_iter()
+            .map(|t| (t.label, t.command))
             .collect();
         for cmd in ["npm run build", "npm run test", "npm run lint"] {
             assert!(
-                pairs.contains(&(cmd, cmd)),
-                "{cmd} must survive as its own task, labelled by its line: {pairs:?}"
+                pairs.contains(&(cmd.to_string(), cmd.to_string())),
+                "{cmd} missing from {pairs:?}"
             );
         }
     }
 
-    /// Only a true repeat collapses: the same label running the same line.
-    /// One that relabels a convention command lists under both names, by
-    /// design.
+    /// #1296: `pyproject.toml` picks uv, Poetry, or PDM from lockfiles/tables
+    /// when installed (even beside `.venv`), quotes shell syntax in script
+    /// keys, and excludes `[tool.pdm.scripts]` when PDM is not running.
     #[test]
-    fn only_a_repeated_label_and_command_pair_collapses() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
+    fn pyproject_runner_selection_for_uv_poetry_pdm_and_quoting() {
+        let uv = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{ "tasks": [
-              { "label": "make build", "type": "shell", "command": "make build" },
-              { "label": "Build", "type": "shell", "command": "make build" }
-            ] }"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let rows: Vec<(&str, &str, &str)> = tasks
-            .iter()
-            .map(|t| (t.label.as_str(), t.command.as_str(), t.source.as_str()))
-            .collect();
-        let repeats: Vec<_> = rows
-            .iter()
-            .filter(|r| (r.0, r.1) == ("make build", "make build"))
-            .collect();
-        assert_eq!(repeats.len(), 1, "the exact repeat folds to one: {rows:?}");
-        assert_eq!(
-            repeats[0].2, "tasks.json",
-            "and the first source wins over the Makefile's"
-        );
-        assert!(
-            rows.iter().any(|r| (r.0, r.1) == ("Build", "make build")),
-            "a relabelled command keeps its own entry: {rows:?}"
-        );
-    }
-
-    /// A label reused for a DIFFERENT command is not a repeat: both tasks
-    /// survive, and the label-keyed lookup (the `preLaunchTask` rule) takes
-    /// the first declared.
-    #[test]
-    fn a_label_reused_for_a_different_command_keeps_both_and_the_lookup_takes_the_first() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-        std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{ "tasks": [
-              { "label": "Build", "type": "shell", "command": "make a" },
-              { "label": "Build", "type": "shell", "command": "make b" }
-            ] }"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let builds: Vec<&str> = tasks
-            .iter()
-            .filter(|t| t.label == "Build")
-            .map(|t| t.command.as_str())
-            .collect();
-        assert_eq!(
-            builds,
-            ["make a", "make b"],
-            "both survive, declaration order kept"
-        );
-        assert_eq!(
-            tasks
-                .iter()
-                .find(|t| t.label == "Build")
-                .map(|t| t.command.as_str()),
-            Some("make a"),
-            "a lookup by label resolves to the first declared"
-        );
-    }
-
-    #[test]
-    fn pyproject_scripts_run_through_uv() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("pyproject.toml"),
-            "[project]\nname = \"x\"\nversion = \"0\"\ndependencies = [\"pytest\"]\n\n[project.scripts]\nserve = \"x.main:run\"\n",
-        )
-        .unwrap();
-        let cmds = py_commands(tmp.path(), true);
-        assert_eq!(cmds, ["uv run serve", "uv run pytest"]);
-        // A uv.lock means uv, while uv is installed (#1296).
-        std::fs::write(tmp.path().join("uv.lock"), "").unwrap();
-        assert_eq!(
-            py_commands_with(tmp.path(), &["uv"]),
-            ["uv run serve", "uv run pytest"]
-        );
-        assert_eq!(
-            py_commands(tmp.path(), false),
-            ["serve", "python3 -m pytest"]
-        );
-    }
-
-    /// The commands with every runner on PATH, or none.
-    fn py_commands(root: &Path, on_path: bool) -> Vec<String> {
-        let tools: &[&str] = if on_path {
-            &["uv", "poetry", "pdm"]
-        } else {
-            &[]
-        };
-        py_commands_with(root, tools)
-    }
-
-    /// The commands with only `tools` on PATH.
-    fn py_commands_with(root: &Path, tools: &[&str]) -> Vec<String> {
-        pyproject_tasks_on(root, &|tool: &str| tools.contains(&tool))
-            .into_iter()
-            .map(|t| {
-                assert_eq!(t.label, t.command);
-                t.command
-            })
-            .collect()
-    }
-
-    /// A script key with shell syntax in it runs as one quoted word, never
-    /// as a second command.
-    #[test]
-    fn a_script_name_with_shell_syntax_is_quoted() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("pyproject.toml"),
-            "[project]\nname = \"x\"\n\n[project.scripts]\n\"a; touch pwned\" = \"x:a\"\nserve = \"x:run\"\n",
+            uv.path().join("pyproject.toml"),
+            "[project]\nname = \"x\"\nversion = \"0\"\ndependencies = [\"pytest\"]\n\n[project.scripts]\n\"a; touch pwned\" = \"x:a\"\nserve = \"x.main:run\"\n",
         )
         .unwrap();
         assert_eq!(
-            py_commands(tmp.path(), true),
-            ["uv run 'a; touch pwned'", "uv run serve"]
+            py_commands(uv.path(), true),
+            ["uv run 'a; touch pwned'", "uv run serve", "uv run pytest"]
         );
-    }
-
-    const POETRY_PYPROJECT: &str = "[tool.poetry]\nname = \"calc\"\nversion = \"0.1.0\"\n\n[tool.poetry.group.dev.dependencies]\npytest = \"^8\"\n\n[tool.poetry.scripts]\ncalc = \"calc:main\"\n";
-
-    /// A Poetry project runs its tasks through Poetry, and its
-    /// `[tool.poetry.scripts]` are listed (#1296).
-    #[test]
-    fn a_poetry_project_runs_tasks_through_poetry() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
+        std::fs::write(uv.path().join("uv.lock"), "").unwrap();
         assert_eq!(
-            py_commands(tmp.path(), true),
+            py_commands_with(uv.path(), &["uv"]),
+            ["uv run 'a; touch pwned'", "uv run serve", "uv run pytest"]
+        );
+
+        let poetry = tempfile::tempdir().unwrap();
+        std::fs::write(poetry.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
+        assert_eq!(
+            py_commands(poetry.path(), true),
             ["poetry run calc", "poetry run pytest"]
         );
-        // A poetry.lock says the same for a PEP 621 `[project]` table.
-        let pep621 = tempfile::tempdir().unwrap();
+        venv_python(poetry.path());
+        assert_eq!(
+            py_commands_with(poetry.path(), &["poetry"]),
+            ["poetry run calc", "poetry run pytest"],
+            "installed tool wins over venv"
+        );
+
+        let poetry_lock = tempfile::tempdir().unwrap();
         std::fs::write(
-            pep621.path().join("pyproject.toml"),
+            poetry_lock.path().join("pyproject.toml"),
             "[project]\nname = \"x\"\n\n[project.scripts]\nserve = \"x:run\"\n\n[dependency-groups]\ndev = [\"pytest\"]\n",
         )
         .unwrap();
-        std::fs::write(pep621.path().join("poetry.lock"), "").unwrap();
+        std::fs::write(poetry_lock.path().join("poetry.lock"), "").unwrap();
         assert_eq!(
-            py_commands(pep621.path(), true),
+            py_commands(poetry_lock.path(), true),
             ["poetry run serve", "poetry run pytest"]
         );
-    }
 
-    #[test]
-    fn a_pdm_project_runs_tasks_through_pdm() {
-        let tmp = tempfile::tempdir().unwrap();
+        let pdm = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("pyproject.toml"),
-            "[project]\nname = \"x\"\n\n[tool.pdm.scripts]\nlint = \"ruff check .\"\n\n[tool.pdm.dev-dependencies]\ntest = [\"pytest\"]\n",
-        )
-        .unwrap();
-        std::fs::write(tmp.path().join("pdm.lock"), "").unwrap();
-        assert_eq!(
-            py_commands(tmp.path(), true),
-            ["pdm run lint", "pdm run pytest"]
-        );
-    }
-
-    /// #1296 negative: `[tool.pdm.scripts]` are PDM task definitions, not
-    /// installed binaries, so without PDM they are left out rather than
-    /// offered as `.venv/bin/lint` or `uv run lint`, which fail.
-    #[test]
-    fn pdm_scripts_need_pdm_to_run() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("pyproject.toml"),
+            pdm.path().join("pyproject.toml"),
             "[project]\nname = \"x\"\n\n[project.scripts]\nserve = \"x:main\"\n\n[tool.pdm.scripts]\nlint = \"ruff check .\"\n\n[tool.pdm.dev-dependencies]\ntest = [\"pytest\"]\n",
         )
         .unwrap();
-        std::fs::write(tmp.path().join("pdm.lock"), "").unwrap();
+        std::fs::write(pdm.path().join("pdm.lock"), "").unwrap();
         assert_eq!(
-            py_commands_with(tmp.path(), &["pdm"]),
+            py_commands_with(pdm.path(), &["pdm"]),
             ["pdm run serve", "pdm run lint", "pdm run pytest"]
         );
         assert_eq!(
-            py_commands_with(tmp.path(), &["uv"]),
-            ["uv run serve", "uv run pytest"]
+            py_commands_with(pdm.path(), &["uv"]),
+            ["uv run serve", "uv run pytest"],
+            "pdm scripts require pdm"
         );
-        venv_python(tmp.path());
+        venv_python(pdm.path());
         assert_eq!(
-            py_commands_with(tmp.path(), &[]),
+            py_commands_with(pdm.path(), &[]),
             [".venv/bin/serve", ".venv/bin/python -m pytest"]
         );
     }
 
-    /// #1296: a Poetry, PDM or uv project whose tool is not installed runs
-    /// through the venv it was set up with, rather than offering only tasks
-    /// that fail with exit 127.
+    /// #1296: when a project's declared runner is absent, tasks fall back to
+    /// `.venv`, plain `.venv` projects use `.venv`, and projects with no tool
+    /// or venv never emit `uv` (nor `pytest` unless mentioned).
     #[test]
-    fn a_project_whose_tool_is_not_installed_runs_through_its_venv() {
+    fn pyproject_venv_fallback_and_no_runner_cases() {
         let poetry = tempfile::tempdir().unwrap();
         std::fs::write(poetry.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
         venv_python(poetry.path());
@@ -2352,6 +2355,7 @@ mod tests {
             py_commands_with(poetry.path(), &["uv"]),
             [".venv/bin/calc", ".venv/bin/python -m pytest"]
         );
+
         let pdm = tempfile::tempdir().unwrap();
         std::fs::write(
             pdm.path().join("pyproject.toml"),
@@ -2364,6 +2368,7 @@ mod tests {
             py_commands_with(pdm.path(), &["poetry"]),
             [".venv/bin/python -m pytest"]
         );
+
         let uv = tempfile::tempdir().unwrap();
         std::fs::write(
             uv.path().join("pyproject.toml"),
@@ -2376,187 +2381,51 @@ mod tests {
             py_commands(uv.path(), false),
             [".venv/bin/python -m pytest"]
         );
-    }
 
-    /// #1296 negative: with the project's own tool installed, it still runs
-    /// the tasks, venv or not.
-    #[test]
-    fn a_project_whose_tool_is_installed_still_uses_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
-        venv_python(tmp.path());
-        assert_eq!(
-            py_commands_with(tmp.path(), &["poetry"]),
-            ["poetry run calc", "poetry run pytest"]
-        );
-    }
-
-    /// With no lockfile, a project venv runs pytest and the scripts it
-    /// installed, the way the Testing view already runs pytest.
-    #[test]
-    fn a_plain_venv_project_runs_tasks_through_its_venv() {
-        let tmp = tempfile::tempdir().unwrap();
+        let plain_venv = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("pyproject.toml"),
+            plain_venv.path().join("pyproject.toml"),
             POETRY_PYPROJECT
                 .replace("[tool.poetry]", "[tool.other]")
                 .replace("tool.poetry.", "project."),
         )
         .unwrap();
-        venv_python(tmp.path());
+        venv_python(plain_venv.path());
         assert_eq!(
-            py_commands(tmp.path(), true),
+            py_commands(plain_venv.path(), true),
             [".venv/bin/calc", ".venv/bin/python -m pytest"]
         );
-    }
 
-    /// Negative: with no lockfile, no venv and no uv on PATH, nothing says
-    /// `uv`, which would only fail with "uv: command not found".
-    #[test]
-    fn without_a_runner_or_uv_python_tasks_do_not_use_uv() {
-        let tmp = tempfile::tempdir().unwrap();
+        let bare = tempfile::tempdir().unwrap();
         std::fs::write(
-            tmp.path().join("pyproject.toml"),
+            bare.path().join("pyproject.toml"),
             "[project]\nname = \"x\"\ndependencies = [\"pytest\"]\n\n[project.scripts]\nserve = \"x:run\"\n",
         )
         .unwrap();
         assert_eq!(
-            py_commands(tmp.path(), false),
+            py_commands(bare.path(), false),
             ["serve", "python3 -m pytest"]
         );
-        // And a project that never mentions pytest gets no pytest task.
         std::fs::write(
-            tmp.path().join("pyproject.toml"),
+            bare.path().join("pyproject.toml"),
             "[project]\nname = \"x\"\n",
         )
         .unwrap();
-        assert!(py_commands(tmp.path(), true).is_empty());
+        assert!(py_commands(bare.path(), true).is_empty());
     }
 
+    /// #1515: JS monorepo workspaces follow npm array, yarn `{ "packages" }`,
+    /// and `pnpm-workspace.yaml` (outranking stale `workspaces`), running each
+    /// package script from its own folder with the root lockfile's runner.
     #[test]
-    fn an_explicit_vscode_default_build_wins_over_an_earlier_build_task() {
-        // Two build-group tasks; only the second carries `isDefault: true`.
-        // VS Code runs the default on Cmd+Shift+B, not the first-listed.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-        std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{"tasks":[
-  {"label":"build A","type":"shell","command":"make a","group":"build"},
-  {"label":"build B","type":"shell","command":"make b","group":{"kind":"build","isDefault":true}}
-]}"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        assert_eq!(
-            default_build_task(&tasks).unwrap().label,
-            "build B",
-            "the explicit default build outranks the first build-group task"
-        );
-    }
-
-    /// A workspace with `package.json` scripts and the given tasks.json.
-    fn npm_workspace(tasks_json: &str) -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{ "name": "demo", "scripts": { "build": "echo FULL-PROD-BUILD", "compile": "echo quick-compile" } }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-        std::fs::write(tmp.path().join(".vscode/tasks.json"), tasks_json).unwrap();
-        tmp
-    }
-
-    fn ctx_at(root: &Path) -> crate::dap::configs::SubstCtx {
-        crate::dap::configs::SubstCtx {
-            workspace_folder: root.to_path_buf(),
-            file: None,
-            inputs: Default::default(),
-            folders: Vec::new(),
-        }
-    }
-
-    /// VS Code's Configure Default Build Task writes `"type": "npm"` with no
-    /// `command`; that entry is the default build, not package.json's
-    /// `build` script (#1185).
-    #[test]
-    fn an_npm_provider_task_is_the_default_build() {
-        let tmp = npm_workspace(
-            r#"{ "version": "2.0.0", "tasks": [
-                { "type": "npm", "script": "compile", "group": { "kind": "build", "isDefault": true },
-                  "problemMatcher": [], "label": "npm: compile" } ] }"#,
-        );
-        let tasks = discover_tasks(tmp.path());
-        let build = default_build_task(&tasks).unwrap();
-        assert_eq!(build.label, "npm: compile");
-        assert_eq!(
-            build.command_line(&ctx_at(tmp.path())).unwrap(),
-            "npm run compile"
-        );
-    }
-
-    /// An npm task runs with the lockfile's runner, from its `path` package,
-    /// and is labelled the way VS Code labels it when it has no label.
-    #[test]
-    fn an_npm_provider_task_uses_the_lockfile_runner_and_its_path() {
-        let tmp = npm_workspace(
-            r#"{ "tasks": [ { "type": "npm", "script": "compile", "path": "packages/app/" } ] }"#,
-        );
-        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let t = tasks.iter().find(|t| t.source == "tasks.json").unwrap();
-        assert_eq!(t.label, "npm: compile - packages/app");
-        let line = t.command_line(&ctx_at(tmp.path())).unwrap();
-        assert!(
-            line.starts_with("(cd ") && line.contains("/packages/app"),
-            "{line}"
-        );
-        assert!(line.ends_with(" && pnpm run compile)"), "{line}");
-    }
-
-    /// The #1515 repro: an npm workspaces repo whose scripts live in its
-    /// packages, plus whatever `extra` files a test adds.
-    fn js_monorepo(root_manifest: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
-        let tmp = tempfile::tempdir().unwrap();
-        let write = |rel: &str, text: &str| {
-            let p = tmp.path().join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, text).unwrap();
-        };
-        write("package.json", root_manifest);
-        write(
-            "packages/web/package.json",
-            r#"{ "name": "web", "scripts": { "dev": "echo web-dev", "build": "echo web-build" } }"#,
-        );
-        write(
-            "packages/api/package.json",
-            r#"{ "name": "api", "scripts": { "start": "echo api-start", "test": "echo api-test" } }"#,
-        );
-        for (rel, text) in extra {
-            write(rel, text);
-        }
-        tmp
-    }
-
-    /// The tasks' labels, sorted: script order follows the JSON map's.
-    fn labels(tasks: &[Task]) -> Vec<&str> {
-        let mut out: Vec<&str> = tasks.iter().map(|t| t.label.as_str()).collect();
-        out.sort_unstable();
-        out
-    }
-
-    /// #1515: every package's scripts are listed, labelled as VS Code
-    /// labels them, and each runs from its own package folder.
-    #[test]
-    fn a_workspaces_monorepo_lists_every_packages_scripts() {
-        let tmp = js_monorepo(
+    fn js_monorepo_discovers_npm_yarn_and_pnpm_workspace_scripts() {
+        let npm = js_monorepo(
             r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"], "scripts": { "lint": "echo lint-all" } }"#,
             &[],
         );
-        let tasks = discover_tasks(tmp.path());
+        let npm_tasks = discover_tasks(npm.path());
         assert_eq!(
-            labels(&tasks),
+            labels(&npm_tasks),
             [
                 "npm run lint",
                 "npm: build - packages/web",
@@ -2565,37 +2434,32 @@ mod tests {
                 "npm: test - packages/api",
             ]
         );
-        let build = tasks
+        let build = npm_tasks
             .iter()
             .find(|t| t.label == "npm: build - packages/web")
             .unwrap();
         assert_eq!(build.source, "packages/web/package.json");
-        let line = build.command_line(&ctx_at(tmp.path())).unwrap();
+        let line = build.command_line(&ctx_at(npm.path())).unwrap();
         assert!(
-            line.starts_with("(cd ") && line.contains("/packages/web"),
+            line.starts_with("(cd ")
+                && line.contains("/packages/web")
+                && line.ends_with(" && npm run build)"),
             "{line}"
         );
-        assert!(line.ends_with(" && npm run build)"), "{line}");
-    }
 
-    /// #1515: yarn's `{ "packages": [...] }` form and pnpm's
-    /// `pnpm-workspace.yaml` declare packages too, and the root lockfile
-    /// picks the runner.
-    #[test]
-    fn yarn_and_pnpm_workspace_declarations_are_followed() {
         let yarn = js_monorepo(
             r#"{ "private": true, "workspaces": { "packages": ["packages/web"] } }"#,
             &[("yarn.lock", "")],
         );
-        let tasks = discover_tasks(yarn.path());
+        let yarn_tasks = discover_tasks(yarn.path());
         assert_eq!(
-            labels(&tasks),
+            labels(&yarn_tasks),
             ["npm: build - packages/web", "npm: dev - packages/web"]
         );
-        assert!(tasks.iter().any(|t| t.command == "yarn dev"));
+        assert!(yarn_tasks.iter().any(|t| t.command == "yarn dev"));
 
         let pnpm = js_monorepo(
-            r#"{ "private": true }"#,
+            r#"{ "private": true, "workspaces": ["packages/web"] }"#,
             &[
                 (
                     "pnpm-workspace.yaml",
@@ -2604,12 +2468,12 @@ mod tests {
                 ("pnpm-lock.yaml", ""),
             ],
         );
-        let tasks = discover_tasks(pnpm.path());
+        let pnpm_tasks = discover_tasks(pnpm.path());
         assert_eq!(
-            labels(&tasks),
+            labels(&pnpm_tasks),
             ["npm: start - packages/api", "npm: test - packages/api"]
         );
-        let start = tasks
+        let start = pnpm_tasks
             .iter()
             .find(|t| t.label.starts_with("npm: start"))
             .unwrap();
@@ -2621,68 +2485,43 @@ mod tests {
         );
     }
 
-    /// #1515: pnpm reads only `pnpm-workspace.yaml`, so a stale root
-    /// `workspaces` field left from a yarn/npm migration is ignored when
-    /// the YAML exists.
+    /// #1515: workspace scripts quote shell syntax, ignore undeclared folders,
+    /// `node_modules`, and `!` globs, keep the root's `build` as the sole build
+    /// default, and deduplicate against `.vscode/tasks.json`.
     #[test]
-    fn pnpm_workspace_yaml_wins_over_a_stale_workspaces_field() {
-        let tmp = js_monorepo(
-            r#"{ "private": true, "workspaces": ["packages/web"] }"#,
-            &[
-                ("pnpm-workspace.yaml", "packages:\n  - packages/api\n"),
-                ("pnpm-lock.yaml", ""),
-            ],
-        );
-        assert_eq!(
-            labels(&discover_tasks(tmp.path())),
-            ["npm: start - packages/api", "npm: test - packages/api"]
-        );
-    }
-
-    /// #1515: a package script name holding shell syntax reaches the
-    /// runner as one word, never as shell commands.
-    #[test]
-    fn a_package_script_name_is_quoted_on_the_command_line() {
-        let tmp = js_monorepo(
+    fn js_monorepo_quoting_filtering_default_build_and_dedup() {
+        let quoted = js_monorepo(
             r#"{ "workspaces": ["packages/*"] }"#,
             &[(
                 "packages/web/package.json",
                 r#"{ "scripts": { "check;false": "echo x", "build$(id)": "echo y" } }"#,
             )],
         );
-        let tasks = discover_tasks(tmp.path());
-        let ctx = ctx_at(tmp.path());
-        let line = |label: &str| {
-            tasks
+        let q_tasks = discover_tasks(quoted.path());
+        let ctx = ctx_at(quoted.path());
+        for (label, suffix) in [
+            (
+                "npm: check;false - packages/web",
+                " && npm run 'check;false')",
+            ),
+            (
+                "npm: build$(id) - packages/web",
+                " && npm run 'build$(id)')",
+            ),
+        ] {
+            let line = q_tasks
                 .iter()
                 .find(|t| t.label == label)
                 .unwrap()
                 .command_line(&ctx)
-                .unwrap()
-        };
-        assert!(
-            line("npm: check;false - packages/web").ends_with(" && npm run 'check;false')"),
-            "{}",
-            line("npm: check;false - packages/web")
-        );
-        assert!(
-            line("npm: build$(id) - packages/web").ends_with(" && npm run 'build$(id)')"),
-            "{}",
-            line("npm: build$(id) - packages/web")
-        );
-    }
+                .unwrap();
+            assert!(line.ends_with(suffix), "{label}: {line}");
+        }
 
-    /// #1515 negatives: without a workspaces declaration a nested
-    /// package.json is not a task source; `node_modules`, folders with no
-    /// package.json and `!` globs are skipped; and a package's `build` never
-    /// becomes the build default, which stays the root's.
-    #[test]
-    fn only_declared_workspace_packages_add_tasks() {
         let plain = js_monorepo(r#"{ "scripts": { "build": "echo root" } }"#, &[]);
-        let tasks = discover_tasks(plain.path());
-        assert_eq!(labels(&tasks), ["npm run build"]);
+        assert_eq!(labels(&discover_tasks(plain.path())), ["npm run build"]);
 
-        let tmp = js_monorepo(
+        let filtered = js_monorepo(
             r#"{ "workspaces": ["packages/**", "!packages/api"], "scripts": { "build": "echo root" } }"#,
             &[
                 (
@@ -2690,9 +2529,13 @@ mod tests {
                     r#"{ "scripts": { "postinstall": "echo no" } }"#,
                 ),
                 ("packages/empty/README.md", "no package here\n"),
+                (
+                    ".vscode/tasks.json",
+                    r#"{ "tasks": [ { "type": "npm", "script": "build", "path": "packages/web" } ] }"#,
+                ),
             ],
         );
-        let tasks = discover_tasks(tmp.path());
+        let tasks = discover_tasks(filtered.path());
         assert_eq!(
             labels(&tasks),
             [
@@ -2701,143 +2544,83 @@ mod tests {
                 "npm: dev - packages/web"
             ]
         );
-        assert_eq!(
-            default_build_task(&tasks).unwrap().label,
-            "npm run build",
-            "the root's build stays the default"
-        );
-        assert!(tasks.iter().filter(|t| t.is_build).count() == 1);
-    }
-
-    /// #1515: a tasks.json entry for a package script and the detected one
-    /// are the same task, listed once (tasks.json's, which comes first).
-    #[test]
-    fn a_tasks_json_package_script_is_not_listed_twice() {
-        let tmp = js_monorepo(
-            r#"{ "workspaces": ["packages/*"] }"#,
-            &[(
-                ".vscode/tasks.json",
-                r#"{ "tasks": [ { "type": "npm", "script": "build", "path": "packages/web" } ] }"#,
-            )],
-        );
-        let tasks = discover_tasks(tmp.path());
-        let builds: Vec<&Task> = tasks
+        assert_eq!(default_build_task(&tasks).unwrap().label, "npm run build");
+        assert_eq!(tasks.iter().filter(|t| t.is_build).count(), 1);
+        let web_builds: Vec<&Task> = tasks
             .iter()
             .filter(|t| t.label == "npm: build - packages/web")
             .collect();
-        assert_eq!(builds.len(), 1, "{:?}", labels(&tasks));
-        assert_eq!(builds[0].source, "tasks.json");
+        assert_eq!(web_builds.len(), 1);
+        assert_eq!(web_builds[0].source, "tasks.json");
     }
 
-    /// A provider croft can't run, or a `dependsOn`-only compound task, is
-    /// listed and refused with the reason; as the default build it is the
-    /// one Run Build Task names, never a stand-in that runs something else.
+    /// #1412: `find_task` resolves `npm: <script>` across runners, prefers an
+    /// explicit declared label over the alias, suggests a near label on miss,
+    /// and non-tsconfig / space-containing files emit no `tsc:` tasks.
     #[test]
-    fn an_unsupported_provider_or_compound_task_is_listed_and_refused() {
-        let tmp = npm_workspace(
-            r#"{ "tasks": [
-                { "type": "typescript", "tsconfig": "tsconfig.json", "group": { "kind": "build", "isDefault": true } },
-                { "label": "Build all", "dependsOn": ["lint", "compile"] } ] }"#,
-        );
-        let tasks = discover_tasks(tmp.path());
-        let build = default_build_task(&tasks).unwrap();
-        assert_eq!(build.label, "typescript task");
-        let err = build.command_line(&ctx_at(tmp.path())).unwrap_err();
-        assert!(err.contains("type \"typescript\""), "{err}");
-        let all = tasks.iter().find(|t| t.label == "Build all").unwrap();
-        assert!(
-            all.command_line(&ctx_at(tmp.path()))
-                .unwrap_err()
-                .contains("dependsOn")
-        );
-    }
-
-    /// Negative: an entry that is neither a command nor a task croft can
-    /// name stays out, and a plain `command` entry runs exactly as before.
-    #[test]
-    fn a_command_entry_is_unchanged_and_a_bare_entry_is_still_skipped() {
-        let tmp = npm_workspace(
-            r#"{ "tasks": [ { "label": "nothing" }, { "label": "shell-only", "type": "shell" },
-                { "label": "lint", "type": "shell", "command": "eslint", "args": ["src"] } ] }"#,
-        );
-        let tasks = discover_tasks(tmp.path());
-        assert!(
-            !tasks
-                .iter()
-                .any(|t| t.label == "nothing" || t.label == "shell-only")
-        );
-        let lint = tasks.iter().find(|t| t.label == "lint").unwrap();
-        assert_eq!(
-            lint.command_line(&ctx_at(tmp.path())).unwrap(),
-            "eslint src"
-        );
-        assert_eq!(default_build_task(&tasks).unwrap().label, "npm run build");
-    }
-
-    #[test]
-    fn vscode_tasks_json_with_comments_is_honoured_and_wins_the_build_slot() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A Makefile build target would normally claim the build slot…
-        std::fs::write(tmp.path().join("Makefile"), "build:\n\ttrue\n").unwrap();
-        std::fs::create_dir_all(tmp.path().join(".vscode")).unwrap();
-        std::fs::write(
-            tmp.path().join(".vscode/tasks.json"),
-            r#"{
-  // VS Code allows comments here
-  "version": "2.0.0",
-  "tasks": [
-    {
-      "label": "full build",
-      "type": "shell",
-      "command": "nix",
-      "args": ["build"],
-      "group": { "kind": "build", "isDefault": true }, /* default */
-    },
-  ],
-}"#,
-        )
-        .unwrap();
-        let tasks = discover_tasks(tmp.path());
-        let t = tasks.iter().find(|t| t.label == "full build").unwrap();
-        assert_eq!(t.command, "nix build", "command joins args");
-        assert!(t.is_build);
-        // …but tasks.json comes first, so its default-build wins.
-        assert_eq!(
-            default_build_task(&tasks).unwrap().label,
-            "full build",
-            "the explicit VS Code default build outranks the Makefile target"
-        );
-    }
-
-    #[test]
-    fn empty_workspace_has_no_tasks() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(discover_tasks(tmp.path()).is_empty());
-    }
-
-    /// #1412: launch.json names auto-detected tasks the way VS Code labels
-    /// them. `npm: <script>` finds the package.json script whatever runner
-    /// runs it, and each root `tsconfig*.json` is a `tsc: build - <file>`
-    /// task running `tsc -p <file>` (the project's own tsc when installed).
-    #[test]
-    fn vs_code_task_labels_find_package_scripts_and_tsc_builds() {
-        use std::os::unix::fs::PermissionsExt;
+    fn find_task_matches_exact_npm_aliases_and_suggestions() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path();
+        std::fs::write(p.join("Makefile"), "build:\n\tcc main.c\n").unwrap();
+        std::fs::write(p.join("jsconfig.json"), "{}").unwrap();
+        std::fs::write(p.join("tsconfig base.json"), "{}").unwrap();
+        let initial = discover_tasks(p);
+        assert!(!initial.iter().any(|t| t.label.starts_with("tsc:")));
+        assert_eq!(
+            find_task(discover_tasks(p), "npm: build").map(|t| t.label),
+            Err(Some(String::from("make build"))),
+            "near match is suggested, not run"
+        );
+        assert_eq!(
+            find_task(discover_tasks(p), "npm: deploy").map(|t| t.label),
+            Err(None)
+        );
+
         std::fs::write(
             p.join("package.json"),
             r#"{"name":"x","scripts":{"build":"tsc","test":"jest"}}"#,
         )
         .unwrap();
         std::fs::write(p.join("pnpm-lock.yaml"), "").unwrap();
-        std::fs::write(p.join("tsconfig.json"), "{}").unwrap();
-        std::fs::write(p.join("tsconfig.app.json"), "{}").unwrap();
-        let task = find_task(discover_tasks(p), "npm: build").unwrap();
-        assert_eq!(task.command, "pnpm run build");
+        assert_eq!(
+            find_task(discover_tasks(p), "npm: build").unwrap().command,
+            "pnpm run build"
+        );
         assert_eq!(
             find_task(discover_tasks(p), "npm: test").unwrap().command,
             "pnpm run test"
         );
+
+        std::fs::create_dir(p.join(".vscode")).unwrap();
+        std::fs::write(
+            p.join(".vscode/tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"npm: build","type":"shell","command":"echo mine"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_task(discover_tasks(p), "npm: build").unwrap().source,
+            "tasks.json",
+            "declared label beats alias"
+        );
+    }
+
+    /// #1412: `tsconfig*.json` tasks attach `$tsc`, prefer local
+    /// `node_modules/.bin/tsc`, leave `package.json` build as default, quote
+    /// shell syntax in filenames, and switch to `-b` when `references` exist.
+    #[test]
+    fn tsconfig_tasks_detect_local_tsc_quote_names_and_build_references() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("package.json"),
+            r#"{"name":"x","scripts":{"build":"tsc"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(p.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(p.join("tsconfig.app.json"), "{}").unwrap();
+
         let tsc = find_task(discover_tasks(p), "tsc: build - tsconfig.json").unwrap();
         assert_eq!(tsc.command, "tsc -p tsconfig.json");
         assert!(tsc.is_build);
@@ -2851,6 +2634,13 @@ mod tests {
                 .command,
             "tsc -p tsconfig.app.json"
         );
+        let initial = discover_tasks(p);
+        assert_eq!(
+            default_build_task(&initial).map(|t| t.command.as_str()),
+            Some("pnpm run build"),
+            "package.json build script remains default build"
+        );
+
         std::fs::create_dir_all(p.join("node_modules/.bin")).unwrap();
         std::fs::write(p.join("node_modules/.bin/tsc"), "").unwrap();
         std::fs::set_permissions(
@@ -2862,94 +2652,37 @@ mod tests {
             find_task(discover_tasks(p), "tsc: build - tsconfig.json")
                 .unwrap()
                 .command,
-            "node_modules/.bin/tsc -p tsconfig.json",
-            "the project's own compiler"
+            "node_modules/.bin/tsc -p tsconfig.json"
         );
-        let tasks = discover_tasks(p);
-        assert_eq!(
-            default_build_task(&tasks).map(|t| t.command.as_str()),
-            Some("pnpm run build"),
-            "the build script stays the default build"
-        );
-    }
 
-    /// #1412: a tsconfig filename with shell syntax goes to the shell as
-    /// one quoted word, and a config with project references (comments and
-    /// all) builds in `-b` mode so its dependencies build too.
-    #[test]
-    fn tsc_tasks_quote_filenames_and_build_references() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path();
+        let refs = tempfile::tempdir().unwrap();
+        let r = refs.path();
         let evil = "tsconfig$(touch${IFS}PWNED).json";
-        std::fs::write(p.join(evil), "{}").unwrap();
+        std::fs::write(r.join(evil), "{}").unwrap();
         std::fs::write(
-            p.join("tsconfig.json"),
+            r.join("tsconfig.json"),
             "{\n  // solution\n  \"files\": [],\n  \"references\": [{ \"path\": \"./a\" }],\n}\n",
         )
         .unwrap();
-        std::fs::write(p.join("tsconfig.empty.json"), r#"{"references": []}"#).unwrap();
-        let tasks = discover_tasks(p);
+        std::fs::write(r.join("tsconfig.empty.json"), r#"{"references": []}"#).unwrap();
+        let tasks = discover_tasks(r);
         let cmd = |label: &str| {
             tasks
                 .iter()
                 .find(|t| t.label == label)
-                .map(|t| t.command.clone())
+                .map(|t| t.command.as_str())
         };
         assert_eq!(
-            cmd(&format!("tsc: build - {evil}")).as_deref(),
+            cmd(&format!("tsc: build - {evil}")),
             Some("tsc -p 'tsconfig$(touch${IFS}PWNED).json'")
         );
         assert_eq!(
-            cmd("tsc: build - tsconfig.json").as_deref(),
+            cmd("tsc: build - tsconfig.json"),
             Some("tsc -b tsconfig.json")
         );
         assert_eq!(
-            cmd("tsc: build - tsconfig.empty.json").as_deref(),
+            cmd("tsc: build - tsconfig.empty.json"),
             Some("tsc -p tsconfig.empty.json")
-        );
-    }
-
-    /// #1412 negatives: an exact label wins over the alias; `npm:` does not
-    /// reach a Makefile target or a script that is not there (a near label
-    /// is only suggested); other json files and a tsconfig with a space in
-    /// its name are no tsc tasks.
-    #[test]
-    fn a_task_label_that_names_nothing_is_not_found() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path();
-        std::fs::write(p.join("Makefile"), "build:\n\tcc main.c\n").unwrap();
-        std::fs::write(p.join("jsconfig.json"), "{}").unwrap();
-        std::fs::write(p.join("tsconfig base.json"), "{}").unwrap();
-        let tasks = discover_tasks(p);
-        assert!(
-            !tasks.iter().any(|t| t.label.starts_with("tsc:")),
-            "{:?}",
-            tasks.iter().map(|t| &t.label).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            find_task(discover_tasks(p), "npm: build").map(|t| t.label),
-            Err(Some(String::from("make build"))),
-            "suggested, not run"
-        );
-        assert_eq!(
-            find_task(discover_tasks(p), "npm: deploy").map(|t| t.label),
-            Err(None)
-        );
-        std::fs::write(
-            p.join("package.json"),
-            r#"{"name":"x","scripts":{"build":"tsc"}}"#,
-        )
-        .unwrap();
-        std::fs::create_dir(p.join(".vscode")).unwrap();
-        std::fs::write(
-            p.join(".vscode/tasks.json"),
-            r#"{"version":"2.0.0","tasks":[{"label":"npm: build","type":"shell","command":"echo mine"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            find_task(discover_tasks(p), "npm: build").unwrap().source,
-            "tasks.json",
-            "a declared label wins"
         );
     }
 }

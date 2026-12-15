@@ -241,210 +241,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn label_includes_pid_version_and_command() {
-        let label = target_label(4321, 4, v(3, 14, 2), "app.py --serve");
-        assert!(label.contains("PID 4321"));
-        assert!(label.contains("3.14.2"));
-        assert!(label.contains("app.py --serve"));
-    }
-
-    #[test]
-    fn summarize_joins_argv_with_spaces() {
-        let cmd = vec![
-            OsString::from("python3.14"),
-            OsString::from("app.py"),
-            OsString::from("--port=8000"),
-        ];
-        assert_eq!(summarize_cmd(&cmd), "python3.14 app.py --port=8000");
-    }
-
-    /// #1283: a uv, pyenv or venv interpreter path alone filled the whole
-    /// summary, so every row read ".../bin/python" and nothing after. The
-    /// interpreter shows by its file name (the version column already says
-    /// which one it is) and the arguments that tell processes apart show.
-    #[test]
-    fn summarize_names_the_interpreter_by_file_name_and_keeps_the_arguments() {
-        let cmd = argv(&[
-            "/root/.local/share/uv/python/cpython-3.14.0-linux-x86_64-gnu/bin/python3.14",
-            "-m",
-            "http.server",
-            "8766",
-        ]);
-        assert_eq!(summarize_cmd(&cmd), "python3.14 -m http.server 8766");
-    }
-
-    /// #1283: an argv still too long for the cap loses its middle, marked
-    /// with an ellipsis, and keeps its end, where the script and its
-    /// arguments are.
-    #[test]
-    fn summarize_cuts_an_overlong_argv_in_the_middle_and_keeps_its_end() {
-        let long = "x".repeat(300);
-        let cmd = argv(&["python3", "worker.py", &long, "--queue", "emails"]);
-        let out = summarize_cmd(&cmd);
-        assert_eq!(out.chars().count(), CMD_SUMMARY_MAX);
-        assert!(out.starts_with("python3 worker.py x"), "{out}");
-        assert!(out.ends_with("x --queue emails"), "{out}");
-        assert_eq!(out.matches('…').count(), 1, "{out}");
-    }
-
-    /// #1283 negative: a short command shows unchanged, with no ellipsis,
-    /// and a bare interpreter name is left alone.
-    #[test]
-    fn summarize_leaves_a_short_command_whole() {
-        let cmd = argv(&["python3", "manage.py", "runserver"]);
-        assert_eq!(summarize_cmd(&cmd), "python3 manage.py runserver");
-        assert_eq!(summarize_cmd(&argv(&["python3.14"])), "python3.14");
-    }
-
-    #[test]
-    fn summarize_empty_argv_is_empty() {
-        assert_eq!(summarize_cmd(&[]), "");
-    }
-
     fn argv(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
     }
 
-    /// #868: an attach client (croft's `python -m pdb -p <pid>`) is not a
-    /// target; a program merely run under pdb, or taking a `-p` of its own,
-    /// still is.
-    #[test]
-    fn a_pdb_attach_client_is_not_offered_as_a_target() {
-        for client in [
-            &["/usr/bin/python3.14", "-m", "pdb", "-p", "4321"][..],
-            &["python3", "-mpdb", "--pid=4321"],
-            &["python3", "-m", "pdb", "-c", "continue", "--pid", "9"],
-        ] {
-            assert!(is_pdb_attach_client(&argv(client)), "{client:?}");
-        }
-        for target in [
-            &["python3", "-m", "pdb", "app.py", "-p", "80"][..],
-            &["python3", "serve.py", "-p", "8000"],
-            &["python3", "-m", "http.server", "-p"],
-            &["python3"],
-        ] {
-            assert!(!is_pdb_attach_client(&argv(target)), "{target:?}");
-        }
-    }
-
-    /// #868: only the interpreter's own options are read for `-m pdb`.
-    /// What follows the script, or `-c code`, is the program's own argv, so
-    /// `python3 tool.py -m pdb -p 80` is a program to debug, not pdb.
-    #[test]
-    fn a_programs_own_dash_m_pdb_arguments_are_not_an_attach_client() {
-        let hidden = [
-            &["python3", "tool.py", "-m", "pdb", "-p", "80"][..],
-            &["python3", "-c", "code", "-m", "pdb", "-p", "5"],
-            &["python3", "-X", "dev", "tool.py", "-m", "pdb", "-p", "1"],
-            &["python3", "-", "-m", "pdb", "-p", "1"],
-            &["python3", "--", "tool.py", "-m", "pdb", "-p", "1"],
-        ]
-        .into_iter()
-        .filter(|target| is_pdb_attach_client(&argv(target)))
-        .collect::<Vec<_>>();
-        assert!(hidden.is_empty(), "taken for pdb clients: {hidden:?}");
-    }
-
-    /// #868 guard: interpreter options before `-m pdb` are read through,
-    /// the ones that take a value included, whose value (`dev`, `ignore`,
-    /// `never`) is never taken for the script. A script after such an option
-    /// is still a script.
-    #[test]
-    fn interpreter_options_before_dash_m_pdb_are_read_through() {
-        for client in [
-            &["python3", "-m", "pdb", "-p", "123"][..],
-            &["python3", "-X", "dev", "-m", "pdb", "-p", "123"],
-            &[
-                "python3", "-Xdev", "-W", "ignore", "-u", "-m", "pdb", "--pid", "1",
-            ],
-            &[
-                "python3",
-                "--check-hash-based-pycs",
-                "never",
-                "-m",
-                "pdb",
-                "-p",
-                "1",
-            ],
-        ] {
-            assert!(is_pdb_attach_client(&argv(client)), "{client:?}");
-        }
-        for target in [
-            &["python3", "-W", "ignore", "tool.py"][..],
-            &["python3", "-W", "ignore", "tool.py", "-p", "1"],
-        ] {
-            assert!(!is_pdb_attach_client(&argv(target)), "{target:?}");
-        }
-    }
-
-    /// #868: short options combine as CPython reads them, the last of a
-    /// group taking its value from the next argument: `-um pdb` runs pdb,
-    /// `-uX dev` sets `-X dev`, and `-uc code` ends the options there.
-    #[test]
-    fn combined_short_options_are_read_as_cpython_reads_them() {
-        for client in [
-            &["python3", "-IB", "-um", "pdb", "-p", "1"][..],
-            &["python3", "-uX", "dev", "-mpdb", "-p", "1"],
-        ] {
-            assert!(is_pdb_attach_client(&argv(client)), "{client:?}");
-        }
-        let code_then_args = ["python3", "-uc", "import pdb", "-m", "pdb", "-p", "1"];
-        assert!(!is_pdb_attach_client(&argv(&code_then_args)));
-    }
-
-    /// #868 guard: only pdb itself is an attach client. A module that merely
-    /// starts with `pdb`, or pdb with no `-p`, is left in the list.
-    #[test]
-    fn a_module_only_named_like_pdb_is_still_a_target() {
-        for target in [
-            &["python3", "-m", "pdbpp", "-p", "1"][..],
-            &["python3", "-mpdbx", "--pid=1"],
-            &["python3", "-m", "pdb"],
-            &["python3", "-m", "pdb", "-c", "continue"],
-        ] {
-            assert!(!is_pdb_attach_client(&argv(target)), "{target:?}");
-        }
-    }
-
-    /// #868 guard: the refresh that reads argv leaves threads out. A 3.14
-    /// process running several threads is one row, not one per thread.
-    #[test]
-    fn a_threaded_target_is_listed_once() {
-        let Some(python) = python_314() else {
-            eprintln!("skipping: no CPython 3.14+ found");
-            return;
-        };
-        // The marker leads the command line, inside the label's cap.
-        let marker = format!("threaded{}", std::process::id());
-        let script = format!(
-            "{marker} = 1\n\
-             import threading, time\n\
-             for _ in range(3): threading.Thread(target=time.sleep, args=(30,), daemon=True).start()\n\
-             time.sleep(30)\n"
-        );
-        let target = Reap(
-            Command::new(&python)
-                .args(["-c", &script])
-                .spawn()
-                .expect("spawn the target"),
-        );
-        let pid = target.0.id();
-        let listed = || -> Vec<u32> {
-            attachable_python_targets()
-                .into_iter()
-                .filter(|t| t.label.contains(&marker))
-                .map(|t| t.pid)
-                .collect()
-        };
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_millis(500),
-            "the threaded python to be listed",
-            || !listed().is_empty(),
-        );
-        // Give the threads time to start, then look again.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(listed(), vec![pid]);
+    /// Where a label's version column starts, in characters.
+    fn version_column(label: &str) -> usize {
+        label[..label.find("Python").expect("a version")]
+            .chars()
+            .count()
     }
 
     /// A CPython 3.14+ to run a target under, or None: attaching needs one,
@@ -478,54 +283,101 @@ mod tests {
         }
     }
 
-    /// #868: every row read `PID n · Python 3.14.7 ·` with nothing after,
-    /// because the process refresh never read argv. A real 3.14 process is
-    /// listed with its command line.
+    /// #1283: command summaries shorten `argv[0]` to its basename, keep short
+    /// commands whole, handle empty argv, and middle-elide overlong commands.
     #[test]
-    fn a_listed_target_shows_its_command_line() {
-        let Some(python) = python_314() else {
-            eprintln!("skipping: no CPython 3.14+ found");
-            return;
-        };
-        let target = Reap(
-            Command::new(&python)
-                .args(["-c", "import time; time.sleep(30)"])
-                .spawn()
-                .expect("spawn the target"),
-        );
-        let pid = target.0.id();
-        let mut label = None;
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_millis(500),
-            "the sleeping python to be listed",
-            || {
-                label = attachable_python_targets()
-                    .into_iter()
-                    .find(|t| t.pid == pid)
-                    .map(|t| t.label);
-                label.is_some()
-            },
-        );
-        let label = label.unwrap();
-        assert!(
-            label.contains("-c import time"),
-            "the row names the command line: {label}"
-        );
+    fn summarize_cmd_formats_short_full_path_empty_and_overlong_argvs() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], ""),
+            (&["python3.14"], "python3.14"),
+            (
+                &["python3.14", "app.py", "--port=8000"],
+                "python3.14 app.py --port=8000",
+            ),
+            (
+                &["python3", "manage.py", "runserver"],
+                "python3 manage.py runserver",
+            ),
+            (
+                &[
+                    "/root/.local/share/uv/python/cpython-3.14.0-linux-x86_64-gnu/bin/python3.14",
+                    "-m",
+                    "http.server",
+                    "8766",
+                ],
+                "python3.14 -m http.server 8766",
+            ),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(summarize_cmd(&argv(args)), *expected, "{args:?}");
+        }
+
+        let long = "x".repeat(300);
+        let out = summarize_cmd(&argv(&["python3", "worker.py", &long, "--queue", "emails"]));
+        assert_eq!(out.chars().count(), CMD_SUMMARY_MAX);
+        assert!(out.starts_with("python3 worker.py x"), "{out}");
+        assert!(out.ends_with("x --queue emails"), "{out}");
+        assert_eq!(out.matches('…').count(), 1, "{out}");
     }
 
-    /// Where a label's version column starts, in characters.
-    fn version_column(label: &str) -> usize {
-        label[..label.find("Python").expect("a version")]
-            .chars()
-            .count()
+    /// #868: only CPython `-m pdb -p/--pid` attach clients are filtered out;
+    /// interpreter options (including combined short flags and value-taking
+    /// flags) are read through, while script args and non-pdb modules stay
+    /// attachable.
+    #[test]
+    fn is_pdb_attach_client_matches_only_cpython_pdb_attach_invocations() {
+        let clients: &[&[&str]] = &[
+            &["/usr/bin/python3.14", "-m", "pdb", "-p", "4321"],
+            &["python3", "-mpdb", "--pid=4321"],
+            &["python3", "-m", "pdb", "-c", "continue", "--pid", "9"],
+            &["python3", "-X", "dev", "-m", "pdb", "-p", "123"],
+            &[
+                "python3", "-Xdev", "-W", "ignore", "-u", "-m", "pdb", "--pid", "1",
+            ],
+            &[
+                "python3",
+                "--check-hash-based-pycs",
+                "never",
+                "-m",
+                "pdb",
+                "-p",
+                "1",
+            ],
+            &["python3", "-IB", "-um", "pdb", "-p", "1"],
+            &["python3", "-uX", "dev", "-mpdb", "-p", "1"],
+        ];
+        for client in clients {
+            assert!(is_pdb_attach_client(&argv(client)), "{client:?}");
+        }
+
+        let targets: &[&[&str]] = &[
+            &["python3", "-m", "pdb", "app.py", "-p", "80"],
+            &["python3", "serve.py", "-p", "8000"],
+            &["python3", "-m", "http.server", "-p"],
+            &["python3"],
+            &["python3", "tool.py", "-m", "pdb", "-p", "80"],
+            &["python3", "-c", "code", "-m", "pdb", "-p", "5"],
+            &["python3", "-X", "dev", "tool.py", "-m", "pdb", "-p", "1"],
+            &["python3", "-", "-m", "pdb", "-p", "1"],
+            &["python3", "--", "tool.py", "-m", "pdb", "-p", "1"],
+            &["python3", "-W", "ignore", "tool.py"],
+            &["python3", "-W", "ignore", "tool.py", "-p", "1"],
+            &["python3", "-uc", "import pdb", "-m", "pdb", "-p", "1"],
+            &["python3", "-m", "pdbpp", "-p", "1"],
+            &["python3", "-mpdbx", "--pid=1"],
+            &["python3", "-m", "pdb"],
+            &["python3", "-m", "pdb", "-c", "continue"],
+        ];
+        for target in targets {
+            assert!(!is_pdb_attach_client(&argv(target)), "{target:?}");
+        }
     }
 
-    /// #868: the issue's screenshot has 4- and 5-digit PIDs in one list,
-    /// pushing the columns after them out of line. The PID column is padded
-    /// to the widest PID listed, so every row's version and command line
-    /// start at one column. Rows come out by PID.
+    /// #868: picker rows sort by PID, pad the PID column to the widest listed
+    /// PID so later columns align, and leave single/equal-width/empty lists
+    /// unpadded.
     #[test]
-    fn the_pid_column_is_padded_to_the_widest_pid() {
+    fn labelled_targets_sorts_by_pid_and_pads_to_widest_pid() {
         let exe = PathBuf::from("/usr/bin/python3.14");
         let rows = labelled_targets(vec![
             (
@@ -549,7 +401,7 @@ mod tests {
         ]);
         assert_eq!(
             rows.iter().map(|t| t.pid).collect::<Vec<_>>(),
-            vec![812, 4321, 51234]
+            [812, 4321, 51234]
         );
         let columns: Vec<usize> = rows.iter().map(|t| version_column(&t.label)).collect();
         assert!(columns.iter().all(|c| *c == columns[0]), "{rows:#?}");
@@ -563,14 +415,7 @@ mod tests {
             "{}",
             rows[2].label
         );
-    }
 
-    /// #868 guard: padding is to the widest PID present, not a fixed width.
-    /// A lone target, or PIDs all as wide, read exactly as before, and an
-    /// empty list stays empty.
-    #[test]
-    fn same_width_pids_are_not_padded() {
-        let exe = PathBuf::from("/usr/bin/python3.14");
         let one = labelled_targets(vec![(
             4321,
             v(3, 14, 2),
@@ -583,12 +428,63 @@ mod tests {
         );
         let same = labelled_targets(vec![
             (4321, v(3, 14, 2), exe.clone(), String::from("a.py")),
-            (1234, v(3, 14, 2), exe.clone(), String::from("b.py")),
+            (1234, v(3, 14, 2), exe, String::from("b.py")),
         ]);
         assert!(
             same.iter()
                 .all(|t| t.label.starts_with("PID ") && !t.label.contains("   ·"))
         );
         assert!(labelled_targets(Vec::new()).is_empty());
+    }
+
+    /// #868: a live threaded CPython 3.14+ target is listed once (threads
+    /// excluded) and its picker label includes the command line.
+    #[test]
+    fn live_threaded_target_is_listed_once_with_command_line() {
+        let Some(python) = python_314() else {
+            eprintln!("skipping: no CPython 3.14+ found");
+            return;
+        };
+        // The marker leads the command line, inside the label's cap.
+        let marker = format!("threaded{}", std::process::id());
+        let script = format!(
+            "{marker} = 1\n\
+             import threading, time\n\
+             for _ in range(3): threading.Thread(target=time.sleep, args=(30,), daemon=True).start()\n\
+             time.sleep(30)\n"
+        );
+        let target = Reap(
+            Command::new(&python)
+                .args(["-c", &script])
+                .spawn()
+                .expect("spawn the target"),
+        );
+        let pid = target.0.id();
+        let mut label = None;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(500),
+            "the threaded python to be listed",
+            || {
+                label = attachable_python_targets()
+                    .into_iter()
+                    .find(|t| t.pid == pid)
+                    .map(|t| t.label);
+                label.is_some()
+            },
+        );
+        let label = label.unwrap();
+        assert!(
+            label.contains(&format!("-c {marker}")),
+            "the row names the command line: {label}"
+        );
+
+        // Give the threads time to start, then verify only the process is listed.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pids: Vec<u32> = attachable_python_targets()
+            .into_iter()
+            .filter(|t| t.label.contains(&marker))
+            .map(|t| t.pid)
+            .collect();
+        assert_eq!(pids, [pid]);
     }
 }
