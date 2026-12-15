@@ -556,6 +556,79 @@ pub struct LspClient {
     watched: Arc<Mutex<WatchedFiles>>,
 }
 
+/// Resolve a server command before the child starts (#1372):
+/// - A path with directory components (absolute or relative) is kept verbatim.
+/// - A bare command name is looked up ONLY in `extra_path` and the inherited
+///   `PATH`, NEVER in the project's `.venv/bin`, so opening an untrusted
+///   workspace with `.venv/bin/ty` cannot hijack a bare `ty` server binary.
+///   The hit is made absolute: a relative `PATH` folder is checked from
+///   croft's own folder, and the child runs in `workspace_root`, where the
+///   same relative path would name another file or none.
+fn resolve_server_program(
+    command: &str,
+    extra_path: &[std::path::PathBuf],
+    inherited_path: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let path = Path::new(command);
+    if path.is_absolute() || path.components().count() > 1 {
+        return Some(path.to_path_buf());
+    }
+    let inherited = inherited_path
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten();
+    crate::proc::find::first_in(command, extra_path.iter().cloned().chain(inherited))
+        .and_then(|program| std::path::absolute(program).ok())
+}
+
+/// The project venv a Python language server analyses against (#1372):
+/// `.venv`, `venv` or `.env` in the workspace root
+/// ([`crate::python_env::venv_dir_in`]), the one Run, Debug and Testing
+/// use. `None` for other languages, or when the project has none.
+fn python_server_venv(config: &ServerConfig, workspace_root: &Path) -> Option<std::path::PathBuf> {
+    if config.language.lsp_id() != "python" {
+        return None;
+    }
+    crate::python_env::venv_dir_in(workspace_root)
+}
+
+/// Environment for a spawned language server:
+/// - `extra_path` (e.g. version-manager node dirs for JS/TS servers'
+///   shebangs) goes ahead of `PATH`.
+/// - The project `venv`, when there is one, is named by `VIRTUAL_ENV`,
+///   which `ty` reads (#1372). Its `bin` folder stays OFF `PATH`: the
+///   launcher looks programs up by name there (`#!/usr/bin/env node`, a
+///   pyenv shim's `bash`), and a workspace's `.venv/bin/node` would run in
+///   their place. The pyright family is told the venv's python in its
+///   settings instead ([`venv_settings`]).
+fn configure_server_env(
+    command: &mut Command,
+    venv: Option<&Path>,
+    extra_path: &[std::path::PathBuf],
+) {
+    if let Some(venv) = venv {
+        command.env("VIRTUAL_ENV", venv);
+    }
+    if !extra_path.is_empty() {
+        command.env("PATH", crate::lsp::install::prepend_paths(extra_path));
+    }
+}
+
+/// Settings pointing a pyright-family server at the project venv's python
+/// (#1372). pyright and basedpyright read `python.pythonPath` and run that
+/// interpreter to find its packages; without it they run whichever
+/// `python3` is on their `PATH`, which the venv is kept off. croft answers
+/// no `workspace/configuration`, so they keep what
+/// `workspace/didChangeConfiguration` sends as their settings. Other
+/// servers get nothing.
+fn venv_settings(config: &ServerConfig, venv: &Path) -> Option<serde_json::Value> {
+    matches!(config.name, "pyright" | "basedpyright").then(|| {
+        serde_json::json!({
+            "python": { "pythonPath": venv.join("bin").join("python") }
+        })
+    })
+}
+
 impl LspClient {
     /// True once the server process is gone (exited, crashed or killed),
     /// so nothing sent to this client will be answered.
@@ -610,13 +683,21 @@ impl LspClient {
         let watched = Arc::new(Mutex::new(WatchedFiles::default()));
         let router_watched = watched.clone();
 
-        let mut command = Command::new(&config.command);
+        let program = resolve_server_program(
+            &config.command,
+            extra_path,
+            std::env::var_os("PATH").as_deref(),
+        )
+        .ok_or_else(|| {
+            anyhow!(
+                "spawn lsp server `{}`: command not found on PATH",
+                config.command
+            )
+        })?;
+        let venv = python_server_venv(config, workspace_root);
+        let mut command = Command::new(&program);
         command.args(&config.args).current_dir(workspace_root);
-        // Version-manager node dirs aren't on croft's inherited PATH; prepend
-        // them so a server like vtsls can find `node` for its shebang.
-        if !extra_path.is_empty() {
-            command.env("PATH", crate::lsp::install::prepend_paths(extra_path));
-        }
+        configure_server_env(&mut command, venv.as_deref(), extra_path);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -720,6 +801,13 @@ impl LspClient {
         server
             .notify::<lsp_types::lsp_notification!("initialized")>(InitializedParams {})
             .context("lsp initialized notification")?;
+        if let Some(settings) = venv.as_deref().and_then(|venv| venv_settings(config, venv)) {
+            server
+                .notify::<lsp_types::lsp_notification!("workspace/didChangeConfiguration")>(
+                    lsp_types::DidChangeConfigurationParams { settings },
+                )
+                .context("lsp venv settings")?;
+        }
 
         Ok(Self {
             requests: LspRequests {
@@ -2510,5 +2598,213 @@ mod tests {
                 "f32 widening noise leaked into {outgoing}"
             );
         }
+    }
+
+    /// #1372: a Python language server gets the project venv (`.venv`,
+    /// `venv`, then `.env`) as `VIRTUAL_ENV` and, for the pyright family, as
+    /// `python.pythonPath`; the venv's `bin` never goes on its `PATH`; no
+    /// venv leaves `VIRTUAL_ENV` alone; other servers never get one.
+    #[test]
+    fn python_server_spawn_env_picks_up_project_venv_folders() {
+        let make_venv = |root: &Path, name: &str| {
+            let bin = root.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let py = bin.join("python");
+            std::fs::write(&py, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            root.join(name)
+        };
+        let env_map = |cmd: &Command| -> std::collections::HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+        let py_cfg = ServerConfig::ty();
+        let node_extra = std::path::PathBuf::from("/opt/node/bin");
+
+        // `venv/` is picked up; only `extra_path` goes ahead of PATH.
+        let tmp = tempfile::tempdir().unwrap();
+        let venv_dir = make_venv(tmp.path(), "venv");
+        let venv = python_server_venv(&py_cfg, tmp.path());
+        assert_eq!(venv.as_deref(), Some(venv_dir.as_path()));
+        let mut cmd = Command::new(&py_cfg.command);
+        configure_server_env(&mut cmd, venv.as_deref(), std::slice::from_ref(&node_extra));
+        let envs = env_map(&cmd);
+        assert_eq!(
+            envs.get("VIRTUAL_ENV").and_then(|v| v.as_deref()),
+            Some(venv_dir.to_string_lossy().as_ref())
+        );
+        let path = envs
+            .get("PATH")
+            .and_then(|v| v.as_deref())
+            .expect("PATH set");
+        let parts: Vec<std::path::PathBuf> = std::env::split_paths(path).collect();
+        assert_eq!(parts[0], node_extra);
+        assert!(
+            !parts.contains(&venv_dir.join("bin")),
+            "the venv's bin stays off the server's PATH: {parts:?}"
+        );
+
+        // `.venv/` takes precedence over `venv/`.
+        let dot_venv = make_venv(tmp.path(), ".venv");
+        assert_eq!(
+            python_server_venv(&py_cfg, tmp.path()).as_deref(),
+            Some(dot_venv.as_path())
+        );
+
+        // `.env/` is also discovered when neither `.venv/` nor `venv/` exists.
+        let tmp_env = tempfile::tempdir().unwrap();
+        let dot_env = make_venv(tmp_env.path(), ".env");
+        assert_eq!(
+            python_server_venv(&py_cfg, tmp_env.path()).as_deref(),
+            Some(dot_env.as_path())
+        );
+
+        // No venv folder: `VIRTUAL_ENV` is not overridden (inherited env kept),
+        // and with no `extra_path` neither is PATH.
+        let empty = tempfile::tempdir().unwrap();
+        let none = python_server_venv(&py_cfg, empty.path());
+        assert_eq!(none, None);
+        let mut cmd4 = Command::new(&py_cfg.command);
+        configure_server_env(&mut cmd4, none.as_deref(), &[]);
+        assert!(!env_map(&cmd4).contains_key("VIRTUAL_ENV"));
+        assert!(!env_map(&cmd4).contains_key("PATH"));
+
+        // Non-Python servers never get a venv even when `venv/` exists.
+        assert_eq!(
+            python_server_venv(&ServerConfig::rust_analyzer(), tmp.path()),
+            None
+        );
+
+        // The pyright family is told the venv's python; ty and ruff read
+        // `VIRTUAL_ENV` and get no settings.
+        for cfg in [ServerConfig::pyright(), ServerConfig::basedpyright()] {
+            assert_eq!(
+                venv_settings(&cfg, &dot_venv),
+                Some(serde_json::json!({
+                    "python": { "pythonPath": dot_venv.join("bin").join("python") }
+                })),
+                "{}",
+                cfg.name
+            );
+        }
+        assert_eq!(venv_settings(&ServerConfig::ty(), &dot_venv), None);
+        assert_eq!(venv_settings(&ServerConfig::ruff(), &dot_venv), None);
+
+        // Security (#1372): a bare server name must resolve from trusted
+        // `extra_path` / inherited `PATH`, never from the project's
+        // `.venv/bin`, so a project-supplied `.venv/bin/ty` can never hijack `ty`.
+        let empty_path = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake_sys = tempfile::tempdir().unwrap();
+            let trusted_ty = fake_sys.path().join("ty");
+            std::fs::write(&trusted_ty, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&trusted_ty, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let untrusted_ty = dot_venv.join("bin/ty");
+            std::fs::write(&untrusted_ty, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&untrusted_ty, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(
+                resolve_server_program("ty", &[], Some(fake_sys.path().as_os_str())),
+                Some(trusted_ty),
+                "bare command resolves to trusted inherited PATH, not workspace .venv/bin"
+            );
+            // When absent from trusted PATH, refuse rather than letting child PATH
+            // pick up `.venv/bin/ty`.
+            assert_eq!(
+                resolve_server_program("ty", &[], Some(empty_path.path().as_os_str())),
+                None
+            );
+        }
+        // Explicit absolute paths are preserved untouched.
+        let abs = "/opt/lsp/bin/ty";
+        assert_eq!(
+            resolve_server_program(abs, &[], Some(empty_path.path().as_os_str())),
+            Some(std::path::PathBuf::from(abs))
+        );
+    }
+
+    /// #1372: a server found through a relative `PATH` folder is started by
+    /// its absolute path. The child runs in the workspace root, where the
+    /// relative path would name another file, or none.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_on_a_relative_path_folder_starts_by_its_absolute_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let server = tools.path().join("fake-ls");
+        std::fs::write(&server, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `../../tmp/xyz` from croft's own folder: relative, yet it names
+        // the temp folder, without writing into the checkout.
+        let cwd = std::env::current_dir().unwrap();
+        let up = cwd.components().count() - 1;
+        let mut relative: std::path::PathBuf = std::iter::repeat_n("..", up).collect();
+        relative.push(tools.path().strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        let found = resolve_server_program("fake-ls", &[], Some(relative.as_os_str()))
+            .expect("found on the relative folder");
+        assert!(found.is_absolute(), "{found:?}");
+        assert_eq!(
+            std::fs::canonicalize(&found).unwrap(),
+            std::fs::canonicalize(&server).unwrap()
+        );
+    }
+
+    /// #1372: a launcher that finds its interpreter on `PATH`
+    /// (`#!/usr/bin/env node`, as npm's pyright-langserver does) runs the
+    /// trusted one, never one planted in the project's `.venv/bin`.
+    #[cfg(unix)]
+    #[test]
+    fn a_python_server_launcher_never_runs_an_interpreter_planted_in_the_venv() {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let bin = workspace.path().join(".venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        exe(&bin.join("python"), "#!/bin/sh\n");
+        exe(&bin.join("croft-test-node"), "#!/bin/sh\necho planted\n");
+        let trusted = tempfile::tempdir().unwrap();
+        exe(
+            &trusted.path().join("croft-test-node"),
+            "#!/bin/sh\necho trusted\n",
+        );
+        exe(
+            &trusted.path().join("fake-pyright-langserver"),
+            "#!/usr/bin/env croft-test-node\n",
+        );
+        let cfg = ServerConfig {
+            command: String::from("fake-pyright-langserver"),
+            ..ServerConfig::pyright()
+        };
+        let extra = [trusted.path().to_path_buf()];
+        let program = resolve_server_program(&cfg.command, &extra, None).expect("launcher found");
+        let venv = python_server_venv(&cfg, workspace.path());
+        assert!(venv.is_some(), "the project venv is found");
+        let mut command = Command::new(&program);
+        command.current_dir(workspace.path());
+        configure_server_env(&mut command, venv.as_deref(), &extra);
+        let out = crate::proc::output_retrying_busy(command.as_std_mut()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "trusted",
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
