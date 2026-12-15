@@ -40,7 +40,7 @@ impl FileTree {
             (Some(t), Color::Rgb(r, g, b)) => {
                 crate::gradient::rgb_color(crate::gradient::lerp_rgb((r, g, b), t.muted, 0.45))
             }
-            _ => cx.theme.ui(color),
+            _ => cx.theme.icon_fg(color),
         }
     }
 

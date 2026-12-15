@@ -723,171 +723,6 @@ mod tests {
         }
     }
 
-    /// The INNERMOST enclosing symbol wins.
-    ///
-    /// Opening a symbol tab from inside a method should show the method, not
-    /// the `impl` that contains it — the enclosing block is almost never
-    /// what was meant. Decided by the narrowest span rather than by depth,
-    /// since two symbols can share a depth while one contains the other.
-    #[test]
-    fn the_innermost_enclosing_symbol_wins() {
-        let syms = vec![
-            outline("impl Foo", 10, 60),
-            outline("fn render", 20, 30),
-            outline("fn other", 40, 50),
-        ];
-        let at = |line: u32| enclosing_symbol(&syms, line).map(|s| s.name.as_str());
-
-        assert_eq!(at(25), Some("fn render"), "the method, not its impl");
-        assert_eq!(at(45), Some("fn other"));
-        // Between the methods but inside the impl: the impl is the answer,
-        // because it really is the innermost thing containing that line.
-        assert_eq!(at(35), Some("impl Foo"));
-        // The boundary lines belong to the symbol they open and close.
-        assert_eq!(at(20), Some("fn render"));
-        assert_eq!(at(30), Some("fn render"));
-        // Outside everything.
-        assert_eq!(at(5), None);
-        assert_eq!(at(99), None);
-        assert_eq!(enclosing_symbol(&[], 1).map(|s| s.name.as_str()), None);
-
-        // IDENTICAL spans: the LAST wins, matching `follow_caret`'s
-        // `span <= best_span`. Symbols arrive parents-before-children, so
-        // keeping the first would return the parent — and the same cursor
-        // would then highlight one symbol in the Outline and open a
-        // different one as a tab. Neither answer is obviously right; two
-        // pickers disagreeing is definitely wrong.
-        let tied = vec![outline("impl Tiny", 7, 7), outline("fn tiny", 7, 7)];
-        assert_eq!(
-            enclosing_symbol(&tied, 7).map(|s| s.name.as_str()),
-            Some("fn tiny"),
-            "on a tie the child wins, as the Outline already decides"
-        );
-    }
-
-    /// An edit inside the symbol RESIZES it; the tab stays on its function.
-    ///
-    /// This is the case a shift would break, and it is the common one — a
-    /// symbol tab exists to be typed in. Shifting instead of resizing slides
-    /// the range off the end of the very function it is showing.
-    #[test]
-    fn typing_inside_the_symbol_grows_it_rather_than_moving_it() {
-        // Insert 10 bytes in the middle.
-        assert_eq!(
-            sym().after_edit(150, 0, 10),
-            RangeAfterEdit::At(SymbolRange::new(100, 210)),
-            "the start must not move when the edit is inside"
-        );
-        // Delete 20 from the middle.
-        assert_eq!(
-            sym().after_edit(150, 20, 0),
-            RangeAfterEdit::At(SymbolRange::new(100, 180))
-        );
-        // Replace 20 with 5.
-        assert_eq!(
-            sym().after_edit(150, 20, 5),
-            RangeAfterEdit::At(SymbolRange::new(100, 185))
-        );
-        // Right at the inner edge of the start: still inside.
-        assert_eq!(
-            sym().after_edit(100, 0, 7),
-            RangeAfterEdit::At(SymbolRange::new(100, 207))
-        );
-    }
-
-    /// An edit above shifts the whole range; one below moves nothing.
-    #[test]
-    fn an_edit_above_shifts_and_one_below_does_nothing() {
-        assert_eq!(
-            sym().after_edit(10, 0, 30),
-            RangeAfterEdit::At(SymbolRange::new(130, 230)),
-            "an insertion above slides the symbol down"
-        );
-        assert_eq!(
-            sym().after_edit(10, 30, 0),
-            RangeAfterEdit::At(SymbolRange::new(70, 170)),
-            "a deletion above slides it up"
-        );
-        assert_eq!(
-            sym().after_edit(500, 40, 3),
-            RangeAfterEdit::At(sym()),
-            "an edit past the end must not move the symbol at all"
-        );
-        // Exactly at the end offset is BELOW: text appended after the
-        // symbol's last byte belongs to what follows it.
-        assert_eq!(sym().after_edit(200, 0, 12), RangeAfterEdit::At(sym()));
-    }
-
-    /// An edit ending exactly at the start is ABOVE, not inside.
-    ///
-    /// Text inserted at the boundary belongs to whatever precedes the
-    /// symbol. Counting it as inside would make every keystroke on the line
-    /// above silently extend the tab upward until it showed the neighbouring
-    /// function too.
-    #[test]
-    fn the_start_boundary_belongs_to_what_precedes_the_symbol() {
-        assert_eq!(
-            sym().after_edit(100, 0, 5),
-            RangeAfterEdit::At(SymbolRange::new(100, 205)),
-            "an insertion AT the start is inside — it lands within the symbol"
-        );
-        assert_eq!(
-            sym().after_edit(90, 10, 0),
-            RangeAfterEdit::At(SymbolRange::new(90, 190)),
-            "a deletion ending exactly at the start is above"
-        );
-        // Replacing bytes 95..100 with 20 bytes is a net +15, so the symbol
-        // slides by 15 rather than by the inserted count. My first
-        // expectation here said 110, which is the length of the insertion
-        // rather than the delta — the arithmetic the code does is right.
-        assert_eq!(
-            sym().after_edit(95, 5, 20),
-            RangeAfterEdit::At(SymbolRange::new(115, 215)),
-            "a replacement ending at the start shifts by the NET change"
-        );
-    }
-
-    /// A symbol that was deleted, or half-deleted, closes rather than
-    /// re-anchoring.
-    ///
-    /// The straddle case is the one worth being strict about: the surviving
-    /// range would be part of a function glued to whatever the edit left,
-    /// and a tab titled `render · app.rs` showing that is a lie. Closing
-    /// with a notice is honest.
-    #[test]
-    fn a_deleted_or_straddled_symbol_reports_gone() {
-        // Exactly covering it.
-        assert_eq!(sym().after_edit(100, 100, 0), RangeAfterEdit::Gone);
-        // Covering more than it.
-        assert_eq!(sym().after_edit(50, 300, 0), RangeAfterEdit::Gone);
-        // Straddling the START: begins above, ends inside.
-        assert_eq!(sym().after_edit(90, 30, 5), RangeAfterEdit::Gone);
-        // Straddling the END: begins inside, ends below.
-        assert_eq!(sym().after_edit(180, 40, 5), RangeAfterEdit::Gone);
-        // Replaced by something, rather than deleted: still gone.
-        assert_eq!(sym().after_edit(100, 100, 60), RangeAfterEdit::Gone);
-    }
-
-    /// The arithmetic holds for a symbol at the very start of a file, where
-    /// a naive `start - removed` would underflow.
-    #[test]
-    fn a_symbol_at_offset_zero_survives_edits_around_it() {
-        let head = SymbolRange::new(0, 50);
-        assert_eq!(
-            head.after_edit(10, 5, 0),
-            RangeAfterEdit::At(SymbolRange::new(0, 45)),
-            "an inside deletion shrinks it"
-        );
-        assert_eq!(
-            head.after_edit(0, 0, 9),
-            RangeAfterEdit::At(SymbolRange::new(0, 59)),
-            "an insertion at byte 0 is inside a symbol starting there"
-        );
-        assert_eq!(head.after_edit(0, 50, 0), RangeAfterEdit::Gone);
-        assert_eq!(head.len(), 50);
-        assert!(!head.is_empty());
-    }
-
     fn rust() -> Option<crate::highlight::LangKind> {
         crate::highlight::lang_for_extension("rs")
     }
@@ -897,28 +732,151 @@ mod tests {
         text.replacen(from, to, 1)
     }
 
-    /// The diff reports exactly the replaced span, and never splits a char.
-    #[test]
-    fn a_single_edit_span_is_the_replaced_bytes() {
-        assert_eq!(single_edit_span("abc", "abc"), None);
-        assert_eq!(single_edit_span("abc", "aXbc"), Some((1, 0, 1)), "insert");
-        assert_eq!(single_edit_span("abc", "ac"), Some((1, 1, 0)), "delete");
-        assert_eq!(single_edit_span("abc", "aXc"), Some((1, 1, 1)), "replace");
-        // A repeated letter: prefix and suffix must not overlap, or the
-        // lengths go negative.
-        assert_eq!(single_edit_span("aa", "aaa"), Some((2, 0, 1)));
-        assert_eq!(single_edit_span("aaa", "aa"), Some((2, 1, 0)));
-        // `é` (C3 A9) -> `è` (C3 A8): the shared lead byte stays inside the
-        // span on both ends.
-        let (at, removed, inserted) = single_edit_span("xéy", "xèy").unwrap();
-        assert_eq!((at, removed, inserted), (1, 2, 2));
-        assert!("xéy".is_char_boundary(at) && "xéy".is_char_boundary(at + removed));
+    const SRC: &str = "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}";
+
+    fn beta_view() -> SymbolView {
+        SymbolView::new(String::from("beta"), String::from(SRC), 4, 6, 1, rust())
     }
 
-    /// The last line has no separator after it, so its range stops at the
-    /// end of the text: a byte further would run off the buffer.
+    /// A caret in another tab (`own: false`) at (`row`, `col`).
+    fn there(row: usize, col: usize) -> Option<Caret> {
+        Some(Caret {
+            row,
+            col,
+            own: false,
+        })
+    }
+
+    /// The INNERMOST enclosing symbol wins, breaking identical-span ties in
+    /// favour of the last (child) entry to match `OutlinePanel::follow_caret`.
     #[test]
-    fn line_ranges_follow_the_separator_model() {
+    fn the_innermost_enclosing_symbol_wins() {
+        let syms = [
+            outline("impl Foo", 10, 60),
+            outline("fn render", 20, 30),
+            outline("fn other", 40, 50),
+        ];
+        let at = |line: u32| enclosing_symbol(&syms, line).map(|s| s.name.as_str());
+
+        assert_eq!(at(25), Some("fn render"), "the method, not its impl");
+        assert_eq!(at(45), Some("fn other"));
+        assert_eq!(at(35), Some("impl Foo"), "between methods inside impl");
+        assert_eq!(at(20), Some("fn render"), "opening boundary");
+        assert_eq!(at(30), Some("fn render"), "closing boundary");
+        assert_eq!(at(5), None);
+        assert_eq!(at(99), None);
+        assert_eq!(enclosing_symbol(&[], 1).map(|s| s.name.as_str()), None);
+
+        let tied = [outline("impl Tiny", 7, 7), outline("fn tiny", 7, 7)];
+        assert_eq!(
+            enclosing_symbol(&tied, 7).map(|s| s.name.as_str()),
+            Some("fn tiny"),
+            "on a tie the child wins, as the Outline already decides"
+        );
+    }
+
+    /// `SymbolRange::after_edit` resizes inside edits, shifts above edits,
+    /// ignores below edits, reports `Gone` on cover/straddle, and handles offset 0.
+    #[test]
+    fn symbol_range_after_edit_arithmetic() {
+        let at = |s, e| RangeAfterEdit::At(SymbolRange::new(s, e));
+        let cases = [
+            ("inside insert", 150, 0, 10, at(100, 210)),
+            ("inside delete", 150, 20, 0, at(100, 180)),
+            ("inside replace", 150, 20, 5, at(100, 185)),
+            ("insert at start is inside", 100, 0, 7, at(100, 207)),
+            ("above insert shifts down", 10, 0, 30, at(130, 230)),
+            ("above delete shifts up", 10, 30, 0, at(70, 170)),
+            ("delete ending at start is above", 90, 10, 0, at(90, 190)),
+            (
+                "replace ending at start shifts by net",
+                95,
+                5,
+                20,
+                at(115, 215),
+            ),
+            (
+                "below edit does nothing",
+                500,
+                40,
+                3,
+                RangeAfterEdit::At(sym()),
+            ),
+            (
+                "insert at end is below",
+                200,
+                0,
+                12,
+                RangeAfterEdit::At(sym()),
+            ),
+            (
+                "exact cover delete -> Gone",
+                100,
+                100,
+                0,
+                RangeAfterEdit::Gone,
+            ),
+            (
+                "wider cover delete -> Gone",
+                50,
+                300,
+                0,
+                RangeAfterEdit::Gone,
+            ),
+            ("straddle start -> Gone", 90, 30, 5, RangeAfterEdit::Gone),
+            ("straddle end -> Gone", 180, 40, 5, RangeAfterEdit::Gone),
+            (
+                "full cover replace -> Gone",
+                100,
+                100,
+                60,
+                RangeAfterEdit::Gone,
+            ),
+        ];
+        for (label, pos, removed, inserted, expected) in cases {
+            assert_eq!(
+                sym().after_edit(pos, removed, inserted),
+                expected,
+                "{label}"
+            );
+        }
+
+        let head = SymbolRange::new(0, 50);
+        assert_eq!(head.after_edit(10, 5, 0), at(0, 45));
+        assert_eq!(head.after_edit(0, 0, 9), at(0, 59));
+        assert_eq!(head.after_edit(0, 50, 0), RangeAfterEdit::Gone);
+        assert_eq!(head.len(), 50);
+        assert!(!head.is_empty());
+    }
+
+    /// `single_edit_span` preserves UTF-8 boundaries without prefix/suffix
+    /// overlap, `settle_on_caret`/`caret_offset` resolve ambiguous spans, and
+    /// `range_for_lines`/`lines_of` obey the separator model.
+    #[test]
+    fn diff_span_caret_settlement_and_line_ranges() {
+        let diff_cases = [
+            ("equal", "abc", "abc", None),
+            ("insert", "abc", "aXbc", Some((1, 0, 1))),
+            ("delete", "abc", "ac", Some((1, 1, 0))),
+            ("replace", "abc", "aXc", Some((1, 1, 1))),
+            ("repeated insert", "aa", "aaa", Some((2, 0, 1))),
+            ("repeated delete", "aaa", "aa", Some((2, 1, 0))),
+            ("multibyte boundary", "xéy", "xèy", Some((1, 2, 2))),
+        ];
+        for (label, old, new, expected) in diff_cases {
+            assert_eq!(single_edit_span(old, new), expected, "{label}");
+        }
+        let (at, removed, _) = single_edit_span("xéy", "xèy").unwrap();
+        assert!("xéy".is_char_boundary(at) && "xéy".is_char_boundary(at + removed));
+
+        let (old, new) = ("}\n\nfn", "}\n\n\nfn");
+        let span = single_edit_span(old, new).unwrap();
+        assert_eq!(span, (3, 0, 1));
+        assert_eq!(settle_on_caret(old, new, span, 2), (1, 0, 1));
+        assert_eq!(settle_on_caret(old, new, span, 6), span, "does not fit");
+        assert_eq!(caret_offset("ab\nçd", 1, 1), 5, "char col, byte offset");
+        assert_eq!(caret_offset("ab", 5, 0), 2, "past the end clamps");
+
         let text = "a\nbb\nccc";
         assert_eq!(range_for_lines(text, 1, 1), SymbolRange::new(2, 4));
         assert_eq!(range_for_lines(text, 1, 2), SymbolRange::new(2, 8));
@@ -928,16 +886,11 @@ mod tests {
         assert_eq!(lines_of(text, SymbolRange::new(0, 1)), (0, 0));
     }
 
-    const SRC: &str = "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}";
-
-    fn beta_view() -> SymbolView {
-        SymbolView::new(String::from("beta"), String::from(SRC), 4, 6, 1, rust())
-    }
-
-    /// Lines typed above the symbol move the clip down; lines typed inside
-    /// grow it; a line below leaves it alone.
+    /// `SymbolView::follow` tracks local edits above/inside/below, retitles on
+    /// head-line renames (including LSP ranges starting at doc comments), and
+    /// carries `head_at` when doc lines above the heading are removed.
     #[test]
-    fn a_symbol_view_follows_local_edits() {
+    fn symbol_view_local_edits_and_heading_tracking() {
         let mut v = beta_view();
         assert_eq!((v.first, v.last), (4, 6));
 
@@ -953,57 +906,62 @@ mod tests {
         assert_eq!(v.follow(below, 4, rust(), None), ViewUpdate::Kept);
         assert_eq!((v.first, v.last), (5, 8), "untouched by text below");
         assert_eq!(v.seen_seq, 4);
-    }
 
-    /// Renaming the symbol on its own first line retitles the tab.
-    #[test]
-    fn renaming_the_symbol_retitles_its_view() {
-        let mut v = beta_view();
+        // Simple rename on first line retitles the view.
+        let mut v_ren = beta_view();
         let renamed = edit(SRC, "fn beta", "fn betamax");
         assert_eq!(
-            v.follow(renamed, 2, rust(), None),
+            v_ren.follow(renamed, 2, rust(), None),
             ViewUpdate::Renamed(String::from("beta"))
         );
-        assert_eq!(v.name, "betamax");
-        assert_eq!((v.first, v.last), (4, 6));
-    }
+        assert_eq!(v_ren.name, "betamax");
+        assert_eq!((v_ren.first, v_ren.last), (4, 6));
 
-    /// Deleting the symbol closes its view; replacing text that straddles
-    /// it, while the symbol survives by name, re-anchors instead.
-    #[test]
-    fn a_lost_range_reanchors_by_name_or_reports_gone() {
-        let mut v = beta_view();
-        // One edit spanning from inside alpha into beta's body, leaving a
-        // fresh `fn beta` behind: the byte range straddles, the name finds it.
-        let straddled = edit(
-            SRC,
-            "    1\n}\n\nfn beta() {\n    2",
-            "    9\n}\nfn beta() {\n    8",
+        // LSP range opening with doc comments + attributes still tracks renames.
+        let doc_src = "fn alpha() {}\n/// Doc.\n#[inline]\nfn beta() {\n    2\n}";
+        let mut v_doc =
+            SymbolView::new(String::from("beta"), String::from(doc_src), 1, 5, 1, rust());
+        assert_eq!(
+            v_doc.follow(edit(doc_src, "fn beta", "fn betamax"), 2, rust(), None),
+            ViewUpdate::Renamed(String::from("beta"))
         );
-        assert_eq!(v.follow(straddled, 2, rust(), None), ViewUpdate::Kept);
-        assert_eq!((v.first, v.last), (3, 5));
+        assert_eq!((v_doc.first, v_doc.last), (1, 5));
 
-        let mut v = beta_view();
-        let gone = edit(SRC, "\n\nfn beta() {\n    2\n}", "");
-        assert_eq!(v.follow(gone, 2, rust(), None), ViewUpdate::Gone);
+        // Removing doc lines above the heading shifts `head_at`: nested item
+        // edits are ignored, while renaming the heading still retitles.
+        let mod_src = "/// Doc.\nmod m {\n    fn a() {}\n}";
+        let mut v_mod = SymbolView::new(String::from("m"), String::from(mod_src), 0, 3, 1, rust());
+        let undoc = edit(mod_src, "/// Doc.\n", "");
+        assert_eq!(
+            v_mod.follow(undoc.clone(), 2, rust(), None),
+            ViewUpdate::Kept
+        );
+        let nested = edit(&undoc, "fn a", "fn ab");
+        assert_eq!(
+            v_mod.follow(nested.clone(), 3, rust(), None),
+            ViewUpdate::Kept
+        );
+        assert_eq!(
+            v_mod.follow(edit(&nested, "mod m", "mod mm"), 4, rust(), None),
+            ViewUpdate::Renamed(String::from("m"))
+        );
     }
 
-    /// A caret in another tab (`own: false`) at (`row`, `col`).
-    fn there(row: usize, col: usize) -> Option<Caret> {
-        Some(Caret {
-            row,
-            col,
-            own: false,
-        })
-    }
-
-    /// Enter at the end of the line ABOVE a symbol, from another tab, puts
-    /// the new line above it; what is then typed there stays out of it, and
-    /// does not retitle it.
+    /// Caret-attributed boundary edits distinguish own-tab vs foreign-tab
+    /// insertions at the start and end of the symbol, including after foreign
+    /// trailing text on the last line and carrying the heading line downward.
     #[test]
-    fn a_line_opened_just_above_a_symbol_stays_above_it() {
+    fn symbol_view_caret_attributed_boundary_edits() {
+        let own = |row, col| {
+            Some(Caret {
+                row,
+                col,
+                own: true,
+            })
+        };
+
+        // Enter just above from another tab + typing there stays above the symbol.
         let mut v = beta_view();
-        // Enter after the blank line 3: the caret lands on the new line 4.
         let opened = edit(SRC, "}\n\nfn beta", "}\n\n\nfn beta");
         assert_eq!(
             v.follow(opened.clone(), 2, rust(), there(4, 0)),
@@ -1014,156 +972,109 @@ mod tests {
             (5, 7),
             "moved down, no blank line gained"
         );
-
         let typed = edit(&opened, "\n\nfn beta", "\nfn c() {}\nfn beta");
         assert_eq!(v.follow(typed, 3, rust(), there(4, 9)), ViewUpdate::Kept);
         assert_eq!((v.first, v.last), (5, 7));
         assert_eq!(v.name, "beta");
-    }
 
-    /// Enter at column 0 of a symbol's first line, from another tab, pushes
-    /// the whole symbol down.
-    #[test]
-    fn a_line_opened_before_a_symbol_from_another_tab_is_above_it() {
-        let mut v = beta_view();
-        let opened = edit(SRC, "fn beta", "\nfn beta");
-        assert_eq!(v.follow(opened, 2, rust(), there(5, 0)), ViewUpdate::Kept);
-        assert_eq!((v.first, v.last), (5, 7));
-    }
-
-    /// Enter on a symbol's last line, typed in its own tab, grows it: the
-    /// new line is the symbol's, not the start of what follows.
-    #[test]
-    fn a_line_opened_at_a_symbols_end_from_its_own_tab_grows_it() {
-        let mut v = beta_view();
-        let opened = format!("{SRC}\n");
-        let own = Some(Caret {
-            row: 7,
-            col: 0,
-            own: true,
-        });
-        assert_eq!(v.follow(opened.clone(), 2, rust(), own), ViewUpdate::Kept);
-        assert_eq!((v.first, v.last), (4, 7));
-
-        // The same text from another tab is below the symbol.
-        let mut v = beta_view();
-        assert_eq!(v.follow(opened, 2, rust(), there(7, 0)), ViewUpdate::Kept);
-        assert_eq!((v.first, v.last), (4, 6));
-    }
-
-    /// A foreign tab typing after the closing `}` leaves the range short of
-    /// the line's end; Enter at that end from the symbol's own tab still
-    /// grows it.
-    #[test]
-    fn own_enter_after_foreign_text_on_the_last_line_still_grows_it() {
-        let mut v = beta_view();
-        let typed = format!("{SRC} // x");
+        // Enter at col 0 of the first line from another tab pushes the symbol down.
+        let mut v_before = beta_view();
         assert_eq!(
-            v.follow(typed.clone(), 2, rust(), there(6, 6)),
+            v_before.follow(edit(SRC, "fn beta", "\nfn beta"), 2, rust(), there(5, 0)),
             ViewUpdate::Kept
         );
-        assert_eq!((v.first, v.last), (4, 6));
-        let opened = format!("{typed}\n");
-        let own = Some(Caret {
-            row: 7,
-            col: 0,
-            own: true,
-        });
-        assert_eq!(v.follow(opened, 3, rust(), own), ViewUpdate::Kept);
-        assert_eq!((v.first, v.last), (4, 7));
-    }
+        assert_eq!((v_before.first, v_before.last), (5, 7));
 
-    /// Enter at the start of the heading, typed in the symbol's own tab,
-    /// carries the heading down with it: renaming it afterwards still
-    /// retitles the tab.
-    #[test]
-    fn a_line_opened_before_the_heading_carries_it_down() {
-        let mut v = beta_view();
-        let opened = edit(SRC, "\n\nfn beta", "\n\n\nfn beta");
-        let own = Some(Caret {
-            row: 5,
-            col: 0,
-            own: true,
-        });
-        assert_eq!(v.follow(opened.clone(), 2, rust(), own), ViewUpdate::Kept);
-        let renamed = edit(&opened, "fn beta", "fn betamax");
+        // Enter at the symbol's end: own tab grows it, another tab leaves it alone.
+        let trailed = format!("{SRC}\n");
+        let mut v_own_end = beta_view();
         assert_eq!(
-            v.follow(renamed, 3, rust(), None),
+            v_own_end.follow(trailed.clone(), 2, rust(), own(7, 0)),
+            ViewUpdate::Kept
+        );
+        assert_eq!((v_own_end.first, v_own_end.last), (4, 7));
+        let mut v_other_end = beta_view();
+        assert_eq!(
+            v_other_end.follow(trailed, 2, rust(), there(7, 0)),
+            ViewUpdate::Kept
+        );
+        assert_eq!((v_other_end.first, v_other_end.last), (4, 6));
+
+        // Foreign text after `}` followed by own-tab Enter on that last line still grows it.
+        let mut v_after_foreign = beta_view();
+        let with_comment = format!("{SRC} // x");
+        assert_eq!(
+            v_after_foreign.follow(with_comment.clone(), 2, rust(), there(6, 6)),
+            ViewUpdate::Kept
+        );
+        assert_eq!((v_after_foreign.first, v_after_foreign.last), (4, 6));
+        assert_eq!(
+            v_after_foreign.follow(format!("{with_comment}\n"), 3, rust(), own(7, 0)),
+            ViewUpdate::Kept
+        );
+        assert_eq!((v_after_foreign.first, v_after_foreign.last), (4, 7));
+
+        // Own-tab Enter before the heading carries `head_at` down so renames still work.
+        let mut v_head = beta_view();
+        let pushed = edit(SRC, "\n\nfn beta", "\n\n\nfn beta");
+        assert_eq!(
+            v_head.follow(pushed.clone(), 2, rust(), own(5, 0)),
+            ViewUpdate::Kept
+        );
+        assert_eq!(
+            v_head.follow(edit(&pushed, "fn beta", "fn betamax"), 3, rust(), None),
             ViewUpdate::Renamed(String::from("beta"))
         );
     }
 
-    /// A lost range does not re-anchor to another symbol that only shares
-    /// the name: deleting `B::new` closes its tab rather than moving it to
-    /// `A::new`.
+    /// Straddling edits re-anchor when the same-shape symbol survives (even
+    /// across large line collapses), while deleted symbols report `Gone` without
+    /// hijacking a namesake in another impl.
     #[test]
-    fn a_deleted_symbol_does_not_reanchor_to_a_namesake() {
-        let src = "impl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}";
-        let mut v = SymbolView::new(String::from("new"), String::from(src), 4, 4, 1, rust());
-        let gone = edit(src, "impl B {\n    fn new() {}\n}", "impl B {\n}");
-        assert_eq!(v.follow(gone, 2, rust(), None), ViewUpdate::Gone);
-    }
-
-    /// A range that opens with a doc comment, as an LSP outline's does,
-    /// still finds its symbol, so a rename retitles the tab.
-    #[test]
-    fn a_documented_symbol_still_follows_a_rename() {
-        let src = "fn alpha() {}\n/// Doc.\n#[inline]\nfn beta() {\n    2\n}";
-        let mut v = SymbolView::new(String::from("beta"), String::from(src), 1, 5, 1, rust());
-        let renamed = edit(src, "fn beta", "fn betamax");
-        assert_eq!(
-            v.follow(renamed, 2, rust(), None),
-            ViewUpdate::Renamed(String::from("beta"))
+    fn symbol_view_straddling_reanchor_and_deletion() {
+        let mut v = beta_view();
+        let straddled = edit(
+            SRC,
+            "    1\n}\n\nfn beta() {\n    2",
+            "    9\n}\nfn beta() {\n    8",
         );
-        assert_eq!((v.first, v.last), (1, 5));
-    }
+        assert_eq!(v.follow(straddled, 2, rust(), None), ViewUpdate::Kept);
+        assert_eq!((v.first, v.last), (3, 5));
 
-    /// Lines removed above the heading inside the range carry the heading
-    /// with them: an edit on what is now a nested item's line is not a
-    /// rename, and a rename on the heading's new line still is.
-    #[test]
-    fn the_heading_moves_with_lines_removed_above_it() {
-        let src = "/// Doc.\nmod m {\n    fn a() {}\n}";
-        let mut v = SymbolView::new(String::from("m"), String::from(src), 0, 3, 1, rust());
-        let undocumented = edit(src, "/// Doc.\n", "");
-        assert_eq!(
-            v.follow(undocumented.clone(), 2, rust(), None),
-            ViewUpdate::Kept
+        // Formatter collapsing many lines above while also touching the body.
+        let wide_src = "fn alpha(\n    a: u8,\n    b: u8,\n    c: u8,\n    d: u8,\n    e: u8,\n) {}\nfn beta() {\n    2\n}";
+        let mut v_fmt = SymbolView::new(
+            String::from("beta"),
+            String::from(wide_src),
+            7,
+            9,
+            1,
+            rust(),
         );
-        let nested = edit(&undocumented, "fn a", "fn ab");
-        assert_eq!(v.follow(nested.clone(), 3, rust(), None), ViewUpdate::Kept);
-        assert_eq!(
-            v.follow(edit(&nested, "mod m", "mod mm"), 4, rust(), None),
-            ViewUpdate::Renamed(String::from("m"))
-        );
-    }
-
-    /// A straddling edit that also collapses more lines above the symbol
-    /// than it has (a formatter's merged edit) still re-finds it where it
-    /// now is.
-    #[test]
-    fn a_straddling_edit_that_shifts_the_symbol_far_re_anchors_it() {
-        let src = "fn alpha(\n    a: u8,\n    b: u8,\n    c: u8,\n    d: u8,\n    e: u8,\n) {}\nfn beta() {\n    2\n}";
-        let mut v = SymbolView::new(String::from("beta"), String::from(src), 7, 9, 1, rust());
         let formatted = "fn alpha(a: u8, b: u8, c: u8, d: u8, e: u8) {}\nfn beta() {\n    3\n}";
         assert_eq!(
-            v.follow(String::from(formatted), 2, rust(), None),
+            v_fmt.follow(String::from(formatted), 2, rust(), None),
             ViewUpdate::Kept
         );
-        assert_eq!((v.first, v.last), (1, 3));
-    }
+        assert_eq!((v_fmt.first, v_fmt.last), (1, 3));
 
-    /// The caret moves an ambiguous span to where it was typed, and leaves
-    /// one that does not fit (a paste elsewhere) alone.
-    #[test]
-    fn the_caret_settles_an_ambiguous_span() {
-        let (old, new) = ("}\n\nfn", "}\n\n\nfn");
-        let span = single_edit_span(old, new).unwrap();
-        assert_eq!(span, (3, 0, 1));
-        assert_eq!(settle_on_caret(old, new, span, 2), (1, 0, 1));
-        assert_eq!(settle_on_caret(old, new, span, 6), span, "does not fit");
-        assert_eq!(caret_offset("ab\nçd", 1, 1), 5, "char col, byte offset");
-        assert_eq!(caret_offset("ab", 5, 0), 2, "past the end clamps");
+        // Direct deletion reports Gone.
+        let mut v_del = beta_view();
+        let gone = edit(SRC, "\n\nfn beta() {\n    2\n}", "");
+        assert_eq!(v_del.follow(gone, 2, rust(), None), ViewUpdate::Gone);
+
+        // Deleting `B::new` does not re-anchor to `A::new`.
+        let namesake_src = "impl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}";
+        let mut v_new = SymbolView::new(
+            String::from("new"),
+            String::from(namesake_src),
+            4,
+            4,
+            1,
+            rust(),
+        );
+        let gone_b = edit(namesake_src, "impl B {\n    fn new() {}\n}", "impl B {\n}");
+        assert_eq!(v_new.follow(gone_b, 2, rust(), None), ViewUpdate::Gone);
     }
 
     /// #1047: Rename Symbol (F2) or Replace All renames both the definition
