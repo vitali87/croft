@@ -601,6 +601,7 @@ fn stream_turn_with(
     // read timeout, an SSE error frame, or a token-limit cut all used to be
     // reported as a finished turn while the partial edit had been reverted.
     let mut clean_end = false;
+    let mut thinking = String::new();
     let mut truncated = false;
     let mut stream_error: Option<String> = None;
     // Total wall-clock ceiling: the transport's global timeout above bounds
@@ -660,7 +661,13 @@ fn stream_turn_with(
                 }
                 let choice = &v["choices"][0];
                 // Reasoning models stream `reasoning_content` apart from the
-                // answer; only the answer reaches the fence machine.
+                // answer; only the answer reaches the fence machine, the
+                // reasoning is kept for **Navigator: Show Thinking**.
+                for key in ["reasoning_content", "reasoning"] {
+                    if let Some(text) = choice["delta"][key].as_str() {
+                        thinking.push_str(text);
+                    }
+                }
                 if let Some(text) = choice["delta"]["content"].as_str()
                     && !text.is_empty()
                 {
@@ -687,6 +694,11 @@ fn stream_turn_with(
             }
             match v["type"].as_str().unwrap_or("") {
                 "content_block_delta" => {
+                    if v["delta"]["type"] == "thinking_delta"
+                        && let Some(text) = v["delta"]["thinking"].as_str()
+                    {
+                        thinking.push_str(text);
+                    }
                     if v["delta"]["type"] == "text_delta"
                         && let Some(text) = v["delta"]["text"].as_str()
                     {
@@ -714,6 +726,12 @@ fn stream_turn_with(
     }
     for event in fence.finish() {
         apply_fence_event(state, event);
+    }
+    if !thinking.trim().is_empty() {
+        let sink = state.lock().unwrap().events.clone();
+        if let Some(tx) = sink {
+            let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking));
+        }
     }
     let failure = if let Some(err) = stream_error {
         Some(err)

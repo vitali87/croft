@@ -640,6 +640,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         proactive_navigator_enabled,
         proactive_scanned,
         spawn_override,
+        thinking: _,
     } = &app.pair;
     assert!(host.is_none());
     assert!(models_rx.is_none());
@@ -3660,4 +3661,18 @@ fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
     app.maybe_seat_navigator();
     assert_eq!(crate::pair::local::reply_cap("http://h:1", "m"), 4321);
     crate::pair::local::configure(&Default::default());
+}
+
+/// **Navigator: Show Thinking** opens the last turn's reasoning in a popup,
+/// and says so in the status line when there is none.
+#[test]
+fn show_thinking_opens_the_last_turns_reasoning_in_a_popup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_navigator_thinking();
+    assert!(app.hover.popup.is_none());
+    assert!(app.status.contains("no reasoning"), "{}", app.status);
+    app.pair.thinking = String::from("weigh the options");
+    app.show_navigator_thinking();
+    assert!(app.hover.popup.is_some());
 }

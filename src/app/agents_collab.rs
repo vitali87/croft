@@ -166,6 +166,8 @@ pub(super) struct PairState {
     /// one comment box at the turn's origin when the turn ends (boxes are
     /// the navigator's single voice — there is no OUTPUT channel for it).
     pub(super) commentary_buf: String,
+    /// The reasoning of the navigator's last turn (replaced each turn).
+    pub(super) thinking: String,
     /// Where the current turn was invoked: (collab file key, 0-based row).
     /// Anchors the turn's commentary box.
     pub(super) turn_origin: Option<(String, usize)>,
@@ -237,6 +239,7 @@ impl PairState {
             last_check: None,
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
+            thinking: String::new(),
             turn_origin: None,
             notes_this_turn: 0,
             last_noted_file: None,
@@ -1586,6 +1589,9 @@ impl App {
                         self.pair.commentary_buf.push_str(text.trim_end());
                     }
                 }
+                crate::pair_host::PairEvent::Thinking(text) => {
+                    self.pair.thinking = text;
+                }
                 crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
                     let snippet: String = body.chars().take(60).collect();
                     self.status = format!("{name} commented on {file}:{}: {snippet}", row + 1);
@@ -1925,7 +1931,23 @@ impl App {
     /// goes (the local conversation, the claude session id), so do the
     /// comments, and the seat is replaced: its worker keeps the old
     /// conversation in memory until it is.
+    /// **Navigator: Show Thinking**: the last turn's reasoning in its own
+    /// popup (not the OUTPUT channel, which truncates long lines).
+    pub(super) fn show_navigator_thinking(&mut self) {
+        if self.pair.thinking.trim().is_empty() {
+            self.status = String::from("Navigator: no reasoning from the last turn");
+            return;
+        }
+        let area = self.editor.last_full_area;
+        let anchor = (area.x + 2, area.y + 1);
+        self.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+            self.pair.thinking.clone(),
+            anchor,
+        ));
+    }
+
     pub(super) fn new_navigator_conversation(&mut self) {
+        self.pair.thinking.clear();
         let Some(record) = crate::session::read_pair_record(&self.pair.record_path) else {
             self.status = String::from("Navigator: no seat is configured");
             return;

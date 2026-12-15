@@ -496,6 +496,9 @@ The model anchors a remark to a line with a NOTE fence
 - `✕ Ignore` (or `Shift+F4`) dismisses one box. "Navigator: Clear Comments"
   drops them all; "Navigator: New Conversation" also forgets what the model was
   told, for a fresh review.
+- "Navigator: Show Thinking" opens the last turn's reasoning (a reasoning
+  model's `reasoning_content`, or thinking blocks) in a popup of its own; it
+  never goes to OUTPUT.
 - Prose outside fences lands as one comment box at the turn's origin (the
   asked line, the yield caret, or the replied note) when the turn ends.
 - The OUTPUT channel ("Navigator") carries only diagnostics: prose whose
