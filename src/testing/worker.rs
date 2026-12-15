@@ -133,9 +133,12 @@ pub enum TestResponse {
     Refused,
     /// The worker reached a quiet discovery (#1841). Sent before anything
     /// else it does, so the drain can tell the request the Testing view
-    /// queued from any other's answers; when no runner claims the root,
-    /// nothing follows it.
-    QuietDiscovery,
+    /// queued from any other's answers; when `has_runner` is false, nothing
+    /// follows it and the empty panel explains that no runner was detected
+    /// (#955).
+    QuietDiscovery {
+        has_runner: bool,
+    },
     /// A coverage run's report, or why there is none. Sent before its
     /// `Finished`.
     Coverage(Result<crate::testing::coverage::Coverage, CoverageError>),

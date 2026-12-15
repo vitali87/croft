@@ -418,17 +418,39 @@ pub fn paint_scroll_cue(buf: &mut Buffer, card: &Card, t: Tones, total: usize, s
 
 /// The byte offsets in `hay` of the characters `query` matched, for the
 /// [`hit_style`] highlight: the first case-insensitive run of the whole
-/// query when there is one (what a typed word means), else the in-order
-/// subsequence the fuzzy filters accept, else nothing (a row kept for its
-/// keyword or its English title shows no highlight rather than a wrong one).
+/// query when there is one (what a typed word means); else, for a query of
+/// several words, each word on its own (#979: `toggle side` lights `Toggle`
+/// and `Side` in `View: Toggle Secondary Side Bar`, as VS Code does, in any
+/// order); else the in-order subsequence the fuzzy filters accept; else
+/// nothing (a row kept for its keyword or its English title shows no
+/// highlight rather than a wrong one).
 pub fn match_offsets(hay: &str, query: &str) -> Vec<usize> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
     }
     run_offsets(hay, query)
+        .or_else(|| word_offsets(hay, query))
         .or_else(|| crate::widgets::file_tree::subsequence_match(hay, query))
         .unwrap_or_default()
+}
+
+/// The offsets of each space-separated word of `query` in `hay`, a run of
+/// the word where there is one, else its subsequence; `None` for a single
+/// word, or when any word is missing.
+fn word_offsets(hay: &str, query: &str) -> Option<Vec<usize>> {
+    let mut words = query.split_whitespace().peekable();
+    words.next()?;
+    words.peek()?;
+    let mut offsets: Vec<usize> = Vec::new();
+    for word in query.split_whitespace() {
+        let hit = run_offsets(hay, word)
+            .or_else(|| crate::widgets::file_tree::subsequence_match(hay, word))?;
+        offsets.extend(hit);
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    Some(offsets)
 }
 
 /// The byte offsets of the first case-insensitive run of all of `query` in
@@ -814,6 +836,34 @@ mod tests {
         let text: Vec<&str> = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, ["To", "ggle"]);
         assert_eq!(spans[0].style, hit_style(t));
+    }
+
+    /// #979: a query of several words lights each word where it is, in any
+    /// order, as VS Code does; the phrase as typed still wins when it is
+    /// there, and a word that is nowhere lights nothing.
+    #[test]
+    fn several_words_light_each_word_on_its_own() {
+        let at = |hay: &str, word: &str| -> Vec<usize> {
+            let b = hay.find(word).unwrap();
+            (b..b + word.len()).collect()
+        };
+        let hay = "View: Toggle Secondary Side Bar";
+        let want: Vec<usize> = [at(hay, "Toggle"), at(hay, "Side")].concat();
+        assert_eq!(match_offsets(hay, "toggle side"), want);
+        assert_eq!(match_offsets(hay, "side toggle"), want, "any order");
+        let hay = "View: Toggle Terminal";
+        assert_eq!(
+            match_offsets(hay, "toggle terminal"),
+            at(hay, "Toggle Terminal"),
+            "the phrase as typed is one run"
+        );
+        let hay = "View: Toggle Word Wrap";
+        let want: Vec<usize> = [at(hay, "Toggle"), at(hay, "Wrap")].concat();
+        assert_eq!(match_offsets(hay, "wrap  toggle"), want);
+        assert_eq!(
+            match_offsets("View: Toggle Word Wrap", "wrap banana"),
+            Vec::<usize>::new()
+        );
     }
 
     /// Croft Loch: a matched character is the strong ink in bold, a step
