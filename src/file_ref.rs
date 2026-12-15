@@ -555,7 +555,7 @@ mod tests {
     /// Rust `::` identifiers out of `file_ref_at`.
     #[test]
     fn unicode_paths_pytest_node_ids_and_bare_candidates_match() {
-        let r = at("see shop/données.py:2 and shop/cart.py:16", 12).unwrap();
+        let r = file_ref_at("see shop/données.py:2 and shop/cart.py:16", 12).unwrap();
         assert_eq!((r.path.as_str(), r.line), ("shop/données.py", 2));
 
         let node = pytest_node_at(
@@ -571,9 +571,9 @@ mod tests {
                 test: "test_total".into(),
             }
         );
-        let r = at("FAILED tests/test_pricing.py::test_total", 20).unwrap();
+        let r = file_ref_at("FAILED tests/test_pricing.py::test_total", 20).unwrap();
         assert_eq!((r.path.as_str(), r.line), ("tests/test_pricing.py", 1));
-        assert!(at("std::fmt::Display", 5).is_none());
+        assert!(file_ref_at("std::fmt::Display", 5).is_none());
 
         assert!(bare_path_candidates_at(" M Makefile", 5).contains(&String::from("Makefile")));
         assert!(
