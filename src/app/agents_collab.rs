@@ -113,9 +113,6 @@ impl CollabState {
     }
 }
 
-/// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
-/// workspace's pair record, the single-host lock, the turn being streamed
-/// and the notes it left, and the proactive looks.
 /// A pair record's seat-defining fields: provider, server address, model and
 /// context window.
 pub(super) type SeatKey = (
@@ -134,6 +131,9 @@ fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
     )
 }
 
+/// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
+/// workspace's pair record, the single-host lock, the turn being streamed
+/// and the notes it left, and the proactive looks.
 pub(super) struct PairState {
     /// The resident navigator (docs/MULTIPLAYER.md): the in-process pilot
     /// host, seated while the workspace's pair record is enabled. Dropping
