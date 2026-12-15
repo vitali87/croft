@@ -1179,15 +1179,14 @@ impl App {
             return Vec::new();
         };
         let icons = self.sidebar_areas.activity_icons;
-        // The activity bar is all-or-nothing: emit its icons only when every
-        // icon that is always there is laid out (a partial bar would look
-        // broken). When it's hidden (Customize Layout / Zen) the blocks are
-        // zero-width and skipped, but the layout toolbar icons below still
-        // emit independently.
-        let activity_ready = ActivityIcon::ALL
-            .into_iter()
-            .filter(|icon| !icon.optional())
-            .all(|icon| icons[icon].width > 0);
+        // The activity bar emits its icons once it is laid out. When it's
+        // hidden (Customize Layout / Zen) the blocks are all zero-width and
+        // skipped, but the layout toolbar icons below still emit
+        // independently. A bar the bottom panel shortens (Left/Right panel
+        // alignment, #1429) lays out only the icons that fit above the
+        // panel: those still show, and the rest are skipped with their
+        // badges, so no picture lands on the panel.
+        let activity_ready = icons.all().iter().any(|block| block.width > 0);
         // The shortcuts modal and file finder are centered over the editor
         // column, not the far-left activity bar, so the icons stay visible
         // beside them. Suppress an icon only when its block actually
@@ -1223,6 +1222,9 @@ impl App {
             // Dropping one from the list when its count hits zero shifts the
             // emit positions, which arms the overlay's move-detection clear.
             for icon in ActivityIcon::ALL {
+                if icons[icon].width == 0 {
+                    continue;
+                }
                 if let Some(badge) = self.activity_badges[icon as usize].placed(icons[icon]) {
                     blocks.push(badge);
                 }
