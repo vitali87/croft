@@ -2778,319 +2778,6 @@ mod tests {
         );
     }
 
-    /// A relay that hangs up must be visible: EOF on the drain marks the
-    /// channel dead and the session disconnected, so the app can drop it
-    /// and reconnect. EOF used to read exactly like an idle socket, so a
-    /// guest kept typing into a buffer whose ops reached nobody — with
-    /// saves still gated, the work existed only in RAM.
-    #[test]
-    fn a_dead_relay_marks_the_session_disconnected() {
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("dead.collab.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let mut session = CollabSession::new(
-            CollabChannel::connect(&socket, CollabRole::Guest).expect("connects"),
-            String::from("guest"),
-        );
-        let (peer, _) = listener.accept().unwrap();
-        let _ = session.poll(|_| None);
-        assert!(
-            !session.disconnected(),
-            "a healthy idle channel must not read as dead"
-        );
-        drop(peer); // the relay dies
-        // The hangup is the KERNEL's to deliver: on a loaded box a single
-        // nonblocking poll can land before the EOF is readable and observe
-        // nothing (#125, twice on CI). Poll until the latch flips or a real
-        // deadline passes — the state-gated wait #109/#110 established.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !session.disconnected() && std::time::Instant::now() < deadline {
-            let _ = session.poll(|_| None);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            session.disconnected(),
-            "EOF from the relay must mark the session disconnected"
-        );
-    }
-
-    /// Site ids are identity: a restarted owner re-allocating from the same
-    /// fixed counter re-issues ids that surviving guests already hold,
-    /// which permanently breaks convergence. Seeding the counter from the
-    /// owner's process id keeps every owner incarnation's allocations
-    /// disjoint.
-    #[test]
-    fn an_owner_seeds_site_ids_from_its_process_id() {
-        let (_dir, mut owner, mut guest) = session_pair();
-        guest.request_file("src/f.rs");
-        pump(&mut owner, &mut guest, "abc", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
-        });
-        let expected = ((std::process::id() as u64) << 32) | (OWNER_SITE + 1);
-        assert_eq!(
-            guest.my_site_ids(),
-            vec![expected],
-            "the first allocated site id must come from the pid-seeded range"
-        );
-    }
-
-    /// A timed-out bootstrap is a latch, not a moment: the app's tick
-    /// re-requests any open file that is neither live nor bootstrapping, so
-    /// a timeout that merely forgot the file sent the guest straight back
-    /// into the 3s input gate, forever — unable to ever type or save. After
-    /// the give-up, request_file must be a no-op; only an explicit rejoin
-    /// (the collab agent's collab_open retry) re-arms the bootstrap.
-    #[test]
-    fn a_timed_out_file_stays_local_only_through_re_requests() {
-        let (_dir, _owner, mut guest) = session_pair();
-        guest.request_file("src/f.rs");
-        let deadline =
-            std::time::Instant::now() + BOOTSTRAP_TIMEOUT + std::time::Duration::from_secs(3);
-        loop {
-            let events = guest.poll(|_| None);
-            if events
-                .iter()
-                .any(|e| matches!(e, CollabEvent::BootstrapTimedOut { .. }))
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bootstrap never timed out"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        // The app tick re-requests unshared open files: a no-op now.
-        guest.request_file("src/f.rs");
-        assert!(
-            !guest.is_bootstrapping("src/f.rs"),
-            "a re-request after the give-up must not re-arm the input gate"
-        );
-        assert!(guest.is_local_only("src/f.rs"));
-        // An explicit rejoin starts a fresh bootstrap.
-        guest.rejoin_file("src/f.rs");
-        assert!(guest.is_bootstrapping("src/f.rs"));
-    }
-
-    /// An unanswered resend backs off (a guest cannot tell a lost request
-    /// from a large reply still arriving, and a fixed 500ms cadence made
-    /// the owner re-serialize the whole document while a slow snapshot was
-    /// already in flight) - but the backoff is capped so the schedule still
-    /// fits inside [`BOOTSTRAP_TIMEOUT`]. Unbounded doubling put the third
-    /// resend past the deadline: an owner whose relay connection registered
-    /// between 1.5s and 3s was never re-asked, and the guest silently
-    /// degraded that file to local-only editing.
-    #[test]
-    fn snapshot_resend_backs_off_but_stays_inside_the_bootstrap_window() {
-        use std::time::{Duration, Instant};
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("s.collab.sock");
-        {
-            let s = socket.clone();
-            std::thread::spawn(move || {
-                let _ = relay_serve(&s);
-            });
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut guest = loop {
-            if let Some(ch) = CollabChannel::connect(&socket, CollabRole::Guest) {
-                break CollabSession::new(ch, "guest".into());
-            }
-            assert!(Instant::now() < deadline, "relay never came up");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        guest.request_file("src/f.rs");
-        // Fire three resends back to back (pulling the timer into the past
-        // each time) and read how far out each one rescheduled itself.
-        let mut waits: Vec<Duration> = Vec::new();
-        for _ in 0..3 {
-            {
-                let Some(DocState::Bootstrapping {
-                    resend_at,
-                    deadline,
-                    ..
-                }) = guest.docs.get_mut("src/f.rs")
-                else {
-                    panic!("guest must still be bootstrapping");
-                };
-                *resend_at = Instant::now() - Duration::from_millis(1);
-                *deadline = Instant::now() + Duration::from_secs(60);
-            }
-            let _ = guest.poll(|_| None);
-            let Some(DocState::Bootstrapping { resend_at, .. }) = guest.docs.get("src/f.rs") else {
-                panic!("guest must still be bootstrapping");
-            };
-            waits.push(resend_at.saturating_duration_since(Instant::now()));
-        }
-        assert!(
-            waits[0] > SNAPSHOT_RESEND,
-            "an unanswered resend must back off past the initial cadence, got {waits:?}"
-        );
-        for w in &waits {
-            assert!(
-                *w <= Duration::from_secs(1),
-                "the backoff must cap at 1s so every resend fits inside the \
-                 bootstrap window, got {waits:?}"
-            );
-        }
-        // And the capped schedule provably fits: initial wait plus two
-        // capped waits still lands the third resend before the deadline.
-        assert!(
-            SNAPSHOT_RESEND + Duration::from_secs(2) < BOOTSTRAP_TIMEOUT,
-            "the resend schedule no longer fits inside BOOTSTRAP_TIMEOUT"
-        );
-    }
-
-    /// A SnapshotRequest broadcast before the owner is reachable is not
-    /// lost for good: the relay has no replay, so the guest must re-send
-    /// while bootstrapping and an owner that appears moments later still
-    /// answers.
-    #[test]
-    fn guest_resends_snapshot_request_until_an_owner_answers() {
-        use std::time::{Duration, Instant};
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("s.collab.sock");
-        {
-            let s = socket.clone();
-            std::thread::spawn(move || {
-                let _ = relay_serve(&s);
-            });
-        }
-        // A registered observer proves when the relay has actually
-        // broadcast the request (frames broadcast when the relay reads
-        // them, not when the guest writes them).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut observer = loop {
-            if let Some(ch) = CollabChannel::connect(&socket, CollabRole::Guest) {
-                break ch;
-            }
-            assert!(Instant::now() < deadline, "relay never came up");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let mut guest = CollabSession::new(
-            CollabChannel::connect(&socket, CollabRole::Guest).expect("guest connects"),
-            "guest".into(),
-        );
-        guest.request_file("src/f.rs");
-        // Once the observer sees the request, the broadcast is over — and
-        // no owner was connected to receive it. That copy is gone forever.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !observer
-            .drain()
-            .iter()
-            .any(|m| matches!(m, CollabMsg::SnapshotRequest { .. }))
-        {
-            assert!(Instant::now() < deadline, "relay never broadcast");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let mut owner = CollabSession::new(
-            CollabChannel::connect(&socket, CollabRole::Owner).expect("owner connects"),
-            "owner".into(),
-        );
-        let (_, ge) = pump(&mut owner, &mut guest, "hello world", |_, ge| {
-            ge.iter().any(|e| {
-                matches!(
-                    e,
-                    CollabEvent::Bootstrapped { .. } | CollabEvent::BootstrapTimedOut { .. }
-                )
-            })
-        });
-        assert!(
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. })),
-            "guest gave up instead of re-sending: {ge:?}"
-        );
-    }
-
-    /// End-to-end transport: two participants connected through the relay
-    /// exchange an op and converge, with the relay never inspecting it.
-    #[test]
-    fn ops_converge_through_the_relay() {
-        use crate::session_host::{Frame, FrameReader};
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
-        use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("c.collab.sock");
-        {
-            let s = socket.clone();
-            std::thread::spawn(move || {
-                let _ = relay_serve(&s);
-            });
-        }
-        // Wait for the relay to bind.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut ca = loop {
-            if let Ok(s) = UnixStream::connect(&socket) {
-                break s;
-            }
-            assert!(Instant::now() < deadline, "relay never came up");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let mut cb = UnixStream::connect(&socket).expect("second client connects");
-        ca.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        cb.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-
-        let mut a = CollabDoc::new(1, "abc");
-        let mut b = a.fork(2);
-
-        // Read framed envelopes off a stream until one arrives.
-        fn read_envelope(stream: &mut UnixStream, reader: &mut FrameReader) -> Envelope {
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = stream.read(&mut buf).expect("relay delivers a frame");
-                for frame in reader.push(&buf[..n]) {
-                    if let Frame::Bytes(payload) = frame {
-                        return serde_json::from_slice(&payload).unwrap();
-                    }
-                }
-            }
-        }
-        let mut reader_a = FrameReader::new();
-        let mut reader_b = FrameReader::new();
-
-        // B edits first and A waits for the forwarded frame: `connect`
-        // returning does not mean the accept loop has registered a client
-        // yet, but A *receiving* B's envelope proves both ends are
-        // registered (B to be forwarded from, A to be forwarded to), so
-        // A's own send below cannot fall into the registration window.
-        // (Live participants tolerate that window by design: joining the
-        // relay only promises messages sent after the join completes, and
-        // the bootstrap handshake is what synchronizes real sessions.)
-        let op_b = b.local_insert(0, "Y"); // b: "Yabc"
-        cb.write_all(
-            &Envelope {
-                file: "f.rs".into(),
-                site: 2,
-                op: op_b,
-            }
-            .encode(),
-        )
-        .unwrap();
-        a.apply_remote(&read_envelope(&mut ca, &mut reader_a).op);
-        assert_eq!(a.text(), "Yabc");
-
-        // Now the reverse direction: A edits, B integrates, both converge.
-        let op_a = a.local_insert(4, "Z"); // a: "YabcZ"
-        ca.write_all(
-            &Envelope {
-                file: "f.rs".into(),
-                site: 1,
-                op: op_a,
-            }
-            .encode(),
-        )
-        .unwrap();
-        let got = read_envelope(&mut cb, &mut reader_b);
-        b.apply_remote(&got.op);
-
-        assert_eq!(got.file, "f.rs");
-        assert_eq!(b.text(), a.text());
-        assert_eq!(b.text(), "YabcZ");
-    }
-
     /// A collab relay must stay alive while any client is connected, survive a
     /// brief disconnect inside its idle grace period, and then unlink its
     /// socket and exit once idle past the grace period (#1099).
@@ -3461,5 +3148,318 @@ mod tests {
             !probe_relay_alive(&socket),
             "after shutdown the probe observes the socket dead"
         );
+    }
+
+    /// A relay that hangs up must be visible: EOF on the drain marks the
+    /// channel dead and the session disconnected, so the app can drop it
+    /// and reconnect. EOF used to read exactly like an idle socket, so a
+    /// guest kept typing into a buffer whose ops reached nobody — with
+    /// saves still gated, the work existed only in RAM.
+    #[test]
+    fn a_dead_relay_marks_the_session_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dead.collab.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut session = CollabSession::new(
+            CollabChannel::connect(&socket, CollabRole::Guest).expect("connects"),
+            String::from("guest"),
+        );
+        let (peer, _) = listener.accept().unwrap();
+        let _ = session.poll(|_| None);
+        assert!(
+            !session.disconnected(),
+            "a healthy idle channel must not read as dead"
+        );
+        drop(peer); // the relay dies
+        // The hangup is the KERNEL's to deliver: on a loaded box a single
+        // nonblocking poll can land before the EOF is readable and observe
+        // nothing (#125, twice on CI). Poll until the latch flips or a real
+        // deadline passes — the state-gated wait #109/#110 established.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.disconnected() && std::time::Instant::now() < deadline {
+            let _ = session.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            session.disconnected(),
+            "EOF from the relay must mark the session disconnected"
+        );
+    }
+
+    /// Site ids are identity: a restarted owner re-allocating from the same
+    /// fixed counter re-issues ids that surviving guests already hold,
+    /// which permanently breaks convergence. Seeding the counter from the
+    /// owner's process id keeps every owner incarnation's allocations
+    /// disjoint.
+    #[test]
+    fn an_owner_seeds_site_ids_from_its_process_id() {
+        let (_dir, mut owner, mut guest) = session_pair();
+        guest.request_file("src/f.rs");
+        pump(&mut owner, &mut guest, "abc", |_, ge| {
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
+        });
+        let expected = ((std::process::id() as u64) << 32) | (OWNER_SITE + 1);
+        assert_eq!(
+            guest.my_site_ids(),
+            vec![expected],
+            "the first allocated site id must come from the pid-seeded range"
+        );
+    }
+
+    /// A timed-out bootstrap is a latch, not a moment: the app's tick
+    /// re-requests any open file that is neither live nor bootstrapping, so
+    /// a timeout that merely forgot the file sent the guest straight back
+    /// into the 3s input gate, forever — unable to ever type or save. After
+    /// the give-up, request_file must be a no-op; only an explicit rejoin
+    /// (the collab agent's collab_open retry) re-arms the bootstrap.
+    #[test]
+    fn a_timed_out_file_stays_local_only_through_re_requests() {
+        let (_dir, _owner, mut guest) = session_pair();
+        guest.request_file("src/f.rs");
+        let deadline =
+            std::time::Instant::now() + BOOTSTRAP_TIMEOUT + std::time::Duration::from_secs(3);
+        loop {
+            let events = guest.poll(|_| None);
+            if events
+                .iter()
+                .any(|e| matches!(e, CollabEvent::BootstrapTimedOut { .. }))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bootstrap never timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The app tick re-requests unshared open files: a no-op now.
+        guest.request_file("src/f.rs");
+        assert!(
+            !guest.is_bootstrapping("src/f.rs"),
+            "a re-request after the give-up must not re-arm the input gate"
+        );
+        assert!(guest.is_local_only("src/f.rs"));
+        // An explicit rejoin starts a fresh bootstrap.
+        guest.rejoin_file("src/f.rs");
+        assert!(guest.is_bootstrapping("src/f.rs"));
+    }
+
+    /// An unanswered resend backs off (a guest cannot tell a lost request
+    /// from a large reply still arriving, and a fixed 500ms cadence made
+    /// the owner re-serialize the whole document while a slow snapshot was
+    /// already in flight) - but the backoff is capped so the schedule still
+    /// fits inside [`BOOTSTRAP_TIMEOUT`]. Unbounded doubling put the third
+    /// resend past the deadline: an owner whose relay connection registered
+    /// between 1.5s and 3s was never re-asked, and the guest silently
+    /// degraded that file to local-only editing.
+    #[test]
+    fn snapshot_resend_backs_off_but_stays_inside_the_bootstrap_window() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.collab.sock");
+        {
+            let s = socket.clone();
+            std::thread::spawn(move || {
+                let _ = relay_serve(&s);
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guest = loop {
+            if let Some(ch) = CollabChannel::connect(&socket, CollabRole::Guest) {
+                break CollabSession::new(ch, "guest".into());
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        guest.request_file("src/f.rs");
+        // Fire three resends back to back (pulling the timer into the past
+        // each time) and read how far out each one rescheduled itself.
+        let mut waits: Vec<Duration> = Vec::new();
+        for _ in 0..3 {
+            {
+                let Some(DocState::Bootstrapping {
+                    resend_at,
+                    deadline,
+                    ..
+                }) = guest.docs.get_mut("src/f.rs")
+                else {
+                    panic!("guest must still be bootstrapping");
+                };
+                *resend_at = Instant::now() - Duration::from_millis(1);
+                *deadline = Instant::now() + Duration::from_secs(60);
+            }
+            let _ = guest.poll(|_| None);
+            let Some(DocState::Bootstrapping { resend_at, .. }) = guest.docs.get("src/f.rs") else {
+                panic!("guest must still be bootstrapping");
+            };
+            waits.push(resend_at.saturating_duration_since(Instant::now()));
+        }
+        assert!(
+            waits[0] > SNAPSHOT_RESEND,
+            "an unanswered resend must back off past the initial cadence, got {waits:?}"
+        );
+        for w in &waits {
+            assert!(
+                *w <= Duration::from_secs(1),
+                "the backoff must cap at 1s so every resend fits inside the \
+                 bootstrap window, got {waits:?}"
+            );
+        }
+        // And the capped schedule provably fits: initial wait plus two
+        // capped waits still lands the third resend before the deadline.
+        assert!(
+            SNAPSHOT_RESEND + Duration::from_secs(2) < BOOTSTRAP_TIMEOUT,
+            "the resend schedule no longer fits inside BOOTSTRAP_TIMEOUT"
+        );
+    }
+
+    /// A SnapshotRequest broadcast before the owner is reachable is not
+    /// lost for good: the relay has no replay, so the guest must re-send
+    /// while bootstrapping and an owner that appears moments later still
+    /// answers.
+    #[test]
+    fn guest_resends_snapshot_request_until_an_owner_answers() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.collab.sock");
+        {
+            let s = socket.clone();
+            std::thread::spawn(move || {
+                let _ = relay_serve(&s);
+            });
+        }
+        // A registered observer proves when the relay has actually
+        // broadcast the request (frames broadcast when the relay reads
+        // them, not when the guest writes them).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observer = loop {
+            if let Some(ch) = CollabChannel::connect(&socket, CollabRole::Guest) {
+                break ch;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&socket, CollabRole::Guest).expect("guest connects"),
+            "guest".into(),
+        );
+        guest.request_file("src/f.rs");
+        // Once the observer sees the request, the broadcast is over — and
+        // no owner was connected to receive it. That copy is gone forever.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !observer
+            .drain()
+            .iter()
+            .any(|m| matches!(m, CollabMsg::SnapshotRequest { .. }))
+        {
+            assert!(Instant::now() < deadline, "relay never broadcast");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut owner = CollabSession::new(
+            CollabChannel::connect(&socket, CollabRole::Owner).expect("owner connects"),
+            "owner".into(),
+        );
+        let (_, ge) = pump(&mut owner, &mut guest, "hello world", |_, ge| {
+            ge.iter().any(|e| {
+                matches!(
+                    e,
+                    CollabEvent::Bootstrapped { .. } | CollabEvent::BootstrapTimedOut { .. }
+                )
+            })
+        });
+        assert!(
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. })),
+            "guest gave up instead of re-sending: {ge:?}"
+        );
+    }
+
+    /// End-to-end transport: two participants connected through the relay
+    /// exchange an op and converge, with the relay never inspecting it.
+    #[test]
+    fn ops_converge_through_the_relay() {
+        use crate::session_host::{Frame, FrameReader};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("c.collab.sock");
+        {
+            let s = socket.clone();
+            std::thread::spawn(move || {
+                let _ = relay_serve(&s);
+            });
+        }
+        // Wait for the relay to bind.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ca = loop {
+            if let Ok(s) = UnixStream::connect(&socket) {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut cb = UnixStream::connect(&socket).expect("second client connects");
+        ca.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        cb.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let mut a = CollabDoc::new(1, "abc");
+        let mut b = a.fork(2);
+
+        // Read framed envelopes off a stream until one arrives.
+        fn read_envelope(stream: &mut UnixStream, reader: &mut FrameReader) -> Envelope {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("relay delivers a frame");
+                for frame in reader.push(&buf[..n]) {
+                    if let Frame::Bytes(payload) = frame {
+                        return serde_json::from_slice(&payload).unwrap();
+                    }
+                }
+            }
+        }
+        let mut reader_a = FrameReader::new();
+        let mut reader_b = FrameReader::new();
+
+        // B edits first and A waits for the forwarded frame: `connect`
+        // returning does not mean the accept loop has registered a client
+        // yet, but A *receiving* B's envelope proves both ends are
+        // registered (B to be forwarded from, A to be forwarded to), so
+        // A's own send below cannot fall into the registration window.
+        // (Live participants tolerate that window by design: joining the
+        // relay only promises messages sent after the join completes, and
+        // the bootstrap handshake is what synchronizes real sessions.)
+        let op_b = b.local_insert(0, "Y"); // b: "Yabc"
+        cb.write_all(
+            &Envelope {
+                file: "f.rs".into(),
+                site: 2,
+                op: op_b,
+            }
+            .encode(),
+        )
+        .unwrap();
+        a.apply_remote(&read_envelope(&mut ca, &mut reader_a).op);
+        assert_eq!(a.text(), "Yabc");
+
+        // Now the reverse direction: A edits, B integrates, both converge.
+        let op_a = a.local_insert(4, "Z"); // a: "YabcZ"
+        ca.write_all(
+            &Envelope {
+                file: "f.rs".into(),
+                site: 1,
+                op: op_a,
+            }
+            .encode(),
+        )
+        .unwrap();
+        let got = read_envelope(&mut cb, &mut reader_b);
+        b.apply_remote(&got.op);
+
+        assert_eq!(got.file, "f.rs");
+        assert_eq!(b.text(), a.text());
+        assert_eq!(b.text(), "YabcZ");
     }
 }
