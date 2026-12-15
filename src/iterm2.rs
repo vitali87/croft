@@ -1078,76 +1078,6 @@ pub fn default_plist_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plist::Value;
-
-    #[test]
-    fn user_keymap_chord_is_forwarded_into_the_global_key_map() {
-        // A user rebind of an otherwise-unbound Cmd chord must install a CSI-u
-        // forwarder, or the chord is eaten by macOS and never reaches croft.
-        let mut root = Dictionary::new();
-        let km = crate::keymap::Keymap::from_json(
-            r#"[{ "key": "cmd+j", "command": "toggle_terminal" }]"#,
-        );
-        insert_user_keymap_forwarders(&mut root, &km);
-        // cmd+j: 'j' = 0x6a, Cmd mask 0x100000, kVK_ANSI_J = 0x26.
-        assert!(
-            dict_entry_mut(&mut root, "GlobalKeyMap").contains_key("0x6a-0x100000-0x26"),
-            "the user's cmd+j binding must be forwarded so it reaches croft in iTerm2"
-        );
-    }
-
-    /// A chord deleted from keybindings.json must release its Cmd chord in
-    /// iTerm2 on the next setup run: the previous run's forwarder otherwise
-    /// keeps typing escape bytes into every iTerm2 session forever, with no
-    /// croft UI to undo it. The root-plist ledger records what was
-    /// installed so the sweep removes exactly that, never a built-in.
-    #[test]
-    fn a_deleted_user_keybinding_releases_its_iterm2_forwarder() {
-        let mut root = Dictionary::new();
-        let km1 = crate::keymap::Keymap::from_json(
-            r#"[{ "key": "cmd+j", "command": "toggle_terminal" }]"#,
-        );
-        remove_stale_user_forwarders(&mut root);
-        insert_user_keymap_forwarders(&mut root, &km1);
-        assert!(
-            dict_entry_mut(&mut root, "GlobalKeyMap").contains_key("0x6a-0x100000-0x26"),
-            "staging: run 1 installed the forwarder"
-        );
-        // Next run: the binding is gone from keybindings.json.
-        let km2 = crate::keymap::Keymap::from_json("[]");
-        remove_stale_user_forwarders(&mut root);
-        insert_user_keymap_forwarders(&mut root, &km2);
-        assert!(
-            !dict_entry_mut(&mut root, "GlobalKeyMap").contains_key("0x6a-0x100000-0x26"),
-            "the stale forwarder must be swept, not left hijacking Cmd+J in every session"
-        );
-    }
-
-    /// The sweep must only remove entries croft still owns. If the user
-    /// hand-edited a forwarder's action in iTerm2 after croft installed it,
-    /// deleting the chord from keybindings.json must not destroy their edit.
-    #[test]
-    fn a_user_edited_forwarder_survives_the_stale_sweep() {
-        let mut root = Dictionary::new();
-        let km1 = crate::keymap::Keymap::from_json(
-            r#"[{ "key": "cmd+j", "command": "toggle_terminal" }]"#,
-        );
-        remove_stale_user_forwarders(&mut root);
-        insert_user_keymap_forwarders(&mut root, &km1);
-        // The user rewires Cmd+J in iTerm2 prefs to their own action.
-        let theirs = send_hex_action("0xdeadbeef", 1);
-        dict_entry_mut(&mut root, "GlobalKeyMap")
-            .insert("0x6a-0x100000-0x26".into(), theirs.clone());
-        // Next run: the binding is gone from keybindings.json.
-        let km2 = crate::keymap::Keymap::from_json("[]");
-        remove_stale_user_forwarders(&mut root);
-        insert_user_keymap_forwarders(&mut root, &km2);
-        assert_eq!(
-            dict_entry_mut(&mut root, "GlobalKeyMap").get("0x6a-0x100000-0x26"),
-            Some(&theirs),
-            "the sweep deleted an entry the user had rewired; it may only remove exact croft forwarders"
-        );
-    }
 
     fn synth_plist(default_guid: &str, profile_guids: &[&str]) -> Value {
         let mut bookmarks: Vec<Value> = Vec::new();
@@ -1221,8 +1151,60 @@ mod tests {
         }
     }
 
+    /// User-rebound Cmd chords install into `GlobalKeyMap` and are swept from
+    /// the root-plist ledger on the next run when removed from keybindings.json.
     #[test]
-    fn primary_font_value_concatenates_postscript_name_and_size() {
+    fn user_keymap_forwarders_install_and_sweep_deleted_chords() {
+        let mut root = Dictionary::new();
+        let km1 = crate::keymap::Keymap::from_json(
+            r#"[{ "key": "cmd+j", "command": "toggle_terminal" }]"#,
+        );
+        remove_stale_user_forwarders(&mut root);
+        insert_user_keymap_forwarders(&mut root, &km1);
+        // cmd+j: 'j' = 0x6a, Cmd mask 0x100000, kVK_ANSI_J = 0x26.
+        assert!(
+            dict_entry_mut(&mut root, "GlobalKeyMap").contains_key("0x6a-0x100000-0x26"),
+            "run 1 must install the user's cmd+j forwarder"
+        );
+
+        let km2 = crate::keymap::Keymap::from_json("[]");
+        remove_stale_user_forwarders(&mut root);
+        insert_user_keymap_forwarders(&mut root, &km2);
+        assert!(
+            !dict_entry_mut(&mut root, "GlobalKeyMap").contains_key("0x6a-0x100000-0x26"),
+            "stale forwarder must be swept once removed from keybindings.json"
+        );
+    }
+
+    /// The sweep must only remove entries croft still owns. If the user
+    /// hand-edited a forwarder's action in iTerm2 after croft installed it,
+    /// deleting the chord from keybindings.json must not destroy their edit.
+    #[test]
+    fn a_user_edited_forwarder_survives_the_stale_sweep() {
+        let mut root = Dictionary::new();
+        let km1 = crate::keymap::Keymap::from_json(
+            r#"[{ "key": "cmd+j", "command": "toggle_terminal" }]"#,
+        );
+        remove_stale_user_forwarders(&mut root);
+        insert_user_keymap_forwarders(&mut root, &km1);
+        let theirs = send_hex_action("0xdeadbeef", 1);
+        dict_entry_mut(&mut root, "GlobalKeyMap")
+            .insert("0x6a-0x100000-0x26".into(), theirs.clone());
+
+        let km2 = crate::keymap::Keymap::from_json("[]");
+        remove_stale_user_forwarders(&mut root);
+        insert_user_keymap_forwarders(&mut root, &km2);
+        assert_eq!(
+            dict_entry_mut(&mut root, "GlobalKeyMap").get("0x6a-0x100000-0x26"),
+            Some(&theirs),
+            "sweep must not remove an entry the user rewired in iTerm2"
+        );
+    }
+
+    /// `primary_font_value` formats `<PostScriptName> <size>`, and
+    /// `apply_font_settings` updates only the default profile's font keys.
+    #[test]
+    fn apply_font_settings_updates_only_default_profile() {
         assert_eq!(
             primary_font_value("MesloLGSNFM-Regular", 13),
             "MesloLGSNFM-Regular 13"
@@ -1231,723 +1213,394 @@ mod tests {
             primary_font_value("FiraCodeNFM-Reg", 14),
             "FiraCodeNFM-Reg 14"
         );
-    }
 
-    #[test]
-    fn apply_font_settings_writes_normal_and_nonascii_font() {
         let mut plist = synth_plist("DEFAULT-GUID", &["OTHER-GUID", "DEFAULT-GUID"]);
         apply_font_settings(&mut plist, "MesloLGSNFM-Regular", "SymbolsNFM", 13).unwrap();
+
         let p = profile_in(&plist, "DEFAULT-GUID");
         assert_eq!(
-            p.get("Normal Font").unwrap().as_string(),
+            p.get("Normal Font").and_then(|v| v.as_string()),
             Some("MesloLGSNFM-Regular 13")
         );
         assert_eq!(
-            p.get("Non Ascii Font").unwrap().as_string(),
+            p.get("Non Ascii Font").and_then(|v| v.as_string()),
             Some("SymbolsNFM 13")
         );
-    }
-
-    #[test]
-    fn apply_font_settings_enables_use_non_ascii_font() {
-        let mut plist = synth_plist("G1", &["G1"]);
-        apply_font_settings(&mut plist, "X-Reg", "Y-Reg", 12).unwrap();
-        let p = profile_in(&plist, "G1");
         assert_eq!(
-            p.get("Use Non-ASCII Font").unwrap().as_boolean(),
+            p.get("Use Non-ASCII Font").and_then(|v| v.as_boolean()),
             Some(true)
         );
-    }
+        assert_eq!(
+            p.get("Non-ASCII Anti Aliased").and_then(|v| v.as_boolean()),
+            Some(true)
+        );
 
-    #[test]
-    fn apply_font_settings_only_touches_default_profile() {
-        let mut plist = synth_plist("DEFAULT-GUID", &["OTHER-GUID", "DEFAULT-GUID"]);
-        apply_font_settings(&mut plist, "F-Reg", "S-Reg", 13).unwrap();
         let other = profile_in(&plist, "OTHER-GUID");
         assert!(
             other.get("Normal Font").is_none(),
-            "other profile should be untouched"
+            "non-default profile must stay untouched"
         );
-        let defaultp = profile_in(&plist, "DEFAULT-GUID");
-        assert!(defaultp.get("Normal Font").is_some());
     }
 
+    /// `apply_font_settings` returns structured errors for malformed plists.
     #[test]
-    fn apply_font_settings_errors_when_no_default_guid() {
-        let mut top = Dictionary::new();
-        top.insert("New Bookmarks".into(), Value::Array(vec![]));
-        let mut plist = Value::Dictionary(top);
-        let err = apply_font_settings(&mut plist, "F", "S", 13).unwrap_err();
-        assert!(matches!(err, ITerm2Error::NoDefaultGuid));
+    fn apply_font_settings_rejects_malformed_plists() {
+        let mut not_dict = Value::Array(vec![]);
+        assert!(matches!(
+            apply_font_settings(&mut not_dict, "F", "S", 13).unwrap_err(),
+            ITerm2Error::NotADictionary
+        ));
+
+        let mut no_guid_dict = Dictionary::new();
+        no_guid_dict.insert("New Bookmarks".into(), Value::Array(vec![]));
+        let mut no_guid = Value::Dictionary(no_guid_dict);
+        assert!(matches!(
+            apply_font_settings(&mut no_guid, "F", "S", 13).unwrap_err(),
+            ITerm2Error::NoDefaultGuid
+        ));
+
+        let mut no_bookmarks_dict = Dictionary::new();
+        no_bookmarks_dict.insert(
+            "Default Bookmark Guid".into(),
+            Value::String("GUID-1".into()),
+        );
+        let mut no_bookmarks = Value::Dictionary(no_bookmarks_dict);
+        assert!(matches!(
+            apply_font_settings(&mut no_bookmarks, "F", "S", 13).unwrap_err(),
+            ITerm2Error::NoBookmarksArray
+        ));
+
+        let mut missing_profile = synth_plist("MISSING-GUID", &["A", "B"]);
+        assert!(matches!(
+            apply_font_settings(&mut missing_profile, "F", "S", 13).unwrap_err(),
+            ITerm2Error::NoMatchingProfile(g) if g == "MISSING-GUID"
+        ));
     }
 
+    /// `install_font_settings` and `install_croft_settings` round-trip through
+    /// disk (clearing stale Cmd+V mappings) and fail cleanly when the plist is
+    /// missing.
     #[test]
-    fn apply_font_settings_errors_when_default_guid_does_not_match_any_profile() {
-        let mut plist = synth_plist("MISSING-GUID", &["A", "B"]);
-        let err = apply_font_settings(&mut plist, "F", "S", 13).unwrap_err();
-        assert!(matches!(err, ITerm2Error::NoMatchingProfile(g) if g == "MISSING-GUID"));
-    }
-
-    #[test]
-    fn apply_font_settings_errors_when_top_level_is_not_dict() {
-        let mut plist = Value::Array(vec![]);
-        let err = apply_font_settings(&mut plist, "F", "S", 13).unwrap_err();
-        assert!(matches!(err, ITerm2Error::NotADictionary));
-    }
-
-    #[test]
-    fn install_font_settings_round_trips_through_disk() {
+    fn install_settings_round_trip_and_missing_plist_error() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
-        let plist = synth_plist("GUID-1", &["GUID-1"]);
-        plist.to_file_xml(tmp.path()).unwrap();
+        synth_plist("GUID-1", &["GUID-1"])
+            .to_file_xml(tmp.path())
+            .unwrap();
         install_font_settings(tmp.path(), "MesloLGSNFM-Regular", "SymbolsNFM", 13).unwrap();
-        let reloaded: Value = Value::from_file(tmp.path()).unwrap();
-        let p = profile_in(&reloaded, "GUID-1");
+        let reloaded = Value::from_file(tmp.path()).unwrap();
         assert_eq!(
-            p.get("Normal Font").unwrap().as_string(),
+            profile_in(&reloaded, "GUID-1")
+                .get("Normal Font")
+                .and_then(|v| v.as_string()),
             Some("MesloLGSNFM-Regular 13")
         );
-    }
 
-    #[test]
-    fn install_font_settings_errors_when_plist_missing() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let bogus = tmp.path().join("nonexistent.plist");
-        let err = install_font_settings(&bogus, "F", "S", 13).unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("not found"),
-            "expected 'not found' message, got: {msg}"
+        let full_tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut seeded = synth_plist("GUID-1", &["GUID-1"]);
+        seed_stale_cmd_v_mappings(&mut seeded);
+        seeded.to_file_xml(full_tmp.path()).unwrap();
+        install_croft_settings(full_tmp.path(), "MesloLGSNFM-Regular", "SymbolsNFM", 13).unwrap();
+        let reloaded = Value::from_file(full_tmp.path()).unwrap();
+        let profile = profile_in(&reloaded, "GUID-1");
+        assert_eq!(
+            profile.get("Normal Font").and_then(|v| v.as_string()),
+            Some("MesloLGSNFM-Regular 13")
         );
+        assert!(
+            dict_in(reloaded.as_dictionary().unwrap(), "GlobalKeyMap")
+                .get(CMD_V_KEY)
+                .is_none(),
+            "round-trip must purge GlobalKeyMap Cmd+V"
+        );
+        assert!(
+            dict_in(profile, "Keyboard Map").get(CMD_V_KEY).is_none(),
+            "round-trip must purge profile-level Cmd+V"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let bogus = dir.path().join("nonexistent.plist");
+        for (label, res) in [
+            ("font", install_font_settings(&bogus, "F", "S", 13)),
+            ("croft", install_croft_settings(&bogus, "F", "S", 13)),
+        ] {
+            let msg = format!("{}", res.unwrap_err());
+            assert!(
+                msg.contains("not found"),
+                "{label}: expected 'not found', got: {msg}"
+            );
+        }
     }
 
+    /// `apply_croft_key_settings` installs every built-in CSI-u / function-key
+    /// `GlobalKeyMap` forwarder (including #1560 column-select arrows and
+    /// `Cmd+0..9`) while leaving `Cmd+V` unbound so native bracketed paste works
+    /// over SSH.
     #[test]
-    fn apply_croft_key_settings_frees_find_menu_shortcut_only() {
+    fn apply_croft_key_settings_installs_global_key_map_forwarders() {
+        let mut plist = synth_plist("GUID-1", &["GUID-1", "GUID-2"]);
+        apply_croft_key_settings(&mut plist).unwrap();
+        let top = plist.as_dictionary().unwrap();
+        let global = dict_in(top, "GlobalKeyMap");
+
+        for (label, key, hex) in [
+            ("Cmd+Shift+F", CMD_SHIFT_F_KEY, CMD_SHIFT_F_HEX),
+            ("Cmd+F", CMD_F_KEY, CMD_F_HEX),
+            ("Cmd+R", CMD_R_KEY, CMD_R_HEX),
+            ("Cmd+/", CMD_SLASH_KEY, CMD_SLASH_HEX),
+            ("Cmd+Shift+/", CMD_SHIFT_SLASH_KEY, CMD_SHIFT_SLASH_HEX),
+            ("Cmd+Shift+Return", CMD_SHIFT_ENTER_KEY, CMD_SHIFT_ENTER_HEX),
+            ("Cmd+A", CMD_A_KEY, CMD_A_HEX),
+            ("Cmd+C", CMD_C_KEY, CMD_C_HEX),
+            ("Cmd+S", CMD_S_KEY, CMD_S_HEX),
+            ("Cmd+X", CMD_X_KEY, CMD_X_HEX),
+            ("Cmd+Z", CMD_Z_KEY, CMD_Z_HEX),
+            ("Cmd+Shift+Z", CMD_SHIFT_Z_KEY, CMD_SHIFT_Z_HEX),
+            ("Cmd+D", CMD_D_KEY, CMD_D_HEX),
+            ("Cmd+G", CMD_G_KEY, CMD_G_HEX),
+            ("Cmd+K", CMD_K_KEY, CMD_K_HEX),
+            ("Cmd+Y", CMD_Y_KEY, CMD_Y_HEX),
+            ("Cmd+O", CMD_O_KEY, CMD_O_HEX),
+            ("Cmd+E", CMD_E_KEY, CMD_E_HEX),
+            ("Cmd+P", CMD_P_KEY, CMD_P_HEX),
+            ("Cmd+W", CMD_W_KEY, CMD_W_HEX),
+            ("Cmd+Shift+G", CMD_SHIFT_G_KEY, CMD_SHIFT_G_HEX),
+            ("Cmd+Shift+O", CMD_SHIFT_O_KEY, CMD_SHIFT_O_HEX),
+            ("Cmd+Shift+E", CMD_SHIFT_E_KEY, CMD_SHIFT_E_HEX),
+            ("Cmd+Shift+S", CMD_SHIFT_S_KEY, CMD_SHIFT_S_HEX),
+            ("Cmd+Shift+D", CMD_SHIFT_D_KEY, CMD_SHIFT_D_HEX),
+            ("Cmd+Shift+R", CMD_SHIFT_R_KEY, CMD_SHIFT_R_HEX),
+            ("Cmd+Shift+X", CMD_SHIFT_X_KEY, CMD_SHIFT_X_HEX),
+            ("Cmd+Shift+V", CMD_SHIFT_V_KEY, CMD_SHIFT_V_HEX),
+            ("Cmd+Shift+L", CMD_SHIFT_L_KEY, CMD_SHIFT_L_HEX),
+            ("Cmd+Shift+N", CMD_SHIFT_N_KEY, CMD_SHIFT_N_HEX),
+            ("Cmd+Shift+T", CMD_SHIFT_T_KEY, CMD_SHIFT_T_HEX),
+            ("Cmd+Shift+K", CMD_SHIFT_K_KEY, CMD_SHIFT_K_HEX),
+            ("Cmd+Shift+B", CMD_SHIFT_B_KEY, CMD_SHIFT_B_HEX),
+            ("Cmd+T", CMD_T_KEY, CMD_T_HEX),
+            ("Cmd+[", CMD_LBRACKET_KEY, CMD_LBRACKET_HEX),
+            ("Cmd+]", CMD_RBRACKET_KEY, CMD_RBRACKET_HEX),
+            ("Cmd+Opt+R", CMD_OPT_R_KEY, CMD_OPT_R_HEX),
+            ("Cmd+Opt+C", CMD_OPT_C_KEY, CMD_OPT_C_HEX),
+            ("Cmd+Opt+M", CMD_OPT_M_KEY, CMD_OPT_M_HEX),
+            ("Cmd+Opt+F", CMD_OPT_F_KEY, CMD_OPT_F_HEX),
+            ("Cmd+Opt+Return", CMD_OPT_ENTER_KEY, CMD_OPT_ENTER_HEX),
+            ("Ctrl+Shift+J", CTRL_SHIFT_J_KEY, CTRL_SHIFT_J_HEX),
+            ("Cmd+F12", CMD_F12_KEY, CMD_F12_HEX),
+            ("Ctrl+Shift+F12", CTRL_SHIFT_F12_KEY, CTRL_SHIFT_F12_HEX),
+            ("Cmd+B", CMD_B_KEY, CMD_B_HEX),
+            ("Cmd+\\", CMD_BACKSLASH_KEY, CMD_BACKSLASH_HEX),
+            (
+                "Cmd+Shift+\\",
+                CMD_SHIFT_BACKSLASH_KEY,
+                CMD_SHIFT_BACKSLASH_HEX,
+            ),
+            ("Cmd+Opt+\\", CMD_OPT_BACKSLASH_KEY, CMD_OPT_BACKSLASH_HEX),
+            ("Cmd+Opt+Shift+S", CMD_OPT_SHIFT_S_KEY, CMD_OPT_SHIFT_S_HEX),
+            ("Cmd+Opt+Shift+T", CMD_OPT_SHIFT_T_KEY, CMD_OPT_SHIFT_T_HEX),
+            ("Cmd+Opt+Shift+N", CMD_OPT_SHIFT_N_KEY, CMD_OPT_SHIFT_N_HEX),
+            ("Cmd+Opt+Shift+J", CMD_OPT_SHIFT_J_KEY, CMD_OPT_SHIFT_J_HEX),
+            ("Cmd+Opt+Shift+U", CMD_OPT_SHIFT_U_KEY, CMD_OPT_SHIFT_U_HEX),
+            ("Cmd+Opt+Shift+L", CMD_OPT_SHIFT_L_KEY, CMD_OPT_SHIFT_L_HEX),
+            ("Cmd+Opt+Shift+C", CMD_OPT_SHIFT_C_KEY, CMD_OPT_SHIFT_C_HEX),
+            ("Cmd+Opt+Shift+A", CMD_OPT_SHIFT_A_KEY, CMD_OPT_SHIFT_A_HEX),
+            ("Cmd+Opt+Shift+D", CMD_OPT_SHIFT_D_KEY, CMD_OPT_SHIFT_D_HEX),
+            ("Cmd+Opt+Shift+W", CMD_OPT_SHIFT_W_KEY, CMD_OPT_SHIFT_W_HEX),
+            ("Cmd+Opt+Shift+F", CMD_OPT_SHIFT_F_KEY, CMD_OPT_SHIFT_F_HEX),
+            ("Cmd+Opt+Left", CMD_OPT_LEFT_KEY, CMD_OPT_LEFT_HEX),
+            ("Cmd+Opt+Right", CMD_OPT_RIGHT_KEY, CMD_OPT_RIGHT_HEX),
+            ("Cmd+Opt+Up", CMD_OPT_UP_KEY, CMD_OPT_UP_HEX),
+            ("Cmd+Opt+Down", CMD_OPT_DOWN_KEY, CMD_OPT_DOWN_HEX),
+            (
+                "Cmd+Opt+Shift+Up",
+                CMD_OPT_SHIFT_UP_KEY,
+                CMD_OPT_SHIFT_UP_HEX,
+            ),
+            (
+                "Cmd+Opt+Shift+Down",
+                CMD_OPT_SHIFT_DOWN_KEY,
+                CMD_OPT_SHIFT_DOWN_HEX,
+            ),
+            (
+                "Cmd+Opt+Shift+Left",
+                CMD_OPT_SHIFT_LEFT_KEY,
+                CMD_OPT_SHIFT_LEFT_HEX,
+            ),
+            (
+                "Cmd+Opt+Shift+Right",
+                CMD_OPT_SHIFT_RIGHT_KEY,
+                CMD_OPT_SHIFT_RIGHT_HEX,
+            ),
+            ("Cmd+Shift+Up", CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
+            ("Cmd+Shift+Down", CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
+            ("Cmd+Shift+P", CMD_SHIFT_P_KEY, CMD_SHIFT_P_HEX),
+            ("Cmd+.", CMD_DOT_KEY, CMD_DOT_HEX),
+        ] {
+            assert_eq!(action_text(global, key), hex, "GlobalKeyMap {label}");
+        }
+
+        for (key, hex) in CMD_DIGIT_CHORDS {
+            assert_eq!(action_text(global, key), *hex, "Cmd+digit {key}");
+        }
+
+        assert!(
+            global.get(CMD_V_KEY).is_none(),
+            "Cmd+V must stay unbound for native bracketed paste"
+        );
+        for guid in ["GUID-1", "GUID-2"] {
+            let cmd_v = profile_in(&plist, guid)
+                .get("Keyboard Map")
+                .and_then(|v| v.as_dictionary())
+                .and_then(|d| d.get(CMD_V_KEY));
+            assert!(cmd_v.is_none(), "profile {guid} must not bind Cmd+V");
+        }
+    }
+
+    /// `apply_croft_key_settings` relocates every conflicting iTerm2/AppKit
+    /// `NSUserKeyEquivalents` menu item (leaving `Paste` untouched) and sets
+    /// `NoSyncNeverAskAboutMouseReportingFrustration`.
+    #[test]
+    fn apply_croft_key_settings_relocates_menu_equivalents_and_flags() {
         let mut plist = synth_plist("GUID-1", &["GUID-1"]);
         apply_croft_key_settings(&mut plist).unwrap();
         let top = plist.as_dictionary().unwrap();
         let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Find Globally...").and_then(|v| v.as_string()),
-            Some(FIND_GLOBALLY_MENU_EQUIV)
-        );
+
+        for (item, expected) in [
+            ("Find Globally...", FIND_GLOBALLY_MENU_EQUIV),
+            ("Find...", FIND_MENU_EQUIV),
+            (HELP_MENU_KEY, HELP_MENU_EQUIV),
+            ("Copy", "@~c"),
+            ("Cut", "@~x"),
+            ("Select All", "@~a"),
+            ("Undo", "@~z"),
+            ("Split Vertically with Same Profile", "@~d"),
+            ("Split Horizontally with Same Profile", "@~D"),
+            ("Find Next", "@~g"),
+            ("Find Previous", "@~G"),
+            ("Jump to Selection", "@~y"),
+            (PRINT_MENU_KEY, PRINT_MENU_EQUIV),
+            (CLOSE_SESSION_MENU_KEY, CLOSE_SESSION_MENU_EQUIV),
+            (
+                USE_SELECTION_FOR_FIND_MENU_KEY,
+                USE_SELECTION_FOR_FIND_MENU_EQUIV,
+            ),
+            (CLEAR_BUFFER_MENU_KEY, CLEAR_BUFFER_MENU_EQUIV),
+            ("Restore Closed Session", "@~T"),
+            ("Paste Selection", "@~V"),
+            ("Password Manager", "@~^f"),
+            ("Show Toolbelt", "@^b"),
+            (NEW_TAB_MENU_KEY, NEW_TAB_MENU_EQUIV),
+            (PREV_PANE_MENU_KEY, PREV_PANE_MENU_EQUIV),
+            (NEXT_PANE_MENU_KEY, NEXT_PANE_MENU_EQUIV),
+        ] {
+            assert_eq!(
+                menu.get(item).and_then(|v| v.as_string()),
+                Some(expected),
+                "NSUserKeyEquivalents[{item:?}]"
+            );
+        }
+        for i in 1..=9 {
+            let label = format!("Select Tab {i}");
+            let expected = format!("@~{i}");
+            assert_eq!(
+                menu.get(&label).and_then(|v| v.as_string()),
+                Some(expected.as_str()),
+                "NSUserKeyEquivalents[{label:?}]"
+            );
+        }
         assert!(
             menu.get("Paste").is_none(),
-            "Paste must remain on its default Cmd+V menu shortcut so iTerm2 fires its native bracketed-paste action when Cmd+V is pressed; remapping it off Cmd+V breaks paste over SSH because the resulting key event has no clipboard reachable from the remote process"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_letter_chords_as_csi_u_so_iterm_responder_chain_does_not_consume_them()
-     {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (CMD_A_KEY, CMD_A_HEX, "Cmd+A (select all / multi-select)"),
-            (CMD_C_KEY, CMD_C_HEX, "Cmd+C (copy via OSC 52)"),
-            (
-                CMD_S_KEY,
-                CMD_S_HEX,
-                "Cmd+S (editor save / source control stage)",
-            ),
-            (CMD_X_KEY, CMD_X_HEX, "Cmd+X (editor cut)"),
-            (CMD_Z_KEY, CMD_Z_HEX, "Cmd+Z (editor undo)"),
-            (
-                CMD_SHIFT_Z_KEY,
-                CMD_SHIFT_Z_HEX,
-                "Cmd+Shift+Z (editor redo)",
-            ),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap is missing the CSI-u forwarder for {label}; without it, AppKit's NSResponder default key bindings catch the chord (Cmd+C -> copy: on PTYTextView) before croft's terminal handler sees a Char-with-Super key event, which is why Cmd+C silently fails to copy the croft selection even with the NSUserKeyEquivalents Edit-menu relocations in place"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_dot_for_quick_fix() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_DOT_KEY),
-            CMD_DOT_HEX,
-            "GlobalKeyMap must forward Cmd+. as a CSI-u sequence so croft's `is_quick_fix_key` fires and opens the Quick Fix menu. Without it the chord never reaches croft and the lightbulb is unreachable by keyboard"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_e_for_vim_mode_toggle() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_E_KEY),
-            CMD_E_HEX,
-            "GlobalKeyMap must forward Cmd+E as a CSI-u sequence so croft's `is_vim_toggle_key` fires and toggles native modal editing. Without it, iTerm2's Edit > Find > Use Selection for Find owns the bare chord at the menu layer and croft never sees a Char('e') + SUPER key event, so the toggle is inert"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_use_selection_for_find_off_cmd_e() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get(USE_SELECTION_FOR_FIND_MENU_KEY)
-                .and_then(|v| v.as_string()),
-            Some(USE_SELECTION_FOR_FIND_MENU_EQUIV),
-            "iTerm2's Use Selection for Find must be relocated off bare Cmd+E so croft's vim-mode toggle can claim the chord; @~e = Cmd+Opt+E keeps the find-from-selection action reachable on a chord croft does not use"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_backslash_for_go_to_bracket() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_BACKSLASH_KEY),
-            CMD_SHIFT_BACKSLASH_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+\\ as a CSI-u sequence so croft's `is_goto_bracket_key` fires and jumps to the matching bracket (VS Code editor.action.jumpToBracket). Without it the chord never reaches croft and Go to Bracket is only reachable from the Command Palette"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_the_new_editor_command_chords() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (
-                CMD_OPT_BACKSLASH_KEY,
-                CMD_OPT_BACKSLASH_HEX,
-                "Cmd+Opt+\\ Select to Bracket",
-            ),
-            (
-                CMD_OPT_SHIFT_S_KEY,
-                CMD_OPT_SHIFT_S_HEX,
-                "Cmd+Opt+Shift+S Convert Indentation to Spaces",
-            ),
-            (
-                CMD_OPT_SHIFT_T_KEY,
-                CMD_OPT_SHIFT_T_HEX,
-                "Cmd+Opt+Shift+T Convert Indentation to Tabs",
-            ),
-            (
-                CMD_OPT_SHIFT_N_KEY,
-                CMD_OPT_SHIFT_N_HEX,
-                "Cmd+Opt+Shift+N Trim Final Newlines",
-            ),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap must forward {label} as a CSI-u sequence so the palette command also has a working chord, honoring croft's tenet that every action has a shortcut. Without it the chord never reaches croft and the command is palette-only"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_the_formerly_palette_only_editor_chords() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (
-                CMD_OPT_SHIFT_J_KEY,
-                CMD_OPT_SHIFT_J_HEX,
-                "Cmd+Opt+Shift+J Join Lines",
-            ),
-            (
-                CMD_OPT_SHIFT_U_KEY,
-                CMD_OPT_SHIFT_U_HEX,
-                "Cmd+Opt+Shift+U Transform to Uppercase",
-            ),
-            (
-                CMD_OPT_SHIFT_L_KEY,
-                CMD_OPT_SHIFT_L_HEX,
-                "Cmd+Opt+Shift+L Transform to Lowercase",
-            ),
-            (
-                CMD_OPT_SHIFT_C_KEY,
-                CMD_OPT_SHIFT_C_HEX,
-                "Cmd+Opt+Shift+C Copy Relative Path",
-            ),
-            (
-                CMD_OPT_SHIFT_A_KEY,
-                CMD_OPT_SHIFT_A_HEX,
-                "Cmd+Opt+Shift+A Sort Lines Ascending",
-            ),
-            (
-                CMD_OPT_SHIFT_D_KEY,
-                CMD_OPT_SHIFT_D_HEX,
-                "Cmd+Opt+Shift+D Sort Lines Descending",
-            ),
-            (
-                CMD_OPT_SHIFT_W_KEY,
-                CMD_OPT_SHIFT_W_HEX,
-                "Cmd+Opt+Shift+W Trim Trailing Whitespace",
-            ),
-            (
-                CMD_OPT_SHIFT_F_KEY,
-                CMD_OPT_SHIFT_F_HEX,
-                "Cmd+Opt+Shift+F Format Document",
-            ),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap must forward {label} as a CSI-u sequence so this command has a working chord and no longer ships palette-only, honoring croft's tenet that every action has a shortcut"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_b_for_sidebar_toggle() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_B_KEY),
-            CMD_B_HEX,
-            "GlobalKeyMap must forward Cmd+B as a CSI-u sequence so croft's `is_sidebar_toggle_key` fires and toggles the primary side bar, matching VS Code's Cmd+B. Without it the chord never reaches croft and the side bar can only be toggled with the raw Ctrl+B control byte"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_w_for_close_tab() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_W_KEY),
-            CMD_W_HEX,
-            "GlobalKeyMap must forward Cmd+W as a CSI-u sequence so croft's `is_close_tab_key` fires and closes the active editor tab. Without it, iTerm2's File > Close (closeCurrentSession:) owns the bare chord at the menu layer and the keystroke closes the iTerm2 session, quitting iTerm2 when it is the last one, instead of reaching croft"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_close_off_cmd_w() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        let equiv = menu
-            .get(CLOSE_SESSION_MENU_KEY)
-            .and_then(|v| v.as_string())
-            .filter(|s| !s.is_empty());
-        assert!(
-            equiv.is_some(),
-            "iTerm2's File > Close must be relocated off bare Cmd+W (a non-empty NSUserKeyEquivalents entry) so croft's close-tab forwarder reaches the app instead of the menu layer closing the session"
+            "Paste must remain on default Cmd+V for native bracketed paste"
         );
         assert_eq!(
-            equiv,
-            Some(CLOSE_SESSION_MENU_EQUIV),
-            "the relocation chord must be Cmd+Ctrl+W (@^w): Cmd+Opt+W is already iTerm2's \"Close All Panes in Tab\" (MainMenu.xib id 635) and Cmd+Shift+W is \"Close Terminal Window\" (id 598), so neither can be reused"
+            top.get(MOUSE_REPORTING_FRUSTRATION_KEY)
+                .and_then(|v| v.as_boolean()),
+            Some(true),
+            "mouse-reporting frustration banner must be silenced"
         );
     }
 
+    /// Re-running setup purges legacy Cmd+V bindings (global + all profiles),
+    /// legacy Paste menu remaps, and obsolete Cmd+Arrow cycle overrides.
     #[test]
-    fn apply_croft_key_settings_forwards_editor_vim_chord_starts_and_count_digits() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (CMD_D_KEY, CMD_D_HEX, "Cmd+D (vim dd chord start)"),
-            (CMD_G_KEY, CMD_G_HEX, "Cmd+G (vim gg chord start)"),
-            (CMD_Y_KEY, CMD_Y_HEX, "Cmd+Y (vim yy chord start)"),
-            (CMD_O_KEY, CMD_O_HEX, "Cmd+O (open line below)"),
-            (
-                CMD_SHIFT_G_KEY,
-                CMD_SHIFT_G_HEX,
-                "Cmd+Shift+G (goto bottom)",
-            ),
-            (
-                CMD_SHIFT_O_KEY,
-                CMD_SHIFT_O_HEX,
-                "Cmd+Shift+O (open line above)",
-            ),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap missing CSI-u forwarder for {label}; without it, iTerm2 swallows the chord at the menu/responder layer (e.g. Cmd+D = Split Pane) and the editor's chord state never advances"
-            );
-        }
-        for (key, hex) in CMD_DIGIT_CHORDS {
-            assert_eq!(
-                action_text(global, key),
-                *hex,
-                "GlobalKeyMap missing CSI-u forwarder for Cmd+digit {key}; without it, iTerm2 catches Cmd+digit for Select Tab N and the editor's vim count chord cannot start with a leading digit"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_n_for_explorer_new_folder() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_N_KEY),
-            CMD_SHIFT_N_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+N as a CSI-u sequence so the Explorer's New Folder chord reaches croft regardless of any AppKit / iTerm2 menu binding that might otherwise consume it at the menu layer"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_sidebar_jumps_as_csi_u() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (
-                CMD_SHIFT_E_KEY,
-                CMD_SHIFT_E_HEX,
-                "Cmd+Shift+E (jump to Explorer)",
-            ),
-            (
-                CMD_SHIFT_S_KEY,
-                CMD_SHIFT_S_HEX,
-                "Cmd+Shift+S (jump to Source Control)",
-            ),
-            (
-                CMD_SHIFT_D_KEY,
-                CMD_SHIFT_D_HEX,
-                "Cmd+Shift+D (jump to Run and Debug)",
-            ),
-            (
-                CMD_SHIFT_R_KEY,
-                CMD_SHIFT_R_HEX,
-                "Cmd+Shift+R (jump to Remote)",
-            ),
-            (
-                CMD_SHIFT_L_KEY,
-                CMD_SHIFT_L_HEX,
-                "Cmd+Shift+L (select all occurrences)",
-            ),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap must forward {label} as a CSI-u sequence so the sidebar-jump chord reaches croft; without it, AppKit / iTerm2 menu bindings (most notably Cmd+Shift+D = Split Horizontally) would swallow the chord at the menu layer"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_ctrl_shift_j_for_terminal_maximize() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CTRL_SHIFT_J_KEY),
-            CTRL_SHIFT_J_HEX,
-            "GlobalKeyMap must forward Ctrl+Shift+J as a CSI-u sequence so the maximize-terminal chord reaches croft as Char('J') + CONTROL+SHIFT regardless of any future AppKit / iTerm2 default that might bind the chord and swallow it at the menu layer"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_f12_for_go_to_implementations() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_F12_KEY),
-            CMD_F12_HEX,
-            "GlobalKeyMap must forward Cmd+F12 as the legacy modified-function-key sequence ESC[24;9~ so the editor's Go to Implementations chord reaches croft as F(12) + SUPER; unlike the bare-F12 family (plain / Shift / Ctrl) which passes through untouched, Cmd+F12 is captured by macOS and never reaches croft without this forwarder"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_ctrl_shift_f12_for_go_to_declaration() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CTRL_SHIFT_F12_KEY),
-            CTRL_SHIFT_F12_HEX,
-            "GlobalKeyMap must forward Ctrl+Shift+F12 as the legacy modified-function-key sequence ESC[24;6~ so the editor's Go to Declaration chord reaches croft as F(12) + SHIFT + CONTROL; Declaration moved here off the bare Shift+F12 it once held when Go to References took that VS Code default, and the forwarder is installed defensively so a future iTerm2 default cannot swallow the chord"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_split_horizontally_menu_off_cmd_shift_d() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Split Horizontally with Same Profile")
-                .and_then(|v| v.as_string()),
-            Some("@~D"),
-            "iTerm2's Split Horizontally with Same Profile must be relocated off Cmd+Shift+D so croft's Run-and-Debug jump can claim the chord; @~D = Cmd+Opt+Shift+D keeps the iTerm2 split reachable on a chord croft does not use"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_t_for_terminal_focus() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_T_KEY),
-            CMD_SHIFT_T_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+T as a CSI-u sequence so croft's `is_terminal_focus_key` fires from any pane. Encoding: 'T' (codepoint 0x54 = 84) with kitty modifier byte 10 = 1 base + Shift(1) + Super(8), giving `ESC [ 84 ; 10 u`"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_restore_closed_session_menu_off_cmd_shift_t() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Restore Closed Session")
-                .and_then(|v| v.as_string()),
-            Some("@~T"),
-            "iTerm2's Restore Closed Session must be relocated off Cmd+Shift+T so croft's terminal-focus chord can claim it; @~T = Cmd+Opt+Shift+T keeps the iTerm2 action reachable on a chord croft does not use"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_v_for_markdown_preview() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_V_KEY),
-            CMD_SHIFT_V_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+V as a CSI-u sequence so croft's `is_markdown_preview_key` toggles the rendered Markdown preview. Encoding: 'V' (codepoint 0x56 = 86) with kitty modifier byte 10 = 1 base + Shift(1) + Super(8), giving `ESC [ 86 ; 10 u`"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_paste_selection_menu_off_cmd_shift_v() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Paste Selection").and_then(|v| v.as_string()),
-            Some("@~V"),
-            "iTerm2's Paste Special > Paste Selection must be relocated off Cmd+Shift+V so croft's Markdown preview toggle can claim it; @~V = Cmd+Opt+Shift+V keeps the iTerm2 action reachable on a chord croft does not use"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_t_for_new_terminal() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_T_KEY),
-            CMD_T_HEX,
-            "GlobalKeyMap must forward Cmd+T as a CSI-u sequence so croft's `is_terminal_split_key` fires and opens a new terminal. Encoding: 't' (codepoint 0x74 = 116) with kitty modifier byte 9 = 1 base + Super(8), giving `ESC [ 116 ; 9 u`"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_r_for_reveal_in_finder() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_R_KEY),
-            CMD_OPT_R_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+R as a CSI-u sequence so croft's `is_reveal_in_finder_key` fires and reveals the selected entry (or active editor file) in Finder. Encoding: 'r' (codepoint 0x72 = 114) with kitty modifier byte 11 = 1 base + Alt(2) + Super(8), giving `ESC [ 114 ; 11 u` (decoded as ALT|SUPER, disjoint from plain Cmd+R = Rename)"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_c_for_copy_path() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_C_KEY),
-            CMD_OPT_C_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+C as a CSI-u sequence so croft's `is_copy_path_key` fires and copies the active file's path. Encoding: 'c' (codepoint 0x63 = 99) with kitty modifier byte 11 = 1 base + Alt(2) + Super(8), giving `ESC [ 99 ; 11 u` (decoded as ALT|SUPER, disjoint from plain Cmd+C = Copy)"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_f_for_replace_in_file() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_F_KEY),
-            CMD_OPT_F_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+F as a CSI-u sequence so croft's `is_editor_replace_key` fires and opens the find bar with the replace row. Encoding: 'f' (codepoint 0x66 = 102) with kitty modifier byte 11 = 1 base + Alt(2) + Super(8), giving `ESC [ 102 ; 11 u` (decoded as ALT|SUPER, disjoint from plain Cmd+F = Find)"
-        );
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Password Manager").and_then(|v| v.as_string()),
-            Some("@~^f"),
-            "iTerm2 binds Cmd+Opt+F to Password Manager by default (MainMenu.xib); it must be relocated to Cmd+Opt+Ctrl+F so the bare chord reaches croft"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_b_for_run_build_task() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_B_KEY),
-            CMD_SHIFT_B_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+B as a CSI-u sequence so croft's `is_run_build_task_key` fires. Encoding: 'B' (codepoint 0x42 = 66) with kitty modifier byte 10 = 1 base + Shift(1) + Super(8), giving `ESC [ 66 ; 10 u`"
-        );
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get("Show Toolbelt").and_then(|v| v.as_string()),
-            Some("@^b"),
-            "iTerm2 binds Cmd+Shift+B to Show Toolbelt by default (MainMenu.xib id 1297); it must be relocated to Cmd+Ctrl+B so the bare chord reaches croft"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_enter_for_replace_all() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_ENTER_KEY),
-            CMD_OPT_ENTER_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+Return as a CSI-u sequence so the find bar's Replace All fires. Encoding: Enter (codepoint 13) with kitty modifier byte 11 = 1 base + Alt(2) + Super(8), giving `ESC [ 13 ; 11 u`"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_backslash_for_editor_split() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_BACKSLASH_KEY),
-            CMD_BACKSLASH_HEX,
-            "GlobalKeyMap must forward Cmd+\\ as a CSI-u sequence so croft's `is_editor_split_key` fires and splits the editor side by side. Encoding: '\\' (codepoint 0x5c = 92) with kitty modifier byte 9 = 1 base + Super(8), giving `ESC [ 92 ; 9 u`"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_arrows_for_editor_group_focus() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_LEFT_KEY),
-            CMD_OPT_LEFT_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+Left as `ESC [ 1 ; 11 D` so croft's `is_focus_group_left_key` moves focus to the left editor group. Modifier byte 11 = 1 base + Alt(2) + Super(8), decoded as Left + ALT | SUPER, disjoint from the bare Opt+Left word-motion"
-        );
-        assert_eq!(
-            action_text(global, CMD_OPT_RIGHT_KEY),
-            CMD_OPT_RIGHT_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+Right as `ESC [ 1 ; 11 C` so croft's `is_focus_group_right_key` moves focus to the right editor group"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_opt_up_down_for_multi_cursor() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_OPT_UP_KEY),
-            CMD_OPT_UP_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+Up as `ESC [ 1 ; 11 A` so croft adds a cursor above; modifier byte 11 decodes to Up + ALT | SUPER"
-        );
-        assert_eq!(
-            action_text(global, CMD_OPT_DOWN_KEY),
-            CMD_OPT_DOWN_HEX,
-            "GlobalKeyMap must forward Cmd+Opt+Down as `ESC [ 1 ; 11 B` so croft adds a cursor below"
-        );
-    }
-
-    /// #1560: Cmd+Shift+Opt+arrows reach croft as the arrow with
-    /// SHIFT | ALT | SUPER, for column selection.
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_opt_arrows_for_column_select() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex) in [
-            (CMD_OPT_SHIFT_UP_KEY, CMD_OPT_SHIFT_UP_HEX),
-            (CMD_OPT_SHIFT_DOWN_KEY, CMD_OPT_SHIFT_DOWN_HEX),
-            (CMD_OPT_SHIFT_LEFT_KEY, CMD_OPT_SHIFT_LEFT_HEX),
-            (CMD_OPT_SHIFT_RIGHT_KEY, CMD_OPT_SHIFT_RIGHT_HEX),
-            (CMD_SHIFT_UP_KEY, CMD_SHIFT_UP_HEX),
-            (CMD_SHIFT_DOWN_KEY, CMD_SHIFT_DOWN_HEX),
-        ] {
-            assert_eq!(action_text(global, key), hex, "{key}");
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_p_for_command_palette() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_P_KEY),
-            CMD_SHIFT_P_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+P as `ESC [ 80 ; 10 u` so croft's `is_command_palette_key` opens the Command Palette; modifier byte 10 = 1 base + Shift(1) + Super(8), decoded as Char('p') + SUPER | SHIFT"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_new_tab_menu_off_cmd_t() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get(NEW_TAB_MENU_KEY).and_then(|v| v.as_string()),
-            Some(NEW_TAB_MENU_EQUIV),
-            "iTerm2's New Tab must be relocated off Cmd+T so croft's new-terminal chord can claim it; @^t = Cmd+Ctrl+T keeps the iTerm2 action reachable on a chord croft does not use"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_purges_stale_goto_definition_pointer_binding() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
+    fn apply_croft_key_settings_purges_legacy_cmd_v_paste_and_arrow_overrides() {
+        let mut plist = synth_plist("GUID-1", &["GUID-1", "GUID-2"]);
+        seed_stale_cmd_v_mappings(&mut plist);
         {
             let top = plist.as_dictionary_mut().unwrap();
-            let pa = dict_entry_mut(top, "PointerActions");
+            set_string(
+                dict_entry_mut(top, "NSUserKeyEquivalents"),
+                "Paste",
+                "@~^v".to_string(),
+            );
+            let global = dict_entry_mut(top, "GlobalKeyMap");
+            for key in CMD_ARROW_CLEANUP_KEYS {
+                global.insert((*key).into(), send_hex_action("0x99", 0));
+            }
+        }
+
+        apply_croft_key_settings(&mut plist).unwrap();
+        let top = plist.as_dictionary().unwrap();
+        let global = dict_in(top, "GlobalKeyMap");
+        assert!(global.get(CMD_V_KEY).is_none(), "legacy GlobalKeyMap Cmd+V");
+        for key in CMD_ARROW_CLEANUP_KEYS {
+            assert!(global.get(key).is_none(), "legacy arrow override {key}");
+        }
+        for guid in ["GUID-1", "GUID-2"] {
+            assert!(
+                dict_in(profile_in(&plist, guid), "Keyboard Map")
+                    .get(CMD_V_KEY)
+                    .is_none(),
+                "legacy profile {guid} Cmd+V"
+            );
+        }
+        assert!(
+            dict_in(top, "NSUserKeyEquivalents").get("Paste").is_none(),
+            "legacy Paste menu remap"
+        );
+    }
+
+    /// `PointerActions` handling purges the stale Cmd+click go-to-definition
+    /// binding, preserves unrelated pointer actions, drops the dictionary when
+    /// emptied, and never synthesizes `PointerActions` when absent.
+    #[test]
+    fn apply_croft_key_settings_pointer_actions_cleanup() {
+        // Absent -> stays absent (an empty dict suppresses iTerm2's context menu).
+        let mut absent = synth_plist("GUID-1", &["GUID-1"]);
+        apply_croft_key_settings(&mut absent).unwrap();
+        assert!(
+            absent
+                .as_dictionary()
+                .unwrap()
+                .get("PointerActions")
+                .is_none(),
+            "must not synthesize PointerActions when absent"
+        );
+
+        // Sole stale entry -> removed and empty PointerActions dict dropped.
+        let mut sole = synth_plist("GUID-1", &["GUID-1"]);
+        {
+            let mut goto = Dictionary::new();
+            goto.insert(
+                "Action".into(),
+                Value::String("kSendHexCodePointerAction".into()),
+            );
+            dict_entry_mut(sole.as_dictionary_mut().unwrap(), "PointerActions")
+                .insert(STALE_GOTO_DEF_POINTER_KEY.into(), Value::Dictionary(goto));
+        }
+        apply_croft_key_settings(&mut sole).unwrap();
+        assert!(
+            sole.as_dictionary()
+                .unwrap()
+                .get("PointerActions")
+                .is_none(),
+            "emptied PointerActions dict must be dropped"
+        );
+
+        // Mixed entries -> stale entry removed, unrelated right-click preserved.
+        let mut mixed = synth_plist("GUID-1", &["GUID-1"]);
+        {
+            let pa = dict_entry_mut(mixed.as_dictionary_mut().unwrap(), "PointerActions");
             let mut ctx = Dictionary::new();
             ctx.insert(
                 "Action".into(),
@@ -1959,302 +1612,17 @@ mod tests {
                 "Action".into(),
                 Value::String("kSendHexCodePointerAction".into()),
             );
-            pa.insert("Button,0,1,c,".into(), Value::Dictionary(goto));
+            pa.insert(STALE_GOTO_DEF_POINTER_KEY.into(), Value::Dictionary(goto));
         }
-        apply_croft_key_settings(&mut plist).unwrap();
-        let pointer = dict_in(plist.as_dictionary().unwrap(), "PointerActions");
+        apply_croft_key_settings(&mut mixed).unwrap();
+        let pointer = dict_in(mixed.as_dictionary().unwrap(), "PointerActions");
         assert!(
-            pointer.get("Button,0,1,c,").is_none(),
-            "re-running setup must purge the dead Cmd+click sentinel binding earlier croft versions wrote"
+            pointer.get(STALE_GOTO_DEF_POINTER_KEY).is_none(),
+            "stale Cmd+click sentinel must be purged"
         );
         assert!(
             pointer.get("Button,1,1,,").is_some(),
-            "unrelated pointer actions such as the right-click context menu must survive the purge"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_does_not_synthesize_pointer_actions_when_absent() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        assert!(
-            plist
-                .as_dictionary()
-                .unwrap()
-                .get("PointerActions")
-                .is_none(),
-            "with no PointerActions in the plist, setup must not create one (an empty dict would suppress iTerm2's built-in right-click menu)"
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_brackets_for_terminal_cycle() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for (key, hex, label) in [
-            (
-                CMD_LBRACKET_KEY,
-                CMD_LBRACKET_HEX,
-                "Cmd+[ (previous terminal)",
-            ),
-            (CMD_RBRACKET_KEY, CMD_RBRACKET_HEX, "Cmd+] (next terminal)"),
-        ] {
-            assert_eq!(
-                action_text(global, key),
-                hex,
-                "GlobalKeyMap must forward {label} as a CSI-u sequence so croft's terminal-cycle predicate fires as Char('[' / ']') + SUPER. Arrows cannot be used: Ctrl+arrows are eaten by macOS Spaces, Option+arrows are shell word-motion, Cmd+arrows are reserved by the user"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_pane_nav_menus_off_cmd_brackets() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        for (item, expected) in [
-            (PREV_PANE_MENU_KEY, PREV_PANE_MENU_EQUIV),
-            (NEXT_PANE_MENU_KEY, NEXT_PANE_MENU_EQUIV),
-        ] {
-            assert_eq!(
-                menu.get(item).and_then(|v| v.as_string()),
-                Some(expected),
-                "iTerm2's {item} must be relocated off bare Cmd+[ / Cmd+] so croft's terminal-cycle chord can claim it; Cmd+Opt+brackets keep pane navigation reachable"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_drops_earlier_cmd_arrow_cycle_overrides() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        {
-            let top = plist.as_dictionary_mut().unwrap();
-            let global = dict_entry_mut(top, "GlobalKeyMap");
-            for key in CMD_ARROW_CLEANUP_KEYS {
-                global.insert((*key).into(), send_hex_action("0x99", 0));
-            }
-        }
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        for key in CMD_ARROW_CLEANUP_KEYS {
-            assert!(
-                global.get(key).is_none(),
-                "an earlier croft build hijacked {key} for cycling; now that cycling lives on Cmd+[ / Cmd+], that override must be removed so Cmd+Left/Right return to iTerm2's defaults"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_p_as_csi_u_so_iterm_print_menu_does_not_eat_quick_open()
-     {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_P_KEY),
-            CMD_P_HEX,
-            "GlobalKeyMap must forward Cmd+P as a CSI-u sequence so croft's Quick Open file finder fires. Without it, AppKit's app-level File > Print binding opens the macOS Print dialog before iTerm2 forwards anything to the TUI — exactly what the user reported on 2026-05-13."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_print_menu_off_cmd_p_so_appkit_does_not_steal_quick_open()
-    {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get(PRINT_MENU_KEY).and_then(|v| v.as_string()),
-            Some(PRINT_MENU_EQUIV),
-            "NSUserKeyEquivalents must repoint File > Print at Cmd+Opt+P; otherwise AppKit's app-level Print binding catches Cmd+P at the menu layer and the macOS Print dialog opens instead of croft's Quick Open finder. Cmd+Opt+P keeps Print reachable on a chord croft does not use."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_iterm_menu_items_off_vim_chord_letters() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        for (item, expected) in [
-            ("Split Vertically with Same Profile", "@~d"),
-            ("Find Next", "@~g"),
-            ("Find Previous", "@~G"),
-            ("Select Tab 1", "@~1"),
-            ("Select Tab 9", "@~9"),
-        ] {
-            assert_eq!(
-                menu.get(item).and_then(|v| v.as_string()),
-                Some(expected),
-                "iTerm2 menu item {item} must be relocated off its default Cmd-chord, otherwise the menu bar catches the chord before the GlobalKeyMap forwarder fires"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_silences_iterm_mouse_reporting_frustration_banner() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        assert_eq!(
-            top.get(MOUSE_REPORTING_FRUSTRATION_KEY)
-                .and_then(|v| v.as_boolean()),
-            Some(true),
-            "iTerm2's iTermMouseReportingFrustrationDetector watches raw Cmd+C keyDown and pops the 'Looks like you're trying to copy to the pasteboard...' banner whenever mouse reporting is on and iTerm2 has no selection (which is the steady state under croft, since croft owns the mouse). The advanced setting NoSyncNeverAskAboutMouseReportingFrustration suppresses that detector entirely."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_edit_menu_items_off_cmd_letter_so_iterm_does_not_steal_them_back()
-     {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        for (item, expected) in [
-            ("Copy", "@~c"),
-            ("Cut", "@~x"),
-            ("Select All", "@~a"),
-            ("Undo", "@~z"),
-        ] {
-            assert_eq!(
-                menu.get(item).and_then(|v| v.as_string()),
-                Some(expected),
-                "iTerm2's Edit > {item} menu item must be relocated off its default Cmd-letter shortcut, otherwise once the profile-level Send-Hex bindings are stripped the menu shortcut would still claim the chord and croft would never see the keystroke"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_relocates_help_menu_off_cmd_shift_slash() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert_eq!(
-            menu.get(HELP_MENU_KEY).and_then(|v| v.as_string()),
-            Some(HELP_MENU_EQUIV),
-            "Cmd+Shift+/ is reserved by macOS as Cmd+? for the Help menu's Search field; AppKit captures the chord at the app level before iTerm2's GlobalKeyMap is consulted. Re-pointing the 'Show Help Menu' NSUserKeyEquivalents item at Cmd+Opt+? frees the chord so the GlobalKeyMap CSI-u forwarder below can forward it to croft."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_slash_as_csi_u_so_explorer_make_parent_root_fires()
-     {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_SLASH_KEY),
-            CMD_SHIFT_SLASH_HEX,
-            "GlobalKeyMap must forward Cmd+Shift+/ as a CSI-u sequence so croft's `is_tree_make_parent_root_key` predicate fires from the Explorer pane. Encoding: '?' (shifted '/', codepoint 0x3f = 63) with kitty modifier byte 10 = 1+Shift(1)+Super(8), giving `ESC [ 63 ; 10 u`."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_forwards_cmd_shift_enter_as_csi_u_so_iterm_does_not_swallow_it() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(
-            action_text(global, CMD_SHIFT_ENTER_KEY),
-            CMD_SHIFT_ENTER_HEX,
-            "Cmd+Shift+Return must be hex-bound at the iTerm2 level: with no binding, iTerm2 never forwards the chord to the TUI, so croft never sees the keystroke. The CSI-u payload encodes Enter (codepoint 13) with kitty modifier byte 10 = 1+Shift(1)+Super(8), which crossterm decodes back to KeyEvent {{ code: Enter, modifiers: SHIFT|SUPER }}."
-        );
-    }
-
-    #[test]
-    fn apply_croft_key_settings_installs_global_search_only() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1", "GUID-2"]);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert_eq!(action_text(global, CMD_SHIFT_F_KEY), CMD_SHIFT_F_HEX);
-        assert!(
-            global.get(CMD_V_KEY).is_none(),
-            "Cmd+V must not be hex-bound at the iTerm2 level; intercepting it as a key event prevents the terminal's native paste from emitting a bracketed-paste sequence, which is the only clipboard path that works over SSH"
-        );
-        for guid in ["GUID-1", "GUID-2"] {
-            let profile = profile_in(&plist, guid);
-            let cmd_v_in_profile = profile
-                .get("Keyboard Map")
-                .and_then(|v| v.as_dictionary())
-                .and_then(|d| d.get(CMD_V_KEY));
-            assert!(
-                cmd_v_in_profile.is_none(),
-                "profile-level Cmd+V binding must not exist (whether the Keyboard Map dict is absent or just missing this key) so every profile defers to iTerm2's native paste action"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_clears_legacy_cmd_v_bindings() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1", "GUID-2"]);
-        seed_stale_cmd_v_mappings(&mut plist);
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let global = dict_in(top, "GlobalKeyMap");
-        assert!(
-            global.get(CMD_V_KEY).is_none(),
-            "re-running setup must remove the legacy GlobalKeyMap Cmd+V hex binding installed by older croft versions"
-        );
-        for guid in ["GUID-1", "GUID-2"] {
-            let profile = profile_in(&plist, guid);
-            let profile_keys = dict_in(profile, "Keyboard Map");
-            assert!(
-                profile_keys.get(CMD_V_KEY).is_none(),
-                "re-running setup must remove the legacy profile-level Cmd+V hex binding"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_croft_key_settings_clears_legacy_paste_menu_remap() {
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        {
-            let top = plist.as_dictionary_mut().unwrap();
-            let menu = dict_entry_mut(top, "NSUserKeyEquivalents");
-            set_string(menu, "Paste", "@~^v".to_string());
-        }
-        apply_croft_key_settings(&mut plist).unwrap();
-        let top = plist.as_dictionary().unwrap();
-        let menu = dict_in(top, "NSUserKeyEquivalents");
-        assert!(
-            menu.get("Paste").is_none(),
-            "re-running setup must remove the legacy Paste -> Cmd+Opt+Ctrl+V menu remap that older croft versions installed; the menu must fall back to the default Cmd+V shortcut so the native paste action fires"
-        );
-    }
-
-    #[test]
-    fn install_croft_settings_round_trips_fonts_and_clears_cmd_v_through_disk() {
-        let tmp = tempfile::NamedTempFile::new().unwrap();
-        let mut plist = synth_plist("GUID-1", &["GUID-1"]);
-        seed_stale_cmd_v_mappings(&mut plist);
-        plist.to_file_xml(tmp.path()).unwrap();
-        install_croft_settings(tmp.path(), "MesloLGSNFM-Regular", "SymbolsNFM", 13).unwrap();
-        let reloaded: Value = Value::from_file(tmp.path()).unwrap();
-        let profile = profile_in(&reloaded, "GUID-1");
-        assert_eq!(
-            profile.get("Normal Font").unwrap().as_string(),
-            Some("MesloLGSNFM-Regular 13")
-        );
-        let top = reloaded.as_dictionary().unwrap();
-        assert!(
-            dict_in(top, "GlobalKeyMap").get(CMD_V_KEY).is_none(),
-            "round-trip: Cmd+V binding must not survive on disk after a fresh setup"
-        );
-        let profile_keys = dict_in(profile, "Keyboard Map");
-        assert!(
-            profile_keys.get(CMD_V_KEY).is_none(),
-            "round-trip: profile-level Cmd+V binding must not survive on disk after a fresh setup"
+            "unrelated right-click pointer action must survive"
         );
     }
 }

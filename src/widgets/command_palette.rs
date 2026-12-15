@@ -586,43 +586,6 @@ mod tests {
         PaletteItem::Builtin(c)
     }
 
-    #[test]
-    fn a_chord_splits_into_its_keys() {
-        use crate::widgets::surface::chord_keys;
-        assert_eq!(chord_keys("Ctrl+Shift+P"), ["Ctrl", "Shift", "P"]);
-        assert_eq!(chord_keys("F12"), ["F12"]);
-        assert_eq!(chord_keys("Ctrl++"), ["Ctrl", "+"]);
-        assert_eq!(chord_keys("\u{2318}+K"), ["\u{2318}", "K"]);
-    }
-
-    /// Croft Loch frames the palette as a card and shows chords
-    /// as keycaps; every other theme keeps the plain hint text.
-    #[test]
-    fn croft_loch_draws_the_palette_hint_as_keycaps() {
-        let render = |theme: crate::theme::Theme| {
-            let mut palette = CommandPalette::new();
-            palette.set_query("toggle terminal");
-            let area = Rect::new(0, 0, 100, 30);
-            let mut buf = Buffer::empty(area);
-            render_command_palette(&mut palette, area, &mut buf, theme, false, false);
-            (palette.last_rect, buf)
-        };
-        let (rect, buf) = render(crate::theme::Theme::from_id("loch"));
-        let row: String = (rect.x..rect.right())
-            .map(|x| buf[(x, rect.y + 3)].symbol().to_string())
-            .collect();
-        assert!(
-            row.contains(" Ctrl + J "),
-            "keycaps on the first row: {row:?}"
-        );
-        assert_eq!(buf[(rect.x, rect.y)].symbol(), "\u{2594}", "card top edge");
-        let (rect, buf) = render(crate::theme::Theme::BLACK);
-        let row: String = (rect.x..rect.right())
-            .map(|x| buf[(x, rect.y + 3)].symbol().to_string())
-            .collect();
-        assert!(row.contains("Ctrl+J"), "plain hint on Croft Black: {row:?}");
-    }
-
     fn loch_palette(query: &str, area: Rect) -> (CommandPalette, Buffer) {
         let mut palette = CommandPalette::new();
         palette.set_query(query);
@@ -644,41 +607,60 @@ mod tests {
             .collect()
     }
 
-    /// Croft Loch: no title on the card's edge, and the card is as tall as
-    /// its results with its top where the tallest card's would be.
+    /// Croft Loch renders a titleless card hugging its results with split
+    /// category/match styling, left accent bar, and keycap hints, while boxed
+    /// themes keep plain shortcut hints.
     #[test]
-    fn croft_loch_palette_is_a_titleless_card_that_hugs_its_results() {
+    fn croft_loch_card_layout_rows_and_keycaps() {
+        use crate::widgets::surface::chord_keys;
+        assert_eq!(chord_keys("Ctrl+Shift+P"), ["Ctrl", "Shift", "P"]);
+        assert_eq!(chord_keys("F12"), ["F12"]);
+        assert_eq!(chord_keys("Ctrl++"), ["Ctrl", "+"]);
+        assert_eq!(chord_keys("\u{2318}+K"), ["\u{2318}", "K"]);
+
+        let t = crate::theme::tones(crate::theme::Theme::from_id("loch")).unwrap();
         let area = Rect::new(0, 0, 120, 40);
-        let (all, buf) = loch_palette("", area);
-        let top = row_text(&buf, all.last_rect, all.last_rect.y);
+        let (all, all_buf) = loch_palette("", area);
+        let top = row_text(&all_buf, all.last_rect, all.last_rect.y);
         assert!(
             top.chars().all(|c| c == '\u{2594}'),
             "an unbroken top edge: {top:?}"
         );
         assert!(!top.contains("Command Palette"));
+
         let (one, buf) = loch_palette("toggle terminal", area);
-        assert_eq!(one.last_rect.y, all.last_rect.y, "the top stays put");
-        assert!(one.last_rect.height < all.last_rect.height);
+        let rect = one.last_rect;
+        assert_eq!(rect.y, all.last_rect.y, "the top stays put");
+        assert!(rect.height < all.last_rect.height);
         assert_eq!(
             one.last_inner_height,
-            crate::widgets::quick_input::MIN_LIST_ROWS
+            u16::try_from(one.results.len())
+                .unwrap()
+                .max(crate::widgets::quick_input::MIN_LIST_ROWS)
         );
-        let input = row_text(&buf, one.last_rect, one.last_rect.y + 1);
+        // #979: multi-word queries match in any order while ranking phrase-as-typed first.
+        let mut p = CommandPalette::new();
+        let titles = |p: &CommandPalette| -> Vec<String> {
+            p.results.iter().map(|i| i.title().to_string()).collect()
+        };
+        p.set_query("toggle terminal");
+        assert_eq!(
+            titles(&p).first().map(String::as_str),
+            Some("View: Toggle Terminal")
+        );
+        assert!(titles(&p).contains(&String::from("Terminal: Toggle Timestamps")));
+        p.set_query("terminal toggle");
+        assert!(titles(&p).contains(&String::from("View: Toggle Terminal")));
+        p.set_query("wrap toggle");
+        assert!(titles(&p).contains(&String::from("View: Toggle Word Wrap")));
+        p.set_query("wrap banana");
+        assert!(p.results.is_empty());
+        let input = row_text(&buf, rect, rect.y + 1);
         assert!(input.contains("> toggle terminal"), "{input:?}");
         assert!(input.contains("match"), "a count: {input:?}");
-        let footer = row_text(&buf, one.last_rect, one.last_rect.bottom() - 2);
+        let footer = row_text(&buf, rect, rect.bottom() - 2);
         assert!(footer.contains("esc close"), "{footer:?}");
-    }
 
-    /// Croft Loch: the selected row is the band with the accent bar on the
-    /// card's left edge, no `> ` marker; the title's category is muted, its
-    /// name in body ink, and the matched characters in bold strong ink (not
-    /// the accent, which stays for the selection).
-    #[test]
-    fn croft_loch_palette_rows_split_the_category_and_mark_the_match() {
-        let t = crate::theme::tones(crate::theme::Theme::from_id("loch")).unwrap();
-        let (palette, buf) = loch_palette("toggle terminal", Rect::new(0, 0, 120, 40));
-        let rect = palette.last_rect;
         let y = rect.y + 3;
         let row = row_text(&buf, rect, y);
         assert!(
@@ -686,14 +668,17 @@ mod tests {
             "{row:?}"
         );
         assert!(!row.contains("> "), "{row:?}");
+        assert!(
+            row.contains(" Ctrl + J "),
+            "keycaps on the first row: {row:?}"
+        );
         assert_eq!(buf[(rect.x, y)].fg, t.accent(), "the bar is the accent");
         assert_eq!(buf[(rect.x + 1, y)].bg, t.band());
         let at = |s: &str| {
             let b = row.find(s).expect("on the row");
             rect.x + u16::try_from(row[..b].chars().count()).unwrap()
         };
-        let view = at("View");
-        assert_eq!(buf[(view, y)].fg, t.muted(), "the category recedes");
+        assert_eq!(buf[(at("View"), y)].fg, t.muted(), "the category recedes");
         let toggle = at("Toggle");
         assert_eq!(buf[(toggle, y)].fg, t.strong(), "a matched character");
         assert!(buf[(toggle, y)].modifier.contains(Modifier::BOLD));
@@ -702,17 +687,36 @@ mod tests {
             .filter(|&(x, y)| buf[(x, y)].fg == t.accent())
             .count();
         assert_eq!(teal, 0, "no teal in a row's text, only the bar");
-        let second = (rect.x..rect.right())
-            .map(|x| buf[(x, y + 1)].symbol().to_string())
-            .collect::<String>();
+        let second = row_text(&buf, rect, y + 1);
         assert!(!second.starts_with('\u{258e}'), "one bar: {second:?}");
+
+        let mut black = CommandPalette::new();
+        black.set_query("toggle terminal");
+        let black_area = Rect::new(0, 0, 100, 30);
+        let mut black_buf = Buffer::empty(black_area);
+        render_command_palette(
+            &mut black,
+            black_area,
+            &mut black_buf,
+            crate::theme::Theme::BLACK,
+            false,
+            false,
+        );
+        let black_row = row_text(&black_buf, black.last_rect, black.last_rect.y + 3);
+        assert!(
+            black_row.contains("Ctrl+J"),
+            "plain hint on Croft Black: {black_row:?}"
+        );
     }
 
-    /// Croft Loch hands the caret to the terminal (no painted block); a
-    /// boxed theme keeps its painted caret and asks for no terminal caret.
+    /// Croft Loch hands the caret to the terminal (unlike boxed themes), draws
+    /// a muted italic empty state, and dims the backdrop only when requested.
     #[test]
-    fn croft_loch_palette_hands_the_caret_to_the_terminal() {
+    fn croft_loch_caret_empty_state_and_backdrop() {
+        let theme = crate::theme::Theme::from_id("loch");
+        let t = crate::theme::tones(theme).unwrap();
         let area = Rect::new(0, 0, 100, 30);
+
         let (palette, buf) = loch_palette("ab", area);
         let rect = palette.last_rect;
         assert_eq!(palette.last_caret, Some((rect.x + 6, rect.y + 1)));
@@ -720,45 +724,34 @@ mod tests {
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .any(|(x, y)| buf[(x, y)].modifier.contains(Modifier::SLOW_BLINK));
         assert!(!blinking, "no painted caret block");
+
         let mut black = CommandPalette::new();
         black.set_query("ab");
-        let mut buf = Buffer::empty(area);
+        let mut black_buf = Buffer::empty(area);
         render_command_palette(
             &mut black,
             area,
-            &mut buf,
+            &mut black_buf,
             crate::theme::Theme::BLACK,
             false,
             false,
         );
         assert_eq!(black.last_caret, None);
-    }
 
-    /// Croft Loch: no results is one centred, muted, italic line.
-    #[test]
-    fn croft_loch_palette_says_when_nothing_matches() {
-        let t = crate::theme::tones(crate::theme::Theme::from_id("loch")).unwrap();
-        let (palette, buf) = loch_palette("zzqqxxj", Rect::new(0, 0, 100, 30));
-        assert!(palette.results.is_empty());
-        let rect = palette.last_rect;
-        let (y, x) = (0..rect.height)
-            .map(|dy| rect.y + dy)
+        let (empty, empty_buf) = loch_palette("zzqqxxj", area);
+        assert!(empty.results.is_empty());
+        let er = empty.last_rect;
+        let (y, x) = (0..er.height)
+            .map(|dy| er.y + dy)
             .find_map(|y| {
-                let row = row_text(&buf, rect, y);
+                let row = row_text(&empty_buf, er, y);
                 row.find("No matching commands")
-                    .map(|b| (y, rect.x + u16::try_from(row[..b].chars().count()).unwrap()))
+                    .map(|b| (y, er.x + u16::try_from(row[..b].chars().count()).unwrap()))
             })
             .expect("the empty state is drawn");
-        assert_eq!(buf[(x, y)].fg, t.muted());
-        assert!(buf[(x, y)].modifier.contains(Modifier::ITALIC));
-    }
+        assert_eq!(empty_buf[(x, y)].fg, t.muted());
+        assert!(empty_buf[(x, y)].modifier.contains(Modifier::ITALIC));
 
-    /// Croft Loch dims the screen behind the palette when asked, and leaves
-    /// it alone when the App withholds the scrim (inline images).
-    #[test]
-    fn croft_loch_palette_dims_its_backdrop_on_request() {
-        let theme = crate::theme::Theme::from_id("loch");
-        let area = Rect::new(0, 0, 100, 30);
         let draw = |backdrop: bool| {
             let mut palette = CommandPalette::new();
             let mut buf = Buffer::empty(area);
@@ -775,17 +768,69 @@ mod tests {
         assert_ne!(draw(true), Color::Rgb(0xd0, 0xd0, 0xd0));
     }
 
+    /// Empty query lists all built-ins, fuzzy/subsequence queries filter and
+    /// rank built-ins and extension commands, and selection clamps and resets.
     #[test]
-    fn empty_query_lists_every_command() {
-        let palette = CommandPalette::new();
+    fn query_filtering_ranking_extensions_and_selection() {
+        let mut palette = CommandPalette::new();
         assert_eq!(palette.results.len(), ALL_COMMANDS.len());
         assert_eq!(palette.results.first(), Some(&builtin(Command::MoveLineUp)));
+
+        assert_eq!(palette.selected, 0);
+        palette.select_prev();
+        assert_eq!(palette.selected, 0, "clamps at top");
+        palette.select_next();
+        assert_eq!(palette.selected, 1);
+        assert_eq!(
+            palette.selected_item(),
+            Some(builtin(Command::MoveLineDown))
+        );
+        palette.select_next();
+        palette.push_char('s');
+        assert_eq!(palette.selected, 0, "typing resets selection to top");
+
+        palette.set_query("comment");
+        assert!(
+            palette
+                .results
+                .contains(&builtin(Command::ToggleLineComment))
+        );
+        assert!(
+            palette
+                .results
+                .contains(&builtin(Command::ToggleBlockComment))
+        );
+        assert!(!palette.results.contains(&builtin(Command::SaveFile)));
+
+        palette.set_query("sortasc");
+        assert_eq!(
+            palette.results.first(),
+            Some(&builtin(Command::SortLinesAscending))
+        );
+
+        palette.set_query("zzzznotacommand");
+        assert!(palette.results.is_empty());
+        assert_eq!(palette.selected_item(), None);
+
+        palette.set_query("");
+        palette.set_extension_commands(vec![ExtensionCommand {
+            ext_id: "mcp-fetch".into(),
+            id: "fetch.url".into(),
+            title: "Fetch: URL to Markdown".into(),
+        }]);
+        assert_eq!(palette.results.len(), ALL_COMMANDS.len() + 1);
+        palette.set_query("fetch url");
+        match palette.results.first() {
+            Some(PaletteItem::Extension(e)) => assert_eq!(e.id, "fetch.url"),
+            other => panic!("expected the extension command first, got {other:?}"),
+        }
     }
 
-    /// #1212: the caret-driven LSP actions were F-key checks only, so the
-    /// palette could not find them and keybindings.json could not name them.
+    /// Caret LSP actions (#1212, #1518), peek/mouse definition commands, and
+    /// core action commands (#865) remain discoverable with expected ids/chords.
     #[test]
-    fn lsp_navigation_and_rename_are_palette_commands() {
+    fn lsp_and_action_commands_are_discoverable_with_chords() {
+        let mut palette = CommandPalette::new();
         for (query, title, id, hint) in [
             (
                 "go to definition",
@@ -827,7 +872,6 @@ mod tests {
             // #1518: VS Code's title and chord, so "hover" finds it.
             ("hover", "Show or Focus Hover", "show_hover", "Cmd+K Cmd+I"),
         ] {
-            let mut palette = CommandPalette::new();
             palette.set_query(query);
             let found = palette.results.iter().find(|item| item.title() == title);
             assert!(found.is_some(), "{query:?} should list {title:?}");
@@ -836,12 +880,7 @@ mod tests {
             assert!(cmd.is_some(), "{id:?} should be a command id");
             assert_eq!(cmd.unwrap().title(), title);
         }
-    }
 
-    /// The peek and pointer-driven forms keep their own ids and titles; the
-    /// new caret commands sit beside them rather than replacing them.
-    #[test]
-    fn peek_and_mouse_definition_commands_are_unchanged() {
         for (id, title) in [
             ("peek_definition", "Peek Definition"),
             ("peek_references", "Peek References"),
@@ -852,67 +891,27 @@ mod tests {
         ] {
             assert_eq!(Command::from_id(id).map(Command::title), Some(title));
         }
-        let mut palette = CommandPalette::new();
         palette.set_query("go to definition");
         assert!(
             palette
                 .results
                 .contains(&builtin(Command::MouseGoToDefinitionAtClick))
         );
-    }
 
-    #[test]
-    fn query_filters_by_fuzzy_title() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("comment");
-        assert!(
-            palette
-                .results
-                .contains(&builtin(Command::ToggleLineComment))
-        );
-        assert!(
-            palette
-                .results
-                .contains(&builtin(Command::ToggleBlockComment))
-        );
-        assert!(!palette.results.contains(&builtin(Command::SaveFile)));
-    }
+        for (query, cmd, hint) in [
+            (
+                "format document",
+                Command::FormatDocument,
+                "Cmd+Opt+Shift+F",
+            ),
+            ("quick fix", Command::QuickFix, "Cmd+."),
+        ] {
+            palette.set_query(query);
+            assert_eq!(palette.results.first(), Some(&builtin(cmd)), "{query}");
+            assert_eq!(cmd.keybinding_hint(), hint, "{query}");
+        }
 
-    #[test]
-    fn query_matches_subsequence() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("sortasc");
-        assert_eq!(
-            palette.results.first(),
-            Some(&builtin(Command::SortLinesAscending))
-        );
-    }
-
-    #[test]
-    fn format_document_is_reachable_and_shows_its_chord() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("format document");
-        assert_eq!(
-            palette.results.first(),
-            Some(&builtin(Command::FormatDocument))
-        );
-        assert_eq!(Command::FormatDocument.keybinding_hint(), "Cmd+Opt+Shift+F");
-    }
-
-    #[test]
-    fn quick_fix_is_reachable_and_shows_its_chord() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("quick fix");
-        assert_eq!(palette.results.first(), Some(&builtin(Command::QuickFix)));
-        assert_eq!(Command::QuickFix.keybinding_hint(), "Cmd+.");
-    }
-
-    /// #865: the palette names chords in its macOS spelling, `Cmd` where
-    /// macOS has Cmd, as the other Cmd hints do, so the updater reads
-    /// `Cmd+Shift+F9` here; the status bar picks each platform's own.
-    #[test]
-    fn update_croft_is_reachable_and_shows_its_chord_in_the_palettes_spelling() {
-        let mut palette = CommandPalette::new();
+        // #865: palette hints use macOS Cmd spelling; status bar adapts per OS.
         palette.set_query("update croft");
         assert!(
             palette.results.contains(&builtin(Command::UpdateCroft)),
@@ -922,61 +921,10 @@ mod tests {
         assert_eq!(Command::UpdateCroft.keybinding_hint(), "Cmd+Shift+F9");
     }
 
+    /// #852, #2072: the "layout" keyword targets only Customize Layout
+    /// commands, and editor-tab commands match both VS Code titles and menu labels.
     #[test]
-    fn no_match_yields_empty_results() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("zzzznotacommand");
-        assert!(palette.results.is_empty());
-        assert_eq!(palette.selected_item(), None);
-    }
-
-    #[test]
-    fn injected_extension_commands_appear_and_fuzzy_match() {
-        let mut palette = CommandPalette::new();
-        palette.set_extension_commands(vec![ExtensionCommand {
-            ext_id: "mcp-fetch".into(),
-            id: "fetch.url".into(),
-            title: "Fetch: URL to Markdown".into(),
-        }]);
-        // Listed after the built-ins on an empty query.
-        assert_eq!(palette.results.len(), ALL_COMMANDS.len() + 1);
-        // Fuzzy-matches its title and dispatches as an extension item.
-        palette.set_query("fetch url");
-        match palette.results.first() {
-            Some(PaletteItem::Extension(e)) => assert_eq!(e.id, "fetch.url"),
-            other => panic!("expected the extension command first, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn selection_walks_and_clamps() {
-        let mut palette = CommandPalette::new();
-        palette.set_query("");
-        assert_eq!(palette.selected, 0);
-        palette.select_prev();
-        assert_eq!(palette.selected, 0, "clamps at top");
-        palette.select_next();
-        assert_eq!(palette.selected, 1);
-        assert_eq!(
-            palette.selected_item(),
-            Some(builtin(Command::MoveLineDown))
-        );
-    }
-
-    #[test]
-    fn typing_resets_selection_to_top() {
-        let mut palette = CommandPalette::new();
-        palette.select_next();
-        palette.select_next();
-        palette.push_char('s');
-        assert_eq!(palette.selected, 0);
-    }
-
-    /// #852 negative: the "layout" search word reaches the Customize Layout
-    /// commands only; an unrelated command whose title lacks the word is not
-    /// pulled in, and a title query still ranks by the title alone.
-    #[test]
-    fn the_layout_keyword_finds_only_the_layout_commands() {
+    fn editor_tab_and_layout_commands_match_titles_and_keywords() {
         let mut palette = CommandPalette::new();
         palette.set_query("layout");
         for c in LAYOUT_COMMANDS {
@@ -991,23 +939,27 @@ mod tests {
             Some(&builtin(Command::ToggleStatusBar))
         );
         assert!(!palette.results.contains(&builtin(Command::ToggleZenMode)));
-    }
 
-    /// #852 (comment 3): each editor-tab action is in the palette under
-    /// VS Code's title, as the top row for that title, showing the chord
-    /// croft has for it (Close Others is croft's own Cmd+K Shift+X, #2072:
-    /// VS Code's ⌥⌘T never reaches croft).
-    #[test]
-    fn the_editor_tab_commands_are_found_under_their_vscode_titles() {
-        let mut palette = CommandPalette::new();
-        for (title, chord) in [
-            ("View: Close Other Editors in Group", "Cmd+K Shift+X"),
-            ("View: Close Editors to the Right in Group", "Cmd+K →"),
-            ("View: Close Saved Editors in Group", "Cmd+K U"),
-            ("View: Close All Editors", "Cmd+K W"),
-            ("View: Pin Editor", "Cmd+K P"),
-            ("View: Unpin Editor", "Cmd+K P"),
-            ("View: Keep Editor", "Cmd+K Shift+P"),
+        for (title, chord, menu_label) in [
+            (
+                "View: Close Other Editors in Group",
+                "Cmd+K Shift+X",
+                "close others",
+            ),
+            (
+                "View: Close Editors to the Right in Group",
+                "Cmd+K →",
+                "close to the right",
+            ),
+            (
+                "View: Close Saved Editors in Group",
+                "Cmd+K U",
+                "close saved",
+            ),
+            ("View: Close All Editors", "Cmd+K W", "close all"),
+            ("View: Pin Editor", "Cmd+K P", "pin"),
+            ("View: Unpin Editor", "Cmd+K P", "unpin"),
+            ("View: Keep Editor", "Cmd+K Shift+P", "keep open"),
         ] {
             palette.set_query(title);
             let top = palette.results.first();
@@ -1021,13 +973,20 @@ mod tests {
                 Some(chord),
                 "{title:?}"
             );
+
+            palette.set_query(menu_label);
+            let titles: Vec<&str> = palette.results.iter().map(PaletteItem::title).collect();
+            assert!(
+                titles.contains(&title),
+                "{menu_label:?} must find {title:?}; it found {titles:?}"
+            );
         }
     }
 
-    /// #1621: "restart" and "language server" find both restart commands,
-    /// and so do VS Code's own names for them.
+    /// #1621: restart and language-server queries find both restart commands,
+    /// while unrelated queries leave them out.
     #[test]
-    fn restart_queries_find_the_language_server_restarts() {
+    fn restart_queries_find_only_the_language_server_restarts() {
         let mut palette = CommandPalette::new();
         for query in [
             "restart",
@@ -1051,44 +1010,13 @@ mod tests {
             Command::from_id("restart_language_servers"),
             Some(Command::RestartLanguageServers)
         );
-    }
 
-    /// Negative (#1621): an unrelated query does not surface them.
-    #[test]
-    fn an_unrelated_query_leaves_the_restarts_out() {
-        let mut palette = CommandPalette::new();
         palette.set_query("toggle word wrap");
         let titles: Vec<&str> = palette.results.iter().map(PaletteItem::title).collect();
         assert!(
             !titles.iter().any(|t| t.starts_with("Language Servers:")),
             "{titles:?}"
         );
-    }
-
-    /// #852 (comment 3): the tab menu's own labels find the same commands,
-    /// so a query in the menu's words ("keep open") is not a dead end.
-    #[test]
-    fn the_tab_menu_labels_find_the_editor_tab_commands() {
-        let mut palette = CommandPalette::new();
-        for (label, title) in [
-            ("close others", "View: Close Other Editors in Group"),
-            (
-                "close to the right",
-                "View: Close Editors to the Right in Group",
-            ),
-            ("close saved", "View: Close Saved Editors in Group"),
-            ("close all", "View: Close All Editors"),
-            ("pin", "View: Pin Editor"),
-            ("unpin", "View: Unpin Editor"),
-            ("keep open", "View: Keep Editor"),
-        ] {
-            palette.set_query(label);
-            let titles: Vec<&str> = palette.results.iter().map(PaletteItem::title).collect();
-            assert!(
-                titles.contains(&title),
-                "{label:?} must find {title:?}; it found {titles:?}"
-            );
-        }
     }
 
     /// #843: off macOS the command modifier is `Ctrl` (LINUX.md), so the row
