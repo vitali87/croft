@@ -2,6 +2,12 @@
   <img src="docs/images/logo.png" alt="croft" width="180">
 
   <p>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%86_%231_of_the_Week-iTerm2-F5B301?style=plastic" alt="#1 of the Week: iTerm2"></a>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%A5%88_%232_of_the_Week-Ghostty-94A3B8?style=plastic" alt="#2 of the Week: Ghostty"></a>
+    <a href="https://repo.tinix.ai/project/ce497cb2-3163-474f-a251-40b8b0880358"><img src="https://img.shields.io/badge/%F0%9F%8F%85_%235_of_the_Week-VS_Code-E58545?style=plastic" alt="#5 of the Week: VS Code"></a>
+  </p>
+
+  <p>
     <a href="https://crates.io/crates/croft-software"><img src="https://img.shields.io/crates/v/croft-software?style=plastic&color=E58545" alt="crates.io"></a>
     <a href="https://github.com/vitali87/croft/releases"><img src="https://img.shields.io/github/downloads/vitali87/croft/total?style=plastic&color=14B8A6" alt="GitHub downloads"></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/vitali87/croft?style=plastic&color=4B5563" alt="MIT license"></a>
