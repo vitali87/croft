@@ -905,159 +905,79 @@ mod tests {
         out
     }
 
+    /// Disabled machines pass keys through; enabled machines start in Normal,
+    /// enter Insert via `i a I A o O` with the matching placement, pass typed
+    /// keys through in Insert, and return to Normal on `Esc`.
     #[test]
-    fn disabled_machine_passes_every_key_through() {
-        let mut v = VimState::new();
-        assert_eq!(v.on_key(ch('d')), VimKeyResult::PassThrough);
-        assert_eq!(v.on_key(ch('i')), VimKeyResult::PassThrough);
-    }
+    fn insert_mode_entry_variants_passthrough_and_exit() {
+        let mut disabled = VimState::new();
+        assert_eq!(disabled.on_key(ch('d')), VimKeyResult::PassThrough);
+        assert_eq!(disabled.on_key(ch('i')), VimKeyResult::PassThrough);
 
-    #[test]
-    fn starts_in_normal_mode_when_enabled() {
-        assert_eq!(enabled().mode(), VimMode::Normal);
-    }
-
-    #[test]
-    fn i_enters_insert_and_esc_returns_to_normal() {
         let mut v = enabled();
+        assert_eq!(v.mode(), VimMode::Normal);
         assert_eq!(
             v.on_key(ch('i')),
             VimKeyResult::Consumed(vec![VimAction::Insert(InsertAt::Cursor)])
         );
         assert_eq!(v.mode(), VimMode::Insert);
-        // A printable key in Insert mode falls through to the editor.
         assert_eq!(v.on_key(ch('x')), VimKeyResult::PassThrough);
         assert_eq!(
             v.on_key(key(KeyCode::Esc)),
             VimKeyResult::Consumed(vec![VimAction::ExitInsert])
         );
         assert_eq!(v.mode(), VimMode::Normal);
-    }
 
-    #[test]
-    fn insert_variants_map_to_the_right_placement() {
-        for (c, at) in [('a', InsertAt::After), ('o', InsertAt::Below)] {
+        for (label, ev, at) in [
+            ("a", ch('a'), InsertAt::After),
+            ("o", ch('o'), InsertAt::Below),
+            ("I", shift('I'), InsertAt::LineStart),
+            ("A", shift('A'), InsertAt::LineEnd),
+            ("O", shift('O'), InsertAt::Above),
+        ] {
             let mut v = enabled();
             assert_eq!(
-                v.on_key(ch(c)),
-                VimKeyResult::Consumed(vec![VimAction::Insert(at)])
+                v.on_key(ev),
+                VimKeyResult::Consumed(vec![VimAction::Insert(at)]),
+                "{label}"
             );
-            assert_eq!(v.mode(), VimMode::Insert);
+            assert_eq!(v.mode(), VimMode::Insert, "{label}");
         }
-        let mut v = enabled();
-        assert_eq!(
-            v.on_key(shift('I')),
-            VimKeyResult::Consumed(vec![VimAction::Insert(InsertAt::LineStart)])
-        );
-        let mut v = enabled();
-        assert_eq!(
-            v.on_key(shift('A')),
-            VimKeyResult::Consumed(vec![VimAction::Insert(InsertAt::LineEnd)])
-        );
-        let mut v = enabled();
-        assert_eq!(
-            v.on_key(shift('O')),
-            VimKeyResult::Consumed(vec![VimAction::Insert(InsertAt::Above)])
-        );
     }
 
+    /// Single-step, word, line, file, and counted motions (including `0` as
+    /// line-start vs count digit, `gg`, `G`, and `{n}G`).
     #[test]
-    fn hjkl_emit_single_step_motions() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "h"),
-            vec![VimAction::Move(Motion::Left, 1)]
-        );
-        assert_eq!(
-            last_actions(&mut v, "j"),
-            vec![VimAction::Move(Motion::Down, 1)]
-        );
-        assert_eq!(
-            last_actions(&mut v, "k"),
-            vec![VimAction::Move(Motion::Up, 1)]
-        );
-        assert_eq!(
-            last_actions(&mut v, "l"),
-            vec![VimAction::Move(Motion::Right, 1)]
-        );
-    }
+    fn motions_and_counts_dispatch_expected_moves() {
+        for (keys, motion, count) in [
+            ("h", Motion::Left, 1),
+            ("j", Motion::Down, 1),
+            ("k", Motion::Up, 1),
+            ("l", Motion::Right, 1),
+            ("w", Motion::WordForward, 1),
+            ("b", Motion::WordBackward, 1),
+            ("e", Motion::WordEnd, 1),
+            ("0", Motion::LineStart, 1),
+            ("$", Motion::LineEnd, 1),
+            ("^", Motion::FirstNonBlank, 1),
+            ("gg", Motion::FileStart, 1),
+            ("3j", Motion::Down, 3),
+            ("12k", Motion::Up, 12),
+            ("10j", Motion::Down, 10),
+        ] {
+            let mut v = enabled();
+            assert_eq!(
+                last_actions(&mut v, keys),
+                vec![VimAction::Move(motion, count)],
+                "{keys}"
+            );
+        }
 
-    #[test]
-    fn digits_build_a_count_for_the_next_motion() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "3j"),
-            vec![VimAction::Move(Motion::Down, 3)]
-        );
-        // Multi-digit.
-        assert_eq!(
-            last_actions(&mut v, "12k"),
-            vec![VimAction::Move(Motion::Up, 12)]
-        );
-    }
-
-    #[test]
-    fn zero_is_line_start_without_count_but_extends_an_existing_count() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "0"),
-            vec![VimAction::Move(Motion::LineStart, 1)]
-        );
-        // 10j, not (line-start then j).
-        assert_eq!(
-            last_actions(&mut v, "10j"),
-            vec![VimAction::Move(Motion::Down, 10)]
-        );
-    }
-
-    #[test]
-    fn word_motions() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "w"),
-            vec![VimAction::Move(Motion::WordForward, 1)]
-        );
-        assert_eq!(
-            last_actions(&mut v, "b"),
-            vec![VimAction::Move(Motion::WordBackward, 1)]
-        );
-        assert_eq!(
-            last_actions(&mut v, "e"),
-            vec![VimAction::Move(Motion::WordEnd, 1)]
-        );
-    }
-
-    #[test]
-    fn dollar_and_caret() {
-        let mut v = enabled();
-        assert_eq!(
-            v.on_key(ch('$')),
-            VimKeyResult::Consumed(vec![VimAction::Move(Motion::LineEnd, 1)])
-        );
-        assert_eq!(
-            v.on_key(ch('^')),
-            VimKeyResult::Consumed(vec![VimAction::Move(Motion::FirstNonBlank, 1)])
-        );
-    }
-
-    #[test]
-    fn gg_and_capital_g_navigate_the_file() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "gg"),
-            vec![VimAction::Move(Motion::FileStart, 1)]
-        );
         let mut v = enabled();
         assert_eq!(
             v.on_key(shift('G')),
             VimKeyResult::Consumed(vec![VimAction::Move(Motion::FileEnd, 1)])
         );
-    }
-
-    #[test]
-    fn count_with_capital_g_goes_to_an_absolute_line() {
-        let mut v = enabled();
-        // 5G
         assert_eq!(v.on_key(ch('5')), VimKeyResult::Consumed(vec![]));
         assert_eq!(
             v.on_key(shift('G')),
@@ -1065,72 +985,31 @@ mod tests {
         );
     }
 
+    /// Operators handle linewise doubles (`dd`/`yy`/`cc`), motions, multiplied
+    /// operator+motion counts (`2d3w`), and inner/around word text objects.
     #[test]
-    fn x_deletes_chars_under_cursor_with_count() {
-        let mut v = enabled();
-        assert_eq!(
-            v.on_key(ch('x')),
-            VimKeyResult::Consumed(vec![VimAction::DeleteChar(1)])
-        );
-        let mut v = enabled();
-        assert_eq!(last_actions(&mut v, "3x"), vec![VimAction::DeleteChar(3)]);
-    }
+    fn operators_linewise_motions_multiplied_counts_and_text_objects() {
+        for (keys, op, target, count) in [
+            ("dd", Op::Delete, Target::Lines, 1),
+            ("yy", Op::Yank, Target::Lines, 1),
+            ("cc", Op::Change, Target::Lines, 1),
+            ("3dd", Op::Delete, Target::Lines, 3),
+            ("dw", Op::Delete, Target::Motion(Motion::WordForward), 1),
+            ("d$", Op::Delete, Target::Motion(Motion::LineEnd), 1),
+            ("2d3w", Op::Delete, Target::Motion(Motion::WordForward), 6),
+            ("diw", Op::Delete, Target::Object(TextObject::InnerWord), 1),
+            ("ciw", Op::Change, Target::Object(TextObject::InnerWord), 1),
+            ("daw", Op::Delete, Target::Object(TextObject::AWord), 1),
+        ] {
+            let mut v = enabled();
+            assert_eq!(
+                last_actions(&mut v, keys),
+                vec![VimAction::Operate { op, target, count }],
+                "{keys}"
+            );
+        }
 
-    #[test]
-    fn dd_yy_cc_are_linewise_operators() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "dd"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Lines,
-                count: 1
-            }]
-        );
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "yy"),
-            vec![VimAction::Operate {
-                op: Op::Yank,
-                target: Target::Lines,
-                count: 1
-            }]
-        );
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "cc"),
-            vec![VimAction::Operate {
-                op: Op::Change,
-                target: Target::Lines,
-                count: 1
-            }]
-        );
-    }
-
-    #[test]
-    fn count_before_dd_multiplies_the_lines() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "3dd"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Lines,
-                count: 3
-            }]
-        );
-    }
-
-    #[test]
-    fn operator_plus_motion() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "dw"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Motion(Motion::WordForward),
-                count: 1
-            }]
-        );
+        // Pressing `d` alone is pending (empty Consumed) until its motion arrives.
         let mut v = enabled();
         assert_eq!(v.on_key(ch('d')), VimKeyResult::Consumed(vec![]));
         assert_eq!(
@@ -1138,117 +1017,63 @@ mod tests {
             VimKeyResult::Consumed(vec![VimAction::Operate {
                 op: Op::Delete,
                 target: Target::Motion(Motion::LineEnd),
-                count: 1
+                count: 1,
             }])
         );
     }
 
+    /// Single-key Normal edits: `x` with count, `p`/`P` with count, `u` undo,
+    /// and `Ctrl+R` redo.
     #[test]
-    fn operator_motion_counts_multiply() {
+    fn single_key_edits_delete_char_paste_undo_and_redo() {
         let mut v = enabled();
         assert_eq!(
-            last_actions(&mut v, "2d3w"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Motion(Motion::WordForward),
-                count: 6
-            }]
+            v.on_key(ch('x')),
+            VimKeyResult::Consumed(vec![VimAction::DeleteChar(1)])
         );
-    }
-
-    #[test]
-    fn inner_and_around_word_text_objects() {
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "diw"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Object(TextObject::InnerWord),
-                count: 1
-            }]
-        );
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "ciw"),
-            vec![VimAction::Operate {
-                op: Op::Change,
-                target: Target::Object(TextObject::InnerWord),
-                count: 1
-            }]
-        );
-        let mut v = enabled();
-        assert_eq!(
-            last_actions(&mut v, "daw"),
-            vec![VimAction::Operate {
-                op: Op::Delete,
-                target: Target::Object(TextObject::AWord),
-                count: 1
-            }]
-        );
-    }
-
-    #[test]
-    fn paste_after_and_before() {
-        let mut v = enabled();
+        assert_eq!(last_actions(&mut v, "3x"), vec![VimAction::DeleteChar(3)]);
         assert_eq!(
             v.on_key(ch('p')),
             VimKeyResult::Consumed(vec![VimAction::Paste(PasteAt::After, 1)])
         );
-        let mut v = enabled();
         assert_eq!(
             v.on_key(shift('P')),
             VimKeyResult::Consumed(vec![VimAction::Paste(PasteAt::Before, 1)])
         );
-        let mut v = enabled();
         assert_eq!(
             last_actions(&mut v, "2p"),
             vec![VimAction::Paste(PasteAt::After, 2)]
         );
-    }
-
-    #[test]
-    fn u_undoes() {
-        let mut v = enabled();
         assert_eq!(
             v.on_key(ch('u')),
             VimKeyResult::Consumed(vec![VimAction::Undo])
         );
-    }
-
-    #[test]
-    fn ctrl_r_redoes() {
-        let mut v = enabled();
-        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
         assert_eq!(
-            v.on_key(ctrl_r),
+            v.on_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             VimKeyResult::Consumed(vec![VimAction::Redo])
         );
     }
 
+    /// Visual (`v`) extends with motions and operates via `d`, while
+    /// VisualLine (`V`) enters linewise selection and exits on `Esc`.
     #[test]
-    fn visual_mode_enter_motion_operate_exit() {
+    fn visual_and_visual_line_modes_move_operate_and_exit() {
         let mut v = enabled();
         assert_eq!(
             v.on_key(ch('v')),
             VimKeyResult::Consumed(vec![VimAction::EnterVisual { line: false }])
         );
         assert_eq!(v.mode(), VimMode::Visual);
-        // Motions inside visual mode still emit Move (app extends selection).
         assert_eq!(
             v.on_key(ch('l')),
             VimKeyResult::Consumed(vec![VimAction::Move(Motion::Right, 1)])
         );
-        // d operates on the selection and leaves visual mode.
         assert_eq!(
             v.on_key(ch('d')),
             VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Delete)])
         );
         assert_eq!(v.mode(), VimMode::Normal);
-    }
 
-    #[test]
-    fn visual_line_mode_and_escape() {
-        let mut v = enabled();
         assert_eq!(
             v.on_key(shift('V')),
             VimKeyResult::Consumed(vec![VimAction::EnterVisual { line: true }])
@@ -1261,32 +1086,28 @@ mod tests {
         assert_eq!(v.mode(), VimMode::Normal);
     }
 
+    /// Character search (`f`/`t`), operator+find (`df;`), and `;`/`,` repeat
+    /// motions.
     #[test]
-    fn find_char_forward_and_till() {
+    fn find_char_till_operator_and_repeat_motions() {
         let mut v = enabled();
         assert_eq!(v.on_key(ch('f')), VimKeyResult::Consumed(vec![]));
         assert_eq!(
             v.on_key(ch('x')),
             VimKeyResult::Consumed(vec![VimAction::Move(
                 Motion::Find(FindKind::CharForward, 'x'),
-                1
+                1,
             )])
         );
-        let mut v = enabled();
         assert_eq!(v.on_key(ch('t')), VimKeyResult::Consumed(vec![]));
         assert_eq!(
             v.on_key(ch(',')),
             VimKeyResult::Consumed(vec![VimAction::Move(
                 Motion::Find(FindKind::TillForward, ','),
-                1
+                1,
             )])
         );
-    }
 
-    #[test]
-    fn operator_with_find_char() {
-        let mut v = enabled();
-        // dft -> delete to (and including) the next 't'
         assert_eq!(v.on_key(ch('d')), VimKeyResult::Consumed(vec![]));
         assert_eq!(v.on_key(ch('f')), VimKeyResult::Consumed(vec![]));
         assert_eq!(
@@ -1294,15 +1115,10 @@ mod tests {
             VimKeyResult::Consumed(vec![VimAction::Operate {
                 op: Op::Delete,
                 target: Target::Motion(Motion::Find(FindKind::CharForward, ';')),
-                count: 1
+                count: 1,
             }])
         );
-    }
 
-    #[test]
-    fn repeat_find_with_semicolon_and_comma() {
-        let mut v = enabled();
-        // Establish a find first.
         v.on_key(ch('f'));
         v.on_key(ch('q'));
         assert_eq!(
@@ -1315,28 +1131,43 @@ mod tests {
         );
     }
 
+    /// Search mode accumulates `/` and `?` patterns, runs on `Enter`, cancels
+    /// on `Esc`, ignores `n` without a prior search, and repeats via `n`/`N`.
     #[test]
-    fn forward_search_accumulates_then_runs_on_enter() {
+    fn search_forward_backward_cancel_and_repeat_directions() {
         let mut v = enabled();
+        assert_eq!(v.on_key(ch('n')), VimKeyResult::Consumed(vec![]));
+
         assert_eq!(v.on_key(ch('/')), VimKeyResult::Consumed(vec![]));
         assert_eq!(v.mode(), VimMode::Search);
-        v.on_key(ch('f'));
-        v.on_key(ch('o'));
-        v.on_key(ch('o'));
+        for c in "foo".chars() {
+            v.on_key(ch(c));
+        }
         assert_eq!(v.command_line().as_deref(), Some("/foo"));
         assert_eq!(
             v.on_key(key(KeyCode::Enter)),
             VimKeyResult::Consumed(vec![VimAction::Search(
                 SearchDir::Forward,
-                String::from("foo")
+                String::from("foo"),
             )])
         );
         assert_eq!(v.mode(), VimMode::Normal);
-    }
 
-    #[test]
-    fn backward_search_uses_question_mark() {
-        let mut v = enabled();
+        assert_eq!(
+            v.on_key(ch('n')),
+            VimKeyResult::Consumed(vec![VimAction::Search(
+                SearchDir::Forward,
+                String::from("foo"),
+            )])
+        );
+        assert_eq!(
+            v.on_key(shift('N')),
+            VimKeyResult::Consumed(vec![VimAction::Search(
+                SearchDir::Backward,
+                String::from("foo"),
+            )])
+        );
+
         v.on_key(ch('?'));
         v.on_key(ch('a'));
         assert_eq!(v.command_line().as_deref(), Some("?a"));
@@ -1344,50 +1175,20 @@ mod tests {
             v.on_key(key(KeyCode::Enter)),
             VimKeyResult::Consumed(vec![VimAction::Search(
                 SearchDir::Backward,
-                String::from("a")
+                String::from("a"),
             )])
         );
-    }
 
-    #[test]
-    fn search_escape_cancels_without_action() {
-        let mut v = enabled();
         v.on_key(ch('/'));
         v.on_key(ch('z'));
         assert_eq!(v.on_key(key(KeyCode::Esc)), VimKeyResult::Consumed(vec![]));
         assert_eq!(v.mode(), VimMode::Normal);
     }
 
+    /// Ex command mode accumulates text after `:`, runs on `Enter`, and exits
+    /// to Normal when backspacing past the leading sigil.
     #[test]
-    fn n_and_capital_n_repeat_last_search_in_each_direction() {
-        let mut v = enabled();
-        v.on_key(ch('/'));
-        v.on_key(ch('x'));
-        v.on_key(key(KeyCode::Enter));
-        assert_eq!(
-            v.on_key(ch('n')),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Forward,
-                String::from("x")
-            )])
-        );
-        assert_eq!(
-            v.on_key(shift('N')),
-            VimKeyResult::Consumed(vec![VimAction::Search(
-                SearchDir::Backward,
-                String::from("x")
-            )])
-        );
-    }
-
-    #[test]
-    fn n_without_prior_search_is_a_noop() {
-        let mut v = enabled();
-        assert_eq!(v.on_key(ch('n')), VimKeyResult::Consumed(vec![]));
-    }
-
-    #[test]
-    fn ex_command_runs_on_enter() {
+    fn ex_command_line_runs_on_enter_and_cancels_on_backspace() {
         let mut v = enabled();
         assert_eq!(v.on_key(ch(':')), VimKeyResult::Consumed(vec![]));
         assert_eq!(v.mode(), VimMode::Command);
@@ -1399,18 +1200,13 @@ mod tests {
             VimKeyResult::Consumed(vec![VimAction::RunEx(String::from("wq"))])
         );
         assert_eq!(v.mode(), VimMode::Normal);
-    }
 
-    #[test]
-    fn command_line_backspace_edits_then_cancels_when_emptied() {
-        let mut v = enabled();
         v.on_key(ch(':'));
         v.on_key(ch('w'));
         assert_eq!(
             v.on_key(key(KeyCode::Backspace)),
             VimKeyResult::Consumed(vec![])
         );
-        // Backspacing past the sigil cancels and returns to Normal.
         assert_eq!(
             v.on_key(key(KeyCode::Backspace)),
             VimKeyResult::Consumed(vec![])
@@ -1418,28 +1214,23 @@ mod tests {
         assert_eq!(v.mode(), VimMode::Normal);
     }
 
+    /// Normal mode passes through modified shortcuts, swallows unmapped
+    /// printables, reports unsupported `.` and `>`/`<` while dropping pending
+    /// counts (#934), clears pending operators on `Esc`, and resets on `toggle`.
     #[test]
-    fn modified_keys_pass_through_in_normal_mode() {
+    fn normal_mode_passthrough_swallow_unsupported_esc_and_toggle() {
         let mut v = enabled();
-        // Cmd+S etc. must reach the editor's normal handling untouched.
-        let cmd_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SUPER);
-        assert_eq!(v.on_key(cmd_s), VimKeyResult::PassThrough);
-        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(v.on_key(ctrl_c), VimKeyResult::PassThrough);
-    }
-
-    #[test]
-    fn unmapped_printable_key_is_swallowed_in_normal_mode() {
-        // So a stray letter never lands in the buffer while in Normal mode.
-        let mut v = enabled();
+        assert_eq!(
+            v.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::SUPER)),
+            VimKeyResult::PassThrough
+        );
+        assert_eq!(
+            v.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            VimKeyResult::PassThrough
+        );
         assert_eq!(v.on_key(ch('z')), VimKeyResult::Consumed(vec![]));
-    }
 
-    /// #934: `.` and `>`/`<` are not implemented; they name themselves
-    /// instead of being swallowed like an unmapped key, and drop a count.
-    #[test]
-    fn dot_and_indent_keys_report_themselves_as_unsupported() {
-        let mut v = enabled();
+        // #934: unsupported keys name themselves and discard pending counts.
         assert_eq!(
             last_actions(&mut v, "3."),
             vec![VimAction::Unsupported("Repeat (.)")]
@@ -1452,34 +1243,27 @@ mod tests {
             last_actions(&mut v, "j"),
             vec![VimAction::Move(Motion::Down, 1)]
         );
-    }
 
-    #[test]
-    fn esc_in_normal_clears_a_pending_operator() {
-        let mut v = enabled();
+        // Esc clears pending operator so a subsequent `dd` starts fresh.
         v.on_key(ch('d'));
         assert_eq!(
             v.on_key(key(KeyCode::Esc)),
             VimKeyResult::Consumed(vec![VimAction::ClearPending])
         );
-        // Subsequent dd should behave fresh.
         assert_eq!(
             last_actions(&mut v, "dd"),
             vec![VimAction::Operate {
                 op: Op::Delete,
                 target: Target::Lines,
-                count: 1
+                count: 1,
             }]
         );
-    }
 
-    #[test]
-    fn toggle_resets_state() {
-        let mut v = enabled();
-        v.on_key(ch('d')); // leave an operator pending
-        v.toggle(); // now disabled
+        // Toggling off and back on resets any pending state.
+        v.on_key(ch('d'));
+        v.toggle();
         assert!(!v.enabled);
-        v.toggle(); // back on, must be clean Normal
+        v.toggle();
         assert!(v.enabled);
         assert_eq!(v.mode(), VimMode::Normal);
         assert_eq!(
@@ -1487,7 +1271,7 @@ mod tests {
             vec![VimAction::Operate {
                 op: Op::Delete,
                 target: Target::Lines,
-                count: 1
+                count: 1,
             }]
         );
     }
