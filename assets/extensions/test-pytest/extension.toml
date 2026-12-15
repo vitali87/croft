@@ -13,4 +13,4 @@ api_version = 1
 id = "test-pytest"
 label = "pytest"
 kind = "pytest"
-markers = ["pyproject.toml", "pytest.ini", "setup.cfg", "setup.py", "tox.ini"]
+markers = ["pyproject.toml", "pytest.ini", "setup.cfg", "setup.py", "tox.ini", "conftest.py"]

@@ -1170,13 +1170,6 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_mount_path_with_a_comma_is_quoted_for_docker() {
-        assert_eq!(mount_field("source", "/w/app"), "source=/w/app");
-        assert_eq!(mount_field("source", "/w/a,b"), "\"source=/w/a,b\"");
-        assert_eq!(mount_field("source", "/w/a\"b"), "\"source=/w/a\"\"b\"");
-    }
-
     fn parse_str(text: &str) -> DevContainer {
         let root = Path::new("/home/me/proj");
         parse(
@@ -1188,8 +1181,28 @@ mod tests {
         .unwrap()
     }
 
+    /// Parsing handles JSONC image and build configs, variable substitution, mount
+    /// CSV-quoting, lifecycle commands, and rejects configs with neither image nor build.
     #[test]
-    fn an_image_config_with_comments_and_trailing_commas_parses() {
+    fn parse_handles_image_build_mounts_variables_and_errors() {
+        assert_eq!(mount_field("source", "/w/app"), "source=/w/app");
+        assert_eq!(mount_field("source", "/w/a,b"), "\"source=/w/a,b\"");
+        assert_eq!(mount_field("source", "/w/a\"b"), "\"source=/w/a\"\"b\"");
+
+        assert_eq!(
+            substitute(
+                "${nope}/${localWorkspaceFolderBasename}",
+                Path::new("/a/b"),
+                "",
+                &|_| None,
+            ),
+            "${nope}/b"
+        );
+        assert_eq!(
+            substitute("${localEnv:MISSING:dflt}", Path::new("/"), "", &|_| None),
+            "dflt"
+        );
+
         let dc = parse_str(
             r#"{
               // the image
@@ -1204,23 +1217,18 @@ mod tests {
             dc.source,
             Source::Image("mcr.microsoft.com/devcontainers/rust:1".into())
         );
-        assert_eq!(dc.ports, vec!["127.0.0.1:3000:3000", "127.0.0.1:8080:8080"]);
-        assert_eq!(
-            dc.post_create,
-            vec![vec!["sh".to_string(), "-c".into(), "cargo fetch".into()]]
-        );
-        assert_eq!(dc.env, vec![("WHO".to_string(), "me".to_string())]);
+        assert_eq!(dc.ports, ["127.0.0.1:3000:3000", "127.0.0.1:8080:8080"]);
+        assert_eq!(dc.post_create.len(), 1);
+        assert_eq!(dc.post_create[0], ["sh", "-c", "cargo fetch"]);
+        assert_eq!(dc.env, [(String::from("WHO"), String::from("me"))]);
         assert_eq!(dc.workspace_folder, "/workspaces/proj");
         assert_eq!(
             dc.workspace_mount,
             "type=bind,source=/home/me/proj,target=/workspaces/proj"
         );
         assert_eq!(dc.remote_user.as_deref(), Some("vscode"));
-    }
 
-    #[test]
-    fn build_paths_are_relative_to_the_config_and_mounts_are_substituted() {
-        let dc = parse_str(
+        let built = parse_str(
             r#"{
               "build": { "dockerfile": "Dockerfile", "context": "..", "args": { "V": "1" } },
               "mounts": [
@@ -1231,7 +1239,7 @@ mod tests {
             }"#,
         );
         assert_eq!(
-            dc.source,
+            built.source,
             Source::Build {
                 dockerfile: PathBuf::from("/home/me/proj/.devcontainer/Dockerfile"),
                 context: PathBuf::from("/home/me/proj/.devcontainer/.."),
@@ -1239,14 +1247,17 @@ mod tests {
             }
         );
         assert_eq!(
-            dc.mounts,
-            vec![
-                "source=/home/me/proj/.cache,target=/cache,type=bind".to_string(),
-                "type=volume,source=vol,target=/workspaces/proj/target".into(),
+            built.mounts,
+            [
+                "source=/home/me/proj/.cache,target=/cache,type=bind",
+                "type=volume,source=vol,target=/workspaces/proj/target",
             ]
         );
-        assert_eq!(dc.post_create.len(), 2);
-        assert_eq!(dc.post_create[0], vec!["make", "deps"]);
+        assert_eq!(built.post_create.len(), 2);
+        assert_eq!(built.post_create[0], ["make", "deps"]);
+
+        let root = Path::new("/p");
+        assert!(parse("{}", &root.join(".devcontainer.json"), root, &|_| None).is_err());
     }
 
     #[cfg(unix)]
@@ -1275,14 +1286,10 @@ mod tests {
         assert!(initialize_workspace(dir.path(), &dc.initialize).is_err());
     }
 
+    /// Docker build/run/exec arguments encode labels, mounts, ports, per-config image
+    /// tags, container vs remote users, and terminal underline-colour capability (#2661).
     #[test]
-    fn a_config_without_image_or_build_is_refused() {
-        let root = Path::new("/p");
-        assert!(parse("{}", &root.join(".devcontainer.json"), root, &|_| None).is_err());
-    }
-
-    #[test]
-    fn docker_arguments_carry_the_config() {
+    fn docker_args_encode_config_users_tags_and_underline_env() {
         let root = Path::new("/home/me/proj");
         let dc = parse_str(
             r#"{ "build": { "dockerfile": "Dockerfile" }, "forwardPorts": [3000],
@@ -1290,7 +1297,7 @@ mod tests {
         );
         let build = build_args(&dc, root, "default", PullPolicy::Missing, None).unwrap();
         let tag = image_tag(root, "default");
-        assert_eq!(build[..3], ["build".to_string(), "-t".into(), tag.clone()]);
+        assert_eq!(build[..3], ["build", "-t", tag.as_str()]);
         assert_eq!(build.last().unwrap(), "/home/me/proj/.devcontainer/.");
 
         let run = run_args(&dc, root, "default", "abc");
@@ -1306,10 +1313,15 @@ mod tests {
             "{joined}"
         );
 
+        assert_ne!(image_tag(root, "native"), image_tag(root, "cross"));
+        let native = run_args(&dc, root, "native", "abc").join(" ");
+        let cross = run_args(&dc, root, "cross", "abc").join(" ");
+        assert!(native.contains("--label croft.devcontainer.id=native"));
+        assert!(cross.contains("--label croft.devcontainer.id=cross"));
+        assert_ne!(native, cross);
+
         let exec = exec_args(&dc, "c1", &["ls".into()], false);
-        assert_eq!(exec, vec!["exec", "-w", "/workspaces/proj", "c1", "ls"]);
-        // #2661: the croft started in the container is told whether this
-        // terminal reads underline colours.
+        assert_eq!(exec, ["exec", "-w", "/workspaces/proj", "c1", "ls"]);
         let tty = exec_args(&dc, "c1", &["croft".into()], true).join(" ");
         let told = if crate::color_depth::underline_colors_supported(|n| std::env::var(n).ok()) {
             "-e CROFT_UNDERLINE_COLORS=1"
@@ -1317,462 +1329,28 @@ mod tests {
             "-e CROFT_UNDERLINE_COLORS=0"
         };
         assert!(tty.contains(told), "{tty}");
-    }
 
-    #[test]
-    fn container_user_runs_the_container_and_remote_user_only_the_exec() {
-        let dc = parse_str(r#"{ "image": "x", "containerUser": "${localEnv:USER}" }"#);
-        assert_eq!(dc.container_user.as_deref(), Some("me"));
-        assert_eq!(dc.remote_user, None);
-        let run = run_args(&dc, Path::new("/w"), "id", "h");
+        let container_only = parse_str(r#"{ "image": "x", "containerUser": "${localEnv:USER}" }"#);
+        assert_eq!(container_only.container_user.as_deref(), Some("me"));
+        assert_eq!(container_only.remote_user, None);
+        let run = run_args(&container_only, Path::new("/w"), "id", "h");
         let at = run.iter().position(|a| a == "-u").expect("run -u");
         assert_eq!(run[at + 1], "me");
-        // No `-u` on exec: it inherits the container's user.
-        assert!(!exec_args(&dc, "c", &["sh".to_string()], false).contains(&"-u".to_string()));
+        assert!(
+            !exec_args(&container_only, "c", &["sh".to_string()], false)
+                .contains(&"-u".to_string())
+        );
 
-        let dc = parse_str(r#"{ "image": "x", "containerUser": "a", "remoteUser": "b" }"#);
-        let exec = exec_args(&dc, "c", &["sh".to_string()], false);
+        let both_users = parse_str(r#"{ "image": "x", "containerUser": "a", "remoteUser": "b" }"#);
+        let exec = exec_args(&both_users, "c", &["sh".to_string()], false);
         assert_eq!(exec[exec.iter().position(|a| a == "-u").unwrap() + 1], "b");
-        // A changed containerUser needs a new container.
-        let other = parse_str(r#"{ "image": "x", "containerUser": "z", "remoteUser": "b" }"#);
-        assert_ne!(
-            config_hash(&dc, Path::new("/w"), "id"),
-            config_hash(&other, Path::new("/w"), "id")
-        );
     }
 
+    /// #1110: the container config hash ignores comments, formatting, and map key
+    /// order while catching semantic changes, and `croft_attached` detects live
+    /// container sessions in `docker top`.
     #[test]
-    fn pull_policy_consumes_only_docker_run_options() {
-        use PullPolicy::{Always, Missing, Never};
-        let cases: &[(&[&str], PullPolicy, &[&str])] = &[
-            (&[], Missing, &[]),
-            (&["--read-only", "--pull=always"], Always, &["--read-only"]),
-            (&["--pull", "missing"], Missing, &[]),
-            (&["--pull=always", "--pull", "never"], Never, &[]),
-            (
-                &["--label", "--pull=always", "-it", "--pull", "always"],
-                Always,
-                &["--label", "--pull=always", "-it"],
-            ),
-            (
-                &["-itl", "--pull=always", "-lkey=value", "--pull=never"],
-                Never,
-                &["-itl", "--pull=always", "-lkey=value"],
-            ),
-            (&["--", "--pull=always"], Missing, &["--", "--pull=always"]),
-            (
-                &["image", "--pull=always"],
-                Missing,
-                &["image", "--pull=always"],
-            ),
-        ];
-        for &(input, policy, remaining) in cases {
-            let args: Vec<_> = input.iter().map(|s| s.to_string()).collect();
-            let options = uid_image_options(&args, "").unwrap();
-            assert_eq!(options.pull, policy, "{input:?}");
-            assert_eq!(options.platform, None, "{input:?}");
-            assert_eq!(options.run_args.as_slice(), remaining, "{input:?}");
-        }
-        for arg in ["--pull", "--pull=", "--pull=sometimes"] {
-            assert!(uid_image_options(&[arg.into()], "").is_err(), "{arg}");
-        }
-    }
-
-    #[test]
-    fn uid_image_uses_the_last_run_platform_and_preserves_the_run_arguments() {
-        for (input, expected) in [
-            (vec!["--platform", "linux/arm64"], Some("linux/arm64")),
-            (
-                vec!["--platform=linux/amd64", "--platform=linux/arm/v7"],
-                Some("linux/arm/v7"),
-            ),
-            (vec!["--label", "--platform=linux/arm64"], None),
-            (vec!["--", "--platform", "linux/arm64"], None),
-        ] {
-            let args: Vec<_> = input.iter().map(|arg| arg.to_string()).collect();
-            let options = uid_image_options(&args, "").unwrap();
-            assert_eq!(options.platform.as_deref(), expected);
-            assert_eq!(options.run_args, input);
-        }
-        assert!(uid_image_options(&["--platform".into()], "").is_err());
-    }
-
-    #[test]
-    fn uid_mapping_uses_the_last_docker_run_user() {
-        for (input, expected) in [
-            (vec!["--user", "1000:staff"], Some("1000:staff")),
-            (vec!["-u", "staff", "--user=1000"], Some("1000")),
-            (vec!["-u1000", "-itu=3000"], Some("3000")),
-            (vec!["-itu", "1234"], Some("1234")),
-            (vec!["-u=dev:42"], Some("dev:42")),
-            (
-                vec!["--label", "--user=1000", "-eFOO=bar", "--", "-u1000"],
-                None,
-            ),
-        ] {
-            let args: Vec<_> = input.iter().map(|v| v.to_string()).collect();
-            let opts = uid_image_options(&args, "").unwrap();
-            assert_eq!(opts.user.as_deref(), expected, "{input:?}");
-            assert_eq!(opts.run_args, input);
-        }
-    }
-
-    #[test]
-    fn content_trust_uses_the_environment_and_the_last_explicit_docker_flag() {
-        for (env, flags, expected) in [
-            ("", vec![], false),
-            ("0", vec![], false),
-            ("False", vec![], false),
-            ("1", vec![], true),
-            ("arbitrary", vec![], true),
-            ("", vec!["--disable-content-trust=0"], true),
-            ("1", vec!["--disable-content-trust"], false),
-            (
-                "1",
-                vec!["--disable-content-trust=false", "--disable-content-trust=T"],
-                false,
-            ),
-            (
-                "",
-                vec![
-                    "--disable-content-trust=true",
-                    "--disable-content-trust=False",
-                ],
-                true,
-            ),
-            ("", vec!["--label", "--disable-content-trust=false"], false),
-        ] {
-            let args: Vec<_> = flags.iter().map(|v| v.to_string()).collect();
-            let opts = uid_image_options(&args, env).unwrap();
-            assert_eq!(opts.content_trust, expected, "{env:?} {flags:?}");
-            assert_eq!(opts.run_args, flags);
-        }
-    }
-
-    #[test]
-    fn base_image_pull_policy_controls_inspection_and_errors() {
-        use PullPolicy::{Always, Missing, Never};
-        let base = Source::Image("base:test".into());
-        for (policy, cached, pull_fails, expected_calls, expected_user) in [
-            (Always, true, false, vec!["pull", "inspect"], Ok("fresh")),
-            (Always, true, true, vec!["pull"], Err("pull failed")),
-            (Missing, true, false, vec!["inspect"], Ok("cached")),
-            (
-                Missing,
-                false,
-                false,
-                vec!["inspect", "pull", "inspect"],
-                Ok("fresh"),
-            ),
-            (
-                Missing,
-                false,
-                true,
-                vec!["inspect", "pull"],
-                Err("pull failed"),
-            ),
-            (Never, true, false, vec!["inspect"], Ok("cached")),
-            (Never, false, false, vec!["inspect"], Err("image missing")),
-        ] {
-            let mut calls = Vec::new();
-            let mut user = cached.then_some("cached");
-            let result = inspect_base_user(
-                &base,
-                "local-tag",
-                policy,
-                Some("linux/arm64"),
-                |args| match args {
-                    ["pull", "--platform", "linux/arm64", "base:test"] => {
-                        calls.push("pull");
-                        if pull_fails {
-                            bail!("pull failed");
-                        }
-                        user = Some("fresh");
-                        Ok(String::new())
-                    }
-                    [
-                        "image",
-                        "inspect",
-                        "-f",
-                        "{{json .Config}}",
-                        "--platform",
-                        "linux/arm64",
-                        "base:test",
-                    ] => {
-                        calls.push("inspect");
-                        user.map(|u| serde_json::json!({"User": u}).to_string())
-                            .context("image missing")
-                    }
-                    _ => panic!("unexpected Docker command {args:?}"),
-                },
-            );
-            assert_eq!(calls, expected_calls, "{policy:?}");
-            let result = result.map(|(image, user)| {
-                assert_eq!(image, "base:test");
-                user.expect("image without triggers")
-            });
-            assert_eq!(
-                result.as_deref().map_err(ToString::to_string),
-                expected_user.map_err(str::to_owned)
-            );
-        }
-    }
-
-    #[test]
-    fn dockerfile_pull_policy_refreshes_parent_images_and_inspects_the_local_tag() {
-        let dc = parse_str(r#"{ "build": { "dockerfile": "Dockerfile" } }"#);
-        let root = Path::new("/home/me/proj");
-        let tag = image_tag(root, "default");
-        for policy in [PullPolicy::Always, PullPolicy::Missing, PullPolicy::Never] {
-            let args = build_args(&dc, root, "default", policy, Some("linux/arm64")).unwrap();
-            assert!(args.windows(2).any(|a| a == ["--platform", "linux/arm64"]));
-            assert_eq!(
-                args.iter().any(|a| a == "--pull"),
-                policy == PullPolicy::Always
-            );
-            for local_user in [Some("built-user"), None] {
-                let result =
-                    inspect_base_user(&dc.source, &tag, policy, Some("linux/arm64"), |args| {
-                        assert_eq!(
-                            args,
-                            [
-                                "image",
-                                "inspect",
-                                "-f",
-                                "{{json .Config}}",
-                                "--platform",
-                                "linux/arm64",
-                                tag.as_str()
-                            ]
-                        );
-                        local_user
-                            .map(|u| serde_json::json!({"User": u}).to_string())
-                            .context("local tag missing")
-                    });
-                match local_user {
-                    Some(user) => {
-                        assert_eq!(result.unwrap(), (tag.as_str(), Some(user.to_owned())))
-                    }
-                    None => assert_eq!(result.unwrap_err().to_string(), "local tag missing"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn inherited_onbuild_triggers_skip_uid_image_derivation() {
-        let base = Source::Image("base:test".into());
-        for (config, expected_user) in [
-            (
-                r#"{"User":"dev","OnBuild":["COPY requirements.txt /app/requirements.txt"]}"#,
-                None,
-            ),
-            (r#"{"User":"dev","OnBuild":[]}"#, Some("dev")),
-            (r#"{"User":"dev","OnBuild":null}"#, Some("dev")),
-            (r#"{"User":"dev"}"#, Some("dev")),
-            ("{}", Some("")),
-        ] {
-            let (image, user) = inspect_base_user(&base, "local", PullPolicy::Never, None, |_| {
-                Ok(config.into())
-            })
-            .unwrap();
-            assert_eq!(image, "base:test");
-            assert_eq!(user.as_deref(), expected_user, "{config}");
-        }
-    }
-
-    #[test]
-    fn onbuild_copy_in_a_locally_built_image_keeps_its_local_tag() {
-        let dc = parse_str(r#"{"build":{"dockerfile":"Dockerfile"},"remoteUser":"dev"}"#);
-        let (image, user) = inspect_base_user(
-            &dc.source,
-            "local-build",
-            PullPolicy::Always,
-            None,
-            |args| {
-                assert_eq!(
-                    args,
-                    ["image", "inspect", "-f", "{{json .Config}}", "local-build"]
-                );
-                Ok(
-                    r#"{"User":"root","OnBuild":["COPY requirements.txt /app/requirements.txt"]}"#
-                        .into(),
-                )
-            },
-        )
-        .unwrap();
-        assert_eq!((image, user), ("local-build", None));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn uid_update_test_script() -> String {
-        let (_, script) = include_str!("devcontainer-uid.Dockerfile")
-            .split_once("RUN <<'UPDATE_UID'\n")
-            .unwrap();
-        let (script, _) = script.split_once("\nUPDATE_UID\n").unwrap();
-        script
-            .replace("/etc/passwd", "passwd")
-            .replace("/etc/group", "group")
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn symlinked_home_updates_only_matching_owners_and_groups() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("update.sh"), uid_update_test_script()).unwrap();
-        let status = crate::proc::command("sh")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/devcontainer-uid-ownership.sh"
-            ))
-            .current_dir(dir.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn numeric_runtime_users_keep_the_account_at_its_original_uid() {
-        use std::os::unix::fs::PermissionsExt;
-
-        // A pinned UID must skip the entire ownership walk.
-        let script = format!(
-            "find() {{ echo walk >> walks; }}\n{}",
-            uid_update_test_script()
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let passwd = dir.path().join("passwd");
-        let group = dir.path().join("group");
-        let home = dir.path().join("home/dev");
-        std::fs::create_dir_all(home.join("workspace")).unwrap();
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let walks = dir.path().join("walks");
-        for (container_user, image_user, expected_id) in [
-            ("1000", "root", 1000),
-            ("1000:staff", "root", 1000),
-            ("", "1000:staff", 1000),
-            ("3000", "root", 2000),
-            ("dev", "root", 2000),
-        ] {
-            std::fs::write(&walks, "").unwrap();
-            std::fs::write(
-                &passwd,
-                format!(
-                    "dev:x:1000:1000::{}:/bin/sh\nother:x:3000:3000::/:/bin/sh\n",
-                    home.display()
-                ),
-            )
-            .unwrap();
-            std::fs::write(&group, "dev:x:1000:\nother:x:3000:\n").unwrap();
-            let status = crate::proc::command("sh")
-                .args(["-c", &script])
-                .current_dir(dir.path())
-                .env("ACCOUNT", "dev")
-                .env("HOST_UID", "2000")
-                .env("HOST_GID", "2000")
-                .env("IMAGE_USER", image_user)
-                .env("CONTAINER_USER", container_user)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            assert_eq!(
-                std::fs::read_to_string(&passwd).unwrap(),
-                format!(
-                    "dev:x:{expected_id}:{expected_id}::{}:/bin/sh\nother:x:3000:3000::/:/bin/sh\n",
-                    home.display()
-                )
-            );
-            assert_eq!(
-                std::fs::read_to_string(&group).unwrap(),
-                format!("dev:x:{expected_id}:\nother:x:3000:\n")
-            );
-            assert_eq!(
-                std::fs::read_to_string(&walks).unwrap().is_empty(),
-                expected_id == 1000
-            );
-        }
-    }
-
-    #[test]
-    fn disabling_update_remote_user_uid_skips_host_id_mapping() {
-        let dc =
-            parse_str(r#"{ "image": "x", "remoteUser": "dev", "updateRemoteUserUID": false }"#);
-        assert!(!dc.update_remote_user_uid);
-        assert_eq!(host_ids(&dc), None);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn remapping_preserves_groups_used_by_other_accounts() {
-        let dir = tempfile::tempdir().unwrap();
-        let passwd = dir.path().join("passwd");
-        let group = dir.path().join("group");
-        let script = uid_update_test_script();
-        // The destination GID (2000) has no entry in the group file.
-        for (app_gid, members, expected_gid) in [
-            (1500, "app", 1000),
-            (1500, "dev,app", 1000),
-            (1000, "", 1000),
-            (2000, "", 1000),
-            (1500, "dev", 2000),
-            (1500, "", 2000),
-        ] {
-            let app = format!("app:x:3000:{app_gid}::/:/bin/sh\n");
-            std::fs::write(&passwd, format!("dev:x:1000:1000::/:/bin/sh\n{app}")).unwrap();
-            std::fs::write(&group, format!("dev:x:1000:{members}\n")).unwrap();
-            let status = crate::proc::command("sh")
-                .args(["-c", &script])
-                .current_dir(dir.path())
-                .env("ACCOUNT", "dev")
-                .env("HOST_UID", "4000")
-                .env("HOST_GID", "2000")
-                .env("IMAGE_USER", "root")
-                .env("CONTAINER_USER", "app")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            assert_eq!(
-                std::fs::read_to_string(&passwd).unwrap(),
-                format!("dev:x:4000:{expected_gid}::/:/bin/sh\n{app}")
-            );
-            assert_eq!(
-                std::fs::read_to_string(&group).unwrap(),
-                format!("dev:x:{expected_gid}:{members}\n")
-            );
-        }
-    }
-
-    #[test]
-    fn numeric_group_in_any_docker_user_pins_the_gid() {
-        let mut dc = parse_str(r#"{ "image": "x" }"#);
-        for (remote, container, image, pinned) in [
-            (Some("dev:1000"), None, "", true),
-            (Some("dev"), Some("dev:0"), "", true),
-            (Some("dev"), Some("dev:dev"), "dev:1000", true),
-            (None, None, "dev:1000", true),
-            (Some("dev:dev"), Some("dev:group2"), "dev:dev", false),
-            (Some("dev:"), None, "", false),
-        ] {
-            dc.remote_user = remote.map(str::to_owned);
-            dc.container_user = container.map(str::to_owned);
-            assert_eq!(
-                has_pinned_gid(
-                    dc.remote_user.as_deref(),
-                    dc.container_user.as_deref(),
-                    image
-                ),
-                pinned,
-                "{remote:?} {container:?} {image}"
-            );
-        }
-    }
-
-    /// #1110: the label's hash is of the container the config makes, so a
-    /// comment, a reformat or an attach-time key is no change, and what
-    /// `docker run` or setup would do differently is.
-    #[test]
-    fn the_config_hash_ignores_comments_and_formatting() {
+    fn config_hash_and_attached_croft_detection() {
         let root = Path::new("/home/me/proj");
         let of = |text: &str| config_hash(&parse_str(text), root, "default");
         let base = of(r#"{ "image": "ubuntu:24.04", "postCreateCommand": "make" }"#);
@@ -1809,10 +1387,12 @@ mod tests {
         ] {
             assert_ne!(of(changed), base, "{changed}");
         }
-    }
+        assert_ne!(
+            of(r#"{ "image": "x", "containerUser": "a", "remoteUser": "b" }"#),
+            of(r#"{ "image": "x", "containerUser": "z", "remoteUser": "b" }"#),
+            "changed containerUser needs a new container"
+        );
 
-    #[test]
-    fn a_croft_running_in_the_container_is_found_in_docker_top() {
         let top = |cmd: &str| {
             format!("UID PID PPID C STIME TTY TIME CMD\nroot 1 0 0 10:00 ? 00:00:00 {cmd}\n")
         };
@@ -1826,12 +1406,450 @@ mod tests {
         assert!(!croft_attached(""));
     }
 
+    /// `uid_image_options` consumes only `--pull`, extracts the last `--platform`,
+    /// `--user`/`-u`, and `--disable-content-trust` (merged with `DOCKER_CONTENT_TRUST`),
+    /// preserves other `runArgs`, and rejects malformed option values.
     #[test]
-    fn named_configs_are_listed_and_selected() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let native = root.join(".devcontainer/native");
-        let cross = root.join(".devcontainer/cross");
+    fn uid_image_options_parses_pull_platform_user_and_trust() {
+        use PullPolicy::{Always, Missing, Never};
+        struct PullOpt<'a>(&'a [&'a str], PullPolicy, &'a [&'a str]);
+        struct StrOpt<'a>(&'a [&'a str], Option<&'a str>);
+        struct TrustOpt<'a>(&'a str, &'a [&'a str], bool);
+
+        for PullOpt(input, policy, remaining) in [
+            PullOpt(&[], Missing, &[]),
+            PullOpt(&["--read-only", "--pull=always"], Always, &["--read-only"]),
+            PullOpt(&["--pull", "missing"], Missing, &[]),
+            PullOpt(&["--pull=always", "--pull", "never"], Never, &[]),
+            PullOpt(
+                &["--label", "--pull=always", "-it", "--pull", "always"],
+                Always,
+                &["--label", "--pull=always", "-it"],
+            ),
+            PullOpt(
+                &["-itl", "--pull=always", "-lkey=value", "--pull=never"],
+                Never,
+                &["-itl", "--pull=always", "-lkey=value"],
+            ),
+            PullOpt(&["--", "--pull=always"], Missing, &["--", "--pull=always"]),
+            PullOpt(
+                &["image", "--pull=always"],
+                Missing,
+                &["image", "--pull=always"],
+            ),
+        ] {
+            let args: Vec<_> = input.iter().map(|s| s.to_string()).collect();
+            let opts = uid_image_options(&args, "").unwrap();
+            assert_eq!(opts.pull, policy, "{input:?}");
+            assert_eq!(opts.platform, None, "{input:?}");
+            assert_eq!(opts.run_args.as_slice(), remaining, "{input:?}");
+        }
+
+        for StrOpt(input, expected) in [
+            StrOpt(&["--platform", "linux/arm64"], Some("linux/arm64")),
+            StrOpt(
+                &["--platform=linux/amd64", "--platform=linux/arm/v7"],
+                Some("linux/arm/v7"),
+            ),
+            StrOpt(&["--label", "--platform=linux/arm64"], None),
+            StrOpt(&["--", "--platform", "linux/arm64"], None),
+        ] {
+            let args: Vec<_> = input.iter().map(|s| s.to_string()).collect();
+            let opts = uid_image_options(&args, "").unwrap();
+            assert_eq!(opts.platform.as_deref(), expected, "{input:?}");
+            assert_eq!(opts.run_args.as_slice(), input, "{input:?}");
+        }
+
+        for StrOpt(input, expected) in [
+            StrOpt(&["--user", "1000:staff"], Some("1000:staff")),
+            StrOpt(&["-u", "staff", "--user=1000"], Some("1000")),
+            StrOpt(&["-u1000", "-itu=3000"], Some("3000")),
+            StrOpt(&["-itu", "1234"], Some("1234")),
+            StrOpt(&["-u=dev:42"], Some("dev:42")),
+            StrOpt(
+                &["--label", "--user=1000", "-eFOO=bar", "--", "-u1000"],
+                None,
+            ),
+        ] {
+            let args: Vec<_> = input.iter().map(|s| s.to_string()).collect();
+            let opts = uid_image_options(&args, "").unwrap();
+            assert_eq!(opts.user.as_deref(), expected, "{input:?}");
+            assert_eq!(opts.run_args.as_slice(), input, "{input:?}");
+        }
+
+        for TrustOpt(env, flags, expected) in [
+            TrustOpt("", &[], false),
+            TrustOpt("0", &[], false),
+            TrustOpt("False", &[], false),
+            TrustOpt("1", &[], true),
+            TrustOpt("arbitrary", &[], true),
+            TrustOpt("", &["--disable-content-trust=0"], true),
+            TrustOpt("1", &["--disable-content-trust"], false),
+            TrustOpt(
+                "1",
+                &["--disable-content-trust=false", "--disable-content-trust=T"],
+                false,
+            ),
+            TrustOpt(
+                "",
+                &[
+                    "--disable-content-trust=true",
+                    "--disable-content-trust=False",
+                ],
+                true,
+            ),
+            TrustOpt("", &["--label", "--disable-content-trust=false"], false),
+        ] {
+            let args: Vec<_> = flags.iter().map(|s| s.to_string()).collect();
+            let opts = uid_image_options(&args, env).unwrap();
+            assert_eq!(opts.content_trust, expected, "{env:?} {flags:?}");
+            assert_eq!(opts.run_args.as_slice(), flags, "{env:?} {flags:?}");
+        }
+
+        for bad in ["--pull", "--pull=", "--pull=sometimes", "--platform"] {
+            assert!(uid_image_options(&[bad.into()], "").is_err(), "{bad}");
+        }
+    }
+
+    /// `inspect_base_user` and `build_args` honour `PullPolicy` and `--platform` for
+    /// both `Source::Image` bases and locally built `Source::Build` tags.
+    #[test]
+    fn inspect_base_user_enforces_pull_policy_and_platform() {
+        use PullPolicy::{Always, Missing, Never};
+        struct PullCase<'a>(
+            PullPolicy,
+            bool,
+            bool,
+            &'a [&'a str],
+            Result<&'a str, &'a str>,
+        );
+        let base = Source::Image("base:test".into());
+        for PullCase(policy, cached, pull_fails, expected_calls, expected_user) in [
+            PullCase(Always, true, false, &["pull", "inspect"], Ok("fresh")),
+            PullCase(Always, true, true, &["pull"], Err("pull failed")),
+            PullCase(Missing, true, false, &["inspect"], Ok("cached")),
+            PullCase(
+                Missing,
+                false,
+                false,
+                &["inspect", "pull", "inspect"],
+                Ok("fresh"),
+            ),
+            PullCase(
+                Missing,
+                false,
+                true,
+                &["inspect", "pull"],
+                Err("pull failed"),
+            ),
+            PullCase(Never, true, false, &["inspect"], Ok("cached")),
+            PullCase(Never, false, false, &["inspect"], Err("image missing")),
+        ] {
+            let mut calls = Vec::new();
+            let mut user = cached.then_some("cached");
+            let result = inspect_base_user(
+                &base,
+                "local-tag",
+                policy,
+                Some("linux/arm64"),
+                |args| match args {
+                    ["pull", "--platform", "linux/arm64", "base:test"] => {
+                        calls.push("pull");
+                        if pull_fails {
+                            bail!("pull failed");
+                        }
+                        user = Some("fresh");
+                        Ok(String::new())
+                    }
+                    [
+                        "image",
+                        "inspect",
+                        "-f",
+                        "{{json .Config}}",
+                        "--platform",
+                        "linux/arm64",
+                        "base:test",
+                    ] => {
+                        calls.push("inspect");
+                        user.map(|u| serde_json::json!({"User": u}).to_string())
+                            .context("image missing")
+                    }
+                    _ => panic!("unexpected Docker command {args:?}"),
+                },
+            );
+            assert_eq!(calls.as_slice(), expected_calls, "{policy:?}");
+            let result = result.map(|(image, user)| {
+                assert_eq!(image, "base:test");
+                user.expect("image without triggers")
+            });
+            assert_eq!(
+                result.as_deref().map_err(ToString::to_string),
+                expected_user.map_err(str::to_owned)
+            );
+        }
+
+        let dc = parse_str(r#"{ "build": { "dockerfile": "Dockerfile" } }"#);
+        let root = Path::new("/home/me/proj");
+        let tag = image_tag(root, "default");
+        for policy in [Always, Missing, Never] {
+            let args = build_args(&dc, root, "default", policy, Some("linux/arm64")).unwrap();
+            assert!(args.windows(2).any(|a| a == ["--platform", "linux/arm64"]));
+            assert_eq!(args.iter().any(|a| a == "--pull"), policy == Always);
+            for local_user in [Some("built-user"), None] {
+                let result =
+                    inspect_base_user(&dc.source, &tag, policy, Some("linux/arm64"), |args| {
+                        assert_eq!(
+                            args,
+                            [
+                                "image",
+                                "inspect",
+                                "-f",
+                                "{{json .Config}}",
+                                "--platform",
+                                "linux/arm64",
+                                tag.as_str()
+                            ]
+                        );
+                        local_user
+                            .map(|u| serde_json::json!({"User": u}).to_string())
+                            .context("local tag missing")
+                    });
+                match local_user {
+                    Some(user) => {
+                        assert_eq!(result.unwrap(), (tag.as_str(), Some(user.to_owned())))
+                    }
+                    None => assert_eq!(result.unwrap_err().to_string(), "local tag missing"),
+                }
+            }
+        }
+    }
+
+    /// Images with non-empty `OnBuild` triggers skip UID image derivation for both
+    /// `Source::Image` and locally built `Source::Build` configs.
+    #[test]
+    fn inspect_base_user_skips_uid_derivation_on_onbuild_triggers() {
+        let base = Source::Image("base:test".into());
+        for (config, expected_user) in [
+            (
+                r#"{"User":"dev","OnBuild":["COPY requirements.txt /app/requirements.txt"]}"#,
+                None,
+            ),
+            (r#"{"User":"dev","OnBuild":[]}"#, Some("dev")),
+            (r#"{"User":"dev","OnBuild":null}"#, Some("dev")),
+            (r#"{"User":"dev"}"#, Some("dev")),
+            ("{}", Some("")),
+        ] {
+            let (image, user) = inspect_base_user(&base, "local", PullPolicy::Never, None, |_| {
+                Ok(config.into())
+            })
+            .unwrap();
+            assert_eq!(image, "base:test");
+            assert_eq!(user.as_deref(), expected_user, "{config}");
+        }
+
+        let dc = parse_str(r#"{"build":{"dockerfile":"Dockerfile"},"remoteUser":"dev"}"#);
+        let (image, user) = inspect_base_user(
+            &dc.source,
+            "local-build",
+            PullPolicy::Always,
+            None,
+            |args| {
+                assert_eq!(
+                    args,
+                    ["image", "inspect", "-f", "{{json .Config}}", "local-build"]
+                );
+                Ok(
+                    r#"{"User":"root","OnBuild":["COPY requirements.txt /app/requirements.txt"]}"#
+                        .into(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!((image, user), ("local-build", None));
+    }
+
+    /// `updateRemoteUserUID: false` disables host ID mapping, and any numeric GID in
+    /// remote, container, or image USER pins the group across remapping.
+    #[test]
+    fn uid_mapping_respects_opt_out_and_pinned_gids() {
+        let dc =
+            parse_str(r#"{ "image": "x", "remoteUser": "dev", "updateRemoteUserUID": false }"#);
+        assert!(!dc.update_remote_user_uid);
+        assert_eq!(host_ids(&dc), None);
+
+        for (remote, container, image, pinned) in [
+            (Some("dev:1000"), None, "", true),
+            (Some("dev"), Some("dev:0"), "", true),
+            (Some("dev"), Some("dev:dev"), "dev:1000", true),
+            (None, None, "dev:1000", true),
+            (Some("dev:dev"), Some("dev:group2"), "dev:dev", false),
+            (Some("dev:"), None, "", false),
+        ] {
+            assert_eq!(
+                has_pinned_gid(remote, container, image),
+                pinned,
+                "{remote:?} {container:?} {image}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn uid_update_test_script() -> String {
+        let (_, script) = include_str!("devcontainer-uid.Dockerfile")
+            .split_once("RUN <<'UPDATE_UID'\n")
+            .unwrap();
+        let (script, _) = script.split_once("\nUPDATE_UID\n").unwrap();
+        script
+            .replace("/etc/passwd", "passwd")
+            .replace("/etc/group", "group")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlinked_home_updates_only_matching_owners_and_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("update.sh"), uid_update_test_script()).unwrap();
+        let status = crate::proc::command("sh")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/devcontainer-uid-ownership.sh"
+            ))
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// The Linux UID remap script keeps pinned numeric runtime UIDs untouched without
+    /// walking `$HOME`, and preserves GIDs shared with or owned by other accounts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uid_script_preserves_pinned_runtime_uids_and_shared_groups() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_script = uid_update_test_script();
+        let walk_script = format!("find() {{ echo walk >> walks; }}\n{base_script}");
+        let dir = tempfile::tempdir().unwrap();
+        let passwd = dir.path().join("passwd");
+        let group = dir.path().join("group");
+        let home = dir.path().join("home/dev");
+        std::fs::create_dir_all(home.join("workspace")).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let walks = dir.path().join("walks");
+
+        for (container_user, image_user, expected_id) in [
+            ("1000", "root", 1000),
+            ("1000:staff", "root", 1000),
+            ("", "1000:staff", 1000),
+            ("3000", "root", 2000),
+            ("dev", "root", 2000),
+        ] {
+            std::fs::write(&walks, "").unwrap();
+            std::fs::write(
+                &passwd,
+                format!(
+                    "dev:x:1000:1000::{}:/bin/sh\nother:x:3000:3000::/:/bin/sh\n",
+                    home.display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(&group, "dev:x:1000:\nother:x:3000:\n").unwrap();
+            let status = crate::proc::command("sh")
+                .args(["-c", &walk_script])
+                .current_dir(dir.path())
+                .env("ACCOUNT", "dev")
+                .env("HOST_UID", "2000")
+                .env("HOST_GID", "2000")
+                .env("IMAGE_USER", image_user)
+                .env("CONTAINER_USER", container_user)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read_to_string(&passwd).unwrap(),
+                format!(
+                    "dev:x:{expected_id}:{expected_id}::{}:/bin/sh\nother:x:3000:3000::/:/bin/sh\n",
+                    home.display()
+                )
+            );
+            assert_eq!(
+                std::fs::read_to_string(&group).unwrap(),
+                format!("dev:x:{expected_id}:\nother:x:3000:\n")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&walks).unwrap().is_empty(),
+                expected_id == 1000
+            );
+        }
+
+        // The destination GID (2000) has no entry in the group file.
+        for (app_gid, members, expected_gid) in [
+            (1500, "app", 1000),
+            (1500, "dev,app", 1000),
+            (1000, "", 1000),
+            (2000, "", 1000),
+            (1500, "dev", 2000),
+            (1500, "", 2000),
+        ] {
+            let app = format!("app:x:3000:{app_gid}::/:/bin/sh\n");
+            std::fs::write(&passwd, format!("dev:x:1000:1000::/:/bin/sh\n{app}")).unwrap();
+            std::fs::write(&group, format!("dev:x:1000:{members}\n")).unwrap();
+            let status = crate::proc::command("sh")
+                .args(["-c", &base_script])
+                .current_dir(dir.path())
+                .env("ACCOUNT", "dev")
+                .env("HOST_UID", "4000")
+                .env("HOST_GID", "2000")
+                .env("IMAGE_USER", "root")
+                .env("CONTAINER_USER", "app")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(
+                std::fs::read_to_string(&passwd).unwrap(),
+                format!("dev:x:4000:{expected_gid}::/:/bin/sh\n{app}")
+            );
+            assert_eq!(
+                std::fs::read_to_string(&group).unwrap(),
+                format!("dev:x:{expected_gid}:{members}\n")
+            );
+        }
+    }
+
+    /// Config discovery lists flat and named configs stably, resolves unambiguous or
+    /// selected configs with friendly titles on error, and limits unlabelled-container
+    /// reuse to the primary flat config.
+    #[test]
+    fn config_discovery_resolution_and_unlabelled_reuse() {
+        // Lone root `.devcontainer.json` owns unlabelled containers.
+        let lone_root = tempfile::tempdir().unwrap();
+        let root_path = lone_root.path().join(".devcontainer.json");
+        std::fs::write(&root_path, r#"{ "image": "root" }"#).unwrap();
+        let found = resolve_config(lone_root.path(), None).unwrap();
+        assert_eq!(found.id, "single/file");
+        assert!(reuses_unlabelled_container(lone_root.path(), &found));
+        assert!(resolve_config(lone_root.path(), Some("single/folder")).is_err());
+
+        // Lone `.devcontainer/devcontainer.json` uses `single/folder`.
+        let lone_flat = tempfile::tempdir().unwrap();
+        let flat_dir = lone_flat.path().join(".devcontainer");
+        std::fs::create_dir_all(&flat_dir).unwrap();
+        std::fs::write(flat_dir.join("devcontainer.json"), r#"{ "image": "u" }"#).unwrap();
+        let found = resolve_config(lone_flat.path(), None).unwrap();
+        assert_eq!(found.id, "single/folder");
+        assert_eq!(found.path, flat_dir.join("devcontainer.json"));
+        assert_eq!(
+            resolve_config(lone_flat.path(), Some("single/folder"))
+                .unwrap()
+                .path,
+            flat_dir.join("devcontainer.json")
+        );
+
+        // Multiple named configs list sorted ids and display JSON titles on error.
+        let named_dir = tempfile::tempdir().unwrap();
+        let nroot = named_dir.path();
+        let native = nroot.join(".devcontainer/native");
+        let cross = nroot.join(".devcontainer/cross");
         std::fs::create_dir_all(&native).unwrap();
         std::fs::create_dir_all(&cross).unwrap();
         std::fs::write(
@@ -1844,118 +1862,59 @@ mod tests {
             r#"{ "name": "Cross build", "image": "cross" }"#,
         )
         .unwrap();
-
-        let ids: Vec<_> = list_configs(root).into_iter().map(|c| c.id).collect();
+        let ids: Vec<_> = list_configs(nroot).into_iter().map(|c| c.id).collect();
         assert_eq!(ids, ["cross", "native"]);
         assert!(
-            resolve_config(root, None)
+            resolve_config(nroot, None)
                 .unwrap_err()
                 .to_string()
                 .contains("native - Native build")
         );
         assert_eq!(
-            resolve_config(root, Some("native")).unwrap().path,
+            resolve_config(nroot, Some("native")).unwrap().path,
             native.join("devcontainer.json")
         );
         assert!(
-            resolve_config(root, Some("nope"))
+            resolve_config(nroot, Some("nope"))
                 .unwrap_err()
                 .to_string()
                 .contains("cross - Cross build")
         );
-    }
 
-    #[test]
-    fn a_single_flat_config_uses_its_path_as_the_id() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let dir = root.join(".devcontainer");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("devcontainer.json"), r#"{ "image": "u" }"#).unwrap();
-        let found = resolve_config(root, None).unwrap();
-        assert_eq!(found.id, "single/folder");
-        assert_eq!(found.path, dir.join("devcontainer.json"));
-        assert_eq!(
-            resolve_config(root, Some("single/folder")).unwrap().path,
-            dir.join("devcontainer.json")
-        );
-    }
-
-    #[test]
-    fn flat_ids_stay_put_when_another_config_appears() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let flat = root.join(".devcontainer/devcontainer.json");
-        let named = root.join(".devcontainer/default/devcontainer.json");
-        let root_json = root.join(".devcontainer.json");
+        // Flat ids stay stable alongside a named `default` folder and `.devcontainer.json`.
+        let mixed = tempfile::tempdir().unwrap();
+        let mroot = mixed.path();
+        let flat = mroot.join(".devcontainer/devcontainer.json");
+        let named = mroot.join(".devcontainer/default/devcontainer.json");
+        let root_json = mroot.join(".devcontainer.json");
         std::fs::create_dir_all(named.parent().unwrap()).unwrap();
         std::fs::write(&flat, r#"{ "name": "Flat", "image": "flat" }"#).unwrap();
         std::fs::write(&named, r#"{ "name": "Named default", "image": "named" }"#).unwrap();
         std::fs::write(&root_json, r#"{ "image": "root" }"#).unwrap();
-
-        let ids: Vec<_> = list_configs(root).into_iter().map(|c| c.id).collect();
+        let ids: Vec<_> = list_configs(mroot).into_iter().map(|c| c.id).collect();
         assert_eq!(ids, ["default", "single/file", "single/folder"]);
         assert_eq!(
-            resolve_config(root, Some("single/folder")).unwrap().path,
+            resolve_config(mroot, Some("single/folder")).unwrap().path,
             flat
         );
         assert_eq!(
-            resolve_config(root, Some("single/file")).unwrap().path,
+            resolve_config(mroot, Some("single/file")).unwrap().path,
             root_json
         );
-        assert_eq!(resolve_config(root, Some("default")).unwrap().path, named);
-        let listed = resolve_config(root, None).unwrap_err().to_string();
+        assert_eq!(resolve_config(mroot, Some("default")).unwrap().path, named);
+        let listed = resolve_config(mroot, None).unwrap_err().to_string();
         assert!(listed.contains("single/folder - Flat"), "{listed}");
         assert!(reuses_unlabelled_container(
-            root,
-            &resolve_config(root, Some("single/folder")).unwrap()
+            mroot,
+            &resolve_config(mroot, Some("single/folder")).unwrap()
         ));
         assert!(!reuses_unlabelled_container(
-            root,
-            &resolve_config(root, Some("default")).unwrap()
+            mroot,
+            &resolve_config(mroot, Some("default")).unwrap()
         ));
         assert!(!reuses_unlabelled_container(
-            root,
-            &resolve_config(root, Some("single/file")).unwrap()
+            mroot,
+            &resolve_config(mroot, Some("single/file")).unwrap()
         ));
-    }
-
-    #[test]
-    fn a_lone_root_devcontainer_json_keeps_the_unlabelled_container() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let path = root.join(".devcontainer.json");
-        std::fs::write(&path, r#"{ "image": "root" }"#).unwrap();
-        let found = resolve_config(root, None).unwrap();
-        assert_eq!(found.id, "single/file");
-        assert!(reuses_unlabelled_container(root, &found));
-        assert!(resolve_config(root, Some("single/folder")).is_err());
-    }
-
-    #[test]
-    fn image_tags_differ_by_config_name() {
-        let root = Path::new("/home/me/proj");
-        assert_ne!(image_tag(root, "native"), image_tag(root, "cross"));
-        let dc = parse_str(r#"{ "build": { "dockerfile": "Dockerfile" } }"#);
-        let native = run_args(&dc, root, "native", "abc").join(" ");
-        let cross = run_args(&dc, root, "cross", "abc").join(" ");
-        assert!(native.contains("--label croft.devcontainer.id=native"));
-        assert!(cross.contains("--label croft.devcontainer.id=cross"));
-        assert_ne!(native, cross);
-    }
-
-    #[test]
-    fn unknown_variables_are_left_alone() {
-        let s = substitute(
-            "${nope}/${localWorkspaceFolderBasename}",
-            Path::new("/a/b"),
-            "",
-            &|_| None,
-        );
-        assert_eq!(s, "${nope}/b");
-        assert_eq!(
-            substitute("${localEnv:MISSING:dflt}", Path::new("/"), "", &|_| None),
-            "dflt"
-        );
     }
 }

@@ -506,60 +506,11 @@ mod tests {
         move |p: &Path| set.contains(p)
     }
 
-    #[test]
-    fn provenance_source_builds_the_raw_url_at_the_scanned_commit() {
-        let r = run(
-            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
-              {"repositoryUri":"https://github.com/o/r.git","revisionId":"abc123","mappedTo":{"uriBaseId":"SRCROOT"}}]}"#,
-        );
-        assert_eq!(
-            provenance_source(&r, &loc(r#"{"uri":"src/a.rs","uriBaseId":"SRCROOT"}"#)),
-            Some(RemoteSource {
-                host: "github.com".into(),
-                url: "https://raw.githubusercontent.com/o/r/abc123/src/a.rs".into()
-            })
-        );
-        // Another base is not in that repository; an absolute URI never is.
-        assert_eq!(
-            provenance_source(&r, &loc(r#"{"uri":"a.rs","uriBaseId":"OTHER"}"#)),
-            None
-        );
-        assert_eq!(
-            provenance_source(
-                &r,
-                &loc(r#"{"uri":"file:///x/a.rs","uriBaseId":"SRCROOT"}"#)
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn provenance_source_takes_a_lone_unmapped_entry_and_strips_mapped_uri() {
-        let lone = run(
-            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
-              {"repositoryUri":"https://gitlab.com/g/sub/p","branch":"main"}]}"#,
-        );
-        assert_eq!(
-            provenance_source(&lone, &loc(r#"{"uri":"./lib/x.py"}"#)).map(|s| s.url),
-            Some("https://gitlab.com/g/sub/p/-/raw/main/lib/x.py".into())
-        );
-        let mapped = run(
-            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
-              {"repositoryUri":"https://bitbucket.org/o/r","revisionId":"r1","mappedTo":{"uri":"repo/","uriBaseId":"WS"}}]}"#,
-        );
-        assert_eq!(
-            provenance_source(&mapped, &loc(r#"{"uri":"repo/src/m.c","uriBaseId":"WS"}"#))
-                .map(|s| s.url),
-            Some("https://bitbucket.org/o/r/raw/r1/src/m.c".into())
-        );
-        let unknown_host = run(
-            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
-              {"repositoryUri":"https://git.example.com/o/r","revisionId":"r1"}]}"#,
-        );
-        assert_eq!(
-            provenance_source(&unknown_host, &loc(r#"{"uri":"a.c"}"#)),
-            None
-        );
+    fn resolver(roots: &[&str]) -> Resolver {
+        Resolver {
+            roots: roots.iter().map(PathBuf::from).collect(),
+            ..Resolver::default()
+        }
     }
 
     const BASES: &str = r#"{"originalUriBaseIds":{
@@ -570,142 +521,197 @@ mod tests {
         "LOOP_B":{"uri":"b/","uriBaseId":"LOOP_A"}
     },"artifacts":[{"location":{"uri":"lib/io.c","uriBaseId":"SRCROOT"}}]}"#;
 
-    // ── expansion ───────────────────────────────────────────────────────
-
+    /// `expand` handles nested bases, artifact indices, missing/unresolved
+    /// bases, loops, and absolute URIs; `uri_to_path` decodes percent-escapes
+    /// and rejects non-`file:` schemes.
     #[test]
-    fn nested_bases_concatenate() {
-        let e = expand(
-            &run(BASES),
-            &loc(r#"{"uri":"main.c","uriBaseId":"SRCROOT"}"#),
-        )
-        .unwrap();
-        assert_eq!(e.uri, "file:///C:/Users/Mary/code/TheProject/src/main.c");
-        assert!(e.absolute);
-        assert_eq!(e.unresolved_base, None);
-    }
+    fn expand_bases_and_uri_to_path() {
+        let r = run(BASES);
+        for (label, json, want_uri, want_abs, want_unresolved) in [
+            (
+                "nested bases concatenate",
+                r#"{"uri":"main.c","uriBaseId":"SRCROOT"}"#,
+                "file:///C:/Users/Mary/code/TheProject/src/main.c",
+                true,
+                None,
+            ),
+            (
+                "index supplies uri and base",
+                r#"{"index":0}"#,
+                "file:///C:/Users/Mary/code/TheProject/src/lib/io.c",
+                true,
+                None,
+            ),
+            (
+                "base without uri is unresolved",
+                r#"{"uri":"x.c","uriBaseId":"HIDDEN"}"#,
+                "x.c",
+                false,
+                Some("HIDDEN"),
+            ),
+            (
+                "unknown base is unresolved",
+                r#"{"uri":"x.c","uriBaseId":"%SRCROOT%"}"#,
+                "x.c",
+                false,
+                Some("%SRCROOT%"),
+            ),
+            (
+                "absolute uri ignores base",
+                r#"{"uri":"file:///etc/hosts","uriBaseId":"SRCROOT"}"#,
+                "file:///etc/hosts",
+                true,
+                None,
+            ),
+        ] {
+            let e = expand(&r, &loc(json)).expect(label);
+            assert_eq!(e.uri, want_uri, "{label}");
+            assert_eq!(e.absolute, want_abs, "{label}");
+            assert_eq!(e.unresolved_base.as_deref(), want_unresolved, "{label}");
+        }
 
-    #[test]
-    fn index_supplies_uri_and_base() {
-        let e = expand(&run(BASES), &loc(r#"{"index":0}"#)).unwrap();
-        assert_eq!(e.uri, "file:///C:/Users/Mary/code/TheProject/src/lib/io.c");
-    }
+        let looped = expand(&r, &loc(r#"{"uri":"x.c","uriBaseId":"LOOP_A"}"#)).unwrap();
+        assert!(!looped.absolute);
+        assert!(looped.unresolved_base.is_some());
 
-    #[test]
-    fn base_without_uri_is_reported_unresolved() {
-        let e = expand(&run(BASES), &loc(r#"{"uri":"x.c","uriBaseId":"HIDDEN"}"#)).unwrap();
-        assert_eq!(e.uri, "x.c");
-        assert!(!e.absolute);
-        assert_eq!(e.unresolved_base.as_deref(), Some("HIDDEN"));
-    }
+        assert!(expand(&r, &loc("{}")).is_none());
+        assert!(expand(&r, &loc(r#"{"index":7}"#)).is_none());
 
-    #[test]
-    fn unknown_base_is_reported_unresolved() {
-        let e = expand(
-            &run(BASES),
-            &loc(r#"{"uri":"x.c","uriBaseId":"%SRCROOT%"}"#),
-        )
-        .unwrap();
-        assert_eq!(e.unresolved_base.as_deref(), Some("%SRCROOT%"));
-    }
-
-    #[test]
-    fn base_loop_terminates() {
-        let e = expand(&run(BASES), &loc(r#"{"uri":"x.c","uriBaseId":"LOOP_A"}"#)).unwrap();
-        assert!(!e.absolute);
-        assert!(e.unresolved_base.is_some());
-    }
-
-    #[test]
-    fn absolute_uri_ignores_base() {
-        let e = expand(
-            &run(BASES),
-            &loc(r#"{"uri":"file:///etc/hosts","uriBaseId":"SRCROOT"}"#),
-        )
-        .unwrap();
-        assert_eq!(e.uri, "file:///etc/hosts");
-        assert!(e.absolute);
-    }
-
-    #[test]
-    fn no_uri_no_index_is_none() {
-        assert!(expand(&run(BASES), &loc("{}")).is_none());
-        assert!(expand(&run(BASES), &loc(r#"{"index":7}"#)).is_none());
-    }
-
-    // ── uri → path ──────────────────────────────────────────────────────
-
-    #[test]
-    fn file_uris_and_percent_escapes() {
-        assert_eq!(
-            uri_to_path("file:///home/me/my%20proj/a.rs"),
-            Some(PathBuf::from("/home/me/my proj/a.rs"))
-        );
-        assert_eq!(
-            uri_to_path("src/a%23b.rs"),
-            Some(PathBuf::from("src/a#b.rs"))
-        );
-        assert_eq!(uri_to_path("https://example.com/a.rs"), None);
-    }
-
-    // ── resolution order ────────────────────────────────────────────────
-
-    fn resolver(roots: &[&str]) -> Resolver {
-        Resolver {
-            roots: roots.iter().map(PathBuf::from).collect(),
-            ..Resolver::default()
+        for (uri, want) in [
+            (
+                "file:///home/me/my%20proj/a.rs",
+                Some(PathBuf::from("/home/me/my proj/a.rs")),
+            ),
+            ("src/a%23b.rs", Some(PathBuf::from("src/a#b.rs"))),
+            ("https://example.com/a.rs", None),
+        ] {
+            assert_eq!(uri_to_path(uri), want, "{uri}");
         }
     }
 
+    /// `Resolver` honours user base overrides, existing absolute paths,
+    /// workspace roots (including unresolved bases), learned prefixes, and
+    /// unique filenames as a last resort.
     #[test]
-    fn absolute_file_that_exists_is_used() {
-        let r = resolver(&["/ws"]);
-        let run = run("{}");
-        let got = r.resolve(
-            &run,
-            &loc(r#"{"uri":"file:///ws/a.rs"}"#),
-            &disk(&["/ws/a.rs"]),
-        );
-        assert_eq!(got, Some(PathBuf::from("/ws/a.rs")));
-    }
+    fn resolve_precedence_overrides_roots_learned_and_names() {
+        let empty_run = run("{}");
 
-    #[test]
-    fn relative_joins_workspace_root() {
+        // User base override wins over log bases and workspace roots.
+        let mut r = resolver(&["/ws"]);
+        r.base_overrides
+            .insert("SRCROOT".into(), PathBuf::from("/mine/src"));
+        assert_eq!(
+            r.resolve(
+                &run(BASES),
+                &loc(r#"{"uri":"a.rs","uriBaseId":"SRCROOT"}"#),
+                &disk(&["/mine/src/a.rs", "/ws/a.rs"]),
+            ),
+            Some(PathBuf::from("/mine/src/a.rs")),
+            "user base override wins"
+        );
+
+        // Existing absolute file, relative workspace root, and unresolved base fallback.
         let r = resolver(&["/other", "/ws"]);
-        let got = r.resolve(
-            &run("{}"),
-            &loc(r#"{"uri":"src/a.rs"}"#),
-            &disk(&["/ws/src/a.rs"]),
+        assert_eq!(
+            r.resolve(
+                &empty_run,
+                &loc(r#"{"uri":"file:///ws/a.rs"}"#),
+                &disk(&["/ws/a.rs"]),
+            ),
+            Some(PathBuf::from("/ws/a.rs")),
+            "absolute file that exists"
         );
-        assert_eq!(got, Some(PathBuf::from("/ws/src/a.rs")));
-    }
+        assert_eq!(
+            r.resolve(
+                &empty_run,
+                &loc(r#"{"uri":"src/a.rs"}"#),
+                &disk(&["/ws/src/a.rs"]),
+            ),
+            Some(PathBuf::from("/ws/src/a.rs")),
+            "relative joins workspace root"
+        );
+        assert_eq!(
+            r.resolve(
+                &run(r#"{"originalUriBaseIds":{"SRC":{}}}"#),
+                &loc(r#"{"uri":"a.rs","uriBaseId":"SRC"}"#),
+                &disk(&["/ws/a.rs"]),
+            ),
+            Some(PathBuf::from("/ws/a.rs")),
+            "unresolved base still tries workspace roots"
+        );
 
-    #[test]
-    fn unresolved_base_still_tries_workspace_roots() {
-        let r = resolver(&["/ws"]);
-        let got = r.resolve(
-            &run(r#"{"originalUriBaseIds":{"SRC":{}}}"#),
-            &loc(r#"{"uri":"a.rs","uriBaseId":"SRC"}"#),
-            &disk(&["/ws/a.rs"]),
+        // Learning strips common trailing components and maps sibling CI paths.
+        let mut learner = Resolver::default();
+        learner.learn("file:///ci/build/src/x/y.rs", Path::new("/ws/src/x/y.rs"));
+        assert_eq!(
+            learner.learned,
+            [("file:///ci/build/".to_string(), PathBuf::from("/ws/"))]
         );
-        assert_eq!(got, Some(PathBuf::from("/ws/a.rs")));
+        let mut r = resolver(&["/ws"]);
+        r.learn(
+            "file:///home/runner/work/app/app/src/a.rs",
+            Path::new("/ws/src/a.rs"),
+        );
+        assert_eq!(
+            r.resolve(
+                &empty_run,
+                &loc(r#"{"uri":"file:///home/runner/work/app/app/lib/b.rs"}"#),
+                &disk(&["/ws/lib/b.rs"]),
+            ),
+            Some(PathBuf::from("/ws/lib/b.rs")),
+            "CI absolute path maps by learned prefix"
+        );
+
+        // Unique filename fallback, ambiguous duplicate, and missing file.
+        let mut r = resolver(&["/ws"]);
+        r.names
+            .insert("only.rs".into(), vec![PathBuf::from("/ws/deep/only.rs")]);
+        r.names.insert(
+            "dup.rs".into(),
+            vec![PathBuf::from("/ws/a/dup.rs"), PathBuf::from("/ws/b/dup.rs")],
+        );
+        let exists = disk(&["/ws/deep/only.rs", "/ws/a/dup.rs", "/ws/b/dup.rs"]);
+        assert_eq!(
+            r.resolve(
+                &empty_run,
+                &loc(r#"{"uri":"file:///elsewhere/only.rs"}"#),
+                &exists
+            ),
+            Some(PathBuf::from("/ws/deep/only.rs"))
+        );
+        assert_eq!(
+            r.resolve(
+                &empty_run,
+                &loc(r#"{"uri":"file:///elsewhere/dup.rs"}"#),
+                &exists
+            ),
+            None
+        );
+        assert_eq!(
+            r.resolve(&empty_run, &loc(r#"{"uri":"nope.rs"}"#), &disk(&[])),
+            None
+        );
     }
 
     #[test]
     fn an_open_document_ending_with_the_path_resolves_it() {
         // The build ran elsewhere (/build/...); the file is open from a
         // checkout the roots do not cover (#577).
-        let mut r = resolver(&["/ws"]);
-        r.open = vec![
-            PathBuf::from("/elsewhere/proj/src/db/query.rs"),
-            PathBuf::from("/elsewhere/proj/src/api/query.rs"),
-            PathBuf::from("/elsewhere/proj/README.md"),
-        ];
+        let mut r = Resolver {
+            roots: vec![PathBuf::from("/ws")],
+            open: vec![
+                PathBuf::from("/elsewhere/proj/src/db/query.rs"),
+                PathBuf::from("/elsewhere/proj/src/api/query.rs"),
+                PathBuf::from("/elsewhere/proj/README.md"),
+            ],
+            ..Resolver::default()
+        };
         let files = [
             "/elsewhere/proj/src/db/query.rs",
             "/elsewhere/proj/src/api/query.rs",
             "/elsewhere/proj/README.md",
         ];
-        let at = |uri: &str| {
+        let at = |r: &Resolver, uri: &str| {
             r.resolve(
                 &run("{}"),
                 &loc(&format!(r#"{{"uri":"{uri}"}}"#)),
@@ -713,26 +719,19 @@ mod tests {
             )
         };
         assert_eq!(
-            at("file:///build/proj/src/db/query.rs"),
+            at(&r, "file:///build/proj/src/db/query.rs"),
             Some(PathBuf::from("/elsewhere/proj/src/db/query.rs")),
             "the longest trailing match"
         );
         assert_eq!(
-            at("file:///build/other/query.rs"),
+            at(&r, "file:///build/other/query.rs"),
             None,
             "two tie on the name alone"
         );
-        assert_eq!(at("file:///build/xyz.rs"), None, "nothing open matches");
+        assert_eq!(at(&r, "file:///build/xyz.rs"), None, "nothing open matches");
         // Whole components: `ery.rs` is not a match for `query.rs`.
         r.open = vec![PathBuf::from("/elsewhere/proj/src/db/query.rs")];
-        let at = |uri: &str| {
-            r.resolve(
-                &run("{}"),
-                &loc(&format!(r#"{{"uri":"{uri}"}}"#)),
-                &disk(&files),
-            )
-        };
-        assert_eq!(at("file:///build/ery.rs"), None);
+        assert_eq!(at(&r, "file:///build/ery.rs"), None);
     }
 
     #[test]
@@ -766,80 +765,61 @@ mod tests {
         assert_eq!(embedded_contents(&run, &loc(r#"{"uri":"x.c"}"#)), None);
     }
 
+    /// `provenance_source` builds raw URLs for GitHub, GitLab, and Bitbucket,
+    /// honouring `mappedTo` prefixes and rejecting mismatched bases, absolute
+    /// URIs, and unknown hosts (#577).
     #[test]
-    fn user_base_override_wins() {
-        let mut r = resolver(&["/ws"]);
-        r.base_overrides
-            .insert("SRCROOT".into(), PathBuf::from("/mine/src"));
-        let got = r.resolve(
-            &run(BASES),
-            &loc(r#"{"uri":"a.rs","uriBaseId":"SRCROOT"}"#),
-            &disk(&["/mine/src/a.rs", "/ws/a.rs"]),
+    fn provenance_source_builds_raw_urls_for_supported_hosts() {
+        let gh = run(
+            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
+              {"repositoryUri":"https://github.com/o/r.git","revisionId":"abc123","mappedTo":{"uriBaseId":"SRCROOT"}}]}"#,
         );
-        assert_eq!(got, Some(PathBuf::from("/mine/src/a.rs")));
-    }
-
-    #[test]
-    fn ci_absolute_path_maps_by_learned_prefix() {
-        let mut r = resolver(&["/ws"]);
-        r.learn(
-            "file:///home/runner/work/app/app/src/a.rs",
-            Path::new("/ws/src/a.rs"),
-        );
-        let got = r.resolve(
-            &run("{}"),
-            &loc(r#"{"uri":"file:///home/runner/work/app/app/lib/b.rs"}"#),
-            &disk(&["/ws/lib/b.rs"]),
-        );
-        assert_eq!(got, Some(PathBuf::from("/ws/lib/b.rs")));
-    }
-
-    #[test]
-    fn learn_keeps_only_the_differing_prefix() {
-        let mut r = Resolver::default();
-        r.learn("file:///ci/build/src/x/y.rs", Path::new("/ws/src/x/y.rs"));
         assert_eq!(
-            r.learned,
-            vec![("file:///ci/build/".to_string(), PathBuf::from("/ws/"))]
+            provenance_source(&gh, &loc(r#"{"uri":"src/a.rs","uriBaseId":"SRCROOT"}"#)),
+            Some(RemoteSource {
+                host: "github.com".into(),
+                url: "https://raw.githubusercontent.com/o/r/abc123/src/a.rs".into()
+            })
         );
-    }
-
-    #[test]
-    fn unique_file_name_is_a_last_resort() {
-        let mut r = resolver(&["/ws"]);
-        r.names
-            .insert("only.rs".into(), vec![PathBuf::from("/ws/deep/only.rs")]);
-        r.names.insert(
-            "dup.rs".into(),
-            vec![PathBuf::from("/ws/a/dup.rs"), PathBuf::from("/ws/b/dup.rs")],
-        );
-        let exists = disk(&["/ws/deep/only.rs", "/ws/a/dup.rs", "/ws/b/dup.rs"]);
         assert_eq!(
-            r.resolve(
-                &run("{}"),
-                &loc(r#"{"uri":"file:///elsewhere/only.rs"}"#),
-                &exists
+            provenance_source(&gh, &loc(r#"{"uri":"a.rs","uriBaseId":"OTHER"}"#)),
+            None
+        );
+        assert_eq!(
+            provenance_source(
+                &gh,
+                &loc(r#"{"uri":"file:///x/a.rs","uriBaseId":"SRCROOT"}"#)
             ),
-            Some(PathBuf::from("/ws/deep/only.rs"))
+            None
+        );
+
+        let lone = run(
+            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
+              {"repositoryUri":"https://gitlab.com/g/sub/p","branch":"main"}]}"#,
         );
         assert_eq!(
-            r.resolve(
-                &run("{}"),
-                &loc(r#"{"uri":"file:///elsewhere/dup.rs"}"#),
-                &exists
-            ),
+            provenance_source(&lone, &loc(r#"{"uri":"./lib/x.py"}"#)).map(|s| s.url),
+            Some("https://gitlab.com/g/sub/p/-/raw/main/lib/x.py".into())
+        );
+        let mapped = run(
+            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
+              {"repositoryUri":"https://bitbucket.org/o/r","revisionId":"r1","mappedTo":{"uri":"repo/","uriBaseId":"WS"}}]}"#,
+        );
+        assert_eq!(
+            provenance_source(&mapped, &loc(r#"{"uri":"repo/src/m.c","uriBaseId":"WS"}"#))
+                .map(|s| s.url),
+            Some("https://bitbucket.org/o/r/raw/r1/src/m.c".into())
+        );
+        let unknown_host = run(
+            r#"{"tool":{"driver":{"name":"t"}},"versionControlProvenance":[
+              {"repositoryUri":"https://git.example.com/o/r","revisionId":"r1"}]}"#,
+        );
+        assert_eq!(
+            provenance_source(&unknown_host, &loc(r#"{"uri":"a.c"}"#)),
             None
         );
     }
 
-    #[test]
-    fn nothing_matches_is_none() {
-        let r = resolver(&["/ws"]);
-        assert_eq!(
-            r.resolve(&run("{}"), &loc(r#"{"uri":"nope.rs"}"#), &disk(&[])),
-            None
-        );
-    }
     #[test]
     fn a_location_in_a_github_repository_links_to_its_commit() {
         use super::super::model::VersionControlDetails;
