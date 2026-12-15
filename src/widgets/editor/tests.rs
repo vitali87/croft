@@ -2337,6 +2337,47 @@ fn binary_file_opens_in_the_hex_viewer_instead_of_erroring() {
     assert!(!e.dirty, "hex tabs are read-only");
 }
 
+/// #935 review: a file over the in-memory cap opens in the windowed log
+/// view decoded as the encoding it declares, the way the text editor would
+/// decode it, not as UTF-8. One declared in an encoding whose lines are not
+/// split by `\n` bytes (UTF-16 without a BOM) is refused by name.
+#[test]
+fn an_oversized_file_opens_in_the_log_view_in_its_declared_encoding() {
+    let grow = |file: &Path| {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(file)
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 5)
+            .unwrap();
+    };
+    // Repeated past the 4 KiB head the sniff reads, so the head is text.
+    let (_dir, file) = project_1432(
+        Some("root = true\n[*]\ncharset = latin1\n"),
+        &LEGACY_1432.repeat(200),
+    );
+    grow(&file);
+    let mut e = Editor::new();
+    e.open(&file).unwrap();
+    assert_eq!(e.encoding, encoding_rs::WINDOWS_1252);
+    let log = e.log.as_mut().expect("over the cap: the windowed log view");
+    log.finish_index();
+    log.ensure(0, 2).unwrap();
+    assert_eq!(log.visible_text(0), Some("Grüße aus Köln"));
+    assert_eq!(log.visible_text(1), Some("Café crème"));
+
+    let (_dir, file) = project_1432(
+        Some("root = true\n[*]\ncharset = utf-16le\n"),
+        &b"plain ascii line\n".repeat(400),
+    );
+    grow(&file);
+    let err = Editor::new().open(&file).unwrap_err().to_string();
+    assert!(
+        err.contains("too large") && err.contains("UTF-16LE"),
+        "refused by name: {err}"
+    );
+}
+
 #[test]
 fn oversized_binary_opens_in_hex_and_oversized_plain_text_opens_in_windowed_log() {
     // Only the head is sniffed, so neither viewer loads the whole file:
@@ -19246,45 +19287,4 @@ fn sheet_grid_keeps_readable_contrast_across_all_bundled_themes() {
             caret.bg,
         );
     }
-}
-
-/// #935 review: a file over the in-memory cap opens in the windowed log
-/// view decoded as the encoding it declares, the way the text editor would
-/// decode it, not as UTF-8. One declared in an encoding whose lines are not
-/// split by `\n` bytes (UTF-16 without a BOM) is refused by name.
-#[test]
-fn an_oversized_file_opens_in_the_log_view_in_its_declared_encoding() {
-    let grow = |file: &Path| {
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(file)
-            .unwrap()
-            .set_len(MAX_FILE_BYTES + 5)
-            .unwrap();
-    };
-    // Repeated past the 4 KiB head the sniff reads, so the head is text.
-    let (_dir, file) = project_1432(
-        Some("root = true\n[*]\ncharset = latin1\n"),
-        &LEGACY_1432.repeat(200),
-    );
-    grow(&file);
-    let mut e = Editor::new();
-    e.open(&file).unwrap();
-    assert_eq!(e.encoding, encoding_rs::WINDOWS_1252);
-    let log = e.log.as_mut().expect("over the cap: the windowed log view");
-    log.finish_index();
-    log.ensure(0, 2).unwrap();
-    assert_eq!(log.visible_text(0), Some("Grüße aus Köln"));
-    assert_eq!(log.visible_text(1), Some("Café crème"));
-
-    let (_dir, file) = project_1432(
-        Some("root = true\n[*]\ncharset = utf-16le\n"),
-        &b"plain ascii line\n".repeat(400),
-    );
-    grow(&file);
-    let err = Editor::new().open(&file).unwrap_err().to_string();
-    assert!(
-        err.contains("too large") && err.contains("UTF-16LE"),
-        "refused by name: {err}"
-    );
 }
