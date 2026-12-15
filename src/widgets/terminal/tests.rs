@@ -2031,13 +2031,18 @@ fn forged_osc7_claims_from_dead_jobs_stay_untrusted() {
 fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     let tmp = tempfile::tempdir().unwrap();
     let go1 = tmp.path().join("go1");
-    let saturate = tmp.path().join("saturate");
     let go2 = tmp.path().join("go2");
+    let go3 = tmp.path().join("go3");
+    // Gate each phase separately so `seq 1 5200` cannot start and evict
+    // phase-1's `"60"` and `"TARGET-line"` rows from the 5000-line scrollback
+    // ring before phase-1's assertions run. The newline-less ready markers let
+    // the test wait until each sentinel's trailing newline has scrolled before
+    // capturing its grid row and setting the selection.
     let script = format!(
-        "t=TAR; echo \"${{t}}GET-line\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 60; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 5200; echo \"${{t}}GET-sat\"; until [ -e \"{}\" ]; do sleep 0.05; done; seq 6001 6060; sleep 30",
+        "t=TAR; r=READ; echo \"${{t}}GET-line\"; printf \"${{r}}Y-1\"; until [ -e \"{}\" ]; do sleep 0.05; done; printf '\\n'; seq 1 60; until [ -e \"{}\" ]; do sleep 0.05; done; seq 1 5200; echo \"${{t}}GET-sat\"; printf \"${{r}}Y-sat\"; until [ -e \"{}\" ]; do sleep 0.05; done; printf '\\n'; seq 6001 6060; sleep 30",
         go1.display(),
-        saturate.display(),
         go2.display(),
+        go3.display(),
     );
     let mut term =
         PtyTerminal::new_running("/bin/sh", &[String::from("-c"), script], tmp.path()).unwrap();
@@ -2046,7 +2051,11 @@ fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     let mut waited = 0u32;
     let line1 = loop {
         let (lines, top) = term.grid_lines();
-        if let Some(idx) = lines.iter().position(|l| l.starts_with("TARGET-line")) {
+        if lines.iter().any(|l| l == "READY-1") {
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with("TARGET-line"))
+                .expect("first sentinel must precede READY-1");
             break top + idx as i32;
         }
         assert!(waited < 8000, "first sentinel never arrived");
@@ -2067,6 +2076,10 @@ fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
         std::thread::sleep(std::time::Duration::from_millis(20));
         waited += 20;
     }
+    assert!(
+        term.term.lock().grid().history_size() < SCROLLBACK_LINES,
+        "phase 1 must stay unsaturated"
+    );
     assert_eq!(
         term.selection_text(),
         "TARGET-line",
@@ -2079,18 +2092,26 @@ fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     );
 
     // Phase 2: saturated scrollback ring rotation.
-    std::fs::File::create(&saturate).unwrap();
+    std::fs::File::create(&go2).unwrap();
     let mut waited = 0u32;
     let line2 = loop {
         let (lines, top) = term.grid_lines();
-        if let Some(idx) = lines.iter().position(|l| l.starts_with("TARGET-sat")) {
+        if lines.iter().any(|l| l == "READY-sat") {
+            let idx = lines
+                .iter()
+                .position(|l| l.starts_with("TARGET-sat"))
+                .expect("saturated sentinel must precede READY-sat");
             break top + idx as i32;
         }
-        assert!(waited < 8000, "saturated sentinel never arrived");
+        assert!(waited < 12000, "saturated sentinel never arrived");
         std::thread::sleep(std::time::Duration::from_millis(20));
         waited += 20;
     };
     let hist_at_select = term.term.lock().grid().history_size();
+    assert_eq!(
+        hist_at_select, SCROLLBACK_LINES,
+        "setup must saturate scrollback before phase-2 streaming"
+    );
     term.set_selection(Some(Selection {
         anchor: (line2, 0),
         head: (line2, 30),
@@ -2098,7 +2119,7 @@ fn selection_tracks_content_across_unsaturated_and_saturated_streaming() {
     }));
     assert_eq!(term.selection_text(), "TARGET-sat");
 
-    std::fs::File::create(&go2).unwrap();
+    std::fs::File::create(&go3).unwrap();
     let mut waited = 0u32;
     while !term.grid_lines().0.iter().any(|l| l == "6060") {
         assert!(waited < 8000, "phase-2 streamed output never arrived");
