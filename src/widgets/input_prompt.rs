@@ -780,10 +780,45 @@ fn render_prompt_card(
 mod tests {
     use super::*;
 
+    fn prefilled(value: &str) -> InputPrompt {
+        InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value(value)
+    }
+
+    fn value_row(p: &mut InputPrompt, width: u16) -> String {
+        let screen = Rect::new(0, 0, width, 12);
+        let mut buf = Buffer::empty(screen);
+        render_input_prompt(p, screen, &mut buf, crate::theme::Theme::BLACK);
+        let r = p.last_rect;
+        (r.x + 2..r.x + r.width - 2)
+            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
+            .collect()
+    }
+
+    fn trash_confirm() -> InputPrompt {
+        InputPrompt::confirm(
+            InputPurpose::TreeDelete { paths: Vec::new() },
+            "Move 'scratch.py' to Trash?",
+            "Enter or Y to trash · Esc or N to keep",
+        )
+    }
+
+    fn loch_prompt(p: &mut InputPrompt) -> Buffer {
+        let screen = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(screen);
+        render_input_prompt(p, screen, &mut buf, crate::theme::Theme::from_id("loch"));
+        buf
+    }
+
+    fn line(buf: &Buffer, r: Rect, y: u16) -> String {
+        (r.x..r.right())
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    /// #910: the gradient repaint must clip a long title to the box so it does
+    /// not run past the border and screen edge.
     #[test]
     fn a_long_title_stays_inside_the_box_under_the_gradient_theme() {
-        // #910: the gradient repaint drew the title at full width, past the
-        // border and the screen edge, taking "unsaved edits" with it.
         let mut p = InputPrompt::new(
             InputPurpose::CreateTag,
             format!(
@@ -801,34 +836,65 @@ mod tests {
         }
     }
 
-    fn prefilled(value: &str) -> InputPrompt {
-        InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value(value)
-    }
-
-    /// #1601: a prefilled value opens selected, so typing replaces it.
+    /// #1601: a prefilled value opens selected with the caret at the end so
+    /// typing, Backspace, Delete, or re-selecting via Ctrl+A replaces/clears it,
+    /// while arrows deselect to edit in place and an empty prompt is unselected.
     #[test]
-    fn typing_over_a_prefilled_value_replaces_it() {
-        let mut p = prefilled("abc");
-        assert!(p.selected);
+    fn prefilled_selection_and_whole_field_editing() {
+        let mut p = prefilled("main");
+        assert_eq!((p.value.as_str(), p.cursor, p.selected), ("main", 4, true));
         p.push_char('x');
         p.push_char('y');
         assert_eq!((p.value.as_str(), p.cursor), ("xy", 2));
-    }
 
-    /// #1601: Backspace or Delete on a selected value clears all of it.
-    #[test]
-    fn backspace_or_delete_clears_a_selected_value() {
         let mut p = prefilled("abc");
         p.pop_char();
         assert_eq!(p.value, "");
         let mut p = prefilled("abc");
         p.delete_char();
         assert_eq!(p.value, "");
+
+        // Arrow keys deselect and preserve the value; Ctrl+A selects it again.
+        let mut p = prefilled("abc");
+        p.move_cursor_left();
+        p.push_char('x');
+        assert_eq!(p.value, "xabc");
+        let mut p = prefilled("abc");
+        p.move_cursor_end();
+        assert!(!p.selected);
+        p.push_char('d');
+        assert_eq!(p.value, "abcd");
+        p.select_all();
+        p.push_char('z');
+        assert_eq!(p.value, "z");
+
+        // An empty prefill is not selected and types normally.
+        let mut empty = InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value("");
+        assert!(!empty.selected);
+        empty.push_char('a');
+        empty.push_char('b');
+        empty.pop_char();
+        assert_eq!(empty.value, "a");
     }
 
-    /// #1601: Ctrl+U clears to the start and Ctrl+K to the end.
+    /// #1601: mid-string cursor edits, Ctrl+U/Ctrl+K line clears, Ctrl+W word
+    /// deletion stopping at spaces/path separators, and trimmed submission.
     #[test]
-    fn clearing_to_the_start_or_the_end_of_the_value() {
+    fn cursor_line_word_editing_and_submit() {
+        let mut p = InputPrompt::new(InputPurpose::CloneUrl, "Clone", "url");
+        assert_eq!(p.submit_value(), None);
+        for c in "abc".chars() {
+            p.push_char(c);
+        }
+        p.move_cursor_left();
+        p.push_char('X');
+        assert_eq!((p.value.as_str(), p.cursor), ("abXc", 3));
+        p.pop_char();
+        assert_eq!((p.value.as_str(), p.cursor), ("abc", 2));
+        p.delete_char();
+        assert_eq!(p.value.as_str(), "ab");
+
+        // Ctrl+U and Ctrl+K mid-string and on a selected value.
         let mut p = prefilled("abcdef");
         p.move_cursor_left();
         for _ in 0..3 {
@@ -841,12 +907,9 @@ mod tests {
         assert_eq!((p.value.as_str(), p.cursor), ("d", 1));
         let mut p = prefilled("abc");
         p.clear_to_start();
-        assert_eq!(p.value, "", "a selected value goes whole");
-    }
+        assert_eq!(p.value, "", "a selected value clears whole");
 
-    /// #1601: a word delete stops at a path separator.
-    #[test]
-    fn a_word_delete_goes_back_to_the_path_separator() {
+        // Ctrl+W deletes back to path separators or whitespace.
         let mut p = prefilled("/a/b/c.txt");
         p.move_cursor_end();
         p.delete_word_back();
@@ -857,58 +920,22 @@ mod tests {
         p.move_cursor_end();
         p.delete_word_back();
         assert_eq!(p.value, "git tag ");
+
+        let mut sub = InputPrompt::new(InputPurpose::CreateTag, "Tag", "name");
+        for c in "  v1  ".chars() {
+            sub.push_char(c);
+        }
+        assert_eq!(sub.submit_value().as_deref(), Some("v1"));
     }
 
-    /// #1601: Ctrl+A selects the value again after it was deselected.
+    /// #1601: values that fit draw whole, while long ASCII and wide-character
+    /// values scroll by display width with a leading `…` keeping the caret in view.
     #[test]
-    fn select_all_selects_the_value_again() {
-        let mut p = prefilled("abc");
-        p.move_cursor_end();
-        assert!(!p.selected);
-        p.select_all();
-        p.push_char('z');
-        assert_eq!(p.value, "z");
-    }
+    fn boxed_field_scrolling_for_short_long_and_wide_values() {
+        let mut short = prefilled("v1.2.3");
+        let row = value_row(&mut short, 50);
+        assert!(row.starts_with("v1.2.3"), "{row}");
 
-    /// Negative (#1601): an arrow key deselects and keeps the value, so
-    /// typing then edits it in place.
-    #[test]
-    fn an_arrow_key_keeps_a_prefilled_value_to_edit() {
-        let mut p = prefilled("abc");
-        p.move_cursor_left();
-        p.push_char('x');
-        assert_eq!(p.value, "xabc");
-        let mut p = prefilled("abc");
-        p.move_cursor_end();
-        p.push_char('d');
-        assert_eq!(p.value, "abcd");
-    }
-
-    /// Negative (#1601): an empty prompt is not selected; typing builds it.
-    #[test]
-    fn an_empty_prompt_types_as_before() {
-        let mut p = InputPrompt::new(InputPurpose::CreateTag, "Tag", "name").with_value("");
-        assert!(!p.selected);
-        p.push_char('a');
-        p.push_char('b');
-        p.pop_char();
-        assert_eq!(p.value, "a");
-    }
-
-    fn value_row(p: &mut InputPrompt, width: u16) -> String {
-        let screen = Rect::new(0, 0, width, 12);
-        let mut buf = Buffer::empty(screen);
-        render_input_prompt(p, screen, &mut buf, crate::theme::Theme::BLACK);
-        let r = p.last_rect;
-        (r.x + 2..r.x + r.width - 2)
-            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
-            .collect()
-    }
-
-    /// #1601: a value wider than the field scrolls to keep the caret, at
-    /// its end, in view, with a `…` for the hidden start.
-    #[test]
-    fn a_long_value_scrolls_to_keep_the_caret_in_view() {
         let long = format!("/work/{}/end.code-workspace", "dir/".repeat(40));
         let mut p = prefilled(&long);
         let row = value_row(&mut p, 50);
@@ -917,18 +944,12 @@ mod tests {
         p.move_cursor_home();
         let row = value_row(&mut p, 50);
         assert!(row.starts_with("/work/dir/"), "{row}");
-    }
 
-    /// #1601: scrolling is measured in cells, so a value of wide chars
-    /// that is fewer chars than the field but more cells still scrolls and
-    /// keeps the end caret inside the field.
-    #[test]
-    fn a_wide_char_value_scrolls_by_display_width() {
-        let mut p = prefilled(&"\u{4e2d}".repeat(20));
+        let mut wide = prefilled(&"\u{4e2d}".repeat(20));
         let screen = Rect::new(0, 0, 50, 12);
         let mut buf = Buffer::empty(screen);
-        render_input_prompt(&mut p, screen, &mut buf, crate::theme::Theme::BLACK);
-        let r = p.last_rect;
+        render_input_prompt(&mut wide, screen, &mut buf, crate::theme::Theme::BLACK);
+        let r = wide.last_rect;
         let (left, right) = (r.x + 2, r.x + r.width - 2);
         assert!(
             20 < right - left && right - left < 40,
@@ -940,82 +961,47 @@ mod tests {
             .expect("caret drawn inside the field");
         assert!(caret < right);
         assert_eq!(buf[(left, r.y + 1)].symbol(), "\u{2026}");
-        p.move_cursor_home();
-        assert!(value_row(&mut p, 50).starts_with('\u{4e2d}'));
+        wide.move_cursor_home();
+        assert!(value_row(&mut wide, 50).starts_with('\u{4e2d}'));
     }
 
-    /// Negative (#1601): a value that fits is drawn from its first char.
+    /// #855: a confirm prompt ignores typed characters, submits `Some("")`, and
+    /// renders only its question and key hints with no caret under both boxed
+    /// and Croft Loch surface themes.
     #[test]
-    fn a_short_value_is_drawn_whole() {
-        let mut p = prefilled("v1.2.3");
-        let row = value_row(&mut p, 50);
-        assert!(row.starts_with("v1.2.3"), "{row}");
-    }
-
-    #[test]
-    fn submit_value_trims_and_rejects_blank() {
-        let mut p = InputPrompt::new(InputPurpose::CreateTag, "Tag", "name");
-        assert_eq!(p.submit_value(), None);
-        for c in "  v1  ".chars() {
-            p.push_char(c);
-        }
-        assert_eq!(p.submit_value().as_deref(), Some("v1"));
-    }
-
-    #[test]
-    fn with_value_seeds_text_and_caret_at_end() {
-        let p =
-            InputPrompt::new(InputPurpose::RenameBranch, "Rename", "new name").with_value("main");
-        assert_eq!(p.value, "main");
-        assert_eq!(p.cursor, 4);
-    }
-
-    #[test]
-    fn cursor_edits_mid_string() {
-        let mut p = InputPrompt::new(InputPurpose::CloneUrl, "Clone", "url");
-        for c in "abc".chars() {
-            p.push_char(c);
-        }
-        p.move_cursor_left();
-        p.push_char('X');
-        assert_eq!((p.value.as_str(), p.cursor), ("abXc", 3));
-        p.pop_char();
-        assert_eq!((p.value.as_str(), p.cursor), ("abc", 2));
-        p.delete_char();
-        assert_eq!(p.value.as_str(), "ab");
-    }
-
-    fn trash_confirm() -> InputPrompt {
-        InputPrompt::confirm(
-            InputPurpose::TreeDelete { paths: Vec::new() },
-            "Move 'scratch.py' to Trash?",
-            "Enter or Y to trash · Esc or N to keep",
-        )
-    }
-
-    /// #855: a confirm takes nothing typed or pasted, so `no` cannot sit in
-    /// a field that Enter then ignores; Enter answers with no value.
-    #[test]
-    fn a_confirm_has_no_field_to_type_into() {
+    fn confirm_prompt_rejects_input_and_renders_without_caret() {
         let mut p = trash_confirm();
         for c in "no".chars() {
             p.push_char(c);
         }
         assert_eq!(p.value, "");
         assert_eq!(p.submit_value().as_deref(), Some(""));
-    }
 
-    fn loch_prompt(p: &mut InputPrompt) -> Buffer {
-        let screen = Rect::new(0, 0, 80, 20);
+        let screen = Rect::new(0, 0, 80, 12);
         let mut buf = Buffer::empty(screen);
-        render_input_prompt(p, screen, &mut buf, crate::theme::Theme::from_id("loch"));
-        buf
-    }
+        render_input_prompt(&mut p, screen, &mut buf, crate::theme::Theme::BLACK);
+        let r = p.last_rect;
+        assert_eq!(r.height, 3, "the title and one line of keys");
+        let row: String = (r.x + 2..r.x + r.width - 2)
+            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
+            .collect();
+        assert!(
+            row.starts_with("Enter or Y to trash · Esc or N to keep"),
+            "{row}"
+        );
+        let caret = (r.y..r.y + r.height).any(|y| {
+            (r.x..r.x + r.width).any(|x| buf[(x, y)].modifier.contains(Modifier::SLOW_BLINK))
+        });
+        assert!(!caret, "a confirm has no caret");
 
-    fn line(buf: &Buffer, r: Rect, y: u16) -> String {
-        (r.x..r.right())
-            .map(|x| buf[(x, y)].symbol().to_string())
-            .collect()
+        // Croft Loch surface card confirm.
+        let mut loch = trash_confirm();
+        let buf = loch_prompt(&mut loch);
+        let r = loch.last_rect;
+        assert_eq!(r.height, 4);
+        assert!(line(&buf, r, r.y + 1).contains("Move 'scratch.py' to Trash?"));
+        assert!(line(&buf, r, r.y + 2).contains("Enter or Y to trash"));
+        assert_eq!(loch.last_caret, None);
     }
 
     /// Croft Loch: the question is a label inside the card, not a title on
@@ -1049,41 +1035,5 @@ mod tests {
         assert!(line(&buf, r, r.y + 2).contains(" name"));
         assert!(buf[(r.x + 3, r.y + 2)].modifier.contains(Modifier::ITALIC));
         assert_eq!(empty.last_caret, Some((r.x + 3, r.y + 2)));
-    }
-
-    /// Croft Loch: a confirm is the question and its keys, with no field
-    /// and no caret.
-    #[test]
-    fn croft_loch_confirm_asks_and_lists_its_keys() {
-        let mut p = trash_confirm();
-        let buf = loch_prompt(&mut p);
-        let r = p.last_rect;
-        assert_eq!(r.height, 4);
-        assert!(line(&buf, r, r.y + 1).contains("Move 'scratch.py' to Trash?"));
-        assert!(line(&buf, r, r.y + 2).contains("Enter or Y to trash"));
-        assert_eq!(p.last_caret, None);
-    }
-
-    /// #855: the box shows which keys answer it, where the prefilled value
-    /// hid that hint, and draws no caret.
-    #[test]
-    fn a_confirm_draws_its_keys_and_no_caret() {
-        let mut p = trash_confirm();
-        let screen = Rect::new(0, 0, 80, 12);
-        let mut buf = Buffer::empty(screen);
-        render_input_prompt(&mut p, screen, &mut buf, crate::theme::Theme::BLACK);
-        let r = p.last_rect;
-        assert_eq!(r.height, 3, "the title and one line of keys");
-        let row: String = (r.x + 2..r.x + r.width - 2)
-            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
-            .collect();
-        assert!(
-            row.starts_with("Enter or Y to trash · Esc or N to keep"),
-            "{row}"
-        );
-        let caret = (r.y..r.y + r.height).any(|y| {
-            (r.x..r.x + r.width).any(|x| buf[(x, y)].modifier.contains(Modifier::SLOW_BLINK))
-        });
-        assert!(!caret, "a confirm has no caret");
     }
 }

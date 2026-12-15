@@ -135,7 +135,70 @@ fn row_where(area: Rect, mut hit: impl FnMut(u16) -> bool) -> u16 {
         .unwrap_or_else(|| panic!("no row in {area:?} answers"))
 }
 
-#[test]
+/// Repo with an extra `"add b"` commit and Source Control commit graph populated.
+fn commit_graph_app() -> (tempfile::TempDir, App) {
+    let tmp = make_committed_repo();
+    let p = tmp.path();
+    std::fs::write(p.join("b.txt"), "b\n").unwrap();
+    assert!(git_succeeds(p, &["add", "."]) && git_succeeds(p, &["commit", "-qm", "add b"]));
+    let mut app = App::new(p.to_path_buf()).unwrap();
+    app.sidebar_view = SidebarView::SourceControl;
+    app.show_tree = true;
+    app.source_control.status.in_repo = true;
+    app.commit_graph
+        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
+    (tmp, app)
+}
+
+/// App with `hello.rs` and the given `rustc` warning lines loaded into PROBLEMS.
+fn problems_app(warnings: &[(u32, &str)], open_file: bool) -> (tempfile::TempDir, App) {
+    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("hello.rs");
+    std::fs::write(&file, "fn f0() {}\nfn f1() {}\nfn f2() {}\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    if open_file {
+        app.editor.open_pinned(&file).unwrap();
+    }
+    let diags = warnings
+        .iter()
+        .map(|&(line, message)| Diagnostic {
+            start_line: line,
+            start_char: 3,
+            end_line: line,
+            end_char: 5,
+            severity: DiagnosticSeverity::Warning,
+            message: message.into(),
+            tags: Default::default(),
+            code: None,
+            origin: None,
+        })
+        .collect();
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(String::from("rustc"), diags);
+    app.lsp.diagnostics.insert(file, by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    (tmp, app)
+}
+
+/// App with two captured lines ready on the CAPTURES bottom-panel tab.
+fn captures_app() -> (tempfile::TempDir, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    for message in ["Build failed", "Test failed"] {
+        app.captures.push(crate::widgets::captures::CapturedLine {
+            pane: "zsh".into(),
+            shell_pid: None,
+            message: message.into(),
+            line: format!("error: {message}"),
+            anchor: None,
+        });
+    }
+    app.bottom_panel_tab = BottomPanelTab::Captures;
+    (tmp, app)
+}
+
 pub(super) fn the_minimap_menu() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("long.rs");
@@ -158,18 +221,8 @@ pub(super) fn the_minimap_menu() {
     );
 }
 
-#[test]
 fn the_commit_menu() {
-    let tmp = make_committed_repo();
-    let p = tmp.path();
-    std::fs::write(p.join("b.txt"), "b\n").unwrap();
-    assert!(git_succeeds(p, &["add", "."]) && git_succeeds(p, &["commit", "-qm", "add b"]));
-    let mut app = App::new(p.to_path_buf()).unwrap();
-    app.sidebar_view = SidebarView::SourceControl;
-    app.show_tree = true;
-    app.source_control.status.in_repo = true;
-    app.commit_graph
-        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
+    let (tmp, mut app) = commit_graph_app();
     draw(&mut app, W, H);
     let area = app.commit_graph.last_area;
     let y = row_where(area, |y| {
@@ -184,35 +237,11 @@ fn the_commit_menu() {
     let text = written(&app, "a COMMITS row")
         .replace(&commit.hash, "<id>")
         .replace(&commit.short_hash, "<id>");
-    check("right-click-commit", &text, p);
+    check("right-click-commit", &text, tmp.path());
 }
 
-#[test]
 fn the_problem_menu() {
-    use crate::lsp::manager::DiagnosticSeverity;
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("hello.rs");
-    std::fs::write(&file, "fn f0() {}\nfn f1() {}\nfn f2() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    let mut by_server = std::collections::HashMap::new();
-    by_server.insert(
-        String::from("rustc"),
-        vec![crate::lsp::manager::Diagnostic {
-            start_line: 2,
-            start_char: 3,
-            end_line: 2,
-            end_char: 5,
-            severity: DiagnosticSeverity::Warning,
-            message: String::from("function `f2` is never used"),
-            tags: Default::default(),
-            code: None,
-            origin: None,
-        }],
-    );
-    app.lsp.diagnostics.insert(file.clone(), by_server);
-    app.rebuild_problems();
-    app.bottom_panel_tab = BottomPanelTab::Problems;
+    let (tmp, mut app) = problems_app(&[(2, "function `f2` is never used")], true);
     app.focus_pane(Pane::Editor);
     draw(&mut app, W, H);
     let list = app.problems.last_area;
@@ -225,7 +254,6 @@ fn the_problem_menu() {
     );
 }
 
-#[test]
 fn the_debug_row_menus() {
     use crate::widgets::run_debug::{DebugRow, DebugRowKind};
     let tmp = tempfile::tempdir().unwrap();
@@ -297,7 +325,6 @@ fn the_debug_row_menus() {
     check("right-click-debug-row", &text, tmp.path());
 }
 
-#[test]
 pub(super) fn the_outline_menu() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("lib.rs");
@@ -325,20 +352,8 @@ pub(super) fn the_outline_menu() {
     );
 }
 
-#[test]
 fn the_capture_menu() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for message in ["Build failed", "Test failed"] {
-        app.captures.push(crate::widgets::captures::CapturedLine {
-            pane: "zsh".into(),
-            shell_pid: None,
-            message: message.into(),
-            line: format!("error: {message}"),
-            anchor: None,
-        });
-    }
-    app.bottom_panel_tab = BottomPanelTab::Captures;
+    let (tmp, mut app) = captures_app();
     app.focus_pane(Pane::Editor);
     draw(&mut app, W, H);
     let area = app.captures.last_area;
@@ -353,7 +368,6 @@ fn the_capture_menu() {
     check("right-click-capture", &text, tmp.path());
 }
 
-#[test]
 pub(super) fn the_tab_menus() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -381,7 +395,6 @@ pub(super) fn the_tab_menus() {
     check("right-click-tab", &text, tmp.path());
 }
 
-#[test]
 fn the_terminal_menus() {
     let (tmp, mut app, _term) = app_with_terminal_panes(1);
     let mut text = String::new();
@@ -416,7 +429,6 @@ fn the_terminal_menus() {
     check("right-click-terminal", &text, tmp.path());
 }
 
-#[test]
 fn the_explorer_menus() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -481,7 +493,6 @@ fn the_explorer_menus() {
     check("right-click-explorer", &text, root);
 }
 
-#[test]
 pub(super) fn the_gutter_menus() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("prog.py");
@@ -518,7 +529,6 @@ pub(super) fn the_gutter_menus() {
     check("right-click-gutter", &text, tmp.path());
 }
 
-#[test]
 fn the_editor_menus() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("main.rs");
@@ -539,6 +549,35 @@ fn the_editor_menus() {
     right_click(&mut app, x, y);
     text.push_str(&written(&app, "the text, a word selected"));
     check("right-click-editor", &text, tmp.path());
+}
+
+/// #2739: golden ledgers for editor-area right-click menus (editor body,
+/// gutter, tab strip, and minimap).
+#[test]
+fn editor_right_click_menu_goldens() {
+    the_editor_menus();
+    the_gutter_menus();
+    the_tab_menus();
+    the_minimap_menu();
+}
+
+/// #2739: golden ledgers for sidebar right-click menus (Explorer, Outline,
+/// Source Control Commits, and Run and Debug rows).
+#[test]
+fn sidebar_right_click_menu_goldens() {
+    the_explorer_menus();
+    the_outline_menu();
+    the_commit_menu();
+    the_debug_row_menus();
+}
+
+/// #2739: golden ledgers for bottom-panel right-click menus (Terminal panes,
+/// Captures, and Problems).
+#[test]
+fn bottom_panel_right_click_menu_goldens() {
+    the_terminal_menus();
+    the_capture_menu();
+    the_problem_menu();
 }
 
 /// `written` without where the menu opens, which a key and a click give
@@ -587,10 +626,20 @@ fn text_app() -> (tempfile::TempDir, App) {
     (tmp, app)
 }
 
-/// #2739: Shift+F10 in the editor opens the text's menu for the caret,
-/// just below it: the menu a right-click on the caret's cell opens.
+/// #2739: Shift+F10 and the Menu key in the editor open the text menu matching
+/// a right-click on the caret just below it, while bare F10 and Ctrl+F10 are
+/// left to debug stepping.
 #[test]
-fn shift_f10_in_the_editor_opens_the_text_menu_below_the_caret() {
+fn show_context_menu_keys_in_editor_match_right_click_and_ignore_plain_f10() {
+    assert!(!is_show_context_menu_key(key(
+        KeyCode::F(10),
+        KeyModifiers::NONE
+    )));
+    assert!(!is_show_context_menu_key(key(
+        KeyCode::F(10),
+        KeyModifiers::CONTROL
+    )));
+
     let (_tmp, mut app) = text_app();
     let (x, y) = app.editor.cursor_screen_pos().expect("the caret is drawn");
     let (clicked, keyed) = clicked_then_keyed(&mut app, x, y, "the caret");
@@ -600,14 +649,7 @@ fn shift_f10_in_the_editor_opens_the_text_menu_below_the_caret() {
     );
     assert_eq!(keyed, clicked);
     assert_eq!(opened_at(&app), (x, y + 1), "just below the caret");
-}
 
-/// #2739: the Menu key, as a terminal on the modern keyboard protocol
-/// reports it, opens the same menu.
-#[test]
-fn the_menu_key_opens_the_same_menu() {
-    let (_tmp, mut app) = text_app();
-    shift_f10(&mut app);
     let by_shift_f10 = written(&app, "the caret");
     app.context_menu = None;
     app.handle_key(key(KeyCode::Menu, KeyModifiers::NONE))
@@ -616,233 +658,172 @@ fn the_menu_key_opens_the_same_menu() {
     assert_eq!(written(&app, "the caret"), by_shift_f10);
 }
 
-/// #2739: Shift+F10 was Step Over. It opens the menu now and goes no
-/// further; bare F10 still steps (`is_run_to_cursor_key` and the step-over
-/// arm come after it).
+/// #2739, #2748: Shift+F10 across sidebar views opens the focused row's menu
+/// just below it (Explorer, Source Control Commits, Run and Debug rows) and
+/// opens nothing where no right-click menu exists (Search).
 #[test]
-fn shift_f10_no_longer_steps_over() {
-    let (_tmp, mut app) = text_app();
-    assert!(!is_show_context_menu_key(key(
-        KeyCode::F(10),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_show_context_menu_key(key(
-        KeyCode::F(10),
-        KeyModifiers::CONTROL
-    )));
-    shift_f10(&mut app);
-    assert!(app.context_menu.is_some(), "Shift+F10 opened the menu");
-}
-
-/// #2739: in the Explorer, the selected row's menu.
-#[test]
-fn shift_f10_in_the_explorer_opens_the_selected_rows_menu() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    std::fs::create_dir(root.join("src")).unwrap();
-    std::fs::write(root.join("README.md"), "# hi\n").unwrap();
-    let mut app = App::new(root.to_path_buf()).unwrap();
-    app.sidebar_view = SidebarView::Explorer;
-    app.show_tree = true;
-    app.focus_pane(Pane::Tree);
-    let idx = app
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.path == root.join("README.md"))
-        .unwrap();
-    app.tree.select_replace(idx);
-    draw(&mut app, W, H);
-    let area = app.tree.last_area;
-    let y = row_where(area, |y| app.tree.node_at_y(y) == Some(idx));
-    let (clicked, keyed) = clicked_then_keyed(&mut app, area.x + 3, y, "README.md");
-    assert!(
-        keyed.contains("Rename(\"") && keyed.contains("README.md"),
-        "{keyed}"
-    );
-    assert_eq!(keyed, clicked);
-    assert_eq!(opened_at(&app).1, y + 1, "just below the row");
-}
-
-/// #2739: with COMMITS holding the keys, the picked commit's menu.
-#[test]
-fn shift_f10_in_commits_opens_the_picked_commits_menu() {
-    let tmp = make_committed_repo();
-    let p = tmp.path();
-    std::fs::write(p.join("b.txt"), "b\n").unwrap();
-    assert!(git_succeeds(p, &["add", "."]) && git_succeeds(p, &["commit", "-qm", "add b"]));
-    let mut app = App::new(p.to_path_buf()).unwrap();
-    app.sidebar_view = SidebarView::SourceControl;
-    app.show_tree = true;
-    app.source_control.status.in_repo = true;
-    app.commit_graph
-        .set_rows(crate::git::layout_graph(crate::git::commit_graph(p, 100)));
-    app.focus_pane(Pane::Tree);
-    app.source_control.keys = crate::widgets::source_control::KeyStop::Commits;
-    app.commit_graph.select(1);
-    draw(&mut app, W, H);
-    let area = app.commit_graph.last_area;
-    let y = row_where(area, |y| app.commit_graph.row_index_at(y) == Some(1));
-    let (clicked, keyed) = clicked_then_keyed(&mut app, area.x + 4, y, "the picked commit");
-    assert!(keyed.contains("Cherry-Pick"), "{keyed}");
-    assert_eq!(keyed, clicked);
-    assert_eq!(opened_at(&app).1, y + 1, "just below the row");
-}
-
-/// #2739: in a terminal, the active pane's menu, at its cursor.
-#[test]
-fn shift_f10_in_a_terminal_opens_the_panes_menu() {
-    let (_tmp, mut app, _term) = app_with_terminal_panes(2);
-    app.bottom_panel_tab = BottomPanelTab::Terminal;
-    app.active_terminal = 1;
-    app.focus_pane(Pane::Terminal);
-    draw(&mut app, 160, 30);
-    let area = app.terminals[1].last_area;
-    let (clicked, keyed) = clicked_then_keyed(
-        &mut app,
-        area.x + area.width / 2,
-        area.y + area.height / 2,
-        "the active pane",
-    );
-    assert!(keyed.contains("RenameTerminal(1)"), "{keyed}");
-    assert_eq!(keyed, clicked);
-}
-
-/// #2739: in CAPTURES, the selected capture's menu.
-#[test]
-fn shift_f10_in_captures_opens_the_selected_captures_menu() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    for message in ["Build failed", "Test failed"] {
-        app.captures.push(crate::widgets::captures::CapturedLine {
-            pane: "zsh".into(),
-            shell_pid: None,
-            message: message.into(),
-            line: format!("error: {message}"),
-            anchor: None,
-        });
-    }
-    app.bottom_panel_tab = BottomPanelTab::Captures;
-    app.focus_pane(Pane::Terminal);
-    app.captures.select_index(0);
-    draw(&mut app, W, H);
-    let r = app
-        .captures
-        .row_rect(0)
-        .expect("the first capture is drawn");
-    let (clicked, keyed) = clicked_then_keyed(&mut app, r.x + 2, r.y, "the selected capture");
-    assert!(keyed.contains("AskNavigatorAboutCapture"), "{keyed}");
-    assert_eq!(keyed, clicked);
-    assert_eq!(
-        app.captures.selected_entry().map(|c| c.message.as_str()),
-        Some("Build failed")
-    );
-    assert_eq!(opened_at(&app).1, r.y + 1, "just below the row");
-}
-
-/// #2739: in PROBLEMS, which has no keyboard row yet, the first problem
-/// shown.
-#[test]
-fn shift_f10_in_problems_opens_the_first_problems_menu() {
-    use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("hello.rs");
-    std::fs::write(&file, "fn f0() {}\nfn f1() {}\nfn f2() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let warning = |line: u32, message: &str| Diagnostic {
-        start_line: line,
-        start_char: 3,
-        end_line: line,
-        end_char: 5,
-        severity: DiagnosticSeverity::Warning,
-        message: message.into(),
-        tags: Default::default(),
-        code: None,
-        origin: None,
-    };
-    let mut by_server = std::collections::HashMap::new();
-    by_server.insert(
-        String::from("rustc"),
-        vec![
-            warning(1, "`f1` is never used"),
-            warning(2, "`f2` is never used"),
-        ],
-    );
-    app.lsp.diagnostics.insert(file.clone(), by_server);
-    app.rebuild_problems();
-    app.bottom_panel_tab = BottomPanelTab::Problems;
-    app.focus_pane(Pane::Terminal);
-    draw(&mut app, W, H);
-    let list = app.problems.last_area;
-    let y = row_where(list, |y| app.problems.diagnostic_at(y).is_some());
-    let (clicked, keyed) = clicked_then_keyed(&mut app, list.x + 30, y, "the first problem");
-    assert!(keyed.contains("f1"), "{keyed}");
-    assert_eq!(keyed, clicked);
-}
-
-/// #2739: where what has the keys has no right-click menu (the Search
-/// view), Shift+F10 opens nothing.
-#[test]
-fn shift_f10_opens_nothing_where_nothing_has_a_menu() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.sidebar_view = SidebarView::Search;
-    app.show_tree = true;
-    app.focus_pane(Pane::Tree);
-    draw(&mut app, W, H);
-    shift_f10(&mut app);
-    assert!(app.context_menu.is_none());
-}
-
-/// #2748: with a Run and Debug row holding the keys (Tab, then Down past
-/// the section header), Shift+F10 opens that row's menu just below it:
-/// the menu a right-click on the row opens.
-#[test]
-fn shift_f10_on_a_run_and_debug_row_opens_its_menu() {
-    use crate::widgets::run_debug::{DebugRow, DebugRowKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.sidebar_view = SidebarView::RunDebug;
-    app.show_tree = true;
-    app.focus_pane(Pane::Tree);
-    let row = |kind| DebugRow { indent: 1, kind };
-    app.run_debug.debug_active = true;
-    app.run_debug.debug_rows = vec![
-        row(DebugRowKind::Header {
-            title: "CALL STACK".into(),
-        }),
-        row(DebugRowKind::Frame {
-            id: 11,
-            selected: true,
-            name: "main".into(),
-            location: "s.py:6".into(),
-        }),
-        row(DebugRowKind::Header {
-            title: "VARIABLES".into(),
-        }),
-        row(DebugRowKind::Variable {
-            reference: 0,
-            expandable: false,
-            expanded: false,
-            name: "count".into(),
-            value: "42".into(),
-            type_name: "int".into(),
-            evaluate_name: Some("self.count".into()),
-        }),
-    ];
-    draw(&mut app, W, H);
-    for code in [KeyCode::Tab, KeyCode::Down] {
-        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+fn shift_f10_in_sidebar_views_matches_right_click_or_stays_closed() {
+    // 1. Explorer: selected file row.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("README.md"), "# hi\n").unwrap();
+        let mut app = App::new(root.to_path_buf()).unwrap();
+        app.sidebar_view = SidebarView::Explorer;
+        app.show_tree = true;
+        app.focus_pane(Pane::Tree);
+        let idx = app
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.path == root.join("README.md"))
             .unwrap();
+        app.tree.select_replace(idx);
+        draw(&mut app, W, H);
+        let area = app.tree.last_area;
+        let y = row_where(area, |y| app.tree.node_at_y(y) == Some(idx));
+        let (clicked, keyed) = clicked_then_keyed(&mut app, area.x + 3, y, "README.md");
+        assert!(
+            keyed.contains("Rename(\"") && keyed.contains("README.md"),
+            "{keyed}"
+        );
+        assert_eq!(keyed, clicked);
+        assert_eq!(opened_at(&app).1, y + 1, "just below the row");
     }
-    assert_eq!(app.run_debug.row_cursor, Some(3), "the keys reach `count`");
-    shift_f10(&mut app);
-    let keyed = wherever(&written(&app, "count"));
-    assert!(keyed.contains("AddDebugWatch(\"self.count\")"), "{keyed}");
-    let area = app.run_debug.last_area;
-    let y = row_where(area, |y| app.run_debug.debug_row_at(y) == Some(3));
-    assert_eq!(opened_at(&app).1, y + 1, "just below the row");
-    app.context_menu = None;
-    right_click(&mut app, area.x + 3, y);
-    assert_eq!(keyed, wherever(&written(&app, "count")));
+
+    // 2. Source Control COMMITS: picked commit row.
+    {
+        let (_tmp, mut app) = commit_graph_app();
+        app.focus_pane(Pane::Tree);
+        app.source_control.keys = crate::widgets::source_control::KeyStop::Commits;
+        app.commit_graph.select(1);
+        draw(&mut app, W, H);
+        let area = app.commit_graph.last_area;
+        let y = row_where(area, |y| app.commit_graph.row_index_at(y) == Some(1));
+        let (clicked, keyed) = clicked_then_keyed(&mut app, area.x + 4, y, "the picked commit");
+        assert!(keyed.contains("Cherry-Pick"), "{keyed}");
+        assert_eq!(keyed, clicked);
+        assert_eq!(opened_at(&app).1, y + 1, "just below the row");
+    }
+
+    // 3. Run and Debug (#2748): keyboard-selected variable row.
+    {
+        use crate::widgets::run_debug::{DebugRow, DebugRowKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.sidebar_view = SidebarView::RunDebug;
+        app.show_tree = true;
+        app.focus_pane(Pane::Tree);
+        let row = |kind| DebugRow { indent: 1, kind };
+        app.run_debug.debug_active = true;
+        app.run_debug.debug_rows = vec![
+            row(DebugRowKind::Header {
+                title: "CALL STACK".into(),
+            }),
+            row(DebugRowKind::Frame {
+                id: 11,
+                selected: true,
+                name: "main".into(),
+                location: "s.py:6".into(),
+            }),
+            row(DebugRowKind::Header {
+                title: "VARIABLES".into(),
+            }),
+            row(DebugRowKind::Variable {
+                reference: 0,
+                expandable: false,
+                expanded: false,
+                name: "count".into(),
+                value: "42".into(),
+                type_name: "int".into(),
+                evaluate_name: Some("self.count".into()),
+            }),
+        ];
+        draw(&mut app, W, H);
+        for code in [KeyCode::Tab, KeyCode::Down] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap();
+        }
+        assert_eq!(app.run_debug.row_cursor, Some(3), "the keys reach `count`");
+        shift_f10(&mut app);
+        let keyed = wherever(&written(&app, "count"));
+        assert!(keyed.contains("AddDebugWatch(\"self.count\")"), "{keyed}");
+        let area = app.run_debug.last_area;
+        let y = row_where(area, |y| app.run_debug.debug_row_at(y) == Some(3));
+        assert_eq!(opened_at(&app).1, y + 1, "just below the row");
+        app.context_menu = None;
+        right_click(&mut app, area.x + 3, y);
+        assert_eq!(keyed, wherever(&written(&app, "count")));
+    }
+
+    // 4. Search sidebar has no right-click menu: Shift+F10 opens nothing.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.sidebar_view = SidebarView::Search;
+        app.show_tree = true;
+        app.focus_pane(Pane::Tree);
+        draw(&mut app, W, H);
+        shift_f10(&mut app);
+        assert!(app.context_menu.is_none());
+    }
+}
+
+/// #2739: Shift+F10 across bottom-panel tabs (Terminal, Captures, Problems)
+/// opens the same menu as a right-click on the active pane or selected row.
+#[test]
+fn shift_f10_in_bottom_panel_tabs_matches_right_click() {
+    // 1. Terminal: active pane's menu.
+    {
+        let (_tmp, mut app, _term) = app_with_terminal_panes(2);
+        app.bottom_panel_tab = BottomPanelTab::Terminal;
+        app.active_terminal = 1;
+        app.focus_pane(Pane::Terminal);
+        draw(&mut app, 160, 30);
+        let area = app.terminals[1].last_area;
+        let (clicked, keyed) = clicked_then_keyed(
+            &mut app,
+            area.x + area.width / 2,
+            area.y + area.height / 2,
+            "the active pane",
+        );
+        assert!(keyed.contains("RenameTerminal(1)"), "{keyed}");
+        assert_eq!(keyed, clicked);
+    }
+
+    // 2. Captures: selected capture's menu just below its row.
+    {
+        let (_tmp, mut app) = captures_app();
+        app.focus_pane(Pane::Terminal);
+        app.captures.select_index(0);
+        draw(&mut app, W, H);
+        let r = app
+            .captures
+            .row_rect(0)
+            .expect("the first capture is drawn");
+        let (clicked, keyed) = clicked_then_keyed(&mut app, r.x + 2, r.y, "the selected capture");
+        assert!(keyed.contains("AskNavigatorAboutCapture"), "{keyed}");
+        assert_eq!(keyed, clicked);
+        assert_eq!(
+            app.captures.selected_entry().map(|c| c.message.as_str()),
+            Some("Build failed")
+        );
+        assert_eq!(opened_at(&app).1, r.y + 1, "just below the row");
+    }
+
+    // 3. Problems: first shown problem's menu.
+    {
+        let (_tmp, mut app) = problems_app(
+            &[(1, "`f1` is never used"), (2, "`f2` is never used")],
+            false,
+        );
+        app.focus_pane(Pane::Terminal);
+        draw(&mut app, W, H);
+        let list = app.problems.last_area;
+        let y = row_where(list, |y| app.problems.diagnostic_at(y).is_some());
+        let (clicked, keyed) = clicked_then_keyed(&mut app, list.x + 30, y, "the first problem");
+        assert!(keyed.contains("f1"), "{keyed}");
+        assert_eq!(keyed, clicked);
+    }
 }

@@ -347,69 +347,93 @@ mod tests {
         path.display().to_string()
     }
 
+    /// Launchd defaults, empty/unset PATHs, and GUI app bundles count as
+    /// stripped; any shell-built directory leaves PATH alone.
     #[test]
-    fn launchd_path_reads_as_stripped() {
-        assert!(is_stripped(Some("/usr/bin:/bin:/usr/sbin:/sbin")));
-        // Order and trailing slashes are launchd's business, not a signal.
-        assert!(is_stripped(Some("/bin:/usr/bin:/sbin/:/usr/sbin")));
-        assert!(is_stripped(Some("")));
-        assert!(is_stripped(None));
+    fn is_stripped_classifies_launchd_bundles_and_shell_paths() {
+        for (label, path, expected) in [
+            ("launchd exact", Some("/usr/bin:/bin:/usr/sbin:/sbin"), true),
+            (
+                "reordered with trailing slash",
+                Some("/bin:/usr/bin:/sbin/:/usr/sbin"),
+                true,
+            ),
+            ("empty string", Some(""), true),
+            ("unset", None, true),
+            (
+                "Ghostty Dock launch bundle",
+                Some("/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Ghostty.app/Contents/MacOS"),
+                true,
+            ),
+            (
+                "iTerm bundle utilities",
+                Some("/Applications/iTerm.app/Contents/Resources/utilities:/usr/bin:/bin"),
+                true,
+            ),
+            (
+                "homebrew shell path",
+                Some("/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+                false,
+            ),
+            (
+                "cargo shell path",
+                Some("/usr/bin:/bin:/Users/v/.cargo/bin"),
+                false,
+            ),
+        ] {
+            assert_eq!(is_stripped(path), expected, "{label}");
+        }
     }
 
-    /// The PATH a Dock click actually produces, read off a live Croft.app
-    /// launch: launchd's four directories plus the bundle dir Ghostty appends
-    /// for itself. An app putting its own bundle on PATH is not a shell having
-    /// run, so this still needs repairing.
+    /// `merge` puts probed directories first, preserves system dirs, and drops
+    /// duplicates; `extract` ignores rc chatter and requires both markers.
     #[test]
-    fn a_dock_launch_through_ghostty_reads_as_stripped() {
-        assert!(is_stripped(Some(
-            "/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Ghostty.app/Contents/MacOS"
-        )));
-        assert!(is_stripped(Some(
-            "/Applications/iTerm.app/Contents/Resources/utilities:/usr/bin:/bin"
-        )));
+    fn merge_and_extract_handle_order_dedup_and_chatter() {
+        for (label, current, probed, expected) in [
+            (
+                "login shell leads and keeps system dirs",
+                Some("/usr/bin:/bin:/usr/sbin:/sbin"),
+                "/opt/homebrew/bin:/usr/bin:/bin",
+                "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            ),
+            (
+                "drops duplicates across both sides",
+                Some("/usr/bin:/usr/bin"),
+                "/usr/bin:/opt/homebrew/bin",
+                "/usr/bin:/opt/homebrew/bin",
+            ),
+            (
+                "handles unset inherited path and empty segments",
+                None,
+                ":/opt/homebrew/bin::/usr/bin:",
+                "/opt/homebrew/bin:/usr/bin",
+            ),
+        ] {
+            assert_eq!(merge(current, probed), expected, "{label}");
+        }
+
+        let with_chatter =
+            format!("Welcome to zsh!\nnode v22\n{BEGIN}/opt/homebrew/bin:/usr/bin{END}");
+        let missing_end = format!("{BEGIN}/opt/homebrew/bin");
+        let empty_between = format!("{BEGIN}{END}");
+        for (label, raw, expected) in [
+            (
+                "ignores rc chatter",
+                with_chatter.as_str(),
+                Some("/opt/homebrew/bin:/usr/bin"),
+            ),
+            ("no markers", "/opt/homebrew/bin", None),
+            ("missing END marker", missing_end.as_str(), None),
+            ("empty between markers", empty_between.as_str(), None),
+        ] {
+            assert_eq!(extract(raw).as_deref(), expected, "{label}");
+        }
     }
 
+    /// A stripped GUI launch gets the shell's directories back; terminal
+    /// launches never consult memory, and missing/no-op answers keep PATH as-is.
     #[test]
-    fn a_shell_built_path_is_left_alone() {
-        assert!(!is_stripped(Some(
-            "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        )));
-        assert!(!is_stripped(Some("/usr/bin:/bin:/Users/v/.cargo/bin")));
-    }
-
-    #[test]
-    fn merge_puts_the_login_shell_first_and_keeps_the_system_dirs() {
-        let merged = merge(
-            Some("/usr/bin:/bin:/usr/sbin:/sbin"),
-            "/opt/homebrew/bin:/usr/bin:/bin",
-        );
-        assert_eq!(merged, "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-    }
-
-    #[test]
-    fn merge_drops_duplicates() {
-        let merged = merge(Some("/usr/bin:/usr/bin"), "/usr/bin:/opt/homebrew/bin");
-        assert_eq!(merged, "/usr/bin:/opt/homebrew/bin");
-    }
-
-    #[test]
-    fn extract_ignores_rc_file_chatter() {
-        let out = format!("Welcome to zsh!\nnode v22\n{BEGIN}/opt/homebrew/bin:/usr/bin{END}");
-        assert_eq!(extract(&out).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
-    }
-
-    #[test]
-    fn extract_returns_none_without_both_markers() {
-        assert!(extract("/opt/homebrew/bin").is_none());
-        assert!(extract(&format!("{BEGIN}/opt/homebrew/bin")).is_none());
-        assert!(extract(&format!("{BEGIN}{END}")).is_none());
-    }
-
-    /// The whole point: a GUI launch gets the shell's directories back, so
-    /// `pdftoppm` and friends are findable again.
-    #[test]
-    fn a_gui_launch_gets_the_shell_path_back() {
+    fn repaired_updates_stripped_paths_only() {
         let fixed = repaired(Some("/usr/bin:/bin:/usr/sbin:/sbin"), || {
             Some(String::from("/opt/homebrew/bin:/usr/bin:/bin"))
         });
@@ -417,51 +441,64 @@ mod tests {
             fixed.as_deref(),
             Some("/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
         );
-    }
 
-    #[test]
-    fn a_terminal_launch_never_probes_or_changes_anything() {
-        let fixed = repaired(Some("/opt/homebrew/bin:/usr/bin"), || {
+        let untouched = repaired(Some("/opt/homebrew/bin:/usr/bin"), || {
             panic!("a shell-built PATH must not be looked up")
         });
-        assert!(fixed.is_none());
+        assert!(untouched.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_file = dir.path().join("login-path");
+        assert!(
+            repaired(Some("/usr/bin:/bin"), || recall(&missing_file, "/bin/zsh")).is_none(),
+            "first GUI launch with no memory keeps inherited PATH"
+        );
+        assert!(
+            repaired(Some("/usr/bin:/bin"), || None).is_none(),
+            "failed probe keeps inherited PATH"
+        );
+        assert!(
+            repaired(Some("/usr/bin:/bin:/usr/sbin:/sbin"), || Some(
+                String::from("/usr/bin:/bin:/usr/sbin:/sbin")
+            ))
+            .is_none(),
+            "no-op probe changes nothing"
+        );
     }
 
+    /// Remembered PATHs round-trip per shell, skip redundant writes, isolate
+    /// switched shells, and ignore missing or malformed cache files.
     #[test]
-    fn a_remembered_path_comes_back_for_the_same_shell() {
+    fn remember_and_recall_validate_shell_and_content() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("cache").join("login-path");
+        assert!(recall(&file, "/bin/zsh").is_none(), "missing file");
+
         remember(&file, "/bin/zsh", "/opt/homebrew/bin:/usr/bin").unwrap();
         assert_eq!(
             recall(&file, "/bin/zsh").as_deref(),
             Some("/opt/homebrew/bin:/usr/bin")
         );
+        // Repeating the same value hits the unchanged early return.
+        remember(&file, "/bin/zsh", "/opt/homebrew/bin:/usr/bin").unwrap();
+        assert!(
+            recall(&file, "/opt/homebrew/bin/fish").is_none(),
+            "switched shell must not inherit the old shell's PATH"
+        );
+
         remember(&file, "/bin/zsh", "/opt/x:/usr/bin").unwrap();
         assert_eq!(
             recall(&file, "/bin/zsh").as_deref(),
             Some("/opt/x:/usr/bin")
         );
-    }
 
-    /// A user who switched their login shell must not run croft under the
-    /// PATH the old one built.
-    #[test]
-    fn a_path_another_shell_reported_is_not_used() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("login-path");
-        remember(&file, "/bin/zsh", "/opt/homebrew/bin:/usr/bin").unwrap();
-        assert!(recall(&file, "/opt/homebrew/bin/fish").is_none());
-    }
-
-    #[test]
-    fn a_missing_or_garbled_memory_is_ignored() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("login-path");
-        assert!(recall(&file, "/bin/zsh").is_none());
-        std::fs::write(&file, "/bin/zsh").unwrap();
-        assert!(recall(&file, "/bin/zsh").is_none());
-        std::fs::write(&file, "/bin/zsh\n\n").unwrap();
-        assert!(recall(&file, "/bin/zsh").is_none());
+        for (label, raw) in [
+            ("missing newline", "/bin/zsh"),
+            ("empty path", "/bin/zsh\n\n"),
+        ] {
+            std::fs::write(&file, raw).unwrap();
+            assert!(recall(&file, "/bin/zsh").is_none(), "{label}");
+        }
     }
 
     /// #1973: a GUI launch puts the PATH back from memory, at once, however
@@ -504,78 +541,10 @@ mod tests {
         );
     }
 
-    /// The refresh asks the shell under the PATH the launch inherited, not
-    /// the one repaired from memory: otherwise a directory once remembered
-    /// comes back in every answer, and taking it out of an rc file never
-    /// takes it off croft's PATH.
-    #[test]
-    fn a_directory_taken_out_of_the_rc_files_leaves_the_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        let shell = stand_in_shell(
-            &dir.path().join("stub-shell"),
-            &format!("#!/bin/sh\nprintf '{BEGIN}/now/bin:%s{END}' \"$PATH\"\n"),
-        );
-        let file = dir.path().join("login-path");
-        remember(&file, &shell, "/gone/bin:/usr/bin:/bin").unwrap();
-        probe_and_remember(&shell, Some("/usr/bin:/bin"), &file, loaded_timeout());
-        assert_eq!(
-            recall(&file, &shell).as_deref(),
-            Some("/now/bin:/usr/bin:/bin")
-        );
-    }
-
-    /// The very first GUI launch, before anything was remembered, starts
-    /// under the inherited PATH rather than waiting for the shell.
-    #[test]
-    fn a_first_gui_launch_starts_under_the_inherited_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("login-path");
-        assert!(repaired(Some("/usr/bin:/bin"), || recall(&file, "/bin/zsh")).is_none());
-    }
-
-    #[test]
-    fn a_failed_probe_keeps_the_inherited_path() {
-        assert!(repaired(Some("/usr/bin:/bin"), || None).is_none());
-    }
-
-    #[test]
-    fn a_probe_that_adds_nothing_changes_nothing() {
-        assert!(
-            repaired(Some("/usr/bin:/bin:/usr/sbin:/sbin"), || Some(
-                String::from("/usr/bin:/bin:/usr/sbin:/sbin")
-            ))
-            .is_none()
-        );
-    }
-
-    /// End to end against a real shell: the probe must actually come back with
-    /// a PATH, otherwise the markers or the flags are wrong.
-    #[test]
-    fn probing_a_real_shell_returns_a_usable_path() {
-        let shell = if std::path::Path::new("/bin/zsh").exists() {
-            "/bin/zsh"
-        } else {
-            "/bin/sh"
-        };
-        // The production probe caps a hanging shell at PROBE_TIMEOUT so croft's
-        // startup cannot hang; under suite load a healthy shell legitimately
-        // exceeds it, so the TEST scales that same deadline (#307) instead of
-        // asserting production's startup budget is generous enough for CI.
-        let path = run_probe(probe_cmd(shell), loaded_timeout())
-            .expect("the login shell must report a PATH");
-        assert!(path.contains("/bin"), "got {path:?}");
-    }
-
-    /// The whole chain, end to end through a real process spawn: the PATH a
-    /// Dock click produces must come back with the login shell's own
-    /// directories merged in front, or croft can see nothing the user
-    /// installed (`pdftoppm`, `git`, `rg`, the language servers) when
-    /// started from Croft.app. A stub login shell stands in for the user's
-    /// (the suite must not depend on, or execute, a developer's rc files),
-    /// but a strict one: it refuses any argv other than the probe's real
-    /// `-l -i -c <script>` shape, contributes a directory the way a login
-    /// shell does (into the exported environment), and runs the probe
-    /// script through a real `/bin/sh` so the nested quoting is exercised.
+    /// End-to-end through a strict stub shell: a Dock launch verifies the
+    /// `-l -i -c <script>` shape and nested quoting, probes under the inherited
+    /// PATH so directories removed from rc files leave memory, and merges the
+    /// shell's directories ahead of the inherited entries.
     #[test]
     fn a_dock_launch_ends_up_seeing_the_users_own_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -590,18 +559,67 @@ mod tests {
              exec /bin/sh -c \"$4\"\n",
         );
         let dock = "/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Ghostty.app/Contents/MacOS";
-        // One launch asks the shell and remembers; the next one runs under it.
         let file = dir.path().join("login-path");
+        // Seed memory with a removed directory: refresh runs under `dock`, not
+        // the repaired memory, so `/gone/bin` must leave memory.
+        remember(&file, &shell, "/gone/bin:/usr/bin:/bin").unwrap();
         probe_and_remember(&shell, Some(dock), &file, loaded_timeout());
+        let recalled = recall(&file, &shell).expect("the probed path is remembered");
+        assert!(
+            !recalled.split(':').any(|e| e == "/gone/bin"),
+            "removed rc directory must leave memory: {recalled:?}"
+        );
         let fixed = repaired(Some(dock), || recall(&file, &shell))
             .expect("a Dock launch must have its PATH repaired");
         assert!(
             fixed.starts_with("/stub/tools/bin:"),
             "the shell's directories must lead, got {fixed:?}"
         );
-        // And nothing we started with is lost on the way.
         for entry in dock.split(':') {
             assert!(fixed.split(':').any(|e| e == entry), "{entry} dropped");
+        }
+    }
+
+    /// End-to-end against real shells: probes `/bin/zsh` (or `/bin/sh`), checks
+    /// the csh-family command shape (`-i -c` without `-l`), and when `/bin/tcsh`
+    /// is installed verifies it answers and sources `~/.login` via leading-dash argv[0].
+    #[test]
+    fn probing_a_real_shell_returns_a_usable_path() {
+        let shell = if std::path::Path::new("/bin/zsh").exists() {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let path = run_probe(probe_cmd(shell), loaded_timeout())
+            .expect("the login shell must report a PATH");
+        assert!(path.contains("/bin"), "got {path:?}");
+
+        let csh_cmd = probe_cmd("/bin/tcsh");
+        let csh_args: Vec<_> = csh_cmd
+            .get_args()
+            .take(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(csh_args, ["-i", "-c"], "csh rejects -l with other flags");
+
+        if std::path::Path::new("/bin/tcsh").exists() {
+            let path = probe("/bin/tcsh", Some("/usr/bin:/bin"), loaded_timeout())
+                .expect("tcsh must report a PATH");
+            assert!(path.contains("/bin"), "got {path:?}");
+
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(
+                home.path().join(".login"),
+                "setenv PATH /from/login:$PATH\n",
+            )
+            .unwrap();
+            let mut cmd = probe_cmd("/bin/tcsh");
+            cmd.env("HOME", home.path());
+            let path = run_probe(cmd, loaded_timeout()).expect("tcsh must answer");
+            assert!(
+                path.split(':').any(|e| e == "/from/login"),
+                "~/.login was not sourced; the csh user's PATH is lost: {path:?}"
+            );
         }
     }
 
@@ -624,47 +642,6 @@ mod tests {
             start.elapsed() < Duration::from_millis(1200),
             "the probe waited {:?} on a grandchild's pipe",
             start.elapsed()
-        );
-    }
-
-    /// tcsh rejects `-l` combined with any other flag (`-l` must be the sole
-    /// argument), and fish expands a quoted `$PATH` space-joined. The probe
-    /// must still get a colon-joined PATH out of both families.
-    #[test]
-    fn a_csh_family_login_shell_still_answers() {
-        if !std::path::Path::new("/bin/tcsh").exists() {
-            eprintln!("skipping: tcsh not installed");
-            return;
-        }
-        let path = probe("/bin/tcsh", Some("/usr/bin:/bin"), loaded_timeout())
-            .expect("tcsh must report a PATH");
-        assert!(path.contains("/bin"), "got {path:?}");
-    }
-
-    /// `~/.login` is the conventional place a csh user builds `path` (it is
-    /// the login-only file), and tcsh refuses `-l` next to any other flag -
-    /// so the probe must mark itself a login shell the way login(1) does,
-    /// with a leading dash in argv[0]. Runs the real tcsh against a stub
-    /// HOME: if `.login` is never sourced, the probe recovered nothing and
-    /// the whole module is dead for the csh family.
-    #[test]
-    fn a_csh_family_probe_reads_the_login_file() {
-        if !std::path::Path::new("/bin/tcsh").exists() {
-            eprintln!("skipping: tcsh not installed");
-            return;
-        }
-        let home = tempfile::tempdir().unwrap();
-        std::fs::write(
-            home.path().join(".login"),
-            "setenv PATH /from/login:$PATH\n",
-        )
-        .unwrap();
-        let mut cmd = probe_cmd("/bin/tcsh");
-        cmd.env("HOME", home.path());
-        let path = run_probe(cmd, loaded_timeout()).expect("tcsh must answer");
-        assert!(
-            path.split(':').any(|e| e == "/from/login"),
-            "~/.login was not sourced; the csh user's PATH is lost: {path:?}"
         );
     }
 
@@ -715,17 +692,6 @@ mod tests {
             start.elapsed() < Duration::from_secs(5),
             "startup waited {:?} on a hung shell",
             start.elapsed()
-        );
-    }
-
-    /// And the timeout must not be so eager that a slow rc file loses.
-    #[test]
-    fn a_shell_that_answers_within_the_timeout_is_read() {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", &format!("printf '{BEGIN}/opt/x:/usr/bin{END}'")]);
-        assert_eq!(
-            run_probe(cmd, loaded_timeout()).as_deref(),
-            Some("/opt/x:/usr/bin")
         );
     }
 }
