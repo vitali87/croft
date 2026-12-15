@@ -1,1 +1,1 @@
-feat(pair): **Navigator: Show Thinking** shows the navigator's reasoning for its last turn (`reasoning_content` or thinking blocks) in its own popup, not in OUTPUT.
+feat(pair): **Navigator: Show Thinking** shows the navigator's reasoning (`reasoning_content` or thinking blocks) in a popup of its own, live as it streams in, instead of in OUTPUT. `Esc` closes it.

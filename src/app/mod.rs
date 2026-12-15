@@ -2680,6 +2680,10 @@ pub struct App {
     /// The open peek popup, rendered beside `hover.popup` against the whole
     /// frame; `peek_target` is where Enter jumps.
     peek_popup: Option<crate::widgets::hover_popup::HoverPopup>,
+    /// **Navigator: Show Thinking**: the reasoning popup. Unlike a hover it
+    /// stays open (Esc or the command again closes it) and follows the
+    /// text as it streams in.
+    thinking_popup: Option<crate::widgets::hover_popup::HoverPopup>,
     peek_target: Option<(PathBuf, u32, u32)>,
     /// Peek References (#616): every reference and the one the popup shows.
     /// Up / Down step through them; any close of the popup clears this.
@@ -4471,6 +4475,7 @@ impl App {
             definition_request_id: None,
             peek_definition_request_id: None,
             peek_popup: None,
+            thinking_popup: None,
             peek_target: None,
             peek_refs: None,
             references_want_peek: false,

@@ -816,6 +816,15 @@ impl App {
             }
             return Ok(());
         }
+        // The reasoning popup stays open until Esc; every other key keeps
+        // its normal meaning.
+        if self.thinking_popup.is_some()
+            && key.code == KeyCode::Esc
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        {
+            self.thinking_popup = None;
+            return Ok(());
+        }
         // Peek Definition popup: Enter converts to the real jump, Esc
         // closes, and any other key closes it and keeps its normal
         // meaning — the popup is a glance, never a mode (#115). Gated on

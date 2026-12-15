@@ -3663,16 +3663,33 @@ fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
     crate::pair::local::configure(&Default::default());
 }
 
-/// **Navigator: Show Thinking** opens the last turn's reasoning in a popup,
-/// and says so in the status line when there is none.
+/// **Navigator: Show Thinking** opens the reasoning in a popup of its own that
+/// stays open, follows the text as it streams in, and closes on Esc or on the
+/// command again; with nothing to show it says so in the status line.
 #[test]
-fn show_thinking_opens_the_last_turns_reasoning_in_a_popup() {
+fn show_thinking_follows_the_reasoning_as_it_streams_in() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.show_navigator_thinking();
-    assert!(app.hover.popup.is_none());
+    assert!(app.thinking_popup.is_none());
     assert!(app.status.contains("no reasoning"), "{}", app.status);
     app.pair.thinking = String::from("weigh the options");
     app.show_navigator_thinking();
-    assert!(app.hover.popup.is_some());
+    assert!(app.thinking_popup.is_some());
+    assert!(
+        app.hover.popup.is_none(),
+        "not a hover: it is not dismissed"
+    );
+    let long = (0..80).map(|n| format!("line {n}\n")).collect::<String>();
+    {
+        let popup = app.thinking_popup.as_mut().unwrap();
+        popup.set_text(&long);
+        assert_eq!(popup.scroll, u16::MAX, "following the tail");
+        popup.last_area = popup.area_for(ratatui::layout::Rect::new(0, 0, 120, 40));
+        popup.scroll = 0; // the reader scrolled to the top
+        popup.set_text(&format!("{long}more\n"));
+        assert_eq!(popup.scroll, 0, "a reader who scrolled up is left there");
+    }
+    app.show_navigator_thinking();
+    assert!(app.thinking_popup.is_none(), "the command again closes it");
 }

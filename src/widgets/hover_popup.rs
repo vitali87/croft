@@ -79,7 +79,22 @@ impl HoverPopup {
     /// one that puts the last line on the bottom row of `last_area`.
     pub fn scroll_by(&mut self, delta: i32) {
         let max = self.max_scroll(self.last_area);
-        self.scroll = (i32::from(self.scroll) + delta).clamp(0, i32::from(max)) as u16;
+        // A popup following its tail holds `u16::MAX`; count from the row
+        // it really shows.
+        let at = i32::from(self.scroll.min(max));
+        self.scroll = (at + delta).clamp(0, i32::from(max)) as u16;
+    }
+
+    /// Replace the text while the popup is open (a streaming reasoning
+    /// view). A popup scrolled to its last row keeps following the end;
+    /// one the reader scrolled up stays where it is.
+    pub fn set_text(&mut self, text: &str) {
+        let following = self.scroll >= self.max_scroll(self.last_area);
+        self.lines = text.lines().map(str::to_string).collect();
+        self.card = OnceCell::new();
+        if following {
+            self.scroll = u16::MAX;
+        }
     }
 
     /// The body, wrapped as it is drawn; `area_for` measures this same
