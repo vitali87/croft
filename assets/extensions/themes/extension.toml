@@ -9,7 +9,7 @@
 # from src/gradient.rs: accent #4fb1a6, selection #264f4a, button #0e7e76).
 id = "themes"
 name = "Color Themes"
-description = "Croft Black, Croft Loch, Croft Presentability, Croft Dark (Blue), Croft Light, High Contrast and editor-inspired color themes."
+description = "Croft Black, Croft Loch, Croft Present, Croft Dark (Blue), Croft Light, High Contrast and editor-inspired color themes."
 builtin = true
 api_version = 1
 
@@ -96,15 +96,15 @@ syn_type = "#e8cc8c"
 syn_tag = "#f08c8c"
 syn_fg = "#d3d9d8"
 
-# --- Croft Presentability: Croft's presentation look — layered obsidian
+# --- Croft Present: Croft's presentation look — layered obsidian
 # surfaces bathed in a subtle dual-corner ambient radial glow (cool teal in
 # the top-left, warm amber in the bottom-right) across every pane background,
 # with the teal-to-amber brand gradient marking the focused pane's top edge.
 # Muted chrome and comment inks are lifted a hair over Croft Loch so every
 # token and label clears 4.5:1 even over the brightest corners of the glow.
 [[themes]]
-id = "presentability"
-label = "Croft Presentability"
+id = "present"
+label = "Croft Present"
 background = "#000000"
 accent = "#4fb1a6"
 selection = "#264f4a"

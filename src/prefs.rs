@@ -393,6 +393,11 @@ pub struct Prefs {
     /// there maps to true here.
     #[serde(default)]
     pub disable_save_before_debug: bool,
+    /// Open Go to File / Quick Open picks in the replaceable preview tab
+    /// (#1010), matching VS Code's `workbench.editor.enablePreviewFromQuickOpen`.
+    /// Off by default so each Ctrl+P pick opens a pinned tab.
+    #[serde(default)]
+    pub quick_open_preview: bool,
     /// Start in Vim mode (#1286). Toggle Vim Mode saves it, so the mode a
     /// user left croft in is the one the next launch starts in. Applies
     /// only while the `vim` extension is enabled.
@@ -1628,24 +1633,6 @@ pub fn config_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn finishing_the_tour_leaves_an_unreadable_config_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let broken = "{ \"theme\": \"dark\", oops }";
-        std::fs::write(&path, broken).unwrap();
-        assert!(save_tour_done_in(dir.path()).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
-        // With no file yet, it is created with the flag set.
-        let fresh = tempfile::tempdir().unwrap();
-        save_tour_done_in(fresh.path()).unwrap();
-        assert!(
-            Prefs::load(&fresh.path().join("config.json"))
-                .unwrap()
-                .tour_done
-        );
-    }
     use super::*;
 
     /// The keys of the `config.json` in `dir`.
@@ -1658,57 +1645,17 @@ mod tests {
         keys
     }
 
-    /// #1617: the first save on a fresh install writes the one setting that
-    /// changed, not every default.
+    /// #1617: the first save writes only changed top-level or nested fields so
+    /// defaults are never pinned over an `extends` base, while an existing file
+    /// keeps keys the user explicitly wrote even when they hold default values.
     #[test]
-    fn the_first_save_writes_only_the_setting_that_changed() {
+    fn first_save_writes_only_changed_fields_and_preserves_extends_and_existing_keys() {
         let dir = tempfile::tempdir().unwrap();
         save_tour_done_in(dir.path()).unwrap();
-        assert_eq!(saved_keys(dir.path()), vec!["tour_done"]);
-        let other = tempfile::tempdir().unwrap();
-        let mut prefs = Prefs::load_for_update(&other.path().join("config.json")).unwrap();
-        prefs.vim_mode = true;
-        prefs.suppress_terminal_warning = true;
-        prefs.save(&other.path().join("config.json")).unwrap();
-        assert_eq!(
-            saved_keys(other.path()),
-            vec!["suppress_terminal_warning", "vim_mode"]
-        );
-        let loaded = Prefs::load(&other.path().join("config.json")).unwrap();
-        assert!(loaded.vim_mode && loaded.suppress_terminal_warning);
-        assert_eq!(
-            loaded,
-            Prefs {
-                vim_mode: true,
-                suppress_terminal_warning: true,
-                ..Prefs::default()
-            },
-            "every other setting reads back as its default"
-        );
-    }
+        assert_eq!(saved_keys(dir.path()), ["tour_done"]);
 
-    /// #1617: the first save of a nested setting writes only that field of
-    /// it, so its siblings keep following the defaults.
-    #[test]
-    fn the_first_save_of_a_nested_setting_writes_only_its_changed_field() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut prefs = Prefs::load_for_update(&path).unwrap();
-        prefs.layout.status_bar = !prefs.layout.status_bar;
-        prefs.save(&path).unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let layout: Vec<&String> = doc["layout"].as_object().unwrap().keys().collect();
-        assert_eq!(layout, vec!["status_bar"], "{doc}");
-        assert_eq!(Prefs::load(&path).unwrap(), prefs);
-    }
-
-    /// #1617: an `extends` base added after the first save is not overridden
-    /// by defaults that save pinned.
-    #[test]
-    fn an_extends_base_still_applies_after_the_first_save() {
-        let dir = tempfile::tempdir().unwrap();
-        save_tour_done_in(dir.path()).unwrap();
+        // An `extends` base added after the first save still applies and
+        // untouched settings retain Default provenance.
         let base = dir.path().join("base.json");
         std::fs::write(&base, r#"{ "vim_mode": true }"#).unwrap();
         let path = dir.path().join("config.json");
@@ -1724,55 +1671,90 @@ mod tests {
             crate::config_layers::LayerKind::Default,
             "a setting nobody set is not a user setting"
         );
-    }
 
-    /// #1617 negative: in a file that already exists, a key the user wrote
-    /// stays even when it holds the default, and the one that changed is
-    /// written.
-    #[test]
-    fn an_existing_file_keeps_its_keys_when_another_setting_saves() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, r#"{"vim_mode": false, "theme": "dark"}"#).unwrap();
-        save_tour_done_in(dir.path()).unwrap();
+        // Multi-field first save writes only the changed keys.
+        let multi = tempfile::tempdir().unwrap();
+        let multi_path = multi.path().join("config.json");
+        let mut prefs = Prefs::load_for_update(&multi_path).unwrap();
+        prefs.vim_mode = true;
+        prefs.suppress_terminal_warning = true;
+        prefs.save(&multi_path).unwrap();
         assert_eq!(
-            saved_keys(dir.path()),
-            vec!["theme", "tour_done", "vim_mode"]
+            saved_keys(multi.path()),
+            ["suppress_terminal_warning", "vim_mode"]
+        );
+        assert_eq!(
+            Prefs::load(&multi_path).unwrap(),
+            Prefs {
+                vim_mode: true,
+                suppress_terminal_warning: true,
+                ..Prefs::default()
+            }
+        );
+
+        // Nested first save writes only the changed field inside `layout`.
+        let nested = tempfile::tempdir().unwrap();
+        let nested_path = nested.path().join("config.json");
+        let mut prefs = Prefs::load_for_update(&nested_path).unwrap();
+        prefs.layout.status_bar = !prefs.layout.status_bar;
+        prefs.save(&nested_path).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&nested_path).unwrap()).unwrap();
+        let layout: Vec<&str> = doc["layout"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(layout, ["status_bar"], "{doc}");
+        assert_eq!(Prefs::load(&nested_path).unwrap(), prefs);
+
+        // Existing file keeps user-written default keys when another setting saves.
+        let existing = tempfile::tempdir().unwrap();
+        let existing_path = existing.path().join("config.json");
+        std::fs::write(&existing_path, r#"{"vim_mode": false, "theme": "dark"}"#).unwrap();
+        save_tour_done_in(existing.path()).unwrap();
+        assert_eq!(
+            saved_keys(existing.path()),
+            ["theme", "tour_done", "vim_mode"]
         );
         let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&existing_path).unwrap()).unwrap();
         assert_eq!(doc["vim_mode"], false);
         assert_eq!(doc["theme"], "dark");
     }
 
+    /// #1129: saving edits JSONC in place so comments, key order, trailing
+    /// commas, and unknown top-level or nested keys survive while removed map
+    /// entries are dropped; missing or non-object files fall back to plain JSON.
     #[test]
-    fn saving_keeps_unknown_keys_nested_in_a_changed_object_and_drops_removed_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
+    fn saving_preserves_comments_unknown_keys_and_falls_back_to_plain_json() {
+        // Unknown nested keys survive while removed map entries are dropped.
+        let nested_dir = tempfile::tempdir().unwrap();
+        let nested_path = nested_dir.path().join("config.json");
         std::fs::write(
-            &path,
+            &nested_path,
             r#"{"explorer_views": {"open_editors": false, "future_view": true},
                 "mcp_tool_fingerprints": {"a": "1", "b": "2"}}"#,
         )
         .unwrap();
-        let mut prefs = Prefs::load(&path).unwrap();
+        let mut prefs = Prefs::load(&nested_path).unwrap();
         prefs.explorer_views.open_editors = true;
         prefs.mcp_tool_fingerprints.remove("a");
-        prefs.save(&path).unwrap();
+        prefs.save(&nested_path).unwrap();
         let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&nested_path).unwrap()).unwrap();
         assert_eq!(doc["explorer_views"]["open_editors"], true);
         assert_eq!(doc["explorer_views"]["future_view"], true);
         assert!(doc["mcp_tool_fingerprints"].get("a").is_none(), "{doc}");
         assert_eq!(doc["mcp_tool_fingerprints"]["b"], "2");
-    }
 
-    #[test]
-    fn saving_one_setting_keeps_keys_prefs_does_not_model_and_accepts_jsonc() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
+        // Unmodeled top-level keys (`extends`, platform blocks, future keys)
+        // and comments survive incremental saves.
+        let jsonc_dir = tempfile::tempdir().unwrap();
+        let jsonc_path = jsonc_dir.path().join("config.json");
         std::fs::write(
-            &path,
+            &jsonc_path,
             r#"{
   // shared base
   "extends": "base.json",
@@ -1783,12 +1765,10 @@ mod tests {
 }"#,
         )
         .unwrap();
-        // A comment and trailing comma no longer reset everything.
-        assert!(Prefs::load(&path).unwrap().osk_split);
-        save_mcp_consent_in(dir.path(), "ext").unwrap();
-        set_disable_secret_redaction(&path, true).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        // The comment survives the saves (#1129).
+        assert!(Prefs::load(&jsonc_path).unwrap().osk_split);
+        save_mcp_consent_in(jsonc_dir.path(), "ext").unwrap();
+        set_disable_secret_redaction(&jsonc_path, true).unwrap();
+        let text = std::fs::read_to_string(&jsonc_path).unwrap();
         assert!(text.contains("// shared base"), "{text}");
         let doc: serde_json::Value =
             serde_json::from_str(&crate::jsonc::strip_jsonc(&text)).unwrap();
@@ -1798,19 +1778,13 @@ mod tests {
         assert_eq!(doc["theme"], "dark");
         assert_eq!(doc["osk_split"], true);
         assert_eq!(doc["disable_secret_redaction"], true);
-        let prefs = Prefs::load(&path).unwrap();
-        assert!(prefs.mcp_consented.contains("ext"));
-        assert!(prefs.disable_secret_redaction);
-    }
+        let reloaded = Prefs::load(&jsonc_path).unwrap();
+        assert!(reloaded.mcp_consented.contains("ext") && reloaded.disable_secret_redaction);
 
-    /// #1129: a setting changed from inside croft (File: Toggle Auto Save
-    /// here) keeps the file's comments, key order and trailing commas; it
-    /// used to come back as plain sorted JSON with every comment gone.
-    #[test]
-    fn a_setting_saved_from_croft_keeps_the_files_comments() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let text = r#"{
+        // Exact byte-for-byte preservation of block/line comments and ordering.
+        let comments_dir = tempfile::tempdir().unwrap();
+        let comments_path = comments_dir.path().join("config.json");
+        let original = r#"{
   // Team defaults live in dotfiles; keep this file small.
   "theme": "dark",
   /* Format on save is OFF on purpose: prettier fights ruff here.
@@ -1821,39 +1795,42 @@ mod tests {
   },
 }
 "#;
-        std::fs::write(&path, text).unwrap();
-        let mut prefs = Prefs::load_for_update(&path).unwrap();
+        std::fs::write(&comments_path, original).unwrap();
+        let mut prefs = Prefs::load_for_update(&comments_path).unwrap();
         prefs.auto_save = true;
-        prefs.save(&path).unwrap();
-        let saved = std::fs::read_to_string(&path).unwrap();
+        prefs.save(&comments_path).unwrap();
+        let saved = std::fs::read_to_string(&comments_path).unwrap();
         assert_eq!(
             saved,
-            text.replace("  },\n}", "  },\n  \"auto_save\": true,\n}"),
+            original.replace("  },\n}", "  },\n  \"auto_save\": true,\n}"),
             "{saved}"
         );
-        assert!(Prefs::load(&path).unwrap().auto_save);
-    }
+        assert!(Prefs::load(&comments_path).unwrap().auto_save);
 
-    /// #1129 negative: with no file yet, or one that does not parse as a
-    /// settings object, the save still writes plain JSON.
-    #[test]
-    fn a_missing_or_unreadable_file_is_still_written_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut prefs = Prefs::load_for_update(&path).unwrap();
+        // Missing file writes plain JSON, and non-object JSONC rejects in-place edit.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_path = fresh_dir.path().join("config.json");
+        let mut prefs = Prefs::load_for_update(&fresh_path).unwrap();
         prefs.auto_save = true;
-        prefs.save(&path).unwrap();
+        prefs.save(&fresh_path).unwrap();
         let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&fresh_path).unwrap()).unwrap();
         assert_eq!(doc["auto_save"], true);
         assert!(crate::jsonc_edit::update("[]", &doc).is_none());
     }
 
+    /// Saving atomically replaces `config.json`, leaves no temp file behind,
+    /// and preserves restrictive file permissions (`0o600`) on Unix.
     #[test]
-    fn saving_prefs_replaces_the_file_and_leaves_no_temp_behind() {
+    fn saving_replaces_atomically_without_temp_files_and_keeps_mode() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         save_mcp_consent_in(dir.path(), "ext").unwrap();
         assert!(
             Prefs::load_for_update(&path)
@@ -1866,40 +1843,78 @@ mod tests {
             .flatten()
             .map(|e| e.file_name())
             .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("config.json")]);
+        assert_eq!(names, [std::ffi::OsString::from("config.json")]);
         assert_eq!(prefs_file_in(dir.path()), path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 
-    #[cfg(unix)]
+    /// #294, #360, #377: read-modify-write helpers (`load_for_update`,
+    /// `prefs_for_update`, `save_tour_done_in`, `set_disable_secret_redaction`)
+    /// start from defaults when absent, refuse corrupt configs without altering
+    /// them on disk, and preserve unrelated settings on valid/JSONC configs.
     #[test]
-    fn saving_prefs_keeps_a_private_config_private() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn updates_refuse_corrupt_configs_and_default_when_absent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        std::fs::write(&path, "{}").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        save_mcp_consent_in(dir.path(), "ext").unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+
+        assert!(Prefs::load_for_update(&path).is_ok(), "absent -> defaults");
+        assert!(prefs_for_update(&path).is_ok(), "absent -> defaults");
+
+        let broken = "{ \"theme\": \"dark\", oops }";
+        std::fs::write(&path, broken).unwrap();
+        assert!(Prefs::load_for_update(&path).is_err());
+        assert!(prefs_for_update(&path).is_err());
+        assert!(save_tour_done_in(dir.path()).is_err());
+        assert!(set_disable_secret_redaction(&path, true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            broken,
+            "corrupt config must stay untouched on disk"
+        );
+
+        // Fresh directory: `save_tour_done_in` creates `config.json`.
+        let fresh = tempfile::tempdir().unwrap();
+        save_tour_done_in(fresh.path()).unwrap();
+        assert!(
+            Prefs::load(&fresh.path().join("config.json"))
+                .unwrap()
+                .tour_done
+        );
+
+        // Valid JSONC reads through `load_for_update`.
+        std::fs::write(&path, "{\n  // comment\n  \"format_on_save\": true,\n}").unwrap();
+        assert!(Prefs::load_for_update(&path).unwrap().format_on_save);
+
+        // Valid config preserves unrelated settings across updates.
+        let p = Prefs {
+            theme: String::from("some-theme"),
+            ..Default::default()
+        };
+        p.save(&path).unwrap();
+        assert_eq!(prefs_for_update(&path).unwrap().theme, "some-theme");
+        set_disable_secret_redaction(&path, true).unwrap();
+        let back = Prefs::load(&path).unwrap();
+        assert!(back.disable_secret_redaction);
+        assert_eq!(back.theme, "some-theme");
     }
 
-    /// #624: a test build reads no saved `config.json`, so the MCP
-    /// consents, the terminal warning and the extension toggles that
-    /// `load_or_default` feeds are the defaults on every machine.
+    /// MCP tools are trusted on first use, refused once their fingerprint
+    /// changes, preserve unrelated prefs, and can be forgotten individually.
     #[test]
-    fn a_test_build_reads_no_saved_prefs() {
-        assert_eq!(saved_prefs_path(), None);
-        assert_eq!(Prefs::load_or_default(), Prefs::default());
-    }
-
-    #[test]
-    fn an_mcp_tool_is_trusted_on_first_use_and_refused_once_it_changes() {
+    fn mcp_tool_trust_on_first_use_and_forgetting_fingerprints() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         save_mcp_consent_in(dir, "ext").unwrap();
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
         assert!(!trust_mcp_tool_in(dir, "ext.cmd", "fp2"));
+        assert!(trust_mcp_tool_in(dir, "other.cmd", "o1"));
+
         let saved = Prefs::load(&dir.join("config.json")).unwrap();
         assert_eq!(
             saved
@@ -1912,122 +1927,36 @@ mod tests {
             saved.mcp_consented.contains("ext"),
             "other settings survive"
         );
-    }
 
-    /// Forgetting a command's fingerprint re-approves its tool: the next
-    /// fingerprint seen is trusted, and other commands keep theirs.
-    #[test]
-    fn a_forgotten_fingerprint_is_trusted_afresh() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp1"));
-        assert!(trust_mcp_tool_in(dir, "other.cmd", "o1"));
         forget_mcp_tool_fingerprints_in(dir, &[String::from("ext.cmd")]).unwrap();
         assert!(trust_mcp_tool_in(dir, "ext.cmd", "fp2"));
         assert!(!trust_mcp_tool_in(dir, "other.cmd", "o2"));
     }
 
+    /// Full `Prefs` round-trip through disk, backwards-compatible defaults for
+    /// older configs (#1585), per-language override filtering (#1440), and
+    /// `ColumnSelectMode` spelling parsing (#1560).
     #[test]
-    fn round_trips_theme_through_disk() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let mut prefs = Prefs::default();
-        prefs.set_theme(Theme::BLACK);
-        prefs.save(&path).expect("save");
-        let loaded = Prefs::load(&path).expect("load");
-        assert_eq!(loaded.theme(), Theme::BLACK);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    fn round_trips_prefs_fields_and_preserves_legacy_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
 
-    #[test]
-    fn round_trips_osk_split_and_old_configs_default_to_merged() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-osk-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
+        let mut prefs = Prefs {
             osk_split: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").osk_split);
-        // A pre-split config (theme only) still parses, defaulting to merged.
-        std::fs::write(&path, r#"{"theme":"black"}"#).expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").osk_split);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_suppress_terminal_warning_and_old_configs_default_off() {
-        let dir =
-            std::env::temp_dir().join(format!("croft-prefs-warn-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
             suppress_terminal_warning: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").suppress_terminal_warning);
-        // A config written before this field existed still parses, defaulting
-        // the nudge to enabled (false = not suppressed).
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        assert!(
-            !Prefs::load(&path)
-                .expect("load old")
-                .suppress_terminal_warning
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_explorer_views_and_old_configs_default_to_vscode_defaults() {
-        let dir =
-            std::env::temp_dir().join(format!("croft-prefs-views-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
+            format_on_save: true,
+            format_on_type: true,
+            disable_inlay_hints: true,
+            auto_save: true,
+            copy_on_select: true,
+            terminal_scrollback: 20_000,
+            multi_cursor_persist: true,
+            column_select_mode: ColumnSelectMode::ShiftAlt,
             explorer_views: ExplorerViewsPrefs {
                 open_editors: true,
                 timeline: false,
                 ..ExplorerViewsPrefs::default()
             },
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        let loaded = Prefs::load(&path).expect("load").explorer_views;
-        assert!(loaded.open_editors);
-        assert!(!loaded.timeline);
-        assert!(loaded.folders);
-        // A config written before the field existed parses to the VS Code
-        // defaults: Open Editors hidden, every other view shown.
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        let old = Prefs::load(&path).expect("load old").explorer_views;
-        assert_eq!(old, ExplorerViewsPrefs::default());
-        assert!(!old.open_editors);
-        assert!(old.folders && old.outline && old.timeline && old.dependencies);
-        // A config written under the pre-generalization `rust_dependencies` key
-        // still drives the renamed `dependencies` field via the serde alias.
-        std::fs::write(&path, r#"{"explorer_views":{"rust_dependencies":false}}"#)
-            .expect("write legacy config");
-        let legacy = Prefs::load(&path).expect("load legacy").explorer_views;
-        assert!(!legacy.dependencies, "old rust_dependencies key aliases in");
-        // Turning the view back on writes the new key and drops the old one:
-        // both in one object is a duplicate field, and the load after that
-        // would fall back to defaults.
-        let mut prefs = Prefs::load(&path).expect("load legacy");
-        prefs.explorer_views.dependencies = true;
-        prefs.explorer_views.timeline = false;
-        prefs.save(&path).expect("save over legacy");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("rust_dependencies"), "{text}");
-        let reloaded = Prefs::load(&path).expect("reload").explorer_views;
-        assert!(reloaded.dependencies && !reloaded.timeline, "{text}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_layout_and_old_configs_default_to_full_chrome() {
-        let dir =
-            std::env::temp_dir().join(format!("croft-prefs-layout-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
             layout: LayoutPrefs {
                 activity_bar: false,
                 status_bar: false,
@@ -2043,287 +1972,122 @@ mod tests {
             },
             ..Prefs::default()
         };
+        prefs.set_theme(Theme::BLACK);
         prefs.save(&path).expect("save");
-        let loaded = Prefs::load(&path).expect("load").layout;
-        assert_eq!(loaded, prefs.layout);
-        // A config written before this block existed parses to full chrome:
-        // activity bar + status bar shown, side bar left, no secondary bar,
-        // panel centered, quick input on top.
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        let old = Prefs::load(&path).expect("load old").layout;
-        assert_eq!(old, LayoutPrefs::default());
-        assert!(old.activity_bar && old.status_bar);
-        assert!(old.minimap, "an older config keeps the minimap on");
-        assert_eq!(old.side_bar_position, SideBarPosition::Left);
-        assert!(!old.secondary_side_bar);
-        assert_eq!(old.panel_alignment, PanelAlignment::Center);
-        assert_eq!(old.quick_input_position, QuickInputPosition::Top);
-        // #1585: no centred layout outside Zen, a centred Zen, 120 columns.
-        assert!(!old.centered_layout && old.zen_center_layout);
-        assert!(
-            !old.hide_terminal_on_start,
-            "an older config opens with the terminal"
-        );
-        assert_eq!(old.centered_layout_width, 120);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+        let loaded = Prefs::load(&path).expect("load");
+        assert_eq!(loaded, prefs);
+        assert_eq!(loaded.theme(), Theme::BLACK);
 
-    /// #1440: a language block reads its known keys and ignores the rest,
-    /// and a config with no blocks writes no `languages` key.
-    #[test]
-    fn language_blocks_read_their_known_keys_only() {
-        let p: Prefs = serde_json::from_str(
+        // Older minimal config parses into every expected default.
+        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
+        let old = Prefs::load(&path).expect("load old");
+        assert!(!old.osk_split);
+        assert!(!old.suppress_terminal_warning);
+        assert!(!old.format_on_save);
+        assert!(!old.format_on_type);
+        assert!(!old.disable_inlay_hints);
+        assert!(!old.auto_save);
+        assert!(!old.copy_on_select);
+        assert_eq!(old.terminal_scrollback, 0);
+        assert!(!old.multi_cursor_persist);
+        assert_eq!(old.column_select_mode, ColumnSelectMode::VsCode);
+
+        assert_eq!(old.explorer_views, ExplorerViewsPrefs::default());
+        assert!(!old.explorer_views.open_editors);
+        assert!(
+            old.explorer_views.folders
+                && old.explorer_views.outline
+                && old.explorer_views.timeline
+                && old.explorer_views.dependencies
+        );
+
+        assert_eq!(old.layout, LayoutPrefs::default());
+        assert!(old.layout.activity_bar && old.layout.status_bar && old.layout.minimap);
+        assert_eq!(old.layout.side_bar_position, SideBarPosition::Left);
+        assert!(!old.layout.secondary_side_bar);
+        assert_eq!(old.layout.panel_alignment, PanelAlignment::Center);
+        assert_eq!(old.layout.quick_input_position, QuickInputPosition::Top);
+        assert!(!old.layout.centered_layout && old.layout.zen_center_layout);
+        assert!(!old.layout.hide_terminal_on_start);
+        assert_eq!(old.layout.centered_layout_width, 120);
+
+        // `ColumnSelectMode` spellings (#1560).
+        for (json, expected) in [
+            ("{}", ColumnSelectMode::VsCode),
+            (
+                r#"{"column_select_mode":"vscode"}"#,
+                ColumnSelectMode::VsCode,
+            ),
+            (
+                r#"{"column_select_mode":"shift_alt"}"#,
+                ColumnSelectMode::ShiftAlt,
+            ),
+        ] {
+            let parsed: Prefs = serde_json::from_str(json).unwrap();
+            assert_eq!(parsed.column_select_mode, expected, "{json}");
+        }
+
+        // Per-language override blocks ignore unknown keys and omit empty map (#1440).
+        let lang_prefs: Prefs = serde_json::from_str(
             r#"{"languages":{"c":{"format_on_save":true,"theme":"light","font_size":3}}}"#,
         )
         .unwrap();
         assert_eq!(
-            p.languages.get("c"),
+            lang_prefs.languages.get("c"),
             Some(&LanguagePrefs {
                 format_on_save: Some(true),
                 ..LanguagePrefs::default()
             })
         );
-        let out = serde_json::to_string(&Prefs::default()).unwrap();
-        assert!(!out.contains("languages"), "{out}");
+        let default_json = serde_json::to_string(&Prefs::default()).unwrap();
+        assert!(!default_json.contains("languages"), "{default_json}");
     }
 
+    /// Legacy `rust_dependencies` aliases into `explorer_views.dependencies`,
+    /// and saving a change drops the old key so both never coexist as a
+    /// duplicate field on reload.
     #[test]
-    fn round_trips_format_on_save_and_old_configs_default_off() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-fos-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
-            format_on_save: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").format_on_save);
-        // A config written before this field existed still parses, defaulting
-        // format-on-save to off (matching VS Code's `editor.formatOnSave`).
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").format_on_save);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_format_on_type_and_old_configs_default_off() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn explorer_views_migrates_legacy_rust_dependencies_alias() {
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let mut prefs = Prefs::default();
-        assert!(!prefs.format_on_type, "off by default, matching VS Code");
-        prefs.format_on_type = true;
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").format_on_type);
-        std::fs::write(&path, "{}").expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").format_on_type);
+        std::fs::write(&path, r#"{"explorer_views":{"rust_dependencies":false}}"#).unwrap();
+        let mut prefs = Prefs::load(&path).expect("load legacy");
+        assert!(!prefs.explorer_views.dependencies);
+        prefs.explorer_views.dependencies = true;
+        prefs.explorer_views.timeline = false;
+        prefs.save(&path).expect("save over legacy");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("rust_dependencies"), "{text}");
+        let reloaded = Prefs::load(&path).expect("reload").explorer_views;
+        assert!(reloaded.dependencies && !reloaded.timeline, "{text}");
     }
 
+    /// #624: a test build reads no saved `config.json`, `config_path()` lives
+    /// under croft's config dir, and an absent file falls back to `Theme::default`.
     #[test]
-    fn round_trips_inlay_hints_and_old_configs_default_on() {
-        let dir =
-            std::env::temp_dir().join(format!("croft-prefs-inlay-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
-            disable_inlay_hints: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").disable_inlay_hints);
-        // A config written before this field existed still parses; hints
-        // default ON (matching VS Code's `editor.inlayHints.enabled`).
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").disable_inlay_hints);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_test_build_reads_no_saved_prefs() {
+        assert_eq!(saved_prefs_path(), None);
+        assert_eq!(Prefs::load_or_default(), Prefs::default());
+
+        let p = config_path();
+        assert!(p.to_string_lossy().contains("croft"));
+        assert_eq!(p.file_name().unwrap(), "config.json");
+
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("missing/config.json");
+        assert_eq!(
+            Prefs::load(&absent).unwrap_or_default().theme(),
+            Theme::default()
+        );
     }
 
-    #[test]
-    fn round_trips_auto_save_and_old_configs_default_off() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-as-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
-            auto_save: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").auto_save);
-        // A config written before this field existed still parses, defaulting
-        // auto-save to off (matching VS Code's `files.autoSave`).
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").auto_save);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn round_trips_copy_on_select_and_terminal_scrollback() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-cos-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
-            copy_on_select: true,
-            terminal_scrollback: 20_000,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        let loaded = Prefs::load(&path).expect("load");
-        assert!(loaded.copy_on_select);
-        assert_eq!(loaded.terminal_scrollback, 20_000);
-        // A config written before these fields existed still parses: copy on
-        // selection off (VS Code's default) and the built-in scrollback.
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        let old = Prefs::load(&path).expect("load old");
-        assert!(!old.copy_on_select);
-        assert_eq!(old.terminal_scrollback, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Multi-cursor persistence is off unless the user asks for it: a fresh
-    /// config, and one written before the field existed, both read false.
-    #[test]
-    fn round_trips_multi_cursor_persist_and_defaults_off() {
-        assert!(!Prefs::default().multi_cursor_persist, "off by default");
-        let dir = std::env::temp_dir().join(format!("croft-prefs-mcp-test-{}", std::process::id()));
-        let path = dir.join("config.json");
-        let prefs = Prefs {
-            multi_cursor_persist: true,
-            ..Prefs::default()
-        };
-        prefs.save(&path).expect("save");
-        assert!(Prefs::load(&path).expect("load").multi_cursor_persist);
-        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write old config");
-        assert!(!Prefs::load(&path).expect("load old").multi_cursor_persist);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
+    /// `terminal_scrollback_lines` maps `0` to the default and clamps non-zero
+    /// values into `100..=200_000`.
     #[test]
     fn terminal_scrollback_lines_defaults_and_clamps() {
         assert_eq!(terminal_scrollback_lines(0, 5000), 5000, "0 = unset");
         assert_eq!(terminal_scrollback_lines(20_000, 5000), 20_000);
         assert_eq!(terminal_scrollback_lines(5, 5000), 100, "floor");
         assert_eq!(terminal_scrollback_lines(9_999_999, 5000), 200_000, "cap");
-    }
-
-    #[test]
-    fn missing_file_yields_default_theme() {
-        let path = std::env::temp_dir().join("croft-prefs-absent-xyz/config.json");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        assert_eq!(
-            Prefs::load(&path).unwrap_or_default().theme(),
-            Theme::default()
-        );
-    }
-
-    #[test]
-    fn config_path_lives_under_config_croft() {
-        // With XDG unset the path falls under ~/.config/croft; with it set it
-        // honors the override. Exercise the default branch via a cleared env.
-        let p = config_path();
-        assert!(p.to_string_lossy().contains("croft"));
-        assert_eq!(p.file_name().unwrap(), "config.json");
-    }
-
-    /// #294 review: a `save_*` helper must not overwrite a MALFORMED config
-    /// with defaults — that silently erases every unrelated setting the user
-    /// had. `Prefs::load` returns `Err` for both "absent" and "corrupt", so
-    /// the distinction has to be made explicitly.
-    #[test]
-    fn an_update_refuses_a_corrupt_config_but_defaults_when_absent() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-update-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-
-        // Absent: a first run must still work.
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            prefs_for_update(&path).is_ok(),
-            "no config yet is not an error"
-        );
-
-        // Present but corrupt: refuse rather than clobber.
-        std::fs::write(&path, "{ this is not json").unwrap();
-        assert!(
-            prefs_for_update(&path).is_err(),
-            "a malformed config must not be replaced by defaults"
-        );
-        // The file is left exactly as the user wrote it.
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{ this is not json"
-        );
-
-        // Present and valid: the real contents come back.
-        let p = Prefs {
-            theme: String::from("some-theme"),
-            ..Default::default()
-        };
-        p.save(&path).unwrap();
-        assert_eq!(prefs_for_update(&path).unwrap().theme, "some-theme");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// #360: toggling redaction on a malformed config refuses and leaves
-    /// the file byte-for-byte; on a valid one it keeps the other settings.
-    #[test]
-    fn the_redaction_toggle_never_clobbers_a_corrupt_config() {
-        let dir = std::env::temp_dir().join(format!("croft-prefs-redact-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.json");
-
-        std::fs::write(&path, "{ this is not json").unwrap();
-        assert!(
-            set_disable_secret_redaction(&path, true).is_err(),
-            "a malformed config is refused, not overwritten with defaults"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{ this is not json"
-        );
-
-        let p = Prefs {
-            theme: String::from("some-theme"),
-            ..Default::default()
-        };
-        p.save(&path).unwrap();
-        set_disable_secret_redaction(&path, true).unwrap();
-        let back = Prefs::load(&path).unwrap();
-        assert!(back.disable_secret_redaction);
-        assert_eq!(
-            back.theme, "some-theme",
-            "unrelated settings survive the toggle"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saving_one_setting_never_replaces_an_unreadable_config() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("config.json");
-        std::fs::write(&path, "{ \"theme\": ").unwrap();
-        assert!(Prefs::load_for_update(&path).is_err());
-        assert!(
-            Prefs::load_for_update(&tmp.path().join("absent.json")).is_ok(),
-            "a missing file starts from defaults"
-        );
-        std::fs::write(&path, "{\n  // a comment\n  \"format_on_save\": true,\n}").unwrap();
-        assert!(
-            Prefs::load_for_update(&path).unwrap().format_on_save,
-            "JSONC reads"
-        );
-    }
-}
-
-#[cfg(test)]
-mod column_select_mode_tests {
-    use super::*;
-
-    #[test]
-    fn column_select_mode_reads_both_spellings_and_defaults_to_vscode() {
-        let parse = |s: &str| serde_json::from_str::<Prefs>(s).unwrap().column_select_mode;
-        assert_eq!(parse("{}"), ColumnSelectMode::VsCode);
-        assert_eq!(
-            parse(r#"{"column_select_mode":"vscode"}"#),
-            ColumnSelectMode::VsCode
-        );
-        assert_eq!(
-            parse(r#"{"column_select_mode":"shift_alt"}"#),
-            ColumnSelectMode::ShiftAlt
-        );
     }
 }

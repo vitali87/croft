@@ -1765,6 +1765,10 @@ pub struct App {
     /// the debuggee runs the text its breakpoints were set against. Off
     /// only by `disable_save_before_debug` (`debug.saveBeforeStart: none`).
     save_before_debug: bool,
+    /// Open Go to File / Quick Open picks in the preview slot (#1010). Off by
+    /// default so Quick Open pins each picked file, matching VS Code's
+    /// `workbench.editor.enablePreviewFromQuickOpen`.
+    quick_open_preview: bool,
     /// Auto-closing pairs (#121), persisted; synced onto the active editor
     /// beside the blame flag.
     auto_close_pairs: bool,
@@ -1964,6 +1968,12 @@ pub struct App {
     /// key, persistent wrapper, update-check flags), resolved once at startup.
     session: HostSession,
     context_menu: Option<ContextMenu>,
+    /// Editor identity `(active_group_dfs, active_tab_index, active_path)`
+    /// captured when an editor-scoped `context_menu` (text/gutter right-click,
+    /// location picker, call hierarchy, breadcrumb, or CodeLens menu) opened
+    /// (#1025). If the active editor moves, the menu is automatically
+    /// dismissed rather than lingering over or acting on a different buffer.
+    context_menu_editor_owner: Option<(usize, usize, Option<PathBuf>)>,
     /// The type-to-filter state of an open breadcrumb picker: the typed text
     /// and the picker's full, unfiltered rows. Reset whenever a picker opens
     /// (`show_crumb_picker`) and read only while `context_menu.crumb` is set.
@@ -3378,7 +3388,7 @@ pub struct MinimapLayout {
     /// Theme editor bg; a change here (theme switch) forces a rebake.
     bg: (u8, u8, u8),
     /// Theme ambient glow + frame size when active; switching between flat
-    /// black (Croft Loch) and glowing black (Croft Presentability) or resizing
+    /// black (Croft Loch) and glowing black (Croft Present) or resizing
     /// the window forces a rebake so the raster matches the editor's glow.
     glow: Option<(crate::theme::AmbientGlow, u16, u16)>,
     /// Active selection `(start_row, end_row)`; a change recomposites the band.
@@ -3918,6 +3928,7 @@ impl App {
             ),
             inline_values_enabled: !built.disable_inline_values,
             save_before_debug: !built.disable_save_before_debug,
+            quick_open_preview: built.quick_open_preview,
             auto_close_pairs: !built.disable_auto_close_pairs,
             paste_reindent: !built.disable_paste_reindent,
             save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
@@ -3992,6 +4003,7 @@ impl App {
             drop_to_local: false,
             session,
             context_menu: None,
+            context_menu_editor_owner: None,
             crumb_filter: (String::new(), Vec::new()),
             prompt: None,
             fs_watch,
@@ -4754,7 +4766,64 @@ impl App {
         &mut self.terminals[self.active_terminal]
     }
 
+    /// Identity of the currently active editor tab `(group_dfs, tab_index, path)`
+    /// for detecting when an editor-scoped context menu has gone stale (#1025).
+    fn current_editor_identity(&self) -> (usize, usize, Option<PathBuf>) {
+        (
+            self.editor_layout.active_dfs_index(),
+            self.editor.active_index(),
+            self.editor.path.clone(),
+        )
+    }
+
+    /// Dismiss any open context menu or editor location picker (#1025).
+    pub(super) fn dismiss_context_menu(&mut self) {
+        self.context_menu_editor_owner = None;
+        if self.context_menu.take().is_some() {
+            self.overlays.activity.mark_dirty();
+        }
+    }
+
+    /// Tie the currently open context menu to the active editor buffer so
+    /// switching files, tabs, or split groups automatically dismisses it
+    /// (#1025).
+    pub(super) fn bind_context_menu_to_active_editor(&mut self) {
+        self.context_menu_editor_owner = Some(self.current_editor_identity());
+    }
+
+    /// Drop any open context menu that has been superseded by another overlay
+    /// or whose owning editor buffer is no longer active (#1025).
+    pub(super) fn dismiss_stale_context_menu(&mut self) {
+        if self.context_menu.is_none() {
+            self.context_menu_editor_owner = None;
+            return;
+        }
+        let superseded_by_overlay = self.file_finder.is_some()
+            || self.command_palette.is_some()
+            || self.workspace_symbols.is_some()
+            || self.go_to_symbol.is_some()
+            || self.process_picker.is_some()
+            || self.zoxide_jump.is_some()
+            || self.command_history_popup.is_some()
+            || self.branch_picker.is_some()
+            || self.input_prompt.is_some()
+            || self.list_picker.is_some()
+            || self.prompt.is_some();
+        let editor_moved = self
+            .context_menu_editor_owner
+            .as_ref()
+            .is_some_and(|owner| *owner != self.current_editor_identity());
+        if superseded_by_overlay || editor_moved {
+            self.dismiss_context_menu();
+        }
+    }
+
     fn focus_pane(&mut self, p: Pane) {
+        // Moving focus to another pane dismisses any open context menu or
+        // location list so it never keeps swallowing keys elsewhere (#1025).
+        if p != self.focus {
+            self.dismiss_context_menu();
+        }
         // Leaving the terminal closes its find bar so a stale match highlight
         // never lingers on the grid once input goes elsewhere. Quick-select
         // labels are torn down for the same reason.
