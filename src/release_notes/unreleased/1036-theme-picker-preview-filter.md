@@ -1,0 +1,1 @@
+feat: Preferences: Color Theme now opens a searchable picker grouped into Dark, Light, and High Contrast that previews each highlighted theme live as you navigate or filter, reverts on Esc / clicking outside / losing window focus, and persists only on Enter or click.

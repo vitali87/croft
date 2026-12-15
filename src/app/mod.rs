@@ -953,9 +953,6 @@ enum MenuAction {
     /// Settings gear → "Color Theme": replace the gear menu with the theme
     /// picker (the list of themes with a check on the active one).
     OpenThemePicker,
-    /// Theme picker entry: switch the IDE color theme to `theme`, persist it,
-    /// re-emit the session background, and re-bake the icon images.
-    SetTheme(crate::theme::Theme),
     /// Explorer "Views and More Actions" (⋯) entry: flip the visibility of one
     /// stacked sub-view (Open Editors / Folders / Outline / Timeline / Rust
     /// Dependencies) and persist the choice.
@@ -1886,6 +1883,9 @@ pub struct App {
     /// session fill); `Color::Reset` surfaces follow the session bg for free.
     /// Toggled from the activity-bar gear menu; persisted via `crate::prefs`.
     theme: crate::theme::Theme,
+    /// The theme active when the Color Theme picker opened (#1036), so live
+    /// preview can revert to it on Esc, click outside, or losing window focus.
+    theme_preview_origin: Option<crate::theme::Theme>,
     focus: Pane,
     show_tree: bool,
     show_terminal: bool,
@@ -3967,6 +3967,7 @@ impl App {
             } else {
                 built.theme()
             },
+            theme_preview_origin: None,
             focus: Pane::Tree,
             show_tree: true,
             show_terminal: !layout_prefs.hide_terminal_on_start,
