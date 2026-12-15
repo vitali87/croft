@@ -3,66 +3,37 @@
 
 use super::*;
 
-#[test]
-fn cmd_k_h_chords_fire_call_hierarchy_requests() {
-    // Cmd+K H asks for incoming calls, Cmd+K Shift+H for outgoing; both
-    // must arm the request id so the drain can match the reply.
-    let tmp = tempfile::tempdir().unwrap();
-    let f = tmp.path().join("a.py");
-    std::fs::write(&f, "def target():\n    pass\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&f).unwrap();
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('h'), KeyModifiers::NONE)));
-    let first = app
-        .call_hierarchy_request_id
-        .expect("incoming request armed");
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('H'), KeyModifiers::SHIFT)));
-    let second = app
-        .call_hierarchy_request_id
-        .expect("outgoing request armed");
-    assert!(second > first, "each chord fires a fresh request");
-}
+// ---- Mouse gesture bindings & dispatch -------------------------------------
 
+/// Bound mouse gestures dispatch by clicked region (`file_tree` vs `editor`),
+/// dismiss hover and tab tooltips on fire, and match wheel gestures strictly by
+/// modifier set.
 #[test]
-fn a_bound_gesture_runs_its_command() {
-    // The headline claim of #259, driven end to end: a gesture in
-    // keybindings.json reaches `run_command`. Everything else in this file
-    // tested the parser or the tracker in isolation.
-    use crossterm::event::{MouseButton, MouseEventKind};
+fn bound_mouse_gesture_dispatches_by_region_wheel_and_dismisses_popups() {
     let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "ctrl+click", "command": "quick_open", "when": "editor"}]"#,
+        r#"[{"key": "ctrl+click", "command": "quick_open", "when": "file_tree"},
+            {"key": "ctrl+click", "command": "toggle_side_bar", "when": "editor"},
+            {"key": "wheel_up", "command": "quick_open", "when": "editor"}]"#,
     );
     assert!(app.file_finder.is_none(), "nothing open yet");
 
-    let col = app.editor.last_inner.x + 4;
-    let row = app.editor.last_inner.y + 1;
-    let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ev.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ev);
-
-    assert!(
-        app.file_finder.is_some(),
-        "the bound command must run, taking the gesture over from its built-in"
-    );
-}
-
-#[test]
-fn a_gesture_runs_the_binding_for_the_region_it_was_clicked_in() {
-    // The same spelling bound in two regions must resolve by where the click
-    // landed, which is what `mouse_context_for` exists for.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "ctrl+click", "command": "quick_open", "when": "file_tree"},
-            {"key": "ctrl+click", "command": "toggle_side_bar", "when": "editor"}]"#,
-    );
-
+    // Clicking in the file tree runs the `file_tree` row, leaves the editor row
+    // untouched, and dismisses stale hover and tab tooltips.
+    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
+        String::from("stale hover"),
+        (1, 1),
+    ));
+    app.tab_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new(
+        String::from("stale tab tooltip"),
+        (1, 1),
+    ));
+    let tree_was = app.show_tree;
     let mut in_tree = mouse(
         MouseEventKind::Down(MouseButton::Left),
         app.tree.last_area.x + 2,
         app.tree.last_area.y + 1,
     );
     in_tree.modifiers = KeyModifiers::CONTROL;
-    let tree_was = app.show_tree;
     app.handle_mouse(in_tree);
     assert!(
         app.file_finder.is_some(),
@@ -72,137 +43,217 @@ fn a_gesture_runs_the_binding_for_the_region_it_was_clicked_in() {
         app.show_tree, tree_was,
         "and must not run the editor row bound to the same spelling"
     );
-}
-
-#[test]
-fn a_click_binding_does_not_disable_the_double_click_binding_beside_it() {
-    // The dispatch returns early, skipping the built-in branch that would
-    // have recorded the click. Without recording it itself, a firing `click`
-    // binding leaves `is_double` false forever and the `double_click` binding
-    // beside it never fires again.
-    //
-    // Driven through `handle_mouse`: the previous version of this test called
-    // `tree_click.record` itself and asserted `is_double`, which is a
-    // tautology about `ClickTracker` that passes with the fix reverted.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "click", "command": "save_file", "when": "file_tree"},
-            {"key": "double_click", "command": "quick_open", "when": "file_tree"}]"#,
-    );
-    let col = app.tree.last_area.x + 2;
-    let row = app.tree.last_area.y + 1;
-
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    assert!(
-        app.file_finder.is_none(),
-        "the first click is a single and must run the `click` row"
-    );
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-    assert!(
-        app.file_finder.is_some(),
-        "the second must still read as a double — the click binding has to \
-         keep the tracker the built-in would have kept"
-    );
-}
-
-#[test]
-fn a_bound_gesture_dismisses_the_hover_and_tab_tooltip() {
-    // The dispatch returns early, above the teardown every other left-press
-    // path runs. Without doing it itself, a fired binding leaves a hover or
-    // tab tooltip painted over state the command just changed — describing
-    // what was there before it ran.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "ctrl+click", "command": "quick_open", "when": "editor"}]"#,
-    );
-    app.hover.popup = Some(crate::widgets::hover_popup::HoverPopup::new(
-        String::from("stale hover"),
-        (1, 1),
-    ));
-    app.tab_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new(
-        String::from("stale tab tooltip"),
-        (1, 1),
-    ));
-
-    let mut ev = mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        app.editor.last_inner.x + 4,
-        app.editor.last_inner.y + 1,
-    );
-    ev.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ev);
-
-    assert!(app.file_finder.is_some(), "the binding fired");
     assert!(
         app.hover.popup.is_none(),
         "a fired binding must dismiss the hover it painted over"
     );
     assert!(app.tab_tooltip.is_none(), "and the tab tooltip with it");
+
+    // Wheel bindings require an exact modifier match: ctrl+wheel_up does not
+    // match a bare `wheel_up` row, while bare wheel_up fires.
+    app.file_finder = None;
+    let (ecol, erow) = (app.editor.last_inner.x + 4, app.editor.last_inner.y + 1);
+    let mut mod_wheel = mouse(MouseEventKind::ScrollUp, ecol, erow);
+    mod_wheel.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(mod_wheel);
+    assert!(
+        app.file_finder.is_none(),
+        "ctrl+wheel_up must not match a bare `wheel_up` row"
+    );
+    app.handle_mouse(mouse(MouseEventKind::ScrollUp, ecol, erow));
+    assert!(
+        app.file_finder.is_some(),
+        "a bare wheel_up binding must fire through the dispatch"
+    );
+
+    // Clicking in the editor runs the `editor` row rather than `file_tree`.
+    app.file_finder = None;
+    let mut in_editor = mouse(MouseEventKind::Down(MouseButton::Left), ecol, erow);
+    in_editor.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(in_editor);
+    assert_ne!(
+        app.show_tree, tree_was,
+        "ctrl+click in the editor runs the editor row"
+    );
+    assert!(
+        app.file_finder.is_none(),
+        "and must not run the file_tree row"
+    );
+}
+
+/// Click and double-click bindings keep click trackers isolated: a plain
+/// `click` binding still feeds the plain `double_click` beside it, a bound
+/// `ctrl+click` never arms plain word-select double-click, and the first click
+/// of a bound `ctrl+double_click` is swallowed instead of firing built-in Go to
+/// Definition.
+#[test]
+fn mouse_click_and_double_click_bindings_preserve_tracker_isolation() {
+    // 1. A firing `click` binding in `file_tree` still records into the plain
+    // tracker so `double_click` beside it fires on the second click.
+    let (mut app, _tmp) = tree_app_with_keymap(
+        r#"[{"key": "click", "command": "save_file", "when": "file_tree"},
+            {"key": "double_click", "command": "quick_open", "when": "file_tree"}]"#,
+    );
+    let (tcol, trow) = (app.tree.last_area.x + 2, app.tree.last_area.y + 1);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), tcol, trow));
+    assert!(
+        app.file_finder.is_none(),
+        "the first click is a single and must run the `click` row"
+    );
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), tcol, trow));
+    assert!(
+        app.file_finder.is_some(),
+        "the second must still read as a double"
+    );
+
+    // 2. A bound `ctrl+click` in the editor must not arm the plain double-click
+    // tracker, so a following ordinary click does not select a word.
+    app.file_finder = None;
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+click", "command": "save_file", "when": "editor"}]"#,
+    );
+    let (ecol, erow) = (app.editor.last_inner.x + 12, app.editor.last_inner.y);
+    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), ecol, erow);
+    ctrl.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(ctrl);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), ecol, erow));
+    let selected_a_word = app.editor.selection.is_some_and(|s| s.anchor != s.head);
+    assert!(
+        !selected_a_word,
+        "a plain click after a bound ctrl+click must not select a word, got {:?}",
+        app.editor.selection
+    );
+
+    // 3. The first click of a bound `ctrl+double_click` must be swallowed
+    // instead of falling through to built-in Ctrl+click Go to Definition.
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+double_click", "command": "save_file", "when": "editor"}]"#,
+    );
+    app.modified_click.clear();
+    app.editor_click.clear();
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor.selection = None;
+    let mut prefix = mouse(MouseEventKind::Down(MouseButton::Left), ecol, erow);
+    prefix.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(prefix);
+    assert_eq!(
+        (app.editor.cursor_row, app.editor.cursor_col),
+        (0, 0),
+        "the first click of a bound ctrl+double_click must not reach built-in Go to Definition"
+    );
 }
 
 #[test]
-fn a_binding_on_the_terminal_border_fires_because_the_child_cannot_receive_it() {
-    // `child_owns_pointer` declines a user binding when the child has asked
-    // for mouse tracking. But `terminal_at_pos` hit-tests `last_area`, which
-    // INCLUDES the border, while delivery goes through `cell_at`, which
-    // hit-tests `last_inner` and excludes it. So a click on the border was
-    // suppressed for the child's benefit and then never reached the child:
-    // lost by both parties.
-    //
-    // The built-in wheel path already has this rule and says so
-    // ("the wheel sat on the pane BORDER, outside the inner grid ... falls
-    // through like any non-tracking pane instead of swallowing the notch"),
-    // but it requires `report_mouse` to actually return true. This predicate
-    // checked only `mouse_reporting()`.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "ctrl+click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
+fn a_modified_click_binding_does_not_arm_the_plain_double_click_in_the_terminal() {
+    // With only `ctrl+double_click` bound, the pair's first click hits the
+    // swallow branch (`is_double_click_prefix`); it must not arm the terminal's
+    // plain double-click tracker, so the next ordinary click anchors one cell
+    // rather than selecting the whole word.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
     );
     let backend = ratatui::backend::TestBackend::new(120, 40);
     let mut term = ratatui::Terminal::new(backend).unwrap();
     term.draw(|f| app.render(f)).unwrap();
-    app.focus_pane(Pane::Terminal);
 
     let area = app.terminals[0].last_area;
     assert!(
         area.width > 4 && area.height > 2,
         "terminal must be laid out"
     );
-    let (col, row) = (area.x + 2, area.y);
+    // Prefix with an earlier line so #397 row displacement is always exercised.
+    app.terminals[0].feed_bytes_for_test(b"a prompt got here first\r\nhello_world_token\r\n");
+    term.draw(|f| app.render(f)).unwrap();
+    let (col, row) = cell_carrying(&app.terminals[0], "hello_world_token")
+        .expect("the pane must show THIS test's token, or there is no word to mis-select");
 
-    // The two facts that make this a BORDER click rather than a grid click.
-    // Without both, the test would be about something else entirely.
+    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
+    ctrl.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(ctrl);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+
+    let selected = app.terminal().selection_text();
     assert!(
-        app.terminals[0].cell_at(col, row).is_none(),
-        "precondition: this cell must be OUTSIDE the inner grid, or the child \
-         could receive it and suppression would be correct"
+        !selected.contains("hello_world_token"),
+        "a plain click after a bound ctrl+click must not select a WORD in the \
+         terminal — expected one anchored cell, got {selected:?}"
     );
-    assert_eq!(
-        app.terminal_at_pos(col, row),
-        Some(0),
-        "precondition: but INSIDE last_area, or `child_owns_pointer` never \
-         considers this terminal and the test proves nothing"
+    assert!(
+        selected.chars().count() <= 1,
+        "a plain click anchors at most one cell; got {selected:?}"
     );
+}
 
-    // Child asks for tracking: the real predicate `mouse_reporting` consults.
-    app.terminals[0].feed_bytes_for_test(b"\x1b[?1000h");
+/// Over a mouse-tracking terminal child (`?1000h` + `?1006h`), a bound
+/// `ctrl+click` on an inner grid cell defers to the child and forwards the SGR
+/// report, whereas clicking the pane border (`cell_at.is_none()`) still fires
+/// the binding because the child can never receive border clicks.
+#[test]
+fn bound_click_defers_to_tracking_terminal_grid_but_fires_on_border() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
+    );
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.terminals[0].last_area;
+    assert!(
+        area.width > 4 && area.height > 2,
+        "terminal must be laid out"
+    );
+    app.terminals[0].feed_bytes_for_test(b"\x1b[?1000h\x1b[?1006h");
     assert!(
         app.terminals[0].mouse_reporting(),
-        "precondition: the child must be tracking, or there is nothing to \
-         decline the binding for"
+        "precondition: child must be tracking"
     );
 
+    // 1. Inner grid cell: binding declines and the press reaches the child.
+    let (gcol, grow) = (area.x + 2, area.y + 1);
+    let (lr, lc) = app.terminals[0]
+        .cell_at(gcol, grow)
+        .expect("click must land on a real grid cell");
     let before = app.editor.wrap_enabled();
-    let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ev.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ev);
+    let mut grid_click = mouse(MouseEventKind::Down(MouseButton::Left), gcol, grow);
+    grid_click.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(grid_click);
+    assert_eq!(
+        app.editor.wrap_enabled(),
+        before,
+        "a bound ctrl+click over a tracking child must NOT run"
+    );
+    let expected = format!("\x1b[<16;{};{}M", lc + 1, lr + 1);
+    assert_eq!(
+        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()),
+        expected,
+        "the press reaches the child as an SGR report carrying the Ctrl bit"
+    );
 
+    // 2. Border cell: inside `last_area` but outside `last_inner`, so the
+    // binding fires instead of being lost by both parties.
+    app.focus_pane(Pane::Terminal);
+    let (bcol, brow) = (area.x + 2, area.y);
+    assert!(
+        app.terminals[0].cell_at(bcol, brow).is_none(),
+        "precondition: border cell must be outside inner grid"
+    );
+    assert_eq!(
+        app.terminal_at_pos(bcol, brow),
+        Some(0),
+        "precondition: border cell must be inside terminal last_area"
+    );
+    let mut border_click = mouse(MouseEventKind::Down(MouseButton::Left), bcol, brow);
+    border_click.modifiers = KeyModifiers::CONTROL;
+    app.handle_mouse(border_click);
     assert_ne!(
         app.editor.wrap_enabled(),
         before,
-        "a binding on the BORDER must fire: the child cannot own a cell it \
-         will never be told about, so declining here loses the gesture for \
-         both parties. The wheel path already falls through on this exact case"
+        "a binding on the terminal border must fire"
     );
 }
 
@@ -235,85 +286,11 @@ fn every_mouse_binding_the_docs_show_actually_loads() {
     );
 }
 
+/// Clicking an inactive split terminal pane with a bound gesture resolves the
+/// command against the clicked pane (not the previously active one), activates
+/// that pane, and moves keyboard focus from the editor to `Pane::Terminal`.
 #[test]
-fn a_bound_gesture_moves_keyboard_focus_to_the_pane_it_clicked() {
-    // Round 7: the dispatch made the clicked terminal pane ACTIVE (so commands
-    // read the right grid) but never called `focus_pane`, which is a different
-    // thing — it decides where the next KEYSTROKE goes. So a bound gesture
-    // clicked into the terminal ran against the terminal while the user's
-    // typing kept going to the editor they had left.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+click", "command": "mouse_open_link_at_click", "when": "terminal"}]"#,
-    );
-    app.focus_pane(Pane::Editor);
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let area = app.terminals[0].last_area;
-    assert!(area.width > 4 && area.height > 2, "the terminal is visible");
-    let mut ev = mouse(
-        MouseEventKind::Down(MouseButton::Left),
-        area.x + 2,
-        area.y + 1,
-    );
-    ev.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ev);
-
-    // `matches!` rather than `assert_eq!`: `Pane` has no `Debug`, and deriving
-    // one on a production type just to format a test failure is the wrong
-    // trade.
-    assert!(
-        matches!(app.focus, Pane::Terminal),
-        "clicking a pane with a bound gesture must focus it, or the next \
-         keystroke goes to the pane the user just clicked away from"
-    );
-}
-
-#[test]
-fn a_bound_wheel_gesture_fires_and_a_modified_wheel_does_not_match_the_bare_row() {
-    // The wheel is the one gesture family whose dispatch no other test drives
-    // end to end — the rest of the coverage stops at the parser. It is also
-    // the family where a regression is invisible: a wheel that silently falls
-    // through to the built-in scroll looks like ordinary scrolling.
-    //
-    // Modifiers are part of a gesture's identity, so a bare `wheel_up` row
-    // must not answer a ctrl+wheel_up. That is the same rule the shift test
-    // above pins for clicks, checked here for the wheel.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let (mut app, _tmp) =
-        tree_app_with_keymap(r#"[{"key": "wheel_up", "command": "quick_open", "when": "editor"}]"#);
-    let _ = MouseButton::Left;
-
-    let (col, row) = (app.editor.last_inner.x + 4, app.editor.last_inner.y + 1);
-    let mut modified = mouse(MouseEventKind::ScrollUp, col, row);
-    modified.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(modified);
-    assert!(
-        app.file_finder.is_none(),
-        "ctrl+wheel_up must not match a bare `wheel_up` row"
-    );
-
-    app.handle_mouse(mouse(MouseEventKind::ScrollUp, col, row));
-    assert!(
-        app.file_finder.is_some(),
-        "a bare wheel_up binding must fire through the dispatch"
-    );
-}
-
-#[test]
-fn a_bound_gesture_resolves_the_link_in_the_pane_it_clicked_not_the_active_one() {
-    // Splits make several terminals visible at once, and every terminal
-    // command reads the grid through `self.terminal()`, i.e. the ACTIVE
-    // pane. The built-in ctrl+click makes the clicked pane active before
-    // resolving the link; the binding dispatch returns above that point, so
-    // without its own activation a bound `mouse_open_link_at_click` inspects
-    // whichever pane happened to be focused and reports "No link there" over
-    // a URL the user can plainly see.
-    use crossterm::event::{MouseButton, MouseEventKind};
+fn bound_gesture_focuses_and_activates_the_clicked_terminal_pane() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.focus_pane(Pane::Terminal);
@@ -326,314 +303,42 @@ fn a_bound_gesture_resolves_the_link_in_the_pane_it_clicked_not_the_active_one()
     term.draw(|f| app.render(f)).unwrap();
     assert_eq!(app.terminals.len(), 2, "two panes are visible");
 
-    // The URL is printed into pane 0 only, while pane 1 holds focus.
-    // An OSC 8 hyperlink with a NON-WEB scheme, not a printed http(s) URL.
-    // `terminal_url_click` checks `hyperlink_at_screen` before text sniffing,
-    // so this resolves; and `open_detected_url` then refuses a non-web scheme
-    // inertly. A printed https URL would reach `open_url`, which is
-    // `Command::new("open")` with no test guard — the suite would launch a
-    // real browser on every run (#307's spawning class).
+    // Non-web OSC 8 links in pane 0 only (with a decoy link ahead of the target
+    // to pin exact-URI search), while pane 1 is active and the editor has focus.
     app.terminals[0].feed_bytes_for_test(b"a prompt got here first\r\n");
-    // A DECOY link on an earlier row. It pins the exact-URI predicate the
-    // same way it is pinned in the split-feed siblings: under `.is_some()`
-    // the row-major search hits the decoy, the click resolves it, and the
-    // `zero@` status assertion below fails by name. The decoy goes into pane
-    // 0 alongside the payload, so it cannot weaken the "WHICH pane resolved"
-    // claim: pane 1 still carries no link at all.
     app.terminals[0]
         .feed_bytes_for_test(b"\x1b]8;;mailto:decoy@example.com\x1b\\decoy\x1b]8;;\x1b\\\r\n");
     app.terminals[0]
         .feed_bytes_for_test(b"\x1b]8;;mailto:zero@example.com\x1b\\zero-link\x1b]8;;\x1b\\\r\n");
     app.active_terminal = 1;
+    app.focus_pane(Pane::Editor);
     term.draw(|f| app.render(f)).unwrap();
 
-    // Click directly on the URL, in pane 0, the pane that is NOT active.
-    //
-    // The cell is SEARCHED FOR rather than computed as "first row after the
-    // border". Pane 0 runs a real shell, so its prompt races the fed bytes:
-    // when the prompt lands first the printed line is pushed down a row and
-    // the assumed cell holds nothing, which is a flake under full-suite load
-    // and passes every time in isolation (#397). The `a prompt got here
-    // first` line above makes that order permanent instead of occasional, so
-    // this test now exercises the case that used to break it.
-    //
-    // Searching costs nothing here: the claim is "clicking the link in pane 0
-    // resolves against pane 0", and any cell carrying that link is a fair
-    // place to click. The precondition survives, because a pane with no such
-    // cell fails below rather than clicking somewhere arbitrary.
-    let (col, row) = cell_with_link(&app.terminals[0], "mailto:zero@example.com").expect(
-        "pane 0 must carry the OSC 8 link somewhere in its area, or a refusal proves nothing",
-    );
+    let (col, row) = cell_with_link(&app.terminals[0], "mailto:zero@example.com")
+        .expect("pane 0 must carry the OSC 8 link");
     let mut ev = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
     ev.modifiers = KeyModifiers::CONTROL;
     app.handle_mouse(ev);
 
-    // Positive form, not `assert_ne!("No link there")`: excluding one string
-    // cannot tell "resolved pane 0's link" from "resolved nothing and said so
-    // differently". The `zero@` address also pins WHICH pane resolved — pane 1
-    // holds focus and carries no link.
     assert_eq!(
         app.status, "Refused to open non-web link: mailto:zero@example.com",
-        "the bound command must resolve against the CLICKED pane; it read the active one"
+        "the bound command must resolve against the clicked pane, not the active one"
     );
     assert_eq!(
         app.active_terminal, 0,
-        "clicking a pane through a binding makes it active, as the built-in does"
+        "clicking a pane through a binding makes it active"
+    );
+    assert!(
+        matches!(app.focus, Pane::Terminal),
+        "clicking a pane with a bound gesture must focus it"
     );
 }
 
+/// Unreachable mouse gestures (`cmd+click`, `triple_click`) are refused with
+/// clear warnings instead of creating dead bindings, and
+/// `keybindings_reload_status` surfaces warning counts only when non-empty.
 #[test]
-fn a_modified_click_binding_does_not_arm_the_plain_double_click() {
-    // `GestureKind::Click` covers `ctrl+click` too, and the built-ins read
-    // their trackers without consulting modifiers. Recording a modified click
-    // armed the editor's plain double-click, so the user's next ordinary
-    // click selected a word they never gestured for.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("t.rs");
-    std::fs::write(&file, "let name = value;\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+click", "command": "save_file", "when": "editor"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
-
-    let col = app.editor.last_inner.x + 12;
-    let row = app.editor.last_inner.y;
-    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ctrl.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ctrl);
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-
-    // A plain click always anchors a collapsed selection (anchor == head);
-    // that is true with no binding loaded too. The defect is a non-empty one,
-    // i.e. a WORD the user never gestured for.
-    let selected_a_word = app.editor.selection.is_some_and(|s| s.anchor != s.head);
-    assert!(
-        !selected_a_word,
-        "a plain click after a bound ctrl+click must not select a word, got {:?}",
-        app.editor.selection
-    );
-}
-
-#[test]
-fn the_first_click_of_a_bound_modified_pair_does_not_fire_the_builtin() {
-    // The dispatch guard is `Some((ctx, gesture, Some(cmd)))`. When a gesture
-    // classifies but matches no command — exactly the first click of a
-    // `ctrl+double_click` pair, which by construction can only be a
-    // `ctrl+click` — the pattern fails, nothing returns early, and control
-    // reaches the built-in Ctrl+click arm. So binding ONLY the double gave a
-    // spurious Go to Definition on every first click: the gesture was
-    // recognised as half of a bound pair and then leaked into the built-in it
-    // was supposed to be part of.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("t.rs");
-    std::fs::write(&file, "let name = value;\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+double_click", "command": "save_file", "when": "editor"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(100, 30);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|frame| app.render(frame)).unwrap();
-
-    let (col, row) = (app.editor.last_inner.x + 12, app.editor.last_inner.y);
-    let (before_row, before_col) = (app.editor.cursor_row, app.editor.cursor_col);
-    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ctrl.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ctrl);
-
-    // `trigger_definition_at` moves the caret to the clicked position before
-    // asking the server, so an unmoved caret is the observable proof the
-    // built-in did not run. Asserting on the LSP request itself would need a
-    // live server; the caret is the same signal without one.
-    assert_eq!(
-        (app.editor.cursor_row, app.editor.cursor_col),
-        (before_row, before_col),
-        "the first click of a bound ctrl+double_click must not reach the \
-         built-in Ctrl+click Go to Definition, but the caret moved as though \
-         it had"
-    );
-}
-
-#[test]
-fn a_modified_click_binding_does_not_arm_the_plain_double_click_in_the_terminal() {
-    // `terminal_click.record` has no modifier guard, so a ctrl+click that
-    // REACHES it arms the plain double-click tracker and the user's next
-    // ordinary click selects a word they never gestured for.
-    //
-    // What this test ACTUALLY covers is the swallow branch, not the built-in.
-    // With only `ctrl+double_click` bound, the pair's first click matches no
-    // command, `is_double_click_prefix` is therefore true, and the SWALLOW
-    // branch returns before the built-in path runs — so `terminal_click.record`
-    // is never reached here. Deleting the swallow branch does fail this test,
-    // which is what it guards: the prefix click must not arm the tracker.
-    //
-    // The unguarded `record` itself is covered separately by
-    // `an_unmatched_modified_click_does_not_arm_the_tracker`, which uses a
-    // gesture that classifies, matches nothing, and is NOT a double-click
-    // prefix — the only shape that actually reaches the built-in.
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+double_click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let area = app.terminals[0].last_area;
-    assert!(
-        area.width > 4 && area.height > 2,
-        "the terminal must be laid out, or the clicks land nowhere and this \
-         test passes for reasons unrelated to tracker arming"
-    );
-
-    // There must be a WORD under the pointer. `select_word_at` is what a
-    // spuriously-armed tracker triggers, and it selects nothing on a blank
-    // cell — so clicking an empty terminal makes this test pass vacuously
-    // whether the tracker armed or not. Print text first, and assert it
-    // arrived, so the click has a real word to wrongly select.
-    // A line of output IN FRONT of the token, so the ordering that used to
-    // break these tests is the one this test always runs (#397).
-    app.terminals[0].feed_bytes_for_test(b"a prompt got here first\r\nhello_world_token\r\n");
-    term.draw(|f| app.render(f)).unwrap();
-    // SEARCHED, not assumed. This test already carried a positive control, so
-    // a displaced token failed it outright rather than passing vacuously - the
-    // flaking half of the same defect its sibling had the vacuous half of.
-    let (col, row) = cell_carrying(&app.terminals[0], "hello_world_token")
-        .expect("the pane must show THIS test's token, or there is no word to mis-select");
-    // No re-derivation of `cell_carrying`'s own predicate here. It ran that
-    // exact span test on this pane and this cell to produce `(col, row)`, so
-    // repeating it can only fail if the live shell scrolled the grid between
-    // the search and the re-read - a different fault from the one such an
-    // assertion would name.
-    //
-    // The span property is not pinned HERE. This test's payload prints at
-    // column 0, where a row predicate and a span predicate select the same
-    // cell, and both assertions below are negatives. Its red state lives in
-    // `an_unmatched_modified_click_does_not_arm_the_tracker`, whose payload
-    // row opens with a shell prefix and whose positive control fails by name
-    // under a row predicate.
-
-    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ctrl.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ctrl);
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
-
-    // A plain click ALWAYS anchors a collapsed one-cell selection
-    // (`start_selection_at`), so the correct outcome here is the single
-    // character under the pointer — not an empty string. The defect is the
-    // tracker firing `select_word_at`, which yields the whole WORD.
-    //
-    // Asserting emptiness would fail on correct behaviour, so the assertion
-    // is against the word: anything longer than the one anchored cell means a
-    // double-click fired off a click the user never paired.
-    let selected = app.terminal().selection_text();
-    assert!(
-        !selected.contains("hello_world_token"),
-        "a plain click after a bound ctrl+click must not select a WORD in the \
-         terminal — the ctrl+click armed the plain double-click tracker. \
-         Expected the one anchored cell, got {selected:?}"
-    );
-    assert!(
-        selected.chars().count() <= 1,
-        "a plain click anchors exactly one cell; a longer selection means the \
-         tracker fired a double-click, got {selected:?}"
-    );
-}
-
-#[test]
-fn a_bound_click_defers_to_a_mouse_tracking_child() {
-    // `child_owns_pointer` covers a bound CLICK the same way it covers the
-    // wheel, because since #474 the left button is a gesture croft actually
-    // forwards: the Down(Left) arm sends the press to a tracking child. So a
-    // `ctrl+click` binding must decline over a tracking child -- the child
-    // asked for the pointer -- and the press must reach it with the Ctrl bit
-    // set, exactly as it would under a bare terminal emulator. SHIFT remains
-    // the bypass (`holding_shift_takes_the_pointer_back_from_a_tracking_child`).
-    use crossterm::event::{MouseButton, MouseEventKind};
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{"key": "ctrl+click", "command": "toggle_word_wrap", "when": "terminal"}]"#,
-    );
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let area = app.terminals[0].last_area;
-    assert!(
-        area.width > 4 && area.height > 2,
-        "terminal must be laid out"
-    );
-    let (col, row) = (area.x + 2, area.y + 1);
-
-    app.terminals[0].feed_bytes_for_test(b"\x1b[?1000h\x1b[?1006h");
-    assert!(
-        app.terminals[0].mouse_reporting(),
-        "the child must be tracking, or this test says nothing about the guard"
-    );
-    let Some((lr, lc)) = app.terminals[0].cell_at(col, row) else {
-        panic!(
-            "the click must land on a real grid cell, or the guard declines for the \
-             border reason instead of the tracking one and the test is vacuous"
-        );
-    };
-
-    let before = app.editor.wrap_enabled();
-    let mut ctrl = mouse(MouseEventKind::Down(MouseButton::Left), col, row);
-    ctrl.modifiers = KeyModifiers::CONTROL;
-    app.handle_mouse(ctrl);
-
-    assert_eq!(
-        app.editor.wrap_enabled(),
-        before,
-        "a bound ctrl+click over a tracking child must NOT run: the child asked \
-         for the pointer and croft forwards the press to it"
-    );
-    let expected = format!("\x1b[<16;{};{}M", lc + 1, lr + 1);
-    assert_eq!(
-        String::from_utf8_lossy(&app.terminals[0].written_bytes_for_test()),
-        expected,
-        "the press reaches the child as an SGR report carrying the Ctrl bit"
-    );
-}
-
-#[test]
-fn a_reloaded_keymap_with_a_refused_row_reports_its_warning_count() {
-    // Asserts the summary the reload sets, against a keymap built in memory.
-    // Writing the real `~/.config/croft/keybindings.json` — which is what the
-    // previous version of this test did — leaks into every concurrently
-    // running test that builds an `App`, because `App::new` loads that path
-    // unconditionally.
-    let (_refused, warns) = crate::keymap::Keymap::resolve(
-        r#"[{"key": "cmd+click", "command": "save_file", "when": "editor"}]"#,
-    );
-    assert_eq!(warns.len(), 1, "the Cmd row is refused with a reason");
-
-    let status = super::keybindings_reload_status(&warns);
-    assert!(
-        status.contains("1 warning") && status.contains("OUTPUT"),
-        "the count must reach the status bar and point at the channel, got {status:?}"
-    );
-    assert!(
-        !super::keybindings_reload_status(&[]).contains("warning"),
-        "a clean reload says nothing about warnings"
-    );
-}
-
-#[test]
-fn a_cmd_or_triple_gesture_is_refused_rather_than_bound_to_a_dead_entry() {
-    // Both parse but can never match, so binding them would make
-    // `has_mouse_bindings()` true for entries nothing can look up — and
-    // would let cmd+click dodge the reserved bare-click check.
+fn refused_mouse_gestures_warn_without_binding_and_report_reload_status() {
     let (km, warnings) = crate::keymap::Keymap::resolve(
         r#"[{"key": "cmd+click", "command": "save_file"},
             {"key": "triple_click", "command": "save_file"}]"#,
@@ -647,96 +352,158 @@ fn a_cmd_or_triple_gesture_is_refused_rather_than_bound_to_a_dead_entry() {
         warnings.iter().any(|w| w.contains("second click")),
         "triple_click says the real reason, not 'not a gesture': {warnings:?}"
     );
+
+    let (_refused, one_warn) = crate::keymap::Keymap::resolve(
+        r#"[{"key": "cmd+click", "command": "save_file", "when": "editor"}]"#,
+    );
+    assert_eq!(one_warn.len(), 1, "the Cmd row is refused with a reason");
+    let status = super::keybindings_reload_status(&one_warn);
+    assert!(
+        status.contains("1 warning") && status.contains("OUTPUT"),
+        "the count must reach the status bar and point at the channel, got {status:?}"
+    );
+    assert!(
+        !super::keybindings_reload_status(&[]).contains("warning"),
+        "a clean reload says nothing about warnings"
+    );
 }
 
+/// Both `MouseGoToDefinitionAtClick` (keeping #254 link precedence over LSP
+/// definition) and `MouseOpenLinkAtClick` follow server-resolved editor
+/// document links when invoked on an editor cell.
 #[test]
-fn delete_key_is_recognized_as_delete_node() {
-    assert!(is_delete_node_key(key(KeyCode::Delete, KeyModifiers::NONE)));
+fn bound_editor_click_commands_follow_document_links() {
+    use crate::lsp::manager::DocumentLinkItem;
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let a_rs = tmp.path().join("a.rs");
+    let b_rs = tmp.path().join("b.rs");
+    std::fs::write(&a_rs, "// link here\n").unwrap();
+    std::fs::write(&b_rs, "fn target() {}\n").unwrap();
+    let target = lsp_types::Url::from_file_path(&b_rs).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let backend = ratatui::backend::TestBackend::new(120, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+
+    for cmd in [
+        Command::MouseGoToDefinitionAtClick,
+        Command::MouseOpenLinkAtClick,
+    ] {
+        app.editor.open_pinned(&a_rs).unwrap();
+        app.focus_pane(Pane::Editor);
+        term.draw(|f| app.render(f)).unwrap();
+
+        app.editor.apply_document_links(
+            a_rs.clone(),
+            vec![DocumentLinkItem {
+                line: 0,
+                character: 3,
+                end_line: 0,
+                end_character: 12,
+                target: target.to_string(),
+            }],
+        );
+        let area = app.editor.last_inner;
+        assert!(area.width > 6 && area.height > 1, "editor must be laid out");
+        let text_x = area.x + app.editor.last_gutter_width + 1;
+        let (col, row) = (text_x + 5, area.y);
+        let (bl, bc) = app
+            .editor
+            .buffer_pos_at(col, row)
+            .expect("click must resolve to a buffer position");
+        assert_eq!(
+            app.editor.document_link_at(bl, bc),
+            Some(target.as_str()),
+            "clicked cell must sit inside the document link range"
+        );
+
+        app.last_mouse_pos = Some((col, row));
+        app.run_command(cmd);
+        assert_eq!(
+            app.editor.path.as_deref().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("b.rs")),
+            "{cmd:?} must follow the editor document link (status: {:?})",
+            app.status
+        );
+    }
 }
 
-#[test]
-fn reveal_in_finder_key_is_opt_cmd_r_and_disjoint_from_rename() {
-    // Cmd+Opt+R (and Ctrl+Opt+R) reveal in Finder.
-    assert!(is_reveal_in_finder_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(is_reveal_in_finder_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT
-    )));
-    // Plain Cmd+R must NOT trigger reveal - that chord is Rename.
-    assert!(!is_reveal_in_finder_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::SUPER
-    )));
-    // And Cmd+Opt+R must NOT trigger Rename, so the two R chords never collide.
-    assert!(!is_tree_rename_key(key(
-        KeyCode::Char('r'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-}
+// ---- Menu accelerator shortcuts --------------------------------------------
 
+/// Menu actions across Explorer, editor tabs, editor symbols, and terminal
+/// menus advertise their expected accelerators, while one-way
+/// `ToggleCollapseTerminal` advertises none beside its alternating label.
 #[test]
-fn shortcut_for_returns_expected_shortcuts_for_each_explorer_action() {
+fn menu_actions_advertise_expected_shortcuts() {
     let p = std::path::PathBuf::from("/x");
-    assert_eq!(
-        shortcut_for(&MenuAction::Create(CreateKind::File)),
-        Some("⌘F")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::Create(CreateKind::Folder)),
-        Some("⌘⇧N")
-    );
-    assert_eq!(shortcut_for(&MenuAction::Cut(vec![p.clone()])), Some("⌘X"));
-    assert_eq!(shortcut_for(&MenuAction::Copy(vec![p.clone()])), Some("⌘C"));
-    assert_eq!(shortcut_for(&MenuAction::Paste(p.clone())), Some("⌘V"));
-    assert_eq!(shortcut_for(&MenuAction::Rename(p.clone())), Some("⌘R"));
-    assert_eq!(shortcut_for(&MenuAction::MakeRoot(p.clone())), Some("⌘/"));
-    assert_eq!(
-        shortcut_for(&MenuAction::Delete {
-            paths: vec![p.clone()]
-        }),
-        Some("⌫")
-    );
-    // Every menu row carries an accelerator (croft tenet: no blank column).
-    // Color Theme, Close to the Right, and the compare actions are Cmd+K chords.
-    assert_eq!(shortcut_for(&MenuAction::OpenThemePicker), Some("⌘K ⌘T"));
-    assert_eq!(shortcut_for(&MenuAction::CloseTabsToRight(0)), Some("⌘K →"));
-    assert_eq!(
-        shortcut_for(&MenuAction::SelectForCompare(p.clone())),
-        Some("⌘K S")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::CompareWithSelected {
-            anchor: p.clone(),
-            other: p.clone()
-        }),
-        Some("⌘K C")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::EditBreakpointConditionAt { line: 0 }),
-        Some("⇧F9")
-    );
-    // Editor tab-menu actions: Close Saved and Reveal in Explorer View are
-    // Cmd+K chords; Copy Path is a standalone Cmd+Opt chord.
-    assert_eq!(shortcut_for(&MenuAction::CloseSavedTabs), Some("⌘K U"));
-    assert_eq!(
-        shortcut_for(&MenuAction::CopyTabPath(p.clone())),
-        Some("⌥⌘C")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::RevealInExplorer(p.clone())),
-        Some("⌘K E")
-    );
+    for (action, expected) in [
+        (MenuAction::Create(CreateKind::File), Some("⌘F")),
+        (MenuAction::Create(CreateKind::Folder), Some("⌘⇧N")),
+        (MenuAction::Cut(vec![p.clone()]), Some("⌘X")),
+        (MenuAction::Copy(vec![p.clone()]), Some("⌘C")),
+        (MenuAction::Paste(p.clone()), Some("⌘V")),
+        (MenuAction::Rename(p.clone()), Some("⌘R")),
+        (MenuAction::MakeRoot(p.clone()), Some("⌘/")),
+        (
+            MenuAction::Delete {
+                paths: vec![p.clone()],
+            },
+            Some("⌫"),
+        ),
+        (MenuAction::OpenThemePicker, Some("⌘K ⌘T")),
+        (MenuAction::CloseTabsToRight(0), Some("⌘K →")),
+        (MenuAction::SelectForCompare(p.clone()), Some("⌘K S")),
+        (
+            MenuAction::CompareWithSelected {
+                anchor: p.clone(),
+                other: p.clone(),
+            },
+            Some("⌘K C"),
+        ),
+        (
+            MenuAction::EditBreakpointConditionAt { line: 0 },
+            Some("⇧F9"),
+        ),
+        (MenuAction::CloseSavedTabs, Some("⌘K U")),
+        (MenuAction::CopyTabPath(p.clone()), Some("⌥⌘C")),
+        (MenuAction::RevealInExplorer(p), Some("⌘K E")),
+        (MenuAction::GoToDefinitionAt { row: 0, col: 0 }, Some("F12")),
+        (
+            MenuAction::GoToReferencesAt { row: 0, col: 0 },
+            Some("⇧F12"),
+        ),
+        (
+            MenuAction::GoToDeclarationAt { row: 0, col: 0 },
+            Some("⌃⇧F12"),
+        ),
+        (
+            MenuAction::GoToTypeDefinitionAt { row: 0, col: 0 },
+            Some("⌃F12"),
+        ),
+        (
+            MenuAction::GoToImplementationAt { row: 0, col: 0 },
+            Some("⌘F12"),
+        ),
+        (MenuAction::RenameSymbolAt { row: 0, col: 0 }, Some("F2")),
+        (
+            MenuAction::ChangeAllOccurrencesAt { row: 0, col: 0 },
+            Some("⌘F2"),
+        ),
+        (MenuAction::ToggleCollapseTerminal(0), None),
+        (MenuAction::ToggleMaximizeTerminal(0), Some("⌘K M")),
+    ] {
+        assert_eq!(shortcut_for(&action), expected, "{action:?}");
+    }
 }
 
-/// #885: off macOS no menu row with a shortcut names a Mac key: the rows of
-/// the Customize Layout popup and the tab and Explorer menus, and every row
-/// with a shortcut in the menus built where they open. On a Mac every row
-/// keeps its glyphs.
+/// #885: off macOS no menu row with a shortcut names a Mac key, macOS keeps
+/// its glyphs, and Linux spells each chord as the form Linux actually accepts
+/// (`Ctrl` for `Cmd`, `Super` where `Ctrl` is taken, and `Ctrl+Shift` in the
+/// terminal).
 #[test]
-fn off_macos_no_menu_shortcut_names_a_mac_key() {
+fn off_macos_menu_shortcuts_use_linux_chords_without_mac_glyphs() {
     let tmp = tempfile::tempdir().unwrap();
     let f = tmp.path().join("a.rs");
     std::fs::write(&f, "fn main() {}\n").unwrap();
@@ -755,13 +522,7 @@ fn off_macos_no_menu_shortcut_names_a_mac_key() {
         assert_eq!(platform_shortcut_for(action, true).as_deref(), Some(glyphs));
     }
     assert!(hinted >= 30, "only {hinted} rows carry a shortcut");
-}
 
-/// #885: off macOS a menu row names the chord Linux takes: `Ctrl` for
-/// `Cmd`, `Super` where `Ctrl` does something else, and in the terminal the
-/// `Ctrl+Shift` chords that leave `Ctrl+C` / `Ctrl+W` to the shell.
-#[test]
-fn off_macos_menu_shortcuts_name_the_chord_linux_takes() {
     let p = std::path::PathBuf::from("/x");
     for (action, linux) in [
         (MenuAction::ToggleSideBar, "Ctrl+B"),
@@ -794,29 +555,646 @@ fn off_macos_menu_shortcuts_name_the_chord_linux_takes() {
     }
 }
 
+// ---- Key predicate tables & dispatch ---------------------------------------
+
+/// F12-family LSP navigation predicates (`Definition`, `Peek`, `References`,
+/// `Declaration`, `Type Definition`, `Implementations`) partition their
+/// modifier combinations cleanly, and Rename Symbol matches bare F2 only.
 #[test]
-fn cmd_k_arms_leader_then_unmatched_second_key_clears_it() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
-    // A key that completes no Cmd+K chord clears the leader and, as in VS
-    // Code, does nothing else but say so.
-    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
-        .unwrap();
+fn f12_and_f2_lsp_symbol_key_predicates_are_mutually_disjoint() {
+    type Pred = fn(KeyEvent) -> bool;
+    let family: [(&str, Pred, KeyModifiers); 6] = [
+        ("definition", is_go_to_definition_key, KeyModifiers::NONE),
+        ("peek", is_peek_definition_key, KeyModifiers::ALT),
+        ("references", is_go_to_references_key, KeyModifiers::SHIFT),
+        (
+            "declaration",
+            is_go_to_declaration_key,
+            KeyModifiers::SHIFT | KeyModifiers::CONTROL,
+        ),
+        (
+            "type_definition",
+            is_go_to_type_definition_key,
+            KeyModifiers::CONTROL,
+        ),
+        (
+            "implementation",
+            is_go_to_implementation_key,
+            KeyModifiers::SUPER,
+        ),
+    ];
+
+    for (owner, _, mods) in family {
+        let ev = key(KeyCode::F(12), mods);
+        for (name, pred, _) in family {
+            assert_eq!(
+                pred(ev),
+                name == owner,
+                "F12+{mods:?}: expected only {owner}, mismatch on {name}"
+            );
+        }
+    }
+
+    // Extra modifier/wrong-key rejections in the F12 and F2 families.
     assert!(
-        app.cmd_k_leader.is_none(),
-        "an unmatched second key clears the leader"
+        !is_go_to_references_key(key(
+            KeyCode::F(12),
+            KeyModifiers::SHIFT | KeyModifiers::SUPER
+        )),
+        "Cmd+Shift+F12 is not References"
     );
-    assert_eq!(
-        app.status,
-        format!(
-            "The key combination ({}, !) is not a command.",
-            super_k_label()
-        )
+    assert!(
+        !is_peek_definition_key(key(KeyCode::F(12), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+        "peek requires ALT alone in the F12 family"
     );
+    for (name, pred, mods) in family {
+        for wrong in [KeyCode::F(11), KeyCode::F(2)] {
+            assert!(!pred(key(wrong, mods)), "{name} must reject {wrong:?}");
+        }
+    }
+
+    assert!(is_rename_symbol_key(key(KeyCode::F(2), KeyModifiers::NONE)));
+    for (code, mods) in [
+        (KeyCode::F(2), KeyModifiers::SUPER),
+        (KeyCode::F(2), KeyModifiers::CONTROL),
+        (KeyCode::F(3), KeyModifiers::NONE),
+    ] {
+        assert!(
+            !is_rename_symbol_key(key(code, mods)),
+            "rename symbol must reject {mods:?}+{code:?}"
+        );
+    }
 }
+
+/// Explorer, navigation, and command-modifier key predicates (`Delete`,
+/// `Reveal in Finder` vs `Rename`, `Copy Path` vs `Copy Relative Path`,
+/// `Zoxide Jump` #1294, `Split Editor`, `Focus Group`, and `cmd_active`).
+#[test]
+fn explorer_and_navigation_key_predicates() {
+    type Pred = fn(KeyEvent) -> bool;
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SUPER: KeyModifiers = KeyModifiers::SUPER;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    let ch = |c, m| key(KeyCode::Char(c), m);
+
+    let cases: &[(&str, Pred, KeyEvent, bool)] = &[
+        (
+            "delete node",
+            is_delete_node_key,
+            key(KeyCode::Delete, NONE),
+            true,
+        ),
+        (
+            "reveal Cmd+Opt+R",
+            is_reveal_in_finder_key,
+            ch('r', SUPER | ALT),
+            true,
+        ),
+        (
+            "reveal Ctrl+Opt+R",
+            is_reveal_in_finder_key,
+            ch('r', CTRL | ALT),
+            true,
+        ),
+        (
+            "plain Cmd+R is not reveal",
+            is_reveal_in_finder_key,
+            ch('r', SUPER),
+            false,
+        ),
+        (
+            "Cmd+Opt+R is not rename",
+            is_tree_rename_key,
+            ch('r', SUPER | ALT),
+            false,
+        ),
+        (
+            "copy path Cmd+Opt+C",
+            is_copy_path_key,
+            ch('c', SUPER | ALT),
+            true,
+        ),
+        (
+            "copy path Ctrl+Opt+C",
+            is_copy_path_key,
+            ch('c', CTRL | ALT),
+            true,
+        ),
+        (
+            "plain Cmd+C is not copy path",
+            is_copy_path_key,
+            ch('c', SUPER),
+            false,
+        ),
+        (
+            "Cmd+Opt+Shift+C is not copy path",
+            is_copy_path_key,
+            ch('c', SUPER | ALT | SHIFT),
+            false,
+        ),
+        (
+            "Cmd+Opt+Shift+C is copy relative path",
+            is_copy_relative_path_key,
+            ch('c', SUPER | ALT | SHIFT),
+            true,
+        ),
+        (
+            "Cmd+Opt+C is not copy relative path",
+            is_copy_relative_path_key,
+            ch('c', SUPER | ALT),
+            false,
+        ),
+        (
+            "zoxide Cmd+z",
+            is_tree_zoxide_jump_key,
+            ch('z', SUPER),
+            true,
+        ),
+        (
+            "zoxide Cmd+Z case-insensitive",
+            is_tree_zoxide_jump_key,
+            ch('Z', SUPER),
+            true,
+        ),
+        (
+            "zoxide Ctrl+z",
+            is_tree_zoxide_jump_key,
+            ch('z', CTRL),
+            true,
+        ),
+        (
+            "zoxide rejects Cmd+Shift+z redo",
+            is_tree_zoxide_jump_key,
+            ch('z', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "zoxide rejects Ctrl+Shift+z redo",
+            is_tree_zoxide_jump_key,
+            ch('z', CTRL | SHIFT),
+            false,
+        ),
+        (
+            "zoxide rejects Alt+z",
+            is_tree_zoxide_jump_key,
+            ch('z', ALT),
+            false,
+        ),
+        (
+            "zoxide rejects Ctrl+Alt+z",
+            is_tree_zoxide_jump_key,
+            ch('z', CTRL | ALT),
+            false,
+        ),
+        (
+            "zoxide rejects bare z",
+            is_tree_zoxide_jump_key,
+            ch('z', NONE),
+            false,
+        ),
+        (
+            "zoxide rejects Cmd+j",
+            is_tree_zoxide_jump_key,
+            ch('j', SUPER),
+            false,
+        ),
+        (
+            "editor split Cmd+\\",
+            is_editor_split_key,
+            ch('\\', SUPER),
+            true,
+        ),
+        (
+            "editor split rejects bare \\",
+            is_editor_split_key,
+            ch('\\', NONE),
+            false,
+        ),
+        (
+            "editor split rejects Cmd+Shift+\\",
+            is_editor_split_key,
+            ch('\\', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "focus group left Cmd+Opt+Left",
+            is_focus_group_left_key,
+            key(KeyCode::Left, SUPER | ALT),
+            true,
+        ),
+        (
+            "focus group right Cmd+Opt+Right",
+            is_focus_group_right_key,
+            key(KeyCode::Right, SUPER | ALT),
+            true,
+        ),
+        (
+            "plain Opt+Left is word motion",
+            is_focus_group_left_key,
+            key(KeyCode::Left, ALT),
+            false,
+        ),
+        (
+            "plain Opt+Right is word motion",
+            is_focus_group_right_key,
+            key(KeyCode::Right, ALT),
+            false,
+        ),
+        (
+            "delete line excludes Opt",
+            is_delete_line_key,
+            ch('k', SUPER | ALT | SHIFT),
+            false,
+        ),
+        (
+            "quick fix excludes Opt",
+            is_quick_fix_key,
+            ch('.', SUPER | ALT),
+            false,
+        ),
+    ];
+    for &(label, pred, ev, expected) in cases {
+        assert_eq!(pred(ev), expected, "{label}");
+    }
+
+    for mods in [NONE, ALT, SHIFT] {
+        assert!(!cmd_active(mods, true), "cmd_active must reject {mods:?}");
+    }
+}
+
+/// Editor command, Emmet, and bookmark key predicates match their exact
+/// modifier chords and remain disjoint from adjacent shortcuts.
+#[test]
+fn editor_command_and_bookmark_key_predicates() {
+    type Pred = fn(KeyEvent) -> bool;
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SUPER: KeyModifiers = KeyModifiers::SUPER;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    let ch = |c, m| key(KeyCode::Char(c), m);
+
+    let cases: &[(&str, Pred, KeyEvent, bool)] = &[
+        // Format Document
+        (
+            "format Cmd+Opt+Shift+F",
+            is_format_document_key,
+            ch('F', SUPER | ALT | SHIFT),
+            true,
+        ),
+        (
+            "format Ctrl+Opt+Shift+f",
+            is_format_document_key,
+            ch('f', CTRL | ALT | SHIFT),
+            true,
+        ),
+        (
+            "format rejects Cmd+Shift+F",
+            is_format_document_key,
+            ch('F', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "format rejects wrong letter",
+            is_format_document_key,
+            ch('g', SUPER | ALT | SHIFT),
+            false,
+        ),
+        // Command Palette & Go to Symbol
+        (
+            "palette Cmd+Shift+P",
+            is_command_palette_key,
+            ch('p', SUPER | SHIFT),
+            true,
+        ),
+        (
+            "palette Ctrl+Shift+P",
+            is_command_palette_key,
+            ch('p', CTRL | SHIFT),
+            true,
+        ),
+        (
+            "palette rejects Cmd+P",
+            is_command_palette_key,
+            ch('p', SUPER),
+            false,
+        ),
+        (
+            "palette rejects Cmd+Shift+Alt+P",
+            is_command_palette_key,
+            ch('p', SUPER | SHIFT | ALT),
+            false,
+        ),
+        (
+            "symbol Cmd+Shift+O",
+            is_go_to_symbol_key,
+            ch('o', SUPER | SHIFT),
+            true,
+        ),
+        (
+            "symbol Ctrl+Shift+O",
+            is_go_to_symbol_key,
+            ch('o', CTRL | SHIFT),
+            true,
+        ),
+        (
+            "symbol rejects Cmd+O",
+            is_go_to_symbol_key,
+            ch('o', SUPER),
+            false,
+        ),
+        // Line / Block Comment
+        (
+            "line comment Cmd+/",
+            is_toggle_line_comment_key,
+            ch('/', SUPER),
+            true,
+        ),
+        (
+            "line comment Ctrl+/",
+            is_toggle_line_comment_key,
+            ch('/', CTRL),
+            true,
+        ),
+        (
+            "line comment rejects bare /",
+            is_toggle_line_comment_key,
+            ch('/', NONE),
+            false,
+        ),
+        (
+            "line comment rejects Cmd+Shift+/",
+            is_toggle_line_comment_key,
+            ch('/', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "block comment Shift+Alt+a",
+            is_toggle_block_comment_key,
+            ch('a', SHIFT | ALT),
+            true,
+        ),
+        (
+            "block comment Shift+Alt+A",
+            is_toggle_block_comment_key,
+            ch('A', SHIFT | ALT),
+            true,
+        ),
+        (
+            "block comment rejects Alt+a",
+            is_toggle_block_comment_key,
+            ch('a', ALT),
+            false,
+        ),
+        (
+            "block comment rejects Cmd+Shift+Alt+a",
+            is_toggle_block_comment_key,
+            ch('a', SHIFT | ALT | SUPER),
+            false,
+        ),
+        // Alt-letter editor commands
+        ("wrap Alt+z", is_toggle_wrap_key, ch('z', ALT), true),
+        (
+            "wrap rejects Alt+Shift+z",
+            is_toggle_wrap_key,
+            ch('z', ALT | SHIFT),
+            false,
+        ),
+        (
+            "wrap rejects bare z",
+            is_toggle_wrap_key,
+            ch('z', NONE),
+            false,
+        ),
+        (
+            "run selected Alt+x",
+            is_run_selected_text_key,
+            ch('x', ALT),
+            true,
+        ),
+        (
+            "run selected rejects Alt+Shift+x",
+            is_run_selected_text_key,
+            ch('x', ALT | SHIFT),
+            false,
+        ),
+        (
+            "run selected rejects Ctrl+Alt+x",
+            is_run_selected_text_key,
+            ch('x', CTRL | ALT),
+            false,
+        ),
+        (
+            "run selected rejects bare x",
+            is_run_selected_text_key,
+            ch('x', NONE),
+            false,
+        ),
+        (
+            "switch header/source Alt+o",
+            is_switch_header_source_key,
+            ch('o', ALT),
+            true,
+        ),
+        (
+            "switch header/source rejects Alt+Shift+o",
+            is_switch_header_source_key,
+            ch('o', ALT | SHIFT),
+            false,
+        ),
+        (
+            "switch header/source rejects bare o",
+            is_switch_header_source_key,
+            ch('o', NONE),
+            false,
+        ),
+        // Bookmarks
+        (
+            "toggle bookmark Cmd+Opt+Shift+K",
+            is_toggle_bookmark_key,
+            ch('k', SUPER | ALT | SHIFT),
+            true,
+        ),
+        (
+            "toggle bookmark rejects Cmd+Shift+K",
+            is_toggle_bookmark_key,
+            ch('k', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "next bookmark Cmd+Opt+.",
+            is_next_bookmark_key,
+            ch('.', SUPER | ALT),
+            true,
+        ),
+        (
+            "next bookmark rejects Cmd+.",
+            is_next_bookmark_key,
+            ch('.', SUPER),
+            false,
+        ),
+        (
+            "prev bookmark Ctrl+Opt+,",
+            is_prev_bookmark_key,
+            ch(',', CTRL | ALT),
+            true,
+        ),
+        (
+            "prev bookmark rejects Alt+,",
+            is_prev_bookmark_key,
+            ch(',', ALT),
+            false,
+        ),
+        (
+            "clear bookmarks Cmd+Opt+Shift+b",
+            is_clear_bookmarks_key,
+            ch('b', SUPER | ALT | SHIFT),
+            true,
+        ),
+        (
+            "clear bookmarks Ctrl+Opt+Shift+B",
+            is_clear_bookmarks_key,
+            ch('B', CTRL | ALT | SHIFT),
+            true,
+        ),
+        (
+            "clear bookmarks rejects Cmd+Opt+b",
+            is_clear_bookmarks_key,
+            ch('b', SUPER | ALT),
+            false,
+        ),
+        (
+            "clear bookmarks rejects bare b",
+            is_clear_bookmarks_key,
+            ch('b', NONE),
+            false,
+        ),
+        // Emmet
+        (
+            "emmet Cmd+Opt+Shift+e",
+            is_emmet_expand_key,
+            ch('e', SUPER | ALT | SHIFT),
+            true,
+        ),
+        (
+            "emmet Ctrl+Opt+Shift+e",
+            is_emmet_expand_key,
+            ch('e', CTRL | ALT | SHIFT),
+            true,
+        ),
+        (
+            "emmet rejects Cmd+Opt+e",
+            is_emmet_expand_key,
+            ch('e', SUPER | ALT),
+            false,
+        ),
+        (
+            "emmet rejects Cmd+Shift+e",
+            is_emmet_expand_key,
+            ch('e', SUPER | SHIFT),
+            false,
+        ),
+        (
+            "emmet rejects bare e",
+            is_emmet_expand_key,
+            ch('e', NONE),
+            false,
+        ),
+        (
+            "emmet rejects wrong letter",
+            is_emmet_expand_key,
+            ch('w', SUPER | ALT | SHIFT),
+            false,
+        ),
+    ];
+    for &(label, pred, ev, expected) in cases {
+        assert_eq!(pred(ev), expected, "{label}");
+    }
+}
+
+/// Pressing the toggle-bookmark chord marks the cursor line and names it in
+/// the status bar, and pressing the clear-bookmarks chord wipes all bookmarks
+/// in the file with a count.
+#[test]
+fn bookmark_toggle_and_clear_chords_update_editor_bookmarks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "notes.rs", "a\nb\nc\nd\n");
+    app.editor.cursor_row = 2;
+    app.handle_editor_key(key(
+        KeyCode::Char('k'),
+        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.editor.bookmarked_lines(), [3]);
+    assert!(
+        app.status.contains("line 3"),
+        "the status must name the line; was {:?}",
+        app.status
+    );
+
+    app.editor.cursor_row = 0;
+    app.editor.toggle_bookmark();
+    app.handle_editor_key(key(
+        KeyCode::Char('b'),
+        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ));
+    assert!(app.editor.bookmarked_lines().is_empty());
+    assert_eq!(app.status, "Cleared 2 bookmarks");
+}
+
+/// #2647: three Cmd/Ctrl+Shift checks did not rule out Opt, so they took
+/// the Opt+Shift chord of another command, ahead of it. Pressed end to end,
+/// each Opt+Shift chord now reaches its own command, with Cmd (a Mac) and
+/// with Ctrl (elsewhere), and the Shift chords keep theirs.
+#[test]
+fn opt_shift_chords_reach_their_own_commands_not_the_shift_chords() {
+    for (name, cmd) in [
+        ("Cmd", KeyModifiers::SUPER),
+        ("Ctrl", KeyModifiers::CONTROL),
+    ] {
+        let opt_shift = cmd | KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("main.rs");
+        std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.lsp.manager = None;
+        app.editor.open_pinned(&file).unwrap();
+        app.focus_pane(Pane::Editor);
+        let side = app.sidebar_view;
+        let terminals = app.terminals.len();
+
+        // Format Document, not the Search view.
+        app.handle_key(key(KeyCode::Char('F'), opt_shift)).unwrap();
+        assert_eq!(app.sidebar_view, side, "{name}+Opt+Shift+F opened Search");
+        assert!(app.focus == Pane::Editor, "{name}+Opt+Shift+F moved focus");
+        assert_eq!(app.status, "No language server for this file");
+
+        // Convert Indentation to Tabs, not a terminal split.
+        app.handle_key(key(KeyCode::Char('T'), opt_shift)).unwrap();
+        assert_eq!(app.terminals.len(), terminals, "{name}+Opt+Shift+T split");
+        assert_eq!(app.editor.lines[1], "\tlet x = 1;");
+        assert_eq!(app.status, "Converted indentation to tabs");
+
+        // Debug: Switch Session with none running leaves the caret alone.
+        (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+        app.handle_key(key(KeyCode::Char('G'), opt_shift)).unwrap();
+        let caret = (app.editor.cursor_row, app.editor.cursor_col);
+        assert_eq!(caret, (0, 0), "{name}+Opt+Shift+G moved the caret");
+
+        // The Shift chords without Opt keep their own commands.
+        let shift = cmd | KeyModifiers::SHIFT;
+        assert!(is_search_jump_key(key(KeyCode::Char('F'), shift)));
+        assert!(is_vim_goto_bottom(key(KeyCode::Char('G'), shift)));
+    }
+    let ctrl_shift_t = key(
+        KeyCode::Char('T'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    assert!(is_terminal_split_key(ctrl_shift_t), "the older split chord");
+}
+
+// ---- Cmd+K / Ctrl+K two-key chords -----------------------------------------
 
 /// How `Cmd` (`SUPER`) + `K` reads in croft's shortcut names here.
 fn super_k_label() -> &'static str {
@@ -827,11 +1205,20 @@ fn super_k_label() -> &'static str {
     }
 }
 
-/// VS Code's chord wait: while a `Cmd+K` leader waits for its second key
-/// the status bar says "(Cmd+K) was pressed. Waiting for second key of
-/// chord...", and the message under it is back once the chord is done.
+/// Cmd+K then the leader's second key.
+fn cmd_k_then(app: &mut App, second: KeyEvent) {
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
+    app.handle_key(second).unwrap();
+}
+
+/// An armed `Cmd+K` leader shows VS Code's waiting message in the status bar,
+/// ignores bare modifier key-down events (kitty protocol), completes chords
+/// normally, and exits chord mode on window focus loss restoring the prior
+/// status text.
 #[test]
-fn an_armed_cmd_k_leader_says_it_waits_for_its_second_key() {
+fn cmd_k_leader_wait_display_modifier_passthrough_and_focus_loss() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.status = String::from("Saved notes.txt");
@@ -855,34 +1242,60 @@ fn an_armed_cmd_k_leader_says_it_waits_for_its_second_key() {
     );
     assert!(!screen.contains("Saved notes.txt"), "the wait has the slot");
 
+    // A bare modifier going down on its way to the second key leaves the leader
+    // armed with no miss note.
+    app.handle_key(key(
+        KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+        KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(
+        app.cmd_k_leader.is_some(),
+        "still waiting for the second key after bare modifier"
+    );
+    assert!(
+        !app.status.contains("is not a command"),
+        "no note for a modifier"
+    );
+
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.sidebar_view, SidebarView::Testing, "Cmd+K B ran");
     let screen = draw(&mut app);
     assert!(!screen.contains(&waiting), "the wait is over:\n{screen}");
 
-    // A wait that ends without a chord hands the slot back to the message
-    // that was there.
+    // Window focus loss ends the wait, restores the underlying status message,
+    // and leaves a subsequent key as non-chord input.
+    app.sidebar_view = SidebarView::Explorer;
     app.status = String::from("Saved notes.txt");
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     assert!(draw(&mut app).contains(&waiting));
-    app.on_window_focus_lost();
+    assert!(app.on_window_focus_lost(), "the status line changes");
+    assert!(app.cmd_k_leader.is_none());
     let screen = draw(&mut app);
     assert!(!screen.contains(&waiting), "the wait is over:\n{screen}");
     assert!(
         screen.contains("Saved notes.txt"),
         "the message is back:\n{screen}"
     );
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_ne!(
+        app.sidebar_view,
+        SidebarView::Testing,
+        "B after focus loss is no chord"
+    );
 }
 
-/// VS Code waits five seconds for the second key, not croft's old 1.5: a
-/// second key four seconds in still completes the chord, and a leader past
-/// five has left chord mode, its status line with it.
+/// An armed `Cmd+K` leader waits five seconds (VS Code's window), and an
+/// unmatched second key (including `Esc` or `!`) only cancels chord mode
+/// without performing its normal action while showing VS Code's note for ten
+/// seconds unless replaced by a newer status message.
 #[test]
-fn a_cmd_k_leader_waits_five_seconds_for_its_second_key_as_vs_codes_does() {
+fn cmd_k_leader_timeout_and_unmatched_key_note_expiry() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut app = app_with_open_file(tmp.path(), "notes.txt", "keep this");
     let back = |app: &mut App, secs: u64| {
         let leader = app.cmd_k_leader.as_mut().expect("the leader is armed");
         leader.at = std::time::Instant::now()
@@ -890,31 +1303,29 @@ fn a_cmd_k_leader_waits_five_seconds_for_its_second_key_as_vs_codes_does() {
             .unwrap();
     };
 
+    // 4s in: still armed and completes Cmd+K B.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     back(&mut app, 4);
     assert!(
         !app.expire_cmd_k(std::time::Instant::now()),
-        "still waiting"
+        "still waiting at 4s"
     );
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
         .unwrap();
-    assert_eq!(
-        app.sidebar_view,
-        SidebarView::Testing,
-        "four seconds in, Cmd+K B ran"
-    );
+    assert_eq!(app.sidebar_view, SidebarView::Testing, "4s in, Cmd+K B ran");
 
+    // 6s in: leader and status line have expired; late B does not fire.
     app.sidebar_view = SidebarView::Explorer;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     back(&mut app, 6);
     assert!(
         app.expire_cmd_k(std::time::Instant::now()),
-        "the wait ended"
+        "the wait ended after 5s"
     );
     assert!(app.cmd_k_leader.is_none());
-    assert_eq!(app.cmd_k_waiting_line(), None, "and its status line");
+    assert_eq!(app.cmd_k_waiting_line(), None);
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(
@@ -922,22 +1333,14 @@ fn a_cmd_k_leader_waits_five_seconds_for_its_second_key_as_vs_codes_does() {
         SidebarView::Explorer,
         "a late B is no chord"
     );
-}
 
-/// VS Code: a second key that completes no chord, Esc included, ends the
-/// wait and does nothing else, with "The key combination (Cmd+K, Esc) is
-/// not a command." on the bar for ten seconds; a message that replaced it
-/// in the meantime is left alone.
-#[test]
-fn a_second_key_that_completes_no_cmd_k_chord_only_cancels_it_with_vs_codes_note() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "notes.txt", "keep this");
+    // Control: bare Esc clears selection; Cmd+K then Esc only cancels the
+    // chord and displays VS Code's miss note for 10 seconds.
     app.focus_pane(Pane::Editor);
     let select = |app: &mut App| {
         app.editor.select_all();
         assert!(app.editor.selection.is_some());
     };
-    // Esc on its own clears the selection: the cancel below is no accident.
     select(&mut app);
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
@@ -965,12 +1368,20 @@ fn a_second_key_that_completes_no_cmd_k_chord_only_cancels_it_with_vs_codes_note
     assert!(app.expire_cmd_k(later(11)));
     assert_eq!(app.status, "", "then it goes");
 
-    // A message that came after the note outlives its ten seconds.
+    // Unmatched `!` reports the exact combination, and a newer status outlives
+    // the 10-second expiry.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
         .unwrap();
-    assert!(app.status.ends_with("is not a command."));
+    assert!(app.cmd_k_leader.is_none());
+    assert_eq!(
+        app.status,
+        format!(
+            "The key combination ({}, !) is not a command.",
+            super_k_label()
+        )
+    );
     app.status = String::from("Saved notes.txt");
     assert!(app.expire_cmd_k(later(11)));
     assert_eq!(app.status, "Saved notes.txt");
@@ -997,8 +1408,7 @@ fn a_secret_character_after_a_stray_cmd_k_is_not_named_in_the_note() {
     assert!(app.cmd_k_leader.is_none(), "the wait is over");
     assert_eq!(app.status, hidden, "the shell's character is not named");
 
-    // A masked prompt that opens while the wait runs (a connection asking
-    // for its password) gets the same care: the wait takes the first key.
+    // A masked prompt that opens while the wait runs gets the same care.
     app.status.clear();
     app.focus = Pane::Editor;
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
@@ -1069,55 +1479,28 @@ fn the_cmd_k_status_lines_are_translated() {
     });
 }
 
-/// A modifier going down on its way to the second key (`Shift` for
-/// `Cmd+K Shift+X`, reported on its own by the kitty protocol) leaves the
-/// leader waiting, as VS Code's does: it is no answer.
+/// The confirm popup disarms a pending Cmd+K chord: its next key answers the
+/// popup, it does not finish the chord (Cmd+K I is the broadcast toggle).
 #[test]
-fn a_modifier_going_down_leaves_the_cmd_k_leader_waiting() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
+fn a_multiline_paste_confirm_disarms_a_pending_cmd_k_chord() {
+    let (mut app, _tmp) = plain_paste_app();
+    app.cmd_k_leader = Some(CmdKLeader {
+        at: std::time::Instant::now(),
+        label: String::from("Cmd+K"),
+    });
+    app.handle_paste(TWO_LINES);
+    assert!(app.pending_terminal_paste.is_some());
+    assert!(app.cmd_k_leader.is_none(), "the chord is disarmed");
+    app.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE))
         .unwrap();
-    app.handle_key(key(
-        KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
-        KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert!(
-        app.cmd_k_leader.is_some(),
-        "still waiting for the second key"
-    );
-    assert!(
-        !app.status.contains("is not a command"),
-        "no note for a modifier"
-    );
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.sidebar_view, SidebarView::Testing, "Cmd+K B still ran");
+    assert!(!app.pending_broadcast_enable, "no broadcast prompt");
+    assert!(!app.broadcast_input);
 }
 
-/// VS Code leaves chord mode when its window loses focus; so does croft
-/// when the terminal it runs in does.
-#[test]
-fn losing_window_focus_ends_the_cmd_k_wait() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.on_window_focus_lost(), "the status line changes");
-    assert!(app.cmd_k_leader.is_none());
-    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
-        .unwrap();
-    assert_ne!(
-        app.sidebar_view,
-        SidebarView::Testing,
-        "B after the focus left is no chord"
-    );
-}
-
-/// #843: on desktop Linux `Ctrl+K` `B` opens Testing and leaves the buffer
-/// alone, while a focused shell and the vim-mode editor keep `Ctrl+K`, and
-/// the palette still kills to the end of the line.
+/// #843: on desktop Linux `Ctrl+K` `B` opens Testing, `Ctrl+K` `Ctrl+S` opens
+/// Keyboard Shortcuts, an unmatched second key cancels without typing or
+/// killing, while a focused shell and vim-mode editor keep `Ctrl+K`, and the
+/// palette still kills to the end of the line.
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn ctrl_k_chords_reach_croft_off_macos_but_not_from_the_shell_or_vim() {
@@ -1139,6 +1522,10 @@ fn ctrl_k_chords_reach_croft_off_macos_but_not_from_the_shell_or_vim() {
     at_col_5(&mut app);
     app.handle_key(ctrl('k')).unwrap();
     assert!(app.cmd_k_leader.is_some(), "Ctrl+K arms the leader");
+    assert_eq!(
+        app.cmd_k_waiting_line().as_deref(),
+        Some("(Ctrl+K) was pressed. Waiting for second key of chord...")
+    );
     app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.sidebar_view, SidebarView::Testing, "Ctrl+K B: Testing");
@@ -1146,6 +1533,18 @@ fn ctrl_k_chords_reach_croft_off_macos_but_not_from_the_shell_or_vim() {
         app.editor.lines,
         ["keep this line"],
         "nothing killed or typed"
+    );
+
+    // An unmatched second key after Ctrl+K types nothing and kills nothing.
+    at_col_5(&mut app);
+    app.handle_key(ctrl('k')).unwrap();
+    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.cmd_k_leader.is_none());
+    assert_eq!(app.editor.lines, ["keep this line"]);
+    assert_eq!(
+        app.status,
+        "The key combination (Ctrl+K, !) is not a command."
     );
 
     // Ctrl held on the second key counts as Cmd: VS Code's Linux Ctrl+K
@@ -1182,6 +1581,172 @@ fn ctrl_k_chords_reach_croft_off_macos_but_not_from_the_shell_or_vim() {
         "the shell's Ctrl+K is not captured"
     );
 }
+
+/// `Cmd+K` split chords: `Cmd+K Cmd+\` splits up, `Cmd+K Shift+Cmd+\` splits
+/// in group, and `Cmd+K Opt+<arrow>` splits toward that side (#871).
+#[test]
+fn cmd_k_split_chords_split_editor_in_expected_directions() {
+    // Cmd+K Cmd+\ -> Split Up (vertical, new group above).
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+    cmd_k_then(&mut app, key(KeyCode::Char('\\'), KeyModifiers::SUPER));
+    assert_eq!(
+        app.editor_layout.root_split_dir(),
+        Some(editor_layout::SplitDir::Vertical),
+        "Cmd+K Cmd+\\ splits the editor vertically"
+    );
+    assert_eq!(
+        app.editor_layout.active_dfs_index(),
+        0,
+        "Cmd+K Cmd+\\ = Split Up (new group above)"
+    );
+
+    // Cmd+K Shift+Cmd+\ -> Split in Group.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+    cmd_k_then(
+        &mut app,
+        key(
+            KeyCode::Char('\\'),
+            KeyModifiers::SUPER | KeyModifiers::SHIFT,
+        ),
+    );
+    assert_eq!(
+        app.editor_layout.leaf_count(),
+        2,
+        "Cmd+K Shift+Cmd+\\ opens a second view beside the file"
+    );
+
+    // Cmd+K Opt+arrow splits toward that arrow (#871).
+    for (arrow, dir, first) in [
+        (KeyCode::Up, editor_layout::SplitDir::Vertical, true),
+        (KeyCode::Down, editor_layout::SplitDir::Vertical, false),
+        (KeyCode::Left, editor_layout::SplitDir::Horizontal, true),
+        (KeyCode::Right, editor_layout::SplitDir::Horizontal, false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
+        cmd_k_then(&mut app, key(arrow, KeyModifiers::ALT));
+        assert_eq!(app.editor_layout.root_split_dir(), Some(dir), "{arrow:?}");
+        assert_eq!(
+            app.editor_layout.active_dfs_index(),
+            if first { 0 } else { 1 },
+            "Cmd+K Opt+{arrow:?}: the new group is on that side"
+        );
+    }
+}
+
+/// Secondary `Cmd+K` chords route to Copy/Move into New Window (`O`/`Shift+O`),
+/// incoming/outgoing call hierarchy (`H`/`Shift+H`), and Toggle Minimap Side
+/// (`Shift+M`, #871) without colliding with `Cmd+K M` terminal maximize.
+#[test]
+fn cmd_k_secondary_chords_route_to_hierarchy_window_and_minimap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Unsaved buffer: Cmd+K O / Shift+O route to new-window actions and refuse
+    // inertly without spawning a window.
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('o'), KeyModifiers::NONE)));
+    assert!(
+        app.status.contains("save the file first"),
+        "Cmd+K O routes to Copy into New Window: {}",
+        app.status
+    );
+    app.status.clear();
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('o'), KeyModifiers::SHIFT)));
+    assert!(
+        app.status.contains("save the file first"),
+        "Cmd+K Shift+O routes to Move into New Window: {}",
+        app.status
+    );
+
+    // Open file: Cmd+K H / Shift+H arm distinct call hierarchy request ids.
+    let f = tmp.path().join("a.py");
+    std::fs::write(&f, "def target():\n    pass\n").unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('h'), KeyModifiers::NONE)));
+    let first = app
+        .call_hierarchy_request_id
+        .expect("incoming request armed");
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('H'), KeyModifiers::SHIFT)));
+    let second = app
+        .call_hierarchy_request_id
+        .expect("outgoing request armed");
+    assert!(second > first, "each chord fires a fresh request");
+
+    // Cmd+K Shift+M toggles minimap side without toggling terminal maximize.
+    let start = app.minimap.side;
+    let shift_m = key(KeyCode::Char('M'), KeyModifiers::SHIFT);
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side != start, "the first press moves it");
+    assert!(!app.terminal_maximized, "not Cmd+K M's terminal maximize");
+    cmd_k_then(&mut app, shift_m);
+    assert!(app.minimap.side == start, "the second press moves it back");
+}
+
+/// #369: every way in opens the same symbol tab.
+///
+/// `Cmd+K Shift+V` takes the symbol at the caret, and an OUTLINE row's right-click
+/// menu opens the row's symbol even when the caret sits elsewhere.
+#[test]
+fn the_chord_and_the_outline_menu_open_a_symbol_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("two.rs");
+    std::fs::write(&file, "fn a() {\n    1\n}\nfn b() {\n    2\n}").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.editor.cursor_row = 1;
+    // Plain Cmd+K V is Live Run's.
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('v'), KeyModifiers::NONE)));
+    assert!(
+        app.editor.symbol_view.is_none(),
+        "Cmd+K V is not the symbol tab"
+    );
+    // Shift arrives lowercase with SHIFT under CSI-u.
+    let mut csi_u = App::new(tmp.path().to_path_buf()).unwrap();
+    csi_u.editor.open_pinned(&file).unwrap();
+    csi_u.editor.cursor_row = 1;
+    assert!(csi_u.handle_cmd_k_chord(key(KeyCode::Char('v'), KeyModifiers::SHIFT)));
+    assert!(csi_u.editor.symbol_view.is_some(), "Shift+v opens it too");
+    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('V'), KeyModifiers::SHIFT)));
+    let view = app
+        .editor
+        .symbol_view
+        .as_ref()
+        .expect("Cmd+K Shift+V opened a symbol tab");
+    assert_eq!((view.name.as_str(), view.first, view.last), ("a", 0, 2));
+
+    app.editor.select(0);
+    app.dispatch_menu_action(
+        MenuAction::OpenSymbolTab {
+            path: file.clone(),
+            name: "b".into(),
+            first: 3,
+            last: 5,
+        },
+        tmp.path().to_path_buf(),
+    );
+    let view = app
+        .editor
+        .symbol_view
+        .as_ref()
+        .expect("the menu opened a symbol tab");
+    assert_eq!((view.name.as_str(), view.first, view.last), ("b", 3, 5));
+    assert_eq!(app.editor.editors.len(), 3);
+}
+
+#[test]
+fn editor_chord_cancels_on_unrelated_key() {
+    let mut app = editor_app_with_lines(&["alpha"]);
+    app.editor.cursor_col = 5;
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::SUPER))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["alphax"]);
+}
+
+// ---- Platform & F1 documentation invariants --------------------------------
 
 /// #843: LINUX.md promises that off macOS a `Cmd` chord "works as the same
 /// chord with `Ctrl`", except the chords its table lists. This walks every
@@ -1557,57 +2122,58 @@ fn the_keyboard_shortcuts_view_spells_chords_for_linux() {
     assert_eq!(shown("copy_line_down"), "Shift+Alt+\u{2193}");
 }
 
-/// #1562 negative: on a bottom-panel tab other than Terminal there is no
-/// shell, so a chord for a terminal command is not taken for it there.
-#[test]
-fn a_user_chord_for_a_terminal_command_is_not_taken_on_another_panel_tab() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{ "key": "ctrl+alt+k", "command": "terminal_clear" }]"#,
-    );
-    app.set_bottom_panel_tab(BottomPanelTab::Output);
-    app.status.clear();
-    app.handle_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert_ne!(app.status, "Cleared terminal");
-}
+// ---- User `keybindings.json` overrides & `when` contexts -------------------
 
-/// #1562: a `keybindings.json` chord for a terminal command works with the
-/// terminal focused, where the shell would otherwise get it; a chord for
-/// any other command still goes to the shell there.
+/// #1562, #2340: terminal-targeted `keybindings.json` chords (`terminal_clear`,
+/// `run_selected_text`) work when the Terminal tab is focused, skip non-terminal
+/// tabs such as Output, while non-terminal bindings stay inert in the terminal
+/// so the shell keeps its raw keys.
 #[test]
-fn a_user_chord_for_a_terminal_command_works_in_the_terminal() {
+fn user_keymap_terminal_routing_respects_command_scope_and_panel_tab() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.keymap = crate::keymap::Keymap::from_json(
         r#"[
           { "key": "ctrl+alt+k", "command": "terminal_clear" },
-          { "key": "ctrl+alt+b", "command": "toggle_side_bar" }
+          { "key": "ctrl+alt+b", "command": "toggle_side_bar" },
+          { "key": "ctrl+alt+g", "command": "run_selected_text" }
         ]"#,
     );
+    let ctrl_alt = |c| key(KeyCode::Char(c), KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+    // Non-terminal bottom panel tab: terminal_clear must not fire there.
+    app.set_bottom_panel_tab(BottomPanelTab::Output);
+    app.status.clear();
+    app.handle_key(ctrl_alt('k')).unwrap();
+    assert_ne!(app.status, "Cleared terminal");
+
+    // Focused Terminal tab: non-terminal bindings go to the shell, while
+    // terminal_clear and run_selected_text skip the shell and run.
+    app.set_bottom_panel_tab(BottomPanelTab::Terminal);
     await_terminal_probe(&mut app, "bound-1562");
     app.focus_pane(Pane::Terminal);
+
     let side_bar = app.show_tree;
-    app.handle_key(key(
-        KeyCode::Char('b'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
+    app.handle_key(ctrl_alt('b')).unwrap();
     assert_eq!(
         app.show_tree, side_bar,
-        "not a terminal command: the shell's"
+        "non-terminal chord must be inert while the terminal is focused"
     );
-    app.handle_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
+
+    app.handle_key(ctrl_alt('k')).unwrap();
     assert_eq!(app.status, "Cleared terminal");
     assert!(!app.terminal().visible_text().contains("bound-1562"));
+
+    app.editor.lines = vec![String::from("echo hi")];
+    app.focus = Pane::Terminal;
+    app.bottom_panel_tab = BottomPanelTab::Terminal;
+    app.handle_key(ctrl_alt('g')).unwrap();
+    assert!(
+        app.status.starts_with("Ran 1 line"),
+        "run_selected_text chord must run the selection, not reach the shell; status was {:?}",
+        app.status
+    );
+    assert!(app.show_terminal, "running it reveals the terminal");
 }
 
 /// Ctrl+Alt+J, the chord the #1436 key tests press.
@@ -1618,71 +2184,92 @@ fn ctrl_alt_j() -> KeyEvent {
     )
 }
 
-/// #1436: a chord row with `"when": "editor"` fires only while the editor
-/// has focus. The `when` was once ignored on key chords, so the same press
-/// from the Explorer joined lines in the open file behind the user's back.
+/// #1436: user keymap chords honour `when` contexts (`editor`, `file_tree`,
+/// unscoped fallback, and scoped overriding unscoped on a shared key) while
+/// overriding built-in handlers.
 #[test]
-fn an_editor_scoped_chord_does_nothing_from_the_file_tree() {
+fn user_keymap_when_context_scopes_editor_file_tree_and_unscoped_chords() {
     let (mut app, _tmp) = tree_app_with_keymap(
+        r#"[{"key": "ctrl+alt+j", "command": "quick_open"},
+            {"key": "ctrl+alt+g", "command": "show_search"}]"#,
+    );
+    let initial_lines = app.editor.lines.clone();
+
+    // Unscoped chords fire from both Editor and Tree and dispatch commands.
+    for (pane, name) in [(Pane::Editor, "editor"), (Pane::Tree, "tree")] {
+        app.file_finder = None;
+        app.focus_pane(pane);
+        app.handle_key(ctrl_alt_j()).unwrap();
+        assert!(app.file_finder.is_some(), "unscoped chord in {name}");
+    }
+    app.file_finder = None;
+    assert_ne!(app.sidebar_view, SidebarView::Search);
+    app.handle_key(key(
+        KeyCode::Char('g'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(
+        app.sidebar_view,
+        SidebarView::Search,
+        "bound chord runs Show Search"
+    );
+
+    // `when: "editor"` alone is inert in Tree and runs in Editor.
+    app.keymap = crate::keymap::Keymap::from_json(
         r#"[{"key": "ctrl+alt+j", "command": "join_lines", "when": "editor"}]"#,
     );
-    let before = app.editor.lines.clone();
     app.focus_pane(Pane::Tree);
     app.handle_key(ctrl_alt_j()).unwrap();
     assert_eq!(
-        app.editor.lines, before,
-        "the Explorer has focus, so the editor-only row must not edit the file"
+        app.editor.lines, initial_lines,
+        "editor-only row must not edit the file while Tree has focus"
     );
-
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 0;
     app.handle_key(ctrl_alt_j()).unwrap();
     assert_eq!(
         app.editor.lines[0], "let name = value; fn main() {}",
-        "with the editor focused the row runs"
+        "editor-only row runs when Editor has focus"
     );
-}
 
-/// #1436: a scoped row wins in its pane, and an unscoped row for the same
-/// chord still answers everywhere else. Once the later row simply replaced
-/// the earlier one, so the editor's binding ran from the Explorer too.
-#[test]
-fn a_scoped_chord_and_an_unscoped_one_share_a_key() {
-    let (mut app, _tmp) = tree_app_with_keymap(
+    // Scoped + unscoped sharing a key: scoped wins in its pane, unscoped
+    // answers elsewhere.
+    app.editor.lines = initial_lines.clone();
+    app.keymap = crate::keymap::Keymap::from_json(
         r#"[{"key": "ctrl+alt+j", "command": "quick_open"},
             {"key": "ctrl+alt+j", "command": "join_lines", "when": "editor"}]"#,
     );
-    let before = app.editor.lines.clone();
     app.focus_pane(Pane::Tree);
     app.handle_key(ctrl_alt_j()).unwrap();
-    assert!(
-        app.file_finder.is_some(),
-        "the Explorer runs the unscoped row"
-    );
-    assert_eq!(app.editor.lines, before, "and not the editor's");
+    assert!(app.file_finder.is_some(), "Tree runs the unscoped row");
+    assert_eq!(app.editor.lines, initial_lines, "and not the editor's");
 
     app.file_finder = None;
     app.focus_pane(Pane::Editor);
     app.editor.cursor_row = 0;
     app.handle_key(ctrl_alt_j()).unwrap();
-    assert!(
-        app.file_finder.is_none(),
-        "the editor runs its own row instead"
-    );
+    assert!(app.file_finder.is_none(), "Editor runs its own row instead");
     assert_eq!(app.editor.lines[0], "let name = value; fn main() {}");
-}
 
-/// #1436 negative: a row with no `when` keeps firing from every pane but the
-/// terminal, as before.
-#[test]
-fn an_unscoped_chord_still_fires_from_the_editor_and_the_tree() {
-    for (pane, name) in [(Pane::Editor, "editor"), (Pane::Tree, "tree")] {
-        let (mut app, _tmp) =
-            tree_app_with_keymap(r#"[{"key": "ctrl+alt+j", "command": "quick_open"}]"#);
-        app.focus_pane(pane);
-        app.handle_key(ctrl_alt_j()).unwrap();
-        assert!(app.file_finder.is_some(), "{name}");
-    }
+    // `when: "file_tree"` fires only over Explorer, not Search or Editor.
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[{"key": "ctrl+alt+j", "command": "quick_open", "when": "file_tree"}]"#,
+    );
+    app.focus_pane(Pane::Tree);
+    app.sidebar_view = SidebarView::Search;
+    app.handle_key(ctrl_alt_j()).unwrap();
+    assert!(app.file_finder.is_none(), "Search is not the file tree");
+
+    app.focus_pane(Pane::Tree);
+    app.sidebar_view = SidebarView::Explorer;
+    app.handle_key(ctrl_alt_j()).unwrap();
+    assert!(app.file_finder.is_some(), "Explorer is the file tree");
+
+    app.file_finder = None;
+    app.focus_pane(Pane::Editor);
+    app.handle_key(ctrl_alt_j()).unwrap();
+    assert!(app.file_finder.is_none(), "Editor is not the file tree");
 }
 
 /// #916: Copy Line Up/Down have command ids, so a `keybindings.json` chord
@@ -1731,1470 +2318,6 @@ fn copy_line_up_and_down_run_from_a_user_chord_and_their_default_one() {
     );
 }
 
-/// #1436 negative: a `file_tree` row fires from the Explorer, and not from
-/// another sidebar view, which has focus as the same pane but is not the
-/// file tree (the rule mouse bindings already follow).
-#[test]
-fn a_file_tree_scoped_chord_fires_only_over_the_explorer() {
-    let (mut app, _tmp) = tree_app_with_keymap(
-        r#"[{"key": "ctrl+alt+j", "command": "quick_open", "when": "file_tree"}]"#,
-    );
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Search;
-    app.handle_key(ctrl_alt_j()).unwrap();
-    assert!(app.file_finder.is_none(), "Search is not the file tree");
-
-    // The unbound press fell through to the built-in terminal toggle,
-    // which may have moved focus.
-    app.focus_pane(Pane::Tree);
-    app.sidebar_view = SidebarView::Explorer;
-    app.handle_key(ctrl_alt_j()).unwrap();
-    assert!(app.file_finder.is_some(), "the Explorer is");
-
-    app.file_finder = None;
-    app.focus_pane(Pane::Editor);
-    app.handle_key(ctrl_alt_j()).unwrap();
-    assert!(app.file_finder.is_none(), "and the editor is not");
-}
-
-/// Guard (#843): a `Ctrl`+`K` that leads, then a key that completes no chord,
-/// drops the leader and, as VS Code's Linux `Ctrl+K` does, the key only
-/// cancels it: nothing is typed and nothing is killed, and the bar says
-/// the combination is not a command.
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn ctrl_k_then_a_key_that_completes_no_chord_types_nothing_and_kills_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "notes.txt", "keep this");
-    app.editor.cursor_col = 4;
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert_eq!(
-        app.cmd_k_waiting_line().as_deref(),
-        Some("(Ctrl+K) was pressed. Waiting for second key of chord...")
-    );
-    app.handle_key(key(KeyCode::Char('!'), KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_none());
-    assert_eq!(app.editor.lines[0], "keep this");
-    assert_eq!(
-        app.status,
-        "The key combination (Ctrl+K, !) is not a command."
-    );
-}
-
-#[test]
-fn editor_chord_cancels_on_unrelated_key() {
-    let mut app = editor_app_with_lines(&["alpha"]);
-    app.editor.cursor_col = 5;
-    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::SUPER))
-        .unwrap();
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.editor.lines, vec!["alphax"]);
-}
-
-#[test]
-fn f1_opens_the_shortcuts_modal_from_any_focus() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Editor);
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.shortcuts_modal.is_some(),
-        "F1 must open the shortcuts panel"
-    );
-}
-
-#[test]
-fn esc_closes_the_shortcuts_modal_and_restores_normal_input() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.shortcuts_modal.is_none(),
-        "Esc must dismiss the shortcuts panel"
-    );
-}
-
-#[test]
-fn shortcuts_modal_swallows_keys_so_editor_does_not_receive_them() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.focus_pane(Pane::Editor);
-    app.editor.lines = vec![String::from("hello")];
-    app.editor.cursor_col = 5;
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(
-        app.editor.lines,
-        vec!["hello"],
-        "while the shortcuts modal is open, typed letters must not leak into the editor buffer"
-    );
-}
-
-#[test]
-fn opening_the_shortcuts_modal_arms_one_image_clear_so_iterm_evicts_cached_osc_1337_cells() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.consume_popup_image_clear(),
-        "F1 must arm terminal.clear() so iTerm2's image cache (activity bar icons, welcome wordmark, editor preview) is wiped before the modal paints, otherwise those cached image cells bleed through the modal text"
-    );
-    assert!(
-        !app.consume_popup_image_clear(),
-        "the flag is one-shot — a second consume call must return false so the driver does not re-clear every frame"
-    );
-}
-
-#[test]
-fn closing_the_shortcuts_modal_arms_image_clear_and_re_dirties_overlays() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    let _ = app.consume_popup_image_clear();
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.consume_popup_image_clear(),
-        "Esc must also arm terminal.clear() so the modal's text cells get wiped and the activity bar / welcome wordmark / hero icons can be re-emitted cleanly"
-    );
-    assert!(app.overlays.activity.dirty());
-    assert!(app.overlays.welcome.is_dirty());
-    assert!(app.overlays.hero.is_dirty());
-}
-
-#[test]
-fn shortcuts_modal_scrolls_down_then_back_to_top_via_keys() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
-        .unwrap();
-    let modal = app.shortcuts_modal.as_mut().unwrap();
-    modal.last_inner_height = 5;
-    modal.last_content_height = 50;
-    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.shortcuts_modal.as_ref().unwrap().scroll, 10);
-    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.shortcuts_modal.as_ref().unwrap().scroll, 0);
-}
-
-#[test]
-fn copy_path_key_is_opt_cmd_c_and_disjoint_from_copy_and_relative_path() {
-    // Cmd+Opt+C (and Ctrl+Opt+C) copy the absolute path.
-    assert!(is_copy_path_key(key(
-        KeyCode::Char('c'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(is_copy_path_key(key(
-        KeyCode::Char('c'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT
-    )));
-    // Plain Cmd+C is Copy-selection, not Copy Path.
-    assert!(!is_copy_path_key(key(
-        KeyCode::Char('c'),
-        KeyModifiers::SUPER
-    )));
-    // Cmd+Opt+Shift+C is Copy Relative Path: the Shift variant must route there,
-    // not collide with the absolute Copy Path.
-    let shift_variant = key(
-        KeyCode::Char('c'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    );
-    assert!(!is_copy_path_key(shift_variant));
-    assert!(is_copy_relative_path_key(shift_variant));
-    // ...and Copy Relative Path must NOT fire on the no-Shift Copy Path chord.
-    assert!(!is_copy_relative_path_key(key(
-        KeyCode::Char('c'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-}
-
-#[test]
-fn zoxide_jump_key_is_cmd_or_ctrl_z_and_never_redo() {
-    // Cmd+Z and Ctrl+Z open the Explorer jump popup (#1294): most Linux
-    // terminals never deliver Super, and this predicate runs only while the
-    // Explorer is focused, where Ctrl+Z is no shell suspend or editor undo.
-    // Cmd+Shift+Z is the reserved redo chord. Cmd+J stays free for terminal
-    // manipulation.
-    assert!(is_tree_zoxide_jump_key(key(
-        KeyCode::Char('z'),
-        KeyModifiers::SUPER
-    )));
-    assert!(
-        is_tree_zoxide_jump_key(key(KeyCode::Char('Z'), KeyModifiers::SUPER)),
-        "letter match must be case-insensitive"
-    );
-    assert!(
-        is_tree_zoxide_jump_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL)),
-        "Ctrl+Z is the jump on terminals that never send Super"
-    );
-    for (mods, why) in [
-        (
-            KeyModifiers::SUPER | KeyModifiers::SHIFT,
-            "Cmd+Shift+Z is redo",
-        ),
-        (
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            "Ctrl+Shift+Z is redo",
-        ),
-        (KeyModifiers::ALT, "Alt+Z is not the jump"),
-        (
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-            "Ctrl+Alt+Z is not the jump",
-        ),
-        (KeyModifiers::NONE, "a bare z is type-to-find"),
-    ] {
-        assert!(
-            !is_tree_zoxide_jump_key(key(KeyCode::Char('z'), mods)),
-            "{why}"
-        );
-    }
-    assert!(
-        !is_tree_zoxide_jump_key(key(KeyCode::Char('j'), KeyModifiers::SUPER)),
-        "Cmd+J must stay free for terminal manipulation"
-    );
-}
-
-#[test]
-fn a_replayed_key_cannot_start_a_recording() {
-    // The re-entrancy flag gates CAPTURE, not dispatch, so a replayed `q`
-    // used to reach the vim handler and leave the user silently recording
-    // after the replay returned — every later keystroke captured with no
-    // gesture having asked for it.
-    let (mut app, tmp) = vim_app("one\ntwo\n");
-    app.macros_path = tmp.path().join("macros.json");
-    // A register whose contents are themselves a recording gesture.
-    let mut hostile = crate::macros::Macro::default();
-    hostile.push_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
-    hostile.push_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
-    app.macro_registers.insert("b".into(), hostile);
-
-    type_keys(&mut app, "@b");
-    assert!(
-        app.macro_recording.is_none(),
-        "replaying a recording gesture must not leave the editor recording"
-    );
-}
-
-#[test]
-fn saving_one_register_preserves_every_field_of_a_newer_crofts_steps() {
-    // `update_json_store` re-serialises the ENTIRE map on every save, so a
-    // fieldless catch-all would rewrite a newer croft's steps as
-    // `{"kind":"Unknown"}` the first time any unrelated register was
-    // stored — silently destroying them. Worse than refusing to save,
-    // because it is unrecoverable.
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("macros.json");
-    std::fs::write(
-        &path,
-        r#"{"b":{"steps":[{"kind":"Mouse","button":"left","x":3}]}}"#,
-    )
-    .unwrap();
-
-    let mut mine = crate::macros::Macro::default();
-    mine.push_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
-    crate::macros::save_register(&path, "c", mine).unwrap();
-
-    let raw = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        raw.contains("\"button\"") && raw.contains("\"left\""),
-        "the future step's own fields survive an unrelated save: {raw}"
-    );
-    assert!(
-        raw.contains("\"x\""),
-        "including every field, not just the tag: {raw}"
-    );
-}
-
-#[test]
-fn a_replayed_keybinding_cannot_open_the_count_prompt() {
-    // `macro_replay_times` is a bindable id, so a replayed chord reaches it
-    // through keymap -> run_command. A prompt opening mid-replay swallows
-    // the macro's remaining keys into the count field, and `input_prompt`
-    // is checked ABOVE the macro tap, so a later Enter would submit the
-    // count and re-enter replay.
-    let (mut app, tmp) = vim_app("one\n");
-    app.macros_path = tmp.path().join("macros.json");
-    let mut m = crate::macros::Macro::default();
-    m.push_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
-    app.macro_last = Some(m);
-
-    app.macro_replaying = true;
-    app.run_command(crate::widgets::command_palette::Command::MacroReplayTimes);
-    assert!(
-        app.input_prompt.is_none(),
-        "the count prompt must not open while a macro is replaying"
-    );
-
-    app.macro_replaying = false;
-    app.run_command(crate::widgets::command_palette::Command::MacroReplayTimes);
-    assert!(
-        app.input_prompt.is_some(),
-        "but it opens normally when nothing is replaying"
-    );
-}
-
-#[test]
-fn a_macro_of_only_unknown_steps_reports_that_it_ran_nothing() {
-    // `is_empty()` tests the step list; a macro whose steps are all
-    // unreplayable is not empty but yields no keys, and reporting
-    // "Macro replayed" would tell the user a newer croft's macro ran.
-    let (mut app, tmp) = vim_app("one\n");
-    app.macros_path = tmp.path().join("macros.json");
-    let path = app.macros_path.clone();
-    std::fs::write(
-        &path,
-        r#"{"u":{"steps":[{"kind":"Mouse","button":"left"}]}}"#,
-    )
-    .unwrap();
-    app.macro_registers = crate::macros::load(&path);
-
-    type_keys(&mut app, "@u");
-    assert!(
-        app.status.contains("no steps this version can replay"),
-        "an all-unknown macro says so, got {:?}",
-        app.status
-    );
-    assert_eq!(app.editor.lines[0], "one", "and nothing ran");
-}
-
-#[test]
-fn an_unknown_step_kind_does_not_brick_the_whole_store() {
-    // A macros.json written by a newer croft must lose the step it names,
-    // not every register in the file — serde's tagged enums fail the WHOLE
-    // parse on an unknown tag without a catch-all, which would also block
-    // every future save (the store refuses to overwrite what it cannot read).
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("macros.json");
-    std::fs::write(
-        &path,
-        r#"{"a":{"steps":[{"kind":"Text","text":"hi"}]},
-            "b":{"steps":[{"kind":"Mouse","button":"left"}]}}"#,
-    )
-    .unwrap();
-
-    let loaded = crate::macros::load(&path);
-    assert!(
-        loaded.contains_key("a"),
-        "the readable register survives: {loaded:?}"
-    );
-    assert_eq!(
-        loaded.get("a").map(|m| m.len()),
-        Some(2),
-        "and still replays its own keys"
-    );
-    // The unknown step is inert rather than fatal.
-    assert_eq!(
-        loaded.get("b").map(|m| m.key_events().len()),
-        Some(0),
-        "an unknown step kind replays as nothing"
-    );
-    // Saves still work, so the store is not permanently locked.
-    assert!(
-        crate::macros::save_register(&path, "c", loaded.get("a").cloned().unwrap()).is_ok(),
-        "an unknown kind elsewhere in the file must not block writes"
-    );
-}
-
-#[test]
-fn a_replay_aborts_visibly_and_keeps_earlier_iterations() {
-    // The issue requires an abort to leave prior iterations intact. Budget
-    // refusal is the reachable abort in a test: assert it refuses without
-    // running anything rather than spinning.
-    let (mut app, tmp) = vim_app("one\n");
-    app.macros_path = tmp.path().join("macros.json");
-    let mut big = crate::macros::Macro::default();
-    for _ in 0..10 {
-        big.push_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
-    }
-    app.macro_registers.insert("z".into(), big);
-    let before = app.editor.lines[0].clone();
-
-    type_keys(&mut app, "99999@z");
-    assert!(
-        app.status.contains("refused"),
-        "a replay past the budget is refused visibly, got {:?}",
-        app.status
-    );
-    assert_eq!(
-        app.editor.lines[0], before,
-        "and nothing ran, rather than half of it"
-    );
-}
-
-/// #1464: a paste is one macro step but inserts all of its text, so its
-/// characters count against the replay budget: a 10 KB paste times 100 is
-/// refused, not a megabyte typed into the buffer.
-#[test]
-fn a_macro_paste_counts_its_characters_against_the_replay_budget() {
-    let (mut app, tmp) = vim_app("one\n");
-    app.macros_path = tmp.path().join("macros.json");
-    let mut big = crate::macros::Macro::default();
-    big.push_paste(&"x".repeat(10_000));
-    app.macro_registers.insert("z".into(), big);
-    let before = app.editor.lines[0].clone();
-    type_keys(&mut app, "100@z");
-    assert!(
-        app.status.contains("refused"),
-        "a replay past the budget is refused visibly, got {:?}",
-        app.status
-    );
-    assert_eq!(app.editor.lines[0], before, "and nothing ran");
-}
-
-#[test]
-fn a_non_register_key_after_q_aborts_the_gesture() {
-    // The per-character handlers only see plain chars, so an arrow key after
-    // `q` used to return at the motion arms with `pending_record` still set —
-    // and the next letter typed would silently start a recording nobody
-    // asked for. Vim aborts the gesture on a non-register key.
-    let (mut app, tmp) = vim_app("one\ntwo\nthree\n");
-    app.macros_path = tmp.path().join("macros.json");
-    app.editor.cursor_row = 0;
-    app.editor.cursor_col = 0;
-
-    type_char(&mut app, 'q');
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    assert!(
-        app.macro_recording.is_none(),
-        "the arrow key aborts the pending register gesture"
-    );
-
-    // The following letter must be an ordinary motion, not a register name.
-    type_char(&mut app, 'j');
-    assert!(
-        app.macro_recording.is_none(),
-        "and does not retroactively start a recording"
-    );
-}
-
-#[test]
-fn a_replayed_key_is_never_recorded_into_the_macro_producing_it() {
-    // Replay feeds keys back through handle_key, so without the re-entrancy
-    // guard a macro would grow while replaying and never terminate.
-    let (mut app, tmp) = vim_app("one\ntwo\n");
-    app.macros_path = tmp.path().join("macros.json");
-    type_keys(&mut app, "qa");
-    type_keys(&mut app, "IX");
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    type_char(&mut app, 'q');
-    let recorded_len = app.macro_registers.get("a").unwrap().len();
-
-    type_keys(&mut app, "@a");
-    assert_eq!(
-        app.macro_registers.get("a").unwrap().len(),
-        recorded_len,
-        "replaying must not append to the register it is replaying"
-    );
-}
-
-/// Record the issue's macro on line one of `lines`: End, `: `, a terminal
-/// paste of `paste`, ` ok`, Down. Then replay it once on the next line.
-fn record_and_replay_a_macro_with_a_paste(lines: &[&str], paste: &str) -> App {
-    use crate::widgets::command_palette::Command;
-    let mut app = editor_app_with_lines(lines);
-    app.run_command(Command::MacroStartStopRecording);
-    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
-        .unwrap();
-    type_keys(&mut app, ": ");
-    app.handle_paste(paste);
-    type_keys(&mut app, " ok");
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    app.run_command(Command::MacroStartStopRecording);
-    app.run_command(Command::MacroReplayLast);
-    app
-}
-
-/// #1464: a terminal paste made while recording is part of the macro, and
-/// replay pastes the same text at the new caret.
-#[test]
-fn a_paste_while_recording_a_macro_replays_at_the_new_caret() {
-    let app = record_and_replay_a_macro_with_a_paste(&["alpha", "beta", "gamma"], "PASTED");
-    assert_eq!(app.editor.lines[0], "alpha: PASTED ok");
-    assert_eq!(
-        app.editor.lines[1], "beta: PASTED ok",
-        "the replay pastes too"
-    );
-    assert_eq!(app.editor.lines[2], "gamma");
-}
-
-/// #1464: a multi-line paste replays as pasted. Typed back key by key, its
-/// newlines would pick up the editor's auto-indent line by line.
-#[test]
-fn a_multi_line_paste_in_a_macro_replays_with_its_indentation() {
-    let paste = "{\n  x: 1,\n}";
-    let app = record_and_replay_a_macro_with_a_paste(&["  a", "  b", "  c"], paste);
-    let first: Vec<&str> = app.editor.lines[0..3].iter().map(String::as_str).collect();
-    assert_eq!(
-        first,
-        ["  a: {", "  x: 1,", "} ok"],
-        "the recording pasted as is"
-    );
-    let replayed: Vec<&str> = app.editor.lines[3..6].iter().map(String::as_str).collect();
-    assert_eq!(
-        replayed,
-        ["  b: {", "  x: 1,", "} ok"],
-        "and so does the replay"
-    );
-}
-
-/// #1464: the paste is one step of its own, between the typing around it.
-#[test]
-fn a_paste_is_recorded_as_one_step_of_its_own() {
-    use crate::macros::Step;
-    use crate::widgets::command_palette::Command;
-    let mut app = editor_app_with_lines(&["alpha"]);
-    app.run_command(Command::MacroStartStopRecording);
-    type_keys(&mut app, "ab");
-    app.handle_paste("P\nQ");
-    type_keys(&mut app, "c");
-    app.run_command(Command::MacroStartStopRecording);
-    let steps = app.macro_last.as_ref().expect("recorded").steps.clone();
-    assert_eq!(
-        steps,
-        vec![
-            Step::Text { text: "ab".into() },
-            Step::Paste {
-                text: "P\nQ".into()
-            },
-            Step::Text { text: "c".into() },
-        ]
-    );
-}
-
-/// #1464 negative: a paste into another pane while recording is not part
-/// of the macro, which captures the editor only, and the Macros channel
-/// says it was skipped, as it does for keys: by size, never its text.
-#[test]
-fn a_paste_into_another_pane_while_recording_is_skipped_and_logged() {
-    use crate::widgets::command_palette::Command;
-    let mut app = editor_app_with_lines(&["alpha"]);
-    app.run_command(Command::MacroStartStopRecording);
-    type_keys(&mut app, "x");
-    app.focus_pane(Pane::Tree);
-    app.handle_paste("SKIPPED-PASTE-1464");
-    app.focus_pane(Pane::Editor);
-    app.run_command(Command::MacroStartStopRecording);
-    let steps = app.macro_last.as_ref().expect("recorded").steps.clone();
-    assert_eq!(steps, vec![crate::macros::Step::Text { text: "x".into() }]);
-    let logged = crate::output::snapshot("Macros").unwrap_or_default();
-    assert!(
-        logged
-            .iter()
-            .any(|l| l.text.contains("skipped a paste of 18 chars")),
-        "{logged:?}"
-    );
-    assert!(
-        !logged.iter().any(|l| l.text.contains("SKIPPED-PASTE-1464")),
-        "the pasted text itself stays out of the log"
-    );
-}
-
-/// #1464 negative: a paste the editor's find bar takes while recording never
-/// reached the document, so the macro does not record it and its replay
-/// does not insert it into the text.
-#[test]
-fn a_paste_into_the_find_bar_is_not_recorded_into_the_macro() {
-    use crate::widgets::command_palette::Command;
-    let mut app = editor_app_with_lines(&["a", "b"]);
-    app.run_command(Command::MacroStartStopRecording);
-    app.open_editor_find();
-    assert!(app.focus == Pane::Editor);
-    app.handle_paste("QUERY");
-    app.editor_find = None;
-    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
-        .unwrap();
-    app.run_command(Command::MacroStartStopRecording);
-    app.run_command(Command::MacroReplayLast);
-    assert!(
-        app.editor.lines.iter().all(|l| !l.contains("QUERY")),
-        "{:?}",
-        app.editor.lines
-    );
-}
-
-/// #1464 negative: a replayed paste is not recorded again into the macro
-/// replaying it, and pasting with no recording records nothing.
-#[test]
-fn a_replayed_paste_is_never_recorded_again() {
-    let mut app = record_and_replay_a_macro_with_a_paste(&["a", "b"], "P");
-    let len = app.macro_last.as_ref().unwrap().steps.len();
-    app.handle_paste("Z");
-    assert_eq!(app.macro_last.as_ref().unwrap().steps.len(), len);
-    assert!(app.macro_recording.is_none());
-}
-
-#[test]
-fn an_empty_recording_is_discarded_rather_than_clobbering_a_good_macro() {
-    let (mut app, tmp) = vim_app("x\n");
-    app.macros_path = tmp.path().join("macros.json");
-    type_keys(&mut app, "qa");
-    type_keys(&mut app, "IZ");
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    type_char(&mut app, 'q');
-    let good = app.macro_registers.get("a").cloned().unwrap();
-
-    // Start and immediately stop: nothing recorded.
-    type_keys(&mut app, "qa");
-    type_char(&mut app, 'q');
-    assert_eq!(
-        app.macro_registers.get("a"),
-        Some(&good),
-        "an empty recording must not replace a useful register"
-    );
-}
-
-#[test]
-fn a_macro_recorded_in_vim_mode_replays_from_the_palette() {
-    // The registers and the palette's "last macro" are one store, so the two
-    // entry points are interchangeable — the issue calls this out explicitly.
-    let (mut app, tmp) = vim_app("one\ntwo\n");
-    app.macros_path = tmp.path().join("macros.json");
-    type_keys(&mut app, "qa");
-    type_keys(&mut app, "IX");
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    type_char(&mut app, 'j');
-    type_char(&mut app, 'q');
-
-    app.run_command(crate::widgets::command_palette::Command::MacroReplayLast);
-    assert_eq!(
-        app.editor.lines[1], "Xtwo",
-        "the palette replays what vim recorded"
-    );
-}
-
-#[test]
-fn a_register_survives_a_restart_through_macros_json() {
-    let (mut app, tmp) = vim_app("one\n");
-    let path = tmp.path().join("macros.json");
-    app.macros_path = path.clone();
-    type_keys(&mut app, "qa");
-    type_keys(&mut app, "IX");
-    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
-        .unwrap();
-    type_char(&mut app, 'q');
-
-    // A fresh load of the store sees the register, which is what App::new does.
-    let reloaded = crate::macros::load(&path);
-    assert_eq!(
-        reloaded.get("a"),
-        app.macro_registers.get("a"),
-        "the register was persisted, not just held in memory"
-    );
-}
-
-#[test]
-fn rename_symbol_key_is_plain_f2_only() {
-    assert!(is_rename_symbol_key(key(KeyCode::F(2), KeyModifiers::NONE)));
-    // Modified F2 is Change All Occurrences, not Rename Symbol.
-    assert!(!is_rename_symbol_key(key(
-        KeyCode::F(2),
-        KeyModifiers::SUPER
-    )));
-    assert!(!is_rename_symbol_key(key(
-        KeyCode::F(2),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_rename_symbol_key(key(
-        KeyCode::F(3),
-        KeyModifiers::NONE
-    )));
-}
-
-#[test]
-fn format_document_key_is_cmd_opt_shift_f() {
-    // VS Code "Format Document" is Shift+Alt+F; croft forwards it as the
-    // Cmd+Opt+Shift+F chord (modifier byte 12) so it reaches the editor over
-    // iTerm2's GlobalKeyMap and Ghostty's csi: keybind alike.
-    assert!(is_format_document_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    // Linux / Termux fold the command modifier onto Ctrl.
-    assert!(is_format_document_key(key(
-        KeyCode::Char('f'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    // Any missing modifier, or a different letter, is not the chord.
-    assert!(!is_format_document_key(key(
-        KeyCode::Char('F'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(!is_format_document_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-}
-
-/// #2647: three Cmd/Ctrl+Shift checks did not rule out Opt, so they took
-/// the Opt+Shift chord of another command, ahead of it. Pressed end to end,
-/// each Opt+Shift chord now reaches its own command, with Cmd (a Mac) and
-/// with Ctrl (elsewhere), and the Shift chords keep theirs.
-#[test]
-fn opt_shift_chords_reach_their_own_commands_not_the_shift_chords() {
-    for (name, cmd) in [
-        ("Cmd", KeyModifiers::SUPER),
-        ("Ctrl", KeyModifiers::CONTROL),
-    ] {
-        let opt_shift = cmd | KeyModifiers::ALT | KeyModifiers::SHIFT;
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("main.rs");
-        std::fs::write(&file, "fn main() {\n    let x = 1;\n}\n").unwrap();
-        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-        app.lsp.manager = None;
-        app.editor.open_pinned(&file).unwrap();
-        app.focus_pane(Pane::Editor);
-        let side = app.sidebar_view;
-        let terminals = app.terminals.len();
-
-        // Format Document, not the Search view.
-        app.handle_key(key(KeyCode::Char('F'), opt_shift)).unwrap();
-        assert_eq!(app.sidebar_view, side, "{name}+Opt+Shift+F opened Search");
-        assert!(app.focus == Pane::Editor, "{name}+Opt+Shift+F moved focus");
-        assert_eq!(app.status, "No language server for this file");
-
-        // Convert Indentation to Tabs, not a terminal split.
-        app.handle_key(key(KeyCode::Char('T'), opt_shift)).unwrap();
-        assert_eq!(app.terminals.len(), terminals, "{name}+Opt+Shift+T split");
-        assert_eq!(app.editor.lines[1], "\tlet x = 1;");
-        assert_eq!(app.status, "Converted indentation to tabs");
-
-        // Debug: Switch Session with none running leaves the caret alone.
-        (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
-        app.handle_key(key(KeyCode::Char('G'), opt_shift)).unwrap();
-        let caret = (app.editor.cursor_row, app.editor.cursor_col);
-        assert_eq!(caret, (0, 0), "{name}+Opt+Shift+G moved the caret");
-
-        // The Shift chords without Opt keep their own commands.
-        let shift = cmd | KeyModifiers::SHIFT;
-        assert!(is_search_jump_key(key(KeyCode::Char('F'), shift)));
-        assert!(is_vim_goto_bottom(key(KeyCode::Char('G'), shift)));
-    }
-    let ctrl_shift_t = key(
-        KeyCode::Char('T'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-    );
-    assert!(is_terminal_split_key(ctrl_shift_t), "the older split chord");
-}
-
-#[test]
-fn go_to_definition_key_is_f12_without_shift() {
-    assert!(is_go_to_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::NONE
-    )));
-    // Alt+F12 is Peek Definition now (#115): the fold-noise tolerance the
-    // plain jump used to extend to a stray ALT bit moved onto the peek,
-    // which is the strictly less disruptive consumer.
-    assert!(!is_go_to_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::ALT
-    )));
-    // Shift+F12 is Declaration, Ctrl+F12 is Type Definition, Cmd+F12 (SUPER) is
-    // Implementations; none of the three is Definition.
-    assert!(!is_go_to_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT
-    )));
-    assert!(!is_go_to_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_go_to_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SUPER
-    )));
-    assert!(!is_go_to_definition_key(key(
-        KeyCode::F(11),
-        KeyModifiers::NONE
-    )));
-}
-
-#[test]
-fn go_to_references_key_is_shift_f12() {
-    // VS Code's real binding: Shift+F12 = Go to References.
-    assert!(is_go_to_references_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT
-    )));
-    // Plain F12 is Definition, not References.
-    assert!(!is_go_to_references_key(key(
-        KeyCode::F(12),
-        KeyModifiers::NONE
-    )));
-    // Ctrl+Shift+F12 is Declaration, not References; the Ctrl bit must split
-    // them when both Shift and Ctrl are reported.
-    assert!(!is_go_to_references_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT | KeyModifiers::CONTROL
-    )));
-    // Cmd+F12 is Implementations.
-    assert!(!is_go_to_references_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT | KeyModifiers::SUPER
-    )));
-    assert!(!is_go_to_references_key(key(
-        KeyCode::F(2),
-        KeyModifiers::SHIFT
-    )));
-}
-
-#[test]
-fn go_to_declaration_key_is_ctrl_shift_f12() {
-    // Declaration moved off bare Shift+F12 (now References) to Ctrl+Shift+F12.
-    assert!(is_go_to_declaration_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT | KeyModifiers::CONTROL
-    )));
-    // Plain F12 is Definition.
-    assert!(!is_go_to_declaration_key(key(
-        KeyCode::F(12),
-        KeyModifiers::NONE
-    )));
-    // Bare Shift+F12 is now References, not Declaration.
-    assert!(!is_go_to_declaration_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT
-    )));
-    // Ctrl+F12 (no Shift) is Type Definition, not Declaration.
-    assert!(!is_go_to_declaration_key(key(
-        KeyCode::F(12),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_go_to_declaration_key(key(
-        KeyCode::F(2),
-        KeyModifiers::SHIFT | KeyModifiers::CONTROL
-    )));
-}
-
-#[test]
-fn go_to_type_definition_key_is_ctrl_f12() {
-    assert!(is_go_to_type_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::CONTROL
-    )));
-    // Plain F12 (Definition) and Shift+F12 (References) are not Type Definition.
-    assert!(!is_go_to_type_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_go_to_type_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT
-    )));
-    // Ctrl+Shift+F12 is Declaration, not Type Definition.
-    assert!(!is_go_to_type_definition_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT | KeyModifiers::CONTROL
-    )));
-    assert!(!is_go_to_type_definition_key(key(
-        KeyCode::F(11),
-        KeyModifiers::CONTROL
-    )));
-}
-
-#[test]
-fn go_to_implementation_key_is_cmd_f12() {
-    assert!(is_go_to_implementation_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SUPER
-    )));
-    // Plain F12 (Definition), Shift+F12 (References) and Ctrl+F12 (Type
-    // Definition) are not Implementations.
-    assert!(!is_go_to_implementation_key(key(
-        KeyCode::F(12),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_go_to_implementation_key(key(
-        KeyCode::F(12),
-        KeyModifiers::SHIFT
-    )));
-    assert!(!is_go_to_implementation_key(key(
-        KeyCode::F(12),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_go_to_implementation_key(key(
-        KeyCode::F(11),
-        KeyModifiers::SUPER
-    )));
-}
-
-#[test]
-fn shortcut_for_returns_expected_shortcuts_for_editor_symbol_actions() {
-    // Every editor symbol-menu row must advertise a working accelerator.
-    assert_eq!(
-        shortcut_for(&MenuAction::GoToDefinitionAt { row: 0, col: 0 }),
-        Some("F12")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::GoToReferencesAt { row: 0, col: 0 }),
-        Some("⇧F12")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::GoToDeclarationAt { row: 0, col: 0 }),
-        Some("⌃⇧F12")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::GoToTypeDefinitionAt { row: 0, col: 0 }),
-        Some("⌃F12")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::GoToImplementationAt { row: 0, col: 0 }),
-        Some("⌘F12")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::RenameSymbolAt { row: 0, col: 0 }),
-        Some("F2")
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::ChangeAllOccurrencesAt { row: 0, col: 0 }),
-        Some("⌘F2")
-    );
-}
-
-#[test]
-fn cmd_k_o_chords_route_to_the_new_window_actions() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Blank/unsaved buffer: the chord is still handled, but the action refuses
-    // (no path), so no real window is spawned during the test.
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-
-    // Cmd+K O -> Copy into New Window.
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('o'), KeyModifiers::NONE)));
-    assert!(
-        app.status.contains("save the file first"),
-        "Cmd+K O routes to Copy into New Window: {}",
-        app.status
-    );
-
-    // Cmd+K Shift+O -> Move into New Window.
-    app.status.clear();
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('o'), KeyModifiers::SHIFT)));
-    assert!(
-        app.status.contains("save the file first"),
-        "Cmd+K Shift+O routes to Move into New Window: {}",
-        app.status
-    );
-}
-
-#[test]
-fn cmd_k_backslash_chord_splits_the_editor_up() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
-    app.handle_key(key(KeyCode::Char('\\'), KeyModifiers::SUPER))
-        .unwrap();
-    assert_eq!(
-        app.editor_layout.root_split_dir(),
-        Some(editor_layout::SplitDir::Vertical),
-        "Cmd+K Cmd+\\ splits the editor vertically"
-    );
-    assert_eq!(
-        app.editor_layout.active_dfs_index(),
-        0,
-        "Cmd+K Cmd+\\ = Split Up (new group above); plain Cmd+\\ stays Split Right"
-    );
-}
-
-#[test]
-fn cmd_k_shift_backslash_chord_splits_in_group() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    app.handle_key(key(
-        KeyCode::Char('\\'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT,
-    ))
-    .unwrap();
-    assert_eq!(
-        app.editor_layout.leaf_count(),
-        2,
-        "Cmd+K Shift+Cmd+\\ (Split in Group) opens a second view beside the file"
-    );
-}
-
-/// Cmd+K then the leader's second key, as the chord tests above press it.
-fn cmd_k_then(app: &mut App, second: KeyEvent) {
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_some(), "Cmd+K arms the chord leader");
-    app.handle_key(second).unwrap();
-}
-
-/// Cmd+K Opt+arrow splits toward that side (#871), as Cmd+Opt+arrow focuses
-/// the group there: the new group is on the arrow's side and has focus.
-#[test]
-fn cmd_k_opt_arrows_split_the_editor_toward_the_arrow() {
-    for (arrow, dir, first) in [
-        (KeyCode::Up, editor_layout::SplitDir::Vertical, true),
-        (KeyCode::Down, editor_layout::SplitDir::Vertical, false),
-        (KeyCode::Left, editor_layout::SplitDir::Horizontal, true),
-        (KeyCode::Right, editor_layout::SplitDir::Horizontal, false),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
-        cmd_k_then(&mut app, key(arrow, KeyModifiers::ALT));
-        assert_eq!(app.editor_layout.root_split_dir(), Some(dir), "{arrow:?}");
-        assert_eq!(
-            app.editor_layout.active_dfs_index(),
-            if first { 0 } else { 1 },
-            "Cmd+K Opt+{arrow:?}: the new group is on that side"
-        );
-    }
-}
-
-/// Cmd+K Shift+M is View: Toggle Minimap Side (#871): each press moves the
-/// strip to the other edge.
-#[test]
-fn cmd_k_shift_m_moves_the_minimap_to_the_other_edge() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "a.txt", "hi");
-    let start = app.minimap.side;
-    let shift_m = key(KeyCode::Char('M'), KeyModifiers::SHIFT);
-    cmd_k_then(&mut app, shift_m);
-    assert!(app.minimap.side != start, "the first press moves it");
-    assert!(!app.terminal_maximized, "not Cmd+K M's terminal maximize");
-    cmd_k_then(&mut app, shift_m);
-    assert!(app.minimap.side == start, "the second press moves it back");
-}
-
-#[test]
-fn editor_split_key_is_cmd_backslash_only() {
-    assert!(is_editor_split_key(key(
-        KeyCode::Char('\\'),
-        KeyModifiers::SUPER
-    )));
-    // Bare backslash is a literal character, not a split.
-    assert!(!is_editor_split_key(key(
-        KeyCode::Char('\\'),
-        KeyModifiers::NONE
-    )));
-    // Modified variants are reserved for other (future) chords.
-    assert!(!is_editor_split_key(key(
-        KeyCode::Char('\\'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-}
-
-#[test]
-fn focus_group_keys_are_cmd_opt_arrows_disjoint_from_word_motion() {
-    assert!(is_focus_group_left_key(key(
-        KeyCode::Left,
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(is_focus_group_right_key(key(
-        KeyCode::Right,
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    // Plain Opt+Arrow is editor word-motion, NOT group focus.
-    assert!(!is_focus_group_left_key(key(
-        KeyCode::Left,
-        KeyModifiers::ALT
-    )));
-    assert!(!is_focus_group_right_key(key(
-        KeyCode::Right,
-        KeyModifiers::ALT
-    )));
-}
-
-#[test]
-fn cmd_active_rejects_bare_modifiers() {
-    assert!(!cmd_active(KeyModifiers::NONE, true));
-    assert!(!cmd_active(KeyModifiers::ALT, true));
-    assert!(!cmd_active(KeyModifiers::SHIFT, true));
-}
-
-/// #360, byte level: the terminal session store is written to disk and
-/// replayed next launch, so a key that was on screen must not be in it.
-#[test]
-fn the_session_store_holds_the_mask_not_the_key() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.terminal_session_path = tmp.path().join("terminal-sessions.json");
-    let term = crate::widgets::terminal::PtyTerminal::new_with_transcript(
-        tmp.path(),
-        &[String::from("key AKIAIOSFODNN7EXAMPLE end")],
-    )
-    .unwrap();
-    // The transcript is painted into the grid during the spawn, before
-    // the child can write, so the save sees it at once.
-    app.insert_terminal(term);
-    app.save_terminal_session();
-    let store = std::fs::read_to_string(&app.terminal_session_path).unwrap();
-    assert!(
-        !store.contains("AKIAIOSFODNN7EXAMPLE"),
-        "the key leaked to disk: {store}"
-    );
-    assert!(
-        store.contains("key \u{2022}"),
-        "the mask was stored in its place: {store}"
-    );
-}
-
-// ---- New VS Code feature keybinding predicates ----
-
-#[test]
-fn command_palette_key_is_cmd_or_ctrl_shift_p() {
-    assert!(is_command_palette_key(key(
-        KeyCode::Char('p'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(is_command_palette_key(key(
-        KeyCode::Char('p'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT
-    )));
-    // Cmd+P (no Shift) is Quick Open, not the palette.
-    assert!(!is_command_palette_key(key(
-        KeyCode::Char('p'),
-        KeyModifiers::SUPER
-    )));
-    // Alt disqualifies it.
-    assert!(!is_command_palette_key(key(
-        KeyCode::Char('p'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT | KeyModifiers::ALT
-    )));
-}
-
-#[test]
-fn go_to_symbol_key_is_cmd_or_ctrl_shift_o() {
-    assert!(is_go_to_symbol_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(is_go_to_symbol_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::CONTROL | KeyModifiers::SHIFT
-    )));
-    // Cmd+O (no Shift) is open-line-below, not Go to Symbol.
-    assert!(!is_go_to_symbol_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::SUPER
-    )));
-}
-
-#[test]
-fn toggle_line_comment_key_is_cmd_or_ctrl_slash() {
-    assert!(is_toggle_line_comment_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_toggle_line_comment_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::CONTROL
-    )));
-    assert!(!is_toggle_line_comment_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::NONE
-    )));
-    assert!(!is_toggle_line_comment_key(key(
-        KeyCode::Char('/'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-}
-
-#[test]
-fn toggle_block_comment_key_is_shift_alt_a() {
-    assert!(is_toggle_block_comment_key(key(
-        KeyCode::Char('a'),
-        KeyModifiers::SHIFT | KeyModifiers::ALT
-    )));
-    assert!(is_toggle_block_comment_key(key(
-        KeyCode::Char('A'),
-        KeyModifiers::SHIFT | KeyModifiers::ALT
-    )));
-    // Alt alone (no Shift) is not the chord.
-    assert!(!is_toggle_block_comment_key(key(
-        KeyCode::Char('a'),
-        KeyModifiers::ALT
-    )));
-    // The command modifier disqualifies it.
-    assert!(!is_toggle_block_comment_key(key(
-        KeyCode::Char('a'),
-        KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::SUPER
-    )));
-}
-
-#[test]
-fn toggle_wrap_key_is_alt_z() {
-    assert!(is_toggle_wrap_key(key(
-        KeyCode::Char('z'),
-        KeyModifiers::ALT
-    )));
-    assert!(!is_toggle_wrap_key(key(
-        KeyCode::Char('z'),
-        KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    assert!(!is_toggle_wrap_key(key(
-        KeyCode::Char('z'),
-        KeyModifiers::NONE
-    )));
-}
-
-#[test]
-fn run_selected_text_key_is_alt_x() {
-    assert!(is_run_selected_text_key(key(
-        KeyCode::Char('x'),
-        KeyModifiers::ALT
-    )));
-    assert!(!is_run_selected_text_key(key(
-        KeyCode::Char('x'),
-        KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    assert!(!is_run_selected_text_key(key(
-        KeyCode::Char('x'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT
-    )));
-    assert!(!is_run_selected_text_key(key(
-        KeyCode::Char('x'),
-        KeyModifiers::NONE
-    )));
-}
-
-#[test]
-fn switch_header_source_key_is_alt_o() {
-    assert!(is_switch_header_source_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::ALT
-    )));
-    assert!(!is_switch_header_source_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    assert!(!is_switch_header_source_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::NONE
-    )));
-}
-
-// --- Bookmarks ------------------------------------------------------------
-
-#[test]
-fn bookmark_chords_are_disjoint_from_the_chords_they_sit_beside() {
-    // Toggle is Cmd+Opt+Shift+K; plain Cmd+Shift+K is still Delete Line.
-    assert!(is_toggle_bookmark_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    assert!(!is_delete_line_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    assert!(!is_toggle_bookmark_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-
-    // Next/previous are Cmd+Opt+. and Cmd+Opt+, — Quick Fix (Cmd+.) excludes
-    // Alt, so the two dot chords never fire together.
-    assert!(is_next_bookmark_key(key(
-        KeyCode::Char('.'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(!is_quick_fix_key(key(
-        KeyCode::Char('.'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(!is_next_bookmark_key(key(
-        KeyCode::Char('.'),
-        KeyModifiers::SUPER
-    )));
-    assert!(is_prev_bookmark_key(key(
-        KeyCode::Char(','),
-        KeyModifiers::CONTROL | KeyModifiers::ALT
-    )));
-    assert!(!is_prev_bookmark_key(key(
-        KeyCode::Char(','),
-        KeyModifiers::ALT
-    )));
-}
-
-// --- Emmet: Expand Abbreviation -------------------------------------------
-
-#[test]
-fn cmd_opt_shift_e_is_the_emmet_expand_chord() {
-    assert!(is_emmet_expand_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    // Termux / Linux forward SUPER as CONTROL.
-    assert!(is_emmet_expand_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-    // Each modifier is load-bearing: dropping any one must not expand.
-    assert!(!is_emmet_expand_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::SUPER | KeyModifiers::ALT
-    )));
-    assert!(!is_emmet_expand_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::SUPER | KeyModifiers::SHIFT
-    )));
-    assert!(!is_emmet_expand_key(key(
-        KeyCode::Char('e'),
-        KeyModifiers::NONE
-    )));
-    // And it is the E chord specifically, not any Cmd+Opt+Shift letter.
-    assert!(!is_emmet_expand_key(key(
-        KeyCode::Char('w'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT
-    )));
-}
-
-#[test]
-fn the_toggle_chord_marks_the_cursor_line_and_says_so() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "notes.rs", "a\nb\nc\nd\n");
-    app.editor.cursor_row = 2;
-    app.handle_editor_key(key(
-        KeyCode::Char('k'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    ));
-    assert_eq!(app.editor.bookmarked_lines(), vec![3]);
-    assert!(
-        app.status.contains("line 3"),
-        "the status must name the line; was {:?}",
-        app.status
-    );
-}
-
-#[test]
-fn bookmark_clear_chord_is_cmd_opt_shift_b_and_clears_the_file() {
-    assert!(is_clear_bookmarks_key(key(
-        KeyCode::Char('b'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    )));
-    assert!(is_clear_bookmarks_key(key(
-        KeyCode::Char('B'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    )));
-    assert!(!is_clear_bookmarks_key(key(
-        KeyCode::Char('b'),
-        KeyModifiers::SUPER | KeyModifiers::ALT,
-    )));
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = app_with_open_file(tmp.path(), "notes.rs", "1\n2\n3\n");
-    for row in [0, 2] {
-        app.editor.cursor_row = row;
-        app.editor.toggle_bookmark();
-    }
-    app.handle_editor_key(key(
-        KeyCode::Char('b'),
-        KeyModifiers::SUPER | KeyModifiers::ALT | KeyModifiers::SHIFT,
-    ));
-    assert!(app.editor.bookmarked_lines().is_empty());
-    assert_eq!(app.status, "Cleared 2 bookmarks");
-}
-
-#[test]
-fn a_user_keybinding_overrides_and_runs_the_bound_command() {
-    // A chord in keybindings.json is consulted ahead of the built-in handlers
-    // and dispatches the palette command it names.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap =
-        crate::keymap::Keymap::from_json(r#"[{ "key": "ctrl+alt+g", "command": "show_search" }]"#);
-    assert_ne!(app.sidebar_view, SidebarView::Search);
-    app.handle_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert_eq!(
-        app.sidebar_view,
-        SidebarView::Search,
-        "the bound chord must run Show Search via run_command"
-    );
-}
-
-#[test]
-fn a_user_keybinding_is_ignored_while_the_terminal_is_focused() {
-    // The terminal needs its raw control keys, so the keymap must not fire there.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap =
-        crate::keymap::Keymap::from_json(r#"[{ "key": "ctrl+alt+g", "command": "show_search" }]"#);
-    app.focus = Pane::Terminal;
-    app.handle_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert_ne!(
-        app.sidebar_view,
-        SidebarView::Search,
-        "a bound chord must be inert while the terminal is focused"
-    );
-}
-
-/// The `file` key in a snapshot request comes straight off the wire: a
-/// traversing or absolute key must never resolve outside the workspace, or
-/// any guest (the MCP collab agent included) could make the owner read,
-/// broadcast, and even edit arbitrary files it can reach.
-#[test]
-fn a_traversing_wire_file_key_is_declined() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("workspace");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(tmp.path().join("secret.txt"), "SECRET").unwrap();
-    std::fs::write(root.join("inner.txt"), "inner").unwrap();
-    let mut app = App::new(root.clone()).unwrap();
-    assert_eq!(
-        app.owner_buffer_text(&root, "../secret.txt"),
-        None,
-        "a traversing wire key must not escape the workspace root"
-    );
-    assert_eq!(
-        app.owner_buffer_text(&root, "sub/../../secret.txt"),
-        None,
-        "a mid-path traversal must not escape the workspace root"
-    );
-    assert_eq!(
-        app.owner_buffer_text(&root, "/etc/hosts"),
-        None,
-        "an absolute wire key must not leave the workspace root"
-    );
-    assert_eq!(
-        app.owner_buffer_text(&root, "inner.txt").as_deref(),
-        Some("inner"),
-        "a plain relative key still resolves"
-    );
-}
-
-#[test]
-fn f12_family_chords_route_alt_to_peek() {
-    let plain = crossterm::event::KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE);
-    let alt = crossterm::event::KeyEvent::new(KeyCode::F(12), KeyModifiers::ALT);
-    assert!(is_go_to_definition_key(plain) && !is_peek_definition_key(plain));
-    assert!(is_peek_definition_key(alt) && !is_go_to_definition_key(alt));
-    let shift_alt =
-        crossterm::event::KeyEvent::new(KeyCode::F(12), KeyModifiers::ALT | KeyModifiers::SHIFT);
-    assert!(
-        !is_peek_definition_key(shift_alt),
-        "peek requires ALT alone in the F12 family"
-    );
-}
-
 #[test]
 fn a_rebound_chord_runs_go_to_definition_and_rename_symbol() {
     // #1212: keybindings.json rows naming the caret-driven LSP actions were
@@ -3232,219 +2355,517 @@ fn a_rebound_chord_runs_go_to_definition_and_rename_symbol() {
     assert_eq!(app.status, "Preparing rename…");
 }
 
+/// #852 (comment 3): the tab commands bind from keybindings.json like any
+/// palette command, which gives Close Others (no chord of its own) and Pin
+/// a key on Linux without Super.
 #[test]
-fn the_bound_go_to_definition_follows_a_document_link_like_the_builtin() {
-    use crate::lsp::manager::DocumentLinkItem;
-    // A bound gesture is meant to be able to REPLACE the built-in it mirrors,
-    // so it must keep the built-in's #254 precedence: a server-resolved
-    // document link outranks Go to Definition at that spot, because a URL in
-    // a comment has no definition at all. `trigger_definition_at` checks the
-    // link first; the bound command jumped straight to the LSP request, so
-    // rebinding ctrl+click silently regressed link-following.
-    //
-    // Observable is a file:// link, which opens the target in the editor --
-    // fully inert. A web link would reach `open_url` and launch a browser.
-    let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.rs"), "// link here\n").unwrap();
-    std::fs::write(tmp.path().join("b.rs"), "fn target() {}\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&tmp.path().join("a.rs")).unwrap();
-    app.focus_pane(Pane::Editor);
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-
-    let target = lsp_types::Url::from_file_path(tmp.path().join("b.rs")).unwrap();
-    app.editor.apply_document_links(
-        tmp.path().join("a.rs"),
-        vec![DocumentLinkItem {
-            line: 0,
-            character: 3,
-            end_line: 0,
-            end_character: 12,
-            target: target.to_string(),
-        }],
+fn keybindings_json_chords_run_pin_editor_and_close_other_editors() {
+    let (mut app, _tmp) = tabs_app_852(&["a.rs", "b.rs", "c.rs"]);
+    app.keymap = crate::keymap::Keymap::from_json(
+        r#"[
+            { "key": "ctrl+alt+p", "command": "pin_editor" },
+            { "key": "ctrl+alt+o", "command": "close_other_editors" }
+        ]"#,
     );
-
-    let area = app.editor.last_inner;
-    assert!(area.width > 6 && area.height > 1, "editor must be laid out");
-    // Text starts past the line-number gutter: `buffer_pos_at` computes
-    // `last_inner.x + last_gutter_width + 1`, so a column measured from
-    // `area.x` alone lands in the gutter and resolves to the wrong char.
-    let text_x = area.x + app.editor.last_gutter_width + 1;
-    let (col, row) = (text_x + 5, area.y);
-    assert!(
-        app.editor.buffer_pos_at(col, row).is_some(),
-        "the click must resolve to a buffer position, or nothing downstream runs"
-    );
-    let (bl, bc) = app.editor.buffer_pos_at(col, row).unwrap();
+    app.handle_key(key(
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert!(app.editor.pinned, "ctrl+alt+p pins the active c.rs");
+    assert_eq!(tab_names_852(&app.editor), ["c.rs", "a.rs", "b.rs"]);
+    app.editor.select(2);
+    app.handle_key(key(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
     assert_eq!(
-        app.editor.document_link_at(bl, bc),
-        Some(target.as_str()),
-        "the clicked cell must sit INSIDE the link range, or this test cannot \
-         tell link-following from its absence"
-    );
-
-    app.last_mouse_pos = Some((col, row));
-    app.run_command(crate::widgets::command_palette::Command::MouseGoToDefinitionAtClick);
-
-    assert_eq!(
-        app.editor.path.as_deref().and_then(|p| p.file_name()),
-        Some(std::ffi::OsStr::new("b.rs")),
-        "the bound Go to Definition must follow the document link first, as \
-         `trigger_definition_at` does -- a bound gesture that drops the \
-         built-in's link precedence is not a replacement for it"
+        tab_names_852(&app.editor),
+        ["c.rs", "b.rs"],
+        "ctrl+alt+o closes the others, the pinned tab surviving as in the tab menu"
     );
 }
 
+// ---- F1 Shortcuts Modal & Filter -------------------------------------------
+
+/// Pressing F1 opens the shortcuts modal, arms a one-shot popup image clear,
+/// swallows editor keys, scrolls with PageDown/Home, and Esc closes it while
+/// arming another image clear and re-dirtying cached overlays.
 #[test]
-fn the_bound_open_link_works_in_the_editor_not_only_the_terminal() {
-    use crate::lsp::manager::DocumentLinkItem;
-    // `editor` is the DEFAULT `when` region per docs/KEYBINDINGS.md, so the
-    // most natural binding a user writes for this command lands there. It
-    // consulted only the terminal grid (`terminal_url_click` ->
-    // `terminal_file_click`), both of which hit-test `last_inner` of the
-    // TERMINAL, so an editor click could never resolve: it reported
-    // "No link there" over a link that was there.
+fn f1_shortcuts_modal_lifecycle_scroll_key_capture_and_overlay_clearing() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("a.rs"), "// link here\n").unwrap();
-    std::fs::write(tmp.path().join("b.rs"), "fn target() {}\n").unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&tmp.path().join("a.rs")).unwrap();
     app.focus_pane(Pane::Editor);
-    let backend = ratatui::backend::TestBackend::new(120, 40);
-    let mut term = ratatui::Terminal::new(backend).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
+    app.editor.lines = vec![String::from("hello")];
+    app.editor.cursor_col = 5;
 
-    let target = lsp_types::Url::from_file_path(tmp.path().join("b.rs")).unwrap();
-    app.editor.apply_document_links(
-        tmp.path().join("a.rs"),
-        vec![DocumentLinkItem {
-            line: 0,
-            character: 3,
-            end_line: 0,
-            end_character: 12,
-            target: target.to_string(),
-        }],
+    app.handle_key(key(KeyCode::F(1), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.shortcuts_modal.is_some(),
+        "F1 must open the shortcuts panel"
+    );
+    assert!(
+        app.consume_popup_image_clear(),
+        "F1 must arm a one-shot image clear for iTerm2's cached OSC 1337 cells"
+    );
+    assert!(
+        !app.consume_popup_image_clear(),
+        "the image clear flag must be one-shot"
     );
 
-    let area = app.editor.last_inner;
-    assert!(area.width > 6 && area.height > 1, "editor must be laid out");
-    // Text starts past the line-number gutter: `buffer_pos_at` computes
-    // `last_inner.x + last_gutter_width + 1`, so a column measured from
-    // `area.x` alone lands in the gutter and resolves to the wrong char.
-    let text_x = area.x + app.editor.last_gutter_width + 1;
-    let (col, row) = (text_x + 5, area.y);
-    let (bl, bc) = app
-        .editor
-        .buffer_pos_at(col, row)
-        .expect("the click must resolve to a buffer position");
+    // Typed letters do not leak into the editor buffer while the modal is open.
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["hello"]);
+
+    // PageDown and Home scroll the modal.
+    let modal = app.shortcuts_modal.as_mut().unwrap();
+    modal.last_inner_height = 5;
+    modal.last_content_height = 50;
+    app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().scroll, 10);
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().scroll, 0);
+
+    // Esc dismisses the modal, arms an image clear, and re-dirties overlays.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.shortcuts_modal.is_none(),
+        "Esc must dismiss the shortcuts panel"
+    );
+    assert!(
+        app.consume_popup_image_clear(),
+        "Esc must also arm terminal.clear() to wipe modal text cells"
+    );
+    assert!(app.overlays.activity.dirty());
+    assert!(app.overlays.welcome.is_dirty());
+    assert!(app.overlays.hero.is_dirty());
+}
+
+/// `/` enters filter edit mode in the shortcuts modal: Super chords are
+/// ignored, `q` types instead of closing, Backspace and paste edit the query
+/// (stripping newlines), Enter leaves edit mode so pastes are ignored, first
+/// Esc clears the filter, and second Esc closes the modal.
+#[test]
+fn shortcuts_view_filter_typing_paste_and_escape_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.open_shortcuts_modal();
+    let press_key = |app: &mut App, c: KeyCode| {
+        app.handle_key(KeyEvent::new(c, KeyModifiers::NONE))
+            .unwrap()
+    };
+
+    press_key(&mut app, KeyCode::Char('/'));
+    assert!(app.shortcuts_modal.as_ref().unwrap().editing);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER))
+        .unwrap();
     assert_eq!(
-        app.editor.document_link_at(bl, bc),
-        Some(target.as_str()),
-        "the clicked cell must sit inside the link range, or a failure here \
-         would mean 'no link' rather than 'the command ignored the editor'"
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "",
+        "Super chords must not type characters into the filter"
     );
 
-    app.last_mouse_pos = Some((col, row));
-    app.run_command(crate::widgets::command_palette::Command::MouseOpenLinkAtClick);
-
+    for c in "quit".chars() {
+        press_key(&mut app, KeyCode::Char(c));
+    }
     assert_eq!(
-        app.editor.path.as_deref().and_then(|p| p.file_name()),
-        Some(std::ffi::OsStr::new("b.rs")),
-        "Open Link at Click must follow an editor document link. It consulted \
-         only the terminal, so in the DEFAULT `editor` region it was a \
-         permanent no-op that reported {:?}",
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "quit",
+        "q is typed, not a close key"
+    );
+    press_key(&mut app, KeyCode::Backspace);
+    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "qui");
+
+    app.handle_paste("term\n");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "quiterm",
+        "pasting while editing appends to the filter without newlines"
+    );
+
+    press_key(&mut app, KeyCode::Enter);
+    assert!(!app.shortcuts_modal.as_ref().unwrap().editing);
+    app.handle_paste("extra");
+    assert_eq!(
+        app.shortcuts_modal.as_ref().unwrap().filter,
+        "quiterm",
+        "pasting after leaving filter edit mode is ignored"
+    );
+
+    press_key(&mut app, KeyCode::Esc);
+    let m = app.shortcuts_modal.as_ref().expect("first Esc only clears");
+    assert!(m.filter.is_empty());
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.shortcuts_modal.is_none());
+}
+
+// ---- Macros ----------------------------------------------------------------
+
+/// Vim macro recording aborts on a non-register key after `q`, persists
+/// registers to `macros.json`, shares its store with the palette's
+/// `MacroReplayLast`, never records replayed keys back into the register, and
+/// discards empty recordings rather than clobbering existing ones.
+#[test]
+fn macro_vim_recording_replay_palette_interop_and_persistence() {
+    let (mut app, tmp) = vim_app("one\ntwo\nthree\n");
+    let path = tmp.path().join("macros.json");
+    app.macros_path = path.clone();
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+
+    // A non-register key after `q` aborts the gesture; the following letter is
+    // an ordinary motion rather than a register name.
+    type_char(&mut app, 'q');
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.macro_recording.is_none(),
+        "arrow key aborts pending register gesture"
+    );
+    type_char(&mut app, 'j');
+    assert!(
+        app.macro_recording.is_none(),
+        "and does not retroactively start recording"
+    );
+
+    // Record register `a`, verify disk persistence, palette replay, and
+    // non-reentrant replay via `@a`.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    type_keys(&mut app, "qa");
+    type_keys(&mut app, "IX");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    type_char(&mut app, 'j');
+    type_char(&mut app, 'q');
+
+    let good = app.macro_registers.get("a").cloned().unwrap();
+    let recorded_len = good.len();
+    assert_eq!(
+        crate::macros::load(&path).get("a"),
+        Some(&good),
+        "the register was persisted, not just held in memory"
+    );
+
+    app.run_command(crate::widgets::command_palette::Command::MacroReplayLast);
+    assert_eq!(
+        app.editor.lines[1], "Xtwo",
+        "the palette replays what vim recorded"
+    );
+
+    type_keys(&mut app, "@a");
+    assert_eq!(app.editor.lines[2], "Xthree");
+    assert_eq!(
+        app.macro_registers.get("a").unwrap().len(),
+        recorded_len,
+        "replaying must not append to the register it is replaying"
+    );
+
+    // Start and immediately stop: empty recording does not clobber `a`.
+    type_keys(&mut app, "qa");
+    type_char(&mut app, 'q');
+    assert_eq!(
+        app.macro_registers.get("a"),
+        Some(&good),
+        "an empty recording must not replace a useful register"
+    );
+}
+
+/// Macro replay enforces step and paste-character budgets (#1464) without
+/// partial execution, blocks opening the count prompt during replay, and
+/// prevents replayed keys (`q`) from starting a new recording.
+#[test]
+fn macro_reentrancy_and_replay_budget_guards() {
+    use crate::widgets::command_palette::Command;
+    let (mut app, tmp) = vim_app("one\ntwo\n");
+    app.macros_path = tmp.path().join("macros.json");
+    let before = app.editor.lines[0].clone();
+
+    // Key-count budget refusal leaves the buffer untouched.
+    let mut big_keys = crate::macros::Macro::default();
+    for _ in 0..10 {
+        big_keys.push_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    }
+    app.macro_registers.insert("z".into(), big_keys);
+    type_keys(&mut app, "99999@z");
+    assert!(
+        app.status.contains("refused"),
+        "a key replay past the budget is refused visibly, got {:?}",
         app.status
     );
-}
+    assert_eq!(app.editor.lines[0], before, "nothing ran");
 
-/// #369: every way in opens the same symbol tab.
-///
-/// `Cmd+K Shift+V` takes the symbol at the caret, and an OUTLINE row's right-click
-/// menu opens the row's symbol even when the caret sits elsewhere.
-#[test]
-fn the_chord_and_the_outline_menu_open_a_symbol_tab() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = tmp.path().join("two.rs");
-    std::fs::write(&file, "fn a() {\n    1\n}\nfn b() {\n    2\n}").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open_pinned(&file).unwrap();
-    app.editor.cursor_row = 1;
-    // Plain Cmd+K V is Live Run's.
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('v'), KeyModifiers::NONE)));
+    // Paste-character budget refusal (#1464) leaves the buffer untouched.
+    let mut big_paste = crate::macros::Macro::default();
+    big_paste.push_paste(&"x".repeat(10_000));
+    app.macro_registers.insert("p".into(), big_paste);
+    app.status.clear();
+    type_keys(&mut app, "100@p");
     assert!(
-        app.editor.symbol_view.is_none(),
-        "Cmd+K V is not the symbol tab"
+        app.status.contains("refused"),
+        "a paste replay past the budget is refused visibly, got {:?}",
+        app.status
     );
-    // Shift arrives lowercase with SHIFT under CSI-u.
-    let mut csi_u = App::new(tmp.path().to_path_buf()).unwrap();
-    csi_u.editor.open_pinned(&file).unwrap();
-    csi_u.editor.cursor_row = 1;
-    assert!(csi_u.handle_cmd_k_chord(key(KeyCode::Char('v'), KeyModifiers::SHIFT)));
-    assert!(csi_u.editor.symbol_view.is_some(), "Shift+v opens it too");
-    assert!(app.handle_cmd_k_chord(key(KeyCode::Char('V'), KeyModifiers::SHIFT)));
-    let view = app
-        .editor
-        .symbol_view
-        .as_ref()
-        .expect("Cmd+K Shift+V opened a symbol tab");
-    assert_eq!((view.name.as_str(), view.first, view.last), ("a", 0, 2));
+    assert_eq!(app.editor.lines[0], before, "nothing ran");
 
-    app.editor.select(0);
-    app.dispatch_menu_action(
-        MenuAction::OpenSymbolTab {
-            path: file.clone(),
-            name: "b".into(),
-            first: 3,
-            last: 5,
-        },
-        tmp.path().to_path_buf(),
+    // `MacroReplayTimes` cannot open its prompt mid-replay, only when idle.
+    let mut one = crate::macros::Macro::default();
+    one.push_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.macro_last = Some(one);
+    app.macro_replaying = true;
+    app.run_command(Command::MacroReplayTimes);
+    assert!(
+        app.input_prompt.is_none(),
+        "the count prompt must not open while a macro is replaying"
     );
-    let view = app
-        .editor
-        .symbol_view
-        .as_ref()
-        .expect("the menu opened a symbol tab");
-    assert_eq!((view.name.as_str(), view.first, view.last), ("b", 3, 5));
-    assert_eq!(app.editor.editors.len(), 3);
-}
+    app.macro_replaying = false;
+    app.run_command(Command::MacroReplayTimes);
+    assert!(
+        app.input_prompt.is_some(),
+        "but it opens normally when nothing is replaying"
+    );
+    app.input_prompt = None;
 
-#[test]
-fn the_expand_entry_advertises_no_chord_it_cannot_perform() {
-    // `Cmd+K [` acts on `active_terminal`, which the focus invariant keeps off
-    // folded panes, so the chord can only ever COLLAPSE. The menu label
-    // alternates, so a folded pane's menu read `Expand Terminal   ⌘K [` -
-    // advertising a shortcut that does the opposite of the label beside it.
-    // Contrast `ToggleMaximizeTerminal`, which carries `⌘K M` honestly because
-    // that chord genuinely toggles both ways.
-    assert_eq!(
-        shortcut_for(&MenuAction::ToggleCollapseTerminal(0)),
-        None,
-        "a one-way chord must not be advertised beside a two-way label"
-    );
-    assert_eq!(
-        shortcut_for(&MenuAction::ToggleMaximizeTerminal(0)),
-        Some("⌘K M"),
-        "and the genuinely two-way sibling keeps its hint, so this is not just \
-         the hint lookup being broken"
+    // A replayed `q` gesture must never leave the editor recording.
+    let mut hostile = crate::macros::Macro::default();
+    hostile.push_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    hostile.push_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
+    app.macro_registers.insert("b".into(), hostile);
+    type_keys(&mut app, "@b");
+    assert!(
+        app.macro_recording.is_none(),
+        "replaying a recording gesture must not leave the editor recording"
     );
 }
 
-// ---- Keyboard Shortcuts editor (#612) ----
-
+/// Forward compatibility of `macros.json`: an unknown step kind from a newer
+/// croft does not brick loading other registers, survives unrelated register
+/// saves with all its fields intact, and reports cleanly when replayed.
 #[test]
-fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
+fn macro_store_preserves_and_handles_unknown_future_step_kinds() {
+    let (mut app, tmp) = vim_app("one\n");
+    let path = tmp.path().join("macros.json");
+    app.macros_path = path.clone();
+    std::fs::write(
+        &path,
+        r#"{"a":{"steps":[{"kind":"Text","text":"hi"}]},
+            "b":{"steps":[{"kind":"Mouse","button":"left","x":3}]}}"#,
+    )
+    .unwrap();
+
+    let loaded = crate::macros::load(&path);
+    assert!(
+        loaded.contains_key("a"),
+        "the readable register survives: {loaded:?}"
+    );
+    assert_eq!(loaded.get("a").map(|m| m.len()), Some(2));
+    assert_eq!(
+        loaded.get("b").map(|m| m.key_events().len()),
+        Some(0),
+        "an unknown step kind replays as nothing"
+    );
+
+    let mut mine = crate::macros::Macro::default();
+    mine.push_key(key(KeyCode::Char('z'), KeyModifiers::NONE));
+    crate::macros::save_register(&path, "c", mine).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("\"button\"") && raw.contains("\"left\"") && raw.contains("\"x\""),
+        "every field of the future step survives an unrelated save: {raw}"
+    );
+
+    app.macro_registers = loaded;
+    type_keys(&mut app, "@b");
+    assert!(
+        app.status.contains("no steps this version can replay"),
+        "an all-unknown macro says so, got {:?}",
+        app.status
+    );
+    assert_eq!(app.editor.lines[0], "one", "and nothing ran");
+}
+
+/// Record the issue's macro on line one of `lines`: End, `: `, a terminal
+/// paste of `paste`, ` ok`, Down. Then replay it once on the next line.
+fn record_and_replay_a_macro_with_a_paste(lines: &[&str], paste: &str) -> App {
+    use crate::widgets::command_palette::Command;
+    let mut app = editor_app_with_lines(lines);
+    app.run_command(Command::MacroStartStopRecording);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, ": ");
+    app.handle_paste(paste);
+    type_keys(&mut app, " ok");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    app.run_command(Command::MacroStartStopRecording);
+    app.run_command(Command::MacroReplayLast);
+    app
+}
+
+/// #1464: terminal pastes made during macro recording are stored as single
+/// `Step::Paste` steps between typed runs, replay both single-line and
+/// multi-line text verbatim (without re-triggering auto-indent), and replayed
+/// or idle pastes are never re-recorded.
+#[test]
+fn macro_records_and_replays_single_and_multiline_pastes_as_single_steps() {
+    use crate::macros::Step;
+    use crate::widgets::command_palette::Command;
+
+    // Single-line paste replays at the new caret, and a later idle paste does
+    // not append to the recorded macro or start recording.
+    let mut app = record_and_replay_a_macro_with_a_paste(&["alpha", "beta", "gamma"], "PASTED");
+    assert_eq!(app.editor.lines[0], "alpha: PASTED ok");
+    assert_eq!(app.editor.lines[1], "beta: PASTED ok");
+    assert_eq!(app.editor.lines[2], "gamma");
+    let len = app.macro_last.as_ref().unwrap().steps.len();
+    app.handle_paste("Z");
+    assert_eq!(app.macro_last.as_ref().unwrap().steps.len(), len);
+    assert!(app.macro_recording.is_none());
+
+    // Multi-line paste preserves its indentation verbatim on replay.
+    let paste = "{\n  x: 1,\n}";
+    let multi = record_and_replay_a_macro_with_a_paste(&["  a", "  b", "  c"], paste);
+    let first: Vec<&str> = multi.editor.lines[0..3]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(first, ["  a: {", "  x: 1,", "} ok"]);
+    let replayed: Vec<&str> = multi.editor.lines[3..6]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(replayed, ["  b: {", "  x: 1,", "} ok"]);
+
+    // Recorded step sequence keeps the paste as a single `Step::Paste`.
+    let mut steps_app = editor_app_with_lines(&["alpha"]);
+    steps_app.run_command(Command::MacroStartStopRecording);
+    type_keys(&mut steps_app, "ab");
+    steps_app.handle_paste("P\nQ");
+    type_keys(&mut steps_app, "c");
+    steps_app.run_command(Command::MacroStartStopRecording);
+    let steps = steps_app
+        .macro_last
+        .as_ref()
+        .expect("recorded")
+        .steps
+        .clone();
+    assert_eq!(
+        steps,
+        [
+            Step::Text { text: "ab".into() },
+            Step::Paste {
+                text: "P\nQ".into()
+            },
+            Step::Text { text: "c".into() },
+        ]
+    );
+}
+
+/// #1464 negative: pastes directed to another pane (skipped and logged by
+/// length only, never text) or into the editor find bar while recording are
+/// never added to the macro.
+#[test]
+fn macro_recording_skips_pastes_outside_editor_and_in_find_bar() {
+    use crate::widgets::command_palette::Command;
+
+    // Paste into Tree while recording is skipped and logged by size only.
+    let mut app = editor_app_with_lines(&["alpha"]);
+    app.run_command(Command::MacroStartStopRecording);
+    type_keys(&mut app, "x");
+    app.focus_pane(Pane::Tree);
+    app.handle_paste("SKIPPED-PASTE-1464");
+    app.focus_pane(Pane::Editor);
+    app.run_command(Command::MacroStartStopRecording);
+    assert_eq!(
+        app.macro_last.as_ref().expect("recorded").steps,
+        [crate::macros::Step::Text { text: "x".into() }]
+    );
+    let logged = crate::output::snapshot("Macros").unwrap_or_default();
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.text.contains("skipped a paste of 18 chars")),
+        "{logged:?}"
+    );
+    assert!(
+        !logged.iter().any(|l| l.text.contains("SKIPPED-PASTE-1464")),
+        "the pasted text itself stays out of the log"
+    );
+
+    // Paste into the editor find bar never reaches the document or macro.
+    let mut find_app = editor_app_with_lines(&["a", "b"]);
+    find_app.run_command(Command::MacroStartStopRecording);
+    find_app.open_editor_find();
+    assert!(find_app.focus == Pane::Editor);
+    find_app.handle_paste("QUERY");
+    find_app.editor_find = None;
+    find_app
+        .handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    find_app.run_command(Command::MacroStartStopRecording);
+    find_app.run_command(Command::MacroReplayLast);
+    assert!(
+        find_app.editor.lines.iter().all(|l| !l.contains("QUERY")),
+        "{:?}",
+        find_app.editor.lines
+    );
+}
+
+/// #262: a config file croft did not write itself (one that arrived by
+/// config sync) is applied within the watch interval, not on next launch;
+/// a macro croft records itself is not reloaded behind its back.
+#[test]
+fn a_macros_file_written_outside_croft_is_reloaded_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let store = tmp.path().join("macros.json");
+    app.macros_path = store.clone();
+    app.config_watch = crate::config_sync::ConfigWatch::new(vec![store.clone()]);
+    app.macro_registers.clear();
+    let mut mac = crate::macros::Macro::default();
+    mac.push_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    crate::macros::save_register(&store, "q", mac).unwrap();
+    let t0 = std::time::Instant::now();
+    assert!(!app.tick_config_watch_at(t0), "not before the interval");
+    assert!(app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2));
+    assert!(
+        app.macro_registers.contains_key("q"),
+        "{:?}",
+        app.macro_registers.keys()
+    );
+    assert!(app.status.starts_with("Macros reloaded"), "{}", app.status);
+    // Nothing more changed: the next check reloads nothing.
+    assert!(!app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 4));
+}
+
+// ---- Keyboard Shortcuts editor (#612, #1482, #2874, #852) ------------------
+
+/// #612, #2874: recording a shortcut rejects plain typing, cancels on Escape,
+/// stale prompt timeout, or click away, writes valid chords immediately, and
+/// suppresses a redundant config-watch reload of the file croft just wrote.
+#[test]
+fn recording_a_shortcut_applies_immediately_skips_self_reload_and_cancels_cleanly() {
+    use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.keybindings_file = tmp.path().join("keybindings.json");
+    app.config_watch = crate::config_sync::ConfigWatch::new(vec![app.keybindings_file.clone()]);
+    let t0 = std::time::Instant::now();
     app.open_keyboard_shortcuts();
-    let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
+    let cmd = Command::ToggleLiveRun;
+
+    // Plain typing is refused.
     app.shortcut_capture = Some(ShortcutCapture::Recording {
         cmd,
         since: std::time::Instant::now(),
     });
-    // Plain typing is refused and ends the recording.
     app.handle_key(key(KeyCode::Char('j'), KeyModifiers::NONE))
         .unwrap();
     assert!(
@@ -3453,80 +2874,21 @@ fn recording_a_shortcut_writes_it_and_takes_effect_at_once() {
         app.status
     );
     assert!(!app.keybindings_file.exists());
+
+    // Escape leaves the shortcut unchanged.
     app.shortcut_capture = Some(ShortcutCapture::Recording {
         cmd,
-        since: std::time::Instant::now(),
-    });
-    app.handle_key(key(
-        KeyCode::Char('j'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert!(
-        app.status.starts_with("ctrl+alt+j now runs"),
-        "{}",
-        app.status
-    );
-    let written = std::fs::read_to_string(&app.keybindings_file).unwrap();
-    assert!(written.contains("\"toggle_live_run\""), "{written}");
-    assert_eq!(app.keymap.chord_for(cmd).as_deref(), Some("ctrl+alt+j"));
-}
-
-/// #2874: the shortcut croft writes is loaded at once, so the config watch
-/// does not reload keybindings.json behind it and replace the message saying
-/// what the shortcut now runs with "Keybindings reloaded".
-#[test]
-fn a_recorded_shortcut_is_not_reloaded_again_by_the_config_watch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keybindings_file = tmp.path().join("keybindings.json");
-    app.config_watch = crate::config_sync::ConfigWatch::new(vec![app.keybindings_file.clone()]);
-    let t0 = std::time::Instant::now();
-    app.open_keyboard_shortcuts();
-    let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
-    app.shortcut_capture = Some(ShortcutCapture::Recording {
-        cmd,
-        since: std::time::Instant::now(),
-    });
-    app.handle_key(key(
-        KeyCode::Char('j'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    let recorded = app.status.clone();
-    assert!(recorded.starts_with("ctrl+alt+j now runs"), "{recorded}");
-    assert!(
-        !app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2),
-        "croft wrote keybindings.json itself"
-    );
-    assert_eq!(app.status, recorded);
-}
-
-#[test]
-fn escape_leaves_the_shortcut_unchanged() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keybindings_file = tmp.path().join("keybindings.json");
-    app.shortcut_capture = Some(ShortcutCapture::Recording {
-        cmd: crate::widgets::command_palette::Command::ToggleLiveRun,
         since: std::time::Instant::now(),
     });
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.status, "Shortcut unchanged");
     assert!(!app.keybindings_file.exists());
-}
 
-#[test]
-fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keybindings_file = tmp.path().join("keybindings.json");
-    let cmd = crate::widgets::command_palette::Command::ToggleLiveRun;
-    let long_ago = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    // Stale prompt (>60s) ignores a late chord, and a click cancels recording.
     app.shortcut_capture = Some(ShortcutCapture::Recording {
         cmd,
-        since: long_ago,
+        since: std::time::Instant::now() - std::time::Duration::from_secs(60),
     });
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::CONTROL))
         .unwrap();
@@ -3551,6 +2913,28 @@ fn a_stale_or_clicked_away_shortcut_prompt_records_nothing() {
         ),
         "a click cancels the prompt"
     );
+
+    // A valid chord writes keybindings.json, takes effect immediately, and does
+    // not get reloaded by ConfigWatch behind its back (#2874).
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd,
+        since: std::time::Instant::now(),
+    });
+    app.handle_key(key(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    let recorded = app.status.clone();
+    assert!(recorded.starts_with("ctrl+alt+j now runs"), "{recorded}");
+    let written = std::fs::read_to_string(&app.keybindings_file).unwrap();
+    assert!(written.contains("\"toggle_live_run\""), "{written}");
+    assert_eq!(app.keymap.chord_for(cmd).as_deref(), Some("ctrl+alt+j"));
+    assert!(
+        !app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2),
+        "croft wrote keybindings.json itself"
+    );
+    assert_eq!(app.status, recorded);
 }
 
 /// The platform's command modifier: Cmd on macOS, Ctrl elsewhere.
@@ -3573,15 +2957,23 @@ fn recording_1482(tmp: &std::path::Path, cmd: crate::widgets::command_palette::C
     app
 }
 
-/// #1482: a chord a built-in command owns (Ctrl+/ is Toggle Line Comment)
-/// is not taken on the first press: croft names the owner and waits, and
-/// Esc writes nothing.
+/// #1482: recording a chord owned by another built-in or user binding asks
+/// before reassigning, cancels on Esc/other key/click away, keeps the question
+/// open across key auto-repeats, while free chords and a command's own
+/// built-in chord apply immediately.
 #[test]
-fn recording_a_built_in_chord_asks_first_and_esc_writes_nothing() {
+fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_click() {
     use crate::widgets::command_palette::Command;
+    let slash = key(KeyCode::Char('/'), mod_key_1482());
+    let ctrl_alt_j = key(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    );
+
+    // Built-in chord owned by Toggle Line Comment asks first; Esc and other
+    // non-Enter keys cancel without writing.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = recording_1482(tmp.path(), Command::TransformUpper);
-    let slash = key(KeyCode::Char('/'), mod_key_1482());
     app.handle_key(slash).unwrap();
     assert!(
         app.status
@@ -3598,19 +2990,104 @@ fn recording_a_built_in_chord_asks_first_and_esc_writes_nothing() {
     assert_eq!(app.status, "Shortcut unchanged");
     assert!(!app.keybindings_file.exists());
     assert_eq!(app.keymap.command_for(slash), None);
-    // Any other key cancels too, and is not typed or run.
+
     let mut app = recording_1482(tmp.path(), Command::TransformUpper);
     app.handle_key(slash).unwrap();
     app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.status, "Shortcut unchanged");
     assert!(!app.keybindings_file.exists());
+
+    // Key auto-repeat of the recorded chord keeps Confirming open until Enter.
+    let mut app = recording_1482(tmp.path(), Command::TransformUpper);
+    app.handle_key(slash).unwrap();
+    let mut repeat = slash;
+    repeat.kind = KeyEventKind::Repeat;
+    app.handle_key(repeat).unwrap();
+    app.handle_key(repeat).unwrap();
+    assert!(
+        matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
+    assert!(!app.keybindings_file.exists());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.keymap.command_for(slash), Some(Command::TransformUpper));
+
+    // Free chord and a command's own built-in chord apply without confirming.
+    let tmp_free = tempfile::tempdir().unwrap();
+    let mut app = recording_1482(tmp_free.path(), Command::TransformUpper);
+    app.handle_key(ctrl_alt_j).unwrap();
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
+    assert_eq!(
+        app.status,
+        "ctrl+alt+j now runs \u{201c}Transform to Uppercase\u{201d}"
+    );
+    let mut app = recording_1482(tmp_free.path(), Command::ToggleLineComment);
+    app.handle_key(slash).unwrap();
+    assert!(
+        !matches!(
+            app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { .. })
+        ),
+        "{}",
+        app.status
+    );
+    assert_eq!(
+        app.keymap.command_for(slash),
+        Some(Command::ToggleLineComment)
+    );
+
+    // User's own bound chord also asks when reassigned, and clicking away
+    // cancels without modifying keybindings.json.
+    let tmp_user = tempfile::tempdir().unwrap();
+    let mut app = recording_1482(tmp_user.path(), Command::ToggleLiveRun);
+    app.handle_key(ctrl_alt_j).unwrap();
+    let before = std::fs::read_to_string(&app.keybindings_file).unwrap();
+    app.shortcut_capture = Some(ShortcutCapture::Recording {
+        cmd: Command::TransformUpper,
+        since: std::time::Instant::now(),
+    });
+    app.handle_key(ctrl_alt_j).unwrap();
+    assert!(
+        app.status
+            .contains("\u{201c}Python: Toggle Live Run\u{201d}'s shortcut"),
+        "{}",
+        app.status
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!matches!(
+        app.shortcut_capture,
+        Some(ShortcutCapture::Confirming { .. })
+    ));
+    assert_eq!(app.status, "Shortcut unchanged");
+    assert_eq!(
+        std::fs::read_to_string(&app.keybindings_file).unwrap(),
+        before
+    );
+    assert_eq!(
+        app.keymap.command_for(ctrl_alt_j),
+        Some(Command::ToggleLiveRun)
+    );
 }
 
-/// #1482: Enter gives the chord to the new command, says what it ran, and
-/// the palette and Keyboard Shortcuts stop showing it on the old one.
+/// #1482: confirming a taken chord moves the shortcut and updates Command
+/// Palette and Keyboard Shortcuts hints, and a shared built-in chord (`F7`)
+/// names every other owner.
 #[test]
-fn confirming_a_taken_chord_moves_it_and_its_hint() {
+fn confirming_a_taken_or_shared_chord_moves_it_and_updates_hints() {
     use crate::widgets::command_palette::{Command, PaletteItem};
     let tmp = tempfile::tempdir().unwrap();
     let mut app = recording_1482(tmp.path(), Command::TransformUpper);
@@ -3669,125 +3146,12 @@ fn confirming_a_taken_chord_moves_it_and_its_hint() {
         "{}",
         row("transform_upper")
     );
-}
 
-/// #1482 negative: a free chord, or the command's own built-in chord, is
-/// still written on the first press, with no question asked.
-#[test]
-fn a_free_chord_or_the_commands_own_chord_applies_at_once() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = recording_1482(tmp.path(), Command::TransformUpper);
-    app.handle_key(key(
-        KeyCode::Char('j'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert!(!matches!(
-        app.shortcut_capture,
-        Some(ShortcutCapture::Confirming { .. })
-    ));
-    assert_eq!(
-        app.status,
-        "ctrl+alt+j now runs \u{201c}Transform to Uppercase\u{201d}"
-    );
-    let comment = recording_1482(tmp.path(), Command::ToggleLineComment);
-    let mut app = comment;
-    app.handle_key(key(KeyCode::Char('/'), mod_key_1482()))
-        .unwrap();
-    assert!(
-        !matches!(
-            app.shortcut_capture,
-            Some(ShortcutCapture::Confirming { .. })
-        ),
-        "{}",
-        app.status
-    );
-    assert_eq!(
-        app.keymap
-            .command_for(key(KeyCode::Char('/'), mod_key_1482())),
-        Some(Command::ToggleLineComment)
-    );
-}
-
-/// #1482 negative: a chord the user's own keybindings.json gave another
-/// command asks too, and a click away cancels the question.
-#[test]
-fn a_users_own_chord_asks_too_and_a_click_cancels() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = recording_1482(tmp.path(), Command::ToggleLiveRun);
-    let chord = key(
-        KeyCode::Char('j'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    );
-    app.handle_key(chord).unwrap();
-    let before = std::fs::read_to_string(&app.keybindings_file).unwrap();
-    app.shortcut_capture = Some(ShortcutCapture::Recording {
-        cmd: Command::TransformUpper,
-        since: std::time::Instant::now(),
-    });
-    app.handle_key(chord).unwrap();
-    assert!(
-        app.status
-            .contains("\u{201c}Python: Toggle Live Run\u{201d}'s shortcut"),
-        "{}",
-        app.status
-    );
-    app.handle_mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column: 1,
-        row: 1,
-        modifiers: KeyModifiers::NONE,
-    });
-    assert!(!matches!(
-        app.shortcut_capture,
-        Some(ShortcutCapture::Confirming { .. })
-    ));
-    assert_eq!(app.status, "Shortcut unchanged");
-    assert_eq!(
-        std::fs::read_to_string(&app.keybindings_file).unwrap(),
-        before
-    );
-    assert_eq!(app.keymap.command_for(chord), Some(Command::ToggleLiveRun));
-}
-
-/// #1482: holding the recorded chord long enough to auto-repeat does not
-/// answer the question; Enter afterwards still reassigns it.
-#[test]
-fn a_repeat_of_the_recorded_chord_keeps_the_question_open() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = recording_1482(tmp.path(), Command::TransformUpper);
-    let slash = key(KeyCode::Char('/'), mod_key_1482());
-    app.handle_key(slash).unwrap();
-    let mut repeat = slash;
-    repeat.kind = KeyEventKind::Repeat;
-    app.handle_key(repeat).unwrap();
-    app.handle_key(repeat).unwrap();
-    assert!(
-        matches!(
-            app.shortcut_capture,
-            Some(ShortcutCapture::Confirming { .. })
-        ),
-        "{}",
-        app.status
-    );
-    assert!(!app.keybindings_file.exists());
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert_eq!(app.keymap.command_for(slash), Some(Command::TransformUpper));
-}
-
-/// #1482: a built-in chord several commands share names all of them, since
-/// the new binding takes it from each; a command that is one of them is
-/// asked about the others.
-#[test]
-fn a_shared_built_in_chord_names_every_owner() {
-    use crate::widgets::command_palette::Command;
-    let tmp = tempfile::tempdir().unwrap();
+    // Shared built-in chord (F7) names every owner, and a command that is one
+    // of them is asked only about the other owner.
     let f7 = key(KeyCode::F(7), KeyModifiers::NONE);
-    let mut app = recording_1482(tmp.path(), Command::TransformUpper);
+    let tmp_shared = tempfile::tempdir().unwrap();
+    let mut app = recording_1482(tmp_shared.path(), Command::TransformUpper);
     app.handle_key(f7).unwrap();
     assert!(
         app.status.contains(
@@ -3805,76 +3169,14 @@ fn a_shared_built_in_chord_names_every_owner() {
         "{}",
         app.status
     );
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = recording_1482(tmp.path(), Command::GoToNextChange);
+    let tmp_other = tempfile::tempdir().unwrap();
+    let mut app = recording_1482(tmp_other.path(), Command::GoToNextChange);
     app.handle_key(f7).unwrap();
     assert!(
         app.status
             .contains(" is \u{201c}Merge Conflict: Next Conflict\u{201d}'s shortcut"),
         "{}",
         app.status
-    );
-}
-
-/// #262: a config file croft did not write itself (one that arrived by
-/// config sync) is applied within the watch interval, not on next launch;
-/// a macro croft records itself is not reloaded behind its back.
-#[test]
-fn a_macros_file_written_outside_croft_is_reloaded_live() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let store = tmp.path().join("macros.json");
-    app.macros_path = store.clone();
-    app.config_watch = crate::config_sync::ConfigWatch::new(vec![store.clone()]);
-    app.macro_registers.clear();
-    let mut mac = crate::macros::Macro::default();
-    mac.push_key(crossterm::event::KeyEvent::new(
-        crossterm::event::KeyCode::Char('x'),
-        crossterm::event::KeyModifiers::NONE,
-    ));
-    crate::macros::save_register(&store, "q", mac).unwrap();
-    let t0 = std::time::Instant::now();
-    assert!(!app.tick_config_watch_at(t0), "not before the interval");
-    assert!(app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 2));
-    assert!(
-        app.macro_registers.contains_key("q"),
-        "{:?}",
-        app.macro_registers.keys()
-    );
-    assert!(app.status.starts_with("Macros reloaded"), "{}", app.status);
-    // Nothing more changed: the next check reloads nothing.
-    assert!(!app.tick_config_watch_at(t0 + crate::config_sync::ConfigWatch::INTERVAL * 4));
-}
-
-/// #852 (comment 3): the tab commands bind from keybindings.json like any
-/// palette command, which gives Close Others (no chord of its own) and Pin
-/// a key on Linux without Super.
-#[test]
-fn keybindings_json_chords_run_pin_editor_and_close_other_editors() {
-    let (mut app, _tmp) = tabs_app_852(&["a.rs", "b.rs", "c.rs"]);
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[
-            { "key": "ctrl+alt+p", "command": "pin_editor" },
-            { "key": "ctrl+alt+o", "command": "close_other_editors" }
-        ]"#,
-    );
-    app.handle_key(key(
-        KeyCode::Char('p'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert!(app.editor.pinned, "ctrl+alt+p pins the active c.rs");
-    assert_eq!(tab_names_852(&app.editor), ["c.rs", "a.rs", "b.rs"]);
-    app.editor.select(2);
-    app.handle_key(key(
-        KeyCode::Char('o'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
-    .unwrap();
-    assert_eq!(
-        tab_names_852(&app.editor),
-        ["c.rs", "b.rs"],
-        "ctrl+alt+o closes the others, the pinned tab surviving as in the tab menu"
     );
 }
 
@@ -3922,106 +3224,65 @@ fn the_keyboard_shortcuts_editor_lists_the_editor_tab_commands() {
     }
 }
 
-/// The confirm popup disarms a pending Cmd+K chord: its next key answers the
-/// popup, it does not finish the chord (Cmd+K I is the broadcast toggle).
-#[test]
-fn a_multiline_paste_confirm_disarms_a_pending_cmd_k_chord() {
-    let (mut app, _tmp) = plain_paste_app();
-    app.cmd_k_leader = Some(CmdKLeader {
-        at: std::time::Instant::now(),
-        label: String::from("Cmd+K"),
-    });
-    app.handle_paste(TWO_LINES);
-    assert!(app.pending_terminal_paste.is_some());
-    assert!(app.cmd_k_leader.is_none(), "the chord is disarmed");
-    app.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE))
-        .unwrap();
-    assert!(!app.pending_broadcast_enable, "no broadcast prompt");
-    assert!(!app.broadcast_input);
-}
+// ---- Security invariants ---------------------------------------------------
 
-/// #2340 dropped the `Terminal: ` prefix from this command's palette title,
-/// but a user's chord for it is still meant for the terminal: pressed with the
-/// terminal focused, it must run the selection rather than reach the shell
-/// (#1562).
+/// #360, byte level: the terminal session store is written to disk and
+/// replayed next launch, so a key that was on screen must not be in it.
 #[test]
-fn a_user_keybinding_to_run_selected_text_skips_the_shell() {
+fn the_session_store_holds_the_mask_not_the_key() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.keymap = crate::keymap::Keymap::from_json(
-        r#"[{ "key": "ctrl+alt+g", "command": "run_selected_text" }]"#,
-    );
-    app.editor.lines = vec![String::from("echo hi")];
-    app.focus = Pane::Terminal;
-    app.bottom_panel_tab = BottomPanelTab::Terminal;
-    app.handle_key(key(
-        KeyCode::Char('g'),
-        KeyModifiers::CONTROL | KeyModifiers::ALT,
-    ))
+    app.terminal_session_path = tmp.path().join("terminal-sessions.json");
+    let term = crate::widgets::terminal::PtyTerminal::new_with_transcript(
+        tmp.path(),
+        &[String::from("key AKIAIOSFODNN7EXAMPLE end")],
+    )
     .unwrap();
+    // The transcript is painted into the grid during the spawn, before
+    // the child can write, so the save sees it at once.
+    app.insert_terminal(term);
+    app.save_terminal_session();
+    let store = std::fs::read_to_string(&app.terminal_session_path).unwrap();
     assert!(
-        app.status.starts_with("Ran 1 line"),
-        "the chord must run the selection, not the shell; status was {:?}",
-        app.status
+        !store.contains("AKIAIOSFODNN7EXAMPLE"),
+        "the key leaked to disk: {store}"
     );
-    assert!(app.show_terminal, "running it reveals the terminal");
+    assert!(
+        store.contains("key \u{2022}"),
+        "the mask was stored in its place: {store}"
+    );
 }
 
-/// `/` starts a filter in the shortcuts view; typed characters go to it (even
-/// `q`), Enter keeps it, Esc clears it and only then does Esc leave the view.
+/// The `file` key in a snapshot request comes straight off the wire: a
+/// traversing or absolute key must never resolve outside the workspace, or
+/// any guest (the MCP collab agent included) could make the owner read,
+/// broadcast, and even edit arbitrary files it can reach.
 #[test]
-fn shortcuts_view_filter_flow() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    app.open_shortcuts_modal();
-    let key = |app: &mut App, c: KeyCode| {
-        app.handle_key(KeyEvent::new(c, KeyModifiers::NONE))
-            .unwrap()
-    };
-    key(&mut app, KeyCode::Char('/'));
-    assert!(app.shortcuts_modal.as_ref().unwrap().editing);
-    for c in "quit".chars() {
-        key(&mut app, KeyCode::Char(c));
-    }
-    let m = app.shortcuts_modal.as_ref().unwrap();
-    assert_eq!(m.filter, "quit", "q is typed, not a close key");
-    key(&mut app, KeyCode::Backspace);
-    assert_eq!(app.shortcuts_modal.as_ref().unwrap().filter, "qui");
-    key(&mut app, KeyCode::Enter);
-    assert!(!app.shortcuts_modal.as_ref().unwrap().editing);
-    key(&mut app, KeyCode::Esc);
-    let m = app.shortcuts_modal.as_ref().expect("first Esc only clears");
-    assert!(m.filter.is_empty());
-    key(&mut app, KeyCode::Esc);
-    assert!(app.shortcuts_modal.is_none());
-}
-
-#[test]
-fn shortcuts_filter_ignores_super_chords_and_accepts_paste_only_while_editing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut app = App::new(dir.path().to_path_buf()).unwrap();
-    app.open_shortcuts_modal();
-    app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
-        .unwrap();
-    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER))
-        .unwrap();
+fn a_traversing_wire_file_key_is_declined() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(tmp.path().join("secret.txt"), "SECRET").unwrap();
+    std::fs::write(root.join("inner.txt"), "inner").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
     assert_eq!(
-        app.shortcuts_modal.as_ref().unwrap().filter,
-        "",
-        "Super chords must not type characters into the filter"
+        app.owner_buffer_text(&root, "../secret.txt"),
+        None,
+        "a traversing wire key must not escape the workspace root"
     );
-    app.handle_paste("term\n");
     assert_eq!(
-        app.shortcuts_modal.as_ref().unwrap().filter,
-        "term",
-        "pasting while editing appends to the filter without newlines"
+        app.owner_buffer_text(&root, "sub/../../secret.txt"),
+        None,
+        "a mid-path traversal must not escape the workspace root"
     );
-    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    app.handle_paste("extra");
     assert_eq!(
-        app.shortcuts_modal.as_ref().unwrap().filter,
-        "term",
-        "pasting after leaving filter edit mode is ignored"
+        app.owner_buffer_text(&root, "/etc/hosts"),
+        None,
+        "an absolute wire key must not leave the workspace root"
+    );
+    assert_eq!(
+        app.owner_buffer_text(&root, "inner.txt").as_deref(),
+        Some("inner"),
+        "a plain relative key still resolves"
     );
 }

@@ -585,8 +585,10 @@ mod tests {
       ]
     }"#;
 
+    /// Parses PR metadata, CheckRun/StatusContext rollups, picker lists, review keys,
+    /// and summary counts while rejecting malformed JSON.
     #[test]
-    fn parses_the_pr_its_files_and_both_kinds_of_check() {
+    fn parse_pr_list_and_summary() {
         let pr = parse_pr(PR).unwrap();
         assert_eq!(pr.number, 579);
         assert_eq!(pr.author, "vitali87");
@@ -601,7 +603,7 @@ mod tests {
                 path: "src/sarif/view.rs".into(),
                 additions: 1048,
                 deletions: 0,
-                change: "ADDED".into()
+                change: "ADDED".into(),
             }
         );
         let states: Vec<(&str, CheckState)> = pr
@@ -611,7 +613,7 @@ mod tests {
             .collect();
         assert_eq!(
             states,
-            vec![
+            [
                 ("clippy + tests", CheckState::Pass),
                 ("docs", CheckState::Fail),
                 ("build", CheckState::Pending),
@@ -620,63 +622,18 @@ mod tests {
             ]
         );
         assert_eq!(pr.checks[4].url.as_deref(), Some("https://coderabbit.ai"));
-    }
+        assert_eq!(review_key(&pr), "o/r#579");
 
-    #[test]
-    fn the_fetch_asks_gh_for_every_field_the_parser_reads() {
-        let args = view_args("579");
-        assert_eq!(&args[..3], ["pr", "view", "579"]);
-        assert_eq!(args[3], "--json");
-        for field in ["files", "statusCheckRollup", "headRefOid", "author", "url"] {
-            assert!(args[4].split(',').any(|f| f == field), "{field} requested");
-        }
-    }
-
-    #[test]
-    fn a_whole_pr_patch_splits_per_file() {
-        let patch = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
-        let files = split_diff_by_file(patch);
+        let mut viewed = BTreeSet::new();
+        viewed.insert("Cargo.toml".to_string());
         assert_eq!(
-            files.keys().collect::<Vec<_>>(),
-            vec!["old.txt", "src/a.rs"]
+            summary(&pr, &viewed),
+            "1 of 2 viewed · 2 passed · 1 failed · 1 pending"
         );
-        assert!(files["src/a.rs"].starts_with("diff --git a/src/a.rs"));
-        assert!(files["src/a.rs"].contains("+y"));
-        assert!(!files["src/a.rs"].contains("gone"), "sections do not bleed");
-        assert!(files["old.txt"].contains("-gone"));
-    }
 
-    #[test]
-    fn failing_check_logs_come_from_gh_run_view() {
-        assert_eq!(
-            log_args(7, Some(8)),
-            vec!["run", "view", "7", "--job", "8", "--log-failed"]
-        );
-        assert_eq!(log_args(7, None), vec!["run", "view", "7", "--log-failed"]);
-    }
+        assert!(parse_pr("not json").is_err());
+        assert!(parse_pr("{}").is_err(), "a PR needs at least a number");
 
-    #[test]
-    fn pr_selectors_parse_as_typed_or_pasted() {
-        let sel = |s: &str| parse_pr_selector(s);
-        assert_eq!(sel("579").as_deref(), Some("579"));
-        assert_eq!(sel(" #579 ").as_deref(), Some("579"));
-        // A URL keeps its repository, so another repository's PR opens.
-        assert_eq!(
-            sel("https://github.com/x/y/pull/579").as_deref(),
-            Some("https://github.com/x/y/pull/579")
-        );
-        assert_eq!(
-            sel("https://github.com/o/r/pull/579/files").as_deref(),
-            Some("https://github.com/o/r/pull/579")
-        );
-        assert_eq!(sel("https://github.com/o/r/pull/x"), None);
-        assert_eq!(sel("abc"), None);
-        assert_eq!(sel(""), None);
-        assert_eq!(sel("#0"), None, "no PR zero");
-    }
-
-    #[test]
-    fn open_prs_parse_for_the_picker() {
         let items = parse_pr_list(
             r#"[{"number": 7, "title": "Fix it", "author": {"login": "ada"}, "url": "https://github.com/o/r/pull/7", "isDraft": true},
                 {"title": "no number"}]"#,
@@ -684,7 +641,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             items,
-            vec![PrListItem {
+            [PrListItem {
                 number: 7,
                 title: "Fix it".into(),
                 author: "ada".into(),
@@ -693,16 +650,172 @@ mod tests {
             }]
         );
         assert!(parse_pr_list("{}").is_err());
-        assert!(list_args().contains(&String::from("number,title,author,url,isDraft")));
     }
 
+    /// Builds `gh` CLI argument vectors, parses typed/pasted PR selectors and Actions
+    /// URLs, and delivers the startup PR selector exactly once.
     #[test]
-    fn the_startup_pr_is_taken_once() {
+    fn pr_selectors_and_gh_args() {
+        let args = view_args("579");
+        assert_eq!(&args[..3], ["pr", "view", "579"]);
+        assert_eq!(args[3], "--json");
+        for field in ["files", "statusCheckRollup", "headRefOid", "author", "url"] {
+            assert!(args[4].split(',').any(|f| f == field), "{field} requested");
+        }
+        assert!(
+            list_args()
+                .iter()
+                .any(|a| a == "number,title,author,url,isDraft")
+        );
+        assert_eq!(
+            log_args(7, Some(8)),
+            ["run", "view", "7", "--job", "8", "--log-failed"]
+        );
+        assert_eq!(log_args(7, None), ["run", "view", "7", "--log-failed"]);
+
+        for (label, input, expected) in [
+            ("bare number", "579", Some("579")),
+            ("trimmed hash", " #579 ", Some("579")),
+            (
+                "cross-repo url",
+                "https://github.com/x/y/pull/579",
+                Some("https://github.com/x/y/pull/579"),
+            ),
+            (
+                "url with subpath",
+                "https://github.com/o/r/pull/579/files",
+                Some("https://github.com/o/r/pull/579"),
+            ),
+            ("non-numeric url", "https://github.com/o/r/pull/x", None),
+            ("non-numeric text", "abc", None),
+            ("empty", "", None),
+            ("zero pr", "#0", None),
+        ] {
+            assert_eq!(
+                parse_pr_selector(input).as_deref(),
+                expected,
+                "selector case: {label}"
+            );
+        }
+
+        for (url, expected) in [
+            (
+                "https://github.com/o/r/actions/runs/36038262943/job/107763684465",
+                Some((36038262943, Some(107763684465))),
+            ),
+            ("https://github.com/o/r/actions/runs/5", Some((5, None))),
+            ("https://coderabbit.ai", None),
+        ] {
+            assert_eq!(run_and_job(url), expected, "run_and_job({url})");
+        }
+
         set_startup_pr(String::from("579"));
         assert_eq!(take_startup_pr().as_deref(), Some("579"));
         assert_eq!(take_startup_pr(), None);
     }
 
+    /// Splits a multi-file `gh pr diff` patch cleanly without bleeding between sections,
+    /// keying deleted files by their old path.
+    #[test]
+    fn a_whole_pr_patch_splits_per_file() {
+        let patch = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        let files = split_diff_by_file(patch);
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["old.txt", "src/a.rs"]);
+        assert!(files["src/a.rs"].starts_with("diff --git a/src/a.rs"));
+        assert!(files["src/a.rs"].contains("+y"));
+        assert!(!files["src/a.rs"].contains("gone"), "sections do not bleed");
+        assert!(files["old.txt"].contains("-gone"));
+    }
+
+    /// Persists per-PR viewed marks on disk, supports toggle/set/clear pruning, and
+    /// degrades corrupt store files to an empty store.
+    #[test]
+    fn viewed_store_persists_toggles_sets_and_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("viewed.json");
+        let mut store = ViewedStore::load(&path);
+        assert!(store.toggle("o/r#579", "a.rs"), "first toggle marks viewed");
+        store.save(&path).unwrap();
+        let mut back = ViewedStore::load(&path);
+        assert!(back.viewed("o/r#579").contains("a.rs"));
+        assert!(back.viewed("o/r#580").is_empty(), "other PRs are separate");
+        assert!(!back.toggle("o/r#579", "a.rs"), "second toggle clears it");
+        assert!(!back.viewed("o/r#579").contains("a.rs"));
+
+        let mut direct = ViewedStore::default();
+        direct.set("o/r#1", "a.rs", true);
+        direct.set("o/r#1", "a.rs", true);
+        assert!(direct.viewed("o/r#1").contains("a.rs"));
+        direct.set("o/r#1", "a.rs", false);
+        assert_eq!(direct, ViewedStore::default(), "an emptied PR is dropped");
+        direct.set("o/r#1", "b.rs", false);
+        assert_eq!(direct, ViewedStore::default());
+
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(ViewedStore::load(&path), ViewedStore::default());
+    }
+
+    /// Formats GraphQL viewed-state queries and mutations (#365), parses paginated file
+    /// states, and rejects GraphQL or empty errors.
+    #[test]
+    fn github_viewed_graphql_queries_and_mutations() {
+        let args = viewed_query_args("o/r", 579, None).unwrap();
+        assert_eq!(&args[..3], ["api", "graphql", "-f"]);
+        assert!(args[3].starts_with("query=query("), "{}", args[3]);
+        assert!(args[3].contains("viewerViewedState") && args[3].contains("endCursor"));
+        assert!(!args[3].contains('\n'), "one line per call in a log");
+        assert_eq!(
+            &args[4..],
+            ["-f", "owner=o", "-f", "name=r", "-F", "number=579"]
+        );
+        let next = viewed_query_args("o/r", 579, Some("Y3Vy")).unwrap();
+        assert_eq!(&next[next.len() - 2..], ["-f", "after=Y3Vy"]);
+        for bad_slug in ["", "o/", "a/b/c"] {
+            assert_eq!(viewed_query_args(bad_slug, 1, None), None, "{bad_slug:?}");
+        }
+
+        let page = parse_viewed_page(
+            r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":{
+                "nodes":[{"path":"a.rs","viewerViewedState":"VIEWED"},
+                         {"path":"b.rs","viewerViewedState":"DISMISSED"},
+                         {"path":"c.rs","viewerViewedState":"UNVIEWED"}],
+                "pageInfo":{"hasNextPage":true,"endCursor":"Y3Vy"}}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(page.pr_id, "PR_1");
+        assert_eq!(page.states["a.rs"], ViewedState::Viewed);
+        assert_eq!(page.states["b.rs"], ViewedState::Dismissed);
+        assert_eq!(page.states["c.rs"], ViewedState::Unviewed);
+        assert!(ViewedState::Viewed.is_viewed());
+        assert!(!ViewedState::Dismissed.is_viewed(), "changed since viewed");
+        assert_eq!(page.next.as_deref(), Some("Y3Vy"));
+
+        let last = parse_viewed_page(
+            r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":{"nodes":[],
+                "pageInfo":{"hasNextPage":false,"endCursor":"Zm9v"}}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(last.next, None, "no next page past the last");
+
+        let refused = parse_viewed_page(
+            r#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#,
+        );
+        assert!(refused.unwrap_err().contains("Could not resolve"));
+        for bad_json in [r#"{"data":{"repository":{"pullRequest":null}}}"#, "{}", ""] {
+            assert!(parse_viewed_page(bad_json).is_err(), "{bad_json:?}");
+        }
+
+        let mark = mark_viewed_args("PR_1", "src/a b.rs", true);
+        assert_eq!(&mark[..3], ["api", "graphql", "-f"]);
+        assert!(mark[3].contains("markFileAsViewed(input: {pullRequestId: $id, path: $path})"));
+        assert!(!mark[3].contains("unmark"));
+        assert_eq!(&mark[4..], ["-f", "id=PR_1", "-f", "path=src/a b.rs"]);
+        let unmark = mark_viewed_args("PR_1", "a.rs", false);
+        assert!(unmark[3].contains("unmarkFileAsViewed("), "{}", unmark[3]);
+    }
+
+    /// Runs `gh` with a wall-clock bound, surfacing stdout, stderr tail, timeout,
+    /// missing binary (#917), and signed-out exit code 4.
     #[test]
     fn gh_runs_bounded_and_reports_stdout_or_stderr() {
         let dir = std::env::temp_dir();
@@ -763,142 +876,5 @@ mod tests {
         }
         assert_eq!(out.as_deref(), Ok("out\n"));
         assert!(took < std::time::Duration::from_secs(10), "took {took:?}");
-    }
-
-    #[test]
-    fn the_viewed_key_names_the_repository_and_the_pr() {
-        let pr = parse_pr(PR).unwrap();
-        assert_eq!(review_key(&pr), "o/r#579");
-    }
-
-    #[test]
-    fn malformed_json_is_an_error_not_a_panic() {
-        assert!(parse_pr("not json").is_err());
-        assert!(parse_pr("{}").is_err(), "a PR needs at least a number");
-    }
-
-    #[test]
-    fn run_and_job_ids_come_from_the_details_url() {
-        assert_eq!(
-            run_and_job("https://github.com/o/r/actions/runs/36038262943/job/107763684465"),
-            Some((36038262943, Some(107763684465)))
-        );
-        assert_eq!(
-            run_and_job("https://github.com/o/r/actions/runs/5"),
-            Some((5, None))
-        );
-        assert_eq!(run_and_job("https://coderabbit.ai"), None);
-    }
-
-    #[test]
-    fn summary_counts_viewed_files_and_check_states() {
-        let pr = parse_pr(PR).unwrap();
-        let mut viewed = BTreeSet::new();
-        viewed.insert("Cargo.toml".to_string());
-        assert_eq!(
-            summary(&pr, &viewed),
-            "1 of 2 viewed · 2 passed · 1 failed · 1 pending"
-        );
-    }
-
-    #[test]
-    fn viewed_marks_persist_per_pull_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("viewed.json");
-        let mut store = ViewedStore::load(&path);
-        assert!(store.toggle("o/r#579", "a.rs"), "first toggle marks viewed");
-        store.save(&path).unwrap();
-        let back = ViewedStore::load(&path);
-        assert!(back.viewed("o/r#579").contains("a.rs"));
-        assert!(back.viewed("o/r#580").is_empty(), "other PRs are separate");
-        let mut back = back;
-        assert!(!back.toggle("o/r#579", "a.rs"), "second toggle clears it");
-        assert!(!back.viewed("o/r#579").contains("a.rs"));
-    }
-
-    #[test]
-    fn setting_a_mark_outright_adds_or_clears_it() {
-        let mut store = ViewedStore::default();
-        store.set("o/r#1", "a.rs", true);
-        store.set("o/r#1", "a.rs", true);
-        assert!(store.viewed("o/r#1").contains("a.rs"));
-        store.set("o/r#1", "a.rs", false);
-        assert_eq!(store, ViewedStore::default(), "an emptied PR is dropped");
-        store.set("o/r#1", "b.rs", false);
-        assert_eq!(store, ViewedStore::default());
-    }
-
-    // ── GitHub's viewed state (#365) ────────────────────────────────────
-
-    #[test]
-    fn the_viewed_query_names_the_repository_the_pr_and_the_page() {
-        let args = viewed_query_args("o/r", 579, None).unwrap();
-        assert_eq!(&args[..3], ["api", "graphql", "-f"]);
-        assert!(args[3].starts_with("query=query("), "{}", args[3]);
-        assert!(args[3].contains("viewerViewedState") && args[3].contains("endCursor"));
-        assert!(!args[3].contains('\n'), "one line per call in a log");
-        assert_eq!(
-            &args[4..],
-            ["-f", "owner=o", "-f", "name=r", "-F", "number=579"]
-        );
-        let next = viewed_query_args("o/r", 579, Some("Y3Vy")).unwrap();
-        assert_eq!(&next[next.len() - 2..], ["-f", "after=Y3Vy"]);
-        assert_eq!(viewed_query_args("", 1, None), None, "not on GitHub");
-        assert_eq!(viewed_query_args("o/", 1, None), None);
-        assert_eq!(viewed_query_args("a/b/c", 1, None), None);
-    }
-
-    #[test]
-    fn a_viewed_page_parses_to_states_and_the_next_cursor() {
-        let page = parse_viewed_page(
-            r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":{
-                "nodes":[{"path":"a.rs","viewerViewedState":"VIEWED"},
-                         {"path":"b.rs","viewerViewedState":"DISMISSED"},
-                         {"path":"c.rs","viewerViewedState":"UNVIEWED"}],
-                "pageInfo":{"hasNextPage":true,"endCursor":"Y3Vy"}}}}}}"#,
-        )
-        .unwrap();
-        assert_eq!(page.pr_id, "PR_1");
-        assert_eq!(page.states["a.rs"], ViewedState::Viewed);
-        assert_eq!(page.states["b.rs"], ViewedState::Dismissed);
-        assert_eq!(page.states["c.rs"], ViewedState::Unviewed);
-        assert!(!ViewedState::Dismissed.is_viewed(), "changed since viewed");
-        assert_eq!(page.next.as_deref(), Some("Y3Vy"));
-        let last = parse_viewed_page(
-            r#"{"data":{"repository":{"pullRequest":{"id":"PR_1","files":{"nodes":[],
-                "pageInfo":{"hasNextPage":false,"endCursor":"Zm9v"}}}}}}"#,
-        )
-        .unwrap();
-        assert_eq!(last.next, None, "no next page past the last");
-    }
-
-    #[test]
-    fn a_refused_or_empty_viewed_answer_is_an_error() {
-        let refused = parse_viewed_page(
-            r#"{"data":{"repository":null},"errors":[{"message":"Could not resolve to a Repository"}]}"#,
-        );
-        assert!(refused.unwrap_err().contains("Could not resolve"));
-        assert!(parse_viewed_page(r#"{"data":{"repository":{"pullRequest":null}}}"#).is_err());
-        assert!(parse_viewed_page("{}").is_err());
-        assert!(parse_viewed_page("").is_err());
-    }
-
-    #[test]
-    fn marking_viewed_sends_the_matching_mutation() {
-        let mark = mark_viewed_args("PR_1", "src/a b.rs", true);
-        assert_eq!(&mark[..3], ["api", "graphql", "-f"]);
-        assert!(mark[3].contains("markFileAsViewed(input: {pullRequestId: $id, path: $path})"));
-        assert!(!mark[3].contains("unmark"));
-        assert_eq!(&mark[4..], ["-f", "id=PR_1", "-f", "path=src/a b.rs"]);
-        let unmark = mark_viewed_args("PR_1", "a.rs", false);
-        assert!(unmark[3].contains("unmarkFileAsViewed("), "{}", unmark[3]);
-    }
-
-    #[test]
-    fn a_corrupt_store_loads_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("viewed.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        assert_eq!(ViewedStore::load(&path), ViewedStore::default());
     }
 }
