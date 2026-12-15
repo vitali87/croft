@@ -2,10 +2,10 @@
 
 use super::*;
 
+/// #180: an `.ipynb` opens as the rendered view over its JSON text; Reopen as
+/// Text shows the raw JSON and sticks across same-path reloads until turned off.
 #[test]
 fn notebook_opens_rendered_with_reopen_as_text_for_the_json() {
-    // #180: an .ipynb opens as the rendered view over its JSON text;
-    // Reopen as Text shows the raw JSON and sticks.
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("run.ipynb");
     std::fs::write(
@@ -72,60 +72,77 @@ fn click_first_cell_glyph(
     });
 }
 
-/// A notebook cell's run glyph, end to end through the App with the test
-/// standing in for the kernel: the click sends the cell's code, the cell
-/// shows `In [*]` while it runs, the kernel coming up clears the old
-/// output, and the kernel's output and count land in the buffer as an edit.
+/// The `In [..]` label the rendered view draws on the notebook's first cell.
+fn first_cell_label(
+    app: &mut App,
+    term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+) -> String {
+    term.draw(|f| app.render(f)).unwrap();
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    md.lines[md.runnables[0].first_line].spans[1]
+        .content
+        .to_string()
+}
+
+/// #355, #878: clicking a cell's run glyph sends its code, shows `In [*]:`
+/// while preserving stale output until the kernel is ready, writes output and
+/// execution count into the buffer on completion, and updates the status bar
+/// kernel/busy indicator only for notebook tabs.
 #[test]
-fn clicking_a_cells_run_glyph_runs_it_and_writes_the_output_into_the_notebook() {
+fn clicking_a_cells_run_glyph_runs_it_writes_output_and_updates_status_bar() {
+    use crate::notebook_kernel::{Event, NotebookRun, Request};
+
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("t.ipynb");
-    // A previous run's output, which this run must replace.
     let stale = NOTEBOOK_355.replace(
         "\"outputs\": [],",
         "\"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": [\"stale\\n\"]}],",
     );
     assert_ne!(stale, NOTEBOOK_355);
     std::fs::write(&path, stale).unwrap();
+    std::fs::write(tmp.path().join("other.py"), "x = 1\n").unwrap();
+
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&path).unwrap();
-    let (run, kernel, requests) = crate::notebook_kernel::NotebookRun::for_test();
+    let (run, kernel, requests) = NotebookRun::for_test();
     app.notebook_kernels.insert(path.clone(), run);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-    click_first_cell_glyph(&mut app, &mut term);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(
+        !status_row(&term).contains("kernel:"),
+        "no name before the kernel says it is up"
+    );
 
+    click_first_cell_glyph(&mut app, &mut term);
     let sent: Vec<_> = requests.try_iter().collect();
     let id = match sent.as_slice() {
-        [crate::notebook_kernel::Request::Execute { id, code }] => {
+        [Request::Execute { id, code }] => {
             assert_eq!(code, "print(1+1)");
             id.clone()
         }
         other => panic!("expected one execute, got {other:?}"),
     };
-    assert_eq!(app.editor.notebook_running, vec![0]);
+    assert_eq!(app.editor.notebook_running, [0]);
     assert!(
         app.editor.lines.join("\n").contains("stale"),
         "#878: the old output stays until the kernel is up"
     );
-    term.draw(|f| app.render(f)).unwrap();
-    let md = app.editor.markdown_preview.as_ref().unwrap();
-    let frame = &md.lines[md.runnables[0].first_line];
-    assert_eq!(frame.spans[1].content.as_ref(), "In [*]:");
+    assert_eq!(first_cell_label(&mut app, &mut term), "In [*]:");
 
     kernel
-        .send(crate::notebook_kernel::Event::Ready {
+        .send(Event::Ready {
             kernel: "python3".into(),
-            display: "Python 3".into(),
+            display: "Python 3 (ipykernel)".into(),
         })
         .unwrap();
     kernel
-        .send(crate::notebook_kernel::Event::Output {
+        .send(Event::Output {
             id: id.clone(),
             output: serde_json::json!({"output_type": "stream", "name": "stdout", "text": "2\n"}),
         })
         .unwrap();
     kernel
-        .send(crate::notebook_kernel::Event::Done {
+        .send(Event::Done {
             id,
             execution_count: Some(1),
             status: "ok".into(),
@@ -141,6 +158,21 @@ fn clicking_a_cells_run_glyph_runs_it_and_writes_the_output_into_the_notebook() 
     );
     assert!(app.editor.notebook_running.is_empty());
     assert!(app.editor.dirty, "outputs are an edit; Save writes them");
+
+    term.draw(|f| app.render(f)).unwrap();
+    let row = status_row(&term);
+    assert!(row.contains("kernel: Python 3 (ipykernel)"), "{row}");
+    assert!(!row.contains("busy"), "{row}");
+
+    // Running again with a live kernel shows the busy indicator in the status bar.
+    click_first_cell_glyph(&mut app, &mut term);
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(status_row(&term).contains("kernel: Python 3 (ipykernel) · busy"));
+
+    // Another file in the editor has no kernel to name.
+    app.editor.open(&tmp.path().join("other.py")).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(!status_row(&term).contains("kernel:"));
 }
 
 /// The kernel bridges a test App starts through Select Kernel (#1377), by
@@ -210,17 +242,22 @@ fn notebook_kernelspec(app: &App) -> serde_json::Value {
     doc["metadata"]["kernelspec"].clone()
 }
 
-/// #1377: Run All on a notebook naming a kernel this machine does not have
-/// asks which installed kernel to use, opened on the one for the
-/// notebook's language; choosing it runs the cells and names it in the
-/// notebook, as Jupyter does.
+/// #1377: missing-kernel Run All opens the picker on the language's kernel
+/// (declining stops waiting cells without changing kernelspec; accepting starts
+/// the chosen kernel, sends waiting cells, and writes the kernelspec), an
+/// installed kernel starts without a picker, and `Notebook: Select Kernel`
+/// lists installed kernels and writes the chosen kernelspec for the next run.
 #[test]
-fn run_all_with_a_missing_kernel_asks_which_kernel_and_runs_on_it() {
+fn notebook_kernel_picker_handles_missing_declined_installed_and_manual_select() {
     use crate::notebook_kernel::{Event, Request};
+    use crate::widgets::command_palette::Command;
     use crate::widgets::list_picker::ListPurpose;
-    let (_tmp, mut app, _path, kernel, started) = notebook_with_kernel("conda-env-ds-py");
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    assert_eq!(app.editor.notebook_running, vec![0]);
+
+    let (_tmp, mut app, path, kernel, started) = notebook_with_kernel("conda-env-ds-py");
+
+    // 1) Missing kernel: declining with Esc clears waiting cells and keeps kernelspec.
+    app.run_command(Command::NotebookRunAll);
+    assert_eq!(app.editor.notebook_running, [0]);
     kernel
         .send(Event::Missing {
             kernel: "conda-env-ds-py".into(),
@@ -236,42 +273,8 @@ fn run_all_with_a_missing_kernel_asks_which_kernel_and_runs_on_it() {
         Some("python3"),
         "the Python notebook's picker opens on the Python kernel"
     );
-    assert_eq!(app.editor.notebook_running, vec![0], "the cell waits");
+    assert_eq!(app.editor.notebook_running, [0], "the cell waits");
 
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
-    assert!(app.list_picker.is_none());
-    let started = started.borrow();
-    let [(name, _, requests)] = started.as_slice() else {
-        panic!("one kernel started: {:?}", started.len());
-    };
-    assert_eq!(name, "python3");
-    match requests.try_iter().collect::<Vec<_>>().as_slice() {
-        [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)"),
-        other => panic!("the waiting cell goes to the chosen kernel: {other:?}"),
-    }
-    let ks = notebook_kernelspec(&app);
-    assert_eq!(ks["name"], "python3");
-    assert_eq!(ks["display_name"], "Python 3 (ipykernel)");
-    assert!(app.editor.dirty, "Save writes the new kernel into the file");
-    assert_eq!(app.status, "Starting kernel Python 3 (ipykernel)…");
-}
-
-/// #1377, negative: closing the picker without a choice leaves nothing
-/// waiting at `In [*]` and the notebook's kernel as it was.
-#[test]
-fn declining_the_kernel_picker_stops_the_waiting_cells() {
-    use crate::notebook_kernel::Event;
-    let (_tmp, mut app, path, kernel, started) = notebook_with_kernel("conda-env-ds-py");
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    kernel
-        .send(Event::Missing {
-            kernel: "conda-env-ds-py".into(),
-            specs: installed_kernels(),
-        })
-        .unwrap();
-    app.poll_notebook_kernels();
-    assert!(app.list_picker.is_some());
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(app.list_picker.is_none());
@@ -284,15 +287,39 @@ fn declining_the_kernel_picker_stops_the_waiting_cells() {
         "{}",
         app.status
     );
-}
 
-/// #1377, negative: a kernel that is installed starts with no question.
-#[test]
-fn a_kernel_that_is_installed_opens_no_picker() {
-    use crate::notebook_kernel::Event;
-    let (_tmp, mut app, _path, kernel, started) = notebook_with_kernel("python3");
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    kernel
+    // 2) Missing kernel accepted: starts chosen kernel, runs waiting cell, updates kernelspec.
+    app.run_command(Command::NotebookRunAll);
+    started.borrow()[0]
+        .1
+        .send(Event::Missing {
+            kernel: "conda-env-ds-py".into(),
+            specs: installed_kernels(),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.list_picker.is_none());
+    {
+        let started = started.borrow();
+        assert_eq!(started.len(), 2, "missing probe + chosen kernel");
+        let (name, _, requests) = &started[1];
+        assert_eq!(name, "python3");
+        match requests.try_iter().collect::<Vec<_>>().as_slice() {
+            [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)"),
+            other => panic!("the waiting cell goes to the chosen kernel: {other:?}"),
+        }
+    }
+    let ks = notebook_kernelspec(&app);
+    assert_eq!(ks["name"], "python3");
+    assert_eq!(ks["display_name"], "Python 3 (ipykernel)");
+    assert!(app.editor.dirty, "Save writes the new kernel into the file");
+    assert_eq!(app.status, "Starting kernel Python 3 (ipykernel)…");
+
+    // 3) Installed kernel becoming Ready opens no picker.
+    started.borrow()[1]
+        .1
         .send(Event::Ready {
             kernel: "python3".into(),
             display: "Python 3 (ipykernel)".into(),
@@ -300,149 +327,13 @@ fn a_kernel_that_is_installed_opens_no_picker() {
         .unwrap();
     app.poll_notebook_kernels();
     assert!(app.list_picker.is_none());
-    assert!(started.borrow().is_empty());
-    assert_eq!(app.editor.notebook_running, vec![0]);
-}
+    assert_eq!(started.borrow().len(), 2);
+    assert_eq!(app.editor.notebook_running, [0]);
 
-/// The `In [..]` label the rendered view draws on the notebook's first cell.
-fn first_cell_label(
-    app: &mut App,
-    term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
-) -> String {
-    term.draw(|f| app.render(f)).unwrap();
-    let md = app.editor.markdown_preview.as_ref().unwrap();
-    md.lines[md.runnables[0].first_line].spans[1]
-        .content
-        .to_string()
-}
-
-/// #878: Run All with no Python that has ipykernel leaves the notebook
-/// byte-identical and clean, with nothing left at `In [*]`, and once
-/// ipykernel is installed the next Run All starts a new kernel instead of
-/// sending its cells to the one that never started.
-#[test]
-fn a_kernel_that_fails_to_start_leaves_the_notebook_as_it_was_and_the_next_run_starts_afresh() {
-    use crate::notebook_kernel::{Event, Request};
-    let (_tmp, mut app, path, _kernel, started) = notebook_with_kernel("python3");
-    // No kernel yet, and saved outputs and a count for a failed start to wipe.
+    // 4) Manual `Notebook: Select Kernel` lists specs and switches without starting yet.
     app.notebook_kernels.remove(&path);
-    let saved = NOTEBOOK_355
-        .replace("\"execution_count\": null", "\"execution_count\": 7")
-        .replace(
-            "\"outputs\": [],",
-            "\"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": [\"hello\\n\"]}],",
-        );
-    std::fs::write(&path, &saved).unwrap();
-    app.editor.open(&path).unwrap();
-    let before = app.editor.lines.join("\n");
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-    assert_eq!(first_cell_label(&mut app, &mut term), "In [7]:");
-
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    assert_eq!(app.status, "Starting kernel…");
-    assert_eq!(first_cell_label(&mut app, &mut term), "In [*]:");
-    started.borrow()[0]
-        .1
-        .send(Event::Error {
-            message: "no Python with jupyter_client and ipykernel found".into(),
-        })
-        .unwrap();
-    app.poll_notebook_kernels();
-    assert_eq!(
-        app.editor.lines.join("\n"),
-        before,
-        "outputs and count kept"
-    );
-    assert!(!app.editor.dirty, "nothing for Save to write");
-    assert!(app.editor.notebook_running.is_empty());
-    assert_eq!(first_cell_label(&mut app, &mut term), "In [7]:");
-    assert_eq!(
-        app.status,
-        "Kernel: no Python with jupyter_client and ipykernel found"
-    );
-    assert!(!app.notebook_kernels.contains_key(&path));
-
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    let started = started.borrow();
-    assert_eq!(started.len(), 2, "the second run starts a new kernel");
-    match started[1].2.try_iter().collect::<Vec<_>>().as_slice() {
-        [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)"),
-        other => panic!("the cell goes to the new kernel: {other:?}"),
-    }
-    assert_eq!(app.status, "Starting kernel…");
-}
-
-/// #878: Restart Kernel on a kernel whose bridge has gone starts a new one,
-/// and the cells it owed stop waiting; on a live kernel it is only sent.
-#[test]
-fn restart_kernel_starts_a_new_kernel_once_the_bridge_is_gone() {
-    use crate::notebook_kernel::{Event, NotebookRun, Request};
-    let (_tmp, mut app, path, _kernel, started) = notebook_with_kernel("python3");
-    let (run, kernel, requests) = NotebookRun::for_test();
-    app.notebook_kernels.insert(path.clone(), run);
-    kernel
-        .send(Event::Ready {
-            kernel: "python3".into(),
-            display: "Python 3".into(),
-        })
-        .unwrap();
-    app.poll_notebook_kernels();
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    assert_eq!(app.editor.notebook_running, vec![0]);
-    app.run_command(crate::widgets::command_palette::Command::NotebookRestart);
-    assert!(
-        requests.try_iter().any(|r| matches!(r, Request::Restart)),
-        "a live kernel gets the restart"
-    );
-    assert!(started.borrow().is_empty());
-
-    drop(requests);
-    app.run_command(crate::widgets::command_palette::Command::NotebookRestart);
-    assert_eq!(started.borrow().len(), 1, "a new kernel starts");
-    assert!(app.editor.notebook_running.is_empty());
-    assert_eq!(app.status, "Starting kernel…");
-}
-
-/// #878: a kernel whose bridge exits after it came up is noticed when its
-/// output closes, not by a request lost to it: the cells it owed stop
-/// waiting, and the next run starts a new kernel.
-#[test]
-fn a_kernel_whose_bridge_exits_is_forgotten_and_the_next_run_starts_afresh() {
-    use crate::notebook_kernel::{Event, NotebookRun};
-    let (_tmp, mut app, path, _kernel, started) = notebook_with_kernel("python3");
-    let (run, kernel, _requests) = NotebookRun::for_test();
-    app.notebook_kernels.insert(path.clone(), run);
-    kernel
-        .send(Event::Ready {
-            kernel: "python3".into(),
-            display: "Python 3".into(),
-        })
-        .unwrap();
-    app.poll_notebook_kernels();
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    assert_eq!(app.editor.notebook_running, vec![0]);
-    kernel.send(Event::Exited).unwrap();
-    app.poll_notebook_kernels();
-    assert!(app.editor.notebook_running.is_empty());
-    assert!(!app.notebook_kernels.contains_key(&path));
-    assert_eq!(app.status, "Kernel exited: the next run starts a new one");
-    app.run_command(crate::widgets::command_palette::Command::NotebookRunAll);
-    assert_eq!(
-        started.borrow().len(),
-        1,
-        "the next run starts a new kernel"
-    );
-}
-
-/// #1377: Notebook: Select Kernel lists the installed kernels, opened on
-/// the notebook's own, and the choice is written into the notebook for its
-/// next run.
-#[test]
-fn select_kernel_lists_the_installed_kernels_and_switches_the_notebook() {
-    use crate::notebook_kernel::Event;
-    let (_tmp, mut app, path, _kernel, started) = notebook_with_kernel("python3");
-    app.notebook_kernels.remove(&path);
-    app.run_command(crate::widgets::command_palette::Command::NotebookSelectKernel);
+    started.borrow_mut().clear();
+    app.run_command(Command::NotebookSelectKernel);
     {
         let started = started.borrow();
         let [(name, events, _)] = started.as_slice() else {
@@ -475,6 +366,117 @@ fn select_kernel_lists_the_installed_kernels_and_switches_the_notebook() {
     assert_eq!(
         crate::notebook_kernel::kernel_name(&app.editor.lines.join("\n")),
         "ir"
+    );
+}
+
+/// #878: a kernel that fails to start leaves saved outputs and count untouched
+/// and is forgotten for the next run; Restart sends `Restart` to a live kernel
+/// and spawns a new kernel once its bridge is gone; and an unexpected bridge
+/// exit clears waiting cells so the next run starts a fresh kernel.
+#[test]
+fn notebook_kernel_recovers_from_start_error_exit_and_restart() {
+    use crate::notebook_kernel::{Event, Request};
+    use crate::widgets::command_palette::Command;
+
+    let (_tmp, mut app, path, _kernel, started) = notebook_with_kernel("python3");
+    app.notebook_kernels.remove(&path);
+    let saved = NOTEBOOK_355
+        .replace("\"execution_count\": null", "\"execution_count\": 7")
+        .replace(
+            "\"outputs\": [],",
+            "\"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": [\"hello\\n\"]}],",
+        );
+    std::fs::write(&path, &saved).unwrap();
+    app.editor.open(&path).unwrap();
+    let before = app.editor.lines.join("\n");
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    assert_eq!(first_cell_label(&mut app, &mut term), "In [7]:");
+
+    // 1) Failed kernel start keeps saved outputs/count byte-identical and clean.
+    app.run_command(Command::NotebookRunAll);
+    assert_eq!(app.status, "Starting kernel…");
+    assert_eq!(first_cell_label(&mut app, &mut term), "In [*]:");
+    started.borrow()[0]
+        .1
+        .send(Event::Error {
+            message: "no Python with jupyter_client and ipykernel found".into(),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    assert_eq!(
+        app.editor.lines.join("\n"),
+        before,
+        "outputs and count kept"
+    );
+    assert!(!app.editor.dirty, "nothing for Save to write");
+    assert!(app.editor.notebook_running.is_empty());
+    assert_eq!(first_cell_label(&mut app, &mut term), "In [7]:");
+    assert_eq!(
+        app.status,
+        "Kernel: no Python with jupyter_client and ipykernel found"
+    );
+    assert!(!app.notebook_kernels.contains_key(&path));
+
+    // 2) Next Run All starts a fresh kernel; Restart forwards to a live kernel,
+    // and spawns a replacement once the bridge's request channel is dropped.
+    app.run_command(Command::NotebookRunAll);
+    {
+        let started = started.borrow();
+        assert_eq!(started.len(), 2, "the second run starts a new kernel");
+        match started[1].2.try_iter().collect::<Vec<_>>().as_slice() {
+            [Request::Execute { code, .. }] => assert_eq!(code, "print(1+1)"),
+            other => panic!("the cell goes to the new kernel: {other:?}"),
+        }
+    }
+    assert_eq!(app.status, "Starting kernel…");
+
+    started.borrow()[1]
+        .1
+        .send(Event::Ready {
+            kernel: "python3".into(),
+            display: "Python 3".into(),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    assert_eq!(app.editor.notebook_running, [0]);
+    app.run_command(Command::NotebookRestart);
+    assert!(
+        started.borrow()[1]
+            .2
+            .try_iter()
+            .any(|r| matches!(r, Request::Restart)),
+        "a live kernel gets the restart"
+    );
+    assert_eq!(started.borrow().len(), 2);
+
+    let (_, _keep_events, requests) = started.borrow_mut().pop().unwrap();
+    drop(requests);
+    app.run_command(Command::NotebookRestart);
+    assert_eq!(started.borrow().len(), 2, "a new kernel starts");
+    assert!(app.editor.notebook_running.is_empty());
+    assert_eq!(app.status, "Starting kernel…");
+
+    // 3) Unexpected bridge exit after Ready forgets the kernel and frees cells.
+    started.borrow()[1]
+        .1
+        .send(Event::Ready {
+            kernel: "python3".into(),
+            display: "Python 3".into(),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    app.run_command(Command::NotebookRunAll);
+    assert_eq!(app.editor.notebook_running, [0]);
+    started.borrow()[1].1.send(Event::Exited).unwrap();
+    app.poll_notebook_kernels();
+    assert!(app.editor.notebook_running.is_empty());
+    assert!(!app.notebook_kernels.contains_key(&path));
+    assert_eq!(app.status, "Kernel exited: the next run starts a new one");
+    app.run_command(Command::NotebookRunAll);
+    assert_eq!(
+        started.borrow().len(),
+        3,
+        "the next run starts a new kernel"
     );
 }
 
@@ -562,45 +564,4 @@ fn a_real_kernel_matplotlib_figure_becomes_an_inline_image() {
             .any(|o| o["output_type"] == "display_data" && o["data"]["image/png"].is_string()),
         "{outputs:?}"
     );
-}
-
-/// #355: the notebook in the editor names its kernel in the status bar
-/// once the kernel is up, and says when a cell is running.
-#[test]
-fn the_status_bar_names_the_notebooks_kernel_and_when_it_is_busy() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("t.ipynb");
-    std::fs::write(&path, NOTEBOOK_355).unwrap();
-    std::fs::write(tmp.path().join("other.py"), "x = 1\n").unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    app.editor.open(&path).unwrap();
-    let (run, kernel, _requests) = crate::notebook_kernel::NotebookRun::for_test();
-    app.notebook_kernels.insert(path.clone(), run);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(
-        !status_row(&term).contains("kernel:"),
-        "no name before the kernel says it is up"
-    );
-
-    kernel
-        .send(crate::notebook_kernel::Event::Ready {
-            kernel: "python3".into(),
-            display: "Python 3 (ipykernel)".into(),
-        })
-        .unwrap();
-    app.poll_notebook_kernels();
-    term.draw(|f| app.render(f)).unwrap();
-    let row = status_row(&term);
-    assert!(row.contains("kernel: Python 3 (ipykernel)"), "{row}");
-    assert!(!row.contains("busy"), "{row}");
-
-    click_first_cell_glyph(&mut app, &mut term);
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(status_row(&term).contains("kernel: Python 3 (ipykernel) · busy"));
-
-    // Another file in the editor has no kernel to name.
-    app.editor.open(&tmp.path().join("other.py")).unwrap();
-    term.draw(|f| app.render(f)).unwrap();
-    assert!(!status_row(&term).contains("kernel:"));
 }
