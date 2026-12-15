@@ -1469,13 +1469,13 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
-            self.schedule_dependencies_refresh();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
                     "File watcher overflowed: some agent changes may be missing from the review queue",
                 );
             }
+            self.schedule_dependencies_refresh();
         }
         let polled = self.poll_filesystem_changes();
         drain.got_any || init_changed || polled
