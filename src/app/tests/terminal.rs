@@ -4556,6 +4556,107 @@ fn terminal_session_persists_and_restores_transcript_above_prompt() {
     );
 }
 
+/// #961: an asciicast recording pins the terminal pane it started on (so
+/// focusing or running commands in another terminal pane never splices that
+/// pane into the cast), writes the starting screen immediately at `t = 0.0`,
+/// labels the pane number on the `● CAST` badge when multiple panes exist, and
+/// stops cleanly if the recorded pane closes.
+#[test]
+fn recording_pins_starting_terminal_and_captures_initial_screen_at_t0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let quiet = || {
+        crate::widgets::terminal::PtyTerminal::new_running(
+            "/bin/sh",
+            &[String::from("-c"), String::from("exec sleep 600")],
+            tmp.path(),
+        )
+        .unwrap()
+    };
+    app.terminals[0] = quiet();
+    app.terminals[0].last_inner = ratatui::layout::Rect::new(1, 1, 50, 10);
+    app.terminals[0].resize(50, 10);
+    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_INITIAL\r\n");
+
+    let mut second = quiet();
+    second.last_inner = ratatui::layout::Rect::new(52, 1, 50, 10);
+    second.resize(50, 10);
+    second.feed_bytes_for_test(b"TERM_TWO_SECRET\r\n");
+    app.terminals.push(second);
+    app.active_terminal = 0;
+
+    // Start recording on terminal 0: initial screen must land immediately at t=0.
+    app.toggle_session_recording();
+    assert!(app.recording.is_some(), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+    app.status.clear();
+    term.draw(|f| app.render(f)).unwrap();
+    let row = status_row(&term);
+    assert!(
+        row.contains("● CAST #1 "),
+        "multi-pane cast badge must name the recorded pane: {row}"
+    );
+
+    // Switch focus to terminal 1 and emit dirty output there: must NOT enter the cast.
+    app.active_terminal = 1;
+    app.terminals[1].feed_bytes_for_test(b"TERM_TWO_NEW_OUTPUT\r\n");
+    app.drain_terminals_dirty();
+    // Even a direct screen snapshot while terminal 1 is focused targets terminal 0.
+    app.record_active_screen();
+
+    // Output on pinned terminal 0 while terminal 1 is still focused IS recorded.
+    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_AFTER\r\n");
+    app.record_active_screen();
+    app.toggle_session_recording();
+
+    let path = std::fs::read_dir(app.workspace_root())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "cast"))
+        .expect("a .cast file was written");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    assert!(!events.is_empty(), "initial frame must be recorded at t=0");
+    assert_eq!(
+        events[0][0].as_f64(),
+        Some(0.0),
+        "first event must be stamped at t=0.0: {:?}",
+        events[0]
+    );
+    assert!(
+        events[0][2]
+            .as_str()
+            .is_some_and(|s| s.contains("TERM_ONE_INITIAL")),
+        "t=0 frame must contain terminal 1's starting screen: {:?}",
+        events[0]
+    );
+    let all_output: String = events
+        .iter()
+        .filter(|e| e[1] == "o")
+        .filter_map(|e| e[2].as_str())
+        .collect();
+    assert!(
+        all_output.contains("TERM_ONE_AFTER"),
+        "later output on pinned terminal 1 must be recorded"
+    );
+    assert!(
+        !all_output.contains("TERM_TWO_SECRET") && !all_output.contains("TERM_TWO_NEW_OUTPUT"),
+        "output from unfocused/other terminal 2 must never splice into the cast: {all_output:?}"
+    );
+
+    // Closing the recorded pane stops the recording cleanly.
+    app.active_terminal = 1;
+    app.toggle_session_recording();
+    assert!(app.recording.is_some());
+    assert!(app.close_terminal_at(1));
+    assert!(app.recording.is_none());
+    assert!(app.status.contains("terminal closed"), "{}", app.status);
+}
+
 /// #356 & #397: a recorded frame carries only the visible screen (never
 /// scrollback), matches the header geometry in both dimensions, and wraps long
 /// rows at the exact column width its header declares.
@@ -6446,105 +6547,4 @@ fn unauthenticated_osc133_blocks_history_and_requires_rerun_confirmation() {
         std::fs::read_to_string(&marker).unwrap(),
         "echo SAFE_PREVIEW"
     );
-}
-
-/// #961: an asciicast recording pins the terminal pane it started on (so
-/// focusing or running commands in another terminal pane never splices that
-/// pane into the cast), writes the starting screen immediately at `t = 0.0`,
-/// labels the pane number on the `● CAST` badge when multiple panes exist, and
-/// stops cleanly if the recorded pane closes.
-#[test]
-fn recording_pins_starting_terminal_and_captures_initial_screen_at_t0() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
-    let quiet = || {
-        crate::widgets::terminal::PtyTerminal::new_running(
-            "/bin/sh",
-            &[String::from("-c"), String::from("exec sleep 600")],
-            tmp.path(),
-        )
-        .unwrap()
-    };
-    app.terminals[0] = quiet();
-    app.terminals[0].last_inner = ratatui::layout::Rect::new(1, 1, 50, 10);
-    app.terminals[0].resize(50, 10);
-    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_INITIAL\r\n");
-
-    let mut second = quiet();
-    second.last_inner = ratatui::layout::Rect::new(52, 1, 50, 10);
-    second.resize(50, 10);
-    second.feed_bytes_for_test(b"TERM_TWO_SECRET\r\n");
-    app.terminals.push(second);
-    app.active_terminal = 0;
-
-    // Start recording on terminal 0: initial screen must land immediately at t=0.
-    app.toggle_session_recording();
-    assert!(app.recording.is_some(), "{}", app.status);
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
-    app.status.clear();
-    term.draw(|f| app.render(f)).unwrap();
-    let row = status_row(&term);
-    assert!(
-        row.contains("● CAST #1 "),
-        "multi-pane cast badge must name the recorded pane: {row}"
-    );
-
-    // Switch focus to terminal 1 and emit dirty output there: must NOT enter the cast.
-    app.active_terminal = 1;
-    app.terminals[1].feed_bytes_for_test(b"TERM_TWO_NEW_OUTPUT\r\n");
-    app.drain_terminals_dirty();
-    // Even a direct screen snapshot while terminal 1 is focused targets terminal 0.
-    app.record_active_screen();
-
-    // Output on pinned terminal 0 while terminal 1 is still focused IS recorded.
-    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_AFTER\r\n");
-    app.record_active_screen();
-    app.toggle_session_recording();
-
-    let path = std::fs::read_dir(app.workspace_root())
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.extension().is_some_and(|x| x == "cast"))
-        .expect("a .cast file was written");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let events: Vec<serde_json::Value> = text
-        .lines()
-        .skip(1)
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .collect();
-    assert!(!events.is_empty(), "initial frame must be recorded at t=0");
-    assert_eq!(
-        events[0][0].as_f64(),
-        Some(0.0),
-        "first event must be stamped at t=0.0: {:?}",
-        events[0]
-    );
-    assert!(
-        events[0][2]
-            .as_str()
-            .is_some_and(|s| s.contains("TERM_ONE_INITIAL")),
-        "t=0 frame must contain terminal 1's starting screen: {:?}",
-        events[0]
-    );
-    let all_output: String = events
-        .iter()
-        .filter(|e| e[1] == "o")
-        .filter_map(|e| e[2].as_str())
-        .collect();
-    assert!(
-        all_output.contains("TERM_ONE_AFTER"),
-        "later output on pinned terminal 1 must be recorded"
-    );
-    assert!(
-        !all_output.contains("TERM_TWO_SECRET") && !all_output.contains("TERM_TWO_NEW_OUTPUT"),
-        "output from unfocused/other terminal 2 must never splice into the cast: {all_output:?}"
-    );
-
-    // Closing the recorded pane stops the recording cleanly.
-    app.active_terminal = 1;
-    app.toggle_session_recording();
-    assert!(app.recording.is_some());
-    assert!(app.close_terminal_at(1));
-    assert!(app.recording.is_none());
-    assert!(app.status.contains("terminal closed"), "{}", app.status);
 }

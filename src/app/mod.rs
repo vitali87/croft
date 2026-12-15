@@ -1457,6 +1457,16 @@ pub struct ClosedTab {
     pub scroll: usize,
 }
 
+/// An active asciicast v2 terminal recording (#356, #961), pinned to the
+/// terminal pane (`pane_uid`) that started it so focusing or opening another
+/// terminal never splices unrelated output into the cast.
+pub(super) struct SessionRecording {
+    pub(super) rec: crate::asciicast::Recorder,
+    pub(super) file: std::fs::File,
+    pub(super) started: std::time::Instant,
+    pub(super) pane_uid: u64,
+}
+
 /// A terminal pane parked by close for the undo-close grace window: the
 /// live pane, the slot it occupied (so restore puts it back where it was),
 /// and when it was closed (for expiry).
@@ -3617,16 +3627,6 @@ fn remote_host_label() -> String {
             .unwrap_or_else(|| String::from("remote"))
     })
     .clone()
-}
-
-/// An active asciicast v2 terminal recording (#356, #961), pinned to the
-/// terminal pane (`pane_uid`) that started it so focusing or opening another
-/// terminal never splices unrelated output into the cast.
-pub(super) struct SessionRecording {
-    pub(super) rec: crate::asciicast::Recorder,
-    pub(super) file: std::fs::File,
-    pub(super) started: std::time::Instant,
-    pub(super) pane_uid: u64,
 }
 
 impl App {
