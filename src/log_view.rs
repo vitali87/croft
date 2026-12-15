@@ -1125,128 +1125,74 @@ mod tests {
         (body, lines + 1)
     }
 
-    /// #466: a plain line comes out of the window coloured by tailspin, the
-    /// same line with highlighting off is one unstyled span, and the text
-    /// the reader copies or searches is identical either way.
+    /// #466: tailspin highlights plain lines (including severity keywords) with
+    /// identical visible text, toggling drops the parsed window, self-coloured
+    /// lines and inherited ANSI colour blocks are left untouched, and lines
+    /// wider than `MAX_HIGHLIGHT_BYTES` skip highlighting.
     #[test]
     fn plain_lines_are_highlighted_and_the_text_is_unchanged() {
+        // Plain line highlighted, toggle drops cache, unstyled text matches.
         let (_d, p) = write_tmp(b"2024-01-02 12:00:00 ERROR request 42 failed\n");
         let mut v = LogView::open(&p).unwrap();
-        // Set explicitly rather than relying on the process default: a
-        // sibling test flips that default around its own open.
         v.set_highlight(true);
         v.ensure(0, 1).unwrap();
         let lit = v.line(0).unwrap().clone();
         assert!(
-            lit.spans.iter().any(|s| s.style.fg.is_some()),
-            "tailspin colours something on a plain log line: {lit:?}"
-        );
-        assert!(
             lit.spans
                 .iter()
                 .any(|s| lit.text[s.start..s.end].contains("ERROR") && s.style.fg.is_some()),
-            "the severity keyword is coloured, which the library default omits: {lit:?}"
+            "severity keyword is coloured: {lit:?}"
         );
-        let text_lit = lit.text.clone();
-        assert_eq!(text_lit, "2024-01-02 12:00:00 ERROR request 42 failed");
+        assert_eq!(lit.text, "2024-01-02 12:00:00 ERROR request 42 failed");
 
         v.set_highlight(false);
+        assert!(v.line(0).is_none(), "toggling drops the parsed window");
+        v.set_highlight(false); // idempotent no-op
         v.ensure(0, 1).unwrap();
-        let plain = v.line(0).unwrap().clone();
-        assert!(
-            plain.spans.iter().all(|s| s.style.fg.is_none()),
-            "with highlighting off the line is unstyled: {plain:?}"
-        );
-        let text_plain = plain.text.clone();
-        assert_eq!(
-            text_plain, text_lit,
-            "the visible text is the same either way"
-        );
-    }
+        let plain = v.line(0).unwrap();
+        assert!(plain.spans.iter().all(|s| s.style.fg.is_none()));
+        assert_eq!(plain.text, lit.text, "visible text is unchanged");
 
-    /// #466: a line that already carries colour is parsed as written; a
-    /// second set of colours painted over a logger's own would misreport
-    /// what the program printed.
-    #[test]
-    fn lines_with_their_own_colours_are_left_alone() {
-        let body = b"\x1b[31mERROR\x1b[0m 2024-01-02 code 500\n";
-        let (_d, p) = write_tmp(body);
-        let mut v = LogView::open(&p).unwrap();
-        v.ensure(0, 1).unwrap();
-        let got = v.line(0).unwrap().clone();
+        // Self-coloured line is parsed verbatim without re-highlighting.
+        let raw_ansi = "\x1b[31mERROR\x1b[0m 2024-01-02 code 500";
+        let (_d2, p2) = write_tmp(format!("{raw_ansi}\n").as_bytes());
+        let mut v2 = LogView::open(&p2).unwrap();
+        v2.set_highlight(true);
+        v2.ensure(0, 1).unwrap();
         let mut style = AnsiStyle::default();
-        let expected = parse_line("\x1b[31mERROR\x1b[0m 2024-01-02 code 500", &mut style);
-        assert_eq!(
-            got, expected,
-            "a self-coloured line is exactly its own parse"
-        );
-    }
+        assert_eq!(v2.line(0).unwrap(), &parse_line(raw_ansi, &mut style));
 
-    /// #466: a plain line inside a colour block an earlier line opened keeps
-    /// that block: it carries no escape byte, but it is not "plain".
-    #[test]
-    fn a_line_inside_an_inherited_colour_block_is_not_rehighlighted() {
-        let (_d, p) = write_tmp(b"\x1b[31mtrace\n  at foo.rs:12\n\x1b[0mdone\n");
-        let mut v = LogView::open(&p).unwrap();
-        v.set_highlight(true);
-        v.ensure(0, 3).unwrap();
-        let inherited = v.line(1).unwrap().clone();
+        // Plain line inside an inherited ANSI colour block keeps that block.
+        let (_d3, p3) = write_tmp(b"\x1b[31mtrace\n  at foo.rs:12\n\x1b[0mdone\n");
+        let mut v3 = LogView::open(&p3).unwrap();
+        v3.set_highlight(true);
+        v3.ensure(0, 3).unwrap();
         assert!(
-            inherited
-                .spans
-                .iter()
-                .all(|s| s.style.fg == Some(crate::ansi_text::AnsiColor::Indexed(1))),
-            "every span of the inherited line stays red: {inherited:?}"
-        );
-    }
-
-    /// #466: a toggle drops the parsed window, so a stale coloured line is
-    /// never served after the flag flips; the next `ensure` re-parses.
-    #[test]
-    fn toggling_highlight_drops_the_parsed_window() {
-        let (_d, p) = write_tmp(b"2024-01-02 plain 42\n");
-        let mut v = LogView::open(&p).unwrap();
-        v.set_highlight(true);
-        v.ensure(0, 1).unwrap();
-        assert!(v.line(0).is_some(), "the window is parsed");
-        v.set_highlight(false);
-        assert!(v.line(0).is_none(), "the flip drops the window");
-        v.set_highlight(false);
-        v.ensure(0, 1).unwrap();
-        assert!(
-            v.line(0)
+            v3.line(1)
                 .unwrap()
                 .spans
                 .iter()
-                .all(|s| s.style.fg.is_none())
+                .all(|s| s.style.fg == Some(crate::ansi_text::AnsiColor::Indexed(1))),
+            "inherited red block preserved"
         );
-    }
 
-    /// #466: lines past `MAX_HIGHLIGHT_BYTES` are parsed unhighlighted, and a
-    /// line just under it is coloured, so the cap is pinned on both sides.
-    #[test]
-    fn highlighting_stops_at_the_width_cap() {
+        // Width cap pinned on both sides of MAX_HIGHLIGHT_BYTES.
         let under = format!("{} ERROR 42\n", "x ".repeat((MAX_HIGHLIGHT_BYTES - 64) / 2));
         let over = format!("{} ERROR 42\n", "x ".repeat((MAX_HIGHLIGHT_BYTES + 64) / 2));
-        let (_d, p) = write_tmp(format!("{under}{over}").as_bytes());
-        let mut v = LogView::open(&p).unwrap();
-        v.set_highlight(true);
-        v.ensure(0, 2).unwrap();
-        let lit = v.line(0).unwrap();
+        let (_d4, p4) = write_tmp(format!("{under}{over}").as_bytes());
+        let mut v4 = LogView::open(&p4).unwrap();
+        v4.set_highlight(true);
+        v4.ensure(0, 2).unwrap();
         assert!(
-            lit.spans.iter().any(|s| s.style.fg.is_some()),
-            "just under the cap the line is coloured"
+            v4.line(0)
+                .unwrap()
+                .spans
+                .iter()
+                .any(|s| s.style.fg.is_some())
         );
-        let wide = v.line(1).unwrap();
-        assert!(
-            wide.spans.iter().all(|s| s.style.fg.is_none()),
-            "past the cap the line is parsed as written"
-        );
-        assert_eq!(
-            wide.text.trim_end(),
-            over.trim_end(),
-            "and its visible text is intact"
-        );
+        let wide = v4.line(1).unwrap();
+        assert!(wide.spans.iter().all(|s| s.style.fg.is_none()));
+        assert_eq!(wide.text.trim_end(), over.trim_end());
     }
 
     /// #466: the process-wide default steers a view opened after it changed,
@@ -1267,47 +1213,149 @@ mod tests {
         assert!(opened_on.highlight());
     }
 
-    /// #394: a file within the head budget is complete when `open` returns,
-    /// with no thread behind it.
+    /// #394: short logs finish indexing synchronously on open and handle empty
+    /// files, trailing/missing newlines, CRLF stripping, ANSI escapes, and
+    /// lossy invalid UTF-8 decoding.
     #[test]
-    fn a_short_log_is_fully_indexed_on_open() {
-        let (_d, p) = write_tmp(b"one\ntwo\nthree\n");
-        let v = LogView::open(&p).unwrap();
-        assert!(!v.indexing(), "nothing left to index");
-        assert_eq!(v.len(), 3, "the trailing newline is not a fourth line");
+    fn short_log_indexing_and_windowed_reads_handle_line_endings_escapes_and_utf8() {
+        // Empty file has zero lines.
+        let (_d, p) = write_tmp(b"");
+        let empty = LogView::open(&p).unwrap();
+        assert!(empty.is_empty() && !empty.indexing() && !empty.truncated);
+
+        // Trailing LF is not an extra line; missing trailing LF keeps last line; CRLF strips CR.
+        let cases: &[(&str, &[u8], &[&str])] = &[
+            (
+                "trailing LF",
+                b"one\ntwo\nthree\n",
+                &["one", "two", "three"],
+            ),
+            ("no trailing LF", b"a\nb", &["a", "b"]),
+            ("CRLF stripped", b"a\r\nb\r\n", &["a", "b"]),
+        ];
+        for &(label, bytes, expected) in cases {
+            let (_d, p) = write_tmp(bytes);
+            let mut v = LogView::open(&p).unwrap();
+            assert!(!v.indexing() && !v.truncated, "{label}");
+            assert_eq!(v.len(), expected.len(), "{label}");
+            v.ensure(0, expected.len()).unwrap();
+            let got: Vec<&str> = (0..expected.len())
+                .map(|i| v.visible_text(i).unwrap())
+                .collect();
+            assert_eq!(got, expected, "{label}");
+        }
+
+        // ANSI escapes stripped from visible text while preserving parsed span colour.
+        let (_d, p) = write_tmp(b"plain\n\x1b[31mred\x1b[0m\ntail\n");
+        let mut v = LogView::open(&p).unwrap();
+        v.ensure(0, 3).unwrap();
+        assert_eq!(v.visible_text(0), Some("plain"));
+        assert_eq!(v.visible_text(1), Some("red"));
+        assert_eq!(v.visible_text(2), Some("tail"));
+        assert_eq!(
+            v.line(1).unwrap().spans[0].style.fg,
+            Some(crate::ansi_text::AnsiColor::Indexed(1))
+        );
+
+        // Invalid UTF-8 decodes lossily without failing open or read.
+        let (_d, p) = write_tmp(b"good\n\xff\xfe bad\ntail\n");
+        let mut v = LogView::open(&p).unwrap();
+        v.ensure(0, 3).unwrap();
+        assert_eq!(v.visible_text(0), Some("good"));
+        assert!(v.visible_text(1).is_some());
+        assert_eq!(v.visible_text(2), Some("tail"));
     }
 
-    /// #394: past the head budget, `open` returns on a partial index that is
-    /// readable at once and grows as the background pass reports in, and the
-    /// finished index matches a whole-file count exactly.
+    /// Seeking loads only the requested window, and neither find sweeps nor
+    /// out-of-window selection copies evict the cached viewport.
+    #[test]
+    fn windowed_cache_seeks_lazily_and_stays_intact_across_find_and_copy() {
+        let body: String = (0..5_000).map(|i| format!("line {i}\n")).collect();
+        let (_d, p) = write_tmp(body.as_bytes());
+        let mut v = LogView::open(&p).unwrap();
+
+        v.ensure(4_990, 10).unwrap();
+        assert_eq!(v.visible_text(4_990), Some("line 4990"));
+        assert_eq!(v.visible_text(4_999), Some("line 4999"));
+        assert_eq!(v.visible_text(0), None, "unvisited head is not resident");
+
+        let _ = v.find_next("line 12", SearchOpts::default(), 0, 0, false);
+        assert_eq!(
+            v.visible_text(4_990),
+            Some("line 4990"),
+            "find sweep must not evict viewport"
+        );
+
+        v.selection = Some(((0, 0), (20, 3)));
+        let _ = v.selection_text();
+        assert_eq!(
+            v.visible_text(4_990),
+            Some("line 4990"),
+            "selection copy must not evict viewport"
+        );
+    }
+
+    /// #394: past the head budget, `open` returns on a partial index whose head
+    /// is readable immediately, find/count report out-of-reach/partial until
+    /// indexing finishes, and `finish_index` reaches the exact total and tail.
     #[test]
     fn a_large_log_opens_on_a_partial_index_that_grows_to_the_total() {
-        let (body, total) = past_the_head("the very last line");
+        let (body, total) = past_the_head("NEEDLE here");
         let (_d, p) = write_tmp(&body);
         let mut v = LogView::open(&p).unwrap();
         assert!(v.indexing(), "the tail is still being indexed");
         let head = v.len();
-        assert!(
-            head > 0 && head < total,
-            "a lower bound, not zero and not the total"
-        );
+        assert!(head > 0 && head < total, "lower bound before finish");
         v.ensure(0, 2).unwrap();
-        assert_eq!(
-            v.visible_text(0),
-            Some("line0 some padding text"),
-            "the head is readable before the pass finishes"
-        );
+        assert_eq!(v.visible_text(0), Some("line0 some padding text"));
+
+        let opts = SearchOpts::default();
+        let from = v.len().saturating_sub(3);
+        assert!(v.find_next("NEEDLE", opts, from, 0, false).out_of_reach());
+        assert!(v.find_prev("NEEDLE", opts, 0, 0).out_of_reach());
+        assert_eq!(v.count_matches("NEEDLE", opts), (0, true));
 
         v.finish_index();
         assert!(!v.indexing());
-        assert_eq!(
-            v.len(),
-            total,
-            "the finished index is the file's line count"
-        );
+        assert_eq!(v.len(), total);
         let last = total - 1;
         v.ensure(last, 1).unwrap();
-        assert_eq!(v.visible_text(last), Some("the very last line"));
+        assert_eq!(v.visible_text(last), Some("NEEDLE here"));
+        assert_eq!(
+            v.find_next("NEEDLE", opts, total - 3, 0, false)
+                .found()
+                .map(|m| m.row),
+            Some(last)
+        );
+        assert_eq!(
+            v.find_prev("NEEDLE", opts, 0, 0).found().map(|m| m.row),
+            Some(last)
+        );
+    }
+
+    /// #394: the pass is fed to the reader in batches, so `poll_index` on
+    /// the main loop makes progress without blocking, reports whether the
+    /// index moved, and ends with the same total the blocking wait gives.
+    #[test]
+    fn polling_folds_in_batches_until_the_index_is_complete() {
+        let (body, total) = past_the_head("tail");
+        let (_d, p) = write_tmp(&body);
+        let mut v = LogView::open(&p).unwrap();
+        let mut grew = false;
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            "the background log index",
+            || {
+                grew |= v.poll_index();
+                !v.indexing()
+            },
+        );
+        assert!(grew, "at least one batch arrived through poll_index");
+        assert_eq!(v.len(), total);
+        assert!(
+            !v.poll_index(),
+            "a complete index has nothing more to fold in"
+        );
     }
 
     /// #394: the length the index describes is the scan's reach, in both
@@ -1327,7 +1375,6 @@ mod tests {
         let (_d, p) = write_tmp(&body);
         let mut v = LogView::open(&p).unwrap();
         assert!(v.indexing());
-        // Truncate to a whole-line boundary a little past the head.
         let cut = body[..(HEAD_INDEX_BYTES as usize + 4096)]
             .iter()
             .rposition(|&b| b == b'\n')
@@ -1346,8 +1393,6 @@ mod tests {
             "the length is a reach the scan achieved, never a stale size: {reach}"
         );
         assert_eq!(v.scanned_to, reach);
-        // Everything the scan read was a prefix of the original body, so the
-        // line count is that prefix's, with no phantom entry at its end.
         let prefix = &body[..reach as usize];
         let mut expected = prefix.iter().filter(|&&b| b == b'\n').count();
         if !prefix.ends_with(b"\n") {
@@ -1356,9 +1401,6 @@ mod tests {
         assert_eq!(v.len(), expected, "no phantom trailing line past the cut");
         assert_ne!(v.line_starts.last().copied(), Some(reach));
 
-        // Append under the pass. A few extra MiB of tail keep the pass busy
-        // long past the append's microseconds, but the assertions still
-        // admit the EOF-first ordering rather than depend on losing it.
         let (mut body, mut total) = past_the_head("tail");
         while body.len() < (HEAD_INDEX_BYTES as usize) + 5 * 1024 * 1024 {
             body.extend_from_slice(format!("pad{total} line\n").as_bytes());
@@ -1394,314 +1436,95 @@ mod tests {
         }
     }
 
-    /// #394: the pass is fed to the reader in batches, so `poll_index` on
-    /// the main loop makes progress without blocking, reports whether the
-    /// index moved, and ends with the same total the blocking wait gives.
+    /// A newline landing on either side of an `INDEX_CHUNK` seam is counted
+    /// exactly once, and a multi-byte CJK character straddling the seam reads
+    /// back intact.
     #[test]
-    fn polling_folds_in_batches_until_the_index_is_complete() {
-        let (body, total) = past_the_head("tail");
+    fn a_newline_on_a_chunk_boundary_is_counted_exactly_once() {
+        let mut body = vec![b'a'; INDEX_CHUNK - 1];
+        body.push(b'\n');
+        body.extend_from_slice(b"second\nthird\n");
         let (_d, p) = write_tmp(&body);
         let mut v = LogView::open(&p).unwrap();
-        let mut grew = false;
-        crate::test_budget::await_spawned(
-            std::time::Duration::from_secs(10),
-            "the background log index",
-            || {
-                grew |= v.poll_index();
-                !v.indexing()
-            },
-        );
-        assert!(grew, "at least one batch arrived through poll_index");
-        assert_eq!(v.len(), total);
-        assert!(
-            !v.poll_index(),
-            "a complete index has nothing more to fold in"
-        );
-    }
+        assert_eq!(v.len(), 3, "three lines, no seam duplicate and none lost");
+        v.ensure(1, 2).unwrap();
+        assert_eq!(v.visible_text(1), Some("second"));
+        assert_eq!(v.visible_text(2), Some("third"));
 
-    /// #394: a find that reaches the end of an UNFINISHED index has not
-    /// established an absence. Forward, backward, and the count all say
-    /// out-of-reach / partial until the pass is done, and then find the
-    /// needle that was there all along.
-    #[test]
-    fn find_over_an_unfinished_index_is_out_of_reach_not_absent() {
-        let (body, total) = past_the_head("NEEDLE here");
-        let (_d, p) = write_tmp(&body);
-        let mut v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-        let from = v.len().saturating_sub(3);
-        let ahead = v.find_next("NEEDLE", opts, from, 0, false);
-        assert!(
-            ahead.out_of_reach(),
-            "forward reached the moving end: {ahead:?}"
-        );
-        let back = v.find_prev("NEEDLE", opts, 0, 0);
-        assert!(
-            back.out_of_reach(),
-            "the wrap started short of the tail: {back:?}"
-        );
-        let (count, partial) = v.count_matches("NEEDLE", opts);
-        assert_eq!(
-            (count, partial),
-            (0, true),
-            "a partial count, reported as one"
-        );
-
-        v.finish_index();
-        let hit = v
-            .find_next("NEEDLE", opts, total - 3, 0, false)
-            .found()
-            .expect("the needle is on the last line once it is indexed");
-        assert_eq!(hit.row, total - 1);
-        let back = v.find_prev("NEEDLE", opts, 0, 0).found().unwrap();
-        assert_eq!(back.row, total - 1, "and the wrap now reaches it");
-    }
-
-    /// Find runs on the STRIPPED text: a needle that spans an escape in the
-    /// raw bytes still matches, and a needle matching the escape's own bytes
-    /// never does.
-    #[test]
-    fn find_matches_what_the_reader_sees_not_the_raw_bytes() {
-        let body = b"alpha\n\x1b[31mred alert\x1b[0m\ntail\n";
-        let (_d, p) = write_tmp(body);
-        let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-
-        let m = v.find_next("red alert", opts, 0, 0, false).found().unwrap();
-        assert_eq!(
-            (m.row, m.col_chars, m.len_chars),
-            (1, 0, 9),
-            "the match is at column 0 of the stripped line, not past the escape"
-        );
-        assert!(
-            v.find_next("[31m", opts, 0, 0, false).found().is_none(),
-            "escape bytes are not searchable text"
-        );
-    }
-
-    /// Stepping walks forward, then wraps, matching the editor's own find.
-    #[test]
-    fn stepping_walks_matches_and_wraps_at_the_end() {
-        let (_d, p) = write_tmp(b"hit one\nmiss\nhit two\nmiss\n");
-        let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-
-        let first = v.find_next("hit", opts, 0, 0, false).found().unwrap();
-        assert_eq!(first.row, 0);
-        let second = v
-            .find_next("hit", opts, first.row, first.col_chars, true)
-            .found()
-            .unwrap();
-        assert_eq!(second.row, 2, "skip_current steps past the anchor");
-        let wrapped = v
-            .find_next("hit", opts, second.row, second.col_chars, true)
-            .found()
-            .unwrap();
-        assert_eq!(wrapped.row, 0, "past the last match, find wraps to the top");
-
-        let back = v.find_prev("hit", opts, 2, 0).found().unwrap();
-        assert_eq!(back.row, 0, "prev walks backwards");
-        let back_wrapped = v.find_prev("hit", opts, 0, 0).found().unwrap();
-        assert_eq!(
-            back_wrapped.row, 2,
-            "with nothing before the anchor, prev wraps to the last match"
-        );
-    }
-
-    /// Two matches on one line are distinct positions, so stepping does not
-    /// stall on the first one.
-    #[test]
-    fn two_matches_on_one_line_are_stepped_through_separately() {
-        let (_d, p) = write_tmp(b"err and err again\n");
-        let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-        let a = v.find_next("err", opts, 0, 0, false).found().unwrap();
-        let b = v
-            .find_next("err", opts, a.row, a.col_chars, true)
-            .found()
-            .unwrap();
-        assert_eq!((a.col_chars, b.col_chars), (0, 8));
-        assert_eq!(v.count_matches("err", opts), (2, false));
-    }
-
-    /// Copy takes the text the reader SEES: escapes stripped, whole lines in
-    /// the middle, partial at each end.
-    #[test]
-    fn a_selection_copies_the_stripped_text_between_its_endpoints() {
-        let body = b"alpha one\n\x1b[31mbeta two\x1b[0m\ngamma three\n";
-        let (_d, p) = write_tmp(body);
-        let mut v = LogView::open(&p).unwrap();
-
-        // Mid-word on the first line through mid-word on the last.
-        v.selection = Some(((0, 6), (2, 5)));
-        let (text, clamped) = v.selection_text();
-        assert_eq!(text, "one\nbeta two\ngamma");
-        assert!(!clamped, "a small file is copied whole");
-
-        // A backwards drag selects the same text.
-        v.selection = Some(((2, 5), (0, 6)));
-        assert_eq!(v.selection_text().0, "one\nbeta two\ngamma");
-
-        // A single line, and a caret (no area) copies nothing.
-        v.selection = Some(((1, 0), (1, 4)));
-        assert_eq!(v.selection_text().0, "beta");
-        v.selection = Some(((1, 2), (1, 2)));
-        assert_eq!(v.selection_text().0, "");
-        assert!(!v.has_selection());
-    }
-
-    /// A selection can span a file this view exists to avoid loading whole,
-    /// so the copy is bounded AND says when it hit the bound. A clipboard
-    /// holding silently less than was selected is the failure to avoid.
-    ///
-    /// COLOURED, deliberately. The first version of this test used
-    /// `"x".repeat(120)`, escape-free, where the byte budget and the stripped
-    /// length advance in lockstep, so the two counters could not diverge and
-    /// the real defect was STRUCTURALLY invisible to it. On a view whose
-    /// entire subject is colour-bearing text, that was the one fixture shape
-    /// that could not see the bug.
-    #[test]
-    fn a_selection_larger_than_the_copy_cap_is_clamped_and_reported() {
-        // Mostly escape bytes: 190 raw per line against 10 visible, so the
-        // sweep's raw-byte budget runs out at roughly a fifth of the cap.
-        // That gap is the whole defect, and it only exists when the two
-        // counters diverge. My first attempt at this fixture used one escape
-        // pair per 40 characters and never exhausted the budget at all, which
-        // is the same fixture-cannot-reach-the-dimension failure one level
-        // down: the test failed for want of density, not for want of a bug.
-        let line = "\u{1b}[31mx\u{1b}[0m".repeat(20) + "\n";
-        let lines = 30_000;
-        let body = line.repeat(lines);
-        let (_d, p) = write_tmp(body.as_bytes());
-        let mut v = LogView::open(&p).unwrap();
-
-        v.selection = Some(((0, 0), (v.len() - 1, 20)));
-        let (text, clamped) = v.selection_text();
-        assert!(
-            clamped,
-            "a coloured selection past the budget must report itself clamped: \
-             gathered {} bytes",
-            text.len()
-        );
-        // And it stopped for the BUDGET, not the cap: the visible text is a
-        // fraction of the cap, which is precisely the state that used to be
-        // reported as a complete copy.
-        assert!(
-            text.len() < MAX_COPY_BYTES / 2,
-            "the budget should stop this long before the cap, got {} bytes",
-            text.len()
-        );
-
-        // An escape-free selection of the same visible size, as the control:
-        // there the cap is what stops it, and it must ALSO report clamped.
-        let plain = "y".repeat(40) + "\n";
-        let plain_lines = (MAX_COPY_BYTES / plain.len()) + 500;
-        let (_d2, p2) = write_tmp(plain.repeat(plain_lines).as_bytes());
+        let mut body = vec![b'b'; INDEX_CHUNK];
+        body.push(b'\n');
+        body.extend_from_slice(b"tail\n");
+        let (_d2, p2) = write_tmp(&body);
         let mut v2 = LogView::open(&p2).unwrap();
-        v2.selection = Some(((0, 0), (v2.len() - 1, 40)));
-        let (plain_text, plain_clamped) = v2.selection_text();
-        assert!(plain_clamped, "and the escape-free case too");
-        assert!(
-            plain_text.len() <= MAX_COPY_BYTES + 200,
-            "the cap is an upper bound: {} bytes",
-            plain_text.len()
-        );
-        // A LOWER bound as well. `<= cap` alone is satisfied by every value
-        // from zero up, including a truncation at a fifth of the cap, so it
-        // cannot tell "stopped at the cap" from "stopped far short of it".
-        assert!(
-            plain_text.len() > MAX_COPY_BYTES / 2,
-            "an escape-free copy should reach most of the cap, got {} bytes",
-            plain_text.len()
-        );
-    }
+        assert_eq!(v2.len(), 2);
+        v2.ensure(1, 1).unwrap();
+        assert_eq!(v2.visible_text(1), Some("tail"));
 
-    /// The cap must fall on a CHARACTER boundary.
-    ///
-    /// `String::truncate` panics when the byte offset lands inside a
-    /// multi-byte character, so a selection of accented or non-Latin text
-    /// large enough to hit the cap crashed croft outright. Every earlier test
-    /// here used ASCII, where every byte offset is a boundary, so none of
-    /// them could reach it.
-    #[test]
-    fn the_copy_cap_never_splits_a_character() {
-        // Two bytes per character, so a cap at an even byte offset lands
-        // mid-character for half the possible alignments.
-        let line = "\u{e9}".repeat(64) + "\n";
-        let lines = (MAX_COPY_BYTES / line.len()) + 200;
-        let (_d, p) = write_tmp(line.repeat(lines).as_bytes());
-        let mut v = LogView::open(&p).unwrap();
-        v.selection = Some(((0, 0), (v.len() - 1, 64)));
-
-        // The bug was a panic, so reaching the assertions at all is the test.
-        let (text, clamped) = v.selection_text();
-        assert!(clamped, "a selection this size must report itself clamped");
+        let unit = b"0123456789\n";
+        let full = (INDEX_CHUNK - 1) / unit.len();
+        let mut body = unit.repeat(full);
+        body.extend(std::iter::repeat_n(b'c', INDEX_CHUNK - 1 - body.len()));
+        assert_eq!(body.len(), INDEX_CHUNK - 1);
+        body.extend_from_slice("\u{4e2d}\u{6587} tail\n".as_bytes());
+        let (_d3, p3) = write_tmp(&body);
+        let mut v3 = LogView::open(&p3).unwrap();
+        let last = v3.len() - 1;
+        v3.ensure(last, 1).unwrap();
+        let text = v3.visible_text(last).expect("the line reads back");
         assert!(
-            text.chars().all(|c| c == '\u{e9}' || c == '\n'),
-            "the truncation must not leave a partial character behind"
-        );
-        assert!(
-            text.len() <= MAX_COPY_BYTES,
-            "and must still respect the cap"
+            text.ends_with("\u{4e2d}\u{6587} tail"),
+            "straddling CJK survived seam: {text:?}"
         );
     }
 
-    /// Copying must not evict the window the reader is looking at: the cache
-    /// is what the renderer paints from, and a copy that cleared it would
-    /// blank the screen behind the selection.
+    /// Past `MAX_INDEXED_LINES` the view reports truncation and stops at the
+    /// cap while keeping the file's real length past the scan frontier (#394).
     #[test]
-    fn copying_leaves_the_viewport_window_intact() {
-        let body: String = (0..500).map(|i| format!("line {i}\n")).collect();
-        let (_d, p) = write_tmp(body.as_bytes());
+    fn a_file_past_the_line_cap_reports_truncation_rather_than_a_prefix() {
+        let mut body = vec![b'\n'; MAX_INDEXED_LINES + 1];
+        body.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024));
+        let (_d, p) = write_tmp(&body);
         let mut v = LogView::open(&p).unwrap();
-        v.ensure(400, 10).unwrap();
-        assert_eq!(v.visible_text(400), Some("line 400"));
-
-        v.selection = Some(((0, 0), (20, 3)));
-        let _ = v.selection_text();
+        v.finish_index();
         assert_eq!(
-            v.visible_text(400),
-            Some("line 400"),
-            "the copy must not evict the cached viewport"
+            v.file_len,
+            body.len() as u64,
+            "capped view keeps file length past frontier"
         );
+        assert!(v.truncated);
+        assert_eq!(v.len(), MAX_INDEXED_LINES);
     }
 
-    /// The strongest check available: a log's find must agree with the
-    /// EDITOR's find, position for position, over every anchor.
-    ///
-    /// The editor searches an in-memory buffer with well-tested code, so any
-    /// disagreement on a file small enough for both is a bug in this module.
-    ///
-    /// The fixture list matters as much as the comparison. My first version
-    /// of this harness used only the multi-line case and PASSED against a
-    /// real bug the review had already found: the backward wrap kept the
-    /// anchor-column filter, so a match later on the anchor row was
-    /// unreachable, and with several lines the wrap found a match on some
-    /// other row and hid it. The single-line and single-match fixtures are
-    /// the ones where the anchor row is the only place a match can come
-    /// from, which is exactly where that class of bug lives.
+    /// Oracle check: `find_next`, `find_prev`, and `count_matches` agree with
+    /// the editor's in-memory find from every `(row, col)` anchor (covering
+    /// single-match wrap, multi-match-per-line, multi-line wrap, and absence),
+    /// and find searches stripped visible text rather than raw escape bytes.
     #[test]
     fn find_agrees_with_the_editors_find_from_every_anchor() {
-        let fixtures: [&[&str]; 5] = [
-            &["hit zero hit"],
-            &["only one hit here"],
-            &[
-                "hit zero hit",
-                "nothing here",
-                "hit again",
-                "",
-                "trailing hit",
-            ],
-            &["no matches at all", "still nothing"],
-            &["hit", "hit", "hit"],
+        let fixtures: [(&[&str], usize); 5] = [
+            (&["hit zero hit"], 2),
+            (&["only one hit here"], 1),
+            (
+                &[
+                    "hit zero hit",
+                    "nothing here",
+                    "hit again",
+                    "",
+                    "trailing hit",
+                ],
+                4,
+            ),
+            (&["no matches at all", "still nothing"], 0),
+            (&["hit", "hit", "hit"], 3),
         ];
         let opts = SearchOpts::default();
-        for lines in fixtures {
+        for (lines, expected_count) in fixtures {
             let body = lines.join("\n") + "\n";
             let (_d, p) = write_tmp(body.as_bytes());
             let v = LogView::open(&p).unwrap();
             let buf: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
 
+            assert_eq!(v.count_matches("hit", opts), (expected_count, false));
             for row in 0..lines.len() {
                 for col in 0..=lines[row].chars().count() {
                     for skip in [false, true] {
@@ -1722,361 +1545,163 @@ mod tests {
                 }
             }
         }
+
+        // Find runs on stripped text, never raw escape bytes.
+        let (_d, p) = write_tmp(b"alpha\n\x1b[31mred alert\x1b[0m\ntail\n");
+        let v = LogView::open(&p).unwrap();
+        let m = v.find_next("red alert", opts, 0, 0, false).found().unwrap();
+        assert_eq!((m.row, m.col_chars, m.len_chars), (1, 0, 9));
+        assert_eq!(v.find_next("[31m", opts, 0, 0, false), Step::Absent);
     }
 
-    /// A search that ran out of budget must not answer "no match": the file
-    /// may well contain one further in. The third answer is the whole point
-    /// of [`Step`].
+    /// Find and count enforce `FIND_SCAN_BYTES` on raw bytes (reporting
+    /// `OutOfReach` / truncated rather than absent or complete), while
+    /// `find_prev` walks backwards locally from the anchor past the head budget.
     #[test]
     fn a_search_that_runs_out_of_budget_says_so_rather_than_absent() {
+        let opts = SearchOpts::default();
         let filler = "x".repeat(200);
-        let mut body = String::new();
-        for _ in 0..(FIND_SCAN_BYTES / filler.len() + 4000) {
+        let filler_lines = FIND_SCAN_BYTES / filler.len() + 4000;
+        let mut body = String::with_capacity((filler_lines + 3) * (filler.len() + 1));
+        for _ in 0..filler_lines {
             body.push_str(&filler);
             body.push('\n');
         }
+        body.push_str("needle one\nfiller\nneedle two\n");
         let (_d, p) = write_tmp(body.as_bytes());
         let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
 
         assert_eq!(
             v.find_next("needle", opts, 0, 0, false),
             Step::OutOfReach,
-            "a needle past the budget is out of reach, not absent"
+            "forward past budget is out of reach"
         );
         assert_eq!(
-            v.find_prev("needle", opts, v.len() - 1, 0),
+            v.find_prev("absent-needle", opts, v.len() - 1, 0),
             Step::OutOfReach,
-            "and the same walking backwards"
+            "backward past budget is out of reach"
         );
-
-        // A small file IS searched end to end, so absence there is real.
-        let (_d2, small) = write_tmp(b"nothing here\n");
-        let v2 = LogView::open(&small).unwrap();
-        assert_eq!(v2.find_next("needle", opts, 0, 0, false), Step::Absent);
-        assert_eq!(v2.find_prev("needle", opts, 0, 0), Step::Absent);
-    }
-
-    /// Review finding: with `skip_current` set, a lone match on the anchor
-    /// row was skipped by the forward leg and the wrap was suppressed for
-    /// `from_row == 0`, so Enter on a one-match log cleared the highlight
-    /// and never found it again.
-    #[test]
-    fn stepping_wraps_back_onto_the_only_match_in_the_file() {
-        let (_d, p) = write_tmp(b"only hit here\nnothing\n");
-        let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-        let first = v.find_next("hit", opts, 0, 0, false).found().unwrap();
-        assert_eq!((first.row, first.col_chars), (0, 5));
-        let again = v
-            .find_next("hit", opts, first.row, first.col_chars, true)
-            .found()
-            .expect("Enter must land back on the only match, not clear it");
-        assert_eq!((again.row, again.col_chars), (0, 5));
-    }
-
-    /// Review finding: `find_prev` scanned forward from the head and spent
-    /// its whole budget before reaching the anchor, so Shift+Enter did
-    /// nothing on a large log. It now walks backwards from the anchor, so
-    /// cost tracks the DISTANCE to the previous match.
-    #[test]
-    fn stepping_back_works_past_the_budget_from_the_head() {
-        // Comfortably more than one budget of filler before the matches.
-        let filler = "x".repeat(200);
-        let mut body = String::new();
-        for _ in 0..(FIND_SCAN_BYTES / filler.len() + 2000) {
-            body.push_str(&filler);
-            body.push('\n');
-        }
-        let before_marks = body.lines().count();
-        body.push_str("needle one\n");
-        body.push_str("filler\n");
-        body.push_str("needle two\n");
-        let (_d, p) = write_tmp(body.as_bytes());
-        let v = LogView::open(&p).unwrap();
-
-        let anchor = before_marks + 2;
         let prev = v
-            .find_prev("needle", SearchOpts::default(), anchor, 0)
+            .find_prev("needle", opts, filler_lines + 2, 0)
             .found()
-            .expect("the previous match is two lines back, budget or not");
-        assert_eq!(prev.row, before_marks);
+            .expect("backward search walks locally from anchor");
+        assert_eq!(prev.row, filler_lines);
+
+        // Small file searched end-to-end reports real absence and exact count.
+        let (_d2, small) = write_tmp(b"needle\nnothing\nneedle\n");
+        let v2 = LogView::open(&small).unwrap();
+        assert_eq!(v2.find_next("missing", opts, 0, 0, false), Step::Absent);
+        assert_eq!(v2.find_prev("missing", opts, 0, 0), Step::Absent);
+        assert_eq!(v2.count_matches("needle", opts), (2, false));
+
+        // Budgeted count reports partial total + truncated flag.
+        let hit_line = "needle ".to_string() + &"x".repeat(120) + "\n";
+        let hit_lines = (FIND_SCAN_BYTES / hit_line.len()) + 500;
+        let (_d3, p3) = write_tmp(hit_line.repeat(hit_lines).as_bytes());
+        let v3 = LogView::open(&p3).unwrap();
+        let (count, truncated) = v3.count_matches("needle", opts);
+        assert!(truncated && count > 0 && count < hit_lines);
+
+        // Raw escape bytes count against the IO budget, not just stripped text.
+        let noisy = "\u{1b}[31m\u{1b}[0m".repeat(200) + "x\n";
+        let noisy_lines = (FIND_SCAN_BYTES / noisy.len()) + 200;
+        let (_d4, p4) = write_tmp(noisy.repeat(noisy_lines).as_bytes());
+        let v4 = LogView::open(&p4).unwrap();
+        let (_count, truncated) = v4.count_matches("zzz-not-present", opts);
+        assert!(truncated, "escape-dense file must exhaust raw-byte budget");
     }
 
-    /// Blocker: a line wider than the read window is searched only as far as
-    /// the window reaches, so an answer drawn from it MUST report itself as
-    /// partial. It used to come back as a complete count of zero.
+    /// A line wider than `WINDOW_BYTES` reports a partial count (since its tail
+    /// was dropped) while stepping past the oversized line so later lines are
+    /// still found.
     #[test]
     fn a_match_beyond_the_window_makes_the_count_report_itself_partial() {
-        let mut body = vec![b'a'; WINDOW_BYTES + 4096];
-        body.extend_from_slice(b"needle\n");
+        let mut body = vec![b'a'; WINDOW_BYTES * 2];
+        body.extend_from_slice(b"needle\nfindme\n");
         let (_d, p) = write_tmp(&body);
-        let v = LogView::open(&p).unwrap();
-        let (count, truncated) = v.count_matches("needle", SearchOpts::default());
-        assert!(
-            truncated,
-            "the needle sits in the dropped tail, so the count is partial: got {count} \
-             reported as complete"
-        );
-    }
-
-    /// The budget bounds IO, so it charges the RAW bytes read. Charging the
-    /// stripped text let a densely coloured log read many times its budget:
-    /// escapes are most of such a file and survive stripping as nothing.
-    #[test]
-    fn the_budget_charges_raw_bytes_not_what_survives_stripping() {
-        // Each line is ~99% escape bytes: tiny stripped, huge raw.
-        let noisy = "\u{1b}[31m\u{1b}[0m".repeat(200) + "x\n";
-        let lines = (FIND_SCAN_BYTES / noisy.len()) + 200;
-        let body = noisy.repeat(lines);
-        let (_d, p) = write_tmp(body.as_bytes());
-        let v = LogView::open(&p).unwrap();
-
-        let (_count, truncated) = v.count_matches("zzz-not-present", SearchOpts::default());
-        assert!(
-            truncated,
-            "a file this much larger than the budget must exhaust it; charging only \
-             the stripped text would have read the whole file and called it complete"
-        );
-    }
-
-    /// The count is budgeted, and a budgeted count says so. A partial total
-    /// presented as a whole one is the failure this flag exists to prevent.
-    #[test]
-    fn a_count_that_outruns_its_budget_is_reported_as_truncated() {
-        // Comfortably past FIND_SCAN_BYTES, with a match on every line.
-        let line = "needle ".to_string() + &"x".repeat(120) + "\n";
-        let lines = (FIND_SCAN_BYTES / line.len()) + 500;
-        let body = line.repeat(lines);
-        let (_d, p) = write_tmp(body.as_bytes());
         let v = LogView::open(&p).unwrap();
         let opts = SearchOpts::default();
 
         let (count, truncated) = v.count_matches("needle", opts);
-        assert!(truncated, "the sweep must report that it stopped early");
-        assert!(count > 0, "it still reports what it did see");
         assert!(
-            count < lines,
-            "a truncated count is a PARTIAL count: {count} of {lines} lines"
+            truncated,
+            "dropped tail of oversized line must mark count partial (got {count})"
         );
-
-        // A small file is counted exhaustively, so the flag stays off.
-        let (_d2, small) = write_tmp(b"needle\nnothing\nneedle\n");
-        let v2 = LogView::open(&small).unwrap();
-        assert_eq!(v2.count_matches("needle", opts), (2, false));
-    }
-
-    /// A line wider than the read window is the JSON-log case. The sweep
-    /// searches the prefix that fit and steps on rather than stalling.
-    #[test]
-    fn a_line_wider_than_the_window_does_not_stall_the_sweep() {
-        let mut body = vec![b'a'; WINDOW_BYTES * 2];
-        body.extend_from_slice(b"\nfindme\n");
-        let (_d, p) = write_tmp(&body);
-        let v = LogView::open(&p).unwrap();
-        let opts = SearchOpts::default();
-        let m = v.find_next("findme", opts, 0, 0, false).found();
         assert_eq!(
-            m.map(|m| m.row),
+            v.find_next("findme", opts, 0, 0, false)
+                .found()
+                .map(|m| m.row),
             Some(1),
-            "the oversized first line must not swallow the sweep"
+            "oversized line 0 must not stall find from reaching row 1"
         );
     }
 
-    /// Searching must not disturb the window the reader is looking at: the
-    /// cache is what the renderer paints from, and a sweep that evicted it
-    /// would blank the screen behind the find bar.
+    /// Copy takes the text the reader sees: escapes stripped, whole lines in
+    /// the middle, partial at each end, backwards drags normalised, and empty
+    /// carets copy nothing.
     #[test]
-    fn a_find_sweep_leaves_the_viewport_window_intact() {
-        let body: String = (0..500).map(|i| format!("line {i}\n")).collect();
-        let (_d, p) = write_tmp(body.as_bytes());
-        let mut v = LogView::open(&p).unwrap();
-        v.ensure(400, 10).unwrap();
-        assert_eq!(v.visible_text(400), Some("line 400"));
-        let _ = v.find_next("line 12", SearchOpts::default(), 0, 0, false);
-        assert_eq!(
-            v.visible_text(400),
-            Some("line 400"),
-            "the sweep must not evict the cached viewport"
-        );
-    }
-
-    /// A newline landing exactly on a read-chunk boundary must be found
-    /// once and counted once.
-    ///
-    /// The index reads in `INDEX_CHUNK` blocks and the scan runs per block,
-    /// so an off-by-one at the seam is the failure mode a rewrite of that
-    /// loop can introduce: a line lost, or one counted twice, only for files
-    /// past the first megabyte. Every other test here uses files far smaller
-    /// than one chunk and cannot see it.
-    #[test]
-    fn a_newline_on_a_chunk_boundary_is_counted_exactly_once() {
-        // Fill the first chunk exactly, so its final byte is a newline and
-        // the next chunk begins a fresh line.
-        let mut body = vec![b'a'; INDEX_CHUNK - 1];
-        body.push(b'\n');
-        body.extend_from_slice(b"second\nthird\n");
-        let (_d, p) = write_tmp(&body);
-        let mut v = LogView::open(&p).unwrap();
-        assert_eq!(v.len(), 3, "three lines, no seam duplicate and none lost");
-        v.ensure(1, 2).unwrap();
-        assert_eq!(v.visible_text(1), Some("second"));
-        assert_eq!(v.visible_text(2), Some("third"));
-
-        // The other alignment: the newline is the FIRST byte of the second
-        // chunk rather than the last of the first.
-        let mut body = vec![b'b'; INDEX_CHUNK];
-        body.push(b'\n');
-        body.extend_from_slice(b"tail\n");
-        let (_d2, p2) = write_tmp(&body);
-        let mut v2 = LogView::open(&p2).unwrap();
-        assert_eq!(v2.len(), 2);
-        v2.ensure(1, 1).unwrap();
-        assert_eq!(v2.visible_text(1), Some("tail"));
-
-        // And a genuinely STRADDLING character: a 3-byte CJK sequence with
-        // its first byte at the end of one chunk and its other two at the
-        // start of the next. The index does not care, because `memchr`
-        // matches bytes and no byte of a multi-byte sequence can be 0x0A,
-        // but the windowed reader that follows does: a window boundary that
-        // fell mid-sequence would hand `visible_text` invalid UTF-8. The
-        // fixtures above are all ASCII and cannot reach this.
-        // Short lines throughout, so the parsed window can hold the one
-        // being read: a single line the size of a chunk would exceed the
-        // 256 KiB window and prove nothing about the seam.
-        let unit = b"0123456789\n";
-        let full = (INDEX_CHUNK - 1) / unit.len();
-        let mut body = unit.repeat(full);
-        body.extend(std::iter::repeat_n(b'c', INDEX_CHUNK - 1 - body.len()));
-        assert_eq!(body.len(), INDEX_CHUNK - 1, "the next byte starts the CJK");
-        body.extend_from_slice("\u{4e2d}\u{6587} tail\n".as_bytes());
-        let (_d3, p3) = write_tmp(&body);
-        let mut v3 = LogView::open(&p3).unwrap();
-        let last = v3.len() - 1;
-        v3.ensure(last, 1).unwrap();
-        let text = v3.visible_text(last).expect("the line reads back");
-        assert!(
-            text.ends_with("\u{4e2d}\u{6587} tail"),
-            "the straddling characters survived the seam: {text:?}"
-        );
-    }
-
-    /// Past `MAX_INDEXED_LINES` the view reports truncation rather than
-    /// showing a prefix as if it were the whole file.
-    ///
-    /// The cap is the one branch in the index loop that the rewrite moved,
-    /// and nothing covered it: every other fixture here is a handful of
-    /// lines. Tested with a real file rather than by making the cap
-    /// injectable, because a cap that exists only so a test can lower it is
-    /// a second definition of the limit, and the file is 10 MB of newlines
-    /// that `memchr` walks in one pass.
-    #[test]
-    fn a_file_past_the_line_cap_reports_truncation_rather_than_a_prefix() {
-        let mut body = vec![b'\n'; MAX_INDEXED_LINES + 1];
-        // A tail of unindexed bytes past the cap, bigger than one index
-        // chunk: the capped scan stops short of it on purpose, and the
-        // settled length must stay the FILE's, not the scan frontier's,
-        // or the last indexed line would be cut at a chunk boundary
-        // (#394's finish() keeps the max exactly when truncated).
-        body.extend(std::iter::repeat_n(b'x', 2 * 1024 * 1024));
-        let (_d, p) = write_tmp(&body);
-        let mut v = LogView::open(&p).unwrap();
-        // The file is past the head budget, so the cap is hit by the
-        // background pass (#394); truncation is known once it reports in.
-        v.finish_index();
-        assert_eq!(
-            v.file_len,
-            body.len() as u64,
-            "a capped view keeps the file's own length past the frontier"
-        );
-        assert!(
-            v.truncated,
-            "the view must say it did not index the whole file"
-        );
-        assert_eq!(
-            v.len(),
-            MAX_INDEXED_LINES,
-            "and it must stop AT the cap, not one past it"
-        );
-    }
-
-    #[test]
-    fn indexes_lines_without_reading_the_file_into_memory() {
-        let (_d, p) = write_tmp(b"one\ntwo\nthree\n");
-        let v = LogView::open(&p).unwrap();
-        assert_eq!(v.len(), 3, "a trailing newline is not a fourth line");
-        assert!(!v.truncated);
-    }
-
-    #[test]
-    fn a_file_without_a_trailing_newline_keeps_its_last_line() {
-        let (_d, p) = write_tmp(b"a\nb");
-        let mut v = LogView::open(&p).unwrap();
-        assert_eq!(v.len(), 2);
-        v.ensure(0, 2).unwrap();
-        assert_eq!(v.visible_text(1), Some("b"));
-    }
-
-    #[test]
-    fn windowed_reads_return_the_right_lines_and_strip_escapes() {
-        let body = b"plain\n\x1b[31mred\x1b[0m\ntail\n";
+    fn a_selection_copies_the_stripped_text_between_its_endpoints() {
+        let body = b"alpha one\n\x1b[31mbeta two\x1b[0m\ngamma three\n";
         let (_d, p) = write_tmp(body);
         let mut v = LogView::open(&p).unwrap();
-        v.ensure(0, 3).unwrap();
-        assert_eq!(v.visible_text(0), Some("plain"));
-        assert_eq!(v.visible_text(1), Some("red"), "escapes are stripped");
-        assert_eq!(v.visible_text(2), Some("tail"));
-        let spans = &v.line(1).unwrap().spans;
-        assert_eq!(
-            spans[0].style.fg,
-            Some(crate::ansi_text::AnsiColor::Indexed(1))
+
+        v.selection = Some(((0, 6), (2, 5)));
+        let (text, clamped) = v.selection_text();
+        assert_eq!(text, "one\nbeta two\ngamma");
+        assert!(!clamped);
+
+        v.selection = Some(((2, 5), (0, 6)));
+        assert_eq!(v.selection_text().0, "one\nbeta two\ngamma");
+
+        v.selection = Some(((1, 0), (1, 4)));
+        assert_eq!(v.selection_text().0, "beta");
+
+        v.selection = Some(((1, 2), (1, 2)));
+        assert_eq!(v.selection_text().0, "");
+        assert!(!v.has_selection());
+    }
+
+    /// Large selections clamp and report `clamped = true` under both raw-byte
+    /// budget exhaustion (escape-dense logs) and the `MAX_COPY_BYTES` visible
+    /// cap, truncating multi-byte UTF-8 cleanly on a character boundary.
+    #[test]
+    fn a_selection_larger_than_the_copy_cap_is_clamped_and_reported() {
+        // Escape-dense: exhausts raw-byte budget well below visible MAX_COPY_BYTES.
+        let coloured = "\u{1b}[31mx\u{1b}[0m".repeat(20) + "\n";
+        let (_d, p) = write_tmp(coloured.repeat(30_000).as_bytes());
+        let mut v = LogView::open(&p).unwrap();
+        v.selection = Some(((0, 0), (v.len() - 1, 20)));
+        let (text, clamped) = v.selection_text();
+        assert!(clamped, "budget-stopped coloured copy must report clamped");
+        assert!(
+            text.len() < MAX_COPY_BYTES / 2,
+            "stopped on raw budget, got {} bytes",
+            text.len()
         );
-    }
 
-    #[test]
-    fn seeking_to_a_later_window_does_not_require_the_earlier_ones() {
-        let mut body = Vec::new();
-        for i in 0..5_000 {
-            body.extend_from_slice(format!("line{i}\n").as_bytes());
-        }
-        let (_d, p) = write_tmp(&body);
-        let mut v = LogView::open(&p).unwrap();
-        // Jump straight to the tail without ever touching the head.
-        v.ensure(4_990, 10).unwrap();
-        assert_eq!(v.visible_text(4_990), Some("line4990"));
-        assert_eq!(v.visible_text(4_999), Some("line4999"));
-        assert_eq!(
-            v.visible_text(0),
-            None,
-            "lines outside the window are not resident"
+        // Escape-free ASCII: hits MAX_COPY_BYTES visible cap.
+        let plain = "y".repeat(40) + "\n";
+        let plain_lines = (MAX_COPY_BYTES / plain.len()) + 500;
+        let (_d2, p2) = write_tmp(plain.repeat(plain_lines).as_bytes());
+        let mut v2 = LogView::open(&p2).unwrap();
+        v2.selection = Some(((0, 0), (v2.len() - 1, 40)));
+        let (plain_text, plain_clamped) = v2.selection_text();
+        assert!(plain_clamped);
+        assert!(
+            plain_text.len() > MAX_COPY_BYTES / 2 && plain_text.len() <= MAX_COPY_BYTES,
+            "plain copy clamped near cap, got {} bytes",
+            plain_text.len()
         );
-    }
 
-    #[test]
-    fn crlf_lines_lose_their_carriage_return() {
-        let (_d, p) = write_tmp(b"a\r\nb\r\n");
-        let mut v = LogView::open(&p).unwrap();
-        v.ensure(0, 2).unwrap();
-        assert_eq!(v.visible_text(0), Some("a"), "no stray CR in the text");
-        assert_eq!(v.visible_text(1), Some("b"));
-    }
-
-    #[test]
-    fn an_empty_file_is_empty_rather_than_one_blank_line() {
-        let (_d, p) = write_tmp(b"");
-        let v = LogView::open(&p).unwrap();
-        assert!(v.is_empty());
-    }
-
-    #[test]
-    fn invalid_utf8_does_not_panic_and_still_yields_lines() {
-        // Logs pick up stray bytes from binary payloads; lossy decoding must
-        // keep the view usable rather than failing the open.
-        let (_d, p) = write_tmp(b"good\n\xff\xfe bad\ntail\n");
-        let mut v = LogView::open(&p).unwrap();
-        v.ensure(0, 3).unwrap();
-        assert_eq!(v.visible_text(0), Some("good"));
-        assert!(v.visible_text(1).is_some());
-        assert_eq!(v.visible_text(2), Some("tail"));
+        // Multi-byte UTF-8: truncation never splits a character or panics.
+        let utf8_line = "\u{e9}".repeat(64) + "\n";
+        let utf8_lines = (MAX_COPY_BYTES / utf8_line.len()) + 200;
+        let (_d3, p3) = write_tmp(utf8_line.repeat(utf8_lines).as_bytes());
+        let mut v3 = LogView::open(&p3).unwrap();
+        v3.selection = Some(((0, 0), (v3.len() - 1, 64)));
+        let (utf8_text, utf8_clamped) = v3.selection_text();
+        assert!(utf8_clamped);
+        assert!(utf8_text.len() <= MAX_COPY_BYTES);
+        assert!(utf8_text.chars().all(|c| c == '\u{e9}' || c == '\n'));
     }
 }
