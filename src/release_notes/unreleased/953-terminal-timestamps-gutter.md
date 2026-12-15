@@ -1,0 +1,1 @@
+fix(terminal): reserve a dedicated right gutter for terminal timestamps so full-width lines are never overwritten (output printed before turning timestamps on re-wraps beside the gutter and keeps each row's time), and hide stale timestamps on blank rows after `clear` (#953).

@@ -952,9 +952,6 @@ enum MenuAction {
     /// Settings gear → "Color Theme": replace the gear menu with the theme
     /// picker (the list of themes with a check on the active one).
     OpenThemePicker,
-    /// Theme picker entry: switch the IDE color theme to `theme`, persist it,
-    /// re-emit the session background, and re-bake the icon images.
-    SetTheme(crate::theme::Theme),
     /// Explorer "Views and More Actions" (⋯) entry: flip the visibility of one
     /// stacked sub-view (Open Editors / Folders / Outline / Timeline / Rust
     /// Dependencies) and persist the choice.
@@ -1906,6 +1903,9 @@ pub struct App {
     /// session fill); `Color::Reset` surfaces follow the session bg for free.
     /// Toggled from the activity-bar gear menu; persisted via `crate::prefs`.
     theme: crate::theme::Theme,
+    /// The theme active when the Color Theme picker opened (#1036), so live
+    /// preview can revert to it on Esc, click outside, or losing window focus.
+    theme_preview_origin: Option<crate::theme::Theme>,
     focus: Pane,
     show_tree: bool,
     show_terminal: bool,
@@ -2416,6 +2416,9 @@ pub struct App {
     /// without recomputing layout outside of `render`.
     sidebar_splitter_x: Option<u16>,
     terminal_splitter_y: Option<u16>,
+    /// Last rendered outer rect of the bottom panel (for splitter hit-testing
+    /// when Left/Right/Justify extends the panel under a side bar, #1429).
+    last_panel_area: Option<Rect>,
     /// Every draggable seam between editor groups, as laid out by the most
     /// recent render. Empty when unsplit. Drives both the focus-on-click guard
     /// (a press on a seam must not steal focus) and the seam-drag hit-test, for
@@ -4012,6 +4015,7 @@ impl App {
             } else {
                 built.theme()
             },
+            theme_preview_origin: None,
             focus: Pane::Tree,
             show_tree: true,
             show_terminal: !layout_prefs.hide_terminal_on_start,
@@ -4182,6 +4186,7 @@ impl App {
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
             terminal_splitter_y: None,
+            last_panel_area: None,
             // From the merged settings read above, as a reload takes them
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
