@@ -39,13 +39,12 @@ from pathlib import Path
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
 
 # Interactive workload exercising scrolling, in-file find (Ctrl+F -> query ->
-# Esc), quick open (Ctrl+P -> query -> Esc), and non-dirtying edit + undo
-# (insert comment then undo back to clean buffer so Ctrl+Q exits cleanly).
+# Esc), and quick open (Ctrl+P -> query -> Esc) using strictly non-mutating
+# keys so Ctrl+Q exits cleanly without triggering an unsaved-changes prompt.
 INTERACTIVE_KEYS: list[bytes] = (
     SCROLL_KEYS
     + [b"\x06", b"f", b"n", b" ", b"\x1b"]
     + [b"\x10", b"m", b"o", b"d", b"\x1b"]
-    + [b"x", b"\x1a"]
 )
 
 ARCH_FILE_PATTERNS: dict[str, re.Pattern[str]] = {

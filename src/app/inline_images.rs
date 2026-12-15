@@ -3075,7 +3075,12 @@ impl App {
         self.overlays.terminal_image.forget_sent();
         self.overlays.markdown_image.forget_sent();
         self.overlays.minimap.forget_sent();
-        self.minimap.kitty_base_sent = None;
+        if self.minimap.kitty_base_sent.take().is_some() {
+            // A viewport-only scroll may have replaced the cached minimap
+            // payload with just the z=1 slider; invalidate layout so the next
+            // render re-uploads both the z=0 base strip and the slider.
+            self.overlays.minimap.invalidate_layout();
+        }
         #[cfg(not(test))]
         {
             self.minimap.pending_layout = None;

@@ -370,14 +370,12 @@ static BUILTIN_REDACTION_PATTERNS: &[(&str, bool)] = &[
     ),
 ];
 
-/// Compiled `RegexSet` prefilter over [`BUILTIN_REDACTION_PATTERNS`]: rejects
-/// non-secret terminal lines in a single multi-pattern DFA pass instead of
-/// running 12 individual regex engines on every row.
-static BUILTIN_REDACTIONS_SET: std::sync::LazyLock<regex::RegexSet> =
-    std::sync::LazyLock::new(|| {
-        regex::RegexSet::new(BUILTIN_REDACTION_PATTERNS.iter().map(|(p, _)| *p))
-            .expect("built-in redaction RegexSet compiles")
-    });
+/// Optional compiled `RegexSet` prefilter over [`BUILTIN_REDACTION_PATTERNS`]:
+/// once background prewarming finishes, rejects non-secret terminal lines in a
+/// single multi-pattern DFA pass instead of running 12 individual regex engines
+/// on every row. Left uninitialized until prewarm runs so Frame 1 never blocks
+/// on compiling the extra set.
+static BUILTIN_REDACTIONS_SET: std::sync::OnceLock<regex::RegexSet> = std::sync::OnceLock::new();
 
 /// Compiled per-pattern [`Trigger`] instances matching [`BUILTIN_REDACTION_PATTERNS`],
 /// indexed by the match IDs returned from [`BUILTIN_REDACTIONS_SET`]. Compiled
@@ -402,8 +400,11 @@ static BUILTIN_REDACTIONS: std::sync::LazyLock<Vec<Trigger>> = std::sync::LazyLo
 /// a fifth of the work every launch did before its first frame. A row that
 /// needs them sooner waits for that compile to finish.
 pub fn prewarm_builtin_redactions() {
-    std::sync::LazyLock::force(&BUILTIN_REDACTIONS_SET);
     std::sync::LazyLock::force(&BUILTIN_REDACTIONS);
+    let _ = BUILTIN_REDACTIONS_SET.get_or_init(|| {
+        regex::RegexSet::new(BUILTIN_REDACTION_PATTERNS.iter().map(|(p, _)| *p))
+            .expect("built-in redaction RegexSet compiles")
+    });
 }
 
 /// One masked span on a row, in char indices.
@@ -490,10 +491,18 @@ pub fn redact_spans_into(line: &str, set: &TriggerSet, out: &mut Vec<RedactSpan>
             push_match(m);
         }
     };
-    if set.builtin_redactions && !line.trim().is_empty() && BUILTIN_REDACTIONS_SET.is_match(line) {
+    if set.builtin_redactions && !line.trim().is_empty() {
         let rules = &*BUILTIN_REDACTIONS;
-        for idx in BUILTIN_REDACTIONS_SET.matches(line).iter() {
-            run_rule(&rules[idx]);
+        if let Some(prefilter) = BUILTIN_REDACTIONS_SET.get() {
+            if prefilter.is_match(line) {
+                for idx in prefilter.matches(line).iter() {
+                    run_rule(&rules[idx]);
+                }
+            }
+        } else {
+            for t in rules {
+                run_rule(t);
+            }
         }
     }
     for t in set

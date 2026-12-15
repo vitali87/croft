@@ -36,9 +36,12 @@ impl PtyTerminal {
                 Some(c) => format!("\r\n\x1b[2m[Process exited with code {c}]\x1b[22m\r\n"),
                 None => String::from("\r\n\x1b[2m[Process exited]\x1b[22m\r\n"),
             };
-            Processor::<StdSyncHandler>::new().advance(&mut *self.term.lock(), footer.as_bytes());
-            self.pty_output_bytes
-                .fetch_add(footer.len() as u64, Ordering::Relaxed);
+            {
+                let mut term = self.term.lock();
+                Processor::<StdSyncHandler>::new().advance(&mut *term, footer.as_bytes());
+                self.pty_output_bytes
+                    .fetch_add(footer.len() as u64, Ordering::Release);
+            }
             self.pty_dirty.store(true, Ordering::Release);
         }
         Some(code)
@@ -70,6 +73,12 @@ impl PtyTerminal {
         matches!(self.backend, PaneBackend::Deferred { .. })
     }
 
+    /// Returns `true` once after [`Self::ensure_started`] promoted a deferred
+    /// placeholder into a hosted pane so the caller can persist its host socket.
+    pub fn take_promoted_needs_session_save(&mut self) -> bool {
+        std::mem::take(&mut self.promoted_needs_session_save)
+    }
+
     /// Spawn the underlying shell if this pane is still in [`PaneBackend::Deferred`].
     pub fn ensure_started(&mut self) -> Result<()> {
         let cwd = match &self.backend {
@@ -78,8 +87,15 @@ impl PtyTerminal {
         };
         let mut started = PtyTerminal::new(&cwd)?;
         started.focused = self.focused;
+        started.broadcast_excluded = self.broadcast_excluded;
+        started.collapsed = self.collapsed;
+        started.focus_gradient = self.focus_gradient;
         started.theme = self.theme;
         started.palette = self.palette;
+        started.manual_name = self.manual_name.clone();
+        started.manual_name_seen = self.manual_name_seen;
+        started.accent = self.accent;
+        started.accent_badge = self.accent_badge.clone();
         started.show_timestamps = self.show_timestamps;
         started.reveal_redactions = self.reveal_redactions;
         if let Ok(t) = self.triggers.lock() {
@@ -88,9 +104,15 @@ impl PtyTerminal {
         if let Ok(w) = self.watch_set.lock() {
             started.set_watch_set(w.clone());
         }
+        if let Ok(pw) = self.pane_watch.lock()
+            && let Some(matcher) = pw.as_ref()
+        {
+            started.set_pane_watch(Some(matcher.clone()));
+        }
         if (self.cols, self.rows) != (started.cols, started.rows) {
             started.resize(self.cols, self.rows);
         }
+        started.promoted_needs_session_save = started.host_socket().is_some();
         *self = started;
         Ok(())
     }

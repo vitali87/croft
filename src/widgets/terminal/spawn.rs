@@ -137,6 +137,7 @@ impl PtyTerminal {
             exit: None,
             reaped_at: None,
             last_exit_poll: None,
+            promoted_needs_session_save: false,
             uid,
             input_seen: false,
             last_input_ms: 0,
@@ -910,6 +911,11 @@ impl PtyTerminal {
                             let mut lt = line_times_for_thread.lock().unwrap();
                             stamp_chunk(&mut t, &mut clock, &mut lt, &mut prev_stamp_id, now_ms);
                         }
+                        // Publish the new grid generation BEFORE releasing
+                        // `term`: an editor-driven redraw holding `term` must
+                        // never observe updated cells paired with the previous
+                        // generation and skip redaction via a stale cache hit.
+                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Release);
                         // Done with the screen. What follows reads only this
                         // read's own lines, so painting and typing go on
                         // while the problem matchers run.
@@ -963,7 +969,6 @@ impl PtyTerminal {
                             let _ = trigger_tx.send(h);
                         }
                         pty_pending_bytes_for_thread.fetch_add(n, Ordering::Relaxed);
-                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Relaxed);
                         last_output_ms_for_thread.store(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -982,6 +987,7 @@ impl PtyTerminal {
                 let footer = b"\r\n\x1b[2m[Process exited]\x1b[22m\r\n";
                 let mut t = term_for_thread.lock();
                 processor.advance(&mut *t, footer);
+                pty_output_bytes_for_thread.fetch_add(footer.len() as u64, Ordering::Release);
                 drop(t);
                 if !pty_dirty_for_thread.swap(true, Ordering::Release) {
                     crate::idle_wait::notify();
@@ -1008,6 +1014,7 @@ impl PtyTerminal {
             exit: None,
             reaped_at: None,
             last_exit_poll: None,
+            promoted_needs_session_save: false,
             uid,
             input_seen: false,
             last_input_ms: 0,
@@ -1085,7 +1092,7 @@ impl PtyTerminal {
         let mut term = self.term.lock();
         p.advance(&mut *term, &bytes);
         self.pty_output_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            .fetch_add(bytes.len() as u64, Ordering::Release);
     }
 }
 

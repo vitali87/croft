@@ -109,42 +109,116 @@ fn split_literal_borrowed(
     out
 }
 
+/// Threshold above which ASCII case-insensitive literal search switches from
+/// `memchr2` candidate verification to linear-time KMP to prevent quadratic
+/// backtracking on long repetitive needles (e.g. `"a"*16384 + "b"`).
+pub(crate) const ASCII_CI_KMP_THRESHOLD: usize = 32;
+
+/// Build the Knuth-Morris-Pratt longest-proper-prefix-suffix table for an
+/// ASCII-lowercased byte pattern.
+pub(crate) fn build_kmp_lps(pat_lower: &[u8]) -> Vec<usize> {
+    let mut lps = vec![0usize; pat_lower.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < pat_lower.len() {
+        if pat_lower[i] == pat_lower[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+/// Strictly O(`hay.len()`) ASCII case-insensitive substring search using KMP,
+/// returning the byte offset of the first match within `hay`.
+pub(crate) fn kmp_find_ascii_ci(hay: &[u8], pat_lower: &[u8], lps: &[usize]) -> Option<usize> {
+    let m = pat_lower.len();
+    if m == 0 {
+        return Some(0);
+    }
+    if m > hay.len() {
+        return None;
+    }
+    let mut j = 0usize;
+    for (i, &b) in hay.iter().enumerate() {
+        let lb = b.to_ascii_lowercase();
+        while j > 0 && lb != pat_lower[j] {
+            j = lps[j - 1];
+        }
+        if lb == pat_lower[j] {
+            j += 1;
+            if j == m {
+                return Some(i + 1 - m);
+            }
+        }
+    }
+    None
+}
+
 fn split_literal_ascii_ci(line: &str, needle: &str, whole_word: bool) -> Vec<(String, bool)> {
     let hay = line.as_bytes();
     let pat = needle.as_bytes();
     if pat.len() > hay.len() {
         return vec![(line.to_string(), false)];
     }
-    let first_lo = pat[0].to_ascii_lowercase();
-    let first_hi = pat[0].to_ascii_uppercase();
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut last = 0usize;
     let mut start = 0usize;
-    while start + pat.len() <= hay.len() {
-        let rel = if first_lo == first_hi {
-            memchr::memchr(first_lo, &hay[start..hay.len() - pat.len() + 1])
-        } else {
-            memchr::memchr2(first_lo, first_hi, &hay[start..hay.len() - pat.len() + 1])
-        };
-        let Some(rel) = rel else {
-            break;
-        };
-        let abs = start + rel;
-        let end = abs + pat.len();
-        if !hay[abs..end].eq_ignore_ascii_case(pat) {
-            start = abs + 1;
-            continue;
-        }
-        if whole_word && !is_whole_word_match(line, abs, end) {
+    if pat.len() > ASCII_CI_KMP_THRESHOLD {
+        let pat_lower: Vec<u8> = pat.iter().map(u8::to_ascii_lowercase).collect();
+        let lps = build_kmp_lps(&pat_lower);
+        while start + pat.len() <= hay.len() {
+            let Some(rel) = kmp_find_ascii_ci(&hay[start..], &pat_lower, &lps) else {
+                break;
+            };
+            let abs = start + rel;
+            let end = abs + pat.len();
+            if whole_word && !is_whole_word_match(line, abs, end) {
+                start = end;
+                continue;
+            }
+            if abs > last {
+                out.push((line[last..abs].to_string(), false));
+            }
+            out.push((line[abs..end].to_string(), true));
+            last = end;
             start = end;
-            continue;
         }
-        if abs > last {
-            out.push((line[last..abs].to_string(), false));
+    } else {
+        let first_lo = pat[0].to_ascii_lowercase();
+        let first_hi = pat[0].to_ascii_uppercase();
+        while start + pat.len() <= hay.len() {
+            let rel = if first_lo == first_hi {
+                memchr::memchr(first_lo, &hay[start..hay.len() - pat.len() + 1])
+            } else {
+                memchr::memchr2(first_lo, first_hi, &hay[start..hay.len() - pat.len() + 1])
+            };
+            let Some(rel) = rel else {
+                break;
+            };
+            let abs = start + rel;
+            let end = abs + pat.len();
+            if !hay[abs..end].eq_ignore_ascii_case(pat) {
+                start = abs + 1;
+                continue;
+            }
+            if whole_word && !is_whole_word_match(line, abs, end) {
+                start = end;
+                continue;
+            }
+            if abs > last {
+                out.push((line[last..abs].to_string(), false));
+            }
+            out.push((line[abs..end].to_string(), true));
+            last = end;
+            start = end;
         }
-        out.push((line[abs..end].to_string(), true));
-        last = end;
-        start = end;
     }
     if last < line.len() {
         out.push((line[last..].to_string(), false));

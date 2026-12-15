@@ -126,6 +126,14 @@ impl<W: Write> CroftAnsiBackend<W> {
         self.flush_buf_and_writer()
     }
 
+    /// Discard any incomplete synchronized frame and exit batching mode so
+    /// subsequent writes (such as teardown escapes after a draw error) go
+    /// directly to the underlying writer.
+    pub fn abort_frame(&mut self) {
+        self.buf.clear();
+        self.batching = false;
+    }
+
     /// Drain `self.buf` into `self.writer` in a single `write_all` call and
     /// flush `self.writer`.
     fn flush_buf_and_writer(&mut self) -> io::Result<()> {
@@ -696,5 +704,19 @@ mod tests {
         assert!(s.starts_with("\x1b[?2026h"));
         assert!(s.ends_with("\x1b[?2026l"));
         assert!(s.contains("\x1b]1337;overlay\x07"));
+    }
+
+    /// Discarding an incomplete synchronized frame clears staged bytes and
+    /// leaves batching mode so teardown escapes flush directly to the writer.
+    #[test]
+    fn abort_frame_discards_batch_and_flushes_teardown() {
+        let mut backend = CroftAnsiBackend::with_rep(Vec::new(), true);
+        let c = cell("Z", Color::Reset, Color::Reset, Modifier::empty());
+        backend.begin_frame();
+        backend.draw([(0, 0, &c)].into_iter()).unwrap();
+        backend.abort_frame();
+        backend.write_all(END_SYNC_UPDATE).unwrap();
+        std::io::Write::flush(&mut backend).unwrap();
+        assert_eq!(backend.writer, END_SYNC_UPDATE);
     }
 }

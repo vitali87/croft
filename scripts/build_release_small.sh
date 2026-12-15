@@ -285,7 +285,7 @@ def run_tui(name, target, extra_args, keys=None):
         raise RuntimeError(f"TUI PGO workload {name!r} produced no non-empty .profraw")
 
 scroll = list(ct.SCROLL_KEYS)
-interactive = scroll + [b"\x06", b"f", b"n", b" ", b"\x1b", b"\x10", b"m", b"o", b"d", b"\x1b", b"x", b"\x1a"]
+interactive = scroll + [b"\x06", b"f", b"n", b" ", b"\x1b", b"\x10", b"m", b"o", b"d", b"\x1b"]
 with tempfile.TemporaryDirectory() as fx_dir:
     fx = ct.make_fixtures(fx_dir, ct.Path(repo_root))
     for wname, target, extra, keys in [

@@ -26,6 +26,7 @@ mod replace;
 mod walk;
 mod worker;
 pub use highlight::split_for_highlight;
+pub(crate) use highlight::{ASCII_CI_KMP_THRESHOLD, build_kmp_lps, kmp_find_ascii_ci};
 pub(crate) use matcher::Pattern;
 pub(crate) use matcher::query_error;
 use matcher::*;

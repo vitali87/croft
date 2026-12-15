@@ -194,7 +194,7 @@ impl Widget for &mut PtyTerminal {
             .map(|(c0, l, c, n)| (l - (self.clock_now(&term) - c0) as i32, c, n));
 
         let reveal_redactions = self.reveal_redactions;
-        let pty_gen = self.pty_output_bytes.load(Ordering::Relaxed);
+        let pty_gen = self.pty_output_bytes.load(Ordering::Acquire);
         let cache_key = (
             pty_gen,
             display_offset,

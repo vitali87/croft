@@ -3039,6 +3039,11 @@ pub struct App {
     /// read-modify-write of the session file plus a cwd syscall per pane, so
     /// it is marked here and flushed once per tick instead of inline.
     pub terminal_session_dirty: bool,
+    /// True when startup skipped restoring the terminal session (e.g. `--zen`)
+    /// and the user has not yet revealed, restored, or replaced the terminal
+    /// panel; prevents quit or workspace re-root from pruning the saved record
+    /// with the single deferred placeholder.
+    pub(super) terminal_session_unrestored: bool,
     /// Ctrl+Shift+Y copy mode on the active terminal pane (WezTerm / tmux):
     /// vi keys walk a cursor through the scrollback, v / V / Ctrl+V select,
     /// y copies. None when the mode is off.
@@ -4335,6 +4340,7 @@ impl App {
             ),
             command_history_popup: None,
             terminal_session_dirty: false,
+            terminal_session_unrestored: false,
             terminal_store_error: None,
             terminal_restore_respawns,
             terminal_session_path: if cfg!(test) {
@@ -5563,7 +5569,9 @@ pub fn run(
     crate::startup_trace::mark("editor built");
     // Resurrect this workspace's terminal panel from the last session
     // (pane layout, cwds, names, focus) before the first frame paints.
-    if !zen {
+    if zen {
+        app.terminal_session_unrestored = true;
+    } else {
         app.restore_terminal_session();
         // A hosted default pane (#694) is recorded at once, restored or not.
         app.save_terminal_session_if_hosted();
@@ -5774,6 +5782,7 @@ pub fn run(
     {
         use std::io::Write;
         let backend = terminal.backend_mut();
+        backend.abort_frame();
         let _ = backend.write_all(crate::ansi_backend::END_SYNC_UPDATE);
         let _ = backend.flush();
     }
@@ -6317,9 +6326,9 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 use std::io::Write;
                 let backend = terminal.backend_mut();
                 if !post_overlay_buf.is_empty() {
-                    let _ = backend.write_all(&post_overlay_buf);
+                    backend.write_all(&post_overlay_buf)?;
                 }
-                let _ = backend.end_frame_and_flush();
+                backend.end_frame_and_flush()?;
             }
             // Record complete render+overlay+flush time and true wire bytes
             // (including inline images and sync framing) so the F8 HUD shows

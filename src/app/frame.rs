@@ -567,10 +567,17 @@ impl App {
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
         let _turn = crate::proc::UiTurn::enter();
         if self.show_terminal {
+            if self.terminal_session_unrestored {
+                self.restore_terminal_session();
+            }
+            let mut promoted = false;
             for t in &mut self.terminals {
-                if t.is_deferred() {
-                    let _ = t.ensure_started();
+                if t.is_deferred() && t.ensure_started().is_ok() {
+                    promoted |= t.take_promoted_needs_session_save();
                 }
+            }
+            if promoted {
+                self.save_terminal_session_if_hosted();
             }
         }
         // Set again by the welcome panel when it paints the button.

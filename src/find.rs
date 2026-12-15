@@ -18,7 +18,8 @@ enum CompiledFindKind {
     Regex(Pattern),
     LiteralExact(Box<memchr::memmem::Finder<'static>>),
     LiteralAsciiCi {
-        needle: Vec<u8>,
+        needle_lower: Vec<u8>,
+        kmp_lps: Vec<usize>,
         first_lo: u8,
         first_hi: u8,
         /// Fallback regex for non-ASCII lines whose case-folding changes UTF-8
@@ -50,10 +51,17 @@ impl CompiledFind {
             ))
         } else if needle.is_ascii() {
             let bytes = needle.as_bytes();
+            let needle_lower: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+            let kmp_lps = if needle_lower.len() > crate::search::ASCII_CI_KMP_THRESHOLD {
+                crate::search::build_kmp_lps(&needle_lower)
+            } else {
+                Vec::new()
+            };
             CompiledFindKind::LiteralAsciiCi {
-                needle: bytes.to_vec(),
                 first_lo: bytes[0].to_ascii_lowercase(),
                 first_hi: bytes[0].to_ascii_uppercase(),
+                needle_lower,
+                kmp_lps,
                 escaped: regex::escape(needle),
             }
         } else if lowercase_shifts_utf8(needle) {
@@ -187,38 +195,57 @@ impl CompiledFind {
                 }
             }
             CompiledFindKind::LiteralAsciiCi {
-                needle,
+                needle_lower,
+                kmp_lps,
                 first_lo,
                 first_hi,
                 escaped,
             } => {
                 if line.is_ascii() {
                     let hay = line.as_bytes();
-                    let pat = needle.as_slice();
+                    let pat = needle_lower.as_slice();
                     let pat_len = pat.len();
                     let mut start = 0usize;
-                    while start + pat_len <= hay.len() {
-                        let search = &hay[start..hay.len() - pat_len + 1];
-                        let rel = if *first_lo == *first_hi {
-                            memchr::memchr(*first_lo, search)
-                        } else {
-                            memchr::memchr2(*first_lo, *first_hi, search)
-                        };
-                        let Some(rel) = rel else {
-                            break;
-                        };
-                        let abs = start + rel;
-                        let end = abs + pat_len;
-                        if !hay[abs..end].eq_ignore_ascii_case(pat) {
-                            start = abs + 1;
-                            continue;
-                        }
-                        if self.whole_word && !is_whole_word_match(line, abs, end) {
+                    if !kmp_lps.is_empty() {
+                        while start + pat_len <= hay.len() {
+                            let Some(rel) =
+                                crate::search::kmp_find_ascii_ci(&hay[start..], pat, kmp_lps)
+                            else {
+                                break;
+                            };
+                            let abs = start + rel;
+                            let end = abs + pat_len;
+                            if self.whole_word && !is_whole_word_match(line, abs, end) {
+                                start = end;
+                                continue;
+                            }
+                            f(abs, end);
                             start = end;
-                            continue;
                         }
-                        f(abs, end);
-                        start = end;
+                    } else {
+                        while start + pat_len <= hay.len() {
+                            let search = &hay[start..hay.len() - pat_len + 1];
+                            let rel = if *first_lo == *first_hi {
+                                memchr::memchr(*first_lo, search)
+                            } else {
+                                memchr::memchr2(*first_lo, *first_hi, search)
+                            };
+                            let Some(rel) = rel else {
+                                break;
+                            };
+                            let abs = start + rel;
+                            let end = abs + pat_len;
+                            if !hay[abs..end].eq_ignore_ascii_case(pat) {
+                                start = abs + 1;
+                                continue;
+                            }
+                            if self.whole_word && !is_whole_word_match(line, abs, end) {
+                                start = end;
+                                continue;
+                            }
+                            f(abs, end);
+                            start = end;
+                        }
                     }
                 } else if lowercase_shifts_utf8(line) {
                     let opts = SearchOpts {
@@ -236,11 +263,12 @@ impl CompiledFind {
                     }
                 } else {
                     let haystack = line.to_lowercase();
-                    let needle_lower = String::from_utf8_lossy(needle).to_ascii_lowercase();
+                    // SAFETY: `needle_lower` contains only ASCII bytes.
+                    let pat_str = unsafe { std::str::from_utf8_unchecked(needle_lower) };
                     let mut start = 0usize;
-                    while let Some(rel) = haystack[start..].find(needle_lower.as_str()) {
+                    while let Some(rel) = haystack[start..].find(pat_str) {
                         let abs = start + rel;
-                        let end = abs + needle_lower.len();
+                        let end = abs + pat_str.len();
                         if self.whole_word && !is_whole_word_match(&haystack, abs, end) {
                             start = end;
                             continue;
@@ -1249,5 +1277,27 @@ mod tests {
             replace_all_in_lines(&lines(&["a"]), "a", r"\u$1$&", SearchOpts::default()),
             Some((lines(&[r"\u$1$&"]), 1))
         );
+    }
+
+    /// Long repetitive ASCII case-insensitive needles use KMP to avoid quadratic
+    /// rescanning while preserving exact match offsets.
+    #[test]
+    fn long_repetitive_ascii_ci_find_is_exact_and_linear() {
+        let needle = format!("{}b", "a".repeat(256));
+        let mut hay = "A".repeat(4096);
+        let match_start = hay.len() - 256;
+        hay.push('B');
+        hay.push_str(&"a".repeat(512));
+        let opts = SearchOpts {
+            case_sensitive: false,
+            whole_word: false,
+            use_regex: false,
+            preserve_case: false,
+        };
+        let compiled = CompiledFind::new(&needle, opts).unwrap();
+        let mut hits = Vec::new();
+        compiled.line_char_matches_into(&hay, None, &mut hits);
+        assert_eq!(hits, vec![(match_start, needle.len())]);
+        assert_eq!(compiled.count_in_line(&hay, None), 1);
     }
 }

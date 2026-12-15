@@ -580,16 +580,25 @@ pub fn da1_advertises_sixel(reply: &[u8]) -> bool {
 }
 
 /// Fast-path host capabilities inferred directly from forwarded environment
-/// variables for modern terminals whose inline-image and kitty-keyboard
-/// capabilities are already known (WezTerm, Ghostty, Kitty, iTerm2). Skipping
-/// the stdin `\x1b[?u\x1b[c` query avoids a full SSH RTT stall before Frame 1.
+/// variables for terminals that unconditionally support both Kitty graphics
+/// (no sixel needed) and the Kitty keyboard protocol (`KITTY_WINDOW_ID` for
+/// Kitty; `GHOSTTY_RESOURCES_DIR` / `TERM_PROGRAM=ghostty` for Ghostty),
+/// outside terminal multiplexers (`tmux`/`screen`). Terminals whose Kitty
+/// keyboard support is user-configurable or version-dependent (such as WezTerm
+/// and iTerm2) still run the live `\x1b[?u\x1b[c` probe so `legacy_ctrl_punct`
+/// stays accurate when Kitty keyboard enhancement is disabled.
 #[cfg(unix)]
 fn known_host_probe_from_env() -> Option<HostProbe> {
+    if detect_tmux()
+        || std::env::var_os("STY").is_some()
+        || std::env::var("TERM").is_ok_and(|t| t.starts_with("screen"))
+    {
+        return None;
+    }
     let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
     let known = std::env::var_os("KITTY_WINDOW_ID").is_some()
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || std::env::var_os("WEZTERM_PANE").is_some()
-        || matches!(term_program.as_str(), "WezTerm" | "ghostty" | "iTerm.app");
+        || term_program == "ghostty";
     known.then_some(HostProbe {
         sixel: false,
         kitty_keyboard: true,

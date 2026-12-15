@@ -505,10 +505,11 @@ pub struct Editor {
     /// buffer changes (alongside `hscroll_content_cols`). Drives the vertical
     /// scrollbar's extent in wrap mode without an O(total chars) sweep/frame.
     wrap_total_cache: Vec<(usize, usize)>,
-    /// Fenwick tree (Binary Indexed Tree) of per-line wrapped row counts,
-    /// keyed by `(edit_seq, width, fold_sig)` for O(log N) prefix sums,
-    /// binary-lifting row lookups, and single-line typing updates.
-    wrap_fenwick: std::cell::RefCell<Option<WrapFenwick>>,
+    /// Fenwick trees (Binary Indexed Trees) of per-line wrapped row counts for
+    /// up to two active widths (e.g. `W` and `W - 1` when probing vertical
+    /// scrollbar overflow), keyed by `(edit_seq, width, fold_sig)` for O(log N)
+    /// prefix sums, binary-lifting row lookups, and single-line typing updates.
+    wrap_fenwick: std::cell::RefCell<[Option<WrapFenwick>; 2]>,
     /// Horizontal scroll offset in CHARACTERS. Long lines (e.g. minified
     /// JS, base64 blobs in HTML) need to scroll right so search hits and
     /// cursor positions deep in a line are reachable. The render slices
@@ -1217,7 +1218,7 @@ impl Editor {
             scroll: 0,
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
-            wrap_fenwick: std::cell::RefCell::new(None),
+            wrap_fenwick: std::cell::RefCell::new([None, None]),
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
@@ -1413,11 +1414,16 @@ impl Editor {
 
     /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
     /// modified in place without changing `self.lines.len()`: preserves and
-    /// updates `self.wrap_fenwick` in O(log N) instead of forcing an O(N) wrap
-    /// rebuild on the next render.
+    /// updates fresh `self.wrap_fenwick` slots in O(log N) instead of forcing
+    /// an O(N) wrap rebuild on the next render. Deferred during bulk paste
+    /// (`bookmark_sync_paused`) so long single-line pastes do not re-wrap
+    /// quadratically per inserted character.
     pub(super) fn mark_single_line_changed(&mut self, row: usize) {
+        let prev_seq = self.edit_seq;
         self.mark_buffer_changed();
-        self.update_wrap_fenwick_line(row);
+        if !self.bookmark_sync_paused {
+            self.update_wrap_fenwick_line(row, prev_seq);
+        }
     }
 
     #[cfg(test)]

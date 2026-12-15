@@ -281,6 +281,9 @@ pub struct PtyTerminal {
     /// Last time `try_wait` was polled while the PTY reader was still alive,
     /// avoiding 29/s `wait4(WNOHANG)` syscalls during idle.
     last_exit_poll: Option<std::time::Instant>,
+    /// Set when [`Self::ensure_started`] promotes a deferred placeholder pane
+    /// into a live hosted pane so the app persists its host socket.
+    promoted_needs_session_save: bool,
     /// Process-wide stable identity for this pane, assigned at spawn. Vec
     /// positions shift on close/insert/reorder; anything keying long-lived
     /// state to a pane (the build-diagnostic ownership, #119) uses this.

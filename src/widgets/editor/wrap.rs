@@ -398,42 +398,76 @@ impl Editor {
     }
 
     /// Ensure `self.wrap_fenwick` holds an up-to-date O(log N) Fenwick tree of
-    /// per-line visual row counts for `width`. Rebuilds in O(N) only on first
-    /// wrap, width change, fold change, or multi-line structural edit; single-
-    /// line typing updates it in O(log N) via `update_wrap_fenwick_line`.
-    pub(super) fn ensure_wrap_fenwick(&self, width: usize) {
+    /// per-line visual row counts for `width`, returning its cache slot (`0` or
+    /// `1`). Keeps up to two active widths (`W` and `W - 1`) so scrollbar-probe
+    /// frames never thrash each other.
+    pub(super) fn ensure_wrap_fenwick(&self, width: usize) -> usize {
         let fold_sig = self.wrap_fold_sig();
         let n = self.lines.len();
-        let fresh = self.wrap_fenwick.borrow().as_ref().is_some_and(|wf| {
-            wf.width == width
-                && wf.edit_seq == self.edit_seq
-                && wf.fold_sig == fold_sig
-                && wf.counts.len() == n
-        });
-        if fresh {
-            return;
+        {
+            let slots = self.wrap_fenwick.borrow();
+            for (idx, slot) in slots.iter().enumerate() {
+                if slot.as_ref().is_some_and(|wf| {
+                    wf.width == width
+                        && wf.edit_seq == self.edit_seq
+                        && wf.fold_sig == fold_sig
+                        && wf.counts.len() == n
+                }) {
+                    return idx;
+                }
+            }
         }
-        let mut slot = self.wrap_fenwick.borrow_mut();
-        let mut wf = slot.take().unwrap_or_default();
+        let mut slots = self.wrap_fenwick.borrow_mut();
+        // Reuse an empty or stale slot first; if both slots are fresh for
+        // other widths, rotate slot 0 -> slot 1 and rebuild into slot 0.
+        let target = if slots[0]
+            .as_ref()
+            .is_none_or(|wf| wf.edit_seq != self.edit_seq || wf.fold_sig != fold_sig)
+        {
+            0
+        } else if slots[1]
+            .as_ref()
+            .is_none_or(|wf| wf.edit_seq != self.edit_seq || wf.fold_sig != fold_sig)
+        {
+            1
+        } else {
+            slots.swap(0, 1);
+            0
+        };
+        let mut wf = slots[target].take().unwrap_or_default();
         wf.rebuild(n, width, self.edit_seq, fold_sig, |l| {
             self.line_visual_rows(l, width)
         });
-        *slot = Some(wf);
+        slots[target] = Some(wf);
+        target
     }
 
-    /// Update a single logical line in `self.wrap_fenwick` in O(log N) time
-    /// after an in-place single-line edit (typing, backspace, delete) so
-    /// keystrokes in large wrapped files never trigger an O(N) wrap rescan.
-    pub(super) fn update_wrap_fenwick_line(&mut self, row: usize) {
+    /// Update a single logical line in every fresh `self.wrap_fenwick` slot in
+    /// O(log N) time after an in-place single-line edit (typing, backspace,
+    /// delete). Only updates slots whose sequence matches `prev_seq` (the
+    /// immediately preceding `edit_seq`), leaving stale trees untouched so
+    /// structural or multi-step edits always trigger a full rebuild.
+    pub(super) fn update_wrap_fenwick_line(&mut self, row: usize, prev_seq: u64) {
         let fold_sig = self.wrap_fold_sig();
         let n = self.lines.len();
-        let width_opt = self.wrap_fenwick.borrow().as_ref().and_then(|wf| {
-            (wf.fold_sig == fold_sig && wf.counts.len() == n && row < n).then_some(wf.width)
-        });
-        if let Some(width) = width_opt {
-            let new_rows = self.line_visual_rows(row, width);
-            if let Some(wf) = self.wrap_fenwick.borrow_mut().as_mut() {
-                wf.update_line(row, new_rows, self.edit_seq);
+        let widths: [Option<usize>; 2] = {
+            let slots = self.wrap_fenwick.borrow();
+            std::array::from_fn(|i| {
+                slots[i].as_ref().and_then(|wf| {
+                    (wf.edit_seq == prev_seq
+                        && wf.fold_sig == fold_sig
+                        && wf.counts.len() == n
+                        && row < n)
+                        .then_some(wf.width)
+                })
+            })
+        };
+        let new_rows: [Option<usize>; 2] =
+            std::array::from_fn(|i| widths[i].map(|w| self.line_visual_rows(row, w)));
+        let mut slots = self.wrap_fenwick.borrow_mut();
+        for i in 0..2 {
+            if let (Some(rows), Some(wf)) = (new_rows[i], slots[i].as_mut()) {
+                wf.update_line(row, rows, self.edit_seq);
             }
         }
     }
@@ -452,17 +486,17 @@ impl Editor {
     /// Total visual rows across the whole buffer. Uses the O(log N)-maintained
     /// Fenwick tree total plus any comment boxes.
     pub(super) fn total_visual_rows(&mut self, width: usize) -> usize {
-        self.ensure_wrap_fenwick(width);
-        let text = self.wrap_fenwick.borrow().as_ref().map_or(0, |wf| wf.total);
+        let slot = self.ensure_wrap_fenwick(width);
+        let text = self.wrap_fenwick.borrow()[slot]
+            .as_ref()
+            .map_or(0, |wf| wf.total);
         text + self.box_rows_between(0, self.lines.len(), width)
     }
 
     /// Visual-row index of the current viewport top `(scroll, scroll_sub)`.
     pub(super) fn top_visual_row(&self, width: usize) -> usize {
-        self.ensure_wrap_fenwick(width);
-        let text_before = self
-            .wrap_fenwick
-            .borrow()
+        let slot = self.ensure_wrap_fenwick(width);
+        let text_before = self.wrap_fenwick.borrow()[slot]
             .as_ref()
             .map_or(0, |wf| wf.prefix_sum(self.scroll));
         text_before + self.box_rows_between(0, self.scroll, width) + self.scroll_sub
@@ -472,10 +506,8 @@ impl Editor {
     /// the cursor's own line renders below its segments, so only boxes on
     /// earlier lines shift the cursor.
     pub(super) fn cursor_visual_row(&self, width: usize) -> usize {
-        self.ensure_wrap_fenwick(width);
-        let text_before = self
-            .wrap_fenwick
-            .borrow()
+        let slot = self.ensure_wrap_fenwick(width);
+        let text_before = self.wrap_fenwick.borrow()[slot]
             .as_ref()
             .map_or(0, |wf| wf.prefix_sum(self.cursor_row));
         let before = text_before + self.box_rows_between(0, self.cursor_row, width);
@@ -500,20 +532,20 @@ impl Editor {
     /// O(log N) using the Fenwick tree (falling back to box-aware search when
     /// comment boxes are present). Returns `None` if `target` is past the end.
     fn locate_visual_row(&self, target: usize, width: usize) -> Option<(usize, usize)> {
-        self.ensure_wrap_fenwick(width);
+        let slot = self.ensure_wrap_fenwick(width);
         let n = self.lines.len();
         if n == 0 {
             return None;
         }
         if self.comment_boxes.is_empty() {
-            let wf = self.wrap_fenwick.borrow();
-            let wf = wf.as_ref()?;
+            let slots = self.wrap_fenwick.borrow();
+            let wf = slots[slot].as_ref()?;
             return wf.find_line(target);
         }
         // Binary search over logical line index using O(log N) Fenwick prefix
         // sums + comment-box rows (comment boxes are sparse, typically < 10).
-        let wf = self.wrap_fenwick.borrow();
-        let wf = wf.as_ref()?;
+        let slots = self.wrap_fenwick.borrow();
+        let wf = slots[slot].as_ref()?;
         let total = wf.total + self.box_rows_between(0, n, width);
         if target >= total {
             return None;

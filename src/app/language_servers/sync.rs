@@ -98,13 +98,11 @@ impl App {
             }
             let seq = tab.edit_seq;
             let prev = self.lsp.last_seen.get(path).copied();
-            let hint_range = if tab.lines.len() > 400 {
-                let start = tab.scroll.saturating_sub(60) as u32;
-                let end_row = (tab.scroll + tab.page_size() + 120) as u32;
-                (start, tab.lsp_rows_end(end_row))
-            } else {
-                (0u32, tab.lsp_document_end())
-            };
+            // Request full-document inlay hints (computed in O(1) via
+            // `lsp_document_end()` and debounced on edits): scrolling does not
+            // re-query hints and `apply_inlay_hints` replaces the file's hint
+            // set, so slicing to the initial viewport drops hints after scroll.
+            let hint_range = (0u32, tab.lsp_document_end());
             match prev {
                 None => {
                     // A small look-ahead past the visible rows keeps colour

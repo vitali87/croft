@@ -900,16 +900,16 @@ impl Editor {
         // mode the text rows come from a cache that only an edit or a width
         // change invalidates; comment-box rows (few) are added per call.
         let n = self.lines.len();
-        let boxes: Vec<(usize, usize)> = match wrap_width {
+        let (wrap_slot, boxes): (Option<usize>, Vec<(usize, usize)>) = match wrap_width {
             Some(w) => {
-                self.ensure_wrap_fenwick(w);
+                let slot = self.ensure_wrap_fenwick(w);
                 let mut boxes: Vec<(usize, usize)> = (0..self.comment_boxes.len())
                     .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
                     .collect();
                 boxes.sort_unstable();
-                boxes
+                (Some(slot), boxes)
             }
-            None => Vec::new(),
+            None => (None, Vec::new()),
         };
         // Box rows hang under their line, so they push down every later line.
         let box_rows_before = |line: usize| -> usize {
@@ -921,8 +921,10 @@ impl Editor {
         };
         let wf_borrow = self.wrap_fenwick.borrow();
         let start_of = |line: usize| -> usize {
-            match wrap_width {
-                Some(_) => wf_borrow.as_ref().map_or(line, |wf| wf.prefix_sum(line)),
+            match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
                 None => line,
             }
         };
@@ -964,8 +966,10 @@ impl Editor {
         let wf_borrow = self.wrap_fenwick.borrow();
         let mut put = |line: usize, mark: OverviewMark| {
             let line = line.min(last);
-            let start = match wrap_width {
-                Some(_) => wf_borrow.as_ref().map_or(line, |wf| wf.prefix_sum(line)),
+            let start = match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
                 None => line,
             };
             let row = ((start + box_rows_before(line)) * rows / total).min(rows - 1);

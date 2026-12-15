@@ -456,11 +456,11 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         });
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 2))
-            .unwrap_or(1);
+        // Fixed 2 workers avoids synchronous `available_parallelism()` cgroup /
+        // mountinfo scans on the UI thread during cold `--open-file` startup.
+        const WORKERS: usize = 2;
         let mut started = 0usize;
-        for id in 0..workers {
+        for id in 0..WORKERS {
             let p = std::sync::Arc::clone(&pool);
             if std::thread::Builder::new()
                 .name(format!("croft-highlight-{id}"))

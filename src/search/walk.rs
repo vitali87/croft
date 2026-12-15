@@ -59,18 +59,39 @@ impl<'a> Sink for HitSink<'a> {
 }
 
 /// Find the byte start of the first match and the total number of matches on
-/// `line` in one pass, avoiding double-matching every hit line.
+/// `line` in one pass, avoiding double-matching every hit line while sharing
+/// the UTF-8 advancement and adjacent-empty-match rules of `replace_in_line`.
 fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize) {
     let bytes = line.as_bytes();
     let mut first: Option<usize> = None;
     let mut count = 0usize;
-    let _ = grep_matcher::Matcher::find_iter(matcher, bytes, |m| {
-        if first.is_none() {
-            first = Some(m.start());
+    let mut pos = 0usize;
+    let mut prev_end: Option<usize> = None;
+    while pos <= bytes.len() {
+        let Ok(Some(m)) = matcher.find_at(bytes, pos) else {
+            break;
+        };
+        let (start, end) = (m.start(), m.end());
+        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+            break;
         }
-        count += 1;
-        true
-    });
+        let adjacent_empty = start == end && prev_end == Some(start);
+        if !adjacent_empty {
+            if first.is_none() {
+                first = Some(start);
+            }
+            count += 1;
+            prev_end = Some(end);
+        }
+        pos = if start == end {
+            match line[end..].chars().next() {
+                Some(c) => end + c.len_utf8(),
+                None => break,
+            }
+        } else {
+            end
+        };
+    }
     (first, count)
 }
 
