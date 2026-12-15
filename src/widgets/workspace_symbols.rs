@@ -464,19 +464,19 @@ pub fn render_workspace_symbols(
             Some(t) => (
                 Style::default().fg(if is_selected { t.strong() } else { t.text() }),
                 Style::default().fg(t.muted()),
-                Style::default().fg(theme.ui(icon.color)),
+                Style::default().fg(theme.icon_fg(icon.color)),
             ),
             None if is_selected => (
                 Style::default().bg(sel_bg).fg(theme.ui(Color::White)),
                 Style::default()
                     .bg(sel_bg)
                     .fg(theme.ui(picker_colours::DETAIL_BRIGHT)),
-                Style::default().bg(sel_bg).fg(theme.ui(icon.color)),
+                Style::default().bg(sel_bg).fg(theme.icon_fg(icon.color)),
             ),
             None => (
                 Style::default().fg(theme.ui(picker_colours::TEXT)),
                 Style::default().fg(theme.ui(picker_colours::DETAIL)),
-                Style::default().fg(theme.ui(icon.color)),
+                Style::default().fg(theme.icon_fg(icon.color)),
             ),
         };
         let prefix = if is_selected && tones.is_none() {

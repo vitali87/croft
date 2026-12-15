@@ -589,62 +589,115 @@ pub fn move_path(root_dir: &Path, old: &Path, new: &Path) {
 mod tests {
     use super::*;
 
+    /// Core snapshot recording lists newest first, skips unknown files, deduplicates
+    /// identical saves, merges saves inside the merge window, isolates paths, and
+    /// preserves raw non-UTF-8 bytes.
     #[test]
-    fn kept_snapshots_are_never_merged_away_and_history_is_owner_only() {
+    fn record_lists_dedups_merges_isolates_and_preserves_raw_bytes() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let f = Path::new("/work/.env");
-        record_in(root, f, b"v2", 1000).unwrap();
+        assert!(entries_in(root, Path::new("/nope.rs")).is_empty());
+
+        let a = Path::new("/work/a.rs");
+        record_in(root, a, b"v1", 1_000).unwrap();
+        record_in(root, a, b"v2", 60_000).unwrap();
+        record_in(root, a, b"v3", 120_000).unwrap();
+        let e = entries_in(root, a);
+        assert_eq!(e.len(), 3);
+        assert_eq!(e[0].millis, 120_000, "newest first");
+        assert_eq!(e[2].millis, 1_000);
+        assert_eq!(std::fs::read_to_string(&e[0].file).unwrap(), "v3");
+
+        // Identical consecutive save is a no-op; a real change still records.
+        record_in(root, a, b"v3", 180_000).unwrap();
+        assert_eq!(entries_in(root, a).len(), 3, "unchanged save must dedup");
+        record_in(root, a, b"v4", 240_000).unwrap();
+        assert_eq!(entries_in(root, a).len(), 4);
+
+        // 5s after v4: inside the 10s merge window, so v5 replaces v4 while v3 survives.
+        record_in(root, a, b"v5", 245_000).unwrap();
+        let e = entries_in(root, a);
+        assert_eq!(e.len(), 4, "within-window save must merge, not append");
+        assert_eq!(e[0].millis, 245_000);
+        assert_eq!(std::fs::read(&e[0].file).unwrap(), b"v5");
+        assert_eq!(
+            std::fs::read(&e[1].file).unwrap(),
+            b"v3",
+            "history older than the window survives the churn"
+        );
+
+        // Distinct files never share a store key.
+        let b = Path::new("/work/b.rs");
+        record_in(root, b, b"b", 1_000).unwrap();
+        assert_eq!(entries_in(root, a).len(), 4);
+        assert_eq!(entries_in(root, b).len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&entries_in(root, b)[0].file).unwrap(),
+            "b"
+        );
+
+        // Non-UTF-8 bytes (e.g. UTF-16) round-trip byte-for-byte.
+        let u16_file = Path::new("/work/u16.txt");
+        let utf16 = b"\xff\xfeh\x00i\x00";
+        record_in(root, u16_file, utf16, 1_000).unwrap();
+        assert_eq!(
+            std::fs::read(&entries_in(root, u16_file)[0].file).unwrap(),
+            utf16
+        );
+    }
+
+    /// Kept snapshots resist merge-window replacement and same-millisecond overwrites,
+    /// and newly created store directories and snapshots are owner-only on Unix.
+    #[test]
+    fn kept_snapshots_resist_merge_same_ms_collision_and_stay_owner_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let env_file = Path::new("/work/.env");
+        record_in(root, env_file, b"v2", 1_000).unwrap();
         // A restore 2s later keeps both what it overwrites and what it writes.
-        record_kept_in(root, f, b"v2", 3000).unwrap();
-        record_kept_in(root, f, b"v1", 3001).unwrap();
+        record_kept_in(root, env_file, b"v2", 3_000).unwrap();
+        record_kept_in(root, env_file, b"v1", 3_001).unwrap();
         // An autosave right after does not replace the kept snapshot.
-        record_in(root, f, b"v1 edited", 4000).unwrap();
-        let held: Vec<Vec<u8>> = entries_in(root, f)
+        record_in(root, env_file, b"v1 edited", 4_000).unwrap();
+        let held: Vec<Vec<u8>> = entries_in(root, env_file)
             .iter()
             .map(|s| std::fs::read(&s.file).unwrap())
             .collect();
         assert_eq!(
             held,
-            vec![b"v1 edited".to_vec(), b"v1".to_vec(), b"v2".to_vec()]
+            [b"v1 edited".as_slice(), b"v1".as_slice(), b"v2".as_slice(),]
         );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir = dir_for(root, f);
+            let dir = dir_for(root, env_file);
             assert_eq!(
                 std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
                 0o700
             );
-            let snap = &entries_in(root, f)[0].file;
+            let snap = &entries_in(root, env_file)[0].file;
             assert_eq!(
                 std::fs::metadata(snap).unwrap().permissions().mode() & 0o777,
                 0o600
             );
         }
-    }
 
-    /// A restore keeps the bytes on disk, then records the restored ones,
-    /// often in the same millisecond: the second must not replace the first.
-    #[test]
-    fn a_kept_record_in_the_same_millisecond_does_not_overwrite_the_newest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        record_kept_in(root, f, b"before restore", 5000).unwrap();
-        record_kept_in(root, f, b"restored", 5000).unwrap();
-        let held: Vec<(u64, Vec<u8>)> = entries_in(root, f)
+        // Two kept records in the same millisecond advance the second instead of clobbering.
+        let same_ms = Path::new("/work/a.rs");
+        record_kept_in(root, same_ms, b"before restore", 5_000).unwrap();
+        record_kept_in(root, same_ms, b"restored", 5_000).unwrap();
+        let held: Vec<(u64, Vec<u8>)> = entries_in(root, same_ms)
             .iter()
             .map(|s| (s.millis, std::fs::read(&s.file).unwrap()))
             .collect();
         assert_eq!(
             held,
-            vec![
-                (5001, b"restored".to_vec()),
-                (5000, b"before restore".to_vec())
+            [
+                (5_001, b"restored".to_vec()),
+                (5_000, b"before restore".to_vec()),
             ]
         );
-        assert!(is_kept(&dir_for(root, f), 5000) && is_kept(&dir_for(root, f), 5001));
+        assert!(is_kept(&dir_for(root, same_ms), 5_000) && is_kept(&dir_for(root, same_ms), 5_001));
     }
 
     /// History an older build left world-readable is tightened on the next
@@ -676,22 +729,65 @@ mod tests {
         }
     }
 
+    /// Per-file retention prunes oldest snapshots beyond `MAX_SNAPSHOTS_PER_FILE`, and
+    /// saves past `MAX_SNAPSHOT_BYTES` are skipped while exact-cap and kept records
+    /// are stored (#1011).
     #[test]
-    fn a_snapshot_is_staged_under_a_name_the_listing_ignores() {
-        // The race in #492: `record_in` must never expose an entry whose
-        // bytes are not all on disk. The staging name is what makes that
-        // hold, so pin both halves: a leftover staging file (a crash between
-        // write and rename) is not a snapshot, and a completed record leaves
-        // only the final name behind.
+    fn retention_cap_and_size_cap_enforce_storage_bounds() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let f = Path::new("/work/a.rs");
-        record_in(root, f, b"v1", 1000).unwrap();
+        for i in 0..(MAX_SNAPSHOTS_PER_FILE as u64 + 10) {
+            record_in(root, f, format!("v{i}").as_bytes(), (i + 1) * 60_000).unwrap();
+        }
+        let e = entries_in(root, f);
+        assert_eq!(e.len(), MAX_SNAPSHOTS_PER_FILE, "capped");
+        assert_eq!(
+            e[0].millis,
+            (MAX_SNAPSHOTS_PER_FILE as u64 + 10) * 60_000,
+            "the newest survives"
+        );
+        assert!(
+            e.last().unwrap().millis > 10 * 60_000,
+            "the oldest snapshots were pruned, not the newest"
+        );
+
+        let cap = MAX_SNAPSHOT_BYTES as usize;
+        let big = Path::new("/work/dump.sql");
+        record_in(root, big, &vec![b'x'; cap + 1], 60_000).unwrap();
+        let seats = crate::provenance::Provenance::new();
+        record_with_seats_in(root, big, &vec![b'y'; cap + 1], 120_000, &seats).unwrap();
+        assert!(entries_in(root, big).is_empty());
+        record_kept_in(root, big, &vec![b'z'; cap + 1], 180_000).unwrap();
+        assert_eq!(entries_in(root, big).len(), 1, "a kept record is taken");
+        let edge = Path::new("/work/edge.txt");
+        record_in(root, edge, &vec![b'x'; cap], 60_000).unwrap();
+        assert_eq!(entries_in(root, edge).len(), 1, "the cap itself is allowed");
+    }
+
+    /// Staging files carry unique per-writer `.tmp` names hidden from listings (#492),
+    /// abandoned ones are swept while fresh ones survive, and failed renames leave no
+    /// staging leftovers behind.
+    #[test]
+    fn staging_files_are_unique_hidden_cleaned_on_error_and_swept_when_abandoned() {
+        let store = Path::new("/store");
+        let p1 = staging_path(store, 1_000);
+        let p2 = staging_path(store, 1_000);
+        assert_ne!(p1, p2, "two writers, two staging files");
+        for p in [&p1, &p2] {
+            assert_eq!(p.extension().and_then(|x| x.to_str()), Some(STAGING_EXT));
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with(&format!("1000.{SNAP_EXT}.{}-", std::process::id())),
+                "{name}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let f = Path::new("/work/a.rs");
+        record_in(root, f, b"v1", 1_000).unwrap();
         let dir = dir_for(root, f);
-        std::fs::write(staging_path(&dir, 2000), b"half").unwrap();
-        let snaps = entries_in(root, f);
-        assert_eq!(snaps.len(), 1, "the staging file is not listed: {snaps:?}");
-        assert_eq!(snaps[0].millis, 1000);
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -701,37 +797,8 @@ mod tests {
             !names.iter().any(|n| n.starts_with("1000.snap.")),
             "a completed record leaves no staging file: {names:?}"
         );
-    }
 
-    #[test]
-    fn each_writer_stages_under_its_own_name() {
-        // Two saves of one file in the same millisecond must not share a
-        // staging file: the name carries the pid and a per-process counter,
-        // and still ends in the extension the listing and the sweep key on.
-        let dir = Path::new("/store");
-        let a = staging_path(dir, 1000);
-        let b = staging_path(dir, 1000);
-        assert_ne!(a, b, "two writers, two staging files");
-        for p in [&a, &b] {
-            assert_eq!(p.extension().and_then(|x| x.to_str()), Some(STAGING_EXT));
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(
-                name.starts_with(&format!("1000.{SNAP_EXT}.{}-", std::process::id())),
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_abandoned_staging_file_is_swept_but_a_live_one_is_left() {
-        // A crash between write and rename leaves a staging file. The next
-        // record sweeps it once it is older than the abandonment window; a
-        // fresh one (another writer mid-write) survives the same sweep.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        record_in(root, f, b"v1", 1000).unwrap();
-        let dir = dir_for(root, f);
+        // Stale staging file is swept on next record; a fresh one is ignored by listing and survives.
         let stale = staging_path(&dir, 900);
         std::fs::write(&stale, b"half").unwrap();
         let long_ago = std::time::SystemTime::now() - STAGING_ABANDONED_AFTER * 10;
@@ -741,12 +808,34 @@ mod tests {
             .unwrap()
             .set_modified(long_ago)
             .unwrap();
-        let fresh = staging_path(&dir, 950);
+        let fresh = staging_path(&dir, 2_000);
         std::fs::write(&fresh, b"half").unwrap();
+        let snaps = entries_in(root, f);
+        assert_eq!(snaps.len(), 1, "staging files are not listed: {snaps:?}");
+        assert_eq!(snaps[0].millis, 1_000);
+
         record_in(root, f, b"v2", 120_000).unwrap();
         assert!(!stale.exists(), "the abandoned staging file was swept");
         assert!(fresh.exists(), "the live one was left alone");
         assert_eq!(entries_in(root, f).len(), 2, "and the snapshots are intact");
+
+        // A rename failure surfaces an error and removes its staging file.
+        let blocked = Path::new("/work/blocked.rs");
+        let bdir = dir_for(root, blocked);
+        std::fs::create_dir_all(bdir.join("1000.snap")).unwrap();
+        assert!(
+            record_in(root, blocked, b"v1", 1_000).is_err(),
+            "a snapshot that cannot land is reported"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&bdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(STAGING_EXT))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "and its staging file is gone: {leftovers:?}"
+        );
     }
 
     #[cfg(not(windows))]
@@ -779,178 +868,15 @@ mod tests {
         );
     }
 
+    /// Directory keys stay pinned to FNV-1a 64 and migrate legacy `DefaultHasher`
+    /// directories on first touch.
     #[test]
-    fn a_record_that_cannot_land_leaves_no_staging_file_behind() {
-        // The cleanup branch of the staged write: a rename that fails (the
-        // final name is taken by a directory, which `rename` refuses on
-        // every platform) surfaces as the error `record_in` returns, and
-        // the staging file is removed rather than left to look like history
-        // to anyone listing the directory by hand.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+    fn store_key_is_stable_fnv_and_migrates_legacy_directories() {
         let f = Path::new("/work/a.rs");
-        let dir = dir_for(root, f);
-        std::fs::create_dir_all(dir.join("1000.snap")).unwrap();
-        assert!(
-            record_in(root, f, b"v1", 1000).is_err(),
-            "a snapshot that cannot land is reported"
-        );
-        let leftovers: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(STAGING_EXT))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "and its staging file is gone: {leftovers:?}"
-        );
-    }
+        assert_eq!(key_for(f), "04a67ef4ed166070");
 
-    #[test]
-    fn records_and_lists_snapshots_newest_first() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        record_in(root, f, b"v1", 1000).unwrap();
-        record_in(root, f, b"v2", 60_000).unwrap();
-        record_in(root, f, b"v3", 120_000).unwrap();
-        let e = entries_in(root, f);
-        assert_eq!(e.len(), 3);
-        assert_eq!(e[0].millis, 120_000, "newest first");
-        assert_eq!(e[2].millis, 1000);
-        assert_eq!(std::fs::read_to_string(&e[0].file).unwrap(), "v3");
-    }
-
-    #[test]
-    fn identical_consecutive_saves_are_deduplicated() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        record_in(root, f, b"same", 1000).unwrap();
-        record_in(root, f, b"same", 60_000).unwrap();
-        assert_eq!(
-            entries_in(root, f).len(),
-            1,
-            "an unchanged save must not add a snapshot"
-        );
-        // A real change still records.
-        record_in(root, f, b"different", 120_000).unwrap();
-        assert_eq!(entries_in(root, f).len(), 2);
-    }
-
-    #[test]
-    fn distinct_files_never_share_a_key() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        record_in(root, Path::new("/work/a.rs"), b"a", 1).unwrap();
-        record_in(root, Path::new("/work/b.rs"), b"b", 1).unwrap();
-        assert_eq!(entries_in(root, Path::new("/work/a.rs")).len(), 1);
-        assert_eq!(entries_in(root, Path::new("/work/b.rs")).len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(&entries_in(root, Path::new("/work/a.rs"))[0].file).unwrap(),
-            "a"
-        );
-    }
-
-    #[test]
-    fn old_snapshots_are_pruned_beyond_the_cap() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        for i in 0..(MAX_SNAPSHOTS_PER_FILE as u64 + 10) {
-            // Vary content so nothing dedups.
-            record_in(root, f, format!("v{i}").as_bytes(), (i + 1) * 60_000).unwrap();
-        }
-        let e = entries_in(root, f);
-        assert_eq!(e.len(), MAX_SNAPSHOTS_PER_FILE, "capped");
-        assert_eq!(
-            e[0].millis,
-            (MAX_SNAPSHOTS_PER_FILE as u64 + 10) * 60_000,
-            "the newest survives"
-        );
-        assert!(
-            e.last().unwrap().millis > 10 * 60_000,
-            "the oldest snapshots were pruned, not the newest"
-        );
-    }
-
-    /// #1011: a save past the size cap is not copied into the store, while
-    /// one at the cap is, and a kept record (a restore, a review baseline)
-    /// is taken whatever its size.
-    #[test]
-    fn a_save_past_the_size_cap_takes_no_snapshot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let cap = MAX_SNAPSHOT_BYTES as usize;
-        let big = Path::new("/work/dump.sql");
-        record_in(root, big, &vec![b'x'; cap + 1], 60_000).unwrap();
-        let seats = crate::provenance::Provenance::new();
-        record_with_seats_in(root, big, &vec![b'y'; cap + 1], 120_000, &seats).unwrap();
-        assert!(entries_in(root, big).is_empty());
-        record_kept_in(root, big, &vec![b'z'; cap + 1], 180_000).unwrap();
-        assert_eq!(entries_in(root, big).len(), 1, "a kept record is taken");
-        let edge = Path::new("/work/edge.txt");
-        record_in(root, edge, &vec![b'x'; cap], 60_000).unwrap();
-        assert_eq!(entries_in(root, edge).len(), 1, "the cap itself is allowed");
-    }
-
-    #[test]
-    fn entries_for_an_unknown_file_is_empty() {
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(entries_in(tmp.path(), Path::new("/nope.rs")).is_empty());
-    }
-
-    /// Auto save fires every second, so without a merge window the 50-snap cap
-    /// becomes a keystroke log and real history evaporates in minutes. VS Code
-    /// replaces the newest entry inside a 10s window instead of appending.
-    #[test]
-    fn saves_within_the_merge_window_replace_the_newest_snapshot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
-        record_in(root, f, b"v1", 1_000).unwrap();
-        record_in(root, f, b"v2", 60_000).unwrap();
-        // 5s after v2: inside the window, so v3 replaces v2 rather than piling on.
-        record_in(root, f, b"v3", 65_000).unwrap();
-        let e = entries_in(root, f);
-        assert_eq!(e.len(), 2, "the within-window save must merge, not append");
-        assert_eq!(e[0].millis, 65_000);
-        assert_eq!(std::fs::read(&e[0].file).unwrap(), b"v3");
-        assert_eq!(
-            std::fs::read(&e[1].file).unwrap(),
-            b"v1",
-            "history older than the window survives the churn"
-        );
-    }
-
-    /// The store must hold raw bytes: a UTF-16 file is first-class in the
-    /// editor, so its history must round-trip byte-exactly too.
-    #[test]
-    fn snapshots_hold_raw_bytes_so_non_utf8_files_have_history_too() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/u16.txt");
-        let utf16 = b"\xff\xfeh\x00i\x00";
-        record_in(root, f, utf16, 1_000).unwrap();
-        let e = entries_in(root, f);
-        assert_eq!(std::fs::read(&e[0].file).unwrap(), utf16);
-    }
-
-    /// The directory key is pinned to FNV-1a 64: `DefaultHasher`'s algorithm is
-    /// unspecified across Rust releases, so keying on it orphans every stored
-    /// snapshot at a toolchain bump.
-    #[test]
-    fn the_store_key_is_a_stable_hash_not_default_hasher() {
-        assert_eq!(key_for(Path::new("/work/a.rs")), "04a67ef4ed166070");
-    }
-
-    /// A store written by a pre-FNV build (keyed by `DefaultHasher`) is
-    /// migrated by renaming its directory the first time the file is touched.
-    #[test]
-    fn a_default_hasher_keyed_store_is_migrated_to_the_stable_key() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = Path::new("/work/a.rs");
         let old_dir = root.join(legacy_key_for(f));
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("1000.snap"), b"old").unwrap();
@@ -962,15 +888,18 @@ mod tests {
         );
     }
 
+    /// Timeline helpers tag local snapshots with `local:<millis>`, compute ages, parse
+    /// snapshot timestamps, and interleave commits and snapshots newest-first.
     #[test]
-    fn to_timeline_entries_tags_local_rows_and_dates_them() {
-        let snaps = vec![
+    fn timeline_entries_tag_snapshots_and_interleave_with_commits() {
+        use crate::git::FileHistoryEntry;
+        let snaps = [
             Snapshot {
-                millis: 9000,
+                millis: 9_000,
                 file: PathBuf::from("/x/9000.snap"),
             },
             Snapshot {
-                millis: 3000,
+                millis: 3_000,
                 file: PathBuf::from("/x/3000.snap"),
             },
         ];
@@ -980,17 +909,13 @@ mod tests {
         assert_eq!(rows[0].summary, "Local snapshot");
         assert_eq!(rows[0].age_secs, 1, "(10000-9000)/1000 = 1s");
         assert_eq!(rows[1].age_secs, 7);
-        assert_eq!(snapshot_millis("local:9000"), Some(9000));
+        assert_eq!(snapshot_millis("local:9000"), Some(9_000));
         assert_eq!(
             snapshot_millis("abc123"),
             None,
             "a git hash is not a snapshot"
         );
-    }
 
-    #[test]
-    fn merged_timeline_interleaves_commits_and_snapshots_newest_first() {
-        use crate::git::FileHistoryEntry;
         let commits = vec![
             FileHistoryEntry {
                 short_hash: "c1".into(),
@@ -1005,133 +930,109 @@ mod tests {
                 age_secs: 100,
             },
         ];
-        // A snapshot 5s old should sort between the two commits.
-        let snaps = vec![Snapshot {
-            millis: 5000,
+        let mid_snap = [Snapshot {
+            millis: 5_000,
             file: PathBuf::from("/x/5000.snap"),
         }];
-        let merged = merged_timeline(commits, &snaps, 10_000);
+        let merged = merged_timeline(commits, &mid_snap, 10_000);
         let hashes: Vec<&str> = merged.iter().map(|e| e.short_hash.as_str()).collect();
-        assert_eq!(hashes, vec!["c1", "local:5000", "c2"], "sorted by age");
+        assert_eq!(hashes, ["c1", "local:5000", "c2"], "sorted by age");
     }
 
-    /// Who typed each line is recorded beside the snapshot it describes and
-    /// read back by the snapshot's timestamp (#349); a snapshot with no
-    /// record reads as nothing, never as a guess.
+    /// Seat provenance sidecars round-trip beside snapshots, attach to the existing
+    /// holder on unchanged saves, stay absent for unattributed maps, and are deleted
+    /// when a snapshot is superseded or pruned (#349).
     #[test]
-    fn seats_are_recorded_beside_their_snapshot_and_read_back() {
+    fn seats_sidecars_round_trip_attach_and_clean_up_on_merge_or_prune() {
         use crate::provenance::{Provenance, Seat};
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let f = tmp.path().join("a.txt");
-        record_in(root, &f, b"one\ntwo\n", 1_000).unwrap();
+
+        // Round-trip & merge-window supersede cleanup.
+        let a = tmp.path().join("a.txt");
+        record_in(root, &a, b"one\ntwo\n", 1_000).unwrap();
         let mut seats = Provenance::new();
         seats.record(0..1, Seat::Navigator);
         seats.record(1..2, Seat::Peer(String::from("ada")));
-        record_seats_in(root, &f, 1_000, &seats).unwrap();
-        let back = seats_for(root, &f, 1_000).expect("the record is read back");
+        record_seats_in(root, &a, 1_000, &seats).unwrap();
+        let back = seats_for(root, &a, 1_000).expect("the record is read back");
         assert_eq!(back.seat(0), Some(&Seat::Navigator));
         assert_eq!(back.seat(1), Some(&Seat::Peer(String::from("ada"))));
         assert_eq!(back.seat(2), None);
-        assert!(
-            seats_for(root, &f, 2_000).is_none(),
-            "a timestamp with no record reads as nothing"
-        );
-    }
+        assert!(seats_for(root, &a, 2_000).is_none());
 
-    /// A snapshot superseded inside the merge window takes its sidecar with
-    /// it (#349): the seats described bytes that no longer have a snapshot.
-    #[test]
-    fn a_superseded_snapshot_takes_its_seats_with_it() {
-        use crate::provenance::{Provenance, Seat};
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = tmp.path().join("a.txt");
-        let mut seats = Provenance::new();
-        seats.record(0..1, Seat::Navigator);
-        record_in(root, &f, b"v1\n", 1_000).unwrap();
-        record_seats_in(root, &f, 1_000, &seats).unwrap();
+        record_in(root, &a, b"v2\n", 5_000).unwrap();
         assert!(
-            seats_for(root, &f, 1_000).is_some(),
-            "control: the sidecar was written"
-        );
-        record_in(root, &f, b"v2\n", 5_000).unwrap();
-        assert!(
-            seats_for(root, &f, 1_000).is_none(),
+            seats_for(root, &a, 1_000).is_none(),
             "the superseded snapshot's seats are gone"
         );
-    }
 
-    /// Pruning past the cap removes the evicted snapshot's sidecar and keeps
-    /// a survivor's (#349).
-    #[test]
-    fn a_pruned_snapshot_takes_its_seats_with_it() {
-        use crate::provenance::{Provenance, Seat};
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = tmp.path().join("a.txt");
-        let mut seats = Provenance::new();
-        seats.record(0..1, Seat::Me);
-        // A minute apart, so none merge; each with a sidecar.
-        for n in 0..=MAX_SNAPSHOTS_PER_FILE as u64 {
-            let millis = 60_000 * (n + 1);
-            record_in(root, &f, format!("v{n}\n").as_bytes(), millis).unwrap();
-            record_seats_in(root, &f, millis, &seats).unwrap();
-        }
+        // Identical save attaches seats to existing holder; empty provenance writes no sidecar.
+        let attach = tmp.path().join("attach.txt");
+        record_in(root, &attach, b"v1\n", 1_000).unwrap();
+        let mut gen_seats = Provenance::new();
+        gen_seats.record(0..1, Seat::Generated);
+        record_with_seats_in(root, &attach, b"v1\n", 60_000, &gen_seats).unwrap();
         assert!(
-            seats_for(root, &f, 60_000).is_none(),
-            "the evicted first snapshot's seats are gone"
-        );
-        let newest = 60_000 * (MAX_SNAPSHOTS_PER_FILE as u64 + 1);
-        assert!(
-            seats_for(root, &f, newest).is_some(),
-            "the newest keeps its seats"
-        );
-    }
-
-    /// A save that changes nothing still attaches its seats to the snapshot
-    /// that holds those bytes, and an unattributed map writes no sidecar.
-    #[test]
-    fn seats_attach_to_the_snapshot_holding_the_bytes_and_an_empty_map_writes_nothing() {
-        use crate::provenance::{Provenance, Seat};
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let f = tmp.path().join("a.txt");
-        record_in(root, &f, b"v1\n", 1_000).unwrap();
-        let mut seats = Provenance::new();
-        seats.record(0..1, Seat::Generated);
-        // Identical content much later: `record_in` skips, the seats attach
-        // to the existing holder, and no snapshot appears at the new time.
-        record_with_seats_in(root, &f, b"v1\n", 60_000, &seats).unwrap();
-        assert!(
-            seats_for(root, &f, 1_000).is_some(),
+            seats_for(root, &attach, 1_000).is_some(),
             "attached to the holder"
         );
         assert!(
-            seats_for(root, &f, 60_000).is_none(),
+            seats_for(root, &attach, 60_000).is_none(),
             "nothing at the skipped time"
         );
-        let g = tmp.path().join("b.txt");
-        record_with_seats_in(root, &g, b"plain\n", 1_000, &Provenance::new()).unwrap();
-        let dir = dir_for(root, &g);
-        let sidecars = std::fs::read_dir(&dir)
+
+        let plain = tmp.path().join("plain.txt");
+        record_with_seats_in(root, &plain, b"plain\n", 1_000, &Provenance::new()).unwrap();
+        let sidecars = std::fs::read_dir(dir_for(root, &plain))
             .unwrap()
             .flatten()
             .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some(SEATS_EXT))
             .count();
         assert_eq!(sidecars, 0, "an unattributed map writes no sidecar");
+
+        // Pruning beyond the cap removes the evicted snapshot's sidecar and keeps the newest.
+        let pruned = tmp.path().join("pruned.txt");
+        let mut me = Provenance::new();
+        me.record(0..1, Seat::Me);
+        for n in 0..=MAX_SNAPSHOTS_PER_FILE as u64 {
+            let millis = 60_000 * (n + 1);
+            record_in(root, &pruned, format!("v{n}\n").as_bytes(), millis).unwrap();
+            record_seats_in(root, &pruned, millis, &me).unwrap();
+        }
+        assert!(
+            seats_for(root, &pruned, 60_000).is_none(),
+            "the evicted first snapshot's seats are gone"
+        );
+        let newest = 60_000 * (MAX_SNAPSHOTS_PER_FILE as u64 + 1);
+        assert!(
+            seats_for(root, &pruned, newest).is_some(),
+            "the newest keeps its seats"
+        );
     }
 
     fn snap_millis(root: &Path, f: &Path) -> Vec<u64> {
         entries_in(root, f).iter().map(|s| s.millis).collect()
     }
 
-    /// A renamed file's snapshots follow it to the new name, and the old
-    /// name has none left (#1246).
+    /// `move_path` carries a renamed file's snapshots and sidecars, moves whole folders
+    /// recursively, merges conflicting target history with target precedence, and leaves
+    /// unrelated files untouched (#1246).
     #[test]
-    fn move_path_carries_a_files_snapshots_to_its_new_name() {
+    fn move_path_transfers_files_folders_merges_conflicts_and_isolates_siblings() {
         let hist = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
+
+        // Untouched sibling and no-op move of a path with no history.
+        let other = work.path().join("c.txt");
+        record_in(hist.path(), &other, b"c", 1_000).unwrap();
+        let (ghost_old, ghost_new) = (work.path().join("ghost1"), work.path().join("ghost2"));
+        std::fs::write(&ghost_new, b"x").unwrap();
+        move_path(hist.path(), &ghost_old, &ghost_new);
+        assert_eq!(snap_millis(hist.path(), &other), [1_000]);
+        assert!(entries_in(hist.path(), &ghost_new).is_empty());
+
+        // File rename carries snapshots and `.keep` sidecar.
         let (old, new) = (
             work.path().join("notes.txt"),
             work.path().join("journal.txt"),
@@ -1140,67 +1041,49 @@ mod tests {
         record_in(hist.path(), &old, b"v1", 1_000).unwrap();
         record_kept_in(hist.path(), &old, b"v2", 60_000).unwrap();
         move_path(hist.path(), &old, &new);
-        assert_eq!(snap_millis(hist.path(), &new), vec![60_000, 1_000]);
+        assert_eq!(snap_millis(hist.path(), &new), [60_000, 1_000]);
         assert!(
             is_kept(&dir_for(hist.path(), &new), 60_000),
             "sidecars travel too"
         );
         assert!(entries_in(hist.path(), &old).is_empty());
-    }
 
-    /// A moved folder carries the history of every file under it.
-    #[test]
-    fn move_path_carries_every_file_under_a_moved_folder() {
-        let hist = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir().unwrap();
-        let (old, new) = (work.path().join("docs"), work.path().join("notes"));
-        std::fs::create_dir_all(new.join("deep")).unwrap();
-        std::fs::write(new.join("a.md"), b"a").unwrap();
-        std::fs::write(new.join("deep").join("b.md"), b"b").unwrap();
-        record_in(hist.path(), &old.join("a.md"), b"a0", 1_000).unwrap();
-        record_in(hist.path(), &old.join("deep").join("b.md"), b"b0", 2_000).unwrap();
-        move_path(hist.path(), &old, &new);
-        assert_eq!(snap_millis(hist.path(), &new.join("a.md")), vec![1_000]);
+        // Folder move carries every nested file.
+        let (old_dir, new_dir) = (work.path().join("docs"), work.path().join("notes"));
+        std::fs::create_dir_all(new_dir.join("deep")).unwrap();
+        std::fs::write(new_dir.join("a.md"), b"a").unwrap();
+        std::fs::write(new_dir.join("deep").join("b.md"), b"b").unwrap();
+        record_in(hist.path(), &old_dir.join("a.md"), b"a0", 1_000).unwrap();
+        record_in(
+            hist.path(),
+            &old_dir.join("deep").join("b.md"),
+            b"b0",
+            2_000,
+        )
+        .unwrap();
+        move_path(hist.path(), &old_dir, &new_dir);
+        assert_eq!(snap_millis(hist.path(), &new_dir.join("a.md")), [1_000]);
         assert_eq!(
-            snap_millis(hist.path(), &new.join("deep").join("b.md")),
-            vec![2_000]
+            snap_millis(hist.path(), &new_dir.join("deep").join("b.md")),
+            [2_000]
         );
-        assert!(entries_in(hist.path(), &old.join("a.md")).is_empty());
-    }
+        assert!(entries_in(hist.path(), &old_dir.join("a.md")).is_empty());
 
-    /// Moving onto a path that already has history merges the two; on a
-    /// clash at the same instant the target's snapshot wins, seats and all.
-    #[test]
-    fn move_path_merges_into_the_targets_existing_history() {
-        let hist = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir().unwrap();
-        let (old, new) = (work.path().join("a.txt"), work.path().join("b.txt"));
-        std::fs::write(&new, b"x").unwrap();
-        record_in(hist.path(), &old, b"old-1", 1_000).unwrap();
-        record_kept_in(hist.path(), &old, b"old-clash", 50_000).unwrap();
-        record_in(hist.path(), &new, b"new-clash", 50_000).unwrap();
-        move_path(hist.path(), &old, &new);
-        assert_eq!(snap_millis(hist.path(), &new), vec![50_000, 1_000]);
-        let clash = snapshot_file_in(hist.path(), &new, 50_000).unwrap();
+        // Merge into existing target history: on same-ms clash the target wins, sidecars and all.
+        let (src, dst) = (work.path().join("a.txt"), work.path().join("b.txt"));
+        std::fs::write(&dst, b"x").unwrap();
+        record_in(hist.path(), &src, b"old-1", 1_000).unwrap();
+        record_kept_in(hist.path(), &src, b"old-clash", 50_000).unwrap();
+        record_in(hist.path(), &dst, b"new-clash", 50_000).unwrap();
+        move_path(hist.path(), &src, &dst);
+        assert_eq!(snap_millis(hist.path(), &dst), [50_000, 1_000]);
+        let clash = snapshot_file_in(hist.path(), &dst, 50_000).unwrap();
         assert_eq!(std::fs::read(clash).unwrap(), b"new-clash");
         assert!(
-            !is_kept(&dir_for(hist.path(), &new), 50_000),
+            !is_kept(&dir_for(hist.path(), &dst), 50_000),
             "the losing snapshot's sidecar does not attach to the winner"
         );
-        assert!(entries_in(hist.path(), &old).is_empty());
-    }
-
-    /// Only the moved path's history moves.
-    #[test]
-    fn move_path_leaves_other_files_history_alone() {
-        let hist = tempfile::tempdir().unwrap();
-        let work = tempfile::tempdir().unwrap();
-        let (old, new) = (work.path().join("a.txt"), work.path().join("b.txt"));
-        let other = work.path().join("c.txt");
-        std::fs::write(&new, b"x").unwrap();
-        record_in(hist.path(), &other, b"c", 1_000).unwrap();
-        move_path(hist.path(), &old, &new);
-        assert_eq!(snap_millis(hist.path(), &other), vec![1_000]);
-        assert!(entries_in(hist.path(), &new).is_empty());
+        assert!(entries_in(hist.path(), &src).is_empty());
+        assert_eq!(snap_millis(hist.path(), &other), [1_000]);
     }
 }
