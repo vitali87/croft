@@ -12,6 +12,7 @@ impl App {
     /// file; if a slow LSP reply ever needs to land into an open picker, feed
     /// it live from `drain_lsp_document_symbols`.
     pub(in crate::app) fn open_go_to_symbol(&mut self) {
+        self.dismiss_context_menu();
         if self.go_to_symbol.is_some() {
             return;
         }

@@ -121,6 +121,12 @@ impl Node {
 pub struct FileTree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
+    /// Lazily populated cache of canonicalized paths for workspace roots
+    /// (`depth == 0`). Stays empty at startup (zero blocking `canonicalize()`
+    /// before the first frame) and fills on the first `resolve_dir_with` miss
+    /// so subsequent lookups and bulk refreshes bridge `/tmp` vs `/private/tmp`
+    /// without calling `realpath()` per folder node (#1015).
+    canon_roots: std::cell::RefCell<HashMap<PathBuf, PathBuf>>,
     pub selected: usize,
     pub scroll: usize,
     /// Git-ignored paths (absolute; fully-ignored dirs collapsed to one
@@ -217,6 +223,7 @@ impl FileTree {
                 loaded: false,
                 folded: 0,
             }],
+            canon_roots: std::cell::RefCell::new(HashMap::new()),
             selected: 0,
             scroll: 0,
             ignored: Arc::default(),
