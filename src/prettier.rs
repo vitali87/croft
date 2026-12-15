@@ -256,17 +256,27 @@ mod tests {
 
     const BIN: (&str, &str) = ("node_modules/.bin/prettier", "");
 
+    /// `for_file` locates local/monorepo Prettier across config spellings and `package.json`,
+    /// and returns `None` when config, binary, or supported file extension is absent.
     #[test]
-    fn a_prettierrc_and_a_local_prettier_select_it() {
-        let tmp = project(&[(".prettierrc", "{}"), BIN, ("app.ts", "")]);
+    fn for_file_detects_prettier_projects_and_rejects_ineligible_files() {
+        let basic = project(&[(".prettierrc", "{}"), BIN, ("app.ts", "")]);
         assert_eq!(
-            for_file(&tmp.path().join("app.ts")),
-            Some(tmp.path().join("node_modules/.bin/prettier"))
+            for_file(&basic.path().join("app.ts")),
+            Some(basic.path().join("node_modules/.bin/prettier"))
         );
-    }
 
-    #[test]
-    fn every_config_spelling_counts() {
+        let monorepo = project(&[
+            (".prettierrc", "{}"),
+            BIN,
+            ("packages/web/package.json", r#"{"name":"web"}"#),
+            ("packages/web/src/page.css", ""),
+        ]);
+        assert_eq!(
+            for_file(&monorepo.path().join("packages/web/src/page.css")),
+            Some(monorepo.path().join("node_modules/.bin/prettier"))
+        );
+
         for name in [
             ".prettierrc.json",
             ".prettierrc.yaml",
@@ -278,35 +288,16 @@ mod tests {
             let tmp = project(&[(name, ""), BIN, ("a.js", "")]);
             assert!(for_file(&tmp.path().join("a.js")).is_some(), "{name}");
         }
-    }
 
-    #[test]
-    fn a_prettier_key_in_package_json_is_a_config() {
-        let tmp = project(&[
+        let pkg_cfg = project(&[
             ("package.json", r#"{"name":"x","prettier":{"semi":false}}"#),
             BIN,
             ("a.tsx", ""),
         ]);
-        assert!(for_file(&tmp.path().join("a.tsx")).is_some());
-    }
+        assert!(for_file(&pkg_cfg.path().join("a.tsx")).is_some());
 
-    #[test]
-    fn a_monorepo_package_finds_the_root_config_and_prettier() {
-        let tmp = project(&[
-            (".prettierrc", "{}"),
-            BIN,
-            ("packages/web/package.json", r#"{"name":"web"}"#),
-            ("packages/web/src/page.css", ""),
-        ]);
-        assert_eq!(
-            for_file(&tmp.path().join("packages/web/src/page.css")),
-            Some(tmp.path().join("node_modules/.bin/prettier"))
-        );
-    }
-
-    #[test]
-    fn no_config_means_no_prettier() {
-        let tmp = project(&[
+        // Missing config, missing binary, or unsupported extension -> None.
+        let no_cfg = project(&[
             (
                 "package.json",
                 r#"{"name":"x","devDependencies":{"prettier":"3"}}"#,
@@ -314,20 +305,14 @@ mod tests {
             BIN,
             ("a.ts", ""),
         ]);
-        assert_eq!(for_file(&tmp.path().join("a.ts")), None);
-    }
+        assert_eq!(for_file(&no_cfg.path().join("a.ts")), None);
 
-    #[test]
-    fn a_config_without_an_installed_prettier_is_not_used() {
-        let tmp = project(&[(".prettierrc", "{}"), ("a.ts", "")]);
-        assert_eq!(for_file(&tmp.path().join("a.ts")), None);
-    }
+        let no_bin = project(&[(".prettierrc", "{}"), ("a.ts", "")]);
+        assert_eq!(for_file(&no_bin.path().join("a.ts")), None);
 
-    #[test]
-    fn files_prettier_does_not_format_keep_their_server() {
-        let tmp = project(&[(".prettierrc", "{}"), BIN, ("main.rs", ""), ("x.py", "")]);
-        assert_eq!(for_file(&tmp.path().join("main.rs")), None);
-        assert_eq!(for_file(&tmp.path().join("x.py")), None);
+        let unsupported = project(&[(".prettierrc", "{}"), BIN, ("main.rs", ""), ("x.py", "")]);
+        assert_eq!(for_file(&unsupported.path().join("main.rs")), None);
+        assert_eq!(for_file(&unsupported.path().join("x.py")), None);
     }
 
     /// A stand-in Prettier: `script` as an executable shell script.
@@ -339,8 +324,10 @@ mod tests {
         bin
     }
 
+    /// `run` formats inputs larger than a pipe buffer (normalising CRLF), surfaces the first
+    /// stderr error line without `[error] `, and rejects non-UTF-8 output.
     #[test]
-    fn prettier_formats_text_larger_than_a_pipe_from_its_stdin() {
+    fn run_formats_large_crlf_input_and_reports_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = stand_in(tmp.path(), "exec cat");
         let text = "const a = 1;\r\n".repeat(64 * 1024);
@@ -352,10 +339,7 @@ mod tests {
             None,
         );
         assert_eq!(formatted, Ok("const a = 1;\n".repeat(64 * 1024)));
-    }
 
-    #[test]
-    fn prettier_failing_reports_its_first_error_line() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = stand_in(
             tmp.path(),
@@ -369,10 +353,7 @@ mod tests {
             None,
         );
         assert_eq!(failed, Err(String::from("a.ts: SyntaxError: x")));
-    }
 
-    #[test]
-    fn prettier_answering_bytes_that_are_not_text_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let bin = stand_in(tmp.path(), "cat >/dev/null; printf '\\377'");
         let refused = run(
@@ -460,18 +441,17 @@ mod tests {
         l.join("\n")
     }
 
+    /// `edits_for` replaces only the changed middle rows and handles added, removed,
+    /// empty, identical, and unterminated inputs.
     #[test]
-    fn edits_for_rewrites_only_the_changed_rows() {
+    fn edits_for_produces_minimal_line_edits() {
         let old = "a\nb;\nc\n";
         let new = "a\nb\nc\n";
         let e = edits_for(&lines(old), new);
         assert_eq!(e.len(), 1);
         assert_eq!((e[0].start, e[0].end), ((1, 0), (2, 0)));
         assert_eq!(apply(old, new), new);
-    }
 
-    #[test]
-    fn edits_for_handles_added_removed_and_unterminated_text() {
         for (old, new) in [
             ("a\nb\n", "a\nx\ny\nb\n"),
             ("a\nx\ny\nb\n", "a\nb\n"),

@@ -588,174 +588,9 @@ fn run_killable(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn local_targets_are_localhost_and_docker_containers() {
-        assert!(is_local_target("localhost"));
-        assert!(is_local_target("docker:web"));
-        assert!(!is_local_target("docker:"), "a container needs a name");
-        assert!(!is_local_target("db-1"));
-        assert!(!is_local_target("localhost.example.com"));
-    }
-
-    #[test]
-    fn each_target_kind_gets_its_own_runner() {
-        let (p, a) = target_command("localhost", "uname -r");
-        assert_eq!(
-            (p.as_str(), a),
-            ("sh", vec!["-c".to_string(), "uname -r".to_string()])
-        );
-        let (p, a) = target_command("docker:web", "uname -r");
-        assert_eq!(
-            (p.as_str(), a),
-            (
-                "docker",
-                vec!["exec", "web", "sh", "-c", "uname -r"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            )
-        );
-        let (p, a) = target_command("db-1", "uname -r");
-        assert_eq!((p.as_str(), a), ("ssh", fleet_ssh_args("db-1", "uname -r")));
-    }
-
-    #[test]
-    fn local_targets_are_what_the_request_or_a_group_names() {
-        let mut groups = std::collections::BTreeMap::new();
-        groups.insert(
-            String::from("web"),
-            vec![String::from("docker:front"), String::from("db-1")],
-        );
-        assert_eq!(
-            local_targets_in("docker:api, localhost: uptime", &groups),
-            vec!["localhost", "docker:api", "docker:front"]
-        );
-        assert_eq!(
-            local_targets_in("db-1: uptime", &std::collections::BTreeMap::new()),
-            vec!["localhost"]
-        );
-        assert_eq!(
-            local_targets_in("docker:: uptime", &std::collections::BTreeMap::new()),
-            vec!["localhost"],
-            "an empty container name is not a target"
-        );
-    }
-
-    #[test]
-    fn star_means_every_ssh_host_not_local_targets() {
-        let known: Vec<String> = ["db-1", "localhost", "docker:web", "db-2"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let (hosts, _) =
-            parse_request_with_groups("*: uptime", &known, &std::collections::BTreeMap::new())
-                .unwrap();
-        let names: Vec<&str> = hosts.iter().map(|h| h.as_str()).collect();
-        assert_eq!(names, vec!["db-1", "db-2"]);
-        // Named explicitly, a local target is fine.
-        let (hosts, _) = parse_request_with_groups(
-            "localhost,docker:web: uptime",
-            &known,
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap();
-        assert_eq!(hosts.len(), 2);
-    }
-
-    #[test]
-    fn the_separator_skips_a_docker_prefix() {
-        assert_eq!(split_request("db-1: uptime"), Some(("db-1", " uptime")));
-        assert_eq!(
-            split_request("docker:web: uname -r"),
-            Some(("docker:web", " uname -r"))
-        );
-        assert_eq!(
-            split_request("db-1, docker:web ,localhost: a:b"),
-            Some(("db-1, docker:web ,localhost", " a:b")),
-            "a colon inside the command is the command's"
-        );
-        assert_eq!(split_request("docker:web"), None, "no command");
-    }
-
-    #[test]
-    fn differing_lines_show_both_what_is_extra_and_what_is_missing() {
-        let reference = "Linux\n6.8.0-45\nx86_64\n";
-        assert!(differing_lines(reference, reference).is_empty());
-        assert_eq!(
-            differing_lines(reference, "Linux\n6.8.0-31\nx86_64\n"),
-            vec!["- 6.8.0-45", "+ 6.8.0-31"]
-        );
-        assert_eq!(
-            differing_lines(reference, "Linux\n6.8.0-45\nx86_64\nextra\n"),
-            vec!["+ extra"]
-        );
-        // A host missing a line says which.
-        assert_eq!(differing_lines("a\nb\nc\n", "a\nc\n"), vec!["- b"]);
-    }
-
-    #[test]
-    fn localhost_runs_locally_and_is_timed() {
-        let r = run_on_hosts(
-            &["localhost".to_string()],
-            "printf hi",
-            Duration::from_secs(10),
-        );
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].output, "hi");
-        assert_eq!(r[0].exit, Some(0));
-        assert!(
-            r[0].elapsed > Duration::ZERO,
-            "the tile shows how long it took"
-        );
-    }
-
     use super::*;
 
-    #[test]
-    fn output_is_kept_when_a_background_child_holds_the_pipe() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "echo started; sleep 30 &"]);
-        let r = run_killable(cmd, "sh", "h", Duration::from_secs(20));
-        assert_eq!(r.exit, Some(0));
-        assert_eq!(r.output, "started");
-    }
-
-    #[test]
-    fn a_command_that_outlives_its_deadline_is_timed_out() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "echo partial; exec sleep 30"]);
-        let started = std::time::Instant::now();
-        let r = run_killable(cmd, "sh", "h", Duration::from_millis(300));
-        assert_eq!(r.output, "timed out");
-        assert_eq!(r.exit, None);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn a_command_that_cannot_start_says_so() {
-        let cmd = std::process::Command::new("/nonexistent/croft-fleet-stand-in");
-        let r = run_killable(cmd, "ssh", "h", Duration::from_secs(5));
-        assert!(r.output.starts_with("could not run ssh: "), "{}", r.output);
-        assert_eq!(r.exit, None);
-    }
-
-    #[test]
-    fn a_command_printing_more_than_a_pipe_buffer_completes() {
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x; echo oops >&2"]);
-        let r = run_killable(cmd, "sh", "h", Duration::from_secs(20));
-        assert_eq!(
-            r.exit,
-            Some(0),
-            "{}",
-            &r.output[r.output.len().saturating_sub(80)..]
-        );
-        assert!(r.output.starts_with("xxxx"));
-        assert!(r.output.ends_with("\noops"));
-        assert_eq!(r.output.len(), 300_000 + "\noops".len());
-    }
-
-    fn groups(pairs: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, Vec<String>> {
+    fn groups(pairs: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
         pairs
             .iter()
             .map(|(g, m)| {
@@ -767,178 +602,10 @@ mod tests {
             .collect()
     }
 
-    /// A saved group expands to its hosts (#363).
-    ///
-    /// The fixture gives the group TWO members out of three known hosts, so
-    /// a bug that expanded to everything - or to nothing and fell back to
-    /// the whole fleet - fails here. Expanding to `known` is the shape `*`
-    /// already has, and is exactly what must not happen by accident.
-    #[test]
-    fn a_saved_group_expands_to_its_hosts_and_only_those() {
-        let known: Vec<String> = ["web1", "web2", "db1"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let g = groups(&[("web", &["web1", "web2"])]);
-        let (hosts, cmd) = parse_request_with_groups("web: uname -r", &known, &g).expect("parsed");
-        assert_eq!(
-            hosts.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
-            vec!["web1", "web2"],
-            "the group's members, not the whole fleet"
-        );
-        assert_eq!(cmd, "uname -r");
-    }
-
-    /// The known-host check survives group expansion, which is the safety
-    /// property: a group must be shorthand for hosts croft already knows,
-    /// never a way to name a machine that is not in `~/.ssh/config`.
-    #[test]
-    fn a_group_cannot_smuggle_an_unknown_host_past_the_check() {
-        let known: Vec<String> = ["web1"].iter().map(|s| s.to_string()).collect();
-        let g = groups(&[("web", &["web1", "not-configured"])]);
-        assert!(
-            parse_request_with_groups("web: uname -r", &known, &g).is_err(),
-            "an unknown member refuses the whole request rather than running on the rest"
-        );
-        // Paired presence: the same group without the stray member parses,
-        // so the refusal above is the check and not a broken fixture.
-        let ok = groups(&[("web", &["web1"])]);
-        assert!(parse_request_with_groups("web: uname -r", &known, &ok).is_ok());
-    }
-
-    /// A group that resolves to nothing refuses rather than narrowing the
-    /// fleet silently.
-    ///
-    /// The mixed case is the dangerous one: with an empty `web`, the spec
-    /// `web,db1` would otherwise run on db1 alone and report success, so the
-    /// user believes they addressed a fleet and addressed one box.
-    #[test]
-    fn an_empty_group_refuses_rather_than_narrowing_the_fleet() {
-        let known: Vec<String> = ["web1", "db1"].iter().map(|s| s.to_string()).collect();
-        let empty = groups(&[("web", &[])]);
-        assert!(
-            parse_request_with_groups("web: uptime", &known, &empty).is_err(),
-            "an empty group alone refuses"
-        );
-        assert!(
-            parse_request_with_groups("web,db1: uptime", &known, &empty).is_err(),
-            "and mixed with a real host it refuses too, rather than running on db1"
-        );
-        // Paired presence: the same spec with a populated group parses, so
-        // the refusals above are the emptiness and not a broken fixture.
-        let ok = groups(&[("web", &["web1"])]);
-        let (hosts, _) = parse_request_with_groups("web,db1: uptime", &known, &ok).expect("parsed");
-        assert_eq!(hosts.len(), 2);
-    }
-
-    /// Expansion is one level, so a self-referential group terminates at the
-    /// known-host check rather than looping. The doc makes this promise; a
-    /// later move to recursive expansion would break it silently.
-    #[test]
-    fn a_self_referential_group_refuses_instead_of_looping() {
-        let known: Vec<String> = ["web1"].iter().map(|s| s.to_string()).collect();
-        let looped = groups(&[("web", &["web"])]);
-        assert!(
-            parse_request_with_groups("web: uptime", &known, &looped).is_err(),
-            "'web' expands once to 'web', which is not a known host"
-        );
-        let mutual = groups(&[("a", &["b"]), ("b", &["a"])]);
-        assert!(
-            parse_request_with_groups("a: uptime", &known, &mutual).is_err(),
-            "mutual references terminate the same way"
-        );
-    }
-
     fn refusal(input: &str, known: &[&str], g: &[(&str, &[&str])]) -> String {
-        let known: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+        let known: Vec<String> = known.iter().map(|s| (*s).to_string()).collect();
         let err = parse_request_with_groups(input, &known, &groups(g)).expect_err("refused");
         err.message(&known)
-    }
-
-    /// A typo in one name is refused by naming it, not by blaming the
-    /// syntax the request already has (#1301).
-    #[test]
-    fn an_unknown_host_is_named_with_the_closest_known_one() {
-        let known: Vec<String> = ["box", "localhost"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(
-            parse_request_with_groups("box, localhost, lcoalhost: uptime", &known, &groups(&[])),
-            Err(RequestError::UnknownHost {
-                name: String::from("lcoalhost"),
-                group: None
-            })
-        );
-        assert_eq!(
-            refusal(
-                "box, localhost, lcoalhost: uptime",
-                &["box", "localhost"],
-                &[]
-            ),
-            "Fleet run: \"lcoalhost\" is not in ~/.ssh/config (or localhost / docker:<name>) — did you mean \"localhost\"?"
-        );
-        // Nothing close: no guess.
-        assert_eq!(
-            refusal("box, zebra: uptime", &["box", "localhost"], &[]),
-            "Fleet run: \"zebra\" is not in ~/.ssh/config (or localhost / docker:<name>)"
-        );
-    }
-
-    #[test]
-    fn an_unknown_group_member_and_an_empty_group_are_named() {
-        assert_eq!(
-            refusal(
-                "web: uptime",
-                &["web1", "localhost"],
-                &[("web", &["web1", "wbe2"])]
-            ),
-            "Fleet run: \"wbe2\" in group \"web\" is not in ~/.ssh/config (or localhost / docker:<name>)"
-        );
-        assert_eq!(
-            refusal("web, db1: uptime", &["db1", "localhost"], &[("web", &[])]),
-            "Fleet run: group \"web\" has no hosts"
-        );
-    }
-
-    /// Negative: a request without the `hosts: command` shape keeps the
-    /// syntax hint, and its count is what `*` would run on: the ssh hosts,
-    /// not `localhost` or a container.
-    #[test]
-    fn the_syntax_hint_stays_for_a_malformed_request_and_counts_ssh_hosts() {
-        let known = ["box", "localhost", "docker:web"];
-        for bad in ["uptime", "box:", ": uptime", " , : uptime"] {
-            assert_eq!(
-                refusal(bad, &known, &[]),
-                "Fleet run needs 'hosts: command' — e.g. 'box: uptime', or '*: uptime' for all 1",
-                "{bad:?}"
-            );
-        }
-        // With no ssh host, the hint offers what is there and no `*`.
-        assert_eq!(
-            refusal("uptime", &["localhost"], &[]),
-            "Fleet run needs 'hosts: command' — e.g. 'localhost: uptime'"
-        );
-    }
-
-    /// A bare host name still works when groups exist, and a group named
-    /// after a host wins - naming one that way is the user's own doing, and
-    /// silent shadowing in either direction is worse than a documented rule.
-    #[test]
-    fn a_group_name_takes_precedence_over_a_host_of_the_same_name() {
-        let known: Vec<String> = ["web1", "web2"].iter().map(|s| s.to_string()).collect();
-        let g = groups(&[("web1", &["web1", "web2"])]);
-        let (hosts, _) = parse_request_with_groups("web1: uptime", &known, &g).expect("parsed");
-        assert_eq!(
-            hosts.len(),
-            2,
-            "the GROUP named web1 expanded, not the host"
-        );
-
-        // With no group of that name, the same spec is the single host.
-        let (one, _) =
-            parse_request_with_groups("web1: uptime", &known, &groups(&[])).expect("parsed");
-        assert_eq!(
-            one.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
-            vec!["web1"]
-        );
     }
 
     fn r(host: &str, out: &str, exit: Option<i32>) -> HostResult {
@@ -950,212 +617,62 @@ mod tests {
         }
     }
 
-    /// The reference is the majority output, not the first host's.
-    ///
-    /// Asserted with the odd one out FIRST in the list, because "the first
-    /// host" and "the majority" agree in most orderings — a fixture where
-    /// they coincide cannot tell which rule is implemented.
+    /// Local target classification, request splitting, target discovery, and per-target runners (#363).
     #[test]
-    fn the_reference_is_the_majority_not_the_first_host() {
-        let results = vec![
-            r("odd", "6.1.0", Some(0)),
-            r("a", "5.15.0", Some(0)),
-            r("b", "5.15.0", Some(0)),
-            r("c", "5.15.0", Some(0)),
-        ];
-        assert_eq!(
-            reference_output(&results),
-            Some("5.15.0"),
-            "the fleet's normal, not whichever host was listed first"
-        );
-
-        let s = summarise(&results, reference_output(&results));
-        assert_eq!(
-            (s.identical, s.differ, s.failed),
-            (3, 1, 0),
-            "the odd host is the one that differs"
-        );
-        assert_eq!(s.line(), "3 identical \u{b7} 1 differ");
-    }
-
-    /// A failing host does not get a vote, and is never the reference.
-    ///
-    /// Its output is usually an error message, and letting three identical
-    /// `Permission denied` results become the normal would paint every
-    /// working host as the deviant one — the exact inversion of what the
-    /// summary is for.
-    #[test]
-    fn a_failing_host_does_not_define_the_normal() {
-        let results = vec![
-            r("bad1", "Permission denied", Some(255)),
-            r("bad2", "Permission denied", Some(255)),
-            r("bad3", "Permission denied", None),
-            r("good", "5.15.0", Some(0)),
-        ];
-        assert_eq!(
-            reference_output(&results),
-            Some("5.15.0"),
-            "only successful hosts vote"
-        );
-        let s = summarise(&results, reference_output(&results));
-        assert_eq!((s.identical, s.differ, s.failed), (1, 0, 3));
-        assert_eq!(s.line(), "1 identical \u{b7} 3 failed");
-    }
-
-    /// An even split has no normal, and says so rather than picking one.
-    ///
-    /// Choosing arbitrarily would paint half the fleet as deviant on the
-    /// strength of nothing — and would do it DETERMINISTICALLY, which is
-    /// worse, because a stable wrong answer reads as a considered one.
-    #[test]
-    fn an_even_split_has_no_reference() {
-        let results = vec![
-            r("a", "x", Some(0)),
-            r("b", "x", Some(0)),
-            r("c", "y", Some(0)),
-            r("d", "y", Some(0)),
-        ];
-        assert_eq!(reference_output(&results), None, "2-and-2 has no majority");
-
-        // With no reference every successful host counts as differing:
-        // nothing has been declared normal, so nothing matches it.
-        let s = summarise(&results, None);
-        assert_eq!((s.identical, s.differ, s.failed), (0, 4, 0));
-        assert_eq!(s.line(), "4 differ");
-    }
-
-    /// Nothing to run, and everything failing, both read honestly.
-    #[test]
-    fn an_empty_or_wholly_failed_run_says_so() {
-        assert_eq!(reference_output(&[]), None);
-        let empty = summarise(&[], None);
-        assert_eq!(empty.line(), "no hosts", "zero hosts is not '0 identical'");
-
-        let all_bad = vec![r("a", "boom", Some(1)), r("b", "boom", None)];
-        assert_eq!(
-            reference_output(&all_bad),
-            None,
-            "no successful host means no normal"
-        );
-        assert_eq!(summarise(&all_bad, None).line(), "2 failed");
-    }
-
-    /// Every host gets a tile, including one that never reports.
-    ///
-    /// The issue's criterion is that a timing-out host shows red WITHOUT
-    /// delaying the others, and the half that is easy to get wrong is the
-    /// tile count: a fleet view that silently drops a host is worse than one
-    /// showing it failed, because the user counts tiles to know the run was
-    /// complete.
-    ///
-    /// Driven with unreachable hosts and a short timeout so it stays fast:
-    /// what is under test is the collection and fill-in, not ssh.
-    #[test]
-    fn a_host_that_never_reports_still_gets_a_tile() {
-        let hosts: Vec<String> = ["no-such-host-a.invalid", "no-such-host-b.invalid"]
-            .iter()
-            .map(|s| String::from(*s))
-            .collect();
-        let started = std::time::Instant::now();
-        let out = run_on_hosts(&hosts, "true", Duration::from_secs(1));
-
-        assert_eq!(out.len(), hosts.len(), "one tile per host, always");
-        // Order follows the HOSTS list, not completion order, so the tiles
-        // do not rearrange themselves between runs.
-        assert_eq!(out[0].host, hosts[0]);
-        assert_eq!(out[1].host, hosts[1]);
-        for r in &out {
-            assert!(!r.ok(), "an unreachable host must not read as success");
-            assert!(!r.output.is_empty(), "a failed tile must say something");
-        }
-        // Parallel: two hosts at a 1s timeout must not take two timeouts.
-        assert!(
-            started.elapsed() < Duration::from_secs(12),
-            "hosts ran serially: {:?}",
-            started.elapsed()
-        );
-
-        // A DUPLICATE host exercises the fill-in directly. Both threads
-        // report under the same key, so the map holds one entry for two
-        // requested hosts — and the result must still be two tiles, in the
-        // requested order. Without the fill-in this returns one tile and a
-        // host silently vanishes from the fleet view.
-        let dup = vec![
-            String::from("no-such-host-a.invalid"),
-            String::from("no-such-host-a.invalid"),
-        ];
-        let out = run_on_hosts(&dup, "true", Duration::from_secs(1));
-        assert_eq!(
-            out.len(),
-            2,
-            "a host requested twice must yield two tiles, not one"
-        );
-        assert!(out.iter().all(|r| r.host == dup[0]));
-        // And BOTH carry a real answer. Keying the collection by host name
-        // made the second reply overwrite the first, so one slot consumed the
-        // single entry and the other was filled in as a timeout — a host that
-        // answered reported red, with the surviving result whichever thread
-        // was slower. Asserting only the count cannot see that.
-        assert!(
-            out.iter().all(|r| r.output != "timed out"),
-            "a duplicate lost its real result: {out:?}"
-        );
-    }
-
-    /// The fleet must be NAMED; there is no default of "everything".
-    ///
-    /// Without this, "Fleet Run" means "run on every host in your
-    /// ~/.ssh/config" — on an ordinary machine every remote ever configured,
-    /// a live production box beside a `github.com` entry that is not a shell
-    /// host at all. And a confirmation saying "run on 5 hosts?" asks the
-    /// user to approve a list they cannot see, which is not consent.
-    #[test]
-    fn a_fleet_must_be_named_rather_than_defaulted() {
-        let known: Vec<String> = ["web-1", "web-2", "db-1"]
-            .iter()
-            .map(|s| String::from(*s))
-            .collect();
-        let p = |input: &str| {
-            parse_request_with_groups(input, &known, &std::collections::BTreeMap::new())
-                .ok()
-                .map(|(h, c)| (h.iter().map(|s| s.as_str()).collect::<Vec<_>>(), c))
-        };
-
-        assert_eq!(
-            p("web-1: uname -r"),
-            Some((vec!["web-1"], String::from("uname -r")))
-        );
-        assert_eq!(
-            p("web-1,db-1: uptime"),
-            Some((vec!["web-1", "db-1"], String::from("uptime")))
-        );
-        // Whitespace and case are the user's, not the parser's business.
-        assert_eq!(
-            p("  WEB-2 , db-1 :  df -h  "),
-            Some((vec!["web-2", "db-1"], String::from("df -h")))
-        );
-        // `*` is how you say "all of them" ON PURPOSE, so the broadcast is
-        // still available to someone who means it.
-        assert_eq!(
-            p("*: uptime").map(|(h, _)| h.len()),
-            Some(3),
-            "a deliberate broadcast is still possible"
-        );
-        // A host repeated is one host: two threads racing on one name would
-        // otherwise collide in the collection.
-        assert_eq!(p("db-1,db-1: uptime").map(|(h, _)| h.len()), Some(1));
-
-        for bad in [
-            "uname -r",             // no fleet named at all
-            ": uname -r",           // an empty fleet is not "everything"
-            "web-1:",               // no command
-            "web-1:   ",            // whitespace is no command
-            "nosuchhost: uptime",   // a typo must not become an ssh attempt
-            "web-1,nosuchhost: up", // one bad name refuses the whole run
-            "",
+    fn targets_split_and_runner_commands() {
+        for (target, local) in [
+            ("localhost", true),
+            ("docker:web", true),
+            ("docker:", false),
+            ("db-1", false),
+            ("localhost.example.com", false),
         ] {
-            assert_eq!(p(bad), None, "must refuse: {bad:?}");
+            assert_eq!(is_local_target(target), local, "target {target:?}");
         }
+
+        for (label, input, expected) in [
+            ("plain host", "db-1: uptime", Some(("db-1", " uptime"))),
+            (
+                "docker prefix",
+                "docker:web: uname -r",
+                Some(("docker:web", " uname -r")),
+            ),
+            (
+                "colon in command",
+                "db-1, docker:web ,localhost: a:b",
+                Some(("db-1, docker:web ,localhost", " a:b")),
+            ),
+            ("no command", "docker:web", None),
+        ] {
+            assert_eq!(split_request(input), expected, "{label}");
+        }
+
+        let g = groups(&[("web", &["docker:front", "db-1"])]);
+        assert_eq!(
+            local_targets_in("docker:api, localhost: uptime", &g),
+            ["localhost", "docker:api", "docker:front"]
+        );
+        assert_eq!(
+            local_targets_in("db-1: uptime", &BTreeMap::new()),
+            ["localhost"]
+        );
+        assert_eq!(
+            local_targets_in("docker:: uptime", &BTreeMap::new()),
+            ["localhost"],
+            "an empty container name is not a target"
+        );
+
+        let (p, a) = target_command("localhost", "uname -r");
+        assert_eq!(p, "sh");
+        assert_eq!(a, ["-c", "uname -r"]);
+
+        let (p, a) = target_command("docker:web", "uname -r");
+        assert_eq!(p, "docker");
+        assert_eq!(a, ["exec", "web", "sh", "-c", "uname -r"]);
+
+        let (p, a) = target_command("db-1", "uname -r");
+        assert_eq!(p, "ssh");
+        assert_eq!(a, fleet_ssh_args("db-1", "uname -r"));
     }
 
     /// The ssh invocation cannot steal the user's keyboard or hang on a
@@ -1190,5 +707,311 @@ mod tests {
         let tail: Vec<&String> = args.iter().skip_while(|a| *a != "--").collect();
         assert_eq!(tail.len(), 2, "exactly one command argument: {args:?}");
         assert_eq!(tail[1], "uname -r");
+    }
+
+    /// The fleet must be explicitly named, `*` targets only ssh hosts, duplicates collapse, and bad requests refuse (#363).
+    #[test]
+    fn parse_request_hosts_wildcards_and_refusals() {
+        let known: Vec<String> = ["web-1", "web-2", "db-1", "localhost", "docker:web"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let empty = BTreeMap::new();
+        let parse = |input: &str| {
+            parse_request_with_groups(input, &known, &empty)
+                .ok()
+                .map(|(h, c)| (h.iter().map(|s| s.as_str()).collect::<Vec<_>>(), c))
+        };
+
+        assert_eq!(
+            parse("web-1: uname -r"),
+            Some((vec!["web-1"], String::from("uname -r")))
+        );
+        assert_eq!(
+            parse("web-1,db-1: uptime"),
+            Some((vec!["web-1", "db-1"], String::from("uptime")))
+        );
+        assert_eq!(
+            parse("  WEB-2 , db-1 :  df -h  "),
+            Some((vec!["web-2", "db-1"], String::from("df -h")))
+        );
+        assert_eq!(
+            parse("db-1,db-1: uptime"),
+            Some((vec!["db-1"], String::from("uptime"))),
+            "a repeated host deduplicates"
+        );
+        // `*` covers every ssh host, excluding local targets; explicit local targets still parse.
+        assert_eq!(
+            parse("*: uptime"),
+            Some((vec!["web-1", "web-2", "db-1"], String::from("uptime")))
+        );
+        assert_eq!(
+            parse("localhost,docker:web: uptime"),
+            Some((vec!["localhost", "docker:web"], String::from("uptime")))
+        );
+
+        for bad in [
+            "uname -r",             // no fleet named at all
+            ": uname -r",           // an empty fleet is not "everything"
+            "web-1:",               // no command
+            "web-1:   ",            // whitespace is no command
+            "nosuchhost: uptime",   // a typo must not become an ssh attempt
+            "web-1,nosuchhost: up", // one bad name refuses the whole run
+            "",
+        ] {
+            assert_eq!(parse(bad), None, "must refuse: {bad:?}");
+        }
+    }
+
+    /// Saved groups expand to their members, take precedence over same-named hosts, and reject unknown, empty, or recursive entries (#363).
+    #[test]
+    fn parse_request_group_expansion_and_safety() {
+        let known: Vec<String> = ["web1", "web2", "db1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // A saved group expands to its members only, not the whole fleet.
+        let g = groups(&[("web", &["web1", "web2"])]);
+        let (hosts, cmd) = parse_request_with_groups("web: uname -r", &known, &g).expect("parsed");
+        let names: Vec<&str> = hosts.iter().map(|h| h.as_str()).collect();
+        assert_eq!(names, ["web1", "web2"]);
+        assert_eq!(cmd, "uname -r");
+
+        // A group named after a host takes precedence; without the group, the bare host works.
+        let shadow = groups(&[("web1", &["web1", "web2"])]);
+        let (hosts, _) =
+            parse_request_with_groups("web1: uptime", &known, &shadow).expect("parsed");
+        assert_eq!(
+            hosts.len(),
+            2,
+            "the group named web1 expanded, not the host"
+        );
+        let (one, _) =
+            parse_request_with_groups("web1: uptime", &known, &BTreeMap::new()).expect("parsed");
+        let one_names: Vec<&str> = one.iter().map(|h| h.as_str()).collect();
+        assert_eq!(one_names, ["web1"]);
+
+        // Known-host check survives group expansion (with paired valid check).
+        let smuggling = groups(&[("web", &["web1", "not-configured"])]);
+        assert!(
+            parse_request_with_groups("web: uname -r", &known, &smuggling).is_err(),
+            "an unknown member refuses the whole request"
+        );
+        let ok_one = groups(&[("web", &["web1"])]);
+        assert!(parse_request_with_groups("web: uname -r", &known, &ok_one).is_ok());
+
+        // An empty group refuses both alone and mixed with a real host (with paired valid check).
+        let empty = groups(&[("web", &[])]);
+        assert!(parse_request_with_groups("web: uptime", &known, &empty).is_err());
+        assert!(parse_request_with_groups("web,db1: uptime", &known, &empty).is_err());
+        let (mixed, _) =
+            parse_request_with_groups("web,db1: uptime", &known, &ok_one).expect("parsed");
+        assert_eq!(mixed.len(), 2);
+
+        // Expansion is one level: self-referential and mutual groups terminate at unknown-host.
+        let looped = groups(&[("web", &["web"])]);
+        assert!(parse_request_with_groups("web: uptime", &known, &looped).is_err());
+        let mutual = groups(&[("a", &["b"]), ("b", &["a"])]);
+        assert!(parse_request_with_groups("a: uptime", &known, &mutual).is_err());
+    }
+
+    /// Refusal messages name unknown hosts with edit-distance suggestions, group errors, and ssh-only syntax hints (#1301).
+    #[test]
+    fn request_refusal_messages_and_suggestions() {
+        let known: Vec<String> = ["box", "localhost"].into_iter().map(String::from).collect();
+        assert_eq!(
+            parse_request_with_groups("box, localhost, lcoalhost: uptime", &known, &groups(&[])),
+            Err(RequestError::UnknownHost {
+                name: String::from("lcoalhost"),
+                group: None,
+            })
+        );
+        assert_eq!(
+            refusal(
+                "box, localhost, lcoalhost: uptime",
+                &["box", "localhost"],
+                &[]
+            ),
+            "Fleet run: \"lcoalhost\" is not in ~/.ssh/config (or localhost / docker:<name>) — did you mean \"localhost\"?"
+        );
+        assert_eq!(
+            refusal("box, zebra: uptime", &["box", "localhost"], &[]),
+            "Fleet run: \"zebra\" is not in ~/.ssh/config (or localhost / docker:<name>)"
+        );
+        assert_eq!(
+            refusal(
+                "web: uptime",
+                &["web1", "localhost"],
+                &[("web", &["web1", "wbe2"])]
+            ),
+            "Fleet run: \"wbe2\" in group \"web\" is not in ~/.ssh/config (or localhost / docker:<name>)"
+        );
+        assert_eq!(
+            refusal("web, db1: uptime", &["db1", "localhost"], &[("web", &[])]),
+            "Fleet run: group \"web\" has no hosts"
+        );
+
+        let mixed = ["box", "localhost", "docker:web"];
+        for bad in ["uptime", "box:", ": uptime", " , : uptime"] {
+            assert_eq!(
+                refusal(bad, &mixed, &[]),
+                "Fleet run needs 'hosts: command' — e.g. 'box: uptime', or '*: uptime' for all 1",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            refusal("uptime", &["localhost"], &[]),
+            "Fleet run needs 'hosts: command' — e.g. 'localhost: uptime'"
+        );
+        assert_eq!(
+            refusal("uptime", &[], &[]),
+            "Fleet run needs 'hosts: command'"
+        );
+    }
+
+    /// Reference selection picks the successful plurality, ignores failing hosts, rejects ties, and formats summaries (#363).
+    #[test]
+    fn reference_output_and_summary_aggregation() {
+        // Majority wins even when the odd host is listed first.
+        let majority = [
+            r("odd", "6.1.0", Some(0)),
+            r("a", "5.15.0", Some(0)),
+            r("b", "5.15.0", Some(0)),
+            r("c", "5.15.0", Some(0)),
+        ];
+        assert_eq!(reference_output(&majority), Some("5.15.0"));
+        let s = summarise(&majority, reference_output(&majority));
+        assert_eq!((s.identical, s.differ, s.failed), (3, 1, 0));
+        assert_eq!(s.line(), "3 identical \u{b7} 1 differ");
+
+        // Failing hosts never vote or define the normal.
+        let failed = [
+            r("bad1", "Permission denied", Some(255)),
+            r("bad2", "Permission denied", Some(255)),
+            r("bad3", "Permission denied", None),
+            r("good", "5.15.0", Some(0)),
+        ];
+        assert_eq!(reference_output(&failed), Some("5.15.0"));
+        let s = summarise(&failed, reference_output(&failed));
+        assert_eq!((s.identical, s.differ, s.failed), (1, 0, 3));
+        assert_eq!(s.line(), "1 identical \u{b7} 3 failed");
+
+        // Even split has no reference; every successful host counts as differing.
+        let split = [
+            r("a", "x", Some(0)),
+            r("b", "x", Some(0)),
+            r("c", "y", Some(0)),
+            r("d", "y", Some(0)),
+        ];
+        assert_eq!(reference_output(&split), None);
+        let s = summarise(&split, None);
+        assert_eq!((s.identical, s.differ, s.failed), (0, 4, 0));
+        assert_eq!(s.line(), "4 differ");
+
+        // Empty and wholly failed runs report honestly.
+        assert_eq!(reference_output(&[]), None);
+        assert_eq!(summarise(&[], None).line(), "no hosts");
+        let all_bad = [r("a", "boom", Some(1)), r("b", "boom", None)];
+        assert_eq!(reference_output(&all_bad), None);
+        assert_eq!(summarise(&all_bad, None).line(), "2 failed");
+    }
+
+    /// Differing lines report replacements, additions, and removals in order.
+    #[test]
+    fn differing_lines_show_both_what_is_extra_and_what_is_missing() {
+        let reference = "Linux\n6.8.0-45\nx86_64\n";
+        assert!(differing_lines(reference, reference).is_empty());
+        assert_eq!(
+            differing_lines(reference, "Linux\n6.8.0-31\nx86_64\n"),
+            ["- 6.8.0-45", "+ 6.8.0-31"]
+        );
+        assert_eq!(
+            differing_lines(reference, "Linux\n6.8.0-45\nx86_64\nextra\n"),
+            ["+ extra"]
+        );
+        assert_eq!(differing_lines("a\nb\nc\n", "a\nc\n"), ["- b"]);
+    }
+
+    /// `run_killable` handles background pipe holders, timeouts, spawn failures, and output exceeding a pipe buffer.
+    #[test]
+    fn run_killable_handles_pipes_timeouts_and_spawn_errors() {
+        let mut bg = std::process::Command::new("sh");
+        bg.args(["-c", "echo started; sleep 30 &"]);
+        let r = run_killable(bg, "sh", "h", Duration::from_secs(20));
+        assert_eq!(r.exit, Some(0));
+        assert_eq!(r.output, "started");
+
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "echo partial; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        let r = run_killable(slow, "sh", "h", Duration::from_millis(300));
+        assert_eq!(r.output, "timed out");
+        assert_eq!(r.exit, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let missing = std::process::Command::new("/nonexistent/croft-fleet-stand-in");
+        let r = run_killable(missing, "ssh", "h", Duration::from_secs(5));
+        assert!(r.output.starts_with("could not run ssh: "), "{}", r.output);
+        assert_eq!(r.exit, None);
+
+        let mut big = std::process::Command::new("sh");
+        big.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x; echo oops >&2"]);
+        let r = run_killable(big, "sh", "h", Duration::from_secs(20));
+        assert_eq!(
+            r.exit,
+            Some(0),
+            "{}",
+            &r.output[r.output.len().saturating_sub(80)..]
+        );
+        assert!(r.output.starts_with("xxxx"));
+        assert!(r.output.ends_with("\noops"));
+        assert_eq!(r.output.len(), 300_000 + "\noops".len());
+    }
+
+    /// `run_on_hosts` times localhost execution, returns ordered failure tiles in parallel for unreachable hosts, and keeps duplicate host slots independent (#363).
+    #[test]
+    fn run_on_hosts_collects_local_unreachable_and_duplicate_tiles() {
+        let local = run_on_hosts(
+            &[String::from("localhost")],
+            "printf hi",
+            Duration::from_secs(10),
+        );
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].output, "hi");
+        assert_eq!(local[0].exit, Some(0));
+        assert!(local[0].elapsed > Duration::ZERO);
+
+        let hosts = [
+            String::from("no-such-host-a.invalid"),
+            String::from("no-such-host-b.invalid"),
+        ];
+        let started = std::time::Instant::now();
+        let out = run_on_hosts(&hosts, "true", Duration::from_secs(1));
+        assert_eq!(out.len(), hosts.len(), "one tile per host, always");
+        assert_eq!(out[0].host, hosts[0]);
+        assert_eq!(out[1].host, hosts[1]);
+        for res in &out {
+            assert!(!res.ok(), "an unreachable host must not read as success");
+            assert!(!res.output.is_empty(), "a failed tile must say something");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "hosts ran serially: {:?}",
+            started.elapsed()
+        );
+
+        // Duplicate host names stay independent by request index, so neither falls back to timeout.
+        let dup = [
+            String::from("no-such-host-a.invalid"),
+            String::from("no-such-host-a.invalid"),
+        ];
+        let out = run_on_hosts(&dup, "true", Duration::from_secs(1));
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|res| res.host == dup[0]));
+        assert!(
+            out.iter().all(|res| res.output != "timed out"),
+            "a duplicate lost its real result: {out:?}"
+        );
     }
 }
