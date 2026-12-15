@@ -235,8 +235,11 @@ impl TestWorker {
                 continue;
             }
             match resp {
-                TestResponse::QuietDiscovery => {
+                TestResponse::QuietDiscovery { has_runner } => {
                     self.discover_queued = false;
+                    if !has_runner && panel.on_no_runner() {
+                        changed = true;
+                    }
                     continue;
                 }
                 TestResponse::Started(activity) => panel.on_busy_started(activity),

@@ -497,86 +497,96 @@ mod tests {
             .collect()
     }
 
+    /// Core properties, on-save flags, comment/blank/unknown handling, and
+    /// empty resolution when no section matches.
     #[test]
-    fn indent_style_and_size_are_read() {
+    fn properties_comments_unknowns_and_empty_resolution() {
         let f = files(&[(
             "/w/.editorconfig",
-            "root = true\n\n[*]\nindent_style = space\nindent_size = 2\n",
+            "# a comment\nroot = true\n\n[*]\n; another\n\
+             max_line_length = 100\nquux = 7\n\
+             indent_style = space\nindent_size = 2  # trailing\n\
+             end_of_line = crlf\ntrim_trailing_whitespace = true\ninsert_final_newline = false\n",
         )]);
         let p = for_file_with(&f, Path::new("/w/src/a.rs"));
         assert_eq!(p.use_spaces, Some(true));
         assert_eq!(p.indent_width, Some(2));
+        assert_eq!(p.eol, Some(Eol::Crlf));
+        assert_eq!(p.trim_trailing_whitespace, Some(true));
+        assert_eq!(p.insert_final_newline, Some(false));
+
+        let non_matching = files(&[("/w/.editorconfig", "root = true\n[*.py]\nindent_size = 2\n")]);
+        assert!(for_file_with(&non_matching, Path::new("/w/a.rs")).is_empty());
     }
 
+    /// Later sections override earlier ones, nearer files override outer ones,
+    /// `unset` clears inherited properties, and `root = true` stops the walk.
     #[test]
-    fn a_later_matching_section_overrides_an_earlier_one() {
-        let f = files(&[(
+    fn section_directory_root_and_unset_precedence() {
+        let sections = files(&[(
             "/w/.editorconfig",
             "root = true\n[*]\nindent_size = 4\n[*.rs]\nindent_size = 8\n",
         )]);
         assert_eq!(
-            for_file_with(&f, Path::new("/w/a.rs")).indent_width,
+            for_file_with(&sections, Path::new("/w/a.rs")).indent_width,
             Some(8)
         );
         assert_eq!(
-            for_file_with(&f, Path::new("/w/a.py")).indent_width,
+            for_file_with(&sections, Path::new("/w/a.py")).indent_width,
             Some(4)
         );
-    }
 
-    #[test]
-    fn a_nearer_config_wins_over_an_outer_one() {
-        let f = files(&[
-            ("/w/.editorconfig", "root = true\n[*]\nindent_size = 4\n"),
+        let nested = files(&[
+            (
+                "/w/.editorconfig",
+                "root = true\n[*]\nindent_size = 4\ninsert_final_newline = true\n",
+            ),
             ("/w/vendor/.editorconfig", "[*]\nindent_size = 2\n"),
-        ]);
-        assert_eq!(
-            for_file_with(&f, Path::new("/w/a.rs")).indent_width,
-            Some(4)
-        );
-        assert_eq!(
-            for_file_with(&f, Path::new("/w/vendor/a.rs")).indent_width,
-            Some(2),
-            "the nearer file wins"
-        );
-    }
-
-    #[test]
-    fn root_true_stops_the_upward_walk() {
-        let f = files(&[
-            ("/w/.editorconfig", "[*]\ninsert_final_newline = true\n"),
+            ("/w/gen/.editorconfig", "[*]\nindent_size = unset\n"),
             (
                 "/w/sub/.editorconfig",
                 "root = true\n[*]\nindent_size = 2\n",
             ),
         ]);
-        let p = for_file_with(&f, Path::new("/w/sub/a.rs"));
-        assert_eq!(p.indent_width, Some(2));
         assert_eq!(
-            p.insert_final_newline, None,
+            for_file_with(&nested, Path::new("/w/a.rs")).indent_width,
+            Some(4)
+        );
+        assert_eq!(
+            for_file_with(&nested, Path::new("/w/vendor/a.rs")).indent_width,
+            Some(2),
+            "the nearer file wins"
+        );
+        assert_eq!(
+            for_file_with(&nested, Path::new("/w/gen/a.rs")).indent_width,
+            None,
+            "unset clears inherited indent_size"
+        );
+        let stopped = for_file_with(&nested, Path::new("/w/sub/a.rs"));
+        assert_eq!(stopped.indent_width, Some(2));
+        assert_eq!(
+            stopped.insert_final_newline, None,
             "the outer file is never read past a root = true"
         );
     }
 
+    /// `indent_size = tab` defers to `tab_width`, while a numeric `indent_size`
+    /// beats `tab_width` in either line order, across files, and when
+    /// `tab_width` is unset.
     #[test]
-    fn tab_style_and_tab_width_resolve_together() {
-        let f = files(&[(
+    fn indent_size_and_tab_width_precedence() {
+        let tabs = files(&[(
             "/w/.editorconfig",
             "root = true\n[*]\nindent_style = tab\nindent_size = tab\ntab_width = 8\n",
         )]);
-        let p = for_file_with(&f, Path::new("/w/Makefile"));
+        let p = for_file_with(&tabs, Path::new("/w/Makefile"));
         assert_eq!(p.use_spaces, Some(false));
         assert_eq!(
             p.indent_width,
             Some(8),
             "indent_size = tab defers to tab_width"
         );
-    }
 
-    /// `tab_width` only stands in for an `indent_size` that is absent or
-    /// `tab`; a numeric `indent_size` wins wherever `tab_width` appears.
-    #[test]
-    fn a_numeric_indent_size_beats_tab_width_in_either_order() {
         for body in [
             "[*]\nindent_style = space\nindent_size = 2\ntab_width = 8\n",
             "[*]\nindent_style = space\ntab_width = 8\nindent_size = 2\n",
@@ -588,185 +598,26 @@ mod tests {
                 "{body:?}"
             );
         }
-    }
 
-    /// The precedence holds across files too: a nearer file naming only
-    /// `tab_width` does not override an outer file's numeric `indent_size`.
-    #[test]
-    fn a_nearer_tab_width_does_not_override_an_outer_indent_size() {
-        let f = files(&[
+        let across_files = files(&[
             ("/w/.editorconfig", "root = true\n[*]\nindent_size = 2\n"),
             ("/w/sub/.editorconfig", "[*]\ntab_width = 8\n"),
         ]);
         assert_eq!(
-            for_file_with(&f, Path::new("/w/sub/a.rs")).indent_width,
-            Some(2)
+            for_file_with(&across_files, Path::new("/w/sub/a.rs")).indent_width,
+            Some(2),
+            "nearer tab_width must not override outer numeric indent_size"
         );
-    }
 
-    /// `tab_width = unset` clears `tab_width` alone, not `indent_size`.
-    #[test]
-    fn unsetting_tab_width_keeps_indent_size() {
-        let f = files(&[(
+        let unset_tab = files(&[(
             "/w/.editorconfig",
             "root = true\n[*]\nindent_size = 2\ntab_width = 8\n[*.rs]\ntab_width = unset\n",
         )]);
         assert_eq!(
-            for_file_with(&f, Path::new("/w/a.rs")).indent_width,
-            Some(2)
+            for_file_with(&unset_tab, Path::new("/w/a.rs")).indent_width,
+            Some(2),
+            "unsetting tab_width keeps indent_size"
         );
-    }
-
-    /// Backtracking without memoisation is exponential in the number of
-    /// stars, and the pattern comes from whatever repo the user opened a
-    /// file in. This one took minutes before; it must be instant.
-    #[test]
-    fn a_many_star_glob_does_not_backtrack_exponentially() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let name = format!("{}.rs", "a".repeat(40));
-            let _ = tx.send(section_matches("*a*a*a*a*a*a*a*a*a*a*a*b", &name));
-        });
-        let hit = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("glob matching must not take seconds");
-        assert!(!hit, "no `b` in the name, so no match");
-        assert!(
-            section_matches("*a*a*a*b.rs", "xaayaazab.rs"),
-            "the same shape still matches when it should"
-        );
-    }
-
-    #[test]
-    fn eol_and_the_on_save_flags_are_read() {
-        let f = files(&[(
-            "/w/.editorconfig",
-            "root = true\n[*]\nend_of_line = crlf\ntrim_trailing_whitespace = true\ninsert_final_newline = false\n",
-        )]);
-        let p = for_file_with(&f, Path::new("/w/a.txt"));
-        assert_eq!(p.eol, Some(Eol::Crlf));
-        assert_eq!(p.trim_trailing_whitespace, Some(true));
-        assert_eq!(p.insert_final_newline, Some(false));
-    }
-
-    #[test]
-    fn unset_clears_an_inherited_property() {
-        let f = files(&[
-            ("/w/.editorconfig", "root = true\n[*]\nindent_size = 4\n"),
-            ("/w/gen/.editorconfig", "[*]\nindent_size = unset\n"),
-        ]);
-        assert_eq!(
-            for_file_with(&f, Path::new("/w/gen/a.rs")).indent_width,
-            None
-        );
-    }
-
-    #[test]
-    fn comments_and_blank_lines_are_ignored() {
-        let f = files(&[(
-            "/w/.editorconfig",
-            "# a comment\nroot = true\n\n[*]\n; another\nindent_size = 3  # trailing\n",
-        )]);
-        assert_eq!(
-            for_file_with(&f, Path::new("/w/a.rs")).indent_width,
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn unknown_properties_are_ignored_not_fatal() {
-        let f = files(&[(
-            "/w/.editorconfig",
-            "root = true\n[*]\nmax_line_length = 100\nquux = 7\nindent_size = 2\n",
-        )]);
-        assert_eq!(
-            for_file_with(&f, Path::new("/w/a.rs")).indent_width,
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn a_file_with_nothing_to_say_resolves_to_empty() {
-        let f = files(&[("/w/.editorconfig", "root = true\n[*.py]\nindent_size = 2\n")]);
-        assert!(for_file_with(&f, Path::new("/w/a.rs")).is_empty());
-    }
-
-    #[test]
-    fn brace_alternatives_match() {
-        assert!(section_matches("*.{js,ts,tsx}", "src/a.ts"));
-        assert!(section_matches("*.{js,ts,tsx}", "a.tsx"));
-        assert!(!section_matches("*.{js,ts,tsx}", "a.rs"));
-    }
-
-    /// Brace groups multiply: `{a,b}` thirty times is over a billion
-    /// patterns, built before any matching starts, from a file any cloned
-    /// repository can ship. Past a fixed cap the section matches nothing.
-    #[test]
-    fn a_brace_expansion_past_the_cap_matches_nothing() {
-        // 12 groups = 4096 alternatives, over the cap; the name would match.
-        let glob = format!("{}x", "{a,b}".repeat(12));
-        let name = format!("{}x", "a".repeat(12));
-        assert!(
-            !section_matches(&glob, &name),
-            "an oversized expansion is refused"
-        );
-        // Under the cap it still matches, so the refusal is the cap and not
-        // a pattern that never matched.
-        let small = format!("{}x", "{a,b}".repeat(4));
-        assert!(section_matches(&small, "aaaax"));
-    }
-
-    #[test]
-    fn a_bare_glob_matches_at_any_depth_but_a_slashed_one_is_anchored() {
-        assert!(section_matches("*.rs", "deep/nested/a.rs"));
-        assert!(section_matches("src/*.rs", "src/a.rs"));
-        assert!(
-            !section_matches("src/*.rs", "other/src/a.rs"),
-            "a glob containing / is relative to the config's own directory"
-        );
-    }
-
-    #[test]
-    fn single_star_stops_at_a_slash_but_double_star_crosses_it() {
-        assert!(!section_matches("src/*.rs", "src/deep/a.rs"));
-        assert!(section_matches("src/**.rs", "src/deep/a.rs"));
-        assert!(section_matches("src/**/*.rs", "src/deep/a.rs"));
-        assert!(
-            section_matches("src/**/*.rs", "src/a.rs"),
-            "**/ must also match zero directories"
-        );
-    }
-
-    #[test]
-    fn question_marks_and_character_classes_match() {
-        assert!(section_matches("a?.rs", "a1.rs"));
-        assert!(!section_matches("a?.rs", "a12.rs"));
-        assert!(section_matches("[abc].rs", "b.rs"));
-        assert!(!section_matches("[abc].rs", "d.rs"));
-        assert!(section_matches("[!abc].rs", "d.rs"));
-        assert!(section_matches("[a-z].rs", "q.rs"));
-        assert!(!section_matches("[a-z].rs", "Q.rs"));
-    }
-
-    #[test]
-    fn a_leading_slash_anchors_to_the_config_directory() {
-        assert!(section_matches("/a.rs", "a.rs"));
-        assert!(!section_matches("/a.rs", "sub/a.rs"));
-    }
-
-    #[test]
-    fn for_file_reads_real_files_from_disk() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join(".editorconfig"),
-            "root = true\n[*.rs]\nindent_style = space\nindent_size = 2\n",
-        )
-        .unwrap();
-        let sub = tmp.path().join("src");
-        std::fs::create_dir_all(&sub).unwrap();
-        let p = for_file(&sub.join("main.rs"));
-        assert_eq!(p.use_spaces, Some(true));
-        assert_eq!(p.indent_width, Some(2));
     }
 
     /// #1432: `charset` names the encoding; `utf-8-bom` asks for the mark,
@@ -791,9 +642,101 @@ mod tests {
         assert_eq!(name("/w/gen/a.txt"), None);
     }
 
+    /// Section globs support brace alternatives, bare vs slashed/leading-slash
+    /// anchoring, `*` vs `**` / `**/`, `?`, and `[abc]`/`[!abc]`/`[a-z]` classes.
     #[test]
-    fn no_editorconfig_anywhere_resolves_to_empty() {
+    fn section_glob_matching_rules() {
+        let cases = [
+            ("brace alt nested", "*.{js,ts,tsx}", "src/a.ts", true),
+            ("brace alt root", "*.{js,ts,tsx}", "a.tsx", true),
+            ("brace alt miss", "*.{js,ts,tsx}", "a.rs", false),
+            ("bare glob any depth", "*.rs", "deep/nested/a.rs", true),
+            (
+                "slashed glob matches relative",
+                "src/*.rs",
+                "src/a.rs",
+                true,
+            ),
+            (
+                "slashed glob anchored to config dir",
+                "src/*.rs",
+                "other/src/a.rs",
+                false,
+            ),
+            ("leading slash matches root", "/a.rs", "a.rs", true),
+            ("leading slash rejects subdir", "/a.rs", "sub/a.rs", false),
+            ("single star stops at /", "src/*.rs", "src/deep/a.rs", false),
+            ("double star crosses /", "src/**.rs", "src/deep/a.rs", true),
+            ("**/ crosses dirs", "src/**/*.rs", "src/deep/a.rs", true),
+            ("**/ matches zero dirs", "src/**/*.rs", "src/a.rs", true),
+            ("? matches single char", "a?.rs", "a1.rs", true),
+            ("? rejects two chars", "a?.rs", "a12.rs", false),
+            ("[abc] match", "[abc].rs", "b.rs", true),
+            ("[abc] miss", "[abc].rs", "d.rs", false),
+            ("[!abc] negated match", "[!abc].rs", "d.rs", true),
+            ("[a-z] range match", "[a-z].rs", "q.rs", true),
+            ("[a-z] range miss", "[a-z].rs", "Q.rs", false),
+        ];
+        for (label, glob, path, expected) in cases {
+            assert_eq!(section_matches(glob, path), expected, "{label}");
+        }
+    }
+
+    /// Backtracking without memoisation is exponential in the number of
+    /// stars, and the pattern comes from whatever repo the user opened a
+    /// file in. This one took minutes before; it must be instant.
+    #[test]
+    fn a_many_star_glob_does_not_backtrack_exponentially() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let name = format!("{}.rs", "a".repeat(40));
+            let _ = tx.send(section_matches("*a*a*a*a*a*a*a*a*a*a*a*b", &name));
+        });
+        let hit = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("glob matching must not take seconds");
+        assert!(!hit, "no `b` in the name, so no match");
+        assert!(
+            section_matches("*a*a*a*b.rs", "xaayaazab.rs"),
+            "the same shape still matches when it should"
+        );
+    }
+
+    /// Brace groups multiply: `{a,b}` thirty times is over a billion
+    /// patterns, built before any matching starts, from a file any cloned
+    /// repository can ship. Past a fixed cap the section matches nothing.
+    #[test]
+    fn a_brace_expansion_past_the_cap_matches_nothing() {
+        // 12 groups = 4096 alternatives, over the cap; the name would match.
+        let glob = format!("{}x", "{a,b}".repeat(12));
+        let name = format!("{}x", "a".repeat(12));
+        assert!(
+            !section_matches(&glob, &name),
+            "an oversized expansion is refused"
+        );
+        // Under the cap it still matches, so the refusal is the cap and not
+        // a pattern that never matched.
+        let small = format!("{}x", "{a,b}".repeat(4));
+        assert!(section_matches(&small, "aaaax"));
+    }
+
+    /// `for_file` walks real `.editorconfig` files on disk and returns empty
+    /// properties when none exist.
+    #[test]
+    fn for_file_reads_real_files_from_disk_and_handles_missing_config() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(for_file(&tmp.path().join("a.rs")).is_empty());
+        std::fs::write(
+            tmp.path().join(".editorconfig"),
+            "root = true\n[*.rs]\nindent_style = space\nindent_size = 2\n",
+        )
+        .unwrap();
+        let sub = tmp.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let p = for_file(&sub.join("main.rs"));
+        assert_eq!(p.use_spaces, Some(true));
+        assert_eq!(p.indent_width, Some(2));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(for_file(&empty.path().join("a.rs")).is_empty());
     }
 }
