@@ -1383,184 +1383,121 @@ pub fn export_file_name(query: &Path, output: &Path) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn result_cells_lead_to_their_entities_code() {
-        // The real `bqrs decode --format=json --entities=url,string
-        // --result-set=#select` shape (2.27.1).
-        let json = r#"{"columns":[{"name":"f","kind":"Entity"},{"kind":"String"}],
-          "tuples":[[{"label":"Function run","url":{"uri":"file:///w/my%20app.py","startLine":3,"startColumn":1,"endLine":3,"endColumn":13}},"run"],
-                    [{"label":"Function go"},7]]}"#;
-        let rows = parse_row_locations(json);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].cells, ["Function run", "run"]);
-        assert_eq!(
-            rows[0].locs[0],
-            Some(CellLoc {
-                path: PathBuf::from("/w/my app.py"),
-                line: 3,
-                column: 1
-            })
-        );
-        assert_eq!(rows[0].locs[1], None, "a string has no location");
-        assert_eq!(rows[1].cells, ["Function go", "7"]);
-        assert_eq!(rows[1].locs, [None, None], "an entity without a url");
-        let found = row_locations(&rows, &["Function run".to_string(), "run".to_string()]);
-        assert_eq!(found.map(|l| l[0].as_ref().map(|c| c.line)), Some(Some(3)));
-        assert!(row_locations(&rows, &["nope".to_string()]).is_none());
-        assert_eq!(
-            locations_path(Path::new("/r/results-calls.csv")),
-            Path::new("/r/results-calls.locations.json")
-        );
-        assert_eq!(parse_row_locations("oops"), []);
+    const PROBLEM: &str = "/**\n * @name SQL injection\n * @kind path-problem\n * @id rust/sql\n */\nimport rust\nselect 1";
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
     }
 
-    #[test]
-    fn a_qlref_resolves_to_the_query_the_cli_names() {
-        // The real `codeql resolve qlref` answer (2.27.1).
-        let json = "{\n  \"resolvedPath\" : \"/w/src/Alert.ql\",\n  \"resolvedPostprocessingPaths\" : [ ]\n}\n";
-        assert_eq!(parse_qlref(json), Some(PathBuf::from("/w/src/Alert.ql")));
-        assert_eq!(parse_qlref("{}"), None);
-        assert_eq!(
-            qlref_args(Path::new("/w/test/A.qlref")),
-            ["resolve", "qlref", "/w/test/A.qlref"]
-        );
+    fn entry(status: RunStatus) -> HistoryEntry {
+        HistoryEntry {
+            query: PathBuf::from("/w/sql.ql"),
+            database: String::from("app"),
+            database_path: None,
+            started: 1,
+            seconds: 12,
+            status,
+            output: PathBuf::from("/out/r.sarif"),
+            name: None,
+            results: None,
+        }
     }
 
+    fn run(query: &str, started: u64, status: RunStatus) -> HistoryEntry {
+        HistoryEntry {
+            query: PathBuf::from("/w").join(query),
+            started,
+            status,
+            output: PathBuf::from(format!("/out/{started}/r.sarif")),
+            ..entry(RunStatus::Succeeded)
+        }
+    }
+
+    fn started(h: &History) -> Vec<u64> {
+        h.entries.iter().map(|e| e.started).collect()
+    }
+
+    /// CLI argument builders, `DbJob` cleanup/upgrade commands and status text,
+    /// and `version_information` formatting (#578).
     #[test]
-    fn an_alert_runs_kept_results_are_found_and_interpreted_as_csv() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("db");
-        // Where the CLI keeps them: results/<pack scope>/<pack>/<query>.bqrs.
-        let kept = db.join("results/me/q/Alert.bqrs");
-        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
-        std::fs::write(&kept, "").unwrap();
-        std::fs::write(db.join("results/me/q/Other.bqrs"), "").unwrap();
-        assert_eq!(kept_bqrs(&db, Path::new("/w/q/Alert.ql")), Some(kept));
-        assert_eq!(kept_bqrs(&db, Path::new("/w/q/Gone.ql")), None);
+    fn cli_argument_lists_db_jobs_and_version_info() {
+        let (q, db) = (Path::new("/w/q.ql"), Path::new("/dbs/app"));
         assert_eq!(
-            interpret_csv_args(&db, Path::new("/w/q/Alert.ql"), Path::new("/r/alerts.csv")),
-            [
+            analyze_args(q, db, Path::new("/out/r.sarif")),
+            vec![
                 "database",
-                "interpret-results",
-                "--format=csv",
-                "--output=/r/alerts.csv",
-                &db.display().to_string(),
-                "/w/q/Alert.ql"
+                "analyze",
+                "/dbs/app",
+                "/w/q.ql",
+                "--format=sarif-latest",
+                "--output=/out/r.sarif",
+                "--evaluator-log=/out/evaluator-log.jsonl",
+                "--logdir=/out/logs",
+                "--rerun",
             ]
         );
-    }
-
-    #[test]
-    fn each_result_set_gets_its_own_csv() {
-        // The real `codeql bqrs info --format=json` shape (2.27.1).
-        let sets = parse_result_sets(
-            r##"{"result-sets":[{"name":"calls","rows":3,"columns":[]},{"name":"#select","rows":1,"columns":[]}],"compatible-query-kinds":["Table"]}"##,
-        );
-        assert_eq!(sets, [("calls".to_string(), 3), ("#select".to_string(), 1)]);
-        assert_eq!(main_result_set(&sets), Some("#select"));
         assert_eq!(
-            main_result_set(&sets[..1]),
-            Some("calls"),
-            "no #select: the first"
-        );
-        assert!(parse_result_sets("oops").is_empty());
-        let out = Path::new("/r/1-q/results.csv");
-        assert_eq!(result_set_file(out, "#select", true), out);
-        assert_eq!(
-            result_set_file(out, "calls/x", false),
-            Path::new("/r/1-q/results-calls_x.csv")
+            run_args(q, db, Path::new("/out/r.bqrs")),
+            vec![
+                "query",
+                "run",
+                "--database=/dbs/app",
+                "--output=/out/r.bqrs",
+                "--evaluator-log=/out/evaluator-log.jsonl",
+                "--logdir=/out/logs",
+                "/w/q.ql",
+            ]
         );
         assert_eq!(
-            decode_set_args(Path::new("/r/b.bqrs"), out, "calls"),
-            [
+            log_summary_args(
+                &evaluator_log(Path::new("/out/results.csv")),
+                &evaluator_log_summary(Path::new("/out/results.csv")),
+            ),
+            vec![
+                "generate",
+                "log-summary",
+                "--format=text",
+                "/out/evaluator-log.jsonl",
+                "/out/evaluator-log.summary.txt",
+            ]
+        );
+        assert_eq!(
+            log_predicates_args(
+                &evaluator_log(Path::new("/out/results.csv")),
+                &evaluator_log_predicates(Path::new("/out/results.csv")),
+            ),
+            vec![
+                "generate",
+                "log-summary",
+                "--format=predicates",
+                "/out/evaluator-log.jsonl",
+                "/out/evaluator-log.predicates.jsonl",
+            ]
+        );
+        assert_eq!(
+            decode_args(Path::new("/out/r.bqrs"), Path::new("/out/r.csv")),
+            vec![
                 "bqrs",
                 "decode",
                 "--format=csv",
-                "--result-set=calls",
-                "--output=/r/1-q/results.csv",
-                "/r/b.bqrs"
+                "--output=/out/r.csv",
+                "/out/r.bqrs",
             ]
         );
-        let dir = tempfile::tempdir().unwrap();
-        let main = dir.path().join("results.csv");
-        for f in [
-            "results.csv",
-            "results-zeta.csv",
-            "results-alpha.csv",
-            "results.bqrs",
-        ] {
-            std::fs::write(dir.path().join(f), "").unwrap();
-        }
-        let names: Vec<String> = result_set_files(&main)
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        assert_eq!(names, ["#select", "alpha", "zeta"]);
-    }
-
-    #[test]
-    fn queries_in_takes_ql_files_and_walks_folders() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for f in [
-            "a/One.ql",
-            "a/b/Two.ql",
-            "a/lib.qll",
-            "a/.hidden/Three.ql",
-            "Top.ql",
-            "x.txt",
-        ] {
-            let p = root.join(f);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, "select 1").unwrap();
-        }
-        let got = queries_in(&[
-            root.join("a"),
-            root.join("Top.ql"),
-            root.join("a/One.ql"),
-            root.join("x.txt"),
-        ]);
+        assert_eq!(upgrade_args(db), vec!["database", "upgrade", "/dbs/app"]);
         assert_eq!(
-            got,
-            [
-                root.join("Top.ql"),
-                root.join("a/One.ql"),
-                root.join("a/b/Two.ql")
+            query_help_args(q, Path::new("/cache/help/q.md")),
+            vec![
+                "generate",
+                "query-help",
+                "--format=markdown",
+                "--output=/cache/help/q.md",
+                "/w/q.ql",
             ]
         );
-    }
 
-    #[test]
-    fn a_failure_reads_the_reason_and_the_suggested_fix_not_the_progress() {
-        let stderr = "Compiling query plan for /w/q.ql.\n\
-            ERROR: could not resolve module cpp (/w/q.ql:1,8-11)\n\
-            Failed [1/1] /w/q.ql.\n\
-            A fatal error occurred: Could not compile the query.\n\
-            Consider running `codeql pack install` in /w to fetch its dependencies.\n";
-        assert_eq!(
-            failure_reason(stderr),
-            "A fatal error occurred: Could not compile the query. · \
-             ERROR: could not resolve module cpp (/w/q.ql:1,8-11) · \
-             Consider running `codeql pack install` in /w to fetch its dependencies."
-        );
-        // A fix given inside the fatal line is not repeated.
-        assert_eq!(
-            failure_reason(
-                "A fatal error occurred: The database is too old. Run `codeql database upgrade /db`.\n"
-            ),
-            "A fatal error occurred: The database is too old. Run `codeql database upgrade /db`."
-        );
-        // Nothing recognisable: the last line, where a tool ends on its reason.
-        assert_eq!(
-            failure_reason("starting\nno such file: x\n"),
-            "no such file: x"
-        );
-        assert_eq!(failure_reason("\n"), "codeql failed");
-    }
-
-    #[test]
-    fn cache_jobs_run_database_cleanup_in_their_mode() {
-        let db = Path::new("/dbs/app");
         assert_eq!(DbJob::Upgrade.args(db), upgrade_args(db));
         for (job, mode) in [
             (DbJob::ClearCache, "clear"),
@@ -1586,10 +1523,26 @@ mod tests {
             DbJob::TrimCache.finished("app", Err(String::from("locked"))),
             "Could not clean up the cache of CodeQL database app: locked"
         );
+
+        let text = version_information("0.1.9", &Ok(String::from("2.19.3\n")));
+        let platform = format!(
+            "Platform: {} {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        assert_eq!(
+            text,
+            format!("croft version: 0.1.9\nCodeQL CLI version: 2.19.3\n{platform}")
+        );
+        let missing = version_information("0.1.9", &Err(String::from("not on PATH")));
+        assert!(missing.contains("CodeQL CLI version: unavailable (not on PATH)"));
+        assert_eq!(version_args(), ["version", "--format=terse"]);
     }
 
+    /// Pack CLI argument builders, pack-list/published-pack parsing, and
+    /// `qlpack.yml` name/language extraction (#578).
     #[test]
-    fn pack_commands_install_the_packs_dependencies_or_download_the_named_packs() {
+    fn pack_references_commands_and_metadata_parsing() {
         assert_eq!(
             pack_install_args(Path::new("/w/pack")),
             vec!["pack", "install", "/w/pack"]
@@ -1605,39 +1558,81 @@ mod tests {
                 "pack",
                 "download",
                 "codeql/java-queries",
-                "codeql/python-all@1.0.0"
+                "codeql/python-all@1.0.0",
             ]
         );
         assert!(parse_pack_list("  , ").is_empty());
-    }
 
-    #[test]
-    fn a_published_pack_reference_names_the_pack_to_download() {
-        assert_eq!(
-            published_pack("codeql/python-queries"),
-            Some("codeql/python-queries")
-        );
-        assert_eq!(published_pack(" acme/q@1.2.0 "), Some("acme/q@1.2.0"));
-        assert_eq!(
-            published_pack("codeql/python-queries:Security/CWE-078"),
-            Some("codeql/python-queries")
-        );
-        assert_eq!(published_pack("acme/q@~1.0:x.ql"), Some("acme/q@~1.0"));
-        for bad in [
-            "",
-            "python-queries",
-            "/q",
-            "acme/",
-            "a b/c",
-            "../x",
-            "Acme/q",
+        for (raw, expected) in [
+            ("codeql/python-queries", Some("codeql/python-queries")),
+            (" acme/q@1.2.0 ", Some("acme/q@1.2.0")),
+            (
+                "codeql/python-queries:Security/CWE-078",
+                Some("codeql/python-queries"),
+            ),
+            ("acme/q@~1.0:x.ql", Some("acme/q@~1.0")),
+            ("", None),
+            ("python-queries", None),
+            ("/q", None),
+            ("acme/", None),
+            ("a b/c", None),
+            ("../x", None),
+            ("Acme/q", None),
         ] {
-            assert_eq!(published_pack(bad), None, "{bad}");
+            assert_eq!(published_pack(raw), expected, "{raw:?}");
         }
+
+        let text = "name: \"acme/py-queries\"\nversion: 0.0.1\ndependencies:\n  codeql/python-all: \"*\"\n";
+        assert_eq!(pack_name(text).as_deref(), Some("acme/py-queries"));
+        assert_eq!(pack_language(text).as_deref(), Some("python"));
+        let lib = "name: acme/lib\nextractor: cpp\nlibraryPathDependencies: codeql/go-all\n";
+        assert_eq!(pack_language(lib).as_deref(), Some("cpp"), "extractor wins");
+        assert_eq!(pack_name("deps:\n  name: x\n"), None);
+        assert_eq!(pack_language("name: x\n"), None);
+        assert_eq!(
+            pack_language("dependencies:\n  - codeql/javascript-queries\n"),
+            None,
+            "only the -all library names a language"
+        );
     }
 
+    /// Leading QLDoc `@kind` extraction, SARIF vs table output routing for
+    /// queries and `.qls` suites, and table-query detection inside suites.
     #[test]
-    fn a_suite_holding_table_queries_is_found_out() {
+    fn query_kind_output_routing_and_suite_table_detection() {
+        for (label, src, kind, output) in [
+            ("path-problem", PROBLEM, Some("path-problem"), Output::Sarif),
+            (
+                "problem",
+                "/** @kind problem */ select 1",
+                Some("problem"),
+                Output::Sarif,
+            ),
+            (
+                "graph",
+                "/** @kind graph */ select 1",
+                Some("graph"),
+                Output::Table,
+            ),
+            ("no doc", "import rust\nselect 1", None, Output::Table),
+            (
+                "non-leading doc",
+                "select 1\n/** @kind problem */",
+                None,
+                Output::Table,
+            ),
+        ] {
+            assert_eq!(query_kind(src).as_deref(), kind, "{label}");
+            assert_eq!(output_for(src), output, "{label}");
+        }
+
+        let suite = "- queries: .\n- include:\n    kind: table\n";
+        assert!(is_suite(Path::new("/w/s.qls")));
+        assert!(!is_suite(Path::new("/w/q.ql")));
+        assert_eq!(output_of(Path::new("/w/s.qls"), suite), Output::Sarif);
+        assert_eq!(output_of(Path::new("/w/q.ql"), "select 1"), Output::Table);
+        assert_eq!(output_of(Path::new("/w/q.ql"), PROBLEM), Output::Sarif);
+
         let read = |p: &Path| -> Option<String> {
             Some(match p.file_name()?.to_str()? {
                 "Alert.ql" => String::from("/** @kind problem */ select 1"),
@@ -1659,17 +1654,134 @@ mod tests {
         );
     }
 
+    /// `.qlref` resolution, kept alert BQRS lookup/CSV interpretation, and
+    /// per-result-set BQRS info, decoding, and file enumeration (#578).
     #[test]
-    fn a_quick_query_imports_its_languages_library() {
-        let (pack, query) = quick_query("python");
-        assert!(pack.contains("name: croft/quick-query-python\n"));
-        assert!(pack.contains("  codeql/python-all: \"*\"\n"));
-        assert!(query.contains("\nimport python\n"));
-        assert_eq!(output_for(&query), Output::Table);
+    fn bqrs_result_sets_kept_results_and_qlref() {
+        let qlref_json = "{\n  \"resolvedPath\" : \"/w/src/Alert.ql\",\n  \"resolvedPostprocessingPaths\" : [ ]\n}\n";
+        assert_eq!(
+            parse_qlref(qlref_json),
+            Some(PathBuf::from("/w/src/Alert.ql"))
+        );
+        assert_eq!(parse_qlref("{}"), None);
+        assert_eq!(
+            qlref_args(Path::new("/w/test/A.qlref")),
+            ["resolve", "qlref", "/w/test/A.qlref"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let kept = db.join("results/me/q/Alert.bqrs");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "").unwrap();
+        std::fs::write(db.join("results/me/q/Other.bqrs"), "").unwrap();
+        assert_eq!(kept_bqrs(&db, Path::new("/w/q/Alert.ql")), Some(kept));
+        assert_eq!(kept_bqrs(&db, Path::new("/w/q/Gone.ql")), None);
+        assert_eq!(
+            interpret_csv_args(&db, Path::new("/w/q/Alert.ql"), Path::new("/r/alerts.csv")),
+            [
+                "database",
+                "interpret-results",
+                "--format=csv",
+                "--output=/r/alerts.csv",
+                &db.display().to_string(),
+                "/w/q/Alert.ql",
+            ]
+        );
+
+        let sets = parse_result_sets(
+            r##"{"result-sets":[{"name":"calls","rows":3,"columns":[]},{"name":"#select","rows":1,"columns":[]}],"compatible-query-kinds":["Table"]}"##,
+        );
+        assert_eq!(sets, [("calls".to_string(), 3), ("#select".to_string(), 1)]);
+        assert_eq!(main_result_set(&sets), Some("#select"));
+        assert_eq!(
+            main_result_set(&sets[..1]),
+            Some("calls"),
+            "no #select: the first"
+        );
+        assert!(parse_result_sets("oops").is_empty());
+
+        let out = Path::new("/r/1-q/results.csv");
+        assert_eq!(result_set_file(out, "#select", true), out);
+        assert_eq!(
+            result_set_file(out, "calls/x", false),
+            Path::new("/r/1-q/results-calls_x.csv")
+        );
+        assert_eq!(
+            decode_set_args(Path::new("/r/b.bqrs"), out, "calls"),
+            [
+                "bqrs",
+                "decode",
+                "--format=csv",
+                "--result-set=calls",
+                "--output=/r/1-q/results.csv",
+                "/r/b.bqrs",
+            ]
+        );
+
+        let set_dir = dir.path().join("sets");
+        std::fs::create_dir_all(&set_dir).unwrap();
+        let main = set_dir.join("results.csv");
+        for f in [
+            "results.csv",
+            "results-zeta.csv",
+            "results-alpha.csv",
+            "results.bqrs",
+        ] {
+            std::fs::write(set_dir.join(f), "").unwrap();
+        }
+        let names: Vec<String> = result_set_files(&main)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, ["#select", "alpha", "zeta"]);
     }
 
+    /// Result cell entity locations, CSV/SARIF result counting, and table
+    /// comparison diffs (#578).
     #[test]
-    fn comparing_tables_lists_the_rows_each_run_has_alone() {
+    fn result_locations_counting_and_table_comparison() {
+        let json = r#"{"columns":[{"name":"f","kind":"Entity"},{"kind":"String"}],
+          "tuples":[[{"label":"Function run","url":{"uri":"file:///w/my%20app.py","startLine":3,"startColumn":1,"endLine":3,"endColumn":13}},"run"],
+                    [{"label":"Function go"},7]]}"#;
+        let rows = parse_row_locations(json);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells, ["Function run", "run"]);
+        assert_eq!(
+            rows[0].locs[0],
+            Some(CellLoc {
+                path: PathBuf::from("/w/my app.py"),
+                line: 3,
+                column: 1,
+            })
+        );
+        assert_eq!(rows[0].locs[1], None, "a string has no location");
+        assert_eq!(rows[1].cells, ["Function go", "7"]);
+        assert_eq!(rows[1].locs, [None, None], "an entity without a url");
+        let found = row_locations(&rows, &["Function run".to_string(), "run".to_string()]);
+        assert_eq!(found.map(|l| l[0].as_ref().map(|c| c.line)), Some(Some(3)));
+        assert!(row_locations(&rows, &["nope".to_string()]).is_none());
+        assert_eq!(
+            locations_path(Path::new("/r/results-calls.csv")),
+            Path::new("/r/results-calls.locations.json")
+        );
+        assert_eq!(parse_row_locations("oops"), []);
+
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("results.csv");
+        std::fs::write(&csv, "col0,col1\n1,\"two\nlines\"\n3,x\n").unwrap();
+        assert_eq!(count_results(&csv), Some(2), "a quoted newline is one row");
+        std::fs::write(&csv, "col0\n").unwrap();
+        assert_eq!(count_results(&csv), Some(0));
+        let sarif = dir.path().join("results.sarif");
+        std::fs::write(
+            &sarif,
+            r#"{"version":"2.1.0","runs":[{"results":[{},{}]},{"results":[{}]},{}]}"#,
+        )
+        .unwrap();
+        assert_eq!(count_results(&sarif), Some(3));
+        assert_eq!(count_results(&dir.path().join("missing.sarif")), None);
+
         let old = "name,line\na,1\nb,2\nb,2\n";
         let new = "name,line\nb,2\nc,3\n";
         assert_eq!(
@@ -1683,132 +1795,113 @@ mod tests {
         assert!(compare_tables(old, "other\nx\n", "old", "new").is_err());
     }
 
+    /// `queries_in` walks selected files/folders (skipping hidden folders and
+    /// deduplicating) and `discover` groups queries under their nearest pack
+    /// while skipping `.qll` libraries and noise folders (#578).
     #[test]
-    fn a_runs_compare_partner_is_the_latest_earlier_success_of_the_same_query() {
-        let entry = |query: &str, started: u64, status: RunStatus, out: &str| HistoryEntry {
-            query: PathBuf::from(query),
-            database: String::from("db"),
-            database_path: None,
-            started,
-            seconds: 1,
-            status,
-            output: PathBuf::from(out),
-            name: None,
-            results: None,
-        };
-        let history = History {
-            entries: vec![
-                entry("q.ql", 4, RunStatus::Succeeded, "/r/4/results.csv"),
-                entry(
-                    "q.ql",
-                    3,
-                    RunStatus::Failed(String::from("x")),
-                    "/r/3/results.csv",
+    fn query_discovery_and_queries_in_walk_trees_and_skip_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let qroot = dir.path().join("sel");
+        for f in [
+            "a/One.ql",
+            "a/b/Two.ql",
+            "a/lib.qll",
+            "a/.hidden/Three.ql",
+            "Top.ql",
+            "x.txt",
+        ] {
+            write(&qroot, f, "select 1");
+        }
+        assert_eq!(
+            queries_in(&[
+                qroot.join("a"),
+                qroot.join("Top.ql"),
+                qroot.join("a/One.ql"),
+                qroot.join("x.txt"),
+            ]),
+            [
+                qroot.join("Top.ql"),
+                qroot.join("a/One.ql"),
+                qroot.join("a/b/Two.ql"),
+            ]
+        );
+
+        let r = dir.path().join("ws");
+        write(&r, "outer/qlpack.yml", "name: acme/outer\nextractor: go\n");
+        write(&r, "outer/a.ql", "select 1");
+        write(
+            &r,
+            "outer/inner/codeql-pack.yml",
+            "name: acme/inner\ndependencies:\n  codeql/rust-all: '*'\n",
+        );
+        write(&r, "outer/inner/deep/b.ql", "select 1");
+        write(&r, "unnamed/qlpack.yml", "version: 1.0.0\n");
+        write(&r, "unnamed/c.ql", "select 1");
+        write(&r, "loose.ql", "select 1");
+        write(&r, "scratch/d.ql", "select 1");
+        write(&r, "lib.qll", "predicate p() { any() }");
+        write(&r, "node_modules/pkg/e.ql", "select 1");
+        write(&r, "target/f.ql", "select 1");
+
+        let packs = discover(&r);
+        let summary: Vec<(&str, Option<&str>, Vec<String>)> = packs
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.language.as_deref(),
+                    p.queries
+                        .iter()
+                        .map(|q| q.strip_prefix(&p.dir).unwrap().display().to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("acme/inner", Some("rust"), vec![String::from("deep/b.ql")]),
+                ("acme/outer", Some("go"), vec![String::from("a.ql")]),
+                ("unnamed", None, vec![String::from("c.ql")]),
+                (
+                    NO_PACK,
+                    None,
+                    vec![String::from("loose.ql"), String::from("scratch/d.ql")],
                 ),
-                entry("other.ql", 3, RunStatus::Succeeded, "/r/3o/results.csv"),
-                entry("q.ql", 2, RunStatus::Succeeded, "/r/2/results.sarif"),
-                entry("q.ql", 1, RunStatus::Succeeded, "/r/1/results.csv"),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(history.compare_partner(0), Some(4));
-        assert_eq!(history.compare_partner(4), None);
-        assert_eq!(history.compare_partner(2), None);
-        // Performance compares any kind of results: the SARIF run counts.
-        assert_eq!(history.perf_partner(0), Some(3));
-        assert_eq!(history.perf_partner(3), Some(4));
-        assert_eq!(history.perf_partner(4), None);
-        assert_eq!(history.perf_partner(2), None);
-        assert_eq!(history.perf_partner(9), None);
+            ]
+        );
+        assert_eq!(packs[3].dir, r);
+        assert!(discover(&r.join("missing")).is_empty());
     }
 
+    /// `failure_reason` surfaces fatal/ERROR lines and suggested fixes over
+    /// progress noise, and `newest_query_log` picks the latest `.log` file
+    /// breaking timestamp ties by filename (#578).
     #[test]
-    fn export_takes_the_newest_success_under_the_querys_name() {
-        let entry = |started: u64, status: RunStatus| HistoryEntry {
-            query: PathBuf::from("/w/q.ql"),
-            database: String::from("db"),
-            database_path: None,
-            started,
-            seconds: 1,
-            status,
-            output: PathBuf::from("/r/results.csv"),
-            name: None,
-            results: None,
-        };
-        let mut history = History {
-            entries: vec![
-                entry(5, RunStatus::Failed(String::from("x"))),
-                entry(3, RunStatus::Succeeded),
-                entry(4, RunStatus::Running),
-                entry(1, RunStatus::Succeeded),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(history.newest_success(), Some(1));
-        history.entries.remove(1);
-        history.entries.remove(2);
-        assert_eq!(history.newest_success(), None);
+    fn failure_reason_and_newest_query_log_selection() {
+        let stderr = "Compiling query plan for /w/q.ql.\n\
+            ERROR: could not resolve module cpp (/w/q.ql:1,8-11)\n\
+            Failed [1/1] /w/q.ql.\n\
+            A fatal error occurred: Could not compile the query.\n\
+            Consider running `codeql pack install` in /w to fetch its dependencies.\n";
         assert_eq!(
-            export_file_name(Path::new("/w/q.ql"), Path::new("/r/results.sarif")),
-            "q-results.sarif"
+            failure_reason(stderr),
+            "A fatal error occurred: Could not compile the query. · \
+             ERROR: could not resolve module cpp (/w/q.ql:1,8-11) · \
+             Consider running `codeql pack install` in /w to fetch its dependencies."
         );
         assert_eq!(
-            export_file_name(Path::new("/w/s.qls"), Path::new("/r/results.csv")),
-            "s-results.csv"
-        );
-    }
-
-    #[test]
-    fn version_information_names_croft_the_cli_and_the_platform() {
-        let text = version_information("0.1.9", &Ok(String::from("2.19.3\n")));
-        let platform = format!(
-            "Platform: {} {}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
+            failure_reason(
+                "A fatal error occurred: The database is too old. Run `codeql database upgrade /db`.\n"
+            ),
+            "A fatal error occurred: The database is too old. Run `codeql database upgrade /db`."
         );
         assert_eq!(
-            text,
-            format!("croft version: 0.1.9\nCodeQL CLI version: 2.19.3\n{platform}")
+            failure_reason("starting\nno such file: x\n"),
+            "no such file: x"
         );
-        let missing = version_information("0.1.9", &Err(String::from("not on PATH")));
-        assert!(missing.contains("CodeQL CLI version: unavailable (not on PATH)"));
-        assert_eq!(version_args(), ["version", "--format=terse"]);
-    }
+        assert_eq!(failure_reason("\n"), "codeql failed");
 
-    const PROBLEM: &str = "/**\n * @name SQL injection\n * @kind path-problem\n * @id rust/sql\n */\nimport rust\nselect 1";
-
-    #[test]
-    fn the_kind_comes_from_the_leading_qldoc() {
-        assert_eq!(query_kind(PROBLEM).as_deref(), Some("path-problem"));
-        assert_eq!(
-            query_kind("/** @kind problem */ select 1").as_deref(),
-            Some("problem")
-        );
-        assert_eq!(query_kind("import rust\nselect 1"), None);
-        // A @kind after the query body starts is not metadata.
-        assert_eq!(query_kind("select 1\n/** @kind problem */"), None);
-    }
-
-    #[test]
-    fn problems_read_as_sarif_and_everything_else_as_a_table() {
-        assert_eq!(output_for(PROBLEM), Output::Sarif);
-        assert_eq!(output_for("/** @kind problem */ select 1"), Output::Sarif);
-        assert_eq!(output_for("/** @kind graph */ select 1"), Output::Table);
-        assert_eq!(output_for("select 1"), Output::Table);
-    }
-
-    #[test]
-    fn a_suite_always_reads_as_sarif() {
-        let suite = "- queries: .\n- include:\n    kind: table\n";
-        assert!(is_suite(Path::new("/w/s.qls")));
-        assert!(!is_suite(Path::new("/w/q.ql")));
-        assert_eq!(output_of(Path::new("/w/s.qls"), suite), Output::Sarif);
-        assert_eq!(output_of(Path::new("/w/q.ql"), "select 1"), Output::Table);
-        assert_eq!(output_of(Path::new("/w/q.ql"), PROBLEM), Output::Sarif);
-    }
-
-    #[test]
-    fn the_newest_query_log_is_the_latest_log_file() {
         let t = |s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s);
         let p = |s: &str| PathBuf::from(format!("/out/logs/{s}"));
         assert_eq!(newest_query_log(Vec::new()), None);
@@ -1832,86 +1925,223 @@ mod tests {
         );
     }
 
+    /// History labels, capping (in default and non-Date sort orders), JSON
+    /// persistence including legacy files without labels/sorting, removal,
+    /// `position`, and renaming validation.
     #[test]
-    fn argument_lists_name_the_database_query_and_output() {
-        let (q, db) = (Path::new("/w/q.ql"), Path::new("/dbs/app"));
+    fn history_persistence_cap_removal_rename_and_labels() {
         assert_eq!(
-            analyze_args(q, db, Path::new("/out/r.sarif")),
-            vec![
-                "database",
-                "analyze",
-                "/dbs/app",
-                "/w/q.ql",
-                "--format=sarif-latest",
-                "--output=/out/r.sarif",
-                "--evaluator-log=/out/evaluator-log.jsonl",
-                "--logdir=/out/logs",
-                "--rerun"
-            ]
+            entry(RunStatus::Succeeded).label(),
+            "\u{2713} sql.ql \u{b7} app \u{b7} 12s"
         );
         assert_eq!(
-            run_args(q, db, Path::new("/out/r.bqrs")),
-            vec![
-                "query",
-                "run",
-                "--database=/dbs/app",
-                "--output=/out/r.bqrs",
-                "--evaluator-log=/out/evaluator-log.jsonl",
-                "--logdir=/out/logs",
-                "/w/q.ql"
-            ]
+            entry(RunStatus::Failed(String::from("bad query"))).label(),
+            "\u{2717} sql.ql \u{b7} app \u{b7} failed: bad query"
         );
         assert_eq!(
-            log_summary_args(
-                &evaluator_log(Path::new("/out/results.csv")),
-                &evaluator_log_summary(Path::new("/out/results.csv"))
-            ),
-            vec![
-                "generate",
-                "log-summary",
-                "--format=text",
-                "/out/evaluator-log.jsonl",
-                "/out/evaluator-log.summary.txt"
-            ]
+            entry(RunStatus::Running).label(),
+            "\u{2026} sql.ql \u{b7} app \u{b7} running"
         );
+
+        let mut h = History::default();
+        for i in 0..(History::CAP as u64 + 5) {
+            let mut e = entry(RunStatus::Succeeded);
+            e.started = i;
+            h.push(e);
+        }
+        assert_eq!(h.entries.len(), History::CAP);
+        assert_eq!(h.entries[0].started, History::CAP as u64 + 4);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h/history.json");
+        h.save(&path).unwrap();
+        assert_eq!(History::load(&path), h);
         assert_eq!(
-            log_predicates_args(
-                &evaluator_log(Path::new("/out/results.csv")),
-                &evaluator_log_predicates(Path::new("/out/results.csv"))
-            ),
-            vec![
-                "generate",
-                "log-summary",
-                "--format=predicates",
-                "/out/evaluator-log.jsonl",
-                "/out/evaluator-log.predicates.jsonl"
-            ]
+            History::load(&dir.path().join("missing.json")),
+            History::default()
         );
-        assert_eq!(
-            decode_args(Path::new("/out/r.bqrs"), Path::new("/out/r.csv")),
-            vec![
-                "bqrs",
-                "decode",
-                "--format=csv",
-                "--output=/out/r.csv",
-                "/out/r.bqrs"
-            ]
-        );
-        assert_eq!(upgrade_args(db), vec!["database", "upgrade", "/dbs/app"]);
-        assert_eq!(
-            query_help_args(q, Path::new("/cache/help/q.md")),
-            vec![
-                "generate",
-                "query-help",
-                "--format=markdown",
-                "--output=/cache/help/q.md",
-                "/w/q.ql"
-            ]
+
+        // Cap drops the oldest run even when sorted by Name.
+        let mut by_name = History::default();
+        for i in 0..History::CAP as u64 {
+            by_name.push(run("q.ql", i + 1, RunStatus::Succeeded));
+        }
+        by_name.sort(HistSort::Name);
+        by_name.push(run("q.ql", 1000, RunStatus::Succeeded));
+        assert_eq!(by_name.entries.len(), History::CAP);
+        assert!(by_name.entries.iter().all(|e| e.started != 1));
+        assert_eq!(by_name.entries[0].started, 1000);
+
+        // Removal and output position lookup.
+        let mut rem = History::default();
+        for i in 1..=3 {
+            rem.push(run("q.ql", i, RunStatus::Succeeded));
+        }
+        rem.remove(1);
+        assert_eq!(started(&rem), [3, 1]);
+        rem.remove(7);
+        assert_eq!(started(&rem), [3, 1], "out of range is a no-op");
+        assert_eq!(rem.position(Path::new("/out/1/r.sarif")), Some(1));
+        assert_eq!(rem.position(Path::new("/out/2/r.sarif")), None);
+
+        // Renaming trims, rejects blanks/out-of-range, and keeps status mark.
+        let mut ren = History::default();
+        ren.push(entry(RunStatus::Succeeded));
+        assert_eq!(ren.rename(0, "  sqli on main  "), Ok(()));
+        assert_eq!(ren.entries[0].label(), "\u{2713} sqli on main");
+        assert_eq!(ren.entries[0].display_name(), "sqli on main");
+        assert!(ren.rename(0, "  ").is_err());
+        assert_eq!(ren.entries[0].name.as_deref(), Some("sqli on main"));
+        assert!(ren.rename(4, "x").is_err());
+        ren.entries[0].status = RunStatus::Failed(String::from("x"));
+        assert_eq!(ren.entries[0].label(), "\u{2717} sqli on main");
+
+        // Legacy JSON saved before `name`/`sort_by` still loads and omits `name`.
+        let legacy = dir.path().join("legacy.json");
+        std::fs::write(
+            &legacy,
+            r#"{"entries":[{"query":"/w/sql.ql","database":"app","started":1,"seconds":12,"status":"Succeeded","output":"/out/r.sarif"}]}"#,
+        )
+        .unwrap();
+        let loaded = History::load(&legacy);
+        assert_eq!(loaded.entries, vec![entry(RunStatus::Succeeded)]);
+        assert_eq!(loaded.sort_by, HistSort::Date);
+        loaded.save(&legacy).unwrap();
+        assert!(
+            !std::fs::read_to_string(&legacy)
+                .unwrap()
+                .contains("\"name\"")
         );
     }
 
+    /// History sorting by date, name, status, and result count (with sort
+    /// persistence and `HistSort::next`), plus compare/perf partner,
+    /// `newest_success`, and export filename helpers.
     #[test]
-    fn a_run_refers_to_its_database_by_path_else_by_name() {
+    fn history_sorting_and_partner_export_lookups() {
+        let mut h = History::default();
+        h.push(run("b.ql", 1, RunStatus::Failed(String::from("x"))));
+        h.push(run("A.ql", 2, RunStatus::Succeeded));
+        h.push(run("c.ql", 3, RunStatus::Running));
+        h.push(run("b.ql", 4, RunStatus::Succeeded));
+        assert_eq!(started(&h), [4, 3, 2, 1], "newest first by default");
+        h.sort(HistSort::Name);
+        assert_eq!(started(&h), [2, 4, 1, 3], "case-insensitive, newest first");
+        h.rename(3, "0 first").unwrap();
+        h.sort(HistSort::Name);
+        assert_eq!(started(&h), [3, 2, 4, 1], "a label sorts as its name");
+        h.sort(HistSort::Status);
+        assert_eq!(started(&h), [4, 2, 1, 3]);
+        assert_eq!(h.newest(), Some(0));
+        h.push(run("z.ql", 5, RunStatus::Failed(String::from("y"))));
+        assert_eq!(started(&h), [4, 2, 5, 1, 3]);
+        assert_eq!(h.newest(), Some(2));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        h.save(&path).unwrap();
+        assert_eq!(History::load(&path).sort_by, HistSort::Status, "saved");
+        h.sort(HistSort::Date);
+        assert_eq!(started(&h), [5, 4, 3, 2, 1]);
+        assert_eq!(HistSort::Status.next(), HistSort::Count);
+        assert_eq!(HistSort::Count.next(), HistSort::Date);
+
+        // Sort by result count and format singular/plural/missing count labels.
+        let mut counted_hist = History::default();
+        let counted = |q: &str, t: u64, n: Option<u64>| HistoryEntry {
+            results: n,
+            ..run(q, t, RunStatus::Succeeded)
+        };
+        counted_hist.push(counted("a.ql", 1, Some(3)));
+        counted_hist.push(counted("b.ql", 2, None));
+        counted_hist.push(counted("c.ql", 3, Some(40)));
+        counted_hist.push(counted("d.ql", 4, Some(3)));
+        counted_hist.sort(HistSort::Count);
+        assert_eq!(
+            started(&counted_hist),
+            [3, 4, 1, 2],
+            "most first, uncounted last"
+        );
+        assert!(
+            counted_hist.entries[0]
+                .label()
+                .ends_with("12s \u{b7} 40 results")
+        );
+        assert!(counted_hist.entries[3].label().ends_with("12s"));
+        assert!(
+            counted("e.ql", 5, Some(1))
+                .label()
+                .ends_with("\u{b7} 1 result")
+        );
+
+        // Compare / performance partners.
+        let mk = |query: &str, t: u64, status: RunStatus, out: &str| HistoryEntry {
+            query: PathBuf::from(query),
+            database: String::from("db"),
+            database_path: None,
+            started: t,
+            seconds: 1,
+            status,
+            output: PathBuf::from(out),
+            name: None,
+            results: None,
+        };
+        let partners = History {
+            entries: vec![
+                mk("q.ql", 4, RunStatus::Succeeded, "/r/4/results.csv"),
+                mk(
+                    "q.ql",
+                    3,
+                    RunStatus::Failed(String::from("x")),
+                    "/r/3/results.csv",
+                ),
+                mk("other.ql", 3, RunStatus::Succeeded, "/r/3o/results.csv"),
+                mk("q.ql", 2, RunStatus::Succeeded, "/r/2/results.sarif"),
+                mk("q.ql", 1, RunStatus::Succeeded, "/r/1/results.csv"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(partners.compare_partner(0), Some(4));
+        assert_eq!(partners.compare_partner(4), None);
+        assert_eq!(partners.compare_partner(2), None);
+        assert_eq!(partners.perf_partner(0), Some(3));
+        assert_eq!(partners.perf_partner(3), Some(4));
+        assert_eq!(partners.perf_partner(4), None);
+        assert_eq!(partners.perf_partner(2), None);
+        assert_eq!(partners.perf_partner(9), None);
+
+        // `newest_success` and `export_file_name`.
+        let mut exp = History {
+            entries: vec![
+                mk(
+                    "/w/q.ql",
+                    5,
+                    RunStatus::Failed(String::from("x")),
+                    "/r/results.csv",
+                ),
+                mk("/w/q.ql", 3, RunStatus::Succeeded, "/r/results.csv"),
+                mk("/w/q.ql", 4, RunStatus::Running, "/r/results.csv"),
+                mk("/w/q.ql", 1, RunStatus::Succeeded, "/r/results.csv"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(exp.newest_success(), Some(1));
+        exp.entries.remove(1);
+        exp.entries.remove(2);
+        assert_eq!(exp.newest_success(), None);
+        assert_eq!(
+            export_file_name(Path::new("/w/q.ql"), Path::new("/r/results.sarif")),
+            "q-results.sarif"
+        );
+        assert_eq!(
+            export_file_name(Path::new("/w/s.qls"), Path::new("/r/results.csv")),
+            "s-results.csv"
+        );
+    }
+
+    /// #578: `refers_to` matches runs by canonical database path when recorded
+    /// (falling back to names), and `adopt_legacy` pins unpinned runs without
+    /// altering already-pinned ones.
+    #[test]
+    fn history_database_references_and_legacy_path_adoption() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("app");
         std::fs::create_dir_all(&db).unwrap();
@@ -1926,12 +2156,7 @@ mod tests {
         e.database_path = Some(tmp.path().join("x/../app"));
         assert!(e.refers_to(&db, &["renamed"]), "a path survives a rename");
         assert!(!e.refers_to(&tmp.path().join("other"), &["app"]));
-    }
 
-    /// #578: runs that only named their database get its path before a
-    /// rename, and runs that already have a path are left alone.
-    #[test]
-    fn legacy_runs_are_pinned_to_a_database_path() {
         let mut history = History::default();
         let mut pinned = entry(RunStatus::Succeeded);
         pinned.database_path = Some(PathBuf::from("/dbs/elsewhere"));
@@ -1949,274 +2174,10 @@ mod tests {
         );
     }
 
+    /// Starter query templates for known/unknown languages, `quick_query`
+    /// generation, and `query_file_name` normalization/validation.
     #[test]
-    fn pack_files_give_a_name_and_a_language() {
-        let text = "name: \"acme/py-queries\"\nversion: 0.0.1\ndependencies:\n  codeql/python-all: \"*\"\n";
-        assert_eq!(pack_name(text).as_deref(), Some("acme/py-queries"));
-        assert_eq!(pack_language(text).as_deref(), Some("python"));
-        let lib = "name: acme/lib\nextractor: cpp\nlibraryPathDependencies: codeql/go-all\n";
-        assert_eq!(pack_language(lib).as_deref(), Some("cpp"), "extractor wins");
-        // An indented `name:` belongs to something else.
-        assert_eq!(pack_name("deps:\n  name: x\n"), None);
-        assert_eq!(pack_language("name: x\n"), None);
-        assert_eq!(
-            pack_language("dependencies:\n  - codeql/javascript-queries\n"),
-            None,
-            "only the -all library names a language"
-        );
-    }
-
-    fn write(root: &Path, rel: &str, text: &str) {
-        let p = root.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, text).unwrap();
-    }
-
-    #[test]
-    fn discover_groups_queries_under_their_nearest_pack() {
-        let dir = tempfile::tempdir().unwrap();
-        let r = dir.path();
-        write(r, "outer/qlpack.yml", "name: acme/outer\nextractor: go\n");
-        write(r, "outer/a.ql", "select 1");
-        write(
-            r,
-            "outer/inner/codeql-pack.yml",
-            "name: acme/inner\ndependencies:\n  codeql/rust-all: '*'\n",
-        );
-        write(r, "outer/inner/deep/b.ql", "select 1");
-        write(r, "unnamed/qlpack.yml", "version: 1.0.0\n");
-        write(r, "unnamed/c.ql", "select 1");
-        write(r, "loose.ql", "select 1");
-        write(r, "scratch/d.ql", "select 1");
-        write(r, "lib.qll", "predicate p() { any() }");
-        // Noise folders are never searched.
-        write(r, "node_modules/pkg/e.ql", "select 1");
-        write(r, "target/f.ql", "select 1");
-        let packs = discover(r);
-        let summary: Vec<(&str, Option<&str>, Vec<String>)> = packs
-            .iter()
-            .map(|p| {
-                (
-                    p.name.as_str(),
-                    p.language.as_deref(),
-                    p.queries
-                        .iter()
-                        .map(|q| q.strip_prefix(&p.dir).unwrap().display().to_string())
-                        .collect(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("acme/inner", Some("rust"), vec![String::from("deep/b.ql")]),
-                ("acme/outer", Some("go"), vec![String::from("a.ql")]),
-                ("unnamed", None, vec![String::from("c.ql")]),
-                (
-                    NO_PACK,
-                    None,
-                    vec![String::from("loose.ql"), String::from("scratch/d.ql")]
-                ),
-            ]
-        );
-        assert_eq!(packs[3].dir, r);
-        assert!(discover(&r.join("missing")).is_empty());
-    }
-
-    fn entry(status: RunStatus) -> HistoryEntry {
-        HistoryEntry {
-            query: PathBuf::from("/w/sql.ql"),
-            database: String::from("app"),
-            database_path: None,
-            started: 1,
-            seconds: 12,
-            status,
-            output: PathBuf::from("/out/r.sarif"),
-            name: None,
-            results: None,
-        }
-    }
-
-    #[test]
-    fn history_labels_say_how_each_run_went() {
-        assert_eq!(
-            entry(RunStatus::Succeeded).label(),
-            "\u{2713} sql.ql \u{b7} app \u{b7} 12s"
-        );
-        assert_eq!(
-            entry(RunStatus::Failed(String::from("bad query"))).label(),
-            "\u{2717} sql.ql \u{b7} app \u{b7} failed: bad query"
-        );
-        assert_eq!(
-            entry(RunStatus::Running).label(),
-            "\u{2026} sql.ql \u{b7} app \u{b7} running"
-        );
-    }
-
-    #[test]
-    fn history_is_newest_first_capped_and_survives_a_round_trip() {
-        let mut h = History::default();
-        for i in 0..(History::CAP as u64 + 5) {
-            let mut e = entry(RunStatus::Succeeded);
-            e.started = i;
-            h.push(e);
-        }
-        assert_eq!(h.entries.len(), History::CAP);
-        assert_eq!(h.entries[0].started, History::CAP as u64 + 4);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("h/history.json");
-        h.save(&path).unwrap();
-        assert_eq!(History::load(&path), h);
-        assert_eq!(
-            History::load(&dir.path().join("missing.json")),
-            History::default()
-        );
-    }
-
-    fn run(query: &str, started: u64, status: RunStatus) -> HistoryEntry {
-        HistoryEntry {
-            query: PathBuf::from("/w").join(query),
-            started,
-            status,
-            output: PathBuf::from(format!("/out/{started}/r.sarif")),
-            ..entry(RunStatus::Succeeded)
-        }
-    }
-
-    fn started(h: &History) -> Vec<u64> {
-        h.entries.iter().map(|e| e.started).collect()
-    }
-
-    #[test]
-    fn a_history_entry_is_removed_by_index() {
-        let mut h = History::default();
-        for i in 1..=3 {
-            h.push(run("q.ql", i, RunStatus::Succeeded));
-        }
-        h.remove(1);
-        assert_eq!(started(&h), [3, 1]);
-        h.remove(7);
-        assert_eq!(started(&h), [3, 1], "out of range is a no-op");
-        assert_eq!(h.position(Path::new("/out/1/r.sarif")), Some(1));
-        assert_eq!(h.position(Path::new("/out/2/r.sarif")), None);
-    }
-
-    #[test]
-    fn a_renamed_entry_shows_its_label_but_never_a_blank_one() {
-        let mut h = History::default();
-        h.push(entry(RunStatus::Succeeded));
-        assert_eq!(h.rename(0, "  sqli on main  "), Ok(()));
-        assert_eq!(h.entries[0].label(), "\u{2713} sqli on main");
-        assert_eq!(h.entries[0].display_name(), "sqli on main");
-        assert!(h.rename(0, "  ").is_err());
-        assert_eq!(h.entries[0].name.as_deref(), Some("sqli on main"));
-        assert!(h.rename(4, "x").is_err());
-        h.entries[0].status = RunStatus::Failed(String::from("x"));
-        assert_eq!(h.entries[0].label(), "\u{2717} sqli on main");
-    }
-
-    #[test]
-    fn history_saved_before_labels_and_sorting_still_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.json");
-        std::fs::write(
-            &path,
-            r#"{"entries":[{"query":"/w/sql.ql","database":"app","started":1,"seconds":12,"status":"Succeeded","output":"/out/r.sarif"}]}"#,
-        )
-        .unwrap();
-        let h = History::load(&path);
-        assert_eq!(h.entries, vec![entry(RunStatus::Succeeded)]);
-        assert_eq!(h.sort_by, HistSort::Date);
-        // An unrenamed entry saves without the field.
-        h.save(&path).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"name\""));
-    }
-
-    #[test]
-    fn history_sorts_by_date_name_or_status_and_keeps_the_order() {
-        let mut h = History::default();
-        h.push(run("b.ql", 1, RunStatus::Failed(String::from("x"))));
-        h.push(run("A.ql", 2, RunStatus::Succeeded));
-        h.push(run("c.ql", 3, RunStatus::Running));
-        h.push(run("b.ql", 4, RunStatus::Succeeded));
-        assert_eq!(started(&h), [4, 3, 2, 1], "newest first by default");
-        h.sort(HistSort::Name);
-        assert_eq!(started(&h), [2, 4, 1, 3], "case-insensitive, newest first");
-        h.rename(3, "0 first").unwrap();
-        h.sort(HistSort::Name);
-        assert_eq!(started(&h), [3, 2, 4, 1], "a label sorts as its name");
-        h.sort(HistSort::Status);
-        assert_eq!(started(&h), [4, 2, 1, 3]);
-        assert_eq!(h.newest(), Some(0));
-        // A new run takes its place in the chosen order.
-        h.push(run("z.ql", 5, RunStatus::Failed(String::from("y"))));
-        assert_eq!(started(&h), [4, 2, 5, 1, 3]);
-        assert_eq!(h.newest(), Some(2));
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.json");
-        h.save(&path).unwrap();
-        assert_eq!(History::load(&path).sort_by, HistSort::Status, "saved");
-        h.sort(HistSort::Date);
-        assert_eq!(started(&h), [5, 4, 3, 2, 1]);
-        assert_eq!(HistSort::Status.next(), HistSort::Count);
-        assert_eq!(HistSort::Count.next(), HistSort::Date);
-    }
-
-    #[test]
-    fn history_sorts_by_result_count_and_labels_show_it() {
-        let mut h = History::default();
-        let counted = |q: &str, t: u64, n: Option<u64>| HistoryEntry {
-            results: n,
-            ..run(q, t, RunStatus::Succeeded)
-        };
-        h.push(counted("a.ql", 1, Some(3)));
-        h.push(counted("b.ql", 2, None));
-        h.push(counted("c.ql", 3, Some(40)));
-        h.push(counted("d.ql", 4, Some(3)));
-        h.sort(HistSort::Count);
-        assert_eq!(started(&h), [3, 4, 1, 2], "most first, uncounted last");
-        assert!(h.entries[0].label().ends_with("12s \u{b7} 40 results"));
-        assert!(h.entries[3].label().ends_with("12s"), "no count, no suffix");
-        assert!(
-            counted("e.ql", 5, Some(1))
-                .label()
-                .ends_with("\u{b7} 1 result")
-        );
-    }
-
-    #[test]
-    fn results_are_counted_from_a_table_or_a_sarif_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let csv = dir.path().join("results.csv");
-        std::fs::write(&csv, "col0,col1\n1,\"two\nlines\"\n3,x\n").unwrap();
-        assert_eq!(count_results(&csv), Some(2), "a quoted newline is one row");
-        std::fs::write(&csv, "col0\n").unwrap();
-        assert_eq!(count_results(&csv), Some(0));
-        let sarif = dir.path().join("results.sarif");
-        std::fs::write(
-            &sarif,
-            r#"{"version":"2.1.0","runs":[{"results":[{},{}]},{"results":[{}]},{}]}"#,
-        )
-        .unwrap();
-        assert_eq!(count_results(&sarif), Some(3));
-        assert_eq!(count_results(&dir.path().join("missing.sarif")), None);
-    }
-
-    #[test]
-    fn the_cap_drops_the_oldest_run_in_any_order() {
-        let mut h = History::default();
-        for i in 0..History::CAP as u64 {
-            h.push(run("q.ql", i + 1, RunStatus::Succeeded));
-        }
-        h.sort(HistSort::Name);
-        h.push(run("q.ql", 1000, RunStatus::Succeeded));
-        assert_eq!(h.entries.len(), History::CAP);
-        assert!(h.entries.iter().all(|e| e.started != 1), "the oldest went");
-        assert_eq!(h.entries[0].started, 1000);
-    }
-
-    #[test]
-    fn a_template_imports_each_languages_library() {
+    fn query_templates_quick_query_and_file_names() {
         for (lang, module) in [
             ("python", "python"),
             ("cpp", "cpp"),
@@ -2243,10 +2204,7 @@ mod tests {
             assert_eq!(query_kind(&q).as_deref(), Some("problem"));
             assert_eq!(output_for(&q), Output::Sarif);
         }
-    }
 
-    #[test]
-    fn a_template_in_no_known_language_imports_nothing() {
         for lang in [None, Some("cobol")] {
             let q = query_template(lang, "hello");
             assert!(!q.contains("import"), "{q}");
@@ -2254,10 +2212,13 @@ mod tests {
             assert!(q.ends_with("select \"Hello, world!\"\n"), "{q}");
             assert_eq!(query_kind(&q), None);
         }
-    }
 
-    #[test]
-    fn query_names_become_file_names_or_are_refused() {
+        let (pack, query) = quick_query("python");
+        assert!(pack.contains("name: croft/quick-query-python\n"));
+        assert!(pack.contains("  codeql/python-all: \"*\"\n"));
+        assert!(query.contains("\nimport python\n"));
+        assert_eq!(output_for(&query), Output::Table);
+
         assert_eq!(query_file_name(" sqli ").as_deref(), Ok("sqli.ql"));
         assert_eq!(query_file_name("sqli.ql").as_deref(), Ok("sqli.ql"));
         assert_eq!(query_file_name("a.b").as_deref(), Ok("a.b.ql"));
@@ -2266,49 +2227,54 @@ mod tests {
         }
     }
 
+    /// `scaffold_query` writes starter queries without overwriting existing
+    /// files, rejects invalid names, and creates a `qlpack.yml` only when a
+    /// language is known and no pack file exists within the workspace root.
     #[test]
-    fn scaffolding_writes_the_query_and_never_overwrites() {
+    fn scaffold_query_writes_once_and_creates_pack_only_when_needed() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        let root = tmp.path().join("existing");
         write(
-            root,
+            &root,
             "pack/qlpack.yml",
             "name: acme/py\nextractor: python\n",
         );
         let dir = root.join("pack/sub");
-        let path = scaffold_query(root, &dir, "sqli.ql", Some("python")).unwrap();
+        let path = scaffold_query(&root, &dir, "sqli.ql", Some("python")).unwrap();
         assert_eq!(path, dir.join("sqli.ql"));
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, query_template(Some("python"), "sqli"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            query_template(Some("python"), "sqli")
+        );
         assert!(
             !dir.join("qlpack.yml").exists(),
             "the pack above already covers it"
         );
         std::fs::write(&path, "mine").unwrap();
-        let e = scaffold_query(root, &dir, "sqli", Some("python")).unwrap_err();
+        let e = scaffold_query(&root, &dir, "sqli", Some("python")).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
-        let e = scaffold_query(root, &dir, "a/b", Some("python")).unwrap_err();
+        let e = scaffold_query(&root, &dir, "a/b", Some("python")).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(scaffold_query(root, &dir, " ", None).is_err());
-    }
+        assert!(scaffold_query(&root, &dir, " ", None).is_err());
 
-    #[test]
-    fn scaffolding_adds_a_pack_file_only_when_one_is_needed_and_possible() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("My App");
-        scaffold_query(&root, &root, "loose", None).unwrap();
-        assert!(!root.join("qlpack.yml").exists(), "no language, no pack");
-        let path = scaffold_query(&root, &root, "hello", Some("go")).unwrap();
-        let pack = std::fs::read_to_string(root.join("qlpack.yml")).unwrap();
+        let app_root = tmp.path().join("My App");
+        scaffold_query(&app_root, &app_root, "loose", None).unwrap();
+        assert!(
+            !app_root.join("qlpack.yml").exists(),
+            "no language, no pack"
+        );
+        let path = scaffold_query(&app_root, &app_root, "hello", Some("go")).unwrap();
+        let pack = std::fs::read_to_string(app_root.join("qlpack.yml")).unwrap();
         assert_eq!(
             pack,
             "name: my-app/queries\nversion: 0.0.1\ndependencies:\n  codeql/go-all: \"*\"\n"
         );
         assert_eq!(pack_language(&pack).as_deref(), Some("go"));
-        let packs = discover(&root);
+        let packs = discover(&app_root);
         assert_eq!(packs[0].name, "my-app/queries");
         assert!(packs[0].queries.contains(&path));
+
         // A pack file above the workspace root does not count.
         write(tmp.path(), "outer/codeql-pack.yml", "name: x/y\n");
         let inner = tmp.path().join("outer/ws");

@@ -843,47 +843,36 @@ mod tests {
         }
     }
 
+    /// Lower-layer Gboard layout fills every row, orders rows top-to-bottom,
+    /// flanks home letters with small edge arrows, and puts F1..F10 on the strip.
     #[test]
-    fn layout_fills_band_and_every_row_hit_tests() {
+    fn gboard_layout_row_order_and_key_placement() {
         let mut osk = Osk::new();
         osk.layout(band());
         assert_eq!(osk.last_area, band());
-        // Every row of the band carries at least one tappable key.
         for row in band().y..band().y + OSK_ROWS {
             assert!(
                 (0..80).any(|col| osk.key_at(col, row).is_some()),
                 "row {row} has no keys"
             );
         }
-        // The lower layer exposes the three Gboard letter rows. Digits are
-        // NOT on the lower layer (they live behind `?123`, like Gboard).
-        for c in ['a', 'q', 'z', 'p', 'l', 'm'] {
+
+        // Lower layer exposes letters and permanent comma/period, not digits.
+        for c in ['a', 'q', 'z', 'p', 'l', 'm', ',', '.', ' '] {
             assert!(
                 osk.rect_for(OskKey::Char(c)).is_some(),
-                "missing letter {c:?} on lower layer"
+                "missing {c:?} on lower layer"
             );
         }
         assert!(
             osk.rect_for(OskKey::Char('1')).is_none(),
             "digits live behind ?123, not on the lower layer"
         );
-        // Comma and period are permanent on the letter page (no longer
-        // hidden behind ?123), parked at opposite ends of the bottom row.
-        for c in [',', '.'] {
-            assert!(
-                osk.rect_for(OskKey::Char(c)).is_some(),
-                "{c:?} is a permanent bottom-row key on the letter page"
-            );
-        }
-        // The space bar is always present.
-        assert!(osk.rect_for(OskKey::Char(' ')).is_some());
-        // Structural keys are always present.
         for k in [
             OskKey::Code(KeyCode::Esc),
             OskKey::Code(KeyCode::Enter),
             OskKey::Code(KeyCode::Backspace),
             OskKey::Code(KeyCode::Tab),
-            OskKey::Char(' '),
             OskKey::Shift,
             OskKey::Ctrl,
             OskKey::Alt,
@@ -896,53 +885,118 @@ mod tests {
         ] {
             assert!(osk.rect_for(k).is_some(), "missing key {k:?}");
         }
-        // All ten function keys are present on the top strip.
-        for n in 1u8..=10 {
-            assert!(
-                osk.rect_for(OskKey::Fn(n)).is_some(),
-                "missing function key F{n}"
-            );
-        }
-        // rect_for and key_at agree: the center of the `a` key hits `a`.
-        let r = osk.rect_for(OskKey::Char('a')).unwrap();
-        assert_eq!(osk.key_at(r.x + r.width / 2, r.y), Some(OskKey::Char('a')));
-    }
 
-    #[test]
-    fn rows_follow_gboard_order() {
-        let mut osk = Osk::new();
-        osk.layout(band());
-        // Row 0 is the croft top strip (esc on the far left); rows 1-3 are
-        // the three Gboard letter rows; row 4 is the bottom row.
-        let y_of = |k: OskKey| osk.rect_for(k).unwrap().y;
-        let esc_y = y_of(OskKey::Code(KeyCode::Esc));
-        let q_y = y_of(OskKey::Char('q'));
-        let a_y = y_of(OskKey::Char('a'));
-        let z_y = y_of(OskKey::Char('z'));
-        let space_y = y_of(OskKey::Char(' '));
-        assert!(
-            esc_y < q_y && q_y < a_y && a_y < z_y && z_y < space_y,
-            "rows must descend: strip < qwerty < home < zxcvbnm < bottom"
-        );
-        // Gboard row 3: shift on the far left, backspace on the far right,
-        // flanking z..m.
-        let shift = osk.rect_for(OskKey::Shift).unwrap();
+        // rect_for and key_at agree at a key's center.
+        let a = osk.rect_for(OskKey::Char('a')).unwrap();
+        assert_eq!(osk.key_at(a.x + a.width / 2, a.y), Some(OskKey::Char('a')));
+
+        // Vertical Gboard order: top strip < qwerty < home < zxcvbnm < bottom.
+        let esc = osk.rect_for(OskKey::Code(KeyCode::Esc)).unwrap();
+        let q = osk.rect_for(OskKey::Char('q')).unwrap();
         let z = osk.rect_for(OskKey::Char('z')).unwrap();
         let m = osk.rect_for(OskKey::Char('m')).unwrap();
+        let space = osk.rect_for(OskKey::Char(' ')).unwrap();
+        assert!(
+            esc.y < q.y && q.y < a.y && a.y < z.y && z.y < space.y,
+            "rows must descend: strip < qwerty < home < zxcvbnm < bottom"
+        );
+
+        // Row 3: Shift left of z, Backspace right of m.
+        let shift = osk.rect_for(OskKey::Shift).unwrap();
         let bksp = osk.rect_for(OskKey::Code(KeyCode::Backspace)).unwrap();
         assert_eq!(shift.y, z.y, "shift shares the zxcvbnm row");
         assert_eq!(bksp.y, z.y, "backspace shares the zxcvbnm row");
+        assert!(shift.x < z.x && m.x < bksp.x);
+
+        // Home row: small edge arrows flank a..l and are narrower than letters.
+        let lr = osk.rect_for(OskKey::ArrowLR).unwrap();
+        let ud = osk.rect_for(OskKey::ArrowUD).unwrap();
+        let l = osk.rect_for(OskKey::Char('l')).unwrap();
+        assert_eq!(lr.y, a.y);
+        assert_eq!(ud.y, a.y);
+        assert!(lr.x < a.x && ud.x > l.x);
         assert!(
-            shift.x < z.x && m.x < bksp.x,
-            "shift left of z, backspace right of m"
+            lr.width < a.width && ud.width < a.width,
+            "edge arrows ({}, {}) must be narrower than a letter ({})",
+            lr.width,
+            ud.width,
+            a.width
         );
+
+        // Top strip: F1..F10 in ascending x order right of Tab, cutoff at F10,
+        // narrower than letters.
+        let tab = osk.rect_for(OskKey::Code(KeyCode::Tab)).unwrap();
+        let mut prev_x = tab.x;
+        for n in 1u8..=10 {
+            let f = osk.rect_for(OskKey::Fn(n)).unwrap();
+            assert_eq!(f.y, esc.y, "F{n} rides the top strip");
+            assert!(f.x > prev_x, "F{n} must sit right of the previous key");
+            prev_x = f.x;
+        }
+        assert!(osk.rect_for(OskKey::Fn(11)).is_none(), "cutoff is F10");
+        let f1 = osk.rect_for(OskKey::Fn(1)).unwrap();
+        assert!(f1.width < q.width, "F1 must be narrower than a letter");
     }
 
+    /// Bottom row flanks a shortened space bar with ctrl/alt, parks comma right
+    /// of the layer toggle and period left of Enter on every layer, and places
+    /// the voice mic immediately after the left alt (in the left split cluster).
     #[test]
-    fn mic_sits_immediately_right_of_the_left_alt_in_both_layouts() {
-        // Merged and split bottom rows both flow through `bottom()`, so the
-        // mic lands right after the left alt in each. (The left alt is the
-        // first `Alt`; the right alt flanks the space on the other side.)
+    fn bottom_row_modifiers_punctuation_and_mic_placement() {
+        for symbols in [false, true] {
+            let mut osk = Osk::new();
+            if symbols {
+                osk.tap(OskKey::Symbols);
+                assert_eq!(osk.layer, OskLayer::Symbols);
+            }
+            osk.layout(band());
+            let toggle = osk.rect_for(OskKey::Symbols).unwrap();
+            let comma = osk.rect_for(OskKey::Char(',')).unwrap();
+            let alt = osk.rect_for(OskKey::Alt).unwrap();
+            let mic = osk.rect_for(OskKey::Voice).unwrap();
+            let space = osk.rect_for(OskKey::Char(' ')).unwrap();
+            let period = osk.rect_for(OskKey::Char('.')).unwrap();
+            let enter = osk.rect_for(OskKey::Code(KeyCode::Enter)).unwrap();
+
+            assert_eq!(osk.count_of(OskKey::Ctrl), 2, "ctrl on both sides");
+            assert_eq!(osk.count_of(OskKey::Alt), 2, "alt on both sides");
+            for r in [toggle, comma, alt, mic, period, enter] {
+                assert_eq!(r.y, space.y, "bottom-row keys share one y");
+            }
+            assert!(toggle.x < comma.x && comma.x < space.x);
+            assert!(alt.x < mic.x && mic.x < space.x);
+            assert!(space.x < period.x && period.x < enter.x);
+            assert!(
+                !osk.keys
+                    .iter()
+                    .any(|(r, _)| r.y == comma.y && r.x > toggle.x && r.x < comma.x),
+                "comma sits immediately right of the layer toggle"
+            );
+            assert!(
+                !osk.keys
+                    .iter()
+                    .any(|(r, _)| r.y == period.y && r.x > period.x && r.x < enter.x),
+                "period sits immediately left of Enter"
+            );
+
+            let ctrl_xs: Vec<u16> = osk
+                .keys
+                .iter()
+                .filter(|(_, k)| *k == OskKey::Ctrl)
+                .map(|(r, _)| r.x)
+                .collect();
+            assert!(
+                ctrl_xs.iter().any(|&x| x < space.x) && ctrl_xs.iter().any(|&x| x > space.x),
+                "a ctrl sits on each side of the space bar"
+            );
+            assert!(
+                u32::from(space.width) < u32::from(band().width) / 2,
+                "space bar is shortened for flanking modifiers"
+            );
+        }
+
+        // Slot ordering in both merged and split layouts: mic follows left alt
+        // and lands before the split gap (left thumb cluster).
         for split in [false, true] {
             let rows = rows_for(OskLayer::Lower, false, split);
             let bottom = rows.last().expect("bottom row");
@@ -953,372 +1007,33 @@ mod tests {
             assert_eq!(
                 bottom[alt_idx + 1].key,
                 OskKey::Voice,
-                "mic must sit immediately right of the left alt (split={split})"
+                "mic follows left alt (split={split})"
             );
-        }
-    }
-
-    #[test]
-    fn mic_is_in_the_left_thumb_cluster_when_split() {
-        // The split gap divides the two thumb clusters; the mic must fall in
-        // the left one (before the gap) so it eats into the left space half.
-        let rows = rows_for(OskLayer::Lower, false, true);
-        let bottom = rows.last().expect("bottom row");
-        let mic_idx = bottom
-            .iter()
-            .position(|s| s.key == OskKey::Voice)
-            .expect("mic");
-        let gap_idx = bottom
-            .iter()
-            .position(|s| s.key == OskKey::Gap)
-            .expect("split gap");
-        assert!(
-            mic_idx < gap_idx,
-            "mic must be in the left thumb cluster, before the split gap"
-        );
-    }
-
-    #[test]
-    fn mic_sits_between_the_left_alt_and_the_space_bar_on_screen() {
-        let mut osk = Osk::new();
-        osk.layout(band());
-        let alt = osk.rect_for(OskKey::Alt).expect("left alt"); // first match
-        let mic = osk.rect_for(OskKey::Voice).expect("mic");
-        let space = osk.rect_for(OskKey::Char(' ')).expect("space");
-        assert_eq!(
-            mic.y, space.y,
-            "mic rides the bottom row with the space bar"
-        );
-        assert!(
-            alt.x < mic.x && mic.x < space.x,
-            "mic renders between the left alt and the space bar"
-        );
-    }
-
-    #[test]
-    fn tapping_the_mic_emits_no_key_event() {
-        // Voice is push-to-talk, handled by the app on press/release; the tap
-        // itself must not synthesize a keystroke.
-        let mut osk = Osk::new();
-        assert_eq!(osk.tap(OskKey::Voice), None);
-    }
-
-    #[test]
-    fn home_row_has_small_edge_arrows_flanking_the_letters() {
-        let mut osk = Osk::new();
-        osk.layout(band());
-        let lr = osk.rect_for(OskKey::ArrowLR).unwrap();
-        let ud = osk.rect_for(OskKey::ArrowUD).unwrap();
-        let a = osk.rect_for(OskKey::Char('a')).unwrap();
-        let l = osk.rect_for(OskKey::Char('l')).unwrap();
-        // Both arrows share the home row, ←/→ left of `a`, ↑/↓ right of `l`.
-        assert_eq!(lr.y, a.y, "the left arrow rides the home row");
-        assert_eq!(ud.y, a.y, "the right arrow rides the home row");
-        assert!(lr.x < a.x, "←/→ sits left of `a`");
-        assert!(ud.x > l.x, "↑/↓ sits right of `l`");
-        // They are SMALL keys: narrower than an ordinary letter key.
-        assert!(
-            lr.width < a.width && ud.width < a.width,
-            "edge arrows ({}, {}) must be narrower than a letter ({})",
-            lr.width,
-            ud.width,
-            a.width
-        );
-    }
-
-    #[test]
-    fn edge_arrows_emit_left_up_and_flip_to_right_down_under_shift() {
-        let mut osk = Osk::new();
-        // Default (no shift): ← emits Left, ↑ emits Up.
-        let ev = osk.tap(OskKey::ArrowLR).unwrap();
-        assert_eq!(ev.code, KeyCode::Left);
-        let ev = osk.tap(OskKey::ArrowUD).unwrap();
-        assert_eq!(ev.code, KeyCode::Up);
-
-        // With shift held the left/up keys flip to Right/Down. The one-shot
-        // shift is consumed by the tap, so re-arm shift before each.
-        osk.tap(OskKey::Shift);
-        let ev = osk.tap(OskKey::ArrowLR).unwrap();
-        assert_eq!(ev.code, KeyCode::Right, "shift flips ←/→ to Right");
-        assert_eq!(osk.layer, OskLayer::Lower, "the one-shot shift is consumed");
-        osk.tap(OskKey::Shift);
-        let ev = osk.tap(OskKey::ArrowUD).unwrap();
-        assert_eq!(ev.code, KeyCode::Down, "shift flips ↑/↓ to Down");
-
-        // Under caps lock the flip holds across taps without re-arming.
-        osk.tap(OskKey::Shift);
-        osk.tap(OskKey::Shift); // double-tap -> caps lock
-        assert!(osk.caps);
-        assert_eq!(osk.tap(OskKey::ArrowLR).unwrap().code, KeyCode::Right);
-        assert_eq!(osk.tap(OskKey::ArrowUD).unwrap().code, KeyCode::Down);
-        assert!(osk.caps, "caps lock persists across arrow taps");
-    }
-
-    #[test]
-    fn edge_arrow_labels_flip_with_shift_state() {
-        // Lower layer: the labels read ← and ↑.
-        let rows = rows_for(OskLayer::Lower, false, false);
-        let label_of = |key: OskKey| {
-            rows.iter()
-                .flatten()
-                .find(|s| s.key == key)
-                .map(|s| s.label.clone())
-                .unwrap()
-        };
-        assert_eq!(label_of(OskKey::ArrowLR), "←");
-        assert_eq!(label_of(OskKey::ArrowUD), "↑");
-        // Upper / caps: the labels flip to → and ↓.
-        for rows in [
-            rows_for(OskLayer::Upper, false, false),
-            rows_for(OskLayer::Lower, true, false),
-        ] {
-            let label_of = |key: OskKey| {
-                rows.iter()
-                    .flatten()
-                    .find(|s| s.key == key)
-                    .map(|s| s.label.clone())
-                    .unwrap()
-            };
-            assert_eq!(label_of(OskKey::ArrowLR), "→");
-            assert_eq!(label_of(OskKey::ArrowUD), "↓");
-        }
-    }
-
-    #[test]
-    fn function_row_spans_f1_to_f10_on_the_top_strip() {
-        let mut osk = Osk::new();
-        osk.layout(band());
-        let esc = osk.rect_for(OskKey::Code(KeyCode::Esc)).unwrap();
-        let tab = osk.rect_for(OskKey::Code(KeyCode::Tab)).unwrap();
-        // F1..F10 all sit on the top strip, in ascending left-to-right order,
-        // to the right of Tab.
-        let mut prev_x = tab.x;
-        for n in 1u8..=10 {
-            let f = osk.rect_for(OskKey::Fn(n)).unwrap();
-            assert_eq!(f.y, esc.y, "F{n} rides the top strip");
-            assert!(f.x > prev_x, "F{n} must sit right of the previous key");
-            prev_x = f.x;
-        }
-        // No F11/F12: the cutoff is F10.
-        assert!(osk.rect_for(OskKey::Fn(11)).is_none(), "cutoff is F10");
-        // Function keys are SMALL: narrower than a letter key.
-        let q = osk.rect_for(OskKey::Char('q')).unwrap();
-        let f1 = osk.rect_for(OskKey::Fn(1)).unwrap();
-        assert!(
-            f1.width < q.width,
-            "F1 ({}) must be narrower than a letter ({})",
-            f1.width,
-            q.width
-        );
-    }
-
-    #[test]
-    fn function_keys_emit_their_function_keycode() {
-        let mut osk = Osk::new();
-        for n in 1u8..=10 {
-            let ev = osk.tap(OskKey::Fn(n)).unwrap();
-            assert_eq!(ev.code, KeyCode::F(n), "F{n} must emit KeyCode::F({n})");
-            assert_eq!(ev.modifiers, KeyModifiers::NONE);
-        }
-    }
-
-    #[test]
-    fn bottom_row_flanks_a_shortened_space_with_ctrl_and_alt() {
-        let mut osk = Osk::new();
-        osk.layout(band());
-        // Letter-page bottom row: ?123 ctrl alt [space] alt ctrl ⏎.
-        let sym = osk.rect_for(OskKey::Symbols).unwrap();
-        let space = osk.rect_for(OskKey::Char(' ')).unwrap();
-        let enter = osk.rect_for(OskKey::Code(KeyCode::Enter)).unwrap();
-        // Two ctrl and two alt keys flank the space bar.
-        assert_eq!(osk.count_of(OskKey::Ctrl), 2, "ctrl on both sides of space");
-        assert_eq!(osk.count_of(OskKey::Alt), 2, "alt on both sides of space");
-        // They all share the bottom row.
-        for (_, k) in [
-            (sym, OskKey::Symbols),
-            (space, OskKey::Char(' ')),
-            (enter, OskKey::Code(KeyCode::Enter)),
-        ] {
-            assert_eq!(osk.rect_for(k).unwrap().y, sym.y);
-        }
-        // Order across the row: ?123 < (left ctrl/alt) < space < (right
-        // alt/ctrl) < enter.
-        assert!(
-            sym.x < space.x && space.x < enter.x,
-            "?123 .. space .. enter"
-        );
-        // The two ctrls straddle the space bar.
-        let ctrl_xs: Vec<u16> = osk
-            .keys
-            .iter()
-            .filter(|(_, k)| *k == OskKey::Ctrl)
-            .map(|(r, _)| r.x)
-            .collect();
-        assert!(
-            ctrl_xs.iter().any(|&x| x < space.x) && ctrl_xs.iter().any(|&x| x > space.x),
-            "a ctrl sits on each side of the space bar"
-        );
-        // The space bar is shortened: still the widest key but it shares the
-        // row with six other keys, so it is far from spanning the band.
-        assert!(
-            (space.width as u32) < (band().width as u32) / 2,
-            "the space bar is shortened to make room for the flanking modifiers"
-        );
-    }
-
-    #[test]
-    fn comma_sits_right_of_the_layer_toggle_and_period_left_of_enter() {
-        // The bottom row reads `?123 , ctrl alt space alt ctrl . ⏎` on every
-        // layer, so each thumb has punctuation without crossing the board:
-        // comma immediately right of the layer toggle, period immediately
-        // left of Enter. Verified on both the letter page and the ?123 page.
-        for layer_tap in [false, true] {
-            let mut osk = Osk::new();
-            if layer_tap {
-                osk.tap(OskKey::Symbols);
-                assert_eq!(osk.layer, OskLayer::Symbols);
+            if split {
+                let gap_idx = bottom
+                    .iter()
+                    .position(|s| s.key == OskKey::Gap)
+                    .expect("split gap");
+                assert!(
+                    alt_idx + 1 < gap_idx,
+                    "mic must sit in the left thumb cluster"
+                );
             }
-            osk.layout(band());
-            let toggle = osk.rect_for(OskKey::Symbols).unwrap();
-            let comma = osk.rect_for(OskKey::Char(',')).unwrap();
-            let period = osk.rect_for(OskKey::Char('.')).unwrap();
-            let enter = osk.rect_for(OskKey::Code(KeyCode::Enter)).unwrap();
-            let space = osk.rect_for(OskKey::Char(' ')).unwrap();
-            // All on the bottom row.
-            assert_eq!(comma.y, space.y, "comma shares the bottom row");
-            assert_eq!(period.y, space.y, "period shares the bottom row");
-            // Comma is wedged between the layer toggle and the space bar,
-            // right of the toggle; period between the space bar and Enter,
-            // left of Enter. No other key sits between toggle and comma.
-            assert!(
-                comma.x > toggle.x,
-                "comma sits right of the ?123/abc toggle"
-            );
-            assert!(comma.x < space.x, "comma stays left of the space bar");
-            assert!(period.x > space.x, "period stays right of the space bar");
-            assert!(period.x < enter.x, "period sits left of Enter");
-            let between_toggle_and_comma = osk
-                .keys
-                .iter()
-                .any(|(r, _)| r.y == comma.y && r.x > toggle.x && r.x < comma.x);
-            assert!(
-                !between_toggle_and_comma,
-                "comma is immediately right of the layer toggle"
-            );
-            let between_period_and_enter = osk
-                .keys
-                .iter()
-                .any(|(r, _)| r.y == period.y && r.x > period.x && r.x < enter.x);
-            assert!(
-                !between_period_and_enter,
-                "period is immediately left of Enter"
-            );
         }
     }
 
+    /// Band height scales with frame height, wide bands pin capped structural
+    /// keys so letters absorb slack, and tall bands give every key (including
+    /// Enter) full single-row hit targets.
     #[test]
-    fn plain_char_tap_synthesizes_unmodified_key_event() {
-        let mut osk = Osk::new();
-        let ev = osk
-            .tap(OskKey::Char('a'))
-            .expect("char tap yields an event");
-        assert_eq!(ev.code, KeyCode::Char('a'));
-        assert_eq!(ev.modifiers, KeyModifiers::NONE);
-    }
-
-    #[test]
-    fn shift_is_one_shot_uppercase() {
-        let mut osk = Osk::new();
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert_eq!(osk.layer, OskLayer::Upper);
-        let ev = osk.tap(OskKey::Char('A')).unwrap();
-        assert_eq!(ev.code, KeyCode::Char('A'));
-        // One-shot: typing a character drops back to lowercase.
-        assert_eq!(osk.layer, OskLayer::Lower);
-        assert!(!osk.caps, "a single shift tap never engages caps lock");
-    }
-
-    #[test]
-    fn double_shift_tap_engages_caps_lock_gboard_style() {
-        let mut osk = Osk::new();
-        // First tap: one-shot uppercase. Second tap before typing: caps lock.
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert_eq!(osk.layer, OskLayer::Upper);
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert!(osk.caps, "a second shift tap engages caps lock");
-        // The base layer is Lower; caps drives letter case so digits/symbols
-        // are unaffected.
-        assert_eq!(osk.layer, OskLayer::Lower);
-        // A third shift tap releases the lock.
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert!(!osk.caps, "a third shift tap releases caps lock");
-        assert_eq!(osk.layer, OskLayer::Lower);
-    }
-
-    #[test]
-    fn shift_tab_synthesizes_backtab() {
-        let mut osk = Osk::new();
-        // Plain Tab is forward-tab, no modifier.
-        let ev = osk.tap(OskKey::Code(KeyCode::Tab)).unwrap();
-        assert_eq!(ev.code, KeyCode::Tab);
-        assert_eq!(ev.modifiers, KeyModifiers::NONE);
-
-        // Shift then Tab emits BackTab (the `ESC [ Z` backtab sequence) so
-        // consoles like Claude Code can cycle modes from the soft keyboard.
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert_eq!(osk.layer, OskLayer::Upper);
-        let ev = osk.tap(OskKey::Code(KeyCode::Tab)).unwrap();
-        assert_eq!(ev.code, KeyCode::BackTab);
-        // The one-shot shift is consumed, mirroring character taps.
-        assert_eq!(osk.layer, OskLayer::Lower);
-
-        // Caps lock (double-tap shift, letters-only) leaves Tab a forward-tab.
-        osk.tap(OskKey::Shift);
-        osk.tap(OskKey::Shift);
-        assert!(osk.caps);
-        let ev = osk.tap(OskKey::Code(KeyCode::Tab)).unwrap();
-        assert_eq!(ev.code, KeyCode::Tab);
-    }
-
-    #[test]
-    fn caps_lock_uppercases_letters_only_until_released() {
-        let mut osk = Osk::new();
-        // Double-tap shift engages caps lock, Gboard-style.
-        osk.tap(OskKey::Shift);
-        osk.tap(OskKey::Shift);
-        assert!(osk.caps);
-        osk.layout(band());
-        // Letters are uppercase under caps lock.
-        for c in ['A', 'Q', 'Z', 'M'] {
-            assert!(
-                osk.rect_for(OskKey::Char(c)).is_some(),
-                "missing key {c:?} under caps lock"
-            );
+    fn sizing_wide_caps_and_tall_band_geometry() {
+        for (frame_h, want) in [(40, 15), (50, 20), (30, 10), (24, 5)] {
+            assert_eq!(band_height(frame_h), want, "frame_height={frame_h}");
         }
-        assert!(
-            osk.rect_for(OskKey::Char('!')).is_none(),
-            "caps lock must not expose the symbols layer"
-        );
-        // Typing does NOT release the lock (unlike one-shot Shift).
-        let ev = osk.tap(OskKey::Char('A')).unwrap();
-        assert_eq!(ev.code, KeyCode::Char('A'));
-        assert!(osk.caps, "caps lock persists across keystrokes");
-        // A Symbols round-trip lands back on uppercase.
-        osk.tap(OskKey::Symbols);
-        osk.tap(OskKey::Symbols);
-        assert!(osk.caps);
-        // A single shift tap releases the lock.
-        assert!(osk.tap(OskKey::Shift).is_none());
-        assert!(!osk.caps);
-        assert_eq!(osk.layer, OskLayer::Lower);
-    }
 
-    #[test]
-    fn structural_keys_stop_stretching_on_wide_bands() {
+        // Wide band: structural keys pin at max_w and letters out-grow them.
         let mut osk = Osk::new();
         osk.layout(wide());
-        // Structural keys pin at their caps; letters absorb the slack and end
-        // up wider than esc, a capped top-strip key.
         assert_eq!(osk.rect_for(OskKey::Code(KeyCode::Esc)).unwrap().width, 6);
         assert_eq!(osk.rect_for(OskKey::Code(KeyCode::Tab)).unwrap().width, 7);
         assert_eq!(osk.rect_for(OskKey::Shift).unwrap().width, 9);
@@ -1330,17 +1045,10 @@ mod tests {
         );
         let q = osk.rect_for(OskKey::Char('q')).unwrap();
         let esc = osk.rect_for(OskKey::Code(KeyCode::Esc)).unwrap();
-        assert!(
-            q.width > esc.width,
-            "letters ({}) must out-grow structural keys ({}) on wide bands",
-            q.width,
-            esc.width
-        );
-    }
+        assert!(q.width > esc.width, "letters out-grow capped specials");
 
-    #[test]
-    fn enter_is_a_single_height_key_on_the_bottom_row() {
-        let mut osk = Osk::new();
+        // Tall band: multi-row keys hit-test across full height; Enter is
+        // single key-row height on the bottom right.
         let tall = Rect {
             x: 0,
             y: 20,
@@ -1348,131 +1056,35 @@ mod tests {
             height: 15,
         };
         osk.layout(tall);
-        let row_h = 15 / OSK_ROWS;
-        let enter = osk.rect_for(OskKey::Code(KeyCode::Enter)).unwrap();
+        let row_h = tall.height / OSK_ROWS;
         let a = osk.rect_for(OskKey::Char('a')).unwrap();
-        // Gboard's Enter is a plain single-row key, same height as a letter.
-        assert_eq!(enter.height, row_h, "Enter is one key-row tall");
-        assert_eq!(enter.height, a.height, "Enter matches an ordinary key");
-        // It owns the right edge of the bottom row.
-        let space = osk.rect_for(OskKey::Char(' ')).unwrap();
-        assert!(
-            enter.x > space.x,
-            "Enter sits at the bottom row's right end"
-        );
-    }
-
-    #[test]
-    fn split_layout_breaks_into_two_thumb_clusters_with_a_center_gap() {
-        let mut osk = Osk::new();
-        osk.split = true;
-        osk.layout(wide());
-        let area = wide();
-        let center = area.x + area.width / 2;
-        let row_y = |i: u16| area.y + i;
-        // The center column is dead space on every row.
-        for i in 0..OSK_ROWS {
+        assert_eq!(a.height, row_h);
+        for dy in 0..row_h {
             assert_eq!(
-                osk.key_at(center, row_y(i)),
-                None,
-                "row {i} must have a center gap"
+                osk.key_at(a.x + a.width / 2, a.y + dy),
+                Some(OskKey::Char('a')),
+                "row {dy} of tall key must hit-test"
             );
         }
-        // Every x where the char `c` is placed (it may appear twice when the
-        // seam letter is duplicated across the two halves).
-        let xs_of = |c: char| -> Vec<u16> {
-            osk.keys
-                .iter()
-                .filter(|(_, k)| *k == OskKey::Char(c))
-                .map(|(r, _)| r.x)
-                .collect()
-        };
-        // The top row splits cleanly with no duplication: t ends the left
-        // half, y starts the right.
-        let t = osk.rect_for(OskKey::Char('t')).unwrap();
-        let y = osk.rect_for(OskKey::Char('y')).unwrap();
-        assert_eq!(xs_of('t').len(), 1, "`t` is not duplicated");
-        assert_eq!(xs_of('y').len(), 1, "`y` is not duplicated");
-        assert!(t.x + t.width <= center, "`t` ends the left top cluster");
-        assert!(y.x >= center, "`y` starts the right top cluster");
-        assert!(
-            y.x - (t.x + t.width) >= area.width * SPLIT_GAP_NUM / SPLIT_GAP_DEN,
-            "the center channel is at least two-ninths of the band"
-        );
-        // Both halves carry a space bar.
-        assert_eq!(osk.count_of(OskKey::Char(' ')), 2);
-        // The edge arrows land in opposite clusters: ←/→ left, ↑/↓ right.
-        let lr = osk.rect_for(OskKey::ArrowLR).unwrap();
-        let ud = osk.rect_for(OskKey::ArrowUD).unwrap();
-        assert!(lr.x + lr.width <= center, "←/→ stays in the left cluster");
-        assert!(ud.x >= center, "↑/↓ stays in the right cluster");
+        let q = osk.rect_for(OskKey::Char('q')).unwrap();
+        assert_eq!(q.y + row_h, a.y);
+
+        let enter = osk.rect_for(OskKey::Code(KeyCode::Enter)).unwrap();
+        let space = osk.rect_for(OskKey::Char(' ')).unwrap();
+        assert_eq!(enter.height, row_h, "Enter is one key-row tall");
+        assert!(enter.x > space.x, "Enter sits at bottom right");
     }
 
+    /// Split layout toggles, falls back to merged on narrow bands, opens a dead
+    /// center channel across letter and symbol pages, duplicates seam letters
+    /// `g`/`v`, and gives both halves a space bar.
     #[test]
-    fn split_duplicates_the_seam_letters_g_and_v_on_both_halves() {
-        let mut osk = Osk::new();
-        osk.split = true;
-        osk.layout(wide());
-        let area = wide();
-        let center = area.x + area.width / 2;
-        // `g` and `v` each appear exactly twice: once at the inner edge of the
-        // left half, once at the inner edge of the right half.
-        let xs_of = |c: char| -> Vec<u16> {
-            let mut xs: Vec<u16> = osk
-                .keys
-                .iter()
-                .filter(|(_, k)| *k == OskKey::Char(c))
-                .map(|(r, _)| r.x)
-                .collect();
-            xs.sort_unstable();
-            xs
-        };
-        for c in ['g', 'v'] {
-            let xs = xs_of(c);
-            assert_eq!(xs.len(), 2, "`{c}` must be duplicated on both halves");
-            assert!(xs[0] < center, "the left copy of `{c}` is in the left half");
-            assert!(
-                xs[1] >= center,
-                "the right copy of `{c}` is in the right half"
-            );
-        }
-        // The seam columns line up T/G/V on the left and Y/G/V on the right:
-        // the rightmost key of each left row and the leftmost of each right
-        // row, top→home→shift.
-        let right_edge = |c: char| osk.rect_for(OskKey::Char(c)).map(|r| r.x + r.width);
-        // Left half inner edges (the larger x where the duplicated letter sits
-        // is the left half's rightmost copy for g/v).
-        let left_inner = |c: char| xs_of(c)[0]; // single or left copy
-        // Top: `t` (left) and `y` (right) frame the seam.
-        let t_end = right_edge('t').unwrap();
-        let y_start = osk.rect_for(OskKey::Char('y')).unwrap().x;
-        // Home: left `g` ends the left cluster, right `g` starts the right.
-        let g_left_x = left_inner('g');
-        let g_right_x = xs_of('g')[1];
-        // Shift: left `v` ends the left cluster, right `v` starts the right.
-        let v_left_x = left_inner('v');
-        let v_right_x = xs_of('v')[1];
-        // All three left-edge keys sit left of center; all three right-edge
-        // keys sit at/after center — i.e. T/G/V | Y/G/V across the seam.
-        assert!(
-            t_end <= center && g_left_x < center && v_left_x < center,
-            "left inner edge reads T/G/V"
-        );
-        assert!(
-            y_start >= center && g_right_x >= center && v_right_x >= center,
-            "right inner edge reads Y/G/V"
-        );
-        // Tapping either copy of g/v types that letter (they are plain Chars).
-        assert_eq!(osk.tap(OskKey::Char('g')).unwrap().code, KeyCode::Char('g'));
-        assert_eq!(osk.tap(OskKey::Char('v')).unwrap().code, KeyCode::Char('v'));
-    }
-
-    #[test]
-    fn split_toggle_taps_toggle_and_narrow_bands_stay_merged() {
+    fn split_layout_clusters_seam_duplication_and_narrow_fallback() {
         let mut osk = Osk::new();
         assert!(osk.tap(OskKey::SplitToggle).is_none());
         assert!(osk.split);
-        // A narrow band (folded front screen) ignores the split choice.
+
+        // Narrow band stays merged despite split preference.
         let narrow = Rect {
             x: 0,
             y: 34,
@@ -1482,63 +1094,216 @@ mod tests {
         osk.layout(narrow);
         assert_eq!(osk.count_of(OskKey::Gap), 0, "narrow bands never split");
         assert_eq!(osk.count_of(OskKey::Char(' ')), 1);
-        osk.tap(OskKey::SplitToggle);
+
+        // Wide band splits Lower and Symbols2 with a center channel and 2 spaces.
+        let area = wide();
+        let center = area.x + area.width / 2;
+        for to_symbols2 in [false, true] {
+            if to_symbols2 {
+                osk.tap(OskKey::Symbols);
+                osk.tap(OskKey::MoreSymbols);
+                assert_eq!(osk.layer, OskLayer::Symbols2);
+            }
+            osk.layout(area);
+            for i in 0..OSK_ROWS {
+                assert_eq!(
+                    osk.key_at(center, area.y + i),
+                    None,
+                    "row {i} must have a center gap (symbols2={to_symbols2})"
+                );
+            }
+            assert_eq!(osk.count_of(OskKey::Char(' ')), 2);
+
+            if !to_symbols2 {
+                let xs_of = |osk: &Osk, c: char| -> Vec<u16> {
+                    let mut xs: Vec<u16> = osk
+                        .keys
+                        .iter()
+                        .filter(|(_, k)| *k == OskKey::Char(c))
+                        .map(|(r, _)| r.x)
+                        .collect();
+                    xs.sort_unstable();
+                    xs
+                };
+                // Top row splits cleanly (t | y) with at least a 2/9 center gap.
+                let t = osk.rect_for(OskKey::Char('t')).unwrap();
+                let y = osk.rect_for(OskKey::Char('y')).unwrap();
+                assert_eq!(xs_of(&osk, 't').len(), 1);
+                assert_eq!(xs_of(&osk, 'y').len(), 1);
+                assert!(t.x + t.width <= center && y.x >= center);
+                assert!(y.x - (t.x + t.width) >= area.width * SPLIT_GAP_NUM / SPLIT_GAP_DEN);
+
+                // Edge arrows land in opposite clusters.
+                let lr = osk.rect_for(OskKey::ArrowLR).unwrap();
+                let ud = osk.rect_for(OskKey::ArrowUD).unwrap();
+                assert!(lr.x + lr.width <= center && ud.x >= center);
+
+                // Seam letters g/v duplicate on both halves (T/G/V | Y/G/V).
+                for c in ['g', 'v'] {
+                    let xs = xs_of(&osk, c);
+                    assert_eq!(xs.len(), 2, "`{c}` must appear on both halves");
+                    assert!(xs[0] < center && xs[1] >= center);
+                    assert_eq!(osk.tap(OskKey::Char(c)).unwrap().code, KeyCode::Char(c));
+                }
+            }
+        }
+
+        // Toggling split off clears the preference.
+        assert!(osk.tap(OskKey::SplitToggle).is_none());
         assert!(!osk.split);
     }
 
+    /// Shift is one-shot uppercase (and turns Tab into BackTab), a double-tap
+    /// engages persistent letters-only Caps Lock (surviving Symbols round-trips
+    /// and leaving Tab forward), and a third tap releases Caps Lock.
     #[test]
-    fn ctrl_latch_applies_to_exactly_one_key() {
+    fn shift_caps_lock_and_backtab_lifecycle() {
         let mut osk = Osk::new();
+        // Plain Tab is forward-tab.
+        let ev = osk.tap(OskKey::Code(KeyCode::Tab)).unwrap();
+        assert_eq!(ev.code, KeyCode::Tab);
+        assert_eq!(ev.modifiers, KeyModifiers::NONE);
+
+        // Single Shift: one-shot uppercase consumed by a character tap.
+        assert!(osk.tap(OskKey::Shift).is_none());
+        assert_eq!(osk.layer, OskLayer::Upper);
+        assert_eq!(osk.tap(OskKey::Char('A')).unwrap().code, KeyCode::Char('A'));
+        assert_eq!(osk.layer, OskLayer::Lower);
+        assert!(!osk.caps);
+
+        // Single Shift + Tab emits BackTab and consumes one-shot shift.
+        assert!(osk.tap(OskKey::Shift).is_none());
+        assert_eq!(
+            osk.tap(OskKey::Code(KeyCode::Tab)).unwrap().code,
+            KeyCode::BackTab
+        );
+        assert_eq!(osk.layer, OskLayer::Lower);
+
+        // Double Shift engages Caps Lock: letters uppercase, no symbols exposed.
+        assert!(osk.tap(OskKey::Shift).is_none());
+        assert_eq!(osk.layer, OskLayer::Upper);
+        assert!(osk.tap(OskKey::Shift).is_none());
+        assert!(osk.caps);
+        assert_eq!(osk.layer, OskLayer::Lower);
+        osk.layout(band());
+        for c in ['A', 'Q', 'Z', 'M'] {
+            assert!(
+                osk.rect_for(OskKey::Char(c)).is_some(),
+                "missing {c:?} under caps"
+            );
+        }
+        assert!(osk.rect_for(OskKey::Char('!')).is_none());
+
+        // Caps Lock persists across chars and Symbols round-trips, and leaves
+        // Tab as forward Tab.
+        assert_eq!(osk.tap(OskKey::Char('A')).unwrap().code, KeyCode::Char('A'));
+        assert!(osk.caps);
+        assert_eq!(
+            osk.tap(OskKey::Code(KeyCode::Tab)).unwrap().code,
+            KeyCode::Tab
+        );
+        osk.tap(OskKey::Symbols);
+        osk.tap(OskKey::Symbols);
+        assert!(osk.caps);
+
+        // Next Shift releases Caps Lock.
+        assert!(osk.tap(OskKey::Shift).is_none());
+        assert!(!osk.caps);
+        assert_eq!(osk.layer, OskLayer::Lower);
+    }
+
+    /// Home-row edge arrows emit Left/Up by default and flip both labels and
+    /// keycodes to Right/Down under one-shot Shift or persistent Caps Lock.
+    #[test]
+    fn edge_arrows_labels_and_shift_flip() {
+        let arrow_labels = |layer: OskLayer, caps: bool| {
+            let rows = rows_for(layer, caps, false);
+            let find = |k: OskKey| {
+                rows.iter()
+                    .flatten()
+                    .find(|s| s.key == k)
+                    .map(|s| s.label.clone())
+                    .unwrap()
+            };
+            (find(OskKey::ArrowLR), find(OskKey::ArrowUD))
+        };
+        assert_eq!(
+            arrow_labels(OskLayer::Lower, false),
+            (String::from("←"), String::from("↑"))
+        );
+        for (layer, caps) in [(OskLayer::Upper, false), (OskLayer::Lower, true)] {
+            assert_eq!(
+                arrow_labels(layer, caps),
+                (String::from("→"), String::from("↓"))
+            );
+        }
+
+        let mut osk = Osk::new();
+        assert_eq!(osk.tap(OskKey::ArrowLR).unwrap().code, KeyCode::Left);
+        assert_eq!(osk.tap(OskKey::ArrowUD).unwrap().code, KeyCode::Up);
+
+        // One-shot Shift flips each arrow once and resets to Lower.
+        osk.tap(OskKey::Shift);
+        assert_eq!(osk.tap(OskKey::ArrowLR).unwrap().code, KeyCode::Right);
+        assert_eq!(osk.layer, OskLayer::Lower);
+        osk.tap(OskKey::Shift);
+        assert_eq!(osk.tap(OskKey::ArrowUD).unwrap().code, KeyCode::Down);
+        assert_eq!(osk.layer, OskLayer::Lower);
+
+        // Caps Lock holds the flip across repeated arrow taps.
+        osk.tap(OskKey::Shift);
+        osk.tap(OskKey::Shift);
+        assert!(osk.caps);
+        assert_eq!(osk.tap(OskKey::ArrowLR).unwrap().code, KeyCode::Right);
+        assert_eq!(osk.tap(OskKey::ArrowUD).unwrap().code, KeyCode::Down);
+        assert!(osk.caps);
+    }
+
+    /// Plain chars and F1..F10 synthesize unmodified events, Ctrl/Alt latches
+    /// apply once (including to named keys), and chrome keys emit no event.
+    #[test]
+    fn modifier_latches_function_keys_and_non_event_keys() {
+        let mut osk = Osk::new();
+
+        let ev = osk.tap(OskKey::Char('a')).unwrap();
+        assert_eq!(ev.code, KeyCode::Char('a'));
+        assert_eq!(ev.modifiers, KeyModifiers::NONE);
+
+        for n in 1u8..=10 {
+            let ev = osk.tap(OskKey::Fn(n)).unwrap();
+            assert_eq!(ev.code, KeyCode::F(n));
+            assert_eq!(ev.modifiers, KeyModifiers::NONE);
+        }
+
+        // One-shot Ctrl latch applies to one key only.
         assert!(osk.tap(OskKey::Ctrl).is_none());
         assert!(osk.ctrl);
         let ev = osk.tap(OskKey::Char('c')).unwrap();
         assert!(ev.modifiers.contains(KeyModifiers::CONTROL));
-        assert!(!osk.ctrl, "ctrl latch must be consumed by the chord");
-        let ev = osk.tap(OskKey::Char('c')).unwrap();
-        assert_eq!(ev.modifiers, KeyModifiers::NONE);
-    }
+        assert!(!osk.ctrl);
+        assert_eq!(
+            osk.tap(OskKey::Char('c')).unwrap().modifiers,
+            KeyModifiers::NONE
+        );
 
-    #[test]
-    fn alt_latch_applies_to_named_keys_too() {
-        let mut osk = Osk::new();
-        osk.tap(OskKey::Alt);
-        // Alt + the edge arrow emits Left with the Alt modifier (readline
-        // backward-word), proving the latch reaches named-key paths.
+        // One-shot Alt latch reaches named/arrow keys too.
+        assert!(osk.tap(OskKey::Alt).is_none());
         let ev = osk.tap(OskKey::ArrowLR).unwrap();
         assert_eq!(ev.code, KeyCode::Left);
         assert!(ev.modifiers.contains(KeyModifiers::ALT));
         assert!(!osk.alt);
-    }
 
-    #[test]
-    fn symbols_layer_toggles_and_carries_punctuation() {
-        let mut osk = Osk::new();
-        assert!(osk.tap(OskKey::Symbols).is_none());
-        assert_eq!(osk.layer, OskLayer::Symbols);
-        osk.layout(band());
-        // The symbols page carries digits (the number row lives here, like
-        // Gboard's `?123` page) plus the common programming punctuation, and
-        // the comma/period by the space bar.
-        for c in [
-            '1', '0', '@', '#', '$', '_', '&', '-', '+', '(', ')', '/', '\\', ',', '.',
-        ] {
-            assert!(
-                osk.rect_for(OskKey::Char(c)).is_some(),
-                "missing key {c:?} on symbols layer"
-            );
+        // App-handled / dead keys synthesize no KeyEvent.
+        for key in [OskKey::Voice, OskKey::Hide, OskKey::Gap] {
+            assert_eq!(osk.tap(key), None, "{key:?} must not synthesize an event");
         }
-        // Typing a symbol keeps the layer (unlike one-shot Shift).
-        osk.tap(OskKey::Char('@'));
-        assert_eq!(osk.layer, OskLayer::Symbols);
-        assert!(osk.tap(OskKey::Symbols).is_none());
-        assert_eq!(osk.layer, OskLayer::Lower);
     }
 
+    /// Symbol pages (`?123` and `=\<`) replace row-3 Shift with the page-switch,
+    /// carry disjoint glyph sets, hold their layer across taps, and return to
+    /// letters via `abc` from either page.
     #[test]
-    fn symbol_pages_lead_row_three_with_the_page_switch_not_shift() {
-        // On the letter pages the row-3 lead key is Shift; on both symbol
-        // pages it is the `=\<`/`?123` page-switch instead (Gboard-style),
-        // since Shift has no role among symbols.
+    fn symbol_pages_navigation_and_glyph_layout() {
         let lead_key = |layer: OskLayer| {
             rows_for(layer, false, false)
                 .into_iter()
@@ -1546,130 +1311,64 @@ mod tests {
                     let lead = &row[0];
                     matches!(lead.key, OskKey::Shift | OskKey::MoreSymbols).then_some(lead.key)
                 })
-                .expect("a row led by Shift or the page-switch")
+                .expect("row led by Shift or MoreSymbols")
         };
         assert_eq!(lead_key(OskLayer::Lower), OskKey::Shift);
         assert_eq!(lead_key(OskLayer::Symbols), OskKey::MoreSymbols);
         assert_eq!(lead_key(OskLayer::Symbols2), OskKey::MoreSymbols);
-        // Shift is therefore absent from the symbol pages.
-        let mut osk = Osk::new();
-        osk.tap(OskKey::Symbols);
-        osk.layout(band());
-        assert!(
-            osk.rect_for(OskKey::Shift).is_none(),
-            "Shift is replaced by the page-switch on the symbols page"
-        );
-        assert!(osk.rect_for(OskKey::MoreSymbols).is_some());
-    }
 
-    #[test]
-    fn more_symbols_page_carries_tilde_and_the_bracket_family() {
-        // The second symbol page is one page-switch from the first: ?123 then
-        // =\< lands on Gboard's "more symbols", which must carry the tilde the
-        // issue called out plus every bracket/operator a coding TUI needs.
         let mut osk = Osk::new();
-        osk.tap(OskKey::Symbols);
+        // Enter page 1 (?123): digits, common punctuation, comma/period, no Shift.
+        assert!(osk.tap(OskKey::Symbols).is_none());
         assert_eq!(osk.layer, OskLayer::Symbols);
+        osk.layout(band());
+        assert!(osk.rect_for(OskKey::Shift).is_none());
+        assert!(osk.rect_for(OskKey::MoreSymbols).is_some());
+        for c in [
+            '1', '0', '@', '#', '$', '_', '&', '-', '+', '(', ')', '/', '\\', ',', '.',
+        ] {
+            assert!(
+                osk.rect_for(OskKey::Char(c)).is_some(),
+                "missing {c:?} on ?123"
+            );
+        }
+        osk.tap(OskKey::Char('@'));
+        assert_eq!(osk.layer, OskLayer::Symbols, "symbols layer holds on tap");
+
+        // Switch to page 2 (=\<): tilde + bracket family, no page-1-only glyphs.
         assert!(osk.tap(OskKey::MoreSymbols).is_none());
         assert_eq!(osk.layer, OskLayer::Symbols2);
         osk.layout(band());
         for c in ['~', '`', '|', '^', '=', '%', '{', '}', '[', ']', '<', '>'] {
             assert!(
                 osk.rect_for(OskKey::Char(c)).is_some(),
-                "missing key {c:?} on the more-symbols page"
+                "missing {c:?} on more-symbols"
             );
         }
-        // The page-1-only glyphs are not duplicated here, and digits stay on
-        // page 1, so the two pages do not overlap.
         for c in ['1', '@', '/'] {
             assert!(
                 osk.rect_for(OskKey::Char(c)).is_none(),
-                "{c:?} belongs to the ?123 page, not the more-symbols page"
+                "{c:?} belongs on ?123 only"
             );
         }
-        // Typing a symbol holds the page (like the ?123 page, unlike Shift).
         osk.tap(OskKey::Char('~'));
-        assert_eq!(osk.layer, OskLayer::Symbols2);
-    }
+        assert_eq!(
+            osk.layer,
+            OskLayer::Symbols2,
+            "more-symbols layer holds on tap"
+        );
 
-    #[test]
-    fn page_switch_round_trips_and_abc_returns_to_letters_from_either_page() {
-        let mut osk = Osk::new();
-        // Letters -> ?123 -> =\< -> ?123 (round trip via the in-page switch).
-        osk.tap(OskKey::Symbols);
-        assert_eq!(osk.layer, OskLayer::Symbols);
-        osk.tap(OskKey::MoreSymbols);
-        assert_eq!(osk.layer, OskLayer::Symbols2);
+        // In-page switch round-trips Symbols2 -> Symbols; `abc` returns to Lower
+        // from either page.
         osk.tap(OskKey::MoreSymbols);
         assert_eq!(osk.layer, OskLayer::Symbols);
-        // The bottom-row `abc` toggle returns to letters from page 1.
         osk.tap(OskKey::Symbols);
         assert_eq!(osk.layer, OskLayer::Lower);
-        // ...and from page 2 directly (not just back through page 1).
+
         osk.tap(OskKey::Symbols);
         osk.tap(OskKey::MoreSymbols);
         assert_eq!(osk.layer, OskLayer::Symbols2);
         osk.tap(OskKey::Symbols);
         assert_eq!(osk.layer, OskLayer::Lower);
-    }
-
-    #[test]
-    fn more_symbols_page_splits_into_two_thumb_clusters() {
-        // The =\< page reuses the 10/9/8 symbol geometry, so the split layout
-        // must open a center channel here exactly as it does on the letters.
-        let mut osk = Osk::new();
-        osk.split = true;
-        osk.tap(OskKey::Symbols);
-        osk.tap(OskKey::MoreSymbols);
-        assert_eq!(osk.layer, OskLayer::Symbols2);
-        osk.layout(wide());
-        let center = wide().x + wide().width / 2;
-        for i in 0..OSK_ROWS {
-            assert_eq!(
-                osk.key_at(center, wide().y + i),
-                None,
-                "row {i} of the more-symbols page must have a center gap"
-            );
-        }
-        // Both thumb clusters keep a space bar, like every other layer.
-        assert_eq!(osk.count_of(OskKey::Char(' ')), 2);
-    }
-
-    #[test]
-    fn band_height_scales_with_frame_for_thumb_typing() {
-        assert_eq!(band_height(40), 15); // portrait phone: 3-row keys
-        assert_eq!(band_height(50), 20); // tall portrait: 4-row keys
-        assert_eq!(band_height(30), 10); // landscape: 2-row keys
-        assert_eq!(band_height(24), 5); // short frame: 1-row keys
-    }
-
-    #[test]
-    fn tall_band_lays_out_multi_row_keys_with_full_height_hit_targets() {
-        let mut osk = Osk::new();
-        let tall = Rect {
-            x: 0,
-            y: 20,
-            width: 80,
-            height: 15,
-        };
-        osk.layout(tall);
-        let r = osk.rect_for(OskKey::Char('a')).unwrap();
-        assert_eq!(r.height, 3, "15-row band gives every key 3 rows");
-        for dy in 0..3 {
-            assert_eq!(
-                osk.key_at(r.x + r.width / 2, r.y + dy),
-                Some(OskKey::Char('a')),
-                "row {dy} of a tall key must hit-test as the key"
-            );
-        }
-        // Key rows step by the full key height: q sits directly above a.
-        let q = osk.rect_for(OskKey::Char('q')).unwrap();
-        assert_eq!(q.y + 3, r.y);
-    }
-
-    #[test]
-    fn hide_never_synthesizes_an_event() {
-        let mut osk = Osk::new();
-        assert!(osk.tap(OskKey::Hide).is_none());
     }
 }
