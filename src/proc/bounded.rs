@@ -624,7 +624,7 @@ mod tests {
     }
 
     /// Whether `pid` is gone: no longer running, or only a zombie waiting for
-    /// a reaper on another thread. Linux only, like the one test that asks:
+    /// a reaper on another thread. Linux only, like the tests that ask:
     /// it reads `/proc`, and on macOS an unused helper fails the build.
     #[cfg(target_os = "linux")]
     fn gone(pid: i32) -> bool {
@@ -653,8 +653,36 @@ mod tests {
         gone(pid)
     }
 
+    /// Pure unit invariants: exponential check-pause backoff caps at
+    /// `LONGEST_WAIT`, and a truncated `Keep::Tail` opens at a whole UTF-8 char.
     #[test]
-    fn a_program_is_run_to_its_exit_with_what_it_wrote() {
+    fn pause_backoff_and_kept_tail_utf8_boundary() {
+        for (quiet, expected) in [
+            (0, Duration::from_millis(1)),
+            (1, Duration::from_millis(2)),
+            (5, Duration::from_millis(32)),
+            (6, LONGEST_WAIT),
+            (u32::MAX, LONGEST_WAIT),
+        ] {
+            assert_eq!(pause(quiet), expected, "quiet={quiet}");
+        }
+
+        let mut kept = Kept::default();
+        let tail = Keep::Tail(64);
+        kept.add("é".repeat(32).as_bytes(), tail, Stream::Stderr)
+            .unwrap();
+        kept.add(b"z", tail, Stream::Stderr).unwrap();
+        let text = kept.text();
+        assert!(kept.cut());
+        assert!(text.starts_with('é'), "{text}");
+        assert!(text.ends_with("éz"));
+        assert!(!text.contains('\u{fffd}'));
+    }
+
+    /// Basic run outcomes: exit status + stdout/stderr capture, exact cap
+    /// acceptance, over-cap refusal, spawn failure, and still-wanted `run_unless` (#2903).
+    #[test]
+    fn run_captures_output_caps_spawn_error_and_wanted_flag() {
         let ran = bounded(
             Keep::All { cap: 1024 },
             Keep::All { cap: 1024 },
@@ -665,40 +693,14 @@ mod tests {
         assert_eq!(ran.status.code(), Some(3));
         assert_eq!(ran.stdout.text(), "out\n");
         assert_eq!(ran.stderr.text(), "err\n");
-    }
 
-    /// A stream kept as nothing goes to `/dev/null`, and stdin is empty
-    /// unless croft feeds it, whatever the command said before.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn its_input_and_an_unkept_stream_are_null() {
-        let mut cmd =
-            sh("i=$(readlink /proc/$$/fd/0); o=$(readlink /proc/$$/fd/1); echo \"$i $o\" >&2");
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let ran = bounded(
-            Keep::Nothing,
-            Keep::All { cap: 1024 },
-            Duration::from_secs(5),
-        )
-        .run(&mut cmd)
-        .unwrap();
-        assert_eq!(ran.stderr.text(), "/dev/null /dev/null\n");
-        assert!(ran.stdout.text().is_empty());
-    }
+        let exact = bounded(Keep::All { cap: 6 }, Keep::Nothing, Duration::from_secs(5))
+            .run(&mut sh("printf 'abcdef'"))
+            .unwrap();
+        assert_eq!(exact.stdout.text(), "abcdef");
 
-    #[test]
-    fn a_program_that_cannot_start_is_reported_as_not_started() {
-        let run = bounded(Keep::Nothing, Keep::Nothing, Duration::from_secs(5))
-            .run(&mut Command::new("/nonexistent/croft-test-program"));
-        assert!(matches!(run, Err(RunError::Spawn(_))), "{run:?}");
-    }
-
-    /// A stream kept whole is refused past its cap, never cut, and the
-    /// program is stopped rather than left writing.
-    #[test]
-    fn a_stream_kept_whole_is_refused_past_its_cap() {
         let started = Instant::now();
-        let run = bounded(
+        let too_long = bounded(
             Keep::All { cap: 1000 },
             Keep::Nothing,
             Duration::from_secs(20),
@@ -706,31 +708,37 @@ mod tests {
         .run(&mut sh("exec yes x"));
         assert!(
             matches!(
-                run,
+                too_long,
                 Err(RunError::TooLong {
                     stream: Stream::Stdout,
                     cap: 1000
                 })
             ),
-            "{run:?}"
+            "{too_long:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+
+        let missing = bounded(Keep::Nothing, Keep::Nothing, Duration::from_secs(5))
+            .run(&mut Command::new("/nonexistent/croft-test-program"));
+        assert!(matches!(missing, Err(RunError::Spawn(_))), "{missing:?}");
+
+        let wanted = AtomicBool::new(false);
+        let kept = bounded(
+            Keep::All { cap: 64 },
+            Keep::Nothing,
+            Duration::from_secs(10),
+        )
+        .run_unless(&mut sh("echo done"), &wanted)
+        .expect("still wanted")
+        .expect("ran");
+        assert!(kept.status.success());
+        assert_eq!(kept.stdout.into_bytes(), b"done\n");
     }
 
+    /// A fast 8 MB flood drains through `Keep::Tail` within the limit, while an
+    /// endless writer is killed when its time limit expires.
     #[test]
-    fn a_stream_exactly_at_its_cap_is_kept() {
-        let ran = bounded(Keep::All { cap: 6 }, Keep::Nothing, Duration::from_secs(5))
-            .run(&mut sh("printf 'abcdef'"))
-            .unwrap();
-        assert_eq!(ran.stdout.text(), "abcdef");
-    }
-
-    /// A tail keeps the end of a stream far longer than itself, and is read as
-    /// fast as the program writes: a pipeful a 50 ms pause, 8 MB would take
-    /// 6 s and be killed at the 3 s limit. Small enough not to slow the
-    /// timed tests running beside it.
-    #[test]
-    fn a_tail_keeps_the_end_of_a_fast_flood() {
+    fn tail_flood_and_timeout_enforcement() {
         let ran = bounded(Keep::Tail(64), Keep::Nothing, Duration::from_secs(3))
             .run(&mut sh("head -c 8000000 /dev/zero | tr '\\0' x; echo done"))
             .unwrap();
@@ -741,6 +749,15 @@ mod tests {
             "{}",
             ran.stdout.text()
         );
+
+        let started = Instant::now();
+        let timed_out = bounded(Keep::Tail(64), Keep::Nothing, Duration::from_millis(300))
+            .run(&mut sh("exec yes x"));
+        assert!(
+            matches!(timed_out, Err(RunError::TimedOut)),
+            "{timed_out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// A helper the program leaves running with its output still open does
@@ -770,14 +787,215 @@ mod tests {
         assert!(took < Duration::from_secs(10), "took {took:?}");
     }
 
-    /// A program that never stops writing is still killed at its limit.
+    /// `run_fed` duplexes multi-megabyte input without deadlocking, closes empty
+    /// stdin immediately, tolerates unread input on early exit, and kills a
+    /// stalled reader at its limit (#2766).
     #[test]
-    fn a_program_that_never_stops_writing_is_killed_at_its_limit() {
+    fn run_fed_handles_large_empty_ignored_and_stalled_input() {
+        let input: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let echoed = bounded(
+            Keep::All {
+                cap: 8 * 1024 * 1024,
+            },
+            Keep::Nothing,
+            Duration::from_secs(10),
+        )
+        .run_fed(&mut sh("exec cat"), &input)
+        .unwrap();
+        assert!(echoed.status.success());
+        assert!(echoed.took_input);
+        assert!(echoed.stdout.into_bytes() == input);
+
+        let empty = bounded(
+            Keep::All { cap: 1024 },
+            Keep::Nothing,
+            Duration::from_secs(5),
+        )
+        .run_fed(&mut sh("cat; echo end"), b"")
+        .unwrap();
+        assert!(empty.status.success());
+        assert!(empty.took_input, "there was nothing to take");
+        assert_eq!(empty.stdout.text(), "end\n");
+
+        let ignored = bounded(
+            Keep::All { cap: 1024 },
+            Keep::Nothing,
+            Duration::from_secs(5),
+        )
+        .run_fed(&mut sh("echo done"), &input)
+        .unwrap();
+        assert!(ignored.status.success());
+        assert!(!ignored.took_input, "it never read its input");
+        assert_eq!(ignored.stdout.text(), "done\n");
+
         let started = Instant::now();
-        let run = bounded(Keep::Tail(64), Keep::Nothing, Duration::from_millis(300))
-            .run(&mut sh("exec yes x"));
+        let stalled = bounded(Keep::Nothing, Keep::Nothing, Duration::from_millis(300))
+            .run_fed(&mut sh("exec sleep 30"), &input);
+        assert!(matches!(stalled, Err(RunError::TimedOut)), "{stalled:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Linux descriptor checks: unkept streams and un-fed stdin go to `/dev/null`,
+    /// `Apart::No` stays in croft's session, and non-nonblockable fds are refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_null_attached_session_and_nonblocking_pipe_refusal() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut cmd =
+            sh("i=$(readlink /proc/$$/fd/0); o=$(readlink /proc/$$/fd/1); echo \"$i $o\" >&2");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let null_ran = bounded(
+            Keep::Nothing,
+            Keep::All { cap: 1024 },
+            Duration::from_secs(5),
+        )
+        .run(&mut cmd)
+        .unwrap();
+        assert_eq!(null_ran.stderr.text(), "/dev/null /dev/null\n");
+        assert!(null_ran.stdout.text().is_empty());
+
+        let attached = bounded(Keep::All { cap: 64 }, Keep::Nothing, Duration::from_secs(5))
+            .run(&mut sh("cut -d' ' -f6 /proc/$$/stat"))
+            .unwrap();
+        // SAFETY: asks for this process's own session id.
+        let ours = unsafe { libc::getsid(0) };
+        assert_eq!(attached.stdout.text().trim(), ours.to_string());
+
+        let path_only = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open("/")
+            .unwrap();
+        assert!(
+            Pipe::new(
+                Some(OwnedFd::from(path_only)),
+                Keep::Tail(64),
+                Stream::Stdout,
+            )
+            .is_err()
+        );
+        assert!(Pipe::new(None, Keep::Nothing, Stream::Stdout).is_ok());
+    }
+
+    /// `Apart::Session` puts the child in its own session and kills every
+    /// descendant both on timeout and when the program exits cleanly (#2755).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apart_session_isolates_and_kills_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let timeout_pids = dir.path().join("timeout.pids");
+        let run = Bounded {
+            stdout: Keep::Nothing,
+            stderr: Keep::Nothing,
+            apart: Apart::Session,
+            limit: Duration::from_millis(500),
+            retry_busy: false,
+        }
+        .run(&mut sh(&format!(
+            "sleep 30 & echo $$ $! $(cut -d' ' -f6 /proc/$$/stat) > '{}'; wait",
+            timeout_pids.display()
+        )));
         assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let pids: Vec<i32> = std::fs::read_to_string(&timeout_pids)
+            .unwrap()
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let [shell, helper, session] = pids[..] else {
+            panic!("{pids:?}");
+        };
+        assert_eq!(session, shell, "it leads a session of its own");
+        assert!(wait_gone(shell), "the program is killed");
+        assert!(wait_gone(helper), "and what it started with it");
+
+        let exit_pid = dir.path().join("exit.pid");
+        let started = Instant::now();
+        let ran = Bounded {
+            stdout: Keep::All { cap: 64 },
+            stderr: Keep::Nothing,
+            apart: Apart::Session,
+            limit: Duration::from_secs(20),
+            retry_busy: false,
+        }
+        .run(&mut sh(&format!(
+            "sleep 30 & echo $! > '{}'; echo answer",
+            exit_pid.display()
+        )))
+        .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "answered at exit"
+        );
+        assert_eq!(ran.stdout.text(), "answer\n");
+        assert!(ran.status.success());
+        let leftover: i32 = std::fs::read_to_string(&exit_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(wait_gone(leftover), "job left running is killed at exit");
+    }
+
+    /// `Apart::Group` stays in croft's session with its own process group,
+    /// killing descendants on timeout while keeping helpers left after clean exit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apart_group_kills_on_timeout_but_keeps_on_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let timeout_pids = dir.path().join("group.pids");
+        let run = Bounded {
+            stdout: Keep::Nothing,
+            stderr: Keep::Nothing,
+            apart: Apart::Group,
+            limit: Duration::from_millis(500),
+            retry_busy: false,
+        }
+        .run(&mut sh(&format!(
+            "sleep 30 & echo $$ $! $(cut -d' ' -f5,6 /proc/$$/stat) > '{}'; wait",
+            timeout_pids.display()
+        )));
+        assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
+        let pids: Vec<i32> = std::fs::read_to_string(&timeout_pids)
+            .unwrap()
+            .split_whitespace()
+            .map(|p| p.parse().unwrap())
+            .collect();
+        let [shell, helper, group, session] = pids[..] else {
+            panic!("{pids:?}");
+        };
+        assert_eq!(group, shell, "it leads a group of its own");
+        // SAFETY: asks for this process's own session id.
+        assert_eq!(session, unsafe { libc::getsid(0) }, "in croft's session");
+        assert!(wait_gone(shell), "the program is killed");
+        assert!(wait_gone(helper), "and what it started with it");
+
+        let kept_pid = dir.path().join("kept.pid");
+        let ran = Bounded {
+            stdout: Keep::Nothing,
+            stderr: Keep::Nothing,
+            apart: Apart::Group,
+            limit: Duration::from_secs(20),
+            retry_busy: false,
+        }
+        .run(&mut sh(&format!(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+            kept_pid.display()
+        )))
+        .unwrap();
+        assert!(ran.status.success());
+        let daemon: i32 = std::fs::read_to_string(&kept_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let kept = !gone(daemon);
+        // SAFETY: a plain signal to the helper this test started.
+        unsafe { libc::kill(daemon, libc::SIGKILL) };
+        assert!(kept, "what it left running after clean exit is kept");
     }
 
     /// #2903 review: a run nobody wants any more is killed, with what it
@@ -829,281 +1047,5 @@ mod tests {
         };
         assert!(wait_gone(shell), "the program is killed");
         assert!(wait_gone(helper), "and what it started with it");
-    }
-
-    /// #2903 review negative: a run that is still wanted goes to its exit.
-    #[test]
-    fn a_wanted_run_goes_to_its_exit() {
-        let wanted = AtomicBool::new(false);
-        let ran = bounded(
-            Keep::All { cap: 64 },
-            Keep::Nothing,
-            Duration::from_secs(10),
-        )
-        .run_unless(&mut sh("echo done"), &wanted)
-        .expect("still wanted")
-        .expect("ran");
-        assert!(ran.status.success());
-        assert_eq!(ran.stdout.into_bytes(), b"done\n");
-    }
-
-    /// A program that finishes at once is seen to have finished within a
-    /// millisecond or two, not a whole long wait later; a quiet one costs a
-    /// wake every 50 ms at most.
-    #[test]
-    fn the_wait_between_checks_starts_short_and_grows_to_the_longest() {
-        assert_eq!(pause(0), Duration::from_millis(1));
-        assert_eq!(pause(1), Duration::from_millis(2));
-        assert_eq!(pause(5), Duration::from_millis(32));
-        assert_eq!(pause(6), LONGEST_WAIT);
-        assert_eq!(pause(u32::MAX), LONGEST_WAIT);
-    }
-
-    /// Run apart, a program has a session of its own, and at its limit
-    /// everything it started is killed with it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_detached_program_runs_apart_and_is_killed_with_what_it_started() {
-        let dir = tempfile::tempdir().unwrap();
-        let pids = dir.path().join("pids");
-        let run = Bounded {
-            stdout: Keep::Nothing,
-            stderr: Keep::Nothing,
-            apart: Apart::Session,
-            limit: Duration::from_millis(500),
-            retry_busy: false,
-        }
-        .run(&mut sh(&format!(
-            "sleep 30 & echo $$ $! $(cut -d' ' -f6 /proc/$$/stat) > '{}'; wait",
-            pids.display()
-        )));
-        assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
-        let pids = std::fs::read_to_string(&pids).unwrap();
-        let pids: Vec<i32> = pids
-            .split_whitespace()
-            .map(|p| p.parse().unwrap())
-            .collect();
-        let [shell, helper, session] = pids[..] else {
-            panic!("{pids:?}");
-        };
-        assert_eq!(session, shell, "it leads a session of its own");
-        assert!(wait_gone(shell), "the program is killed");
-        assert!(wait_gone(helper), "and what it started with it");
-    }
-
-    /// Run apart, what a program leaves running when it exits, such as a
-    /// job a login shell's init file put in the background, is killed with
-    /// it, not left for as long as croft runs (#2755).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn what_a_detached_program_leaves_running_is_killed_at_its_exit() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid = dir.path().join("helper.pid");
-        let started = Instant::now();
-        let ran = Bounded {
-            stdout: Keep::All { cap: 64 },
-            stderr: Keep::Nothing,
-            apart: Apart::Session,
-            limit: Duration::from_secs(20),
-            retry_busy: false,
-        }
-        .run(&mut sh(&format!(
-            "sleep 30 & echo $! > '{}'; echo answer",
-            pid.display()
-        )))
-        .unwrap();
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "answered at its exit"
-        );
-        assert_eq!(ran.stdout.text(), "answer\n");
-        assert!(ran.status.success());
-        let helper: i32 = std::fs::read_to_string(&pid)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(wait_gone(helper), "the job it left running is killed");
-    }
-
-    /// In a group of its own, a program stays in croft's session, and at its
-    /// limit everything it started is killed with it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_program_in_a_group_of_its_own_is_killed_with_what_it_started() {
-        let dir = tempfile::tempdir().unwrap();
-        let pids = dir.path().join("pids");
-        let run = Bounded {
-            stdout: Keep::Nothing,
-            stderr: Keep::Nothing,
-            apart: Apart::Group,
-            limit: Duration::from_millis(500),
-            retry_busy: false,
-        }
-        .run(&mut sh(&format!(
-            "sleep 30 & echo $$ $! $(cut -d' ' -f5,6 /proc/$$/stat) > '{}'; wait",
-            pids.display()
-        )));
-        assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
-        let pids = std::fs::read_to_string(&pids).unwrap();
-        let pids: Vec<i32> = pids
-            .split_whitespace()
-            .map(|p| p.parse().unwrap())
-            .collect();
-        let [shell, helper, group, session] = pids[..] else {
-            panic!("{pids:?}");
-        };
-        assert_eq!(group, shell, "it leads a group of its own");
-        // SAFETY: asks for this process's own session id.
-        assert_eq!(session, unsafe { libc::getsid(0) }, "in croft's session");
-        assert!(wait_gone(shell), "the program is killed");
-        assert!(wait_gone(helper), "and what it started with it");
-    }
-
-    /// In a group of its own, what a program leaves running after a clean
-    /// exit is kept: a clipboard helper leaves a process serving the
-    /// selection.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn what_a_program_in_a_group_of_its_own_leaves_after_its_exit_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid = dir.path().join("helper.pid");
-        let ran = Bounded {
-            stdout: Keep::Nothing,
-            stderr: Keep::Nothing,
-            apart: Apart::Group,
-            limit: Duration::from_secs(20),
-            retry_busy: false,
-        }
-        .run(&mut sh(&format!(
-            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
-            pid.display()
-        )))
-        .unwrap();
-        assert!(ran.status.success());
-        let helper: i32 = std::fs::read_to_string(&pid)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        let kept = !gone(helper);
-        // SAFETY: a plain signal to the helper this test started.
-        unsafe { libc::kill(helper, libc::SIGKILL) };
-        assert!(kept, "what it left running is kept");
-    }
-
-    /// Not run apart, a program stays in croft's session.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_attached_program_stays_in_crofts_session() {
-        let ran = bounded(Keep::All { cap: 64 }, Keep::Nothing, Duration::from_secs(5))
-            .run(&mut sh("cut -d' ' -f6 /proc/$$/stat"))
-            .unwrap();
-        // SAFETY: asks for this process's own session id.
-        let ours = unsafe { libc::getsid(0) };
-        assert_eq!(ran.stdout.text().trim(), ours.to_string());
-    }
-
-    /// A stream that cannot be switched to reads that never wait is refused,
-    /// not read some other way: any read that can wait would wait on a helper
-    /// still holding it. A path-only descriptor is a real one that refuses the
-    /// switch.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_stream_that_cannot_read_without_waiting_is_refused() {
-        use std::os::unix::fs::OpenOptionsExt;
-        let path_only = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH)
-            .open("/")
-            .unwrap();
-        let refused = Pipe::new(
-            Some(OwnedFd::from(path_only)),
-            Keep::Tail(64),
-            Stream::Stdout,
-        );
-        assert!(refused.is_err());
-        assert!(Pipe::new(None, Keep::Nothing, Stream::Stdout).is_ok());
-    }
-
-    /// Cutting the front of a tail lands at a whole character, so its text
-    /// never opens on a broken one.
-    #[test]
-    fn a_cut_tail_starts_at_a_whole_character() {
-        let mut kept = Kept::default();
-        let tail = Keep::Tail(64);
-        kept.add("é".repeat(32).as_bytes(), tail, Stream::Stderr)
-            .unwrap();
-        kept.add(b"z", tail, Stream::Stderr).unwrap();
-        let text = kept.text();
-        assert!(kept.cut());
-        assert!(text.starts_with('é'), "{text}");
-        assert!(text.ends_with("éz"));
-        assert!(!text.contains('\u{fffd}'));
-    }
-
-    /// Input larger than a pipe holds goes in whole while the program's
-    /// answer, as large, comes out: neither side waits on the other.
-    #[test]
-    fn fed_input_larger_than_a_pipe_passes_through_whole() {
-        let input: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
-        let ran = bounded(
-            Keep::All {
-                cap: 8 * 1024 * 1024,
-            },
-            Keep::Nothing,
-            Duration::from_secs(10),
-        )
-        .run_fed(&mut sh("exec cat"), &input)
-        .unwrap();
-        assert!(ran.status.success());
-        assert!(ran.took_input);
-        assert!(ran.stdout.into_bytes() == input);
-    }
-
-    /// Empty input is the end of input at once, so a program reading to the
-    /// end finishes.
-    #[test]
-    fn empty_fed_input_ends_at_once() {
-        let ran = bounded(
-            Keep::All { cap: 1024 },
-            Keep::Nothing,
-            Duration::from_secs(5),
-        )
-        .run_fed(&mut sh("cat; echo end"), b"")
-        .unwrap();
-        assert!(ran.status.success());
-        assert!(ran.took_input, "there was nothing to take");
-        assert_eq!(ran.stdout.text(), "end\n");
-    }
-
-    /// A program that exits without reading its input answers as usual: the
-    /// input it left is dropped, not an error.
-    #[test]
-    fn a_program_that_reads_none_of_its_input_still_answers() {
-        let input = vec![b'x'; 4 * 1024 * 1024];
-        let ran = bounded(
-            Keep::All { cap: 1024 },
-            Keep::Nothing,
-            Duration::from_secs(5),
-        )
-        .run_fed(&mut sh("echo done"), &input)
-        .unwrap();
-        assert!(ran.status.success());
-        assert!(!ran.took_input, "it never read its input");
-        assert_eq!(ran.stdout.text(), "done\n");
-    }
-
-    /// A program that stops reading its input never holds croft: it is
-    /// killed at the limit like any other (#2766).
-    #[test]
-    fn a_program_that_stops_reading_its_input_is_killed_at_the_limit() {
-        let input = vec![b'x'; 4 * 1024 * 1024];
-        let started = Instant::now();
-        let run = bounded(Keep::Nothing, Keep::Nothing, Duration::from_millis(300))
-            .run_fed(&mut sh("exec sleep 30"), &input);
-        assert!(matches!(run, Err(RunError::TimedOut)), "{run:?}");
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
