@@ -268,327 +268,142 @@ fn ext_icon(s: &str) -> Option<Icon> {
 mod tests {
     use super::*;
 
+    /// Codicon constants stay pinned to their verified Nerd Font / upstream
+    /// codicon codepoints, and open/closed folder icons share one colour.
     #[test]
-    fn txt_icon_is_a_document_glyph_not_the_discard_arrow() {
-        // Regression: U+EA7D is `cod-discard` (a left-curving arrow). A .txt
-        // file should get a document-shaped glyph, not that.
-        let icon = for_path("notes.txt", ".txt");
-        assert_ne!(
-            icon.glyph as u32, 0xea7d,
-            "U+EA7D is cod-discard, not a text-file icon"
-        );
-        // Use Font Awesome's file-text-o which renders as a document with lines.
-        assert_eq!(icon.glyph, '\u{f15c}');
-    }
-
-    #[test]
-    fn ext_lookup_python() {
-        let icon = for_path("hello.py", ".py");
-        assert_eq!(icon.glyph, '\u{e235}');
-        assert_eq!(icon.color, rgb(0x35, 0x72, 0xa5));
-    }
-
-    #[test]
-    fn typescript_module_files_share_the_ts_icon() {
-        // #1162: `.mts` / `.cts` are TypeScript, as `.mjs` / `.cjs` are JavaScript.
-        let ts = for_path("mod.ts", ".ts");
-        for (name, ext) in [("mod.mts", ".mts"), ("mod.cts", ".cts")] {
-            let icon = for_path(name, ext);
-            assert_eq!((icon.glyph, icon.color), (ts.glyph, ts.color), "{name}");
+    fn codicon_constants_match_upstream_codepoints() {
+        let cases = [
+            ("DEFAULT_FILE (cod-file)", DEFAULT_FILE.glyph, '\u{ea7b}'),
+            (
+                "FOLDER_CLOSED (cod-folder)",
+                FOLDER_CLOSED.glyph,
+                '\u{ea83}',
+            ),
+            (
+                "FOLDER_OPEN (cod-folder-opened)",
+                FOLDER_OPEN.glyph,
+                '\u{eaf7}',
+            ),
+            (
+                "ACTIVITY_EXPLORER (cod-files)",
+                ACTIVITY_EXPLORER,
+                '\u{eaf0}',
+            ),
+            ("ACTIVITY_SEARCH (cod-search)", ACTIVITY_SEARCH, '\u{ea6d}'),
+            (
+                "ACTIVITY_REMOTE (cod-remote-explorer)",
+                ACTIVITY_REMOTE,
+                '\u{eb39}',
+            ),
+            (
+                "ACTIVITY_SOURCE_CONTROL (cod-source-control)",
+                ACTIVITY_SOURCE_CONTROL,
+                '\u{ea68}',
+            ),
+            (
+                "ACTIVITY_RUN_DEBUG (cod-debug-alt)",
+                ACTIVITY_RUN_DEBUG,
+                '\u{eb91}',
+            ),
+            (
+                "SEARCH_REPLACE_ALL (cod-replace-all)",
+                SEARCH_REPLACE_ALL,
+                '\u{eb3c}',
+            ),
+            ("SEARCH_REPLACE (cod-replace)", SEARCH_REPLACE, '\u{eb3d}'),
+            (
+                "SEARCH_ELLIPSIS (cod-ellipsis)",
+                SEARCH_ELLIPSIS,
+                '\u{ea7c}',
+            ),
+            ("SEARCH_REFRESH (cod-refresh)", SEARCH_REFRESH, '\u{eb37}'),
+            (
+                "SEARCH_CLEAR_ALL (cod-clear-all)",
+                SEARCH_CLEAR_ALL,
+                '\u{eabf}',
+            ),
+        ];
+        for (label, got, want) in cases {
+            assert_eq!(got, want, "{label}");
         }
-    }
-
-    #[test]
-    fn ext_lookup_json() {
-        let icon = for_path("config.json", ".json");
-        assert_eq!(icon.glyph, '\u{ed0d}');
-    }
-
-    #[test]
-    fn ext_lookup_is_case_insensitive() {
-        let lower = for_path("file.rs", ".rs");
-        let upper = for_path("FILE.RS", ".RS");
-        assert_eq!(lower.glyph, upper.glyph);
-        assert_eq!(lower.color, upper.color);
-    }
-
-    #[test]
-    fn codeql_queries_and_libraries_share_an_icon() {
-        let query = for_path("q.ql", ".ql");
-        assert_eq!(query.glyph, '\u{eace}');
-        assert_eq!(query.glyph, for_path("lib.qll", ".qll").glyph);
-    }
-
-    #[test]
-    fn unknown_extension_falls_back_to_default() {
-        let icon = for_path("weird.xyz123", ".xyz123");
-        assert_eq!(icon.glyph, DEFAULT_FILE.glyph);
-        assert_eq!(icon.color, DEFAULT_FILE.color);
-    }
-
-    #[test]
-    fn name_match_beats_extension_match() {
-        // .gitignore: filename match (red) vs no extension match
-        let icon = for_path(".gitignore", "");
-        assert_eq!(icon.color, rgb(0xe8, 0x27, 0x4b));
-    }
-
-    #[test]
-    fn pyproject_toml_overrides_generic_toml() {
-        let generic = for_path("config.toml", ".toml");
-        let specific = for_path("pyproject.toml", ".toml");
-        // pyproject.toml has python blue (#3572a5); generic toml has rust brown (#9c4221)
-        assert_eq!(specific.color, rgb(0x35, 0x72, 0xa5));
-        assert_eq!(generic.color, rgb(0x9c, 0x42, 0x21));
-    }
-
-    #[test]
-    fn dockerfile_name_match_is_case_insensitive() {
-        let lower = for_path("dockerfile", "");
-        let upper = for_path("Dockerfile", "");
-        assert_eq!(lower.color, upper.color);
-        assert_eq!(lower.color, rgb(0x38, 0x4d, 0x54));
-    }
-
-    #[test]
-    fn folder_icons_are_consistent_color() {
         assert_eq!(FOLDER_OPEN.color, FOLDER_CLOSED.color);
     }
 
-    /// Each entry: (codepoint we use, the glyph name that codepoint MAPS TO
-    /// in the Codicon range of Nerd Fonts, what we use it for).  This is a
-    /// regression suite against the bug where wrong codepoints made files
-    /// look like gears, mail icons, triangles, etc. Cross-checked against
-    /// `MesloLGSDZNerdFont-Regular.ttf` cmap on 2026-05-03.
+    /// `for_path` maps known filenames and extensions (including `#1162`
+    /// `.mts`/`.cts` and `#578` `.ql`/`.qll`) to their verified glyphs and colours.
     #[test]
-    fn default_file_glyph_is_cod_file_not_cod_exclude() {
-        // U+EAE5 was `cod-exclude` (a "no entry" circle); it made every
-        // unknown file look like a stop sign. The proper sheet-of-paper
-        // glyph is `cod-file` at U+EA7B.
+    fn for_path_maps_known_filenames_and_extensions() {
+        let cases = [
+            ("notes.txt", ".txt", '\u{f15c}', rgb(0xcc, 0xcc, 0xcc)),
+            ("hello.py", ".py", '\u{e235}', rgb(0x35, 0x72, 0xa5)),
+            ("mod.ts", ".ts", '\u{e628}', rgb(0x51, 0x9a, 0xba)),
+            ("mod.mts", ".mts", '\u{e628}', rgb(0x51, 0x9a, 0xba)),
+            ("mod.cts", ".cts", '\u{e628}', rgb(0x51, 0x9a, 0xba)),
+            ("config.json", ".json", '\u{ed0d}', rgb(0xcb, 0xcb, 0x41)),
+            ("q.ql", ".ql", '\u{eace}', rgb(0x51, 0x9a, 0xba)),
+            ("lib.qll", ".qll", '\u{eace}', rgb(0x51, 0x9a, 0xba)),
+            ("foo.zip", ".zip", '\u{eaef}', rgb(0xcc, 0xa7, 0x00)),
+            ("logo.png", ".png", '\u{eaea}', rgb(0xa0, 0x74, 0xc4)),
+            ("logo.bmp", ".bmp", '\u{eaea}', rgb(0xa0, 0x74, 0xc4)),
+            ("debug.log", ".log", '\u{eb9d}', rgb(0xda, 0xd8, 0xd8)),
+            ("data.csv", ".csv", '\u{ebb7}', rgb(0x7c, 0xb3, 0x42)),
+            ("data.xlsx", ".xlsx", '\u{ebb7}', rgb(0x10, 0x7c, 0x41)),
+            ("legacy.xls", ".xls", '\u{ebb7}', rgb(0x10, 0x7c, 0x41)),
+            ("binary.xlsb", ".xlsb", '\u{ebb7}', rgb(0x10, 0x7c, 0x41)),
+            ("data.ods", ".ods", '\u{ebb7}', rgb(0x18, 0xa3, 0x03)),
+            ("query.sql", ".sql", '\u{ebb7}', rgb(0xda, 0xd8, 0xd8)),
+            ("makefile", "", '\u{eb6d}', rgb(0xcc, 0x3e, 0x44)),
+            (".env", "", '\u{eb51}', rgb(0xfa, 0xf7, 0x43)),
+            ("dockerfile", "", '\u{eb29}', rgb(0x38, 0x4d, 0x54)),
+            (".gitignore", "", '\u{f841}', rgb(0xe8, 0x27, 0x4b)),
+        ];
+        for (name, suffix, want_glyph, want_color) in cases {
+            let icon = for_path(name, suffix);
+            assert_eq!(
+                (icon.glyph, icon.color),
+                (want_glyph, want_color),
+                "{name} ({suffix})"
+            );
+        }
+    }
+
+    /// `for_path` prefers exact filenames over extensions, matches ASCII
+    /// case-insensitively, and falls back to `DEFAULT_FILE` for unknown or
+    /// overlong names.
+    #[test]
+    fn for_path_precedence_case_folding_and_default_fallback() {
+        // Specific filename overrides its generic extension.
+        let generic_toml = for_path("config.toml", ".toml");
+        let pyproject = for_path("pyproject.toml", ".toml");
+        assert_eq!(pyproject.color, rgb(0x35, 0x72, 0xa5));
+        assert_eq!(generic_toml.color, rgb(0x9c, 0x42, 0x21));
+
+        // Case-insensitive extension and filename matching.
+        let rs_lower = for_path("file.rs", ".rs");
+        let rs_upper = for_path("FILE.RS", ".RS");
         assert_eq!(
-            DEFAULT_FILE.glyph, '\u{ea7b}',
-            "DEFAULT_FILE must be cod-file"
+            (rs_lower.glyph, rs_lower.color),
+            (rs_upper.glyph, rs_upper.color)
         );
-        assert_ne!(
-            DEFAULT_FILE.glyph, '\u{eae5}',
-            "U+EAE5 is cod-exclude, not a file glyph"
-        );
-    }
+        let docker_lower = for_path("dockerfile", "");
+        let docker_upper = for_path("Dockerfile", "");
+        assert_eq!(docker_lower.color, docker_upper.color);
+        assert_eq!(docker_lower.color, rgb(0x38, 0x4d, 0x54));
 
-    #[test]
-    fn folder_closed_glyph_is_cod_folder() {
-        assert_eq!(FOLDER_CLOSED.glyph, '\u{ea83}');
-    }
-
-    #[test]
-    fn folder_open_glyph_is_cod_folder_opened() {
-        assert_eq!(FOLDER_OPEN.glyph, '\u{eaf7}');
-    }
-
-    #[test]
-    fn activity_bar_explorer_glyph_is_cod_files_not_cod_file_pdf() {
-        // U+EAEB is `cod-file_pdf` — the literal PDF document glyph that
-        // the user saw in the activity bar. Activity-bar Explorer must be
-        // `cod-files` (multi-page stack) at U+EAF0.
-        assert_eq!(ACTIVITY_EXPLORER, '\u{eaf0}');
-        assert_ne!(
-            ACTIVITY_EXPLORER, '\u{eaeb}',
-            "U+EAEB is cod-file_pdf, not cod-files"
-        );
-    }
-
-    #[test]
-    fn activity_bar_search_glyph_is_cod_search() {
-        assert_eq!(ACTIVITY_SEARCH, '\u{ea6d}');
-    }
-
-    #[test]
-    fn search_replace_all_glyph_is_cod_replace_all_not_cod_replace() {
-        // VS Code's Search sidebar puts `replace-all` (U+EB3C) beside the
-        // Replace input, and `replace` (U+EB3D) on each result row. Verified
-        // against codicon mapping.json (replace-all=60220, replace=60221) on
-        // 2026-06-19. Guard against swapping the two.
-        assert_eq!(SEARCH_REPLACE_ALL, '\u{eb3c}');
-        assert_eq!(SEARCH_REPLACE, '\u{eb3d}');
-        assert_ne!(
-            SEARCH_REPLACE_ALL, SEARCH_REPLACE,
-            "replace-all and replace are distinct glyphs"
-        );
-    }
-
-    #[test]
-    fn search_ellipsis_glyph_is_cod_ellipsis() {
-        // The "..." toggle that expands files-to-include/exclude is codicon
-        // `ellipsis` U+EA7C (decimal 60028), verified 2026-06-19.
-        assert_eq!(SEARCH_ELLIPSIS, '\u{ea7c}');
-    }
-
-    #[test]
-    fn search_header_action_glyphs_match_upstream_codicons() {
-        // Verified 2026-06-19 against microsoft/vscode-codicons mapping.json:
-        //   refresh   = 60215 = U+EB37
-        //   clear-all = 60095 = U+EABF  (NOT U+EB80, a wrong value from
-        //                                secondary sources)
-        assert_eq!(SEARCH_REFRESH, '\u{eb37}');
-        assert_eq!(SEARCH_CLEAR_ALL, '\u{eabf}');
-        assert_ne!(
-            SEARCH_CLEAR_ALL, '\u{eb80}',
-            "U+EB80 is not codicon clear-all"
-        );
-    }
-
-    #[test]
-    fn activity_bar_remote_glyph_is_cod_remote_explorer() {
-        assert_eq!(ACTIVITY_REMOTE, '\u{eb39}');
-        assert_ne!(
-            ACTIVITY_REMOTE, '\u{eb3c}',
-            "U+EB3C is not the Remote Explorer glyph"
-        );
-    }
-
-    #[test]
-    fn activity_bar_run_debug_glyph_is_cod_debug_alt() {
-        // VS Code's Run and Debug activity-bar slot uses Codicon `debug-alt`
-        // (bug + small play triangle). Verified against
-        // microsoft/vscode-codicons mapping.json AND the upstream Nerd Fonts
-        // CSS (.nf-cod-debug_alt) on 2026-05-09: both map debug-alt to U+EB91.
-        // U+EAD1 is `debug-pause` and U+EAD8 is `debug` (just the bug,
-        // no triangle); both are wrong for the Run-and-Debug entry.
-        assert_eq!(ACTIVITY_RUN_DEBUG, '\u{eb91}');
-        assert_ne!(ACTIVITY_RUN_DEBUG, '\u{ead1}', "U+EAD1 is debug-pause");
-        assert_ne!(
-            ACTIVITY_RUN_DEBUG, '\u{ead8}',
-            "U+EAD8 is debug, no triangle"
-        );
-    }
-
-    #[test]
-    fn activity_bar_source_control_glyph_is_cod_source_control_not_link_external() {
-        // Verified against codicon mapping.json + Nerd Fonts CSS on
-        // 2026-05-09: cod-source-control = U+EA68. Three regression
-        // guards against past mis-pins:
-        //   U+EAFC → cod-git_commit (was claimed to be git_branch)
-        //   U+EB14 → cod-link-external (the share-arrow the user spotted)
-        //   U+EA84 → cod-github (the octocat the user spotted earlier)
-        assert_eq!(ACTIVITY_SOURCE_CONTROL, '\u{ea68}');
-        assert_ne!(ACTIVITY_SOURCE_CONTROL, '\u{eafc}');
-        assert_ne!(
-            ACTIVITY_SOURCE_CONTROL, '\u{eb14}',
-            "U+EB14 is cod-link-external (an external-link arrow), not the source-control Y-fork"
-        );
-        assert_ne!(
-            ACTIVITY_SOURCE_CONTROL, '\u{ea84}',
-            "U+EA84 is cod-github, not the source-control Y-fork"
-        );
-    }
-
-    #[test]
-    fn archive_glyph_is_cod_file_zip_not_cod_filter() {
-        // U+EAF1 is cod-filter (a funnel). Archives need cod-file_zip U+EAEF.
-        let icon = for_path("foo.zip", ".zip");
-        assert_ne!(
-            icon.glyph, '\u{eaf1}',
-            "U+EAF1 is cod-filter, not an archive"
-        );
-        assert_eq!(icon.glyph, '\u{eaef}');
-    }
-
-    #[test]
-    fn image_glyph_is_cod_file_media_not_cod_mail() {
-        // U+EB1C is cod-mail (an envelope). Images need cod-file_media U+EAEA.
-        let icon = for_path("logo.png", ".png");
-        assert_ne!(
-            icon.glyph, '\u{eb1c}',
-            "U+EB1C is cod-mail, not an image glyph"
-        );
-        assert_eq!(icon.glyph, '\u{eaea}');
-    }
-
-    #[test]
-    fn log_glyph_is_cod_output_not_cod_mention() {
-        // U+EB1F is cod-mention (the @ sign). Logs need cod-output U+EB9D.
-        let icon = for_path("debug.log", ".log");
-        assert_ne!(
-            icon.glyph, '\u{eb1f}',
-            "U+EB1F is cod-mention, not a log glyph"
-        );
-        assert_eq!(icon.glyph, '\u{eb9d}');
-    }
-
-    #[test]
-    fn csv_glyph_is_cod_table_not_cod_triangle_down() {
-        // U+EB6E is cod-triangle_down (a downward arrow). CSV/TSV need
-        // cod-table U+EBB7.
-        let icon = for_path("data.csv", ".csv");
-        assert_ne!(
-            icon.glyph, '\u{eb6e}',
-            "U+EB6E is cod-triangle_down, not a table"
-        );
-        assert_eq!(icon.glyph, '\u{ebb7}');
-    }
-
-    #[test]
-    fn makefile_glyph_is_cod_tools_not_cod_play() {
-        // U+EB2C is cod-play (a play-button triangle). Makefile needs
-        // cod-tools U+EB6D.
-        let icon = for_path("makefile", "");
-        assert_ne!(icon.glyph, '\u{eb2c}', "U+EB2C is cod-play, not a wrench");
-        assert_eq!(icon.glyph, '\u{eb6d}');
-    }
-
-    #[test]
-    fn env_glyph_is_settings_gear_not_circle_filled() {
-        // U+EA71 is cod-circle_filled (a solid dot). .env carries config so
-        // cod-settings_gear U+EB51 communicates intent.
-        let icon = for_path(".env", "");
-        assert_ne!(icon.glyph, '\u{ea71}', "U+EA71 is just a filled circle");
-        assert_eq!(icon.glyph, '\u{eb51}');
-    }
-
-    #[test]
-    fn dockerfile_glyph_is_cod_package_not_workspace_trusted() {
-        // U+EBC1 is cod-workspace_trusted (a shield). Dockerfile is a
-        // build/package recipe; cod-package U+EB29 reads better.
-        let icon = for_path("dockerfile", "");
-        assert_ne!(icon.glyph, '\u{ebc1}');
-        assert_eq!(icon.glyph, '\u{eb29}');
-    }
-
-    #[test]
-    fn xlsx_uses_table_glyph_in_excel_green() {
-        let icon = for_path("data.xlsx", ".xlsx");
-        assert_eq!(icon.glyph, '\u{ebb7}');
-        assert_eq!(icon.color, rgb(0x10, 0x7c, 0x41));
-    }
-
-    #[test]
-    fn xls_and_xlsb_share_xlsx_styling() {
-        let xls = for_path("legacy.xls", ".xls");
-        let xlsb = for_path("binary.xlsb", ".xlsb");
-        let xlsx = for_path("modern.xlsx", ".xlsx");
-        assert_eq!(xls.glyph, xlsx.glyph);
-        assert_eq!(xls.color, xlsx.color);
-        assert_eq!(xlsb.glyph, xlsx.glyph);
-        assert_eq!(xlsb.color, xlsx.color);
-    }
-
-    #[test]
-    fn ods_uses_table_glyph_in_libreoffice_green() {
-        let icon = for_path("data.ods", ".ods");
-        assert_eq!(icon.glyph, '\u{ebb7}');
-        assert_eq!(icon.color, rgb(0x18, 0xa3, 0x03));
-    }
-
-    #[test]
-    fn bmp_inherits_image_media_glyph() {
-        let icon = for_path("logo.bmp", ".bmp");
-        assert_eq!(icon.glyph, '\u{eaea}');
-    }
-
-    #[test]
-    fn sql_glyph_is_cod_database_not_workspace_trusted() {
-        // Same wrong shield. SQL → cod-database U+EBE6 (table-like icon).
-        let icon = for_path("query.sql", ".sql");
-        assert_ne!(icon.glyph, '\u{ebc1}');
+        // Unknown and >24-byte names/extensions fall back to DEFAULT_FILE.
+        for (name, suffix) in [
+            ("weird.xyz123", ".xyz123"),
+            (
+                "filename_longer_than_twenty_four_bytes.xyz",
+                ".overlong_extension_beyond_24",
+            ),
+        ] {
+            let icon = for_path(name, suffix);
+            assert_eq!(
+                (icon.glyph, icon.color),
+                (DEFAULT_FILE.glyph, DEFAULT_FILE.color),
+                "{name}"
+            );
+        }
     }
 }

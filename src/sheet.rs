@@ -2450,7 +2450,9 @@ pub(crate) fn format_float(f: f64) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::Write as _;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
     use std::path::Path;
 
     /// A damaged zip (#2709): 16 bytes of junk in front shift every offset
@@ -2501,15 +2503,18 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("damaged.xlsx");
         overflowing_zip(&p);
-        let e = super::open_sheet(&p).unwrap_err();
+        let e = open_sheet(&p).unwrap_err();
         assert!(
             e.to_string().contains("Archive header is too large"),
             "staging: the zip reader's own wording: {e}"
         );
-        assert!(!super::is_size_refusal(&e), "{e}");
+        assert!(!is_size_refusal(&e), "{e}");
     }
+
+    /// Formula error codes, scientific/positional float formatting, and strict
+    /// finite XLSX numeric parsing.
     #[test]
-    fn formula_errors_read_as_the_codes_spreadsheets_show() {
+    fn cell_formatting_and_number_parsing() {
         use calamine::{CellErrorType as E, Data};
         for (e, code) in [
             (E::Div0, "#DIV/0!"),
@@ -2521,55 +2526,110 @@ pub(crate) mod tests {
             (E::Value, "#VALUE!"),
             (E::GettingData, "#GETTING_DATA"),
         ] {
-            assert_eq!(super::format_cell(&Data::Error(e)), code);
+            assert_eq!(format_cell(&Data::Error(e)), code);
+        }
+
+        for (v, want) in [
+            (6.62607015e-34, "6.62607015e-34"),
+            (1e-50, "1e-50"),
+            (6.02214076e23, "6.02214076e23"),
+            (1e300, "1e300"),
+            (-2.5e-7, "-2.5e-7"),
+            (0.0, "0"),
+            (42.0, "42"),
+            (1234.5678, "1234.5678"),
+            (0.00012, "0.00012"),
+            (-0.5, "-0.5"),
+        ] {
+            assert_eq!(format_float(v), want, "format_float({v})");
+        }
+        for v in [6.62607015e-34, 1e-50, 1e300, 6.02214076e23, 0.1 + 0.2] {
+            let s = format_float(v);
+            assert!(s.len() <= 24, "{s} fits a column");
+            assert_eq!(s.parse::<f64>().unwrap(), v, "{s} reads back exactly");
+        }
+
+        for (text, want) in [
+            ("42", Some(42.0)),
+            ("-0.5", Some(-0.5)),
+            ("0", Some(0.0)),
+            ("1.5e3", Some(1500.0)),
+            ("02134", None),
+            ("nan", None),
+            ("inf", None),
+            ("-infinity", None),
+            ("1e400", None),
+            ("+5", None),
+            ("", None),
+            (".5", None),
+            ("1-2", None),
+        ] {
+            assert_eq!(xlsx_number(text), want, "xlsx_number({text:?})");
         }
     }
 
+    /// Visible column layout clipping, cell display-width capping, and A1
+    /// column letter rollover.
     #[test]
-    fn sorting_a_column_orders_numbers_as_numbers_and_toggles() {
-        let mut d = super::parse_delimited(b"name,count\nb,10\nA,9\nc,100\n", b',', "s").unwrap();
-        d.cur_row = 2; // on "c"
-        assert!(d.sort_by_column(1), "ascending first");
-        let col = |d: &super::SheetData, c: usize| -> Vec<String> {
-            d.rows.iter().map(|r| r[c].clone()).collect()
-        };
-        assert_eq!(col(&d, 1), ["9", "10", "100"], "as numbers, not text");
-        assert_eq!(d.rows[d.cur_row][0], "c", "the cursor keeps its row");
-        assert!(!d.sort_by_column(1), "again: descending");
-        assert_eq!(col(&d, 1), ["100", "10", "9"]);
-        assert!(d.sort_by_column(0));
-        assert_eq!(col(&d, 0), ["A", "b", "c"], "text without case");
-        assert_eq!(d.headers, ["name", "count"], "the header stays put");
-    }
-
-    #[test]
-    fn a_first_column_wider_than_the_body_is_clipped_not_dropped() {
-        // Columns that fit keep their width with a gap after each.
+    fn column_layout_and_width_helpers() {
         assert_eq!(
-            super::visible_columns(&[5, 8, 4], 0, 19),
+            visible_columns(&[5, 8, 4], 0, 19),
             vec![(0, 0, 5), (1, 6, 8)]
         );
-        // One 40-wide column in a 30-wide body: drawn at 30, not left out.
-        assert_eq!(super::visible_columns(&[40, 5], 0, 30), vec![(0, 0, 30)]);
-        // Scrolled onto it, the same.
-        assert_eq!(super::visible_columns(&[3, 40], 1, 30), vec![(1, 0, 30)]);
-        // Only the FIRST column is clipped; a later one that does not fit
-        // waits for a scroll.
-        assert_eq!(super::visible_columns(&[5, 40], 0, 30), vec![(0, 0, 5)]);
-        assert!(super::visible_columns(&[5], 0, 0).is_empty());
+        // Only the first visible column clips to body width; later wide columns wait for scroll.
+        assert_eq!(visible_columns(&[40, 5], 0, 30), vec![(0, 0, 30)]);
+        assert_eq!(visible_columns(&[3, 40], 1, 30), vec![(1, 0, 30)]);
+        assert_eq!(visible_columns(&[5, 40], 0, 30), vec![(0, 0, 5)]);
+        assert!(visible_columns(&[5], 0, 0).is_empty());
+
+        // 39 narrow columns then a wide glyph would be 41; clamps at MAX_COL_DISPLAY_W.
+        let s = format!("{}表", "x".repeat(MAX_COL_DISPLAY_W as usize - 1));
+        assert_eq!(display_width(&s), MAX_COL_DISPLAY_W);
+        assert_eq!(display_width("表表"), 4);
+
+        for (col, letters) in [(1, "A"), (26, "Z"), (27, "AA"), (52, "AZ")] {
+            assert_eq!(column_letters(col), letters, "col {col}");
+        }
     }
 
+    /// OOXML relationship path normalization, formula shifting, and sheet file
+    /// extension classification.
     #[test]
-    fn a_cell_width_never_passes_the_column_cap() {
-        // 39 narrow columns then a wide glyph would be 41.
-        let s = format!("{}表", "x".repeat(super::MAX_COL_DISPLAY_W as usize - 1));
-        assert_eq!(super::display_width(&s), super::MAX_COL_DISPLAY_W);
-        assert_eq!(super::display_width("表表"), 4);
+    fn xlsx_rel_target_formula_shift_and_extensions() {
+        for raw in [
+            "worksheets/sheet1.xml",
+            "./worksheets/sheet1.xml",
+            "../xl/worksheets/sheet1.xml",
+            "/xl/worksheets/sheet1.xml",
+            "xl/worksheets/sheet1.xml",
+            r"worksheets\sheet1.xml",
+        ] {
+            assert_eq!(
+                normalize_xlsx_rel_target(raw),
+                "xl/worksheets/sheet1.xml",
+                "{raw}"
+            );
+        }
+
+        assert_eq!(
+            shift_excel_formula(
+                r#"LOG10(S1!A2) + SUM(A$1:A2) + $B$3 + "B2" + 'Sheet 1'!C2"#,
+                1,
+                2
+            ),
+            r#"LOG10(S1!B4) + SUM(B$1:B4) + $B$3 + "B2" + 'Sheet 1'!D4"#
+        );
+
+        for ext in ["csv", "CSV", "tsv", "xlsx", "XLSX", "xls", "ods", "xlsb"] {
+            assert!(extension_is_sheet(ext), "should accept: {ext}");
+        }
+        for ext in ["txt", "md", "rs", ""] {
+            assert!(!extension_is_sheet(ext), "should reject: {ext:?}");
+        }
     }
 
     /// Write a zip of `(name, text)` members.
-    fn zip_of(path: &std::path::Path, members: &[(&str, &str)]) {
-        use std::io::Write as _;
+    fn zip_of(path: &Path, members: &[(&str, &str)]) {
         let mut z = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let o = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
@@ -2581,7 +2641,7 @@ pub(crate) mod tests {
     }
 
     /// A one-table .ods whose `table:table` body is `rows`.
-    fn ods_with(path: &std::path::Path, rows: &str) {
+    fn ods_with(path: &Path, rows: &str) {
         let content = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2"><office:body><office:spreadsheet><table:table table:name="Sheet1">{rows}</table:table></office:spreadsheet></office:body></office:document-content>"#
         );
@@ -2599,7 +2659,7 @@ pub(crate) mod tests {
     }
 
     /// A one-sheet .xlsx whose `sheetData` is `data`.
-    fn xlsx_with(path: &std::path::Path, data: &str) {
+    fn xlsx_with(path: &Path, data: &str) {
         let sheet = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{data}</sheetData></worksheet>"#
         );
@@ -2627,160 +2687,123 @@ pub(crate) mod tests {
         );
     }
 
+    /// ODS extent pre-scan counts bare `office:value` and empty string-typed
+    /// cells while ignoring zero repeats, empty typed floats, and annotations (#1187).
     #[test]
-    fn an_ods_whose_repeats_expand_past_the_cell_budget_is_refused() {
-        // #1156: a few hundred bytes of repeat attributes expand to more
-        // cells than a grid holds; calamine expands them when the workbook
-        // opens, so the size has to be known before that.
+    fn ods_extent_counting_handles_repeats_bare_values_and_empty_cells() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("budget.ods");
+
+        for (name, rows, want_rows, want_cols) in [
+            (
+                "bare.ods",
+                r#"<table:table-row table:number-rows-repeated="700"><table:table-cell office:value="1" table:number-columns-repeated="16384"/></table:table-row>"#,
+                700,
+                16384,
+            ),
+            (
+                "padded.ods",
+                concat!(
+                    r#"<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell table:number-columns-repeated="4"/><table:table-cell><office:annotation><text:p>note</text:p></office:annotation></table:table-cell></table:table-row>"#,
+                    r#"<table:table-row table:number-rows-repeated="700"><table:table-cell office:value-type="float" table:number-columns-repeated="16384"/></table:table-row>"#,
+                ),
+                1,
+                1,
+            ),
+            (
+                "zero.ods",
+                concat!(
+                    r#"<table:table-row><table:table-cell office:value-type="string" table:number-columns-repeated="0"><text:p>gone</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>kept</text:p></table:table-cell></table:table-row>"#,
+                    r#"<table:table-row table:number-rows-repeated="0"><table:table-cell office:value-type="string"><text:p>none</text:p></table:table-cell></table:table-row>"#,
+                ),
+                1,
+                1,
+            ),
+            (
+                "blank.ods",
+                r#"<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell table:number-columns-repeated="2"/><table:table-cell office:value-type="string"/></table:table-row>"#,
+                1,
+                4,
+            ),
+        ] {
+            let p = tmp.path().join(name);
+            ods_with(&p, rows);
+            assert_eq!(
+                ods_extents(&p).unwrap(),
+                [(String::from("Sheet1"), want_rows, want_cols)],
+                "{name}"
+            );
+        }
+
+        let padded = tmp.path().join("padded.ods");
+        let view = open_sheet(&padded).unwrap();
+        assert_eq!(view.sheets[0].headers, ["a"]);
+    }
+
+    /// ODS repeat bombs past the cell budget are refused before expansion,
+    /// while LibreOffice trailing empty repeats still open cleanly (#1156).
+    #[test]
+    fn ods_cell_budget_refuses_huge_repeats_but_opens_libreoffice_padding() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let bomb = tmp.path().join("budget.ods");
         ods_with(
-            &p,
+            &bomb,
             r#"<table:table-row table:number-rows-repeated="700"><table:table-cell office:value-type="string" table:number-columns-repeated="16384"><text:p>x</text:p></table:table-cell></table:table-row>"#,
         );
-        assert!(std::fs::metadata(&p).unwrap().len() < 2048);
-        let Err(err) = super::open_sheet(&p) else {
+        assert!(std::fs::metadata(&bomb).unwrap().len() < 2048);
+        let Err(err) = open_sheet(&bomb) else {
             panic!("must be refused");
         };
         let err = err.to_string();
         assert!(err.contains("too large"), "{err}");
         assert!(err.contains("700") && err.contains("16384"), "{err}");
-    }
 
-    #[test]
-    fn an_ods_value_without_a_value_type_counts_toward_the_budget() {
-        // #1187 review: calamine reads `office:value` as a number whatever
-        // the value type says, so a repeated bare value still expands.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("bare.ods");
+        let real = tmp.path().join("real.ods");
         ods_with(
-            &p,
-            r#"<table:table-row table:number-rows-repeated="700"><table:table-cell office:value="1" table:number-columns-repeated="16384"/></table:table-row>"#,
-        );
-        assert_eq!(
-            super::ods_extents(&p).unwrap(),
-            [(String::from("Sheet1"), 700, 16384)]
-        );
-    }
-
-    #[test]
-    fn empty_typed_and_annotation_only_ods_cells_are_not_counted() {
-        // #1187 review: a float-typed cell with no value and a cell holding
-        // only a comment are empty to calamine, so a 1x1 sheet padded with
-        // them is not refused as 701x16384.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("padded.ods");
-        ods_with(
-            &p,
-            concat!(
-                r#"<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell table:number-columns-repeated="4"/><table:table-cell><office:annotation><text:p>note</text:p></office:annotation></table:table-cell></table:table-row>"#,
-                r#"<table:table-row table:number-rows-repeated="700"><table:table-cell office:value-type="float" table:number-columns-repeated="16384"/></table:table-row>"#,
-            ),
-        );
-        assert_eq!(
-            super::ods_extents(&p).unwrap(),
-            [(String::from("Sheet1"), 1, 1)]
-        );
-        let view = super::open_sheet(&p).unwrap();
-        assert_eq!(view.sheets[0].headers, ["a"]);
-    }
-
-    #[test]
-    fn a_zero_ods_repeat_covers_nothing() {
-        // #1187 review: `number-columns-repeated="0"` made `col + n - 1`
-        // underflow. calamine adds no cell for it.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("zero.ods");
-        ods_with(
-            &p,
-            concat!(
-                r#"<table:table-row><table:table-cell office:value-type="string" table:number-columns-repeated="0"><text:p>gone</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>kept</text:p></table:table-cell></table:table-row>"#,
-                r#"<table:table-row table:number-rows-repeated="0"><table:table-cell office:value-type="string"><text:p>none</text:p></table:table-cell></table:table-row>"#,
-            ),
-        );
-        assert_eq!(
-            super::ods_extents(&p).unwrap(),
-            [(String::from("Sheet1"), 1, 1)]
-        );
-    }
-
-    #[test]
-    fn an_empty_string_typed_ods_cell_still_counts() {
-        // Negative: calamine reads a string-typed cell with no text as an
-        // empty string, which is a value, so it widens the sheet.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("blank.ods");
-        ods_with(
-            &p,
-            r#"<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell table:number-columns-repeated="2"/><table:table-cell office:value-type="string"/></table:table-row>"#,
-        );
-        assert_eq!(
-            super::ods_extents(&p).unwrap(),
-            [(String::from("Sheet1"), 1, 4)]
-        );
-    }
-
-    #[test]
-    fn an_xlsx_sheet_that_cannot_be_streamed_fails_to_open() {
-        // #1187 review: a cells-reader error skipped the extent check and
-        // went on to build the range; such a sheet is now skipped unbuilt.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("broken.xlsx");
-        xlsx_with(
-            &p,
-            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row><row r="2"><c r="!!" t="n"><v>1</v></c></row>"#,
-        );
-        assert!(super::open_sheet(&p).is_err());
-    }
-
-    #[test]
-    fn an_xlsx_with_two_cells_at_opposite_corners_is_refused() {
-        // #1156 (comment): A1 and XFD1048576 make calamine allocate the
-        // dense 17-billion-cell rectangle between them (512 GB).
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("corner.xlsx");
-        xlsx_with(
-            &p,
-            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>corner one</t></is></c></row><row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>corner two</t></is></c></row>"#,
-        );
-        let Err(err) = super::open_sheet(&p) else {
-            panic!("must be refused");
-        };
-        let err = err.to_string();
-        assert!(err.contains("too large"), "{err}");
-        assert!(err.contains("1048576") && err.contains("16384"), "{err}");
-    }
-
-    #[test]
-    fn libreoffice_style_trailing_empty_repeats_still_open() {
-        // Negative: LibreOffice pads a sheet with a huge repeated EMPTY
-        // row and empty repeated cells; those expand to nothing.
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("real.ods");
-        ods_with(
-            &p,
+            &real,
             concat!(
                 r#"<table:table-row><table:table-cell office:value-type="string"><text:p>name</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>qty</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1022"/></table:table-row>"#,
                 r#"<table:table-row table:number-rows-repeated="3"><table:table-cell office:value-type="string"><text:p>bolt</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="4"><text:p>4</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1022"/></table:table-row>"#,
                 r#"<table:table-row table:number-rows-repeated="1048572"><table:table-cell table:number-columns-repeated="1024"/></table:table-row>"#,
             ),
         );
-        let view = super::open_sheet(&p).unwrap();
+        let view = open_sheet(&real).unwrap();
         assert_eq!(view.sheets[0].headers, ["name", "qty"]);
         assert_eq!(view.sheets[0].rows.len(), 3);
         assert_eq!(view.sheets[0].cell(2, 1), "4");
     }
 
+    /// XLSX open refuses unstreamable cells and opposite-corner cell bombs
+    /// while opening sparse sheets within the cell budget (#1156, #1187).
     #[test]
-    fn an_xlsx_within_the_budget_still_opens() {
-        // Negative: cells far apart but a modest rectangle between them.
+    fn xlsx_open_enforces_cell_budget_and_streaming_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("ok.xlsx");
+
+        let broken = tmp.path().join("broken.xlsx");
         xlsx_with(
-            &p,
+            &broken,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row><row r="2"><c r="!!" t="n"><v>1</v></c></row>"#,
+        );
+        assert!(open_sheet(&broken).is_err(), "unstreamable cell ref fails");
+
+        let corner = tmp.path().join("corner.xlsx");
+        xlsx_with(
+            &corner,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>corner one</t></is></c></row><row r="1048576"><c r="XFD1048576" t="inlineStr"><is><t>corner two</t></is></c></row>"#,
+        );
+        let Err(err) = open_sheet(&corner) else {
+            panic!("must be refused");
+        };
+        let err = err.to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert!(err.contains("1048576") && err.contains("16384"), "{err}");
+
+        let ok = tmp.path().join("ok.xlsx");
+        xlsx_with(
+            &ok,
             r#"<row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="5000"><c r="T5000" t="inlineStr"><is><t>far</t></is></c></row>"#,
         );
-        let view = super::open_sheet(&p).unwrap();
+        let view = open_sheet(&ok).unwrap();
         assert_eq!(view.sheets[0].rows.len(), 4999);
         assert_eq!(view.sheets[0].cell(4998, 19), "far");
     }
@@ -2793,23 +2816,42 @@ pub(crate) mod tests {
         "31", "19", "58b",
     ];
 
-    fn sheet_of(values: &[&str]) -> super::SheetData {
+    fn sheet_of(values: &[&str]) -> SheetData {
         let mut csv = String::from("name,house\n");
         for (i, v) in values.iter().enumerate() {
             csv.push_str(&format!("p{i},{v}\n"));
         }
-        super::parse_delimited(csv.as_bytes(), b',', "s").unwrap()
+        parse_delimited(csv.as_bytes(), b',', "s").unwrap()
     }
 
-    fn column(d: &super::SheetData, c: usize) -> Vec<String> {
+    fn column(d: &SheetData, c: usize) -> Vec<String> {
         d.rows.iter().map(|r| r[c].clone()).collect()
     }
 
+    /// Sorting orders numbers numerically (including negative and scientific),
+    /// orders text case-insensitively, toggles direction while keeping cursor
+    /// and headers, and handles mixed number/text columns without cycling (#1134).
     #[test]
-    fn sorting_numbers_mixed_with_65a_values_neither_panics_nor_cycles() {
-        let mut d = sheet_of(&HOUSES);
-        assert!(d.sort_by_column(1));
-        let got = column(&d, 1);
+    fn sorting_handles_numeric_text_toggling_and_mixed_kinds() {
+        let mut d = parse_delimited(b"name,count\nb,10\nA,9\nc,100\n", b',', "s").unwrap();
+        d.cur_row = 2; // on "c"
+        assert!(d.sort_by_column(1), "ascending first");
+        assert_eq!(column(&d, 1), ["9", "10", "100"], "as numbers, not text");
+        assert_eq!(d.rows[d.cur_row][0], "c", "the cursor keeps its row");
+        assert!(!d.sort_by_column(1), "again: descending");
+        assert_eq!(column(&d, 1), ["100", "10", "9"]);
+        assert!(d.sort_by_column(0));
+        assert_eq!(column(&d, 0), ["A", "b", "c"], "text without case");
+        assert_eq!(d.headers, ["name", "count"], "the header stays put");
+
+        let mut nums_only = sheet_of(&["10", "-2.5", "9", "1e3"]);
+        nums_only.sort_by_column(1);
+        assert_eq!(column(&nums_only, 1), ["-2.5", "9", "10", "1e3"]);
+
+        // Mixed numeric and `65a`-style values (#1134): numbers first, then text.
+        let mut mixed = sheet_of(&HOUSES);
+        assert!(mixed.sort_by_column(1));
+        let got = column(&mixed, 1);
         let nums: Vec<f64> = got.iter().map_while(|v| v.parse().ok()).collect();
         assert!(
             nums.windows(2).all(|w| w[0] <= w[1]),
@@ -2825,43 +2867,10 @@ pub(crate) mod tests {
                 .all(|w| w[0].to_lowercase() <= w[1].to_lowercase())
         );
         assert_eq!(got.len(), HOUSES.len(), "no row lost");
-        // And back the other way: the exact reverse.
-        assert!(!d.sort_by_column(1));
-        let mut rev = column(&d, 1);
+        assert!(!mixed.sort_by_column(1));
+        let mut rev = column(&mixed, 1);
         rev.reverse();
         assert_eq!(rev, got);
-    }
-
-    #[test]
-    fn a_column_with_no_mixed_kinds_sorts_as_before() {
-        // Negative: all-text and all-number columns keep their old order.
-        let mut d = sheet_of(&["b", "A", "c"]);
-        d.sort_by_column(1);
-        assert_eq!(column(&d, 1), ["A", "b", "c"]);
-        let mut d = sheet_of(&["10", "-2.5", "9", "1e3"]);
-        d.sort_by_column(1);
-        assert_eq!(column(&d, 1), ["-2.5", "9", "10", "1e3"]);
-    }
-
-    #[test]
-    fn very_small_and_very_large_floats_read_in_exponent_notation() {
-        use super::format_float as f;
-        assert_eq!(f(6.62607015e-34), "6.62607015e-34");
-        assert_eq!(f(1e-50), "1e-50");
-        assert_eq!(f(6.02214076e23), "6.02214076e23");
-        assert_eq!(f(1e300), "1e300");
-        assert_eq!(f(-2.5e-7), "-2.5e-7");
-        // Everyday numbers keep their positional form.
-        assert_eq!(f(0.0), "0");
-        assert_eq!(f(42.0), "42");
-        assert_eq!(f(1234.5678), "1234.5678");
-        assert_eq!(f(0.00012), "0.00012");
-        assert_eq!(f(-0.5), "-0.5");
-        for v in [6.62607015e-34, 1e-50, 1e300, 6.02214076e23, 0.1 + 0.2] {
-            let s = f(v);
-            assert!(s.len() <= 24, "{s} fits a column");
-            assert_eq!(s.parse::<f64>().unwrap(), v, "{s} reads back exactly");
-        }
     }
 
     #[test]
@@ -2880,14 +2889,14 @@ pub(crate) mod tests {
         ws.cell_mut((2, 3)).set_formula("SUM(B2)");
         umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
 
-        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let mut view = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         let data = &mut view.sheets[0];
         assert_eq!(data.cell(0, 0), "apples");
         // Edit a plain cell and TRY to edit the formula cell.
         data.set_cell(0, 1, String::from("99"));
         data.set_cell(1, 1, String::from("7"));
         let edits = vec![(0usize, 0usize, 1usize), (0, 1, 1)];
-        let report = super::save_xlsx_edits(&p, &view.sheets, &edits, false).unwrap();
+        let report = save_xlsx_edits(&p, &view.sheets, &edits, false).unwrap();
         assert_eq!(report.written, 1, "the formula cell is skipped");
         assert_eq!(
             report.formula_skipped,
@@ -2897,22 +2906,22 @@ pub(crate) mod tests {
 
         // calamine re-read sees the new number; umya re-read still holds
         // the formula.
-        let again = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let again = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(again.sheets[0].cell(0, 1), "99");
         let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
         let ws2 = book2.sheet_by_name("Sheet1").unwrap();
         assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
 
         // Explicit consent overwrites the formula with the literal.
-        let report = super::save_xlsx_edits(&p, &view.sheets, &edits, true).unwrap();
+        let report = save_xlsx_edits(&p, &view.sheets, &edits, true).unwrap();
         assert_eq!(report.written, 2);
         // Booleans round-trip TYPED, not as strings (#194 review).
         let data = &mut view.sheets[0];
         data.set_cell(0, 1, String::from("true"));
         data.set_cell(1, 1, String::from("FALSE"));
         let bool_edits = vec![(0usize, 0usize, 1usize), (0, 1, 1)];
-        super::save_xlsx_edits(&p, &view.sheets, &bool_edits, true).unwrap();
-        let again = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &bool_edits, true).unwrap();
+        let again = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(
             again.sheets[0].cell(0, 1),
             "true",
@@ -2944,8 +2953,6 @@ pub(crate) mod tests {
     /// and Excel keep the edited cells in the spreadsheetml namespace.
     #[test]
     fn xlsx_patch_preserves_xml_namespace_prefix() {
-        use std::collections::BTreeMap;
-
         // 1. Editing both an existing prefixed cell and a self-closing `<x:row r="2"/>`
         //    plus inserting a brand-new row (`r="4"`).
         let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -2961,7 +2968,7 @@ pub(crate) mod tests {
         edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
         edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
 
-        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        let patch = patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
         assert_eq!(patch.written, 3);
         assert!(patch.formula_skipped.is_empty());
         assert_strict_xml_valid(&patch.xml);
@@ -2986,7 +2993,7 @@ pub(crate) mod tests {
 <x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
         let mut sd_edits = BTreeMap::new();
         sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
-        let patch2 = super::patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
+        let patch2 = patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
         assert_eq!(patch2.written, 1);
         assert_strict_xml_valid(&patch2.xml);
         let out2_str = String::from_utf8(patch2.xml).unwrap();
@@ -3003,8 +3010,6 @@ pub(crate) mod tests {
     /// out of order, while preserving styles and formula protection.
     #[test]
     fn xlsx_patch_handles_cells_without_r_attribute() {
-        use std::collections::BTreeMap;
-
         let xml = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -3022,7 +3027,7 @@ pub(crate) mod tests {
             ]),
         );
 
-        let patch = super::patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        let patch = patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
         assert_eq!(patch.written, 2, "A2 and D2 written; formula C2 skipped");
         assert_eq!(patch.formula_skipped, vec![String::from("Sheet1!C2")]);
         assert!(!patch.formula_overwritten);
@@ -3045,15 +3050,11 @@ pub(crate) mod tests {
     /// non-formula edits leave `xl/calcChain.xml` untouched.
     #[test]
     fn xlsx_formula_overwrite_drops_stale_calc_chain() {
-        use std::io::Write;
-
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("with_calc_chain.xlsx");
-        {
-            let file = std::fs::File::create(&p).unwrap();
-            let mut z = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default();
-            for (name, body) in [
+        zip_of(
+            &p,
+            &[
                 (
                     "[Content_Types].xml",
                     r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -3102,17 +3103,13 @@ pub(crate) mod tests {
   </sheetData>
 </worksheet>"#,
                 ),
-            ] {
-                z.start_file(name, opts).unwrap();
-                z.write_all(body.as_bytes()).unwrap();
-            }
-            z.finish().unwrap();
-        }
+            ],
+        );
 
         // 1. Editing only plain cell A2 keeps xl/calcChain.xml intact.
-        let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let mut view = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         view.sheets[0].set_cell(0, 0, String::from("7"));
-        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
         {
             let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
             assert!(
@@ -3124,9 +3121,8 @@ pub(crate) mod tests {
         // 2. Overwriting formula cell B2 drops xl/calcChain.xml and cleans its
         //    [Content_Types].xml override and workbook.xml.rels relationship.
         view.sheets[0].set_cell(0, 1, String::from("14"));
-        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true).unwrap();
         {
-            use std::io::Read;
             let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
             assert!(
                 z.by_name("xl/calcChain.xml").is_err(),
@@ -3151,7 +3147,7 @@ pub(crate) mod tests {
             assert!(ct.contains("/xl/worksheets/sheet1.xml"), "{ct}");
         }
         // Workbook still opens cleanly in both calamine and umya.
-        let reopened = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
+        let reopened = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(reopened.sheets[0].cell(0, 0), "7");
         assert_eq!(reopened.sheets[0].cell(0, 1), "14");
         let book = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
@@ -3165,123 +3161,131 @@ pub(crate) mod tests {
         );
     }
 
-    /// Relationship targets in `xl/_rels/workbook.xml.rels` can use `./`, `../`,
-    /// leading `/`, or Windows backslashes; all resolve to canonical zip paths.
+    /// CSV parsing handles headers, quoted commas/newlines, ragged rows, column
+    /// width clamping, and empty inputs.
     #[test]
-    fn normalize_xlsx_rel_target_resolves_relative_and_backslash_paths() {
+    fn parse_delimited_handles_headers_quoting_ragged_rows_widths_and_empty() {
+        let basic =
+            parse_delimited(b"name,age,city\nAlice,30,NYC\nBob,25,SFO\n", b',', "Sheet1").unwrap();
+        assert_eq!(basic.headers, vec!["name", "age", "city"]);
+        assert_eq!(basic.rows.len(), 2);
+        assert_eq!(basic.rows[0], vec!["Alice", "30", "NYC"]);
+        assert_eq!(basic.col_widths.len(), 3);
+        assert!(basic.col_widths[0] >= "Alice".len() as u16);
+
+        // Quoted fields with embedded commas and newlines round-trip cleanly.
+        let quoted = parse_delimited(b"a,b\n\"x,y\",\"two\nlines\"\n", b',', "S").unwrap();
         assert_eq!(
-            super::normalize_xlsx_rel_target("worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
+            quoted.rows,
+            vec![vec!["x,y".to_string(), "two\nlines".to_string()]]
         );
         assert_eq!(
-            super::normalize_xlsx_rel_target("./worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
+            serialize_delimited(&quoted, b',', false, b""),
+            b"a,b\n\"x,y\",\"two\nlines\"\n".to_vec()
         );
-        assert_eq!(
-            super::normalize_xlsx_rel_target("../xl/worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
-        );
-        assert_eq!(
-            super::normalize_xlsx_rel_target("/xl/worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
-        );
-        assert_eq!(
-            super::normalize_xlsx_rel_target("xl/worksheets/sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
-        );
-        assert_eq!(
-            super::normalize_xlsx_rel_target(r"worksheets\sheet1.xml"),
-            "xl/worksheets/sheet1.xml"
-        );
+
+        // Flexible mode tolerates ragged short rows.
+        let ragged = parse_delimited(b"a,b,c\nshort\nx,y,z\n", b',', "Sheet1").unwrap();
+        assert_eq!(ragged.rows, vec![vec!["short"], vec!["x", "y", "z"]]);
+
+        // Column widths clamp to MAX_COL_DISPLAY_W.
+        let wide_csv = format!("a,b\n{},2\n", "x".repeat(200));
+        let wide = parse_delimited(wide_csv.as_bytes(), b',', "Sheet1").unwrap();
+        assert_eq!(wide.col_widths[0], MAX_COL_DISPLAY_W);
+
+        // Empty CSV produces an empty sheet.
+        let empty = parse_delimited(b"", b',', "Sheet1").unwrap();
+        assert!(empty.headers.is_empty());
+        assert!(empty.rows.is_empty());
+        assert!(empty.col_widths.is_empty());
     }
 
+    /// Cell edits, row/column insertions and deletions, and growing an empty
+    /// sheet keep headers, widths, and round-trip serialization consistent (#193).
     #[test]
-    fn column_letters_cover_the_aa_rollover() {
-        assert_eq!(super::column_letters(1), "A");
-        assert_eq!(super::column_letters(26), "Z");
-        assert_eq!(super::column_letters(27), "AA");
-        assert_eq!(super::column_letters(52), "AZ");
-    }
-
-    #[test]
-    fn cell_edits_grow_ragged_rows_and_serialize_with_quoting() {
-        let mut d = super::parse_delimited(b"a,b,c\n1,2\n", b',', "S").unwrap();
-        assert_eq!(d.headers, vec!["a", "b", "c"]);
-        d.set_cell(0, 2, String::from("x,y"));
-        assert_eq!(d.cell(0, 2), "x,y", "short row grew to hold the cell");
-        let out = super::serialize_delimited(&d, b',', false, b"");
+    fn sheet_row_col_and_cell_edits_keep_structure_and_round_trip() {
+        let mut ragged = parse_delimited(b"a,b,c\n1,2\n", b',', "S").unwrap();
+        ragged.set_cell(0, 2, String::from("x,y"));
+        assert_eq!(ragged.cell(0, 2), "x,y", "short row grew to hold the cell");
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            String::from_utf8(serialize_delimited(&ragged, b',', false, b"")).unwrap(),
             "a,b,c\n1,2,\"x,y\"\n",
             "delimiter-bearing cells are quoted, header row survives"
         );
+
+        let mut d = parse_delimited(b"a,b\n1,2\n3,4\n", b',', "S").unwrap();
+        d.insert_row(1);
+        assert_eq!(d.rows.len(), 3);
+        assert_eq!(d.cell(1, 0), "");
+        assert!(d.delete_row(1));
+        d.insert_col(1);
+        assert_eq!(d.headers, vec!["a", "", "b"]);
+        assert_eq!(d.cell(0, 2), "2");
+        assert_eq!(d.col_count(), 3);
+        assert!(d.delete_col(1));
+        assert_eq!(d.headers, vec!["a", "b"]);
+        assert_eq!(d.cell(1, 1), "4");
+        assert!(!d.delete_col(9), "out of range refuses");
+        assert_eq!(
+            String::from_utf8(serialize_delimited(&d, b',', false, b"")).unwrap(),
+            "a,b\n1,2\n3,4\n"
+        );
+
+        // #193 review: on an empty sheet, insert col + row, edit, save, reopen
+        // without the body row being swallowed as the header.
+        let mut empty = parse_delimited(b"", b',', "S").unwrap();
+        empty.insert_col(0);
+        assert_eq!(empty.headers, vec![String::new()], "the header cell exists");
+        empty.insert_row(0);
+        empty.set_cell(0, 0, String::from("v"));
+        let out = serialize_delimited(&empty, b',', false, b"");
+        let again = parse_delimited(&out, b',', "S").unwrap();
+        assert_eq!(again.rows.len(), 1, "the body row survives the reopen");
+        assert_eq!(again.cell(0, 0), "v");
+    }
+
+    /// Blank lines, leading blank lines before headers, and CRLF endings
+    /// survive delimited round-trip saves.
+    #[test]
+    fn delimited_blank_lines_and_crlf_round_trip() {
+        let src = b"name\nann\n\nbob\n\n\n\"x\ny\"\n";
+        let d = parse_delimited(src, b',', "S").unwrap();
+        assert_eq!(d.rows.len(), 6, "{:?}", d.rows);
+        let out = serialize_delimited(&d, b',', false, b"");
+        assert_eq!(out, src.to_vec(), "{}", String::from_utf8_lossy(&out));
+
+        let lead = parse_delimited(b"\n\nh\n1\n", b',', "S").unwrap();
+        assert_eq!(lead.headers, vec!["h"]);
+
+        let crlf = b"a,b\r\n1,2\r\n\r\n3,4\r\n";
+        let d = parse_delimited(crlf, b',', "S").unwrap();
+        assert_eq!(serialize_delimited(&d, b',', true, b""), crlf.to_vec());
     }
 
     /// The #1136 repro: TSV as `psql`, `mysql -B` and `cut` write it, with
     /// `"` as a plain character.
     const PRODUCTS_TSV: &[u8] = b"sku\tname\tsize\tqty\nA1\tDeluxe widget\t5\"\t10\nA2\t\"Pro\" ruler\t12in\t4\nA3\t\"12 inch ruler\t12in\t7\nA4\tnut\tM6\t100\nA5\tbolt\tM6\t50\n";
 
-    /// #1136: a TSV cell starting with `"` doesn't swallow the rows after it.
+    /// TSV treats quotes as plain characters, rewrites only edited cells, and
+    /// round-trips plain/blank rows byte-for-byte (#1136).
     #[test]
-    fn a_tsv_quote_is_a_plain_character() {
-        let d = super::parse_delimited(PRODUCTS_TSV, b'\t', "S").unwrap();
+    fn tsv_treats_quotes_as_plain_text_and_round_trips_edits() {
+        let mut d = parse_delimited(PRODUCTS_TSV, b'\t', "S").unwrap();
         let skus: Vec<&str> = d.rows.iter().map(|r| r[0].as_str()).collect();
         assert_eq!(skus, vec!["A1", "A2", "A3", "A4", "A5"]);
         assert_eq!(d.cell(1, 1), "\"Pro\" ruler");
         assert_eq!(d.cell(2, 1), "\"12 inch ruler");
-    }
 
-    /// #1136: a one-cell edit to a TSV leaves every other line as it was.
-    #[test]
-    fn a_tsv_cell_edit_rewrites_only_that_cell() {
-        let mut d = super::parse_delimited(PRODUCTS_TSV, b'\t', "S").unwrap();
         d.set_cell(0, 3, String::from("12"));
-        let out = super::serialize_delimited(&d, b'\t', false, b"");
+        let out = serialize_delimited(&d, b'\t', false, b"");
         let want = String::from_utf8(PRODUCTS_TSV.to_vec())
             .unwrap()
             .replacen("5\"\t10", "5\"\t12", 1);
         assert_eq!(String::from_utf8(out).unwrap(), want);
-    }
 
-    /// CSV keeps its quoting: a quoted field holds a comma or a line break,
-    /// and a cell that needs quotes gets them on save.
-    #[test]
-    fn csv_quoting_is_unchanged() {
-        let d = super::parse_delimited(b"a,b\n\"x,y\",\"two\nlines\"\n", b',', "S").unwrap();
-        assert_eq!(
-            d.rows,
-            vec![vec!["x,y".to_string(), "two\nlines".to_string()]]
-        );
-        let out = super::serialize_delimited(&d, b',', false, b"");
-        assert_eq!(out, b"a,b\n\"x,y\",\"two\nlines\"\n".to_vec());
-    }
-
-    /// A TSV with no quotes in it still round-trips byte for byte.
-    #[test]
-    fn a_plain_tsv_round_trips() {
-        let src = b"h1\th2\n1\t2\n\n3\t\n";
-        let d = super::parse_delimited(src, b'\t', "S").unwrap();
-        assert_eq!(
-            super::serialize_delimited(&d, b'\t', false, b""),
-            src.to_vec()
-        );
-    }
-
-    #[test]
-    fn blank_lines_survive_a_save() {
-        let src = b"name\nann\n\nbob\n\n\n\"x\ny\"\n";
-        let d = super::parse_delimited(src, b',', "S").unwrap();
-        assert_eq!(d.rows.len(), 6, "{:?}", d.rows);
-        let out = super::serialize_delimited(&d, b',', false, b"");
-        assert_eq!(out, src.to_vec(), "{}", String::from_utf8_lossy(&out));
-        let lead = super::parse_delimited(b"\n\nh\n1\n", b',', "S").unwrap();
-        assert_eq!(lead.headers, vec!["h"]);
-        let crlf = b"a,b\r\n1,2\r\n\r\n3,4\r\n";
-        let d = super::parse_delimited(crlf, b',', "S").unwrap();
-        assert_eq!(
-            super::serialize_delimited(&d, b',', true, b""),
-            crlf.to_vec()
-        );
+        let plain = b"h1\th2\n1\t2\n\n3\t\n";
+        let d = parse_delimited(plain, b'\t', "S").unwrap();
+        assert_eq!(serialize_delimited(&d, b'\t', false, b""), plain.to_vec());
     }
 
     /// #1375: the repro, R `write.csv` / Python `QUOTE_ALL` style.
@@ -3300,292 +3304,122 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// #1375: one cell edited in a fully quoted file changes that line only,
-    /// and the line stays fully quoted.
+    /// CSV saves preserve QUOTE_ALL, QUOTE_NONNUMERIC, minimal, and mixed
+    /// quoting styles across edits, row insertions, sorts, and UTF-8 BOMs (#1375).
     #[test]
-    fn a_quote_all_csv_edit_rewrites_only_that_line_and_keeps_its_quotes() {
-        let mut d = super::parse_delimited(QUOTED_CSV, b',', "S").unwrap();
+    fn csv_save_preserves_quoting_style_on_edits_inserts_and_sorts() {
+        // QUOTE_ALL edit changes only that line and keeps quotes.
+        let mut d = parse_delimited(QUOTED_CSV, b',', "S").unwrap();
         d.set_cell(0, 3, String::from("95"));
-        let out = super::serialize_delimited(&d, b',', false, QUOTED_CSV);
+        let out = serialize_delimited(&d, b',', false, QUOTED_CSV);
         assert_eq!(
             changed_lines(QUOTED_CSV, &out),
             vec![(1, String::from("\"1\",\"Ada\",\"London\",\"95\""))]
         );
-    }
 
-    /// #1375: a `QUOTE_NONNUMERIC` file keeps numbers bare and text quoted
-    /// on the edited line.
-    #[test]
-    fn a_quote_nonnumeric_csv_edit_keeps_numbers_bare_and_text_quoted() {
-        let src = b"\"id\",\"name\",\"score\"\n1,\"Ada\",91\n2,\"Grace\",88.5\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
+        // QUOTE_NONNUMERIC keeps numbers bare and text quoted.
+        let nonnum = b"\"id\",\"name\",\"score\"\n1,\"Ada\",91\n2,\"Grace\",88.5\n";
+        let mut d = parse_delimited(nonnum, b',', "S").unwrap();
         d.set_cell(1, 1, String::from("Grace H"));
-        let out = super::serialize_delimited(&d, b',', false, src);
+        let out = serialize_delimited(&d, b',', false, nonnum);
         assert_eq!(
-            changed_lines(src, &out),
+            changed_lines(nonnum, &out),
             vec![(2, String::from("2,\"Grace H\",88.5"))]
         );
-    }
 
-    /// #1375: a row added to a fully quoted file is quoted like the rest,
-    /// its empty cells included.
-    #[test]
-    fn a_row_inserted_into_a_quote_all_csv_is_quoted_too() {
-        let mut d = super::parse_delimited(QUOTED_CSV, b',', "S").unwrap();
+        // Row inserted into QUOTE_ALL is quoted, including empty cells.
+        let mut d = parse_delimited(QUOTED_CSV, b',', "S").unwrap();
         d.insert_row(3);
         d.set_cell(3, 1, String::from("Ken"));
-        let out =
-            String::from_utf8(super::serialize_delimited(&d, b',', false, QUOTED_CSV)).unwrap();
+        let out = String::from_utf8(serialize_delimited(&d, b',', false, QUOTED_CSV)).unwrap();
         assert!(
             out.starts_with(std::str::from_utf8(QUOTED_CSV).unwrap()),
             "{out}"
         );
         assert!(out.ends_with("\"\",\"Ken\",\"\",\"\"\n"), "{out}");
-    }
 
-    /// #1375: sorting moves rows but each keeps its own bytes.
-    #[test]
-    fn sorted_rows_keep_their_original_bytes() {
-        let mut d = super::parse_delimited(QUOTED_CSV, b',', "S").unwrap();
+        // Sorted rows keep their original bytes.
+        let mut d = parse_delimited(QUOTED_CSV, b',', "S").unwrap();
         d.sort_by_column(3);
-        let out =
-            String::from_utf8(super::serialize_delimited(&d, b',', false, QUOTED_CSV)).unwrap();
+        let out = String::from_utf8(serialize_delimited(&d, b',', false, QUOTED_CSV)).unwrap();
         assert_eq!(
             out,
             "\"id\",\"name\",\"city\",\"score\"\n\"3\",\"Linus\",\"Helsinki\",\"79\"\n\"2\",\"Grace\",\"New York\",\"88\"\n\"1\",\"Ada\",\"London\",\"91\"\n"
         );
-    }
 
-    /// #1375 negative: an unquoted file saves as it always has, quoting only
-    /// a cell that needs it.
-    #[test]
-    fn an_unquoted_csv_edit_still_quotes_only_when_needed() {
-        let src = b"id,name,city\n1,Ada,London\n2,Grace,Paris\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
+        // Unquoted CSV quotes only cells that require it.
+        let unquoted = b"id,name,city\n1,Ada,London\n2,Grace,Paris\n";
+        let mut d = parse_delimited(unquoted, b',', "S").unwrap();
         d.set_cell(0, 2, String::from("London, UK"));
-        let out = super::serialize_delimited(&d, b',', false, src);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            String::from_utf8(serialize_delimited(&d, b',', false, unquoted)).unwrap(),
             "id,name,city\n1,Ada,\"London, UK\"\n2,Grace,Paris\n"
         );
-    }
 
-    /// #1375 negative: a file that mixes styles (R's bare `NA`) leaves its
-    /// untouched lines alone and writes the edited one with the minimal
-    /// quoting, rather than guessing a style the file does not have.
-    #[test]
-    fn a_mixed_quoting_csv_keeps_untouched_lines_and_quotes_the_edit_minimally() {
-        let src = b"\"id\",\"name\",\"score\"\n1,\"Ada\",NA\n2,\"Grace\",88\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
+        // Mixed quoting (R bare NA) preserves untouched lines and quotes edits minimally.
+        let mixed = b"\"id\",\"name\",\"score\"\n1,\"Ada\",NA\n2,\"Grace\",88\n";
+        let mut d = parse_delimited(mixed, b',', "S").unwrap();
         d.set_cell(1, 2, String::from("90"));
-        let out = super::serialize_delimited(&d, b',', false, src);
+        let out = serialize_delimited(&d, b',', false, mixed);
         assert_eq!(
-            changed_lines(src, &out),
+            changed_lines(mixed, &out),
             vec![(2, String::from("2,Grace,90"))]
         );
-    }
 
-    /// #1375 negative: a saved file the grid did not touch is byte-identical,
-    /// odd spacing and a CRLF ending included.
-    #[test]
-    fn an_untouched_csv_saves_byte_for_byte() {
-        let src = b"\"a\" ,b\r\n\"1\",2\r\n";
-        let d = super::parse_delimited(src, b',', "S").unwrap();
-        assert_eq!(
-            super::serialize_delimited(&d, b',', true, src),
-            src.to_vec()
-        );
-    }
-
-    /// #1375: of two equal rows written differently, the untouched one
-    /// keeps its own bytes when the other is edited.
-    #[test]
-    fn equal_rows_written_differently_each_keep_their_bytes() {
-        let src = b"h\n\"x\"\nx\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
-        d.set_cell(0, 0, String::from("y"));
-        let out = super::serialize_delimited(&d, b',', false, src);
-        assert_eq!(String::from_utf8(out).unwrap(), "h\ny\nx\n");
-    }
-
-    /// #1375: each untouched record keeps its own line ending, and a file
-    /// without a final one still has none.
-    #[test]
-    fn untouched_records_keep_their_own_line_endings() {
-        let src = b"h\na\nb";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
-        d.set_cell(0, 0, String::from("z"));
-        let out = super::serialize_delimited(&d, b',', false, src);
-        assert_eq!(String::from_utf8(out).unwrap(), "h\nz\nb");
-        let src = b"h\r\na\nb\r\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
-        d.set_cell(1, 0, String::from("c"));
-        let out = super::serialize_delimited(&d, b',', true, src);
-        assert_eq!(String::from_utf8(out).unwrap(), "h\r\na\nc\r\n");
-    }
-
-    /// #1375: a CRLF file whose first field holds a newline is still CRLF
-    /// for an edited row, whatever the caller guessed from its first `\n`.
-    #[test]
-    fn a_quoted_newline_does_not_set_the_line_ending() {
-        let src = b"\"first\nsecond\",b\r\n1,2\r\n";
-        let mut d = super::parse_delimited(src, b',', "S").unwrap();
-        d.set_cell(0, 0, String::from("3"));
-        let out = super::serialize_delimited(&d, b',', false, src);
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "\"first\nsecond\",b\r\n3,2\r\n"
-        );
-    }
-
-    /// #1375: a UTF-8 BOM before a fully quoted header does not hide that
-    /// the file quotes every field.
-    #[test]
-    fn a_bom_does_not_hide_quote_all() {
-        let mut src = b"\xEF\xBB\xBF".to_vec();
-        src.extend_from_slice(QUOTED_CSV);
-        let mut d = super::parse_delimited(&src, b',', "S").unwrap();
+        // UTF-8 BOM before a QUOTE_ALL header does not hide QUOTE_ALL detection.
+        let mut bom = b"\xEF\xBB\xBF".to_vec();
+        bom.extend_from_slice(QUOTED_CSV);
+        let mut d = parse_delimited(&bom, b',', "S").unwrap();
         d.set_cell(0, 3, String::from("95"));
-        let out = super::serialize_delimited(&d, b',', false, &src);
-        assert!(out.starts_with(&src[..3]), "the BOM stays");
+        let out = serialize_delimited(&d, b',', false, &bom);
+        assert!(out.starts_with(&bom[..3]), "the BOM stays");
         assert_eq!(
-            changed_lines(&src, &out),
+            changed_lines(&bom, &out),
             vec![(1, String::from("\"1\",\"Ada\",\"London\",\"95\""))]
         );
     }
 
+    /// Untouched CSV rows keep their exact original bytes, spacing, quoting,
+    /// per-record line endings, and CRLF detection across quoted newlines (#1375).
     #[test]
-    fn a_crlf_file_saves_as_crlf() {
-        let d = super::parse_delimited(b"a,b\r\n1,2\r\n", b',', "S").unwrap();
-        let out = super::serialize_delimited(&d, b',', true, b"");
-        assert_eq!(String::from_utf8(out).unwrap(), "a,b\r\n1,2\r\n");
-    }
+    fn csv_save_preserves_untouched_bytes_and_line_endings() {
+        let spaced = b"\"a\" ,b\r\n\"1\",2\r\n";
+        let d = parse_delimited(spaced, b',', "S").unwrap();
+        assert_eq!(serialize_delimited(&d, b',', true, spaced), spaced.to_vec());
 
-    #[test]
-    fn only_plain_finite_numbers_are_stored_as_xlsx_numbers() {
-        assert_eq!(super::xlsx_number("42"), Some(42.0));
-        assert_eq!(super::xlsx_number("-0.5"), Some(-0.5));
-        assert_eq!(super::xlsx_number("0"), Some(0.0));
-        assert_eq!(super::xlsx_number("1.5e3"), Some(1500.0));
-        for text in [
-            "02134",
-            "nan",
-            "inf",
-            "-infinity",
-            "1e400",
-            "+5",
-            "",
-            ".5",
-            "1-2",
-        ] {
-            assert_eq!(super::xlsx_number(text), None, "{text}");
-        }
-    }
+        // Of two equal rows written differently, the untouched one keeps its bytes.
+        let equal = b"h\n\"x\"\nx\n";
+        let mut d = parse_delimited(equal, b',', "S").unwrap();
+        d.set_cell(0, 0, String::from("y"));
+        assert_eq!(
+            String::from_utf8(serialize_delimited(&d, b',', false, equal)).unwrap(),
+            "h\ny\nx\n"
+        );
 
-    #[test]
-    fn row_and_column_ops_keep_headers_and_widths_in_step() {
-        let mut d = super::parse_delimited(b"a,b\n1,2\n3,4\n", b',', "S").unwrap();
-        d.insert_row(1);
-        assert_eq!(d.rows.len(), 3);
-        assert_eq!(d.cell(1, 0), "");
-        assert!(d.delete_row(1));
-        d.insert_col(1);
-        assert_eq!(d.headers, vec!["a", "", "b"]);
-        assert_eq!(d.cell(0, 2), "2");
-        assert_eq!(d.col_count(), 3);
-        assert!(d.delete_col(1));
-        assert_eq!(d.headers, vec!["a", "b"]);
-        assert_eq!(d.cell(1, 1), "4");
-        assert!(!d.delete_col(9), "out of range refuses");
-        let out = super::serialize_delimited(&d, b',', false, b"");
-        assert_eq!(String::from_utf8(out).unwrap(), "a,b\n1,2\n3,4\n");
-    }
+        // Missing final newline and mixed per-record line endings survive.
+        let no_eof = b"h\na\nb";
+        let mut d = parse_delimited(no_eof, b',', "S").unwrap();
+        d.set_cell(0, 0, String::from("z"));
+        assert_eq!(
+            String::from_utf8(serialize_delimited(&d, b',', false, no_eof)).unwrap(),
+            "h\nz\nb"
+        );
+        let mixed_eol = b"h\r\na\nb\r\n";
+        let mut d = parse_delimited(mixed_eol, b',', "S").unwrap();
+        d.set_cell(1, 0, String::from("c"));
+        assert_eq!(
+            String::from_utf8(serialize_delimited(&d, b',', true, mixed_eol)).unwrap(),
+            "h\r\na\nc\r\n"
+        );
 
-    #[test]
-    fn empty_sheet_grows_structure_that_survives_a_save_round_trip() {
-        // #193 review: on a fully empty sheet, insert column + row, edit,
-        // save, reopen - the body row must NOT be swallowed as the header.
-        let mut d = super::parse_delimited(b"", b',', "S").unwrap();
-        d.insert_col(0);
-        assert_eq!(d.headers, vec![String::new()], "the header cell exists");
-        d.insert_row(0);
-        d.set_cell(0, 0, String::from("v"));
-        let out = super::serialize_delimited(&d, b',', false, b"");
-        let again = super::parse_delimited(&out, b',', "S").unwrap();
-        assert_eq!(again.rows.len(), 1, "the body row survives the reopen");
-        assert_eq!(again.cell(0, 0), "v");
-    }
-
-    #[test]
-    fn tsv_round_trips_with_its_own_delimiter() {
-        let mut d = super::parse_delimited(b"x\ty\n1\t2\n", b'\t', "S").unwrap();
-        d.set_cell(0, 0, String::from("9"));
-        let out = super::serialize_delimited(&d, b'\t', false, b"");
-        assert_eq!(String::from_utf8(out).unwrap(), "x\ty\n9\t2\n");
-    }
-
-    use super::*;
-
-    #[test]
-    fn parse_csv_picks_up_header_and_rows() {
-        let csv = b"name,age,city\nAlice,30,NYC\nBob,25,SFO\n";
-        let s = parse_delimited(csv, b',', "Sheet1").unwrap();
-        assert_eq!(s.headers, vec!["name", "age", "city"]);
-        assert_eq!(s.rows.len(), 2);
-        assert_eq!(s.rows[0], vec!["Alice", "30", "NYC"]);
-        assert_eq!(s.col_widths.len(), 3);
-        assert!(s.col_widths[0] >= "Alice".len() as u16);
-    }
-
-    #[test]
-    fn parse_csv_handles_quoted_fields_with_embedded_commas() {
-        let csv = b"a,b\n\"hello, world\",2\n";
-        let s = parse_delimited(csv, b',', "Sheet1").unwrap();
-        assert_eq!(s.rows[0], vec!["hello, world", "2"]);
-    }
-
-    #[test]
-    fn parse_tsv_uses_tab_delimiter() {
-        let tsv = b"col1\tcol2\nval1\tval2\n";
-        let s = parse_delimited(tsv, b'\t', "Sheet1").unwrap();
-        assert_eq!(s.headers, vec!["col1", "col2"]);
-        assert_eq!(s.rows[0], vec!["val1", "val2"]);
-    }
-
-    #[test]
-    fn parse_csv_tolerates_ragged_rows() {
-        // Flexible mode: a short row doesn't kill the parse.
-        let csv = b"a,b,c\nshort\nx,y,z\n";
-        let s = parse_delimited(csv, b',', "Sheet1").unwrap();
-        assert_eq!(s.rows.len(), 2);
-        assert_eq!(s.rows[0], vec!["short"]);
-        assert_eq!(s.rows[1], vec!["x", "y", "z"]);
-    }
-
-    #[test]
-    fn col_widths_clamp_to_max() {
-        let very_long: String = "x".repeat(200);
-        let csv = format!("a,b\n{very_long},2\n");
-        let s = parse_delimited(csv.as_bytes(), b',', "Sheet1").unwrap();
-        assert_eq!(s.col_widths[0], MAX_COL_DISPLAY_W);
-    }
-
-    #[test]
-    fn empty_csv_produces_empty_sheet() {
-        let s = parse_delimited(b"", b',', "Sheet1").unwrap();
-        assert!(s.headers.is_empty());
-        assert!(s.rows.is_empty());
-        assert!(s.col_widths.is_empty());
-    }
-
-    #[test]
-    fn extension_classifier() {
-        for ext in ["csv", "CSV", "tsv", "xlsx", "XLSX", "xls", "ods", "xlsb"] {
-            assert!(extension_is_sheet(ext), "should accept: {ext}");
-        }
-        for ext in ["txt", "md", "rs", ""] {
-            assert!(!extension_is_sheet(ext));
-        }
+        // A quoted LF inside the first field must not override CRLF record endings.
+        let quoted_lf = b"\"first\nsecond\",b\r\n1,2\r\n";
+        let mut d = parse_delimited(quoted_lf, b',', "S").unwrap();
+        d.set_cell(0, 0, String::from("3"));
+        assert_eq!(
+            String::from_utf8(serialize_delimited(&d, b',', false, quoted_lf)).unwrap(),
+            "\"first\nsecond\",b\r\n3,2\r\n"
+        );
     }
 
     fn make_minimal_xlsx(
@@ -3595,7 +3429,6 @@ pub(crate) mod tests {
         rel_target: &str,
         sheet_xml: &str,
     ) -> Vec<u8> {
-        use std::io::Write;
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
             let mut z = zip::ZipWriter::new(&mut cursor);
@@ -3677,7 +3510,6 @@ pub(crate) mod tests {
         let saved = std::fs::read(&path).unwrap();
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(saved)).unwrap();
         let mut out_xml = String::new();
-        use std::io::Read;
         archive
             .by_name("XL/WORKSHEETS/SHEET1.XML")
             .unwrap()
@@ -3688,8 +3520,11 @@ pub(crate) mod tests {
         assert_eq!(entries.len(), 1, "stray temp file left behind");
     }
 
+    /// Overwriting a shared-formula master (explicit or implicit after a
+    /// self-closing row) materializes surviving dependents without disturbing
+    /// unrelated shared-formula groups.
     #[test]
-    fn forced_edit_on_shared_formula_master_materializes_surviving_dependents() {
+    fn forced_edit_on_shared_formula_master_materializes_dependents() {
         let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -3715,11 +3550,7 @@ pub(crate) mod tests {
   </sheetData>
 </worksheet>"#;
 
-        let mut edits = std::collections::BTreeMap::new();
-        let mut row2 = std::collections::BTreeMap::new();
-        row2.insert(2u32, "999".to_string());
-        edits.insert(2u32, row2);
-
+        let edits = BTreeMap::from([(2u32, BTreeMap::from([(2u32, "999".to_string())]))]);
         let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
         assert_eq!(patch.written, 1);
         assert!(patch.formula_skipped.is_empty());
@@ -3747,23 +3578,9 @@ pub(crate) mod tests {
             "{out}"
         );
         assert!(out.contains(r#"<f t="shared" si="1"/>"#), "{out}");
-    }
 
-    #[test]
-    fn shift_excel_formula_preserves_functions_sheet_names_and_absolute_refs() {
-        assert_eq!(
-            shift_excel_formula(
-                r#"LOG10(S1!A2) + SUM(A$1:A2) + $B$3 + "B2" + 'Sheet 1'!C2"#,
-                1,
-                2
-            ),
-            r#"LOG10(S1!B4) + SUM(B$1:B4) + $B$3 + "B2" + 'Sheet 1'!D4"#
-        );
-    }
-
-    #[test]
-    fn forced_edit_on_implicit_shared_formula_master_after_self_closing_row() {
-        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+        // Implicit shared-formula master after a self-closing <row r="2"/>.
+        let implicit_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
     <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c></row>
@@ -3776,13 +3593,8 @@ pub(crate) mod tests {
     </row>
   </sheetData>
 </worksheet>"#;
-
-        let mut edits = std::collections::BTreeMap::new();
-        let mut row3 = std::collections::BTreeMap::new();
-        row3.insert(1u32, "777".to_string()); // A3 = implicit master after self-closing <row r="2"/>
-        edits.insert(3u32, row3);
-
-        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        let edits = BTreeMap::from([(3u32, BTreeMap::from([(1u32, "777".to_string())]))]);
+        let patch = patch_worksheet_xml(implicit_xml, "Sheet1", edits, true).unwrap();
         assert_eq!(patch.written, 1);
         assert!(patch.formula_skipped.is_empty());
         assert!(patch.formula_overwritten);
