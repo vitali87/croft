@@ -40,28 +40,40 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Each word of `line` with its char columns `[start, end)`. A word is a run
-/// of letters, digits and `_`, the editor's own word, so it is the same span
-/// the completion prefix and its replacement cover.
-fn words_of(line: &str) -> impl Iterator<Item = (usize, usize, String)> + '_ {
-    let mut chars = line.chars().enumerate().peekable();
+/// Each word of `line` with its char columns `[start, end)` and borrowed slice.
+/// A word is a run of letters, digits and `_`, the editor's own word, so it is
+/// the same span the completion prefix and its replacement cover.
+fn words_of(line: &str) -> impl Iterator<Item = (usize, usize, &str)> + '_ {
+    let mut iter = line.char_indices().enumerate().peekable();
     std::iter::from_fn(move || {
-        while chars.peek().is_some_and(|&(_, c)| !is_word_char(c)) {
-            chars.next();
+        while iter.peek().is_some_and(|&(_, (_, c))| !is_word_char(c)) {
+            iter.next();
         }
-        let &(start, _) = chars.peek()?;
-        let mut word = String::new();
-        let mut end = start;
-        while let Some(&(i, c)) = chars.peek() {
+        let &(start_char, (start_byte, _)) = iter.peek()?;
+        let mut end_char = start_char;
+        let mut end_byte = start_byte;
+        while let Some(&(ci, (bi, c))) = iter.peek() {
             if !is_word_char(c) {
                 break;
             }
-            word.push(c);
-            end = i + 1;
-            chars.next();
+            end_char = ci + 1;
+            end_byte = bi + c.len_utf8();
+            iter.next();
         }
-        Some((start, end, word))
+        Some((start_char, end_char, &line[start_byte..end_byte]))
     })
+}
+
+/// Case-insensitive prefix check without allocating when both sides are ASCII.
+fn starts_with_ignore_case(word: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_ascii && word.is_ascii() {
+        return word.len() >= needle_lower.len()
+            && word.as_bytes()[..needle_lower.len()].eq_ignore_ascii_case(needle_lower.as_bytes());
+    }
+    word.to_lowercase().starts_with(needle_lower)
 }
 
 /// The words starting with `prefix` (ignoring case), nearest the caret
@@ -76,20 +88,25 @@ pub fn collect(
     others: &[&[String]],
     prefix: &str,
 ) -> Vec<String> {
-    let needle = prefix.to_lowercase();
+    let needle_ascii = prefix.is_ascii();
+    let needle = if needle_ascii {
+        prefix.to_ascii_lowercase()
+    } else {
+        prefix.to_lowercase()
+    };
     let wanted = |w: &str| {
         w != prefix
-            && !w.chars().all(|c| c.is_ascii_digit())
-            && w.to_lowercase().starts_with(&needle)
+            && !w.bytes().all(|b| b.is_ascii_digit())
+            && starts_with_ignore_case(w, &needle, needle_ascii)
     };
-    let mut nearest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut nearest: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     let (crow, ccol) = caret;
     for (row, line) in current.iter().enumerate() {
         for (start, end, word) in words_of(line) {
             if row == crow && start <= ccol && ccol <= end {
                 continue;
             }
-            if !wanted(&word) {
+            if !wanted(word) {
                 continue;
             }
             let dist = row.abs_diff(crow);
@@ -99,25 +116,30 @@ pub fn collect(
                 .or_insert(dist);
         }
     }
-    let mut ranked: Vec<(usize, String)> = nearest.into_iter().map(|(w, d)| (d, w)).collect();
-    ranked.sort();
-    let mut seen: std::collections::HashSet<String> =
-        ranked.iter().map(|(_, w)| w.clone()).collect();
-    let mut out: Vec<String> = ranked.into_iter().map(|(_, w)| w).collect();
-    out.truncate(MAX_WORDS);
+    let mut ranked: Vec<(usize, &str)> = nearest.into_iter().map(|(w, d)| (d, w)).collect();
+    ranked.sort_unstable();
+    let mut seen: std::collections::HashSet<&str> =
+        ranked.iter().take(MAX_WORDS).map(|&(_, w)| w).collect();
+    let mut out: Vec<String> = ranked
+        .into_iter()
+        .take(MAX_WORDS)
+        .map(|(_, w)| w.to_string())
+        .collect();
+    if out.len() >= MAX_WORDS {
+        return out;
+    }
     for doc in others {
         for line in doc.iter() {
             for (_, _, word) in words_of(line) {
                 if out.len() >= MAX_WORDS {
                     return out;
                 }
-                if wanted(&word) && seen.insert(word.clone()) {
-                    out.push(word);
+                if wanted(word) && seen.insert(word) {
+                    out.push(word.to_string());
                 }
             }
         }
     }
-    out.truncate(MAX_WORDS);
     out
 }
 

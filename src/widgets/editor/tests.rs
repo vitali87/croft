@@ -13608,12 +13608,12 @@ fn toggle_line_comment_block_fallback_for_markup_and_css() {
     assert!(trail_blank.toggle_line_comment());
     assert_eq!(trail_blank.lines, ["<ul>", "  <li>one</li>", "</ul>", ""]);
 
-    // Selection ending at col 0 on a non-blank line includes that line.
+    // A selection ending at column zero leaves that line uncommented.
     let mut col0 = editor_with("<a/>\n<b/>\n<c/>");
     col0.lang = Some(LangKind::Xml);
     col0.selection = Some(EditorSelection {
         anchor: (0, 0),
-        head: (1, 0),
+        head: (2, 0),
     });
     assert!(col0.toggle_line_comment());
     assert_eq!(col0.lines, ["<!-- <a/>", "<b/> -->", "<c/>"]);
@@ -19242,4 +19242,134 @@ fn closing_the_active_tab_activates_the_previously_active_one() {
     let a = at(&tabs, "a.txt");
     tabs.close_tab(a);
     assert_eq!(name(&tabs), "d.txt");
+}
+
+/// #1017: when a multi-line selection ends at column 0 of the next line (as
+/// Shift+Down produces), every line command excludes that trailing line and
+/// keeps the selection attached to the moved/duplicated lines.
+#[test]
+fn line_commands_exclude_trailing_row_when_selection_ends_at_col_zero() {
+    let sample = "def total(items):\n    s = 0\n    for i in items:\n        s += i\n    return s";
+    let with_sel = |text: &str| {
+        let mut e = editor_with(text);
+        e.lang = Some(LangKind::Python);
+        e.selection = Some(EditorSelection {
+            anchor: (2, 0),
+            head: (4, 0),
+        });
+        (e.cursor_row, e.cursor_col) = (4, 0);
+        e
+    };
+
+    // Toggle Line Comment: rows 2..=3 commented, row 4 untouched.
+    let mut e = with_sel(sample);
+    assert!(e.toggle_line_comment());
+    assert_eq!(e.lines[2], "    # for i in items:");
+    assert_eq!(e.lines[3], "    #     s += i");
+    assert_eq!(e.lines[4], "    return s");
+
+    // Indent / Dedent: rows 2..=3 shifted, row 4 untouched.
+    let mut e = with_sel(sample);
+    e.indent_lines();
+    assert_eq!(e.lines[2], "        for i in items:");
+    assert_eq!(e.lines[3], "            s += i");
+    assert_eq!(e.lines[4], "    return s");
+    e.dedent_lines();
+    assert_eq!(e.lines[2], "    for i in items:");
+    assert_eq!(e.lines[3], "        s += i");
+    assert_eq!(e.lines[4], "    return s");
+
+    // Move Line Up: rows 2..=3 move above row 1, row 4 untouched, selection stays on rows 1..=2.
+    let mut e = with_sel(sample);
+    e.move_lines_up();
+    assert_eq!(
+        e.lines,
+        vec![
+            "def total(items):",
+            "    for i in items:",
+            "        s += i",
+            "    s = 0",
+            "    return s",
+        ]
+    );
+    assert_eq!(
+        e.selection,
+        Some(EditorSelection {
+            anchor: (1, 0),
+            head: (3, 0),
+        })
+    );
+    assert_eq!((e.cursor_row, e.cursor_col), (3, 0));
+
+    // Move Line Down: rows 2..=3 swap below row 4, selection stays on the moved rows (3..=4).
+    let mut e = with_sel(sample);
+    e.move_lines_down();
+    assert_eq!(
+        e.lines,
+        vec![
+            "def total(items):",
+            "    s = 0",
+            "    return s",
+            "    for i in items:",
+            "        s += i",
+        ]
+    );
+    assert_eq!(
+        e.selection,
+        Some(EditorSelection {
+            anchor: (3, 0),
+            head: (4, "        s += i".len()),
+        })
+    );
+
+    // Duplicate Lines Down: only rows 2..=3 copied, row 4 stays once, selection tracks lower copy.
+    let mut e = with_sel(sample);
+    e.duplicate_lines_down();
+    assert_eq!(
+        e.lines,
+        vec![
+            "def total(items):",
+            "    s = 0",
+            "    for i in items:",
+            "        s += i",
+            "    for i in items:",
+            "        s += i",
+            "    return s",
+        ]
+    );
+    assert_eq!(
+        e.selection,
+        Some(EditorSelection {
+            anchor: (4, 0),
+            head: (6, 0),
+        })
+    );
+
+    // Duplicate Lines Up: only rows 2..=3 copied, selection stays on upper copy (2..=3).
+    let mut e = with_sel(sample);
+    e.duplicate_lines_up();
+    assert_eq!(e.lines.len(), 7);
+    assert_eq!(e.lines[6], "    return s");
+    assert_eq!(
+        e.selection,
+        Some(EditorSelection {
+            anchor: (2, 0),
+            head: (4, 0),
+        })
+    );
+
+    // Sort Lines: only rows 2..=3 sorted, row 4 untouched.
+    let mut e = with_sel("h0\nh1\nz\nb\na");
+    e.sort_lines(true);
+    assert_eq!(e.lines, vec!["h0", "h1", "b", "z", "a"]);
+
+    // Join Lines: only rows 2..=3 joined, row 4 untouched.
+    let mut e = with_sel("h0\nh1\nfoo\n  bar\nbaz");
+    e.join_lines();
+    assert_eq!(e.lines, vec!["h0", "h1", "foo bar", "baz"]);
+
+    // Delete Line: only rows 2..=3 deleted, row 4 survives.
+    let mut e = with_sel("h0\nh1\ndrop1\ndrop2\nkeep");
+    e.delete_caret_lines();
+    assert_eq!(e.lines, vec!["h0", "h1", "keep"]);
 }

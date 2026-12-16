@@ -79,15 +79,43 @@ pub fn build_diff_rows_within<L: AsRef<str>, R: AsRef<str>>(
     budget: std::time::Duration,
 ) -> (Vec<DiffRow>, bool) {
     use similar::{ChangeTag, TextDiff};
-    let l: Vec<&str> = left.iter().map(AsRef::as_ref).collect();
-    let r: Vec<&str> = right.iter().map(AsRef::as_ref).collect();
+    let l_len = left.len();
+    let r_len = right.len();
+    // Strip identical leading and trailing lines before running Myers diff.
+    // Unmodified or locally edited large files shrink to just the changed band.
+    let prefix = left
+        .iter()
+        .zip(right.iter())
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
+        .count();
+    if prefix == l_len && prefix == r_len {
+        let rows = (0..l_len)
+            .map(|i| DiffRow::Equal { left: i, right: i })
+            .collect();
+        return (rows, false);
+    }
+    let max_suffix = l_len.min(r_len) - prefix;
+    let suffix = left[prefix..]
+        .iter()
+        .rev()
+        .zip(right[prefix..].iter().rev())
+        .take(max_suffix)
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
+        .count();
+    let l_mid_end = l_len - suffix;
+    let r_mid_end = r_len - suffix;
+    let l: Vec<&str> = left[prefix..l_mid_end].iter().map(AsRef::as_ref).collect();
+    let r: Vec<&str> = right[prefix..r_mid_end].iter().map(AsRef::as_ref).collect();
     let started = std::time::Instant::now();
     let diff = TextDiff::configure().timeout(budget).diff_slices(&l, &r);
     let coarse = started.elapsed() >= budget;
     let changes: Vec<_> = diff.iter_all_changes().collect();
-    let mut rows = Vec::new();
-    let mut li = 0usize;
-    let mut ri = 0usize;
+    let mut rows = Vec::with_capacity(prefix + suffix + changes.len());
+    for i in 0..prefix {
+        rows.push(DiffRow::Equal { left: i, right: i });
+    }
+    let mut li = prefix;
+    let mut ri = prefix;
     let mut i = 0usize;
     while i < changes.len() {
         match changes[i].tag() {
@@ -128,6 +156,12 @@ pub fn build_diff_rows_within<L: AsRef<str>, R: AsRef<str>>(
                 }
             }
         }
+    }
+    for k in 0..suffix {
+        rows.push(DiffRow::Equal {
+            left: l_mid_end + k,
+            right: r_mid_end + k,
+        });
     }
     (rows, coarse)
 }

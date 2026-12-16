@@ -118,6 +118,7 @@ impl App {
             self.show_terminal = true;
         }
         self.focus_pane(Pane::Terminal);
+        self.terminal_session_unrestored = false;
         self.save_terminal_session();
     }
 
@@ -137,6 +138,13 @@ impl App {
     pub fn save_terminal_session(&mut self) {
         // Never persist throwaway demo scratch paths into the session store.
         if self.tour.is_some() {
+            return;
+        }
+        // When startup skipped restoration (e.g. `--zen`) and the user has
+        // neither revealed nor explicitly replaced the terminal panel, leave
+        // any existing saved session on disk untouched instead of pruning it
+        // with the single deferred placeholder.
+        if self.terminal_session_unrestored {
             return;
         }
         let root = self.workspace_root().display().to_string();
@@ -214,6 +222,7 @@ impl App {
     /// shell fails to spawn is skipped. Focus returns to the pane that had
     /// it, or the first pane when that one was not brought back.
     pub(super) fn restore_terminal_session_with(&mut self, respawn: bool) {
+        self.terminal_session_unrestored = false;
         let map = crate::terminal_session::load(&self.terminal_session_path);
         let Some(rec) = map.get(&self.workspace_root().display().to_string()) else {
             return;
@@ -983,10 +992,18 @@ impl App {
         self.terminal_session_dirty = true;
     }
 
-    /// Write the pane session if a reorder marked it pending. Called once per
-    /// tick so a drag costs one write instead of one per motion report.
+    /// Write the pane session if a reorder or deferred-pane promotion marked it
+    /// pending. Called once per tick so a drag costs one write instead of one
+    /// per motion report.
     pub fn flush_terminal_session(&mut self) {
-        if std::mem::take(&mut self.terminal_session_dirty) {
+        let mut promoted = false;
+        for t in &mut self.terminals {
+            promoted |= t.take_promoted_needs_session_save();
+        }
+        if promoted {
+            self.terminal_session_unrestored = false;
+        }
+        if std::mem::take(&mut self.terminal_session_dirty) || promoted {
             self.save_terminal_session();
         }
     }
