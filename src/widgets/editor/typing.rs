@@ -474,7 +474,8 @@ impl Editor {
     }
 
     pub(super) fn insert_char_raw(&mut self, c: char) {
-        if self.lines.is_empty() {
+        let grew = self.lines.is_empty();
+        if grew {
             self.lines.push(String::new());
         }
         let row = self.cursor_row;
@@ -482,7 +483,11 @@ impl Editor {
         let byte = self.byte_index(row, col);
         self.lines[row].insert(byte, c);
         self.cursor_col += 1;
-        self.mark_buffer_changed();
+        if grew {
+            self.mark_buffer_changed();
+        } else {
+            self.mark_single_line_changed(row);
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -535,7 +540,7 @@ impl Editor {
             let to = self.byte_index(row, self.cursor_col);
             self.lines[row].replace_range(from..to, "");
             self.cursor_col = col;
-            self.mark_buffer_changed();
+            self.mark_single_line_changed(row);
         } else if self.cursor_row > 0 {
             let cur = self.lines.remove(self.cursor_row);
             self.cursor_row -= 1;
@@ -567,7 +572,7 @@ impl Editor {
             let next = next_grapheme_col(&self.lines[row], self.cursor_col);
             let to = self.byte_index(row, next);
             self.lines[row].replace_range(from..to, "");
-            self.mark_buffer_changed();
+            self.mark_single_line_changed(row);
         } else if row + 1 < self.lines.len() {
             let next = self.lines.remove(row + 1);
             self.lines[row].push_str(&next);
