@@ -39,10 +39,10 @@ class CiRunners(unittest.TestCase):
 
     def test_only_read_only_jobs_share_the_runner(self):
         self.assertIn("runs-on: &linux-runner", self.jobs["release-hygiene"])
-        self.assertIn("runs-on: *linux-runner", self.jobs["doc-ownership"])
-        for name in ("release-hygiene", "doc-ownership", "test"):
+        for name in ("doc-ownership", "cross-musl"):
+            self.assertIn("runs-on: *linux-runner", self.jobs[name])
+        for name in ("release-hygiene", "doc-ownership", "test", "cross-musl"):
             self.assertIn("persist-credentials: false", self.jobs[name])
             self.assertNotIn("secrets.", self.jobs[name])
             self.assertNotIn(": write", self.jobs[name])
-        for name in ("cross-musl", "android"):
-            self.assertIn("runs-on: ubuntu-latest", self.jobs[name])
+        self.assertIn("runs-on: ubuntu-latest", self.jobs["android"])

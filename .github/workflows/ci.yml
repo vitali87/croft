@@ -309,9 +309,7 @@ jobs:
 
   cross-musl:
     name: ship-path build (${{ matrix.target }})
-    # Zig opens more than the disposable container's hard limit of 1024
-    # files when linking musl. Keep both target builds on the hosted image.
-    runs-on: ubuntu-latest
+    runs-on: *linux-runner
     strategy:
       fail-fast: false
       matrix:
@@ -321,6 +319,8 @@ jobs:
           - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup show
       - name: Add the target to the PINNED toolchain
