@@ -296,6 +296,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
+    /// A number no other tab of this run shares, so the tab strip can
+    /// remember which tab was active before the current one even as tabs
+    /// move and close (see `EditorTabs::recent`).
+    pub(crate) tab_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -1167,7 +1171,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            tab_id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
