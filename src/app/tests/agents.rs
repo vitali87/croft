@@ -3721,4 +3721,11 @@ fn the_thinking_popup_hides_the_caret_and_jumps_to_the_end() {
     assert_eq!(popup.scroll, u16::MAX, "the button jumps to the end");
     assert!(popup.more_note_rect().is_none());
     assert!(app.thinking_popup.is_some(), "a click does not close it");
+    // And the `↑ N more lines` note on the top border jumps to the start.
+    let up = popup.earlier_note_rect().expect("lines above");
+    left_click(&mut app, up.x + 2, up.y);
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    assert_eq!(popup.scroll, 0, "the top button jumps to the first line");
+    assert!(popup.earlier_note_rect().is_none());
 }

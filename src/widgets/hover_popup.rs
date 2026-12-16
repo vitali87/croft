@@ -104,6 +104,28 @@ impl HoverPopup {
         })
     }
 
+    /// Where the `↑ N more lines` note sits on the top border; `None` at the
+    /// first row. A button too: clicking it jumps to the first line.
+    pub fn earlier_note_rect(&self) -> Option<Rect> {
+        let area = self.last_area;
+        let scroll = self.scroll.min(self.max_scroll(area));
+        if scroll == 0 {
+            return None;
+        }
+        let width = note_label(area, '↑', scroll)?.chars().count() as u16;
+        Some(Rect {
+            x: area.right() - 2 - width,
+            y: area.y,
+            width,
+            height: 1,
+        })
+    }
+
+    /// Scroll to the first line (and so stop following the end).
+    pub fn jump_to_top(&mut self) {
+        self.scroll = 0;
+    }
+
     /// Scroll to the last line and keep following the end of the text.
     pub fn follow_tail(&mut self) {
         self.scroll = u16::MAX;

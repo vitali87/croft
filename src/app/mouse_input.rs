@@ -1987,6 +1987,11 @@ impl App {
                         .is_some_and(|r| rect_contains(r, m.column, m.row))
                     {
                         popup.follow_tail();
+                    } else if popup
+                        .earlier_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.jump_to_top();
                     }
                     return;
                 }
