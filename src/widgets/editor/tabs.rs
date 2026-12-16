@@ -398,12 +398,6 @@ impl EditorTabs {
         kept
     }
 
-    /// Close the tab at `idx`. When more than one tab is open the tab is
-    /// removed and `self.active` is shifted so it still points at a valid
-    /// tab. When this is the last remaining tab it is reset to the blank
-    /// just-launched state instead of being removed (so the editor pane
-    /// always has at least one buffer to render). Returns false only on an
-    /// out-of-range index.
     /// Note the active tab in the recently-active list (called every frame
     /// and before a close, so the list holds each tab the reader stopped on).
     pub(super) fn sync_recent(&mut self) {
@@ -420,6 +414,12 @@ impl EditorTabs {
         }
     }
 
+    /// Close the tab at `idx`. When more than one tab is open the tab is
+    /// removed and `self.active` is shifted so it still points at a valid
+    /// tab. When this is the last remaining tab it is reset to the blank
+    /// just-launched state instead of being removed (so the editor pane
+    /// always has at least one buffer to render). Returns false only on an
+    /// out-of-range index.
     pub fn close_tab(&mut self, idx: usize) -> bool {
         if idx >= self.editors.len() {
             return false;
