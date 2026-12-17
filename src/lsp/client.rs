@@ -1850,6 +1850,28 @@ impl LspRequests {
             .context("semantic_tokens_full")
     }
 
+    /// Incremental semantic-token delta against a prior `result_id`
+    /// (`textDocument/semanticTokens/full/delta`). Servers such as
+    /// rust-analyzer, gopls, and clangd return small edit slices instead of
+    /// re-transmitting tens of thousands of tokens on every edit.
+    pub async fn semantic_tokens_full_delta(
+        &mut self,
+        uri: Url,
+        previous_result_id: String,
+    ) -> Result<Option<lsp_types::SemanticTokensFullDeltaResult>> {
+        self.server
+            .request::<lsp_types::lsp_request!("textDocument/semanticTokens/full/delta")>(
+                lsp_types::SemanticTokensDeltaParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    previous_result_id,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                    partial_result_params: PartialResultParams::default(),
+                },
+            )
+            .await
+            .context("semantic_tokens_full_delta")
+    }
+
     /// Semantic tokens for just the visible line range. ty answers a viewport
     /// query in tens of milliseconds even on a cold workspace, so croft fires
     /// this on open to paint on-screen code immediately while the whole-file

@@ -10,7 +10,18 @@ impl Editor {
     pub fn rehighlight_for_theme(&mut self) {
         // A pass already running bakes the old palette's colors.
         self.highlight_job = None;
-        self.recompute_highlights();
+        if let Some((kind, tree, lines)) = self.cached_syntax_tree()
+            && self.queue_highlight_pass(
+                kind,
+                HighlightInput::Restyle { tree, lines },
+                self.highlight_window,
+            )
+        {
+            // Never wait longer for a theme change than for an edit.
+            self.await_highlight_pass(self.highlight_budget);
+        } else {
+            self.recompute_highlights();
+        }
         self.restyle_semantic_overlay();
         // A diff view's colours are baked the same way (#2020).
         if let Some(diff) = self.diff.as_mut() {
@@ -48,6 +59,96 @@ impl Editor {
         }
     }
 
+    /// Return the retained tree-sitter AST and its exact packed source text
+    /// when it matches the current buffer line-for-line, so outline extraction
+    /// can walk the existing tree without cloning `lines` or re-parsing.
+    pub fn cached_syntax_tree(
+        &self,
+    ) -> Option<(
+        LangKind,
+        std::sync::Arc<tree_sitter::Tree>,
+        std::sync::Arc<PackedLines>,
+    )> {
+        if !self.protected_current {
+            return None;
+        }
+        let (kind, tree, packed) = self.syntax_tree.as_ref()?;
+        if self.lang != Some(*kind) {
+            return None;
+        }
+        Some((
+            *kind,
+            std::sync::Arc::clone(tree),
+            std::sync::Arc::clone(packed),
+        ))
+    }
+
+    /// Compute the desired `[lo, hi)` line window for very large files when
+    /// incremental tree-sitter highlighting is active, or `None` for normal files
+    /// that highlight the full buffer.
+    pub(super) fn desired_highlight_window(&self, kind: LangKind) -> Option<(usize, usize)> {
+        if cfg!(test) || !crate::highlight::supports_incremental(kind) {
+            return None;
+        }
+        let total = self.lines.len();
+        let large_lines = total >= HIGHLIGHT_WINDOW_MIN_LINES;
+        let large_bytes = !large_lines
+            && self
+                .lines
+                .iter()
+                .try_fold(0usize, |acc, l| {
+                    let next = acc + l.len() + 1;
+                    (next < HIGHLIGHT_WINDOW_MIN_BYTES).then_some(next)
+                })
+                .is_none();
+        if !large_lines && !large_bytes {
+            return None;
+        }
+        let view_rows = (self.last_text_rows as usize).max(60);
+        let vis_lo = self.scroll.min(total.saturating_sub(1));
+        let vis_hi = (vis_lo + view_rows).min(total);
+        let lo = vis_lo.saturating_sub(HIGHLIGHT_WINDOW_MARGIN);
+        let hi = (vis_hi + HIGHLIGHT_WINDOW_MARGIN).min(total);
+        Some((lo, hi))
+    }
+
+    /// When a large buffer is highlighted in viewport-windowed mode and the
+    /// user scrolls near the edge, queue a query on the retained tree.
+    /// Keep showing the previous colours until the replacement arrives.
+    pub(super) fn ensure_highlight_window(&mut self, visible_rows: usize) {
+        let Some((win_lo, win_hi)) = self.highlight_window else {
+            return;
+        };
+        let total = self.lines.len();
+        if total == 0 || !self.protected_current || self.highlight_job.is_some() {
+            return;
+        }
+        let vis_lo = self.scroll.min(total.saturating_sub(1));
+        let vis_hi = (vis_lo + visible_rows.max(1)).min(total);
+        let near_top = win_lo > 0 && vis_lo < win_lo.saturating_add(HIGHLIGHT_WINDOW_REQUERY_EDGE);
+        let near_bot =
+            win_hi < total && vis_hi.saturating_add(HIGHLIGHT_WINDOW_REQUERY_EDGE) > win_hi;
+        if !near_top && !near_bot {
+            return;
+        }
+        let Some((kind, tree, packed)) = self.syntax_tree.clone() else {
+            return;
+        };
+        if self.lang != Some(kind) || packed.len() != total {
+            return;
+        }
+        let new_lo = vis_lo.saturating_sub(HIGHLIGHT_WINDOW_MARGIN);
+        let new_hi = (vis_hi + HIGHLIGHT_WINDOW_MARGIN).min(total);
+        self.queue_highlight_pass(
+            kind,
+            HighlightInput::Restyle {
+                tree,
+                lines: packed,
+            },
+            Some((new_lo, new_hi)),
+        );
+    }
+
     /// Bring syntax colors, bracket colors and the other per-line decorations
     /// up to date after an edit (or a language or theme change). The syntax
     /// pass runs on a worker thread (#850): the current spans are carried
@@ -70,7 +171,7 @@ impl Editor {
         match self.lang {
             Some(kind) => {
                 carry_highlights(
-                    &mut self.highlight_base,
+                    std::sync::Arc::make_mut(&mut self.highlight_base),
                     &mut self.highlights,
                     &mut self.bracket_colors,
                     &self.lines,
@@ -79,7 +180,7 @@ impl Editor {
                 if self
                     .highlight_job
                     .as_ref()
-                    .is_some_and(|job| job.kind != kind)
+                    .is_some_and(|job| job.kind != kind || job.styles_only)
                 {
                     self.highlight_job = None;
                 }
@@ -91,7 +192,9 @@ impl Editor {
             }
             None => {
                 self.highlight_job = None;
-                self.highlight_base = PackedLines::default();
+                self.highlight_base = std::sync::Arc::new(PackedLines::default());
+                self.syntax_tree = None;
+                self.highlight_window = None;
                 self.highlights = self.plain_log_highlights();
                 self.protected_ranges.clear();
                 // No grammar means no string/comment knowledge; brackets in
@@ -134,6 +237,46 @@ impl Editor {
         }
         let text = self.lines.join("\n");
         let line_lens = embedded_line_lens(&self.lines);
+        let prev_tree = if line_lens.is_none() && crate::highlight::supports_incremental(kind) {
+            self.syntax_tree.as_ref().and_then(|(k, tree, packed)| {
+                (*k == kind).then(|| (std::sync::Arc::clone(tree), std::sync::Arc::clone(packed)))
+            })
+        } else {
+            None
+        };
+        let window = if line_lens.is_none() {
+            self.desired_highlight_window(kind)
+        } else {
+            None
+        };
+        if !self.queue_highlight_pass(
+            kind,
+            HighlightInput::Parse {
+                text,
+                line_lens,
+                prev_tree,
+            },
+            window,
+        ) {
+            // No thread to be had: highlight here, as before #850.
+            let pass = run_highlight_pass_incremental(
+                kind,
+                self.lines.join("\n"),
+                embedded_line_lens(&self.lines),
+                None,
+                window,
+            );
+            self.land_highlight_pass(pass, self.highlight_requests);
+        }
+    }
+
+    fn queue_highlight_pass(
+        &mut self,
+        kind: LangKind,
+        input: HighlightInput,
+        window: Option<(usize, usize)>,
+    ) -> bool {
+        let styles_only = matches!(&input, HighlightInput::Restyle { .. });
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         // Under test a thread can carry a code palette of its own (the
@@ -142,8 +285,8 @@ impl Editor {
         let palette = crate::highlight::thread_syntax_palette();
         let task = HighlightTask {
             kind,
-            text,
-            line_lens,
+            input,
+            window,
             cancel: std::sync::Arc::clone(&cancel),
             tx,
             #[cfg(test)]
@@ -154,14 +297,13 @@ impl Editor {
             self.highlight_job = Some(HighlightJob {
                 kind,
                 request,
+                styles_only,
                 cancel,
                 rx,
             });
+            true
         } else {
-            // No thread to be had: highlight here, as before #850.
-            let pass =
-                run_highlight_pass(kind, self.lines.join("\n"), embedded_line_lens(&self.lines));
-            self.land_highlight_pass(pass, request);
+            false
         }
     }
 
@@ -201,6 +343,7 @@ impl Editor {
     /// calls this every tick for every tab; true when the colors changed.
     pub fn poll_highlights(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
+        let git_landed = self.poll_git_marks();
         // A diff view's colours land the same way (#2020). One whose pass
         // waited for a free slot starts it once one frees.
         if let Some(diff) = self.diff.as_mut() {
@@ -212,15 +355,15 @@ impl Editor {
             }
         }
         let Some(job) = &self.highlight_job else {
-            return false;
+            return git_landed;
         };
         let request = job.request;
         match job.rx.try_recv() {
-            Ok(pass) => self.land_highlight_pass(pass, request),
-            Err(TryRecvError::Empty) => false,
+            Ok(pass) => self.land_highlight_pass(pass, request) || git_landed,
+            Err(TryRecvError::Empty) => git_landed,
             Err(TryRecvError::Disconnected) => {
                 self.highlight_job = None;
-                false
+                git_landed
             }
         }
     }
@@ -238,23 +381,66 @@ impl Editor {
         if self.lang != Some(pass.kind) {
             return false;
         }
+        if pass.styles_only {
+            // Theme changes drop the previous receiver. An edit or a new tree
+            // also invalidates the work, even if the language is unchanged.
+            if request != self.highlight_requests
+                || !self.protected_current
+                || !self
+                    .syntax_tree
+                    .as_ref()
+                    .is_some_and(|(_, _, lines)| std::sync::Arc::ptr_eq(lines, &pass.lines))
+            {
+                self.start_highlight_pass(pass.kind);
+                return false;
+            }
+            if let Some((lo, hi)) = pass.window {
+                let total = pass.lines.len();
+                let top = self.scroll.min(total.saturating_sub(1));
+                if !(lo..hi).contains(&top)
+                    && let Some((kind, tree, lines)) = self.cached_syntax_tree()
+                {
+                    let rows = usize::from(self.last_text_rows).max(60);
+                    let window = (
+                        top.saturating_sub(HIGHLIGHT_WINDOW_MARGIN),
+                        (top + rows + HIGHLIGHT_WINDOW_MARGIN).min(total),
+                    );
+                    self.queue_highlight_pass(
+                        kind,
+                        HighlightInput::Restyle { tree, lines },
+                        Some(window),
+                    );
+                    return false;
+                }
+            }
+            self.highlights = pass.spans;
+            self.highlight_window = pass.window;
+            self.highlight_generation = self.highlight_generation.wrapping_add(1);
+            return true;
+        }
         self.highlight_cost = pass.cost;
         self.highlights = pass.spans;
         self.bracket_colors = pass.brackets;
         // String and comment ranges hold only for the text the pass read.
-        self.protected_current = pass.lines == self.lines[..];
+        self.protected_current = *pass.lines == self.lines[..];
         self.protected_ranges = if self.protected_current {
             pass.protected
         } else {
             Vec::new()
         };
-        self.highlight_base = pass.lines;
-        carry_highlights(
-            &mut self.highlight_base,
-            &mut self.highlights,
-            &mut self.bracket_colors,
-            &self.lines,
-        );
+        self.highlight_base = std::sync::Arc::clone(&pass.lines);
+        self.syntax_tree = pass
+            .tree
+            .map(|tree| (pass.kind, tree, std::sync::Arc::clone(&pass.lines)));
+        self.highlight_window = pass.window;
+        if !self.protected_current {
+            carry_highlights(
+                std::sync::Arc::make_mut(&mut self.highlight_base),
+                &mut self.highlights,
+                &mut self.bracket_colors,
+                &self.lines,
+            );
+        }
         self.highlight_generation = self.highlight_generation.wrapping_add(1);
         if request != self.highlight_requests {
             self.start_highlight_pass(pass.kind);
@@ -405,6 +591,14 @@ pub(super) fn scan_bracket_colors<S: AsRef<str>>(
     out
 }
 
+/// Large-file thresholds above which syntax highlighting materializes only a
+/// viewport window (`±HIGHLIGHT_WINDOW_MARGIN` lines around `scroll`), cutting
+/// scroll-time query work and `HiSpan` storage outside the viewport.
+pub(super) const HIGHLIGHT_WINDOW_MIN_LINES: usize = 4_000;
+pub(super) const HIGHLIGHT_WINDOW_MIN_BYTES: usize = 256 * 1024;
+pub(super) const HIGHLIGHT_WINDOW_MARGIN: usize = 400;
+pub(super) const HIGHLIGHT_WINDOW_REQUERY_EDGE: usize = 80;
+
 /// How long an edit waits for its background syntax pass before painting
 /// with the spans carried through it (#850). Half a 60 Hz frame: a pass that
 /// fits colors the keystroke in the same frame, as before; a longer one
@@ -416,6 +610,7 @@ pub(super) const HIGHLIGHT_INLINE_BUDGET: std::time::Duration = std::time::Durat
 /// tree-sitter parse immediately.
 pub(super) struct HighlightJob {
     kind: LangKind,
+    styles_only: bool,
     /// `Editor::highlight_requests` when the pass started. A later request
     /// (an edit) makes its result stale, so another pass follows it.
     request: u64,
@@ -429,10 +624,25 @@ impl Drop for HighlightJob {
     }
 }
 
+enum HighlightInput {
+    Parse {
+        text: String,
+        line_lens: Option<Vec<usize>>,
+        prev_tree: Option<(
+            std::sync::Arc<tree_sitter::Tree>,
+            std::sync::Arc<PackedLines>,
+        )>,
+    },
+    Restyle {
+        tree: std::sync::Arc<tree_sitter::Tree>,
+        lines: std::sync::Arc<PackedLines>,
+    },
+}
+
 struct HighlightTask {
     kind: LangKind,
-    text: String,
-    line_lens: Option<Vec<usize>>,
+    input: HighlightInput,
+    window: Option<(usize, usize)>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     tx: std::sync::mpsc::Sender<HighlightPass>,
     #[cfg(test)]
@@ -480,13 +690,26 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
                         }
                         #[cfg(test)]
                         crate::highlight::set_thread_syntax_palette(task.palette);
-                        if let Some(pass) = run_highlight_pass_cancel(
-                            task.kind,
-                            task.text,
-                            task.line_lens,
-                            Some(&task.cancel),
-                        ) {
+                        let pass = match task.input {
+                            HighlightInput::Parse {
+                                text,
+                                line_lens,
+                                prev_tree,
+                            } => run_highlight_pass_cancel(
+                                task.kind,
+                                text,
+                                line_lens,
+                                prev_tree,
+                                task.window,
+                                Some(&task.cancel),
+                            ),
+                            HighlightInput::Restyle { tree, lines } => {
+                                run_cached_styles(task.kind, tree, lines, task.window, &task.cancel)
+                            }
+                        };
+                        if let Some(pass) = pass {
                             let _ = task.tx.send(pass);
+                            crate::idle_wait::notify();
                         }
                     }
                 })
@@ -506,6 +729,44 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
     true
 }
 
+/// A cached query affects only colours. Whole-document bracket nesting and
+/// protected ranges remain valid and stay in the editor.
+fn run_cached_styles(
+    kind: LangKind,
+    tree: std::sync::Arc<tree_sitter::Tree>,
+    lines: std::sync::Arc<PackedLines>,
+    window: Option<(usize, usize)>,
+    cancel: &std::sync::atomic::AtomicUsize,
+) -> Option<HighlightPass> {
+    let started = std::time::Instant::now();
+    let starts = lines.line_starts();
+    let bytes = lines.as_str().as_bytes();
+    let viewport = window.map(|(lo, hi)| {
+        let start = starts.get(lo).copied().unwrap_or(0);
+        let end = starts.get(hi).copied().unwrap_or(bytes.len());
+        crate::highlight::HighlightWindow::Viewport(start..end)
+    });
+    let (spans, _) = crate::highlight::highlight_tree_with_protected(
+        kind,
+        &tree,
+        bytes,
+        &starts,
+        viewport,
+        Some(cancel),
+    )?;
+    Some(HighlightPass {
+        kind,
+        styles_only: true,
+        lines,
+        tree: Some(tree),
+        window,
+        spans,
+        brackets: Vec::new(),
+        protected: Vec::new(),
+        cost: started.elapsed(),
+    })
+}
+
 /// The byte length of each of `lines`, when one of them holds a `\n` of its
 /// own (one typed as a character), so a pass over their joined text can tell
 /// the editor's lines from the grammar's. `None` in the usual case, where
@@ -522,29 +783,78 @@ pub(super) fn embedded_line_lens(lines: &[String]) -> Option<Vec<usize>> {
 /// comments the grammar found: everything `recompute_highlights` used to do
 /// inline, now run on a worker thread (#850). `line_lens` is
 /// [`embedded_line_lens`] of the lines `text` joins.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn run_highlight_pass(
     kind: LangKind,
     text: String,
     line_lens: Option<Vec<usize>>,
 ) -> HighlightPass {
-    run_highlight_pass_cancel(kind, text, line_lens, None).expect("uncancelled pass returns Some")
+    run_highlight_pass_incremental(kind, text, line_lens, None, None)
+}
+
+pub(super) fn run_highlight_pass_incremental(
+    kind: LangKind,
+    text: String,
+    line_lens: Option<Vec<usize>>,
+    prev_tree: Option<(
+        std::sync::Arc<tree_sitter::Tree>,
+        std::sync::Arc<PackedLines>,
+    )>,
+    window: Option<(usize, usize)>,
+) -> HighlightPass {
+    run_highlight_pass_cancel(kind, text, line_lens, prev_tree, window, None)
+        .expect("uncancelled pass returns Some")
 }
 
 fn run_highlight_pass_cancel(
     kind: LangKind,
     text: String,
     line_lens: Option<Vec<usize>>,
+    prev_tree: Option<(
+        std::sync::Arc<tree_sitter::Tree>,
+        std::sync::Arc<PackedLines>,
+    )>,
+    window: Option<(usize, usize)>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightPass> {
     let started = std::time::Instant::now();
     let line_starts = compute_line_starts(text.as_bytes());
-    let (mut spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
-        &mut LangRegistry::new(),
-        kind,
-        text.as_bytes(),
-        &line_starts,
-        cancel,
-    )?;
+    let use_incremental = line_lens.is_none() && crate::highlight::supports_incremental(kind);
+    let (tree, effective_window, mut spans, protected) = if use_incremental {
+        let prev_ref = prev_tree
+            .as_ref()
+            .map(|(t, packed)| (t.as_ref(), packed.as_str().as_bytes()));
+        let parsed =
+            crate::highlight::parse_tree_incremental(kind, text.as_bytes(), prev_ref, cancel)?;
+        let eff_win = window.map(|(lo, hi)| {
+            let lo = lo.min(line_starts.len().saturating_sub(1));
+            let hi = hi.min(line_starts.len()).max(lo);
+            (lo, hi)
+        });
+        let byte_win = eff_win.map(|(lo, hi)| {
+            let b0 = line_starts.get(lo).copied().unwrap_or(0);
+            let b1 = line_starts.get(hi).copied().unwrap_or(text.len());
+            b0..b1
+        });
+        let (spans, protected) = crate::highlight::highlight_tree_with_protected(
+            kind,
+            &parsed,
+            text.as_bytes(),
+            &line_starts,
+            byte_win.map(crate::highlight::HighlightWindow::Document),
+            cancel,
+        )?;
+        (Some(std::sync::Arc::new(parsed)), eff_win, spans, protected)
+    } else {
+        let (spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
+            &mut LangRegistry::new(),
+            kind,
+            text.as_bytes(),
+            &line_starts,
+            cancel,
+        )?;
+        (None, None, spans, protected)
+    };
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {
         return None;
     }
@@ -585,6 +895,8 @@ fn run_highlight_pass_cancel(
             PackedLines::from(&lines[..])
         }
     };
+    // Start at the first line so an opener above the viewport still
+    // determines the depth and colour of each visible closing bracket.
     let mut brackets = scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected);
     // The result lives as long as the tab (#1707): trim only vectors that
     // actually have noticeable spare capacity to avoid thousands of no-op
@@ -601,7 +913,10 @@ fn run_highlight_pass_cancel(
     }
     Some(HighlightPass {
         kind,
-        lines,
+        styles_only: false,
+        lines: std::sync::Arc::new(lines),
+        tree,
+        window: effective_window,
         spans,
         brackets,
         protected,

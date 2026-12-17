@@ -50,6 +50,20 @@ pub fn symbols_for(kind: LangKind, source: &[u8]) -> Vec<OutlineSymbol> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
+    symbols_for_tree(kind, &tree, source)
+}
+
+/// Extract the outline for `source` from an already-parsed syntax `tree`,
+/// skipping a duplicate tree-sitter parse when the editor already holds a
+/// fresh AST for the current buffer.
+pub fn symbols_for_tree(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    source: &[u8],
+) -> Vec<OutlineSymbol> {
+    let Some(compiled) = compiled_for(kind) else {
+        return Vec::new();
+    };
 
     let names = compiled.query.capture_names();
     let mut cursor = QueryCursor::new();

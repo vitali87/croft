@@ -1764,7 +1764,8 @@ impl Editor {
         e.recompute_highlights_within(None);
         e.set_git_head_lines(path.to_path_buf(), Some(PackedLines::from(baseline)));
         // Never edited, so the marks are computed once, here.
-        e.refresh_git_marks();
+        // History views are built off-thread and are never polled as live tabs.
+        e.refresh_git_marks_with(false);
         e.warm_render_caches();
         e
     }

@@ -639,6 +639,8 @@ impl Editor {
         // the render-time `fold_epoch_lines` guard, which drops folds if the
         // reload changed the line count.
         if changed_file {
+            self.syntax_tree = None;
+            self.highlight_window = None;
             self.folded.clear();
             self.hidden_ranges.clear();
             self.fold_epoch_lines = 0;

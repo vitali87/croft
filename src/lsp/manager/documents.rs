@@ -318,6 +318,7 @@ impl WorkerState {
     }
 
     pub(super) async fn close_doc(&mut self, path: PathBuf) {
+        self.abort_decorations_for(&path);
         let Some(doc) = self.docs.remove(&path) else {
             return;
         };
@@ -342,6 +343,9 @@ impl WorkerState {
             if let Err(e) = client.did_close(uri.clone()) {
                 log_file::log(&format!("lsp[{name}] did_close failed: {e}"));
             }
+        }
+        for managed in self.clients.get(&key).into_iter().flatten() {
+            managed.semantic_prev.lock().await.remove(&path);
         }
         // A pulled set describes an open buffer (#866): withdraw it, and
         // drop the generation so a pull still in flight stands down. A

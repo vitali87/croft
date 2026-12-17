@@ -1204,6 +1204,8 @@ impl Editor {
         // survive into this tab.
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.lang = None;
+        self.syntax_tree = None;
+        self.highlight_window = None;
         self.language_by_hand = false;
         self.scroll = 0;
         self.cursor_row = 0;

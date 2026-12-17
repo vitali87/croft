@@ -136,10 +136,21 @@ impl App {
         if self.editor.path.as_ref() != Some(&key.0) || outline_parses_inline(&self.editor.lines) {
             return;
         }
-        let (path, lines) = (key.0.clone(), self.editor.lines.clone());
-        let job = crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
-            syntax_outline_for(&path, &lines)
-        });
+        let key_clone = key.clone();
+        let cached_tree = self
+            .editor
+            .cached_syntax_tree()
+            .filter(|(kind, _, _)| crate::highlight::lang_for_path(&key_clone.0) == Some(*kind));
+        let job = if let Some((kind, tree, packed)) = cached_tree {
+            crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
+                crate::outline_syntax::symbols_for_tree(kind, &tree, packed.as_str().as_bytes())
+            })
+        } else {
+            let (path, lines) = (key.0.clone(), self.editor.lines.clone());
+            crate::jobs::Job::spawn("outline-parse", crate::jobs::Start::Now, move || {
+                syntax_outline_for(&path, &lines)
+            })
+        };
         self.outline_parsed_for = Some(key.clone());
         match job {
             Ok(job) => self.outline_parse = Some((key, job)),
@@ -234,6 +245,15 @@ impl App {
         &self,
         path: &std::path::Path,
     ) -> Vec<crate::lsp::manager::OutlineSymbol> {
+        if let Some((kind, tree, packed)) = self.editor.cached_syntax_tree()
+            && crate::highlight::lang_for_path(path) == Some(kind)
+        {
+            return crate::outline_syntax::symbols_for_tree(
+                kind,
+                &tree,
+                packed.as_str().as_bytes(),
+            );
+        }
         syntax_outline_for(path, &self.editor.lines)
     }
 

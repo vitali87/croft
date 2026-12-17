@@ -1957,6 +1957,69 @@ fn git_gutter_marks_added_modified_and_deleted_lines() {
 }
 
 #[test]
+fn git_gutter_background_marks_track_staged_lines_and_drop_stale_jobs() {
+    let mut e = editor_with("x");
+    let added = super::gutter::GIT_MARKS_BG_THRESHOLD + 1;
+    e.lines = (0..added).map(|i| format!("new {i}")).collect();
+    e.lines.extend(["a".into(), "B".into()]);
+    e.set_git_head_lines(PathBuf::from("f.rs"), head(&["a", "b"]));
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "B"]));
+    e.refresh_git_marks();
+    assert!(e.git_marks_job.is_some());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !e.poll_git_marks() {
+        assert!(std::time::Instant::now() < deadline, "gutter job stalled");
+        std::thread::yield_now();
+    }
+    assert_eq!(e.git_mark_at(0), Some(GitMark::Added { staged: false }));
+    assert_eq!(e.git_mark_at(added), None);
+    assert_eq!(
+        e.git_mark_at(added + 1),
+        Some(GitMark::Modified { staged: true })
+    );
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "b"]));
+    e.refresh_git_marks();
+    assert!(e.git_marks_job.is_some());
+    assert_eq!(e.current_git_mark_at(added + 1), None);
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "B"]));
+    assert!(e.git_marks_job.is_none());
+    assert!(!e.poll_git_marks());
+}
+
+#[test]
+fn history_gutter_is_ready_when_a_large_view_is_published() {
+    let count = super::gutter::GIT_MARKS_BG_THRESHOLD + 1;
+    let text = vec!["added"; count].join("\n");
+    let e = Editor::historical(std::path::Path::new("first.txt"), &text, vec![]);
+    assert!(e.git_marks_job.is_none());
+    assert_eq!(
+        e.git_mark_at(count - 1),
+        Some(GitMark::Added { staged: false })
+    );
+}
+
+#[test]
+fn git_gutter_reuses_the_staged_diff_until_a_baseline_changes() {
+    let mut e = editor_with("A\nb\nC");
+    let path = PathBuf::from("f.rs");
+    e.set_git_head_lines(path.clone(), head(&["a", "b", "c"]));
+    e.set_git_index_lines(path.clone(), head(&["A", "b", "C"]));
+    e.refresh_git_marks();
+    let cached = e.staged_diff.clone().unwrap();
+    e.lines[1].push('!');
+    e.edit_seq += 1;
+    e.refresh_git_marks();
+    assert!(std::sync::Arc::ptr_eq(
+        &cached,
+        e.staged_diff.as_ref().unwrap()
+    ));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
+    assert_eq!(e.git_mark_at(2), Some(GitMark::Modified { staged: true }));
+    e.set_git_index_lines(path, head(&["a", "b", "c"]));
+    assert!(e.staged_diff.is_none());
+}
+
+#[test]
 fn git_gutter_no_baseline_means_no_marks() {
     let mut e = editor_with("a\nb\nc");
     e.refresh_git_marks();
@@ -4532,7 +4595,7 @@ fn git_marks_reach_the_ruler_in_their_own_three_colours() {
     // A HEAD baseline that differs from the buffer on known lines.
     let mut head: Vec<String> = (1..=100).map(|i| format!("line {i}")).collect();
     head[10] = String::from("line 11 as committed");
-    e.git_head_lines = Some(PackedLines::from(head));
+    e.git_head_lines = Some(std::sync::Arc::new(PackedLines::from(head)));
     e.git_baseline_for = e.path.clone();
     let rows = e.overview_ruler_rows(100);
     assert_eq!(
@@ -16178,6 +16241,38 @@ fn bracket_sample() -> Editor {
     e
 }
 
+#[test]
+fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
+    let text = format!(
+        "fn main() {{\n{}    let text = \"}}\"; // }}\n{}    if true {{}}\n}}",
+        "\n".repeat(600),
+        "\n".repeat(600)
+    );
+    let mut e = editor_with(&text);
+    e.lang = Some(LangKind::Rust);
+    let last = e.lines.len() - 1;
+    let pass = run_highlight_pass_incremental(LangKind::Rust, text, None, None, Some((0, 20)));
+    assert!(e.land_highlight_pass(pass, 0));
+    assert!(e.highlights[last - 1].is_empty());
+    let pair = Some(((0, 10), (last, 0)));
+    (e.cursor_row, e.cursor_col) = (0, 10);
+    assert_eq!(e.bracket_match_pair(), pair);
+    e.scroll = last - 10;
+    e.ensure_highlight_window(10);
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_window, Some((0, 20)));
+    e.await_highlight_pass(None);
+    assert!(e.highlight_window.unwrap().0 > 601);
+    e.highlight_budget = Some(std::time::Duration::ZERO);
+    e.rehighlight_for_theme();
+    assert!(e.highlight_pending());
+    e.await_highlight_pass(None);
+    assert_eq!(e.bracket_colors[last], vec![(0, 0)]);
+    assert_eq!(e.bracket_colors[last - 1], vec![(12, 1), (13, 1)]);
+    (e.cursor_row, e.cursor_col) = (last, 0);
+    assert_eq!(e.bracket_match_pair(), pair);
+}
+
 /// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
 /// brackets inside strings/comments in highlighted code, jump from inside a
 /// string to the enclosing code pair, and match plain-text brackets as before.
@@ -20540,4 +20635,91 @@ fn line_commands_exclude_trailing_row_when_selection_ends_at_col_zero() {
     let mut e = with_sel("h0\nh1\ndrop1\ndrop2\nkeep");
     e.delete_caret_lines();
     assert_eq!(e.lines, vec!["h0", "h1", "keep"]);
+}
+
+/// Partial-range inlay hint updates merge without wiping off-range hints,
+/// `cached_syntax_tree` yields identical outline symbols to a fresh parse, and
+/// `rehighlight_for_theme` restyles spans from the cached tree.
+#[test]
+fn wave2_inlay_range_merge_shared_ast_outline_and_theme_restyle() {
+    use crate::lsp::manager::InlayHintItem;
+
+    let mut e = Editor::new();
+    let path = PathBuf::from("/tmp/wave2_test.rs");
+    e.path = Some(path.clone());
+    e.lang = Some(crate::highlight::LangKind::Rust);
+    e.lines = vec![
+        "struct Alpha { x: i32 }".into(),
+        "fn first(a: i32) -> i32 {".into(),
+        "    let v = a + 1;".into(),
+        "    v".into(),
+        "}".into(),
+        "fn second(b: i32) -> i32 {".into(),
+        "    let w = b * 2;".into(),
+        "    w".into(),
+        "}".into(),
+    ];
+    e.edit_seq = 1;
+
+    // 1. Partial-range inlay hint merge preserves hints outside the window.
+    let hint = |line: u32, label: &str| InlayHintItem {
+        line,
+        character: 8,
+        label: label.to_string(),
+    };
+    e.apply_inlay_hints_range(
+        path.clone(),
+        None,
+        vec![hint(1, ": old1"), hint(4, ": old4"), hint(7, ": old7")],
+    );
+    e.apply_inlay_hints_range(path.clone(), Some((3, 5)), vec![hint(4, ": new4")]);
+    let labels: Vec<(u32, &str)> = {
+        let mut v: Vec<(u32, &str)> = e
+            .inlay_hints
+            .iter()
+            .map(|h| (h.line, h.label.as_str()))
+            .collect();
+        v.sort_by_key(|(l, _)| *l);
+        v
+    };
+    assert_eq!(
+        labels,
+        vec![(1, ": old1"), (4, ": new4"), (7, ": old7")],
+        "off-range hints must survive partial viewport merge"
+    );
+
+    // 2. Cached syntax tree produces identical outline symbols to fresh parse.
+    e.recompute_highlights();
+    let (kind, tree, packed) = e
+        .cached_syntax_tree()
+        .expect("rehighlight retains syntax tree");
+    assert_eq!(kind, crate::highlight::LangKind::Rust);
+    let src_bytes = packed.as_str().as_bytes();
+    let from_tree = crate::outline_syntax::symbols_for_tree(kind, &tree, src_bytes);
+    let from_fresh = crate::outline_syntax::symbols_for(kind, src_bytes);
+    assert_eq!(format!("{from_tree:?}"), format!("{from_fresh:?}"));
+    assert!(
+        from_tree.iter().any(|s| s.name == "Alpha")
+            && from_tree.iter().any(|s| s.name == "first")
+            && from_tree.iter().any(|s| s.name == "second")
+    );
+
+    // 3. Theme restyle updates span colors directly from cached syntax tree.
+    let tree_ptr = std::sync::Arc::as_ptr(&tree);
+    crate::highlight::set_thread_syntax_palette(Some(crate::theme::SyntaxPalette::BASE16));
+    e.rehighlight_for_theme();
+    let base16_kw = e.highlights[0][0].style.fg;
+    crate::highlight::set_thread_syntax_palette(Some(crate::theme::SyntaxPalette::LOCH));
+    e.rehighlight_for_theme();
+    let loch_kw = e.highlights[0][0].style.fg;
+    crate::highlight::set_thread_syntax_palette(None);
+    assert_ne!(base16_kw, loch_kw, "theme restyle must recolor spans");
+    let (_, after_tree, _) = e
+        .cached_syntax_tree()
+        .expect("cached syntax tree survives theme restyle");
+    assert_eq!(
+        std::sync::Arc::as_ptr(&after_tree),
+        tree_ptr,
+        "theme restyle must reuse cached AST without reparsing"
+    );
 }

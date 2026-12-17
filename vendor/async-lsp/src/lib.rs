@@ -535,7 +535,6 @@ fn response_result(result: Option<Box<RawValue>>) -> Box<RawValue> {
 pub struct MainLoop<S: LspService> {
     service: S,
     rx: mpsc::UnboundedReceiver<MainLoopEvent>,
-    outgoing_id: i32,
     outgoing: HashMap<RequestId, oneshot::Sender<AnyResponse>>,
     tasks: FuturesUnordered<RequestFuture<S::Future>>,
 }
@@ -543,6 +542,7 @@ pub struct MainLoop<S: LspService> {
 enum MainLoopEvent {
     Outgoing(Message),
     OutgoingRequest(AnyRequest, oneshot::Sender<AnyResponse>),
+    CancelOutgoing(RequestId),
     Any(AnyEvent),
 }
 
@@ -569,11 +569,13 @@ where
 
     fn new(builder: impl FnOnce(PeerSocket) -> S) -> (Self, PeerSocket) {
         let (tx, rx) = mpsc::unbounded();
-        let socket = PeerSocket { tx };
+        let socket = PeerSocket {
+            tx,
+            next_id: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+        };
         let this = Self {
             service: builder(socket.clone()),
             rx,
-            outgoing_id: 0,
             outgoing: HashMap::new(),
             tasks: FuturesUnordered::new(),
         };
@@ -683,11 +685,19 @@ where
 
     fn dispatch_event(&mut self, event: MainLoopEvent) -> ControlFlow<Result<()>, Option<Message>> {
         match event {
-            MainLoopEvent::OutgoingRequest(mut req, resp_tx) => {
-                req.id = RequestId::Number(self.outgoing_id);
+            MainLoopEvent::OutgoingRequest(req, resp_tx) => {
                 assert!(self.outgoing.insert(req.id.clone(), resp_tx).is_none());
-                self.outgoing_id += 1;
                 ControlFlow::Continue(Some(Message::Request(req)))
+            }
+            MainLoopEvent::CancelOutgoing(id) => {
+                if self.outgoing.remove(&id).is_some() {
+                    let notif = AnyNotification {
+                        method: String::from("$/cancelRequest"),
+                        params: serde_json::json!({ "id": id }),
+                    };
+                    return ControlFlow::Continue(Some(Message::Notification(notif)));
+                }
+                ControlFlow::Continue(None)
             }
             MainLoopEvent::Outgoing(msg) => ControlFlow::Continue(Some(msg)),
             MainLoopEvent::Any(event) => {
@@ -800,12 +810,16 @@ impl_socket_wrapper!(ServerSocket);
 #[derive(Debug, Clone)]
 struct PeerSocket {
     tx: mpsc::UnboundedSender<MainLoopEvent>,
+    next_id: std::sync::Arc<std::sync::atomic::AtomicI32>,
 }
 
 impl PeerSocket {
     fn new_closed() -> Self {
         let (tx, _rx) = mpsc::unbounded();
-        Self { tx }
+        Self {
+            tx,
+            next_id: std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0)),
+        }
     }
 
     fn send(&self, v: MainLoopEvent) -> Result<()> {
@@ -813,17 +827,25 @@ impl PeerSocket {
     }
 
     fn request<R: Request>(&self, params: R::Params) -> PeerSocketRequestFuture<R::Result> {
+        let id = RequestId::Number(
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
         let req = AnyRequest {
-            id: RequestId::Number(0),
+            id: id.clone(),
             method: R::METHOD.into(),
             params: serde_json::to_value(params).expect("Failed to serialize"),
         };
         let (tx, rx) = oneshot::channel();
         // If this fails, the oneshot channel will also be closed, and it is handled by
         // `PeerSocketRequestFuture`.
-        let _: Result<_, _> = self.send(MainLoopEvent::OutgoingRequest(req, tx));
+        let cancel = self
+            .send(MainLoopEvent::OutgoingRequest(req, tx))
+            .ok()
+            .map(|()| (self.tx.clone(), id));
         PeerSocketRequestFuture {
             rx,
+            cancel,
             _marker: PhantomData,
         }
     }
@@ -843,7 +865,16 @@ impl PeerSocket {
 
 struct PeerSocketRequestFuture<T> {
     rx: oneshot::Receiver<AnyResponse>,
+    cancel: Option<(mpsc::UnboundedSender<MainLoopEvent>, RequestId)>,
     _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Drop for PeerSocketRequestFuture<T> {
+    fn drop(&mut self) {
+        if let Some((tx, id)) = self.cancel.take() {
+            let _ = tx.unbounded_send(MainLoopEvent::CancelOutgoing(id));
+        }
+    }
 }
 
 impl<T: DeserializeOwned> Future for PeerSocketRequestFuture<T> {
@@ -853,6 +884,7 @@ impl<T: DeserializeOwned> Future for PeerSocketRequestFuture<T> {
         let resp = ready!(Pin::new(&mut self.rx)
             .poll(cx)
             .map_err(|_| Error::ServiceStopped))?;
+        self.cancel = None;
         Poll::Ready(match resp.error {
             None => Ok(serde_json::from_str(response_result(resp.result).get())?),
             Some(err) => Err(Error::Response(err)),
@@ -1074,5 +1106,98 @@ mod tests {
         let any_event = any_event.downcast::<()>().unwrap_err();
         let inner = any_event.downcast::<MyEvent<String>>().unwrap();
         assert_eq!(inner.0, "hello world");
+    }
+
+    #[tokio::test]
+    async fn dropped_outgoing_request_emits_cancel_and_clears_outgoing() {
+        use futures::io::{AsyncBufRead, AsyncRead, AsyncWrite};
+        use std::sync::{Arc, Mutex};
+
+        struct PendingRead;
+        impl AsyncRead for PendingRead {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut [u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncBufRead for PendingRead {
+            fn poll_fill_buf(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<&[u8]>> {
+                Poll::Pending
+            }
+            fn consume(self: Pin<&mut Self>, _amt: usize) {}
+        }
+
+        struct SinkWrite {
+            buf: Arc<Mutex<Vec<u8>>>,
+            notify: mpsc::UnboundedSender<()>,
+        }
+        impl AsyncWrite for SinkWrite {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.buf.lock().unwrap().extend_from_slice(data);
+                let _ = self.notify.unbounded_send(());
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mainloop, socket) = MainLoop::new_client(|_| crate::router::Router::new(()));
+        let wire = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (notify_tx, mut notify_rx) = mpsc::unbounded();
+        let writer = SinkWrite {
+            buf: Arc::clone(&wire),
+            notify: notify_tx,
+        };
+        let loop_task = tokio::spawn(mainloop.run(PendingRead, writer));
+
+        // Spawn a request task (mirroring WorkerState::spawn_latest_decoration),
+        // wait for the framed JSON-RPC request to hit the wire, then abort it.
+        let req_task = tokio::spawn({
+            let socket = socket.clone();
+            async move { socket.request::<lsp_types::request::Shutdown>(()).await }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
+            if text.contains("\"method\":\"shutdown\"") {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notify_rx.next())
+                .await
+                .expect("timed out waiting for shutdown request");
+        }
+        req_task.abort();
+        let _ = req_task.await;
+
+        // Dropping the in-flight future must emit `$/cancelRequest` for id 0.
+        loop {
+            let text = String::from_utf8_lossy(&wire.lock().unwrap()).into_owned();
+            if text.contains("\"method\":\"$/cancelRequest\"") {
+                assert!(
+                    text.contains("\"params\":{\"id\":0}"),
+                    "expected cancelRequest for id 0, got: {text}"
+                );
+                break;
+            }
+            tokio::time::timeout_at(deadline, notify_rx.next())
+                .await
+                .expect("timed out waiting for $/cancelRequest");
+        }
+
+        loop_task.abort();
     }
 }

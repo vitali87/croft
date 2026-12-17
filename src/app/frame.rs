@@ -568,9 +568,23 @@ impl App {
         }
     }
 
+    /// Place the terminal's hardware cursor for this frame, mirroring the
+    /// position into `self.last_frame_cursor` so `CroftScreen` can drive cursor
+    /// placement without allocating a `ratatui::Terminal::flush` diff `Vec`.
+    pub(super) fn set_frame_cursor(
+        &mut self,
+        frame: &mut ratatui::Frame,
+        pos: impl Into<ratatui::layout::Position>,
+    ) {
+        let p = pos.into();
+        frame.set_cursor_position(p);
+        self.last_frame_cursor = Some(p);
+    }
+
     #[inline(never)]
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
         let _turn = crate::proc::UiTurn::enter();
+        self.last_frame_cursor = None;
         if self.show_terminal {
             if self.terminal_session_unrestored {
                 self.restore_terminal_session();
@@ -2490,7 +2504,7 @@ impl App {
             && self.cursor_visible_phase()
             && let Some((cx, cy)) = self.quick_input_caret()
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
 
         // A pane's caret shows only while no pop-up or right-click menu is
@@ -2511,7 +2525,7 @@ impl App {
                 self.editor.cursor_screen_pos()
             };
             if let Some((cx, cy)) = pos {
-                frame.set_cursor_position((cx, cy));
+                self.set_frame_cursor(frame, (cx, cy));
             }
         }
 
@@ -2524,7 +2538,7 @@ impl App {
             && pane_caret
             && let Some((cx, cy)) = self.source_control.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
 
         // Search-panel field caret and Extensions filter caret. Same software
@@ -2536,14 +2550,14 @@ impl App {
             && pane_caret
             && let Some((cx, cy)) = self.search.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
         if self.focus == Pane::Tree
             && self.sidebar_view == SidebarView::Extensions
             && pane_caret
             && let Some((cx, cy)) = self.extensions.cursor_screen_pos(true)
         {
-            frame.set_cursor_position((cx, cy));
+            self.set_frame_cursor(frame, (cx, cy));
         }
         self.park_screen_reader_cursor(frame);
         crate::startup_trace::mark("status bar and popups drawn");
@@ -3622,7 +3636,7 @@ impl App {
 
     /// Where screen reader mode parks the cursor when no caret is showing:
     /// the terminal's own cursor, else the start of the announcement.
-    pub(super) fn park_screen_reader_cursor(&self, frame: &mut ratatui::Frame) {
+    pub(super) fn park_screen_reader_cursor(&mut self, frame: &mut ratatui::Frame) {
         if !self.screen_reader {
             return;
         }
@@ -3647,7 +3661,7 @@ impl App {
                     .modifier
                     .insert(ratatui::style::Modifier::REVERSED);
             }
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
             return;
         }
         if self.cursor_should_be_visible() {
@@ -3663,11 +3677,11 @@ impl App {
                 .get(self.active_terminal)
                 .and_then(|t| t.screen_cursor())
         {
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
             return;
         }
         if let Some(pos) = self.announce_pos {
-            frame.set_cursor_position(pos);
+            self.set_frame_cursor(frame, pos);
         }
     }
 }

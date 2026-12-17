@@ -180,6 +180,10 @@ impl Editor {
     /// Re-runs tree-sitter highlighting under the new grammar; the app re-syncs
     /// the LSP separately off the changed language.
     pub fn set_language(&mut self, lang: Option<LangKind>) {
+        if self.lang != lang {
+            self.syntax_tree = None;
+            self.highlight_window = None;
+        }
         self.lang = lang;
         self.language_by_hand = false;
         self.recompute_highlights();

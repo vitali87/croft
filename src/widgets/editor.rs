@@ -420,10 +420,13 @@ pub struct Editor {
     /// HEAD baseline for the git gutter: the committed version's lines. Set by
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
-    pub git_head_lines: Option<PackedLines>,
+    pub git_head_lines: Option<std::sync::Arc<PackedLines>>,
     /// Index (staged) baseline for the git gutter: the index version's lines.
     /// `None` when the file is untracked, outside a repo, or not in the index.
-    pub git_index_lines: Option<PackedLines>,
+    pub git_index_lines: Option<std::sync::Arc<PackedLines>>,
+    /// Identity of the original bytes used to compute index-relative marks.
+    pub git_index_fingerprint: Option<[u8; 32]>,
+    staged_diff: Option<std::sync::Arc<gutter::StagedDiff>>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
@@ -439,6 +442,8 @@ pub struct Editor {
     /// The `edit_seq` `git_marks` was computed at; `u64::MAX` forces a first
     /// recompute once a baseline arrives.
     git_marks_seq: u64,
+    /// In-flight background git-gutter diff for large changed bands (>512 lines).
+    git_marks_job: Option<gutter::GitMarksJob>,
     /// Auto-closing pairs (#121): typing an opener/quote inserts the pair,
     /// closers type over, selections surround, and backspace eats an empty
     /// pair. Synced from the app's persisted preference like `blame_enabled`.
@@ -610,6 +615,12 @@ pub struct Editor {
     /// vertical viewport math (page size, vertical thumb) reads this so the
     /// cursor never hides behind the horizontal bar.
     last_text_rows: u16,
+    /// `(scroll_rect, self.scroll)` from the previous non-wrap text frame, used
+    /// to emit a [`crate::ansi_backend::ScrollHint`] for hardware scroll regions.
+    last_scroll_frame: Option<(Rect, usize)>,
+    /// Scroll hint produced by the latest `Editor::render` pass, consumed once
+    /// by `CroftScreen::draw_with_scroll`.
+    pending_scroll_hint: Option<crate::ansi_backend::ScrollHint>,
     /// Cached longest-line width in CHARACTERS. Recomputing it every frame is
     /// O(total chars), so it is invalidated (set `None`) only when the buffer
     /// content changes (`open`/`mark_buffer_changed`) and recomputed lazily.
@@ -952,8 +963,22 @@ pub struct Editor {
     highlight_requests: u64,
     /// The text `highlights` and `bracket_colors` describe, line for line:
     /// what an edit is diffed against to carry them over. Packed (#1707):
-    /// a second `Vec<String>` of a large file cost twice its text.
-    highlight_base: PackedLines,
+    /// a second `Vec<String>` of a large file cost twice its text. Shared via
+    /// `Arc` with `syntax_tree` so keeping the parsed tree costs no second copy.
+    highlight_base: std::sync::Arc<PackedLines>,
+    /// Retained tree-sitter parse tree and the exact packed source text it was
+    /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
+    /// restyling, instant viewport window scrolling, and zero-reparse outline
+    /// extraction.
+    syntax_tree: Option<(
+        LangKind,
+        std::sync::Arc<tree_sitter::Tree>,
+        std::sync::Arc<PackedLines>,
+    )>,
+    /// When highlighting a very large file in windowed mode, the `[lo, hi)`
+    /// line range currently materialized in `highlights`. `None` means the
+    /// entire file is materialized.
+    highlight_window: Option<(usize, usize)>,
     /// How long the last pass took. An edit waits for its pass only when the
     /// last one fit the budget, so a small file still colors each keystroke
     /// in the same frame and a large one never makes it wait.
@@ -1242,10 +1267,13 @@ impl Editor {
             collab_doc_gen: 0,
             git_head_lines: None,
             git_index_lines: None,
+            git_index_fingerprint: None,
+            staged_diff: None,
             git_baseline_for: None,
             git_index_for: None,
             git_marks: std::collections::HashMap::new(),
             git_marks_seq: u64::MAX,
+            git_marks_job: None,
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
@@ -1291,6 +1319,8 @@ impl Editor {
             last_scrollbar: Rect::default(),
             last_hscrollbar: Rect::default(),
             last_text_rows: 0,
+            last_scroll_frame: None,
+            pending_scroll_hint: None,
             hscroll_content_cols: None,
             last_wrap_rows: Vec::new(),
             last_gutter_width: 0,
@@ -1367,7 +1397,9 @@ impl Editor {
             log_spans: std::collections::HashMap::new(),
             highlight_job: None,
             highlight_requests: 0,
-            highlight_base: PackedLines::default(),
+            highlight_base: std::sync::Arc::new(PackedLines::default()),
+            syntax_tree: None,
+            highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
             highlight_budget: (!cfg!(test)).then_some(HIGHLIGHT_INLINE_BUDGET),
             highlight_generation: 0,
@@ -1564,9 +1596,16 @@ impl Editor {
 /// What a background syntax pass computed, and for which text.
 struct HighlightPass {
     kind: LangKind,
+    styles_only: bool,
     /// The text highlighted, line for line: the base the result is carried
     /// from when edits landed while it ran.
-    lines: PackedLines,
+    lines: std::sync::Arc<PackedLines>,
+    /// Retained tree-sitter AST parsed from `lines` (for incremental reparsing,
+    /// viewport scrolling, theme restyling, and shared outline extraction).
+    tree: Option<std::sync::Arc<tree_sitter::Tree>>,
+    /// If windowed highlighting was used for a large file, the `[lo, hi)` line
+    /// range currently materialized in `spans`.
+    window: Option<(usize, usize)>,
     spans: Vec<Vec<HiSpan>>,
     brackets: BracketColors,
     /// Byte ranges of the strings and comments the grammar found (#844).

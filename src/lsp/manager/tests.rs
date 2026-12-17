@@ -154,6 +154,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         diagnostics_tx,
         progress_tx,
         restarts: ServerRestarts::default(),
+        in_flight_decorations: HashMap::new(),
     }
 }
 
@@ -4752,6 +4753,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(restarted),
+        in_flight_decorations: HashMap::new(),
     };
     let key: ClientKey = (Language::PYTHON, root.clone());
     let runtime = LspRuntime::new().expect("runtime");
@@ -4861,6 +4863,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
+        in_flight_decorations: HashMap::new(),
     }
 }
 
@@ -5150,6 +5153,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
+        in_flight_decorations: HashMap::new(),
     };
     let key: ClientKey = (Language::PYTHON, root.clone());
     let runtime = LspRuntime::new().expect("runtime");
@@ -5312,4 +5316,132 @@ while True:
         );
         assert_eq!(completion_triggers_of(client.capabilities()), "\":");
     });
+}
+
+/// `semantic_tokens_delta_supported` and `apply_semantic_token_edits` detect
+/// server delta support, splice unsorted inserts/deletes/replacements relative
+/// to the original token stream, and fail safely on invalid ranges.
+#[test]
+fn semantic_tokens_delta_support_and_edit_splicing() {
+    use lsp_types::{SemanticToken, SemanticTokensEdit};
+
+    let make_caps = |full: Option<SemanticTokensFullOptions>| ServerCapabilities {
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: SemanticTokensLegend {
+                    token_types: vec![SemanticTokenType::VARIABLE],
+                    token_modifiers: vec![],
+                },
+                range: None,
+                full,
+                work_done_progress_options: Default::default(),
+            },
+        )),
+        ..Default::default()
+    };
+
+    assert!(semantic_tokens_delta_supported(&make_caps(Some(
+        SemanticTokensFullOptions::Delta { delta: Some(true) }
+    ))));
+    assert!(!semantic_tokens_delta_supported(&make_caps(Some(
+        SemanticTokensFullOptions::Delta { delta: Some(false) }
+    ))));
+    assert!(!semantic_tokens_delta_supported(&make_caps(Some(
+        SemanticTokensFullOptions::Bool(true)
+    ))));
+    assert!(!semantic_tokens_delta_supported(
+        &ServerCapabilities::default()
+    ));
+
+    // Original flat stream: 3 tokens (15 u32 values).
+    let prev: Vec<u32> = vec![
+        0, 0, 3, 1, 0, // token 0 [0..5]
+        1, 2, 4, 2, 0, // token 1 [5..10]
+        2, 0, 5, 3, 0, // token 2 [10..15]
+    ];
+    assert_eq!(apply_semantic_token_edits(&prev, &[]), Some(prev.clone()));
+
+    let tok_a = SemanticToken {
+        delta_line: 0,
+        delta_start: 4,
+        length: 6,
+        token_type: 9,
+        token_modifiers_bitset: 1,
+    };
+    let tok_b = SemanticToken {
+        delta_line: 1,
+        delta_start: 0,
+        length: 2,
+        token_type: 7,
+        token_modifiers_bitset: 0,
+    };
+    // Unsorted edits: replace token 2 [10..15] with tok_b AND insert tok_a at 5.
+    let spliced = apply_semantic_token_edits(
+        &prev,
+        &[
+            SemanticTokensEdit {
+                start: 10,
+                delete_count: 5,
+                data: Some(vec![tok_b]),
+            },
+            SemanticTokensEdit {
+                start: 5,
+                delete_count: 0,
+                data: Some(vec![tok_a]),
+            },
+        ],
+    )
+    .expect("valid unsorted edits splice cleanly");
+    assert_eq!(
+        spliced,
+        vec![
+            0, 0, 3, 1, 0, // token 0
+            0, 4, 6, 9, 1, // inserted tok_a
+            1, 2, 4, 2, 0, // original token 1
+            1, 0, 2, 7, 0, // replaced token 2 -> tok_b
+        ]
+    );
+
+    // Pure delete of token 1.
+    let deleted = apply_semantic_token_edits(
+        &prev,
+        &[SemanticTokensEdit {
+            start: 5,
+            delete_count: 5,
+            data: None,
+        }],
+    )
+    .expect("pure delete");
+    assert_eq!(deleted, vec![0, 0, 3, 1, 0, 2, 0, 5, 3, 0]);
+
+    // Out-of-bounds and overlapping edits return None so the caller falls back.
+    assert_eq!(
+        apply_semantic_token_edits(
+            &prev,
+            &[SemanticTokensEdit {
+                start: 12,
+                delete_count: 5,
+                data: None,
+            }]
+        ),
+        None
+    );
+    assert_eq!(
+        apply_semantic_token_edits(
+            &prev,
+            &[
+                SemanticTokensEdit {
+                    start: 0,
+                    delete_count: 6,
+                    data: None,
+                },
+                SemanticTokensEdit {
+                    start: 5,
+                    delete_count: 5,
+                    data: None,
+                },
+            ]
+        ),
+        None
+    );
 }

@@ -33,6 +33,7 @@ pub(super) async fn worker_loop(
         diagnostics_tx: tx.diagnostics.clone(),
         progress_tx: tx.progress.clone(),
         restarts: ServerRestarts::reporting_to(servers_restarted),
+        in_flight_decorations: HashMap::new(),
     };
     while let Some(cmd) = cmd_rx.recv().await {
         // Before any command touches a server: one the kernel killed, or
@@ -42,6 +43,9 @@ pub(super) async fn worker_loop(
         }
         match cmd {
             Cmd::Shutdown { done } => {
+                for (_, handle) in state.in_flight_decorations.drain() {
+                    handle.abort();
+                }
                 state.shutdown_all().await;
                 let _ = done.send(());
                 return;
@@ -138,9 +142,10 @@ pub(super) async fn worker_loop(
                 start_line,
                 end,
                 seq,
+                partial,
             } => {
                 state
-                    .request_inlay_hints_range(path, start_line, end, seq, &tx.inlay_hints)
+                    .request_inlay_hints_range(path, start_line, end, seq, partial, &tx.inlay_hints)
                     .await
             }
             Cmd::RequestCodeLens { path, seq } => {
@@ -503,5 +508,33 @@ pub(super) async fn worker_loop(
                 arguments,
             } => state.execute_command(path, command, arguments).await,
         }
+    }
+}
+
+impl WorkerState {
+    /// Spawn a latest-wins background decoration task for `(path, kind)`,
+    /// immediately aborting any prior in-flight task for the same key so
+    /// `async-lsp` drops its request future and sends `$/cancelRequest`.
+    pub(super) fn spawn_latest_decoration<F>(&mut self, path: PathBuf, kind: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = tokio::spawn(fut);
+        if let Some(prev) = self.in_flight_decorations.insert((path, kind), handle) {
+            prev.abort();
+        }
+    }
+
+    /// Abort every in-flight decoration task belonging to `path` (e.g. on
+    /// `didClose` so servers stop computing overlays for closed files).
+    pub(super) fn abort_decorations_for(&mut self, path: &Path) {
+        self.in_flight_decorations.retain(|(p, _), handle| {
+            if p == path {
+                handle.abort();
+                false
+            } else {
+                true
+            }
+        });
     }
 }

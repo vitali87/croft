@@ -149,6 +149,23 @@ impl PackedLines {
         (row, self.text[start..at.max(start)].chars().count())
     }
 
+    /// Where line `i` starts in `text` (byte offset).
+    pub fn line_start(&self, i: usize) -> usize {
+        self.start(i)
+    }
+
+    /// Byte offset where each line starts in `text`.
+    pub fn line_starts(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.ends.len());
+        if !self.ends.is_empty() {
+            out.push(0);
+            for &end in &self.ends[..self.ends.len() - 1] {
+                out.push(end + 1);
+            }
+        }
+        out
+    }
+
     /// Where line `i` starts in `text`.
     fn start(&self, i: usize) -> usize {
         match i {

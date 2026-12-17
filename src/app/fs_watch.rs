@@ -77,6 +77,117 @@ pub struct FsDrain {
     pub rescan_dropped_events: bool,
 }
 
+/// Background fallback stat-poller active once the kernel watcher is installed
+/// (`#[cfg(not(test))]`). Runs the 2-second fallback `stat()` checks off the UI
+/// thread and wakes the UI via [`crate::idle_wait::notify`] only when a stamp
+/// actually changes. Git metadata and the target list have separate deadlines.
+struct BgPollState {
+    open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    dirs: BTreeMap<PathBuf, Option<SystemTime>>,
+    stop: bool,
+}
+
+struct BgPoll {
+    state: std::sync::Arc<(std::sync::Mutex<BgPollState>, std::sync::Condvar)>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BgPoll {
+    fn spawn(
+        open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        dirs: BTreeMap<PathBuf, Option<SystemTime>>,
+    ) -> Option<Self> {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(BgPollState {
+                open_files,
+                manifests,
+                dirs,
+                stop: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state_bg = std::sync::Arc::clone(&state);
+        let dirty_bg = std::sync::Arc::clone(&dirty);
+        std::thread::Builder::new()
+            .name(String::from("croft-fs-fallback"))
+            .spawn(move || {
+                loop {
+                    let (open_files, manifests, dirs) = {
+                        let g = state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.stop {
+                            return;
+                        }
+                        let (guard, _) = state_bg
+                            .1
+                            .wait_timeout(g, FS_WATCHED_POLL_INTERVAL)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.stop {
+                            return;
+                        }
+                        (
+                            guard.open_files.clone(),
+                            guard.manifests.clone(),
+                            guard.dirs.clone(),
+                        )
+                    };
+                    if dirty_bg.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    let open_moved = open_files
+                        .iter()
+                        .any(|(p, old)| FsWatch::file_stamp(p) != *old);
+                    let manifest_moved = !open_moved
+                        && manifests
+                            .iter()
+                            .any(|(p, old)| FsWatch::file_stamp(p) != *old);
+                    let dir_moved = !open_moved
+                        && !manifest_moved
+                        && dirs.iter().any(|(p, old)| FsWatch::dir_modified(p) != *old);
+                    if open_moved || manifest_moved || dir_moved {
+                        dirty_bg.store(true, std::sync::atomic::Ordering::Release);
+                        crate::idle_wait::notify();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { state, dirty })
+    }
+
+    fn sync(
+        &self,
+        open_files: &BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        manifests: &BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+        dirs: &BTreeMap<PathBuf, Option<SystemTime>>,
+    ) {
+        if let Ok(mut g) = self.state.0.lock() {
+            g.open_files = open_files.clone();
+            g.manifests = manifests.clone();
+            g.dirs = dirs.clone();
+        }
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn clear_dirty(&self) {
+        self.dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for BgPoll {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.state.0.lock() {
+            g.stop = true;
+            self.state.1.notify_one();
+        }
+    }
+}
+
 pub struct FsWatch {
     _watcher: Option<
         notify_debouncer_full::Debouncer<
@@ -86,6 +197,12 @@ pub struct FsWatch {
     >,
     rx: Option<Receiver<notify_debouncer_full::DebounceEventResult>>,
     init_rx: Option<Receiver<FsWatcherInit>>,
+    /// True for secondary workspace roots that only consume OS watcher events
+    /// and never run the fallback stat poller.
+    event_only: bool,
+    /// Off-thread fallback stat poller active once `_watcher` is installed in
+    /// non-test builds, eliminating UI-thread periodic wakeups and stat calls.
+    bg_poll: Option<BgPoll>,
     poll_last_check: Instant,
     poll_interval: Duration,
     poll_dir_mtimes: BTreeMap<PathBuf, Option<SystemTime>>,
@@ -136,6 +253,8 @@ impl FsWatch {
             _watcher: None,
             rx: None,
             init_rx: Some(Self::start_watcher_thread(root, shares)),
+            event_only: false,
+            bg_poll: None,
             poll_last_check: Instant::now(),
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: Self::snapshot_expanded_dir_mtimes(tree),
@@ -157,6 +276,8 @@ impl FsWatch {
             _watcher: None,
             rx: None,
             init_rx: Some(Self::start_watcher_thread(root, shares)),
+            event_only: true,
+            bg_poll: None,
             poll_last_check: Instant::now(),
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: BTreeMap::new(),
@@ -174,6 +295,7 @@ impl FsWatch {
     /// [`rebind`] with the shared-budget divisor, like [`spawn_sharing`].
     pub fn rebind_sharing(&mut self, root: &Path, tree: &FileTree, shares: usize) {
         offload_drop(self._watcher.take());
+        self.bg_poll = None;
         self.rx = None;
         self.init_rx = Some(Self::start_watcher_thread(root, shares));
         self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
@@ -183,8 +305,19 @@ impl FsWatch {
 
     pub fn disable(&mut self) {
         offload_drop(self._watcher.take());
+        self.bg_poll = None;
         self.rx = None;
         self.init_rx = None;
+    }
+
+    fn sync_bg_poll_targets(&self) {
+        if let Some(bg) = self.bg_poll.as_ref() {
+            bg.sync(
+                &self.poll_open_files,
+                &self.poll_manifests,
+                &self.poll_dir_mtimes,
+            );
+        }
     }
 
     pub fn try_install_watcher(&mut self) -> bool {
@@ -198,6 +331,13 @@ impl FsWatch {
                 self.init_rx = None;
                 if !cfg!(test) {
                     self.poll_interval = self.poll_interval.max(FS_WATCHED_POLL_INTERVAL);
+                    if !self.event_only && self.bg_poll.is_none() {
+                        self.bg_poll = BgPoll::spawn(
+                            self.poll_open_files.clone(),
+                            self.poll_manifests.clone(),
+                            self.poll_dir_mtimes.clone(),
+                        );
+                    }
                 }
                 true
             }
@@ -211,6 +351,7 @@ impl FsWatch {
 
     pub fn sync_open_file_mtime(&mut self, open_paths: &[PathBuf]) {
         self.poll_open_files = Self::stamp_all(open_paths);
+        self.sync_bg_poll_targets();
     }
 
     /// Rebaseline only the open paths just reloaded in-app (such as Search
@@ -220,6 +361,7 @@ impl FsWatch {
         for p in reloaded {
             self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
         }
+        self.sync_bg_poll_targets();
     }
 
     /// Stamp `paths` (the workspace root's dependency manifests) as they are
@@ -229,6 +371,7 @@ impl FsWatch {
     /// is not reported again.
     pub fn watch_manifests(&mut self, paths: &[PathBuf]) {
         self.poll_manifests = Self::stamp_all(paths);
+        self.sync_bg_poll_targets();
     }
 
     /// Restamp the registered manifests; true when any stamp moved.
@@ -381,6 +524,7 @@ impl FsWatch {
             let dirs: Vec<PathBuf> = affected.iter().cloned().collect();
             tree.refresh_dirs(&dirs);
             self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
+            self.sync_bg_poll_targets();
             out.dirs_changed = true;
             out.finder_relevant = affected.iter().any(|p| !self.is_noise_event_path(p));
         }
@@ -444,13 +588,26 @@ impl FsWatch {
     /// caller checks this before collecting the open-tab paths — otherwise the
     /// frame pays a Vec of PathBuf clones just to have `poll` drop it.
     pub fn poll_due(&self) -> bool {
-        self.poll_last_check.elapsed() >= self.poll_interval
+        self.time_until_poll().is_zero()
     }
 
-    /// Time remaining until the next adaptive fallback poll is due.
+    /// Git metadata changes and changes to the target set (such as expanding
+    /// a folder) need a deadline even when every monitored stamp is unchanged.
     pub fn time_until_poll(&self) -> Duration {
+        if self.bg_poll.as_ref().is_some_and(BgPoll::is_dirty) {
+            return Duration::ZERO;
+        }
         self.poll_interval
             .saturating_sub(self.poll_last_check.elapsed())
+    }
+
+    fn same_targets(&self, tree: &FileTree, open_paths: &[PathBuf]) -> bool {
+        let files: std::collections::BTreeSet<_> = open_paths.iter().collect();
+        files.into_iter().eq(self.poll_open_files.keys())
+            && Self::expanded_dirs(tree)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .eq(self.poll_dir_mtimes.keys().map(PathBuf::as_path))
     }
 
     pub fn poll(&mut self, tree: &mut FileTree, open_paths: &[PathBuf]) -> FsPoll {
@@ -460,6 +617,12 @@ impl FsWatch {
         }
         let poll_start = Instant::now();
         self.poll_last_check = poll_start;
+        if let Some(bg) = self.bg_poll.as_ref() {
+            if !bg.is_dirty() && self.same_targets(tree, open_paths) {
+                return out;
+            }
+            bg.clear_dirty();
+        }
         out.open_file_changed = self.poll_open_file_change(open_paths);
         out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
@@ -475,6 +638,7 @@ impl FsWatch {
             .collect();
         if changed_dirs.is_empty() {
             self.poll_dir_mtimes = current;
+            self.sync_bg_poll_targets();
             self.poll_interval = self.back_off_for(poll_start);
             return out;
         }
@@ -482,6 +646,7 @@ impl FsWatch {
         // indexed lookup (#1486, #1015).
         tree.refresh_dirs(&changed_dirs);
         self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
+        self.sync_bg_poll_targets();
         out.dirs_changed = true;
         out.finder_relevant = changed_dirs
             .iter()
@@ -518,13 +683,17 @@ impl FsWatch {
             .clamp(floor, Duration::from_secs(10))
     }
 
-    fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {
+    fn expanded_dirs(tree: &FileTree) -> impl Iterator<Item = &Path> {
         // A compact row (#1486) also stamps the folders it folds in, open or
         // not: an entry added to one of them splits the row.
         tree.nodes
             .iter()
             .filter(|n| n.is_dir && (n.expanded || n.folded > 0))
             .flat_map(|n| n.shown_paths())
+    }
+
+    fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {
+        Self::expanded_dirs(tree)
             .map(|p| (p.to_path_buf(), Self::dir_modified(p)))
             .collect()
     }
@@ -736,6 +905,26 @@ impl FsWatch {
     pub fn clear_dir_mtimes(&mut self) {
         self.poll_dir_mtimes.clear();
     }
+}
+
+#[test]
+fn clean_background_poller_still_checks_git_deadlines_and_new_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let mut tree = FileTree::new(root.clone());
+    let mut watch = FsWatch::spawn(&root, &tree);
+    watch.disable();
+    watch.bg_poll = BgPoll::spawn(Default::default(), Default::default(), Default::default());
+    assert!(!watch.bg_poll.as_ref().unwrap().is_dirty());
+    watch.poll_dir_mtimes.clear();
+    watch.force_poll_due();
+    assert!(watch.poll_due());
+    assert!(watch.time_until_poll().is_zero());
+    let open = vec![root.join("diff-right")];
+    watch.poll(&mut tree, &open);
+    let targets = watch.bg_poll.as_ref().unwrap().state.0.lock().unwrap();
+    assert!(targets.open_files.contains_key(&open[0]));
+    assert!(targets.dirs.contains_key(&root));
 }
 
 /// True for a directory croft must never watch: a protected macOS dir

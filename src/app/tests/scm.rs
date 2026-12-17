@@ -1391,6 +1391,77 @@ fn a_new_staged_file_has_addition_bars_before_the_first_commit() {
 }
 
 #[test]
+fn stage_hunk_follows_the_index_after_an_earlier_staged_deletion() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    let original: String = (0..24).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&f, &original).unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    let index = original.replace("line 2\n", "");
+    std::fs::write(&f, &index).unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    let wanted = index.replace("line 12\n", "");
+    let disk = wanted.replace("line 22\n", "");
+    std::fs::write(&f, &disk).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    app.editor.cursor_row = 11;
+    assert!(matches!(
+        app.editor.current_git_mark_at(11),
+        Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+    ));
+    app.stage_hunk_at_caret();
+    assert_eq!(
+        crate::git::read_bytes_at_index(root, "letters.txt")
+            .unwrap()
+            .unwrap(),
+        wanted.as_bytes(),
+        "{}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), disk);
+}
+
+#[test]
+fn stage_hunk_refuses_a_new_index_deletion_at_the_same_gutter_row() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let file = root.join("letters.txt");
+    std::fs::write(&file, "A\nB\nC\nD\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    let disk = "A\nC\nD\n";
+    std::fs::write(&file, disk).unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    app.editor.cursor_row = 1;
+    assert!(matches!(
+        app.editor.current_git_mark_at(1),
+        Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+    ));
+    let staged = "A\nreplacement\nC\nD\n";
+    std::fs::write(&file, staged).unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    std::fs::write(&file, disk).unwrap();
+    app.stage_hunk_at_caret();
+    assert_eq!(app.status, crate::git::REFUSE_INDEX);
+    assert_eq!(
+        crate::git::read_bytes_at_index(root, "letters.txt")
+            .unwrap()
+            .unwrap(),
+        staged.as_bytes()
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), disk);
+    assert!(app.editor.git_index_for.is_none());
+}
+
+#[test]
 fn unstaged_deletion_refuses_a_different_head_line_at_the_same_bar() {
     let tmp = make_committed_repo();
     let root = tmp.path();
@@ -7159,8 +7230,8 @@ fn git_gutter_baseline_resolves_nested_repo_and_ignores_outside_files() {
     app.editor.open_pinned(&f).unwrap();
     app.sync_git_gutters();
     assert_eq!(
-        app.editor.git_head_lines,
-        Some(crate::packed_lines::PackedLines::from(&["one", "two"][..])),
+        app.editor.git_head_lines.as_deref(),
+        Some(&crate::packed_lines::PackedLines::from(&["one", "two"][..])),
         "the committed text of sub/plain.txt is the gutter baseline"
     );
 

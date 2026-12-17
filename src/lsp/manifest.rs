@@ -74,7 +74,7 @@ pub const CATALOG_MANIFESTS: &[&str] = &[
 
 /// A parsed `extension.toml`. Only the fields phase B1 consumes are modelled;
 /// unknown keys are ignored so the format can grow without breaking old builds.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ExtensionManifest {
     pub id: String,
     pub name: String,
@@ -127,7 +127,7 @@ pub struct ExtensionManifest {
 /// pane. `args` may carry `{file}`, replaced by the file's absolute path;
 /// `extensions` are the lower-cased file extensions it is offered for;
 /// `provision` installs it pinned when absent from PATH, as for servers.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ViewerDecl {
     pub id: String,
     pub label: String,
@@ -145,7 +145,7 @@ pub struct ViewerDecl {
 /// backends) installs it pinned into a host-managed dir when absent from PATH,
 /// never fetching-at-launch; `env` is the explicit least-privilege environment
 /// handed to the process (croft does not leak its own environment).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct McpServerDecl {
     /// Stable id referenced by a [`CommandDecl::server`].
     pub id: String,
@@ -163,7 +163,7 @@ pub struct McpServerDecl {
 /// One `[[commands]]` entry: a palette command that calls `tool` on `server`.
 /// `prompt`, when set, is the label of a single string argument croft collects
 /// from the user (e.g. a URL or search query) and passes to the tool.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CommandDecl {
     /// Stable command id (e.g. `fetch.url`).
     pub id: String,
@@ -189,7 +189,7 @@ pub struct CommandDecl {
 /// lldb-dap / vscode-js-debug — the launch flows are heterogeneous and stay
 /// native, like the PDF/CSV viewers); the `extensions` list is the data that
 /// used to live in the hardcoded `adapter_for_extension` match.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DebugAdapterDecl {
     /// Stable id (matches the contributing extension's id for the toggle, e.g.
     /// the `debugpy` adapter id; the panel toggle keys on the manifest `id`).
@@ -229,7 +229,7 @@ pub enum AdapterKindDecl {
 /// hardcoded `runner_for` ladder. A workspace matches when any marker file
 /// exists at its root OR its package.json names any of `package_deps` in
 /// (dev)dependencies.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TestRunnerDecl {
     /// Stable id (matches the contributing extension's id for the toggle).
     #[allow(dead_code)] // a required manifest key; croft never reads it back
@@ -273,7 +273,7 @@ pub enum RunnerKindDecl {
 /// `#rrggbb` strings; `gradient` selects the teal brand/gradient chrome scheme
 /// (vs the flat-accent scheme). croft's first-party Black/Dark-Blue ship as two
 /// of these; a third party adds a theme by dropping a manifest with another.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ThemeDecl {
     /// Stable id persisted in prefs (e.g. `"black"`).
     pub id: String,
@@ -385,7 +385,7 @@ pub struct ThemeDecl {
 /// Carries the data the closed `Language` enum used to hardcode — its LSP
 /// `languageId`, the file extensions that map to it, the project-root markers,
 /// and the server "family" it shares a managed server with.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct LanguageDecl {
     /// LSP `languageId` (e.g. `"python"`, `"typescriptreact"`). The language's
     /// stable identity.
@@ -411,7 +411,7 @@ pub struct LanguageDecl {
 }
 
 /// One `[[language_servers]]` entry: a server and the language id(s) it serves.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct LanguageServerDecl {
     pub name: String,
     pub command: String,
@@ -440,7 +440,7 @@ pub struct LanguageServerDecl {
 /// How croft provisions the server when it isn't on PATH (maps to [`Provision`]).
 /// `npm`/`uv`/`go` use `package`; `binary` uses `url` + `archive` + the OS/arch token
 /// maps. Unused fields for a given kind are simply absent.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ProvisionDecl {
     pub kind: ProvisionKind,
     /// npm/uv package name, or the Go module path (unused by `binary`).
@@ -477,7 +477,7 @@ pub struct ProvisionDecl {
     pub sha256: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProvisionKind {
     Npm,
@@ -487,7 +487,7 @@ pub enum ProvisionKind {
     Go,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArchiveKindDecl {
     Gz,
@@ -502,7 +502,7 @@ pub enum ArchiveKindDecl {
 
 /// A manifest's `termux_pkg`: a Termux package name, or `false` for a tool
 /// Termux does not package (`true` means the default for the provision kind).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum TermuxPkgDecl {
     Name(String),
@@ -518,17 +518,21 @@ pub struct ServerEntry {
     pub config: ServerConfig,
 }
 
+mod bundled_codegen {
+    use super::*;
+    include!(concat!(env!("OUT_DIR"), "/bundled_manifests.rs"));
+}
+
+const _: () = assert!(BUNDLED_MANIFESTS.len() == bundled_codegen::BUNDLED_CODEGEN_COUNT);
+
 /// Parse an `extension.toml` source, once per process per source text.
 ///
 /// The language table, the server, debugger and test-runner registries, the
 /// theme list and the Extensions panel each read every manifest, and a
-/// launch reached five of them before its first frame: five TOML parses of
-/// the same bundled files, a quarter of startup's work. Each text is parsed
-/// once now and handed out as a copy; a bundled one in its own slot, which
-/// [`prewarm_bundled`] fills at launch. A caller that finds a slot still
-/// empty parses the text itself rather than waiting on that thread, so the
-/// editor never waits for another thread to be scheduled. Parsing is pure,
-/// so every parse of a text gives the same answer.
+/// launch reaches five of them before its first frame. Bundled manifests are
+/// pre-compiled into Rust struct literals at build time (zero runtime TOML
+/// parsing) and cached in per-slot `OnceLock`s; third-party manifests are
+/// parsed once and cached by source text.
 pub fn parse(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
     parse_shared(src).map(|m| (*m).clone())
 }
@@ -537,8 +541,8 @@ pub fn parse(src: &str) -> Result<ExtensionManifest, toml::de::Error> {
 /// inspect bundled manifests do not deep-clone every parsed manifest.
 pub fn parse_shared(src: &str) -> Result<std::sync::Arc<ExtensionManifest>, toml::de::Error> {
     type Parsed = Result<std::sync::Arc<ExtensionManifest>, toml::de::Error>;
-    static BUNDLED: [std::sync::OnceLock<Parsed>; BUNDLED_MANIFESTS.len()] =
-        [const { std::sync::OnceLock::new() }; BUNDLED_MANIFESTS.len()];
+    static BUNDLED: [std::sync::OnceLock<std::sync::Arc<ExtensionManifest>>;
+        BUNDLED_MANIFESTS.len()] = [const { std::sync::OnceLock::new() }; BUNDLED_MANIFESTS.len()];
     static OTHERS: std::sync::Mutex<BTreeMap<String, Parsed>> =
         std::sync::Mutex::new(BTreeMap::new());
     let bundled_idx = BUNDLED_MANIFESTS
@@ -546,12 +550,9 @@ pub fn parse_shared(src: &str) -> Result<std::sync::Arc<ExtensionManifest>, toml
         .position(|b| std::ptr::eq(*b, src))
         .or_else(|| BUNDLED_MANIFESTS.iter().position(|b| *b == src));
     if let Some(i) = bundled_idx {
-        if let Some(parsed) = BUNDLED[i].get() {
-            return parsed.clone();
-        }
-        let parsed = parse_uncached(src).map(std::sync::Arc::new);
-        let _ = BUNDLED[i].set(parsed.clone());
-        return parsed;
+        let arc = BUNDLED[i]
+            .get_or_init(|| std::sync::Arc::new(bundled_codegen::build_bundled_manifest(i)));
+        return Ok(std::sync::Arc::clone(arc));
     }
     if let Some(hit) = OTHERS.lock().ok().and_then(|m| m.get(src).cloned()) {
         return hit;
@@ -561,15 +562,6 @@ pub fn parse_shared(src: &str) -> Result<std::sync::Arc<ExtensionManifest>, toml
         m.insert(src.to_string(), parsed.clone());
     }
     parsed
-}
-
-/// Parse the bundled manifests into [`parse`]'s slots. Startup runs this on
-/// a thread of its own the moment the editor launches, so the registries
-/// built before the first frame find them parsed.
-pub fn prewarm_bundled() {
-    for src in BUNDLED_MANIFESTS {
-        let _ = parse_shared(src);
-    }
 }
 
 /// [`parse`] without the per-process memory. Ids are checked here because
@@ -869,7 +861,12 @@ mod tests {
             let fresh = parse_uncached(src).expect("bundled manifest parses");
             let owned = src.to_string();
             for remembered in [parse(src), parse(src), parse(&owned)] {
-                assert_eq!(remembered.expect("parses").id, fresh.id);
+                assert_eq!(
+                    remembered.expect("parses"),
+                    fresh,
+                    "pre-compiled manifest must match runtime TOML parse for {}",
+                    fresh.id
+                );
             }
         }
         let bad = "id = 'a/b'\nname = \"x\"\napi_version = 1\n";

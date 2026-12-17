@@ -118,6 +118,19 @@ impl<W: Write> CroftAnsiBackend<W> {
         self.buf.extend_from_slice(BEGIN_SYNC_UPDATE);
     }
 
+    /// Inline graphics may hide or move the hardware cursor. Replay the
+    /// frame's tracking cursor last, inside the same synchronized update.
+    pub fn write_overlays(&mut self, bytes: &[u8], cursor: Option<Position>) -> io::Result<()> {
+        if !bytes.is_empty() {
+            self.write_all(bytes)?;
+            if let Some(pos) = cursor {
+                self.set_cursor_position(pos)?;
+                self.show_cursor()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Close the synchronized frame with `\x1b[?2026l`, emit the entire
     /// buffered frame in one `write_all` call, and flush the underlying sink.
     pub fn end_frame_and_flush(&mut self) -> io::Result<()> {
@@ -585,9 +598,523 @@ impl<W: Write> Backend for CroftAnsiBackend<W> {
     }
 }
 
+/// Hint that a rectangular pane scrolled vertically by `delta` rows (`delta > 0`
+/// means content shifted up / user scrolled down; `delta < 0` means content
+/// shifted down / user scrolled up).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollHint {
+    pub rect: ratatui::layout::Rect,
+    pub delta: i32,
+}
+
+impl<W: Write> CroftAnsiBackend<W> {
+    /// Emit a hardware scroll command over `rect` (`DECSTBM` for full-width
+    /// regions, or `DECLRMM` mode 69 + `DECSLRM` + `DECSTBM` for sub-rect
+    /// panes), immediately restoring full-screen margins afterward so any
+    /// subsequent cursor moves and diff cells operate in standard coordinates.
+    pub fn emit_scroll_region(
+        &mut self,
+        rect: ratatui::layout::Rect,
+        full_width: bool,
+        delta: i32,
+    ) {
+        let lines = delta.unsigned_abs() as u16;
+        if lines == 0 || rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let top = rect.y + 1;
+        let bottom = rect.y + rect.height;
+        let left = rect.x + 1;
+        let right = rect.x + rect.width;
+
+        // Reset SGR before scrolling so revealed rows do not inherit stale
+        // attributes (revealed rows are also invalidated in `prev` below).
+        self.buf.extend_from_slice(b"\x1b[0m");
+        if !full_width {
+            // Enable DECLRMM (mode 69) and set DECSLRM left;right margins.
+            self.buf.extend_from_slice(b"\x1b[?69h\x1b[");
+            push_u16(&mut self.buf, left);
+            self.buf.push(b';');
+            push_u16(&mut self.buf, right);
+            self.buf.push(b's');
+        }
+        // Set DECSTBM top;bottom margins.
+        self.buf.extend_from_slice(b"\x1b[");
+        push_u16(&mut self.buf, top);
+        self.buf.push(b';');
+        push_u16(&mut self.buf, bottom);
+        self.buf.push(b'r');
+        // Move cursor inside the scroll region before issuing SU/SD.
+        self.buf.extend_from_slice(b"\x1b[");
+        push_u16(&mut self.buf, top);
+        self.buf.push(b';');
+        push_u16(&mut self.buf, left);
+        self.buf.push(b'H');
+        // Emit SU (scroll up, content moves up) or SD (scroll down).
+        self.buf.extend_from_slice(b"\x1b[");
+        if lines > 1 {
+            push_u16(&mut self.buf, lines);
+        }
+        self.buf.push(if delta > 0 { b'S' } else { b'T' });
+        // Immediately restore full-screen margins so the following diff runs
+        // with unconstrained coordinates.
+        self.buf.extend_from_slice(b"\x1b[r");
+        if !full_width {
+            self.buf.extend_from_slice(b"\x1b[s\x1b[?69l");
+        }
+    }
+
+    /// Stream changed cells from `prev -> curr` directly into `self.buf` with
+    /// zero intermediate `Vec` allocation, preserving `ratatui::Buffer::diff`'s
+    /// exact wide-character and VS16 trailing-cell invalidation semantics.
+    pub fn draw_diff(
+        &mut self,
+        prev: &ratatui::buffer::Buffer,
+        curr: &ratatui::buffer::Buffer,
+    ) -> io::Result<()> {
+        use unicode_width::UnicodeWidthStr;
+
+        let previous_buffer = &prev.content;
+        let next_buffer = &curr.content;
+        let area = curr.area;
+        let width = area.width as usize;
+        if width == 0 || previous_buffer.len() != next_buffer.len() {
+            return Ok(());
+        }
+
+        let mut fg = Color::Reset;
+        let mut bg = Color::Reset;
+        let mut modifier = Modifier::empty();
+        let mut cursor_pos: Option<(u16, u16)> = None;
+        let mut pending_run: Option<(u8, u16, u16, u16)> = None;
+        let mut invalidated: usize = 0;
+        let mut to_skip: usize = 0;
+
+        let emit_cell = |buf: &mut Vec<u8>,
+                         x: u16,
+                         y: u16,
+                         cell: &Cell,
+                         fg: &mut Color,
+                         bg: &mut Color,
+                         modifier: &mut Modifier,
+                         cursor_pos: &mut Option<(u16, u16)>,
+                         pending_run: &mut Option<(u8, u16, u16, u16)>,
+                         rep_enabled: bool| {
+            let sym = cell.symbol();
+            let ascii = single_printable_ascii(sym);
+            if let Some((run_ch, next_x, run_y, run_count)) = *pending_run {
+                if y == run_y
+                    && x == next_x
+                    && ascii == Some(run_ch)
+                    && cell.fg == *fg
+                    && cell.bg == *bg
+                    && cell.modifier == *modifier
+                {
+                    *pending_run = Some((run_ch, next_x.saturating_add(1), run_y, run_count + 1));
+                    *cursor_pos = Some((next_x.saturating_add(1), run_y));
+                    return;
+                }
+                flush_ascii_run(buf, run_ch, run_count, rep_enabled);
+                *pending_run = None;
+            }
+            emit_move_to(buf, *cursor_pos, x, y);
+            emit_style_diff(buf, fg, bg, modifier, cell.fg, cell.bg, cell.modifier);
+            if let Some(ch) = ascii {
+                *pending_run = Some((ch, x.saturating_add(1), y, 1));
+                *cursor_pos = Some((x.saturating_add(1), y));
+            } else {
+                buf.extend_from_slice(sym.as_bytes());
+                *cursor_pos = if is_single_cell_box_drawing(sym) {
+                    Some((x.saturating_add(1), y))
+                } else {
+                    None
+                };
+            }
+        };
+
+        let rep_enabled = self.rep_enabled;
+        for (i, (current, previous)) in next_buffer.iter().zip(previous_buffer.iter()).enumerate() {
+            let cur_sym = current.symbol();
+            let cur_width = if cur_sym.len() == 1
+                && cur_sym.as_bytes()[0] >= 0x20
+                && cur_sym.as_bytes()[0] < 0x7f
+            {
+                1usize
+            } else {
+                cur_sym.width()
+            };
+            if !current.skip && (current != previous || invalidated > 0) && to_skip == 0 {
+                let x = area.x + (i % width) as u16;
+                let y = area.y + (i / width) as u16;
+                emit_cell(
+                    &mut self.buf,
+                    x,
+                    y,
+                    current,
+                    &mut fg,
+                    &mut bg,
+                    &mut modifier,
+                    &mut cursor_pos,
+                    &mut pending_run,
+                    rep_enabled,
+                );
+                if cur_width > 1 && cur_sym.contains('\u{FE0F}') {
+                    for k in 1..cur_width {
+                        let j = i + k;
+                        if j >= next_buffer.len() {
+                            break;
+                        }
+                        let prev_trailing = &previous_buffer[j];
+                        let next_trailing = &next_buffer[j];
+                        if !next_trailing.skip && prev_trailing != next_trailing {
+                            let tx = area.x + (j % width) as u16;
+                            let ty = area.y + (j / width) as u16;
+                            emit_cell(
+                                &mut self.buf,
+                                tx,
+                                ty,
+                                next_trailing,
+                                &mut fg,
+                                &mut bg,
+                                &mut modifier,
+                                &mut cursor_pos,
+                                &mut pending_run,
+                                rep_enabled,
+                            );
+                        }
+                    }
+                }
+            }
+            to_skip = cur_width.saturating_sub(1);
+            let prev_sym = previous.symbol();
+            let prev_width = if prev_sym.len() == 1
+                && prev_sym.as_bytes()[0] >= 0x20
+                && prev_sym.as_bytes()[0] < 0x7f
+            {
+                1usize
+            } else {
+                prev_sym.width()
+            };
+            let affected_width = cur_width.max(prev_width);
+            invalidated = affected_width.max(invalidated).saturating_sub(1);
+        }
+
+        if let Some((run_ch, _, _, run_count)) = pending_run {
+            flush_ascii_run(&mut self.buf, run_ch, run_count, self.rep_enabled);
+        }
+        if fg != Color::Reset || bg != Color::Reset || !modifier.is_empty() {
+            self.buf.extend_from_slice(b"\x1b[0m");
+        }
+        Ok(())
+    }
+}
+
+/// Sentinel cell stamped into newly revealed rows of `prev` after a hardware
+/// scroll (`SU`/`SD`) so every revealed cell is explicitly repainted regardless
+/// of terminal BCE (Background Color Erase) behavior.
+fn scroll_reveal_sentinel() -> Cell {
+    let mut c = Cell::default();
+    c.set_symbol(" ");
+    c.set_fg(Color::Indexed(255));
+    c.set_bg(Color::Indexed(0));
+    c.modifier = Modifier::HIDDEN | Modifier::CROSSED_OUT;
+    c.skip = false;
+    c
+}
+
+/// Dual-buffer `ratatui::Terminal` wrapper that adds self-verifying hardware
+/// scroll-region (`DECSTBM` + `DECLRMM` mode 69) shifting and zero-allocation
+/// direct diff streaming on top of [`CroftAnsiBackend`].
+pub struct CroftScreen<W: Write> {
+    inner: ratatui::Terminal<CroftAnsiBackend<W>>,
+    prev: ratatui::buffer::Buffer,
+    prev_valid: bool,
+    declrmm: bool,
+    hidden_cursor: bool,
+}
+
+impl<W: Write> CroftScreen<W> {
+    pub fn new(backend: CroftAnsiBackend<W>) -> io::Result<Self> {
+        let inner = ratatui::Terminal::new(backend)?;
+        Ok(Self {
+            inner,
+            prev: ratatui::buffer::Buffer::default(),
+            prev_valid: false,
+            declrmm: false,
+            hidden_cursor: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_options(
+        backend: CroftAnsiBackend<W>,
+        options: ratatui::TerminalOptions,
+    ) -> io::Result<Self> {
+        let inner = ratatui::Terminal::with_options(backend, options)?;
+        Ok(Self {
+            inner,
+            prev: ratatui::buffer::Buffer::default(),
+            prev_valid: false,
+            declrmm: false,
+            hidden_cursor: false,
+        })
+    }
+
+    /// Enable or disable `DECLRMM` (DEC mode 69) left/right margin scrolling
+    /// for sub-rect panes once the host terminal has positively answered
+    /// `DECRQM ?69$p`.
+    pub fn set_declrmm(&mut self, enabled: bool) {
+        self.declrmm = enabled;
+    }
+
+    pub fn backend_mut(&mut self) -> &mut CroftAnsiBackend<W> {
+        self.inner.backend_mut()
+    }
+
+    #[cfg(test)]
+    pub fn backend(&self) -> &CroftAnsiBackend<W> {
+        self.inner.backend()
+    }
+
+    pub fn clear(&mut self) -> io::Result<()> {
+        self.inner.clear()?;
+        self.prev.reset();
+        self.prev_valid = false;
+        Ok(())
+    }
+
+    pub fn show_cursor(&mut self) -> io::Result<()> {
+        self.inner.show_cursor()?;
+        self.hidden_cursor = false;
+        Ok(())
+    }
+
+    /// Render a frame with no scroll hints.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn draw<F>(&mut self, render_callback: F) -> io::Result<&ratatui::buffer::Buffer>
+    where
+        F: FnOnce(&mut ratatui::Frame),
+    {
+        self.draw_with_scroll(|f| {
+            render_callback(f);
+            (std::iter::empty::<ScrollHint>(), None)
+        })
+    }
+
+    /// Render a frame with `render_callback` (which returns any post-layout
+    /// [`ScrollHint`]s and optional hardware cursor position computed during
+    /// rendering), emit self-verified hardware scroll regions into the backend,
+    /// stream the minimal cell diff, update the cursor, and return the
+    /// completed frame buffer in place.
+    pub fn draw_with_scroll<F, I>(
+        &mut self,
+        render_callback: F,
+    ) -> io::Result<&ratatui::buffer::Buffer>
+    where
+        F: FnOnce(&mut ratatui::Frame) -> (I, Option<Position>),
+        I: IntoIterator<Item = ScrollHint>,
+    {
+        self.inner.autoresize()?;
+        let (area, (hints, cursor_position)) = {
+            let mut frame = self.inner.get_frame();
+            let result = render_callback(&mut frame);
+            (frame.area(), result)
+        };
+
+        if !self.prev_valid || self.prev.area != area {
+            self.prev = ratatui::buffer::Buffer::empty(area);
+            self.prev_valid = false;
+        }
+
+        if self.prev_valid {
+            for hint in hints {
+                self.try_apply_scroll_hint(hint);
+            }
+        }
+
+        // Borrow `self.prev` immutably while `self.inner` borrows `curr` and
+        // `backend` — split struct fields are disjoint!
+        {
+            let curr_buf = std::mem::take(self.inner.current_buffer_mut());
+            let draw_res = self.inner.backend_mut().draw_diff(&self.prev, &curr_buf);
+            *self.inner.current_buffer_mut() = curr_buf;
+            draw_res?;
+        }
+
+        match cursor_position {
+            None => {
+                if !self.hidden_cursor {
+                    self.inner.backend_mut().hide_cursor()?;
+                    self.hidden_cursor = true;
+                }
+            }
+            Some(pos) => {
+                if self.hidden_cursor {
+                    self.inner.backend_mut().show_cursor()?;
+                    self.hidden_cursor = false;
+                }
+                self.inner.backend_mut().set_cursor_position(pos)?;
+            }
+        }
+
+        let curr = self.inner.current_buffer_mut();
+        std::mem::swap(&mut self.prev, curr);
+        curr.reset();
+        self.prev_valid = true;
+
+        Backend::flush(self.inner.backend_mut())?;
+        Ok(&self.prev)
+    }
+
+    /// Validate a candidate scroll hint against `self.prev` and `curr`, and if
+    /// it saves >= 60% of interior cells without bisecting wide characters, emit
+    /// the hardware scroll region and shift `self.prev` in lockstep.
+    fn try_apply_scroll_hint(&mut self, hint: ScrollHint) -> bool {
+        if hint.delta == 0 {
+            return false;
+        }
+        let area = self.prev.area;
+        let rect = hint.rect;
+        if rect.width < 8
+            || rect.height < 4
+            || rect.x < area.x
+            || rect.y < area.y
+            || rect.right() > area.right()
+            || rect.bottom() > area.bottom()
+        {
+            return false;
+        }
+        let k = hint.delta.unsigned_abs();
+        if k == 0 || k >= (rect.height as u32) / 2 {
+            return false;
+        }
+        let k = k as u16;
+        let full_width = rect.x == area.x && rect.width == area.width;
+        if !full_width && !self.declrmm {
+            return false;
+        }
+
+        let curr = self.inner.current_buffer_mut();
+        if curr.area != area {
+            return false;
+        }
+        let stride = area.width as usize;
+        let left_col = (rect.x - area.x) as usize;
+        let right_col = (rect.right() - area.x) as usize;
+        let top_row = (rect.y - area.y) as usize;
+        let bot_row = (rect.bottom() - area.y) as usize;
+        let ku = k as usize;
+
+        // Guard against bisecting a wide character at the left/right margin of
+        // a sub-rect scroll region.
+        if !full_width {
+            for row in top_row..bot_row {
+                let row_off = row * stride;
+                if left_col > 0 && self.prev.content[row_off + left_col].skip {
+                    return false;
+                }
+                if right_col < stride && self.prev.content[row_off + right_col].skip {
+                    return false;
+                }
+            }
+        }
+
+        // Self-verify shifted cell match ratio before emitting a single byte.
+        let mut matched = 0usize;
+        let mut total = 0usize;
+        let mut unchanged_without_scroll = 0usize;
+        for row in top_row..(bot_row - ku) {
+            let (src_row, dst_row) = if hint.delta > 0 {
+                (row + ku, row)
+            } else {
+                (row, row + ku)
+            };
+            let src_slice =
+                &self.prev.content[src_row * stride + left_col..src_row * stride + right_col];
+            let dst_slice =
+                &curr.content[dst_row * stride + left_col..dst_row * stride + right_col];
+            let cur_prev_slice =
+                &self.prev.content[dst_row * stride + left_col..dst_row * stride + right_col];
+            for ((s, d), p) in src_slice
+                .iter()
+                .zip(dst_slice.iter())
+                .zip(cur_prev_slice.iter())
+            {
+                total += 1;
+                if s == d {
+                    matched += 1;
+                }
+                if p == d {
+                    unchanged_without_scroll += 1;
+                }
+            }
+        }
+        // Only emit hardware scroll when shifted rows match at least 60% of
+        // cells AND strictly beat leaving the buffer unshifted (e.g. avoids
+        // shifting a blank pane or a pane covered by a modal overlay).
+        if total == 0 || matched * 10 < total * 6 || matched <= unchanged_without_scroll {
+            return false;
+        }
+
+        // Emit hardware scroll sequence into the active frame buffer.
+        self.inner
+            .backend_mut()
+            .emit_scroll_region(rect, full_width, hint.delta);
+
+        // Shift `self.prev` inside `rect` in lockstep, stamping revealed rows
+        // with `scroll_reveal_sentinel()` so the diff repaints every revealed cell.
+        let sentinel = scroll_reveal_sentinel();
+        if hint.delta > 0 {
+            for row in top_row..(bot_row - ku) {
+                let src_start = (row + ku) * stride + left_col;
+                let dst_start = row * stride + left_col;
+                for col in 0..(right_col - left_col) {
+                    self.prev.content[dst_start + col] = self.prev.content[src_start + col].clone();
+                }
+            }
+            for row in (bot_row - ku)..bot_row {
+                let dst_start = row * stride + left_col;
+                for cell in &mut self.prev.content[dst_start..dst_start + (right_col - left_col)] {
+                    *cell = sentinel.clone();
+                }
+            }
+        } else {
+            for row in (top_row + ku..bot_row).rev() {
+                let src_start = (row - ku) * stride + left_col;
+                let dst_start = row * stride + left_col;
+                for col in 0..(right_col - left_col) {
+                    self.prev.content[dst_start + col] = self.prev.content[src_start + col].clone();
+                }
+            }
+            for row in top_row..(top_row + ku) {
+                let dst_start = row * stride + left_col;
+                for cell in &mut self.prev.content[dst_start..dst_start + (right_col - left_col)] {
+                    *cell = sentinel.clone();
+                }
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_graphics_restore_the_tracking_cursor_before_flush() {
+        let mut backend = CroftAnsiBackend::with_rep(Vec::new(), true);
+        backend.begin_frame();
+        backend
+            .write_overlays(b"\x1b[?25l", Some(Position { x: 3, y: 5 }))
+            .unwrap();
+        backend.end_frame_and_flush().unwrap();
+        assert!(
+            backend
+                .writer
+                .ends_with(b"\x1b[?25l\x1b[6;4H\x1b[?25h\x1b[?2026l")
+        );
+    }
 
     fn cell(sym: &str, fg: Color, bg: Color, modifier: Modifier) -> Cell {
         let mut c = Cell::default();
@@ -718,5 +1245,158 @@ mod tests {
         backend.write_all(END_SYNC_UPDATE).unwrap();
         std::io::Write::flush(&mut backend).unwrap();
         assert_eq!(backend.writer, END_SYNC_UPDATE);
+    }
+
+    fn make_screen(width: u16, height: u16, declrmm: bool) -> CroftScreen<Vec<u8>> {
+        let backend = CroftAnsiBackend::with_rep(Vec::new(), true);
+        let mut screen = CroftScreen::with_options(
+            backend,
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, width, height)),
+            },
+        )
+        .unwrap();
+        screen.set_declrmm(declrmm);
+        screen
+    }
+
+    fn paint_numbered_lines(
+        buf: &mut ratatui::buffer::Buffer,
+        rect: ratatui::layout::Rect,
+        first_line: usize,
+    ) {
+        let fg = Color::Rgb(0xd4, 0xd4, 0xd4);
+        let bg = Color::Rgb(0x1e, 0x1e, 0x1e);
+        let style = ratatui::style::Style::default().fg(fg).bg(bg);
+        for row in 0..rect.height {
+            let n = first_line + row as usize;
+            let indent = "  ".repeat(n % 4);
+            let text = format!(
+                "{n:>4} {indent}fn compute_item_{n:04}(val_{n}: usize) -> usize {{ val_{n} * {} + {n} }}",
+                (n % 7) + 1
+            );
+            for col in 0..rect.width {
+                let c = &mut buf[(rect.x + col, rect.y + row)];
+                c.set_symbol(" ");
+                c.set_style(style);
+            }
+            buf.set_stringn(rect.x, rect.y + row, &text, rect.width as usize, style);
+        }
+    }
+
+    /// Full-width DECSTBM vertical scroll emits `\x1b[t;br` + `\x1b[S` + `\x1b[r`
+    /// and shrinks a 120x40 1-line scroll frame below 350 bytes on the wire.
+    #[test]
+    fn full_width_scroll_uses_decstbm_and_stays_under_wire_budget() {
+        let mut screen = make_screen(120, 40, false);
+        let rect = ratatui::layout::Rect::new(0, 2, 120, 36);
+        screen
+            .draw(|f| paint_numbered_lines(f.buffer_mut(), rect, 1))
+            .unwrap();
+        screen.backend_mut().writer.clear();
+
+        screen.backend_mut().begin_frame();
+        screen
+            .draw_with_scroll(|f| {
+                paint_numbered_lines(f.buffer_mut(), rect, 2);
+                ([ScrollHint { rect, delta: 1 }], None)
+            })
+            .unwrap();
+        screen.backend_mut().end_frame_and_flush().unwrap();
+
+        let bytes = &screen.backend().writer;
+        let out = String::from_utf8_lossy(bytes);
+        assert!(out.contains("\x1b[3;38r"), "missing DECSTBM: {out:?}");
+        assert!(out.contains("\x1b[S"), "missing SU: {out:?}");
+        assert!(out.contains("\x1b[r"), "missing DECSTBM reset: {out:?}");
+        assert!(
+            !out.contains("\x1b[?69h"),
+            "full-width scroll must not emit DECLRMM: {out:?}"
+        );
+        assert!(
+            bytes.len() < 350,
+            "1-line 120x40 scroll wire frame was {} bytes (budget < 350)",
+            bytes.len()
+        );
+    }
+
+    /// Sub-rect split-pane scroll uses DECLRMM mode 69 when enabled and falls
+    /// back cleanly to normal cell diff when DECLRMM is unsupported.
+    #[test]
+    fn split_pane_scroll_respects_declrmm_capability_and_resets_margins() {
+        let rect = ratatui::layout::Rect::new(24, 2, 96, 36);
+
+        let mut with_declrmm = make_screen(120, 40, true);
+        with_declrmm
+            .draw(|f| paint_numbered_lines(f.buffer_mut(), rect, 10))
+            .unwrap();
+        with_declrmm.backend_mut().writer.clear();
+        with_declrmm.backend_mut().begin_frame();
+        with_declrmm
+            .draw_with_scroll(|f| {
+                paint_numbered_lines(f.buffer_mut(), rect, 9);
+                ([ScrollHint { rect, delta: -1 }], None)
+            })
+            .unwrap();
+        with_declrmm.backend_mut().end_frame_and_flush().unwrap();
+        let bytes_on = with_declrmm.backend().writer.clone();
+        let out_on = String::from_utf8_lossy(&bytes_on);
+        assert!(out_on.contains("\x1b[?69h"), "expected DECLRMM enable");
+        assert!(out_on.contains("\x1b[25;120s"), "expected DECSLRM margins");
+        assert!(out_on.contains("\x1b[T"), "expected SD for scroll-down");
+        assert!(out_on.contains("\x1b[s\x1b[?69l"), "expected DECLRMM reset");
+
+        let mut without_declrmm = make_screen(120, 40, false);
+        without_declrmm
+            .draw(|f| paint_numbered_lines(f.buffer_mut(), rect, 10))
+            .unwrap();
+        without_declrmm.backend_mut().writer.clear();
+        without_declrmm.backend_mut().begin_frame();
+        without_declrmm
+            .draw_with_scroll(|f| {
+                paint_numbered_lines(f.buffer_mut(), rect, 9);
+                ([ScrollHint { rect, delta: -1 }], None)
+            })
+            .unwrap();
+        without_declrmm.backend_mut().end_frame_and_flush().unwrap();
+        let bytes_off = without_declrmm.backend().writer.clone();
+        let out_off = String::from_utf8_lossy(&bytes_off);
+        assert!(!out_off.contains("\x1b[?69h"));
+        assert!(
+            bytes_on.len() * 5 < bytes_off.len(),
+            "DECLRMM ({} B) should be >5x smaller than full repaint ({} B)",
+            bytes_on.len(),
+            bytes_off.len()
+        );
+    }
+
+    /// A modal covering most of a scrolled pane fails the self-verification
+    /// threshold and emits no scroll sequence, avoiding visual corruption.
+    #[test]
+    fn modal_overlay_disables_hardware_scroll_automatically() {
+        let rect = ratatui::layout::Rect::new(0, 2, 80, 24);
+        let mut screen = make_screen(80, 30, true);
+        screen
+            .draw(|f| paint_numbered_lines(f.buffer_mut(), rect, 1))
+            .unwrap();
+        screen.backend_mut().writer.clear();
+        screen.backend_mut().begin_frame();
+        screen
+            .draw_with_scroll(|f| {
+                let buf = f.buffer_mut();
+                paint_numbered_lines(buf, rect, 2);
+                // Paint an opaque modal box covering >60% of the pane.
+                for y in 4..24 {
+                    for x in 4..76 {
+                        buf[(x, y)].set_symbol("#");
+                        buf[(x, y)].set_bg(Color::Rgb(0x30, 0x30, 0x40));
+                    }
+                }
+                ([ScrollHint { rect, delta: 1 }], None)
+            })
+            .unwrap();
+        screen.backend_mut().end_frame_and_flush().unwrap();
+        let out = String::from_utf8_lossy(&screen.backend().writer);
+        assert!(!out.contains("\x1b[3;26r"), "modal overlap must bail out");
     }
 }

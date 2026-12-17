@@ -577,6 +577,25 @@ fn index_patch(rel: &str, old: &FileLines, mut edits: Vec<Edit>) -> String {
 /// the index's text for the path, plan the edit and apply it. `Ok` tells
 /// whether the index changed.
 pub fn apply_hunk_to_index(root: &Path, req: &HunkRequest) -> Result<IndexEdit, String> {
+    apply_hunk_at_snapshot(root, req, None)
+}
+
+/// The exact bytes behind an index-relative gutter, including line endings.
+pub fn index_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+pub const REFUSE_INDEX: &str =
+    "The index changed since the gutter was drawn. Review the updated changes and try again.";
+
+/// A deletion picked from the gutter must still refer to the same index
+/// contents, even if a different deletion now occupies the same row.
+pub fn apply_hunk_at_snapshot(
+    root: &Path,
+    req: &HunkRequest,
+    expected: Option<[u8; 32]>,
+) -> Result<IndexEdit, String> {
     // A filtered file (Git LFS) keeps a pointer in the index, not the text
     // the diff shows, so only the whole file can be staged (#1238).
     if let Some(filter) = path_filter(root, req.rel) {
@@ -596,6 +615,9 @@ pub fn apply_hunk_to_index(root: &Path, req: &HunkRequest) -> Result<IndexEdit, 
             error_line(&err)
         )
     })?;
+    if expected.is_some_and(|id| index_fingerprint(index.as_bytes()) != id) {
+        return Err(REFUSE_INDEX.into());
+    }
     let index = FileLines::parse(&index);
     // Only a staged working-tree line can carry a `\r` git would clean.
     let clean_cr = req.action == HunkAction::Stage
@@ -603,6 +625,14 @@ pub fn apply_hunk_to_index(root: &Path, req: &HunkRequest) -> Result<IndexEdit, 
         && super::patches::strips_cr_on_add(root, req.rel);
     let edit = plan_index_edit(req, &index, clean_cr)?;
     if let IndexEdit::Patch(patch) = &edit {
+        // Planning can be expensive. Check again before giving the exact
+        // patch to Git, which checks its context under the index lock.
+        if let Some(id) = expected
+            && !read_file_at_stage(root, req.rel, 0)
+                .is_ok_and(|text| index_fingerprint(text.as_bytes()) == id)
+        {
+            return Err(REFUSE_INDEX.into());
+        }
         super::patches::apply_patch_to_index(root, patch)?;
     }
     Ok(edit)

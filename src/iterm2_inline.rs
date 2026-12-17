@@ -536,6 +536,9 @@ pub struct HostProbe {
     /// protocol pushed it reports Ctrl+/ and Ctrl+7 apart; without it both
     /// are the byte 0x1F (#1007).
     pub kitty_keyboard: bool,
+    /// It answered DECRQM for DEC mode 69 (`\x1b[?69;1$y` or `\x1b[?69;2$y`),
+    /// proving support for `DECLRMM` left/right scroll margins on split panes.
+    pub declrmm: bool,
 }
 
 impl HostProbe {
@@ -549,11 +552,14 @@ impl HostProbe {
                 .find(|c: char| !c.is_ascii_digit() && c != ';')
                 .unwrap_or(tail.len());
             let params_text = &tail[..params];
-            match tail[params..].chars().next() {
-                Some('u') if !params_text.contains(';') => probe.kitty_keyboard = true,
-                Some('c') => {
+            match &tail.as_bytes()[params..] {
+                [b'u', ..] if !params_text.contains(';') => probe.kitty_keyboard = true,
+                [b'$', b'y', ..] if matches!(params_text, "69;1" | "69;2") => {
+                    probe.declrmm = true;
+                }
+                [b'c', ..] => {
                     probe.answered = true;
-                    probe.sixel = da1_advertises_sixel(text[at..].as_bytes());
+                    probe.sixel = da1_advertises_sixel(&text.as_bytes()[at..]);
                 }
                 _ => {}
             }
@@ -585,8 +591,8 @@ pub fn da1_advertises_sixel(reply: &[u8]) -> bool {
 /// Kitty; `GHOSTTY_RESOURCES_DIR` / `TERM_PROGRAM=ghostty` for Ghostty),
 /// outside terminal multiplexers (`tmux`/`screen`). Terminals whose Kitty
 /// keyboard support is user-configurable or version-dependent (such as WezTerm
-/// and iTerm2) still run the live `\x1b[?u\x1b[c` probe so `legacy_ctrl_punct`
-/// stays accurate when Kitty keyboard enhancement is disabled.
+/// and iTerm2) still run the live `\x1b[?u\x1b[?69$p\x1b[c` probe so
+/// `legacy_ctrl_punct` and `declrmm` stay accurate.
 #[cfg(unix)]
 fn known_host_probe_from_env() -> Option<HostProbe> {
     if detect_tmux()
@@ -596,21 +602,24 @@ fn known_host_probe_from_env() -> Option<HostProbe> {
         return None;
     }
     let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
-    let known = std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
-        || term_program == "ghostty";
-    known.then_some(HostProbe {
+    let is_ghostty =
+        std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some() || term_program == "ghostty";
+    let is_kitty = std::env::var_os("KITTY_WINDOW_ID").is_some();
+    (is_ghostty || is_kitty).then_some(HostProbe {
         sixel: false,
         kitty_keyboard: true,
         answered: true,
+        // Ghostty implements DEC mode 69 (DECLRMM); Kitty keeps full-width
+        // DECSTBM only so split panes never emit unsupported DECSLRM.
+        declrmm: is_ghostty,
     })
 }
 
-/// Probe the host terminal: the kitty keyboard query (`\x1b[?u`), then
-/// Primary Device Attributes (`\x1b[c`), which every terminal answers, so
-/// its reply ends the read. A terminal that stays silent, or answers
-/// without sixel like Apple Terminal, falls back cleanly to the text
-/// glyphs.
+/// Probe the host terminal: the kitty keyboard query (`\x1b[?u`), DEC mode 69
+/// left/right scroll-margin status (`\x1b[?69$p`), then Primary Device
+/// Attributes (`\x1b[c`), which every terminal answers, so its reply ends the
+/// read. A terminal that stays silent, or answers without sixel like Apple
+/// Terminal, falls back cleanly to the text glyphs.
 ///
 /// MUST be called after raw mode is enabled and BEFORE the main loop starts
 /// reading stdin (crossterm's event source initialises lazily on first poll, so
@@ -619,22 +628,26 @@ fn known_host_probe_from_env() -> Option<HostProbe> {
 /// non-responding host and does not slow normal startup.
 ///
 /// Asked and answered in two steps: [`ask_host`] sends the queries and
-/// [`PendingHostProbe::answer`] reads the replies, so startup does its own
-/// work while they travel instead of waiting out the round trip, which over
-/// SSH is the network's.
+/// [`PendingHostProbe::try_answer_nonblocking`] / [`PendingHostProbe::answer`]
+/// read the replies. Startup overlaps the round trip, and only the unspent
+/// part of the budget can delay the first frame.
 #[cfg(unix)]
 pub fn ask_host() -> PendingHostProbe {
     if let Some(known) = known_host_probe_from_env() {
         return PendingHostProbe {
             sent: false,
             known: Some(known),
+            partial: Vec::new(),
+            started: std::time::Instant::now(),
         };
     }
     use std::io::Write;
     let mut out = std::io::stdout();
     PendingHostProbe {
-        sent: out.write_all(b"\x1b[?u\x1b[c").is_ok() && out.flush().is_ok(),
+        sent: out.write_all(b"\x1b[?u\x1b[?69$p\x1b[c").is_ok() && out.flush().is_ok(),
         known: None,
+        partial: Vec::with_capacity(48),
+        started: std::time::Instant::now(),
     }
 }
 
@@ -643,13 +656,34 @@ pub fn ask_host() -> PendingHostProbe {
 pub struct PendingHostProbe {
     sent: bool,
     known: Option<HostProbe>,
+    partial: Vec<u8>,
+    started: std::time::Instant,
 }
 
 #[cfg(unix)]
 impl PendingHostProbe {
+    /// Drain any already-buffered probe reply bytes from stdin with a 0 ms
+    /// timeout. Returns `Some(probe)` if the full reply (through DA1's `c`
+    /// terminator) is already ready or known from the environment, otherwise
+    /// `None` when the caller still needs to finish reading the reply.
+    pub fn try_answer_nonblocking(&mut self) -> Option<HostProbe> {
+        if let Some(known) = self.known.take() {
+            return Some(known);
+        }
+        if !self.sent {
+            return Some(HostProbe::default());
+        }
+        use std::os::fd::AsRawFd;
+        if read_da1_reply_nonblocking(std::io::stdin().as_raw_fd(), &mut self.partial) {
+            self.sent = false;
+            return Some(HostProbe::parse(&self.partial));
+        }
+        None
+    }
+
     /// Read the replies, waiting at most the probe's budget for them.
-    pub fn answer(self) -> HostProbe {
-        if let Some(known) = self.known {
+    pub fn answer(mut self) -> HostProbe {
+        if let Some(known) = self.known.take() {
             return known;
         }
         use std::os::fd::AsRawFd;
@@ -658,25 +692,53 @@ impl PendingHostProbe {
         }
         // ~250ms total budget: comfortably covers an SSH round-trip while staying
         // imperceptible. DA1 normally returns in a few ms regardless.
-        let reply = read_da1_reply(
+        read_da1_reply_into(
             std::io::stdin().as_raw_fd(),
-            std::time::Duration::from_millis(250),
+            &mut self.partial,
+            std::time::Duration::from_millis(250).saturating_sub(self.started.elapsed()),
         );
-        HostProbe::parse(&reply)
+        HostProbe::parse(&self.partial)
     }
 }
 
-/// The replies waiting on `fd`, read straight from the descriptor a byte at a
-/// time up to DA1's `c` terminator, giving up after `timeout`. Unbuffered on
-/// purpose (#1007, #1973): read through `std::io::Stdin`, the first byte
-/// pulled the whole reply into Stdin's own buffer, the next `poll` on the
-/// descriptor found nothing left to read, and every launch on a terminal
-/// without inline images waited out the full timeout, then parsed only the
-/// reply's ESC. Stopping at the terminator also leaves a key typed right
-/// after the reply for the event reader.
+/// Max bytes read while waiting for DA1's `c` terminator (runaway guard).
 #[cfg(unix)]
-fn read_da1_reply(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(32);
+const DA1_MAX_REPLY_BYTES: usize = 128;
+
+/// Non-blocking 0 ms drain of `fd` into `buf`. Returns `true` once DA1's `c`
+/// terminator (or the runaway byte cap) has been reached.
+#[cfg(unix)]
+fn read_da1_reply_nonblocking(fd: std::os::fd::RawFd, buf: &mut Vec<u8>) -> bool {
+    if buf.last() == Some(&b'c') || buf.len() >= DA1_MAX_REPLY_BYTES {
+        return true;
+    }
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return false;
+        }
+        let mut byte = 0u8;
+        if unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } != 1 {
+            return false;
+        }
+        buf.push(byte);
+        if byte == b'c' || buf.len() >= DA1_MAX_REPLY_BYTES {
+            return true;
+        }
+    }
+}
+
+/// Append replies waiting on `fd` into `buf` up to DA1's `c` terminator,
+/// giving up after `timeout`.
+#[cfg(unix)]
+fn read_da1_reply_into(fd: std::os::fd::RawFd, buf: &mut Vec<u8>, timeout: std::time::Duration) {
+    if buf.last() == Some(&b'c') || buf.len() >= DA1_MAX_REPLY_BYTES {
+        return;
+    }
     let deadline = std::time::Instant::now() + timeout;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -697,10 +759,25 @@ fn read_da1_reply(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> Vec<u
             break;
         }
         buf.push(byte);
-        if byte == b'c' || buf.len() >= 64 {
+        if byte == b'c' || buf.len() >= DA1_MAX_REPLY_BYTES {
             break; // DA1 terminator (or runaway guard)
         }
     }
+}
+
+/// The replies waiting on `fd`, read straight from the descriptor a byte at a
+/// time up to DA1's `c` terminator, giving up after `timeout`. Unbuffered on
+/// purpose (#1007, #1973): read through `std::io::Stdin`, the first byte
+/// pulled the whole reply into Stdin's own buffer, the next `poll` on the
+/// descriptor found nothing left to read, and every launch on a terminal
+/// without inline images waited out the full timeout, then parsed only the
+/// reply's ESC. Stopping at the terminator also leaves a key typed right
+/// after the reply for the event reader.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn read_da1_reply(fd: std::os::fd::RawFd, timeout: std::time::Duration) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(48);
+    read_da1_reply_into(fd, &mut buf, timeout);
     buf
 }
 
@@ -2220,6 +2297,7 @@ mod tests {
                 answered: true,
                 sixel: false,
                 kitty_keyboard: true,
+                declrmm: false,
             }
         );
         assert_eq!(
@@ -2228,18 +2306,59 @@ mod tests {
                 answered: true,
                 sixel: true,
                 kitty_keyboard: false,
+                declrmm: false,
             }
         );
         assert_eq!(
-            HostProbe::parse(b"x\x1b[?15u\x1b[?4;6c"),
+            HostProbe::parse(b"x\x1b[?15u\x1b[?69;2$y\x1b[?4;6c"),
             HostProbe {
                 answered: true,
                 sixel: true,
                 kitty_keyboard: true,
+                declrmm: true,
             }
         );
+        assert!(HostProbe::parse(b"\x1b[?69;1$y\x1b[?62c").declrmm);
+        assert!(!HostProbe::parse(b"\x1b[?69;0$y\x1b[?62c").declrmm);
+        assert!(!HostProbe::parse(b"\x1b[?69;4$y\x1b[?62c").declrmm);
         assert_eq!(HostProbe::parse(b""), HostProbe::default());
         assert!(!HostProbe::parse(b"\x1b[?1u").answered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_da1_read_drains_without_stalling_and_resumes_cleanly() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut partial = Vec::new();
+        // Empty pipe returns immediately with false (0 ms stall).
+        let t0 = std::time::Instant::now();
+        assert!(!read_da1_reply_nonblocking(fds[0], &mut partial));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        // Partial arrival (DECRPM without DA1 yet) buffers bytes without blocking.
+        let part1 = b"\x1b[?0u\x1b[?69;2$y";
+        assert_eq!(
+            unsafe { libc::write(fds[1], part1.as_ptr().cast(), part1.len()) },
+            part1.len() as isize
+        );
+        assert!(!read_da1_reply_nonblocking(fds[0], &mut partial));
+        assert_eq!(partial, part1);
+        // Completing DA1 finishes immediately and preserves trailing keystroke.
+        let part2 = b"\x1b[?62;4cZ";
+        assert_eq!(
+            unsafe { libc::write(fds[1], part2.as_ptr().cast(), part2.len()) },
+            part2.len() as isize
+        );
+        assert!(read_da1_reply_nonblocking(fds[0], &mut partial));
+        let probe = HostProbe::parse(&partial);
+        assert!(probe.answered && probe.sixel && probe.kitty_keyboard && probe.declrmm);
+        let mut next = 0u8;
+        assert_eq!(unsafe { libc::read(fds[0], (&raw mut next).cast(), 1) }, 1);
+        assert_eq!(next, b'Z');
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 
     /// #1973: a terminal writes its whole DA1 reply at once. The probe must

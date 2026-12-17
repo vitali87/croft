@@ -1893,6 +1893,10 @@ impl App {
             return;
         }
         let row = self.editor.cursor_row;
+        if let Err(why) = self.editor.prepare_git_change() {
+            self.status = why.into();
+            return;
+        }
         match self.editor.git_change_from(row, forward) {
             Some(line) => {
                 self.editor.clear_selection();

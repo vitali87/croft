@@ -38,8 +38,29 @@ impl Editor {
         path: PathBuf,
         hints: Vec<crate::lsp::manager::InlayHintItem>,
     ) {
-        self.inlay_path = Some(path);
-        self.inlay_hints = hints;
+        self.apply_inlay_hints_range(path, None, hints);
+    }
+
+    /// Like [`Self::apply_inlay_hints`], replacing only hints within the
+    /// inclusive line window `Some((start_line, end_line))` when merging a
+    /// viewport-ranged query for the same file, or replacing the entire set
+    /// when `range` is `None` or the path changed.
+    pub fn apply_inlay_hints_range(
+        &mut self,
+        path: PathBuf,
+        range: Option<(u32, u32)>,
+        hints: Vec<crate::lsp::manager::InlayHintItem>,
+    ) {
+        let same_file = self.inlay_path.as_deref() == Some(path.as_path());
+        if let Some((lo, hi)) = range
+            && same_file
+        {
+            self.inlay_hints.retain(|h| h.line < lo || h.line > hi);
+            self.inlay_hints.extend(hints);
+        } else {
+            self.inlay_path = Some(path);
+            self.inlay_hints = hints;
+        }
         self.recompute_inlay_spans();
     }
 
