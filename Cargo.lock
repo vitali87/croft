@@ -718,6 +718,7 @@ dependencies = [
  "tree-sitter-yaml",
  "tui-input",
  "umya-spreadsheet",
+ "unicode-ident",
  "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
