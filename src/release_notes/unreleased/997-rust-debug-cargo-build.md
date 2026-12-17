@@ -1,0 +1,1 @@
+fix: Build Rust files inside Cargo crates using `cargo build` (selecting the matching binary/example target, honoring crate edition and dependencies, and running in the package directory) instead of bare `rustc`, and compile standalone `.rs` files with `--edition 2021` into the debug-builds cache directory so no `*.dbg` artifacts are left in the source tree (#997).
