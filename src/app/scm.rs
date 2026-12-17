@@ -3783,8 +3783,6 @@ impl App {
                 "No change against HEAD at the cursor: that bar marks a staged change or a neighbouring hunk",
             );
         }
-        let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        let patch = data.hunk_patch(&rel, range);
         if matches!(
             mark,
             crate::widgets::editor::GitMark::Deleted { staged: false }
@@ -3799,6 +3797,7 @@ impl App {
                 .and_then(|b| String::from_utf8(b).ok())
                 .ok_or(refusal)?;
             if index != head {
+                let expected = data.hunk_range_at(at).ok_or(refusal)?;
                 let shown = crate::widgets::diff::DiffData::build_with_byte_check(
                     PathBuf::from(&rel),
                     PathBuf::from(&rel),
@@ -3808,15 +3807,16 @@ impl App {
                     Some(&disk),
                 );
                 if !matches!(shown.rows.get(at), Some(DiffRow::Removed { .. }))
-                    || shown
-                        .hunk_range_at(at)
-                        .is_none_or(|r| shown.hunk_patch(&rel, r) != patch)
+                    || shown.hunk_range_at(at).is_none_or(|r| {
+                        shown.hunk_patch(&rel, r) != data.hunk_patch(&rel, expected)
+                    })
                 {
                     return Err(refusal);
                 }
             }
         }
-        Ok((rel, patch))
+        let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
+        Ok((rel.clone(), data.hunk_patch(&rel, range)))
     }
 
     /// The workspace-relative path + patch for the SELECTED lines of the
