@@ -58,6 +58,24 @@ impl App {
         self.search_result_hint_at(col, row)
             .map(Into::into)
             .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
+            .or_else(|| {
+                if !self.show_tree
+                    || self.sidebar_view != SidebarView::Testing
+                    || !rect_contains(self.testing.last_area, col, row)
+                {
+                    return None;
+                }
+                let crate::widgets::testing::RowHit::ShowCase(name) =
+                    self.testing.hit_at(col, row)?
+                else {
+                    return None;
+                };
+                let detail = self.testing.failure(&name)?;
+                let location = detail.site.as_ref().map_or(name, |(path, line)| {
+                    format!("{}:{line}", self.status_path(path))
+                });
+                Some(format!("{}\n{location}", detail.reason).into())
+            })
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
     }
 

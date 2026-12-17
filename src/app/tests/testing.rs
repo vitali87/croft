@@ -1718,3 +1718,115 @@ fn watch_mode_newly_red_names_watched_failure_over_stale_tree_failure() {
         "Go to First Failure must not open an unrelated stale failure when the watched run failed without case results"
     );
 }
+
+/// #982: failing test reasons from the test worker are surfaced as
+/// diagnostics in PROBLEMS/editor at the failure line, shown in Testing: Go to
+/// First Failure's status line, and cleared once the test passes.
+#[test]
+fn failed_test_reason_surfaces_in_problems_editor_and_go_to_first_failure() {
+    use crate::testing::model::{TestCase, TestStatus};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let lib = tmp.path().join("src/lib.rs");
+    std::fs::write(
+        &lib,
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn adds_wrong() {\n\
+                 assert_eq!(super::add(2, 2), 5, \"math is broken\");\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    assert!(app.open_file_at_launch(&lib));
+
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Failed,
+    });
+    let block = [
+        "---- tests::adds_wrong stdout ----",
+        "thread 'tests::adds_wrong' panicked at src/lib.rs:6:9:",
+        "assertion `left == right` failed: math is broken",
+        "  left: 4",
+        " right: 5",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "",
+        "failures:",
+        "    tests::adds_wrong",
+    ]
+    .join("\n");
+    let failure = crate::testing::failure_site::Failure::read(tmp.path(), &block).unwrap();
+    app.testing.set_failure("tests::adds_wrong".into(), failure);
+    app.testing.on_finished(Some(false));
+    app.tick_test_watch();
+
+    // 1. TestingPanel caches the concise failure reason.
+    assert!(
+        app.testing
+            .failure_reason("tests::adds_wrong")
+            .is_some_and(|r| r.contains("math is broken") && r.contains("left: 4")),
+        "panel reason: {:?}",
+        app.testing.failure_reason("tests::adds_wrong")
+    );
+
+    // 2. PROBLEMS & editor diagnostics hold an Error diagnostic on line 6 (0-based 5).
+    let diags = app
+        .lsp
+        .diagnostics
+        .get(&lib)
+        .and_then(|m| m.get("Test Runner"))
+        .expect("Test Runner diagnostic published for failed test");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].start_line, 5);
+    assert!(
+        diags[0].message.contains("adds_wrong") && diags[0].message.contains("math is broken"),
+        "{}",
+        diags[0].message
+    );
+
+    app.show_tree = true;
+    app.sidebar_view = SidebarView::Testing;
+    let area = ratatui::layout::Rect::new(0, 0, 36, 14);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.testing
+        .draw(&crate::widgets::view_cx::ViewCx::default(), area, &mut buf);
+    let hint = (0..area.height)
+        .find_map(|row| app.ui_tooltip_text_at(8, row))
+        .unwrap();
+    assert!(
+        hint.contains("math is broken") && hint.contains("lib.rs:6"),
+        "{hint}"
+    );
+
+    // 3. Testing: Go to First Failure jumps straight to the panic line and
+    //    names the reason in the status bar.
+    app.go_to_first_failed_test();
+    assert_eq!(app.editor.path.as_deref(), Some(lib.as_path()));
+    assert_eq!(app.editor.cursor_row, 5);
+    assert!(
+        app.status.contains("adds_wrong") && app.status.contains("math is broken"),
+        "status should explain failure: {}",
+        app.status
+    );
+
+    // 4. Once the test passes on rerun, the Test Runner diagnostic clears.
+    app.testing.apply_case(TestCase {
+        name: String::from("tests::adds_wrong"),
+        status: TestStatus::Passed,
+    });
+    app.testing.on_finished(Some(true));
+    app.tick_test_watch();
+    assert!(
+        app.lsp
+            .diagnostics
+            .get(&lib)
+            .and_then(|m| m.get("Test Runner"))
+            .is_none(),
+        "passing test must clear stale Test Runner diagnostic"
+    );
+    assert_eq!(app.testing.failure_reason("tests::adds_wrong"), None);
+}
