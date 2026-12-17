@@ -369,47 +369,20 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
 mod tests {
     use super::*;
 
+    /// #147, #148: multi-root indexing omits prefixes for a single root,
+    /// prefixes distinct roots while shifting `filename_start`, and
+    /// disambiguates same-named roots with their parent directory.
     #[test]
-    fn multi_root_index_disambiguates_same_named_roots() {
+    fn multi_root_index_prefixes_disambiguates_and_keeps_filename_offsets() {
         let outer = tempfile::tempdir().unwrap();
-        let work = outer.path().join("work").join("api");
-        let archive = outer.path().join("archive").join("api");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::write(
-            work.join("main.rs"),
-            "a
-",
-        )
-        .unwrap();
-        std::fs::write(
-            archive.join("main.rs"),
-            "b
-",
-        )
-        .unwrap();
-        let idx = build_multi_file_index(&[work, archive]);
-        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
-        assert!(
-            rels.contains(&"api (work)/main.rs") && rels.contains(&"api (archive)/main.rs"),
-            "same-named roots label with their parents: {rels:?}"
-        );
-    }
-
-    #[test]
-    fn multi_root_index_prefixes_rels_with_the_root_name_and_keeps_filename_scoring() {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let a_root = a.path().join("alpha");
-        let b_root = b.path().join("beta");
+        let a_root = outer.path().join("alpha");
+        let b_root = outer.path().join("beta");
         std::fs::create_dir(&a_root).unwrap();
         std::fs::create_dir(&b_root).unwrap();
-        // The SAME relative path in both roots: the multi-root prefix is
-        // the only thing keeping the two rows distinguishable.
         std::fs::write(a_root.join("main.rs"), "a\n").unwrap();
         std::fs::write(b_root.join("main.rs"), "b\n").unwrap();
 
-        let idx = build_multi_file_index(&[a_root.clone(), b_root.clone()]);
+        let idx = build_multi_file_index(&[a_root.clone(), b_root]);
         let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
         assert!(rels.contains(&"alpha/main.rs"), "rels: {rels:?}");
         assert!(rels.contains(&"beta/main.rs"), "rels: {rels:?}");
@@ -426,63 +399,82 @@ mod tests {
         let single = build_multi_file_index(&[a_root]);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].rel, "main.rs");
+
+        // Same-named roots label with their parents.
+        let work = outer.path().join("work").join("api");
+        let archive = outer.path().join("archive").join("api");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::write(work.join("main.rs"), "a\n").unwrap();
+        std::fs::write(archive.join("main.rs"), "b\n").unwrap();
+        let disambig = build_multi_file_index(&[work, archive]);
+        let rels: Vec<&str> = disambig.iter().map(|e| e.rel.as_str()).collect();
+        assert!(
+            rels.contains(&"api (work)/main.rs") && rels.contains(&"api (archive)/main.rs"),
+            "same-named roots label with their parents: {rels:?}"
+        );
     }
 
+    /// `build_file_index` walks regular files and user-owned dot-directories
+    /// while honouring `.gitignore` and pruning vendored/generated noise dirs.
     #[test]
-    fn build_file_index_walks_workspace_and_honours_gitignore() {
+    fn build_file_index_walks_gitignore_dot_dirs_and_noise_dirs() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("alpha.rs"), "").unwrap();
         std::fs::create_dir(tmp.path().join("sub")).unwrap();
         std::fs::write(tmp.path().join("sub").join("beta.rs"), "").unwrap();
         std::fs::write(tmp.path().join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(tmp.path().join("ignored.txt"), "").unwrap();
+
+        // User-owned dot-dirs must be walked (.hidden(false)).
+        for (dir, file) in [(".croft", "lsp.log"), (".config", "init.toml")] {
+            std::fs::create_dir(tmp.path().join(dir)).unwrap();
+            std::fs::write(tmp.path().join(dir).join(file), b"").unwrap();
+        }
+
+        // Vendored/generated noise dirs must stay excluded.
+        let noise_dirs = [
+            ".git",
+            "node_modules",
+            "target",
+            "__pycache__",
+            ".venv",
+            ".tox",
+            ".mypy_cache",
+        ];
+        for noise in noise_dirs {
+            let dir = tmp.path().join(noise);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("blob"), b"").unwrap();
+        }
+
         let entries = build_file_index(tmp.path());
         let names: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
-        assert!(names.contains(&"alpha.rs"));
-        assert!(names.contains(&"sub/beta.rs"));
+        for expected in [
+            "alpha.rs",
+            "sub/beta.rs",
+            ".croft/lsp.log",
+            ".config/init.toml",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
         assert!(
             !names.contains(&"ignored.txt"),
             "gitignored files must be excluded from the Cmd+P index"
         );
+        for noise in noise_dirs {
+            let excluded = format!("{noise}/blob");
+            assert!(
+                !names.contains(&excluded.as_str()),
+                "{excluded} must be filtered out; got {names:?}"
+            );
+        }
     }
 
-    #[test]
-    fn build_file_index_includes_user_owned_dot_directories() {
-        // Regression for the user's "Cmd+P does not find ~/.croft/lsp.log
-        // even when I type lsp.log" report. The old build_file_index
-        // called .hidden(true) which silently excluded every dot-dir,
-        // including the user's own ~/.croft, ~/.cursor, ~/.continue,
-        // ~/.config, etc. - exactly the directories whose contents the
-        // Cmd+P finder is supposed to help locate.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir(tmp.path().join(".croft")).unwrap();
-        std::fs::write(tmp.path().join(".croft").join("lsp.log"), b"").unwrap();
-        std::fs::create_dir(tmp.path().join(".config")).unwrap();
-        std::fs::write(tmp.path().join(".config").join("init.toml"), b"").unwrap();
-        let entries = build_file_index(tmp.path());
-        let names: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
-        assert!(
-            names.contains(&".croft/lsp.log"),
-            "Cmd+P index must include files under user dot-dirs like .croft/; got {names:?}"
-        );
-        assert!(
-            names.contains(&".config/init.toml"),
-            "Cmd+P index must include files under .config/ and similar user dot-dirs; got {names:?}"
-        );
-    }
-
+    /// #37: macOS AppData TCC-protected Library containers are pruned without
+    /// mutating `$HOME`, while `Library/Logs` stays indexed.
     #[test]
     fn build_file_index_skips_macos_app_data_containers() {
-        // Regression for the user's "iTerm.app would like to access
-        // data from other apps" TCC prompt that fired repeatedly
-        // after the 0.1.148 background-index landed. macOS gates
-        // ~/Library/Containers/<bundle-id> and ~/Library/Group
-        // Containers/<group-id> behind kTCCServiceSystemPolicyAppData;
-        // any process that readdir's into those paths trips a
-        // consent prompt on the parent terminal app. None of those
-        // files are useful Cmd+P targets, so prune the two directory
-        // trees outright. Test simulates a workspace rooted at a fake
-        // $HOME so the path-shape match fires deterministically.
         let tmp = tempfile::tempdir().unwrap();
         let fake_home = tmp.path();
         let containers = fake_home
@@ -499,15 +491,10 @@ mod tests {
             .join("shared");
         std::fs::create_dir_all(&group).unwrap();
         std::fs::write(group.join("shared.db"), b"").unwrap();
-        // A normal Library subdir the user DOES want indexed - Logs
-        // is the canonical lsp.log location regression target.
         let logs = fake_home.join("Library").join("Logs");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(logs.join("app.log"), b"").unwrap();
-        // The blocked set is injected instead of repointing `$HOME` (#37):
-        // concurrent tests resolve the env var at call time, and a
-        // substituted value made unrelated readers (the PDF rasteriser's
-        // cache dir) fail on paths inside the fake home.
+
         let entries = build_file_index_with_blocked(fake_home, macos_blocked_paths_for(fake_home));
         let names: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
         assert!(
@@ -516,101 +503,96 @@ mod tests {
         );
         assert!(
             !names.iter().any(|n| n.starts_with("Library/Containers/")),
-            "Library/Containers/** must be excluded to avoid macOS AppData TCC prompts; got {names:?}"
+            "Library/Containers/** must be excluded; got {names:?}"
         );
         assert!(
             !names
                 .iter()
                 .any(|n| n.starts_with("Library/Group Containers/")),
-            "Library/Group Containers/** must be excluded for the same TCC reason; got {names:?}"
+            "Library/Group Containers/** must be excluded; got {names:?}"
         );
     }
 
+    /// `build_file_index` prunes `go/pkg/mod` both below a normal root and
+    /// when straddling a GOPATH root, yet still indexes workspaces opened
+    /// inside the module cache or under a noise-named ancestor like `build/`.
     #[test]
-    fn build_file_index_skips_vendored_noise_directories() {
-        // Including hidden dirs would otherwise drown the index in
-        // .git/objects/* and node_modules/* — paths the user never
-        // wants to open via Cmd+P. Make sure the noise-dir filter
-        // keeps those out even though .hidden(false) is now in
-        // effect.
+    fn build_file_index_handles_noise_ancestors_and_go_module_caches() {
         let tmp = tempfile::tempdir().unwrap();
-        for noise in [
-            ".git",
-            "node_modules",
-            "target",
-            "__pycache__",
-            ".venv",
-            ".tox",
-            ".mypy_cache",
-        ] {
-            let dir = tmp.path().join(noise);
-            std::fs::create_dir(&dir).unwrap();
-            std::fs::write(dir.join("blob"), b"").unwrap();
-        }
-        std::fs::write(tmp.path().join("real.txt"), b"").unwrap();
-        let entries = build_file_index(tmp.path());
-        let names: Vec<&str> = entries.iter().map(|e| e.rel.as_str()).collect();
+        let gopath = tmp.path().join("go");
+        std::fs::create_dir_all(gopath.join("pkg/mod/golang.org/x")).unwrap();
+        std::fs::write(gopath.join("pkg/mod/golang.org/x/cached.go"), "x").unwrap();
+        std::fs::create_dir_all(gopath.join("cmd")).unwrap();
+        std::fs::write(gopath.join("cmd/main.go"), "x").unwrap();
+
+        // Root above `go/pkg/mod`: keeps `go/cmd/main.go`, prunes `pkg/mod`.
+        let from_home = build_file_index(tmp.path());
+        let rels: Vec<&str> = from_home.iter().map(|e| e.rel.as_str()).collect();
+        assert!(rels.contains(&"go/cmd/main.go"), "{rels:?}");
         assert!(
-            names.contains(&"real.txt"),
-            "the regular workspace file must still be indexed; got {names:?}"
+            !rels.iter().any(|r| r.contains("pkg/mod")),
+            "module cache leaked into the index: {rels:?}"
         );
+
+        // Root AT the GOPATH (`tmp/go`): cache run straddles the root.
+        let from_gopath = build_file_index(&gopath);
+        let rels: Vec<&str> = from_gopath.iter().map(|e| e.rel.as_str()).collect();
+        assert!(rels.contains(&"cmd/main.go"), "{rels:?}");
+        assert!(
+            !rels.iter().any(|r| r.contains("pkg/mod")),
+            "a GOPATH root's own module cache leaked into the index: {rels:?}"
+        );
+
+        // Workspace opened INSIDE the module cache still indexes its files.
+        let dep = gopath.join("pkg/mod/github.com/x/y@v1.0.0");
+        std::fs::create_dir_all(dep.join("internal")).unwrap();
+        std::fs::write(dep.join("main.go"), "x").unwrap();
+        std::fs::write(dep.join("internal/a.go"), "x").unwrap();
+        let dep_idx = build_file_index(&dep);
+        let rels: Vec<&str> = dep_idx.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, ["internal/a.go", "main.go"]);
+
+        // Workspace under a noise-named ancestor (`build/myapp`) still indexes.
+        let under_build = tmp.path().join("build/myapp");
+        std::fs::create_dir_all(under_build.join("src")).unwrap();
+        std::fs::write(under_build.join("src/main.rs"), "x").unwrap();
+        let build_idx = build_file_index(&under_build);
+        let rels: Vec<&str> = build_idx.iter().map(|e| e.rel.as_str()).collect();
+        assert_eq!(rels, ["src/main.rs"]);
+    }
+
+    /// `is_path_under_noise_dir` flags build/VCS outputs and `$HOME` tool
+    /// caches without false positives on source files, while
+    /// `is_noise_path_under_root` measures noise relative to the workspace root
+    /// so ancestors like `build/` do not poison workspace events.
+    #[test]
+    fn noise_is_measured_from_the_workspace_root_not_the_filesystem_root() {
         for noise in [
-            ".git/blob",
-            "node_modules/blob",
-            "target/blob",
-            "__pycache__/blob",
-            ".venv/blob",
-            ".tox/blob",
-            ".mypy_cache/blob",
-        ] {
-            assert!(
-                !names.contains(&noise),
-                "{noise} must be filtered out so vendored / generated dirs do not drown the Cmd+P index; got {names:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn is_path_under_noise_dir_flags_cargo_and_npm_output_paths() {
-        // Root-cause guard: a sample run on a live croft pegged ~150%
-        // CPU showed 50+ workers in `ignore::WalkBuilder::build_parallel`
-        // because every cargo write into `target/` triggered a Cmd+P
-        // index rebuild — even though the rebuild itself skips target/.
-        // The gate lives in this helper; if it ever stops recognising
-        // cargo/npm/git output paths, the storm comes back.
-        assert!(is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/target/debug/build/croft-abcd"
-        )));
-        assert!(is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/node_modules/foo/bar.js"
-        )));
-        assert!(is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/.git/objects/ff/abcd"
-        )));
-    }
-
-    #[test]
-    fn is_path_under_noise_dir_flags_home_tool_caches() {
-        // Root-cause guard: a Linux remote opened at /root pegged ~200% CPU
-        // because .cargo/.npm/.nvm/.bun/.claude under $HOME were watched and
-        // re-walked on every cache write. If these stop being recognised,
-        // the home-dir FS-event storm comes back.
-        for p in [
+            "/Users/v/proj/target/debug/build/croft-abcd",
+            "/Users/v/proj/node_modules/foo/bar.js",
+            "/Users/v/proj/.git/objects/ff/abcd",
             "/root/.cargo/registry/src/index/foo-1.0/src/lib.rs",
             "/root/.claude/projects/x/session.jsonl",
             "/root/.npm/_cacache/index-v5/aa/bb",
             "/root/.nvm/versions/node/v20/lib/x.js",
             "/root/.bun/install/cache/pkg/index.js",
             "/root/.local/share/pipx/venvs/tool/bin/x",
+            "/root/.nuget/packages/microsoft.codeanalysis.common/5.0.0/lib/x.dll",
+            "/root/.pub-cache/hosted/pub.dev/args-2.4.2/lib/args.dart",
+            "/root/.dart-tool/pub/bin/x",
+            "/root/.dotnet/sdk/8.0.100/x.dll",
+            "/root/.oh-my-zsh/plugins/git/git.plugin.zsh",
         ] {
-            assert!(is_path_under_noise_dir(Path::new(p)), "{p}");
+            assert!(is_path_under_noise_dir(Path::new(noise)), "{noise}");
         }
-    }
+        for source in [
+            "/Users/v/proj/src/app.rs",
+            "/Users/v/proj/README.md",
+            "/Users/v/proj/docs/target.md",
+        ] {
+            assert!(!is_path_under_noise_dir(Path::new(source)), "{source}");
+        }
 
-    /// The root-relative reading, which is the one every EVENT path wants:
-    /// the workspace root's own ancestors are not part of the workspace.
-    #[test]
-    fn noise_is_measured_from_the_workspace_root_not_the_filesystem_root() {
         let root = Path::new("/home/dev/build/myapp");
         assert!(
             !is_noise_path_under_root(&root.join("src/a.rs"), root),
@@ -620,226 +602,107 @@ mod tests {
             !is_noise_path_under_root(root, root),
             "nor is the root itself"
         );
-        // Noise at or below the root still counts, by name and by run.
         for rel in ["target/debug/x", "node_modules/p/i.js", "go/pkg/mod/x"] {
             assert!(
                 is_noise_path_under_root(&root.join(rel), root),
                 "{rel} is noise below the root"
             );
         }
-        // A path under NEITHER root is measured whole: there is no root for
-        // its components to be relative to.
         assert!(is_noise_path_under_root(
             Path::new("/elsewhere/target/x"),
             root
         ));
-        // The contrast that was the bug: read absolutely, the workspace's
-        // own source file is noise because an ANCESTOR is named `build`.
+        // Contrast: read absolutely, the workspace's own source file hits `build`.
         assert!(is_path_under_noise_dir(&root.join("src/a.rs")));
     }
 
+    /// `has_component_run` matches consecutive whole components past `min_end`,
+    /// and `has_noise_path_run` prunes Go module/sumdb caches (including when
+    /// straddling a GOPATH root) while preserving real `go/` trees and roots
+    /// opened inside the cache.
     #[test]
-    fn is_path_under_noise_dir_does_not_flag_workspace_source_paths() {
-        assert!(!is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/src/app.rs"
-        )));
-        assert!(!is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/README.md"
-        )));
-        // A file literally named "target.md" must NOT be classified as
-        // noise — the gate matches whole path components, not substrings.
-        assert!(!is_path_under_noise_dir(Path::new(
-            "/Users/v/proj/docs/target.md"
-        )));
-    }
-
-    #[test]
-    fn noise_rules_flag_dotnet_dart_and_go_module_caches() {
-        // Root-cause guard for the second home-dir readlink storm: these
-        // trees were absent from the ignore set, so opening /root walked
-        // and watched all of them. Measured there: .nuget 1127 dirs,
-        // .pub-cache 1271, go/pkg/mod 1357.
-        // Name-matched, from a $HOME workspace root.
-        for p in [
-            "/root/.nuget/packages/microsoft.codeanalysis.common/5.0.0/lib/x.dll",
-            "/root/.pub-cache/hosted/pub.dev/args-2.4.2/lib/args.dart",
-            "/root/.dart-tool/pub/bin/x",
-            "/root/.dotnet/sdk/8.0.100/x.dll",
-            "/root/.oh-my-zsh/plugins/git/git.plugin.zsh",
+    fn a_gopath_root_still_prunes_the_module_cache_below_it() {
+        for (label, path, min_end, expected) in [
+            ("consecutive", "/a/go/pkg/mod/b", 0, true),
+            ("non-consecutive", "/a/go/pkg/other/mod", 0, false),
+            ("substring", "/a/cargo/pkg/mod", 0, false),
+            ("ends at min_end", "/a/go/pkg/mod/b", 4, false),
+            ("reaches past min_end", "/a/go/pkg/mod/b", 3, true),
         ] {
-            assert!(is_path_under_noise_dir(Path::new(p)), "{p}");
+            assert_eq!(
+                has_component_run(Path::new(path), &["go", "pkg", "mod"], min_end),
+                expected,
+                "{label}"
+            );
         }
-        // Run-matched, measured relative to the workspace root.
-        for p in [
-            "/root/go/pkg/mod/golang.org/x/tools@v0.28.0/go/analysis/x.go",
-            "/root/go/pkg/sumdb/sum.golang.org/lookup/x",
+
+        for (label, path, root, expected) in [
+            (
+                "go mod cache under home",
+                "/root/go/pkg/mod/golang.org/x/tools@v0.28.0/go/analysis/x.go",
+                "/root",
+                true,
+            ),
+            (
+                "go sumdb under home",
+                "/root/go/pkg/sumdb/sum.golang.org/lookup/x",
+                "/root",
+                true,
+            ),
+            (
+                "straddling gopath mod",
+                "/home/u/go/pkg/mod/x@v1/a.go",
+                "/home/u/go",
+                true,
+            ),
+            (
+                "straddling gopath sumdb",
+                "/home/u/go/pkg/sumdb/lookup/y",
+                "/home/u/go",
+                true,
+            ),
+            (
+                "sibling source under gopath",
+                "/home/u/go/src/app/main.go",
+                "/home/u/go",
+                false,
+            ),
+            (
+                "dependency opened inside cache",
+                "/home/u/go/pkg/mod/x@v1/a.go",
+                "/home/u/go/pkg/mod/x@v1",
+                false,
+            ),
+            (
+                "boundary: cache itself is root (> vs >=)",
+                "/home/u/go/pkg/mod/x/a.go",
+                "/home/u/go/pkg/mod",
+                false,
+            ),
+            (
+                "boundary: one level shallower prunes again",
+                "/home/u/go/pkg/mod/x/a.go",
+                "/home/u/go/pkg",
+                true,
+            ),
         ] {
-            assert!(has_noise_path_run(Path::new(p), Path::new("/root")), "{p}");
+            assert_eq!(
+                has_noise_path_run(Path::new(path), Path::new(root)),
+                expected,
+                "{label}"
+            );
         }
-    }
 
-    #[test]
-    fn build_file_index_indexes_a_workspace_opened_inside_the_module_cache() {
-        // The root's own path is not part of the workspace: opening a
-        // checked-out dependency to read it must still index its files.
-        // Matching the absolute path pruned every entry at depth >= 1.
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("go/pkg/mod/github.com/x/y@v1.0.0");
-        std::fs::create_dir_all(root.join("internal")).unwrap();
-        std::fs::write(root.join("main.go"), "x").unwrap();
-        std::fs::write(root.join("internal/a.go"), "x").unwrap();
-        let idx = build_file_index(&root);
-        let mut rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
-        rels.sort_unstable();
-        assert_eq!(rels, vec!["internal/a.go", "main.go"]);
-    }
-
-    #[test]
-    fn build_file_index_indexes_a_workspace_under_a_noise_named_ancestor() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("build/myapp");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/main.rs"), "x").unwrap();
-        let idx = build_file_index(&root);
-        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
-        assert_eq!(rels, vec!["src/main.rs"]);
-    }
-
-    #[test]
-    fn noise_rules_keep_a_real_go_source_tree() {
-        // `go` alone is a legitimate source directory name, so only the
-        // GOPATH cache runs are pruned. A project's own go/ must survive,
-        // and so must a go/pkg that is not the module cache.
-        let root = Path::new("/Users/v/proj");
+        // Real Go source trees survive both path-run and noise-dir rules.
+        let proj = Path::new("/Users/v/proj");
         for p in [
             "/Users/v/proj/go/main.go",
             "/Users/v/proj/go/pkg/handler/handler.go",
             "/Users/v/proj/src/mod/thing.rs",
             "/Users/v/proj/pkg/mod/thing.go",
         ] {
-            assert!(!has_noise_path_run(Path::new(p), root), "{p}");
+            assert!(!has_noise_path_run(Path::new(p), proj), "{p}");
             assert!(!is_path_under_noise_dir(Path::new(p)), "{p}");
         }
-        // And the root's OWN path never makes its contents noise.
-        assert!(!has_noise_path_run(
-            Path::new("/home/u/go/pkg/mod/x@v1/main.go"),
-            Path::new("/home/u/go/pkg/mod/x@v1")
-        ));
-    }
-
-    /// A cache run can STRADDLE the root, and both halves of the rule have
-    /// to hold at once.
-    #[test]
-    fn a_gopath_root_still_prunes_the_module_cache_below_it() {
-        // A workspace opened at `~/go` - the ordinary GOPATH - keeps its
-        // cache at `pkg/mod`, a run whose first component IS the root's own
-        // last one. Stripping the root and matching only what was left
-        // missed it, re-admitting the tree this rule exists to prune.
-        let gopath = Path::new("/home/u/go");
-        for p in [
-            "/home/u/go/pkg/mod/x@v1/a.go",
-            "/home/u/go/pkg/sumdb/lookup/y",
-        ] {
-            assert!(has_noise_path_run(Path::new(p), gopath), "{p}");
-        }
-        // The sibling source tree under that same root is not noise.
-        assert!(!has_noise_path_run(
-            Path::new("/home/u/go/src/app/main.go"),
-            gopath
-        ));
-        // And the other half, unchanged: opening a dependency INSIDE the
-        // cache indexes it, because there the whole run is the root's own
-        // path rather than anything below it.
-        assert!(!has_noise_path_run(
-            Path::new("/home/u/go/pkg/mod/x@v1/a.go"),
-            Path::new("/home/u/go/pkg/mod/x@v1")
-        ));
-        // The boundary that decides `>` from `>=`: the run ends exactly at
-        // the root's last component, so the cache IS the root and its
-        // contents are what the user asked to open.
-        assert!(!has_noise_path_run(
-            Path::new("/home/u/go/pkg/mod/x/a.go"),
-            Path::new("/home/u/go/pkg/mod")
-        ));
-        // One component shallower, the run's tail lands below the root and
-        // the same path is noise again.
-        assert!(has_noise_path_run(
-            Path::new("/home/u/go/pkg/mod/x/a.go"),
-            Path::new("/home/u/go/pkg")
-        ));
-    }
-
-    #[test]
-    fn has_component_run_matches_only_consecutive_whole_components() {
-        assert!(has_component_run(
-            Path::new("/a/go/pkg/mod/b"),
-            &["go", "pkg", "mod"],
-            0
-        ));
-        // Non-consecutive: go/pkg/OTHER/mod must not match.
-        assert!(!has_component_run(
-            Path::new("/a/go/pkg/other/mod"),
-            &["go", "pkg", "mod"],
-            0
-        ));
-        // Substring of a component must not match.
-        assert!(!has_component_run(
-            Path::new("/a/cargo/pkg/mod"),
-            &["go", "pkg", "mod"],
-            0
-        ));
-        // The depth bound: the same run is ignored when it ends at or above
-        // `min_end`, which is how a run inside the ROOT'S own path is kept
-        // from making the workspace's contents noise.
-        assert!(!has_component_run(
-            Path::new("/a/go/pkg/mod/b"),
-            &["go", "pkg", "mod"],
-            4
-        ));
-        assert!(has_component_run(
-            Path::new("/a/go/pkg/mod/b"),
-            &["go", "pkg", "mod"],
-            3
-        ));
-    }
-
-    #[test]
-    fn build_file_index_skips_the_go_module_cache() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        std::fs::create_dir_all(root.join("go/pkg/mod/golang.org/x")).unwrap();
-        std::fs::write(root.join("go/pkg/mod/golang.org/x/cached.go"), "x").unwrap();
-        std::fs::create_dir_all(root.join("go/cmd")).unwrap();
-        std::fs::write(root.join("go/cmd/main.go"), "x").unwrap();
-        let idx = build_file_index(root);
-        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
-        assert!(rels.contains(&"go/cmd/main.go"), "{rels:?}");
-        assert!(
-            !rels.iter().any(|r| r.contains("pkg/mod")),
-            "module cache leaked into the index: {rels:?}"
-        );
-    }
-
-    /// The degenerate root: the walk STARTS at the GOPATH, so the cache run
-    /// straddles the root instead of lying below it.
-    ///
-    /// `build_file_index_skips_the_go_module_cache` cannot see this: it roots
-    /// at `tmp` with the cache at `tmp/go/pkg/mod`, where the whole run is
-    /// below the root, so it passed both before and after the straddle fix.
-    #[test]
-    fn build_file_index_skips_the_module_cache_of_a_gopath_root() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("go");
-        std::fs::create_dir_all(root.join("pkg/mod/golang.org/x")).unwrap();
-        std::fs::write(root.join("pkg/mod/golang.org/x/cached.go"), "x").unwrap();
-        std::fs::create_dir_all(root.join("cmd")).unwrap();
-        std::fs::write(root.join("cmd/main.go"), "x").unwrap();
-        let idx = build_file_index(&root);
-        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
-        assert!(rels.contains(&"cmd/main.go"), "{rels:?}");
-        assert!(
-            !rels.iter().any(|r| r.contains("pkg/mod")),
-            "a GOPATH root's own module cache leaked into the index: {rels:?}"
-        );
     }
 }

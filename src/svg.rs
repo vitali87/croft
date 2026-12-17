@@ -285,8 +285,10 @@ pub fn render(svg: &[u8]) -> Result<Raster, String> {
 mod tests {
     use super::*;
 
+    /// Shapes rasterise to a decodable PNG scaled to `RASTER_LONG_EDGE`, tiny
+    /// icons cap at 8x upscaling, and malformed input errors without panicking.
     #[test]
-    fn rasterizes_shapes_to_a_decodable_png_at_the_long_edge() {
+    fn rasterize_scales_renders_pixels_and_rejects_invalid_input() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
             <rect x="0" y="0" width="400" height="200" fill="#ff0000"/>
         </svg>"##;
@@ -296,62 +298,66 @@ mod tests {
         assert_eq!(img.dimensions(), (w, h));
         let px = img.get_pixel(w / 2, h / 2);
         assert_eq!((px[0], px[1], px[2], px[3]), (255, 0, 0, 255), "solid red");
-    }
 
-    /// #1008: the raster is scaled toward the long edge, so its size is not
-    /// the drawing's. A 200×100 SVG renders 1600×800 pixels and reports
-    /// 200×100 as its own size.
-    #[test]
-    fn the_natural_size_is_the_svgs_own_not_the_rasters() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
-            <rect width="200" height="100" fill="#0000ff"/>
-        </svg>"##;
-        let r = render(svg).unwrap();
-        assert_eq!(r.pixels, (1600, 800));
-        assert_eq!(r.natural, NaturalSize::Px(200.0, 100.0));
-        // No width or height: the viewBox gives the size.
-        let r =
-            render(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 25"/>"#).unwrap();
-        assert_eq!(r.natural, NaturalSize::Px(50.0, 25.0));
-        // Physical units are CSS pixels at 96 per inch: one inch is 96.
-        let r = render(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="0.5in"/>"#)
-            .unwrap();
-        assert_eq!(r.natural, NaturalSize::Px(96.0, 48.0));
-    }
-
-    /// #1008 review: relative sizes with no viewBox to be relative to leave
-    /// an SVG without a size of its own, so it is reported as written, not
-    /// as usvg's 100×100 fallback. With a viewBox, they resolve against it.
-    #[test]
-    fn a_relative_size_without_a_viewbox_is_reported_as_written() {
-        let natural = |svg: &str| render(svg.as_bytes()).unwrap().natural;
-        let relative = |w: &str, h: &str| NaturalSize::Relative(w.into(), h.into());
-        assert_eq!(
-            natural(r#"<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="50%"/>"#),
-            relative("50%", "50%")
-        );
-        assert_eq!(
-            natural(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#),
-            relative("100%", "100%"),
-            "no width or height is 100%"
-        );
-        assert_eq!(
-            natural(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200"/>"#),
-            relative("200", "100%")
-        );
-        assert_eq!(
-            natural(r#"<svg xmlns="http://www.w3.org/2000/svg" width="50%" viewBox="0 0 80 40"/>"#),
-            NaturalSize::Px(40.0, 40.0)
-        );
-    }
-
-    #[test]
-    fn tiny_svgs_are_not_upscaled_past_8x() {
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        let tiny = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
             <circle cx="8" cy="8" r="8" fill="#00ff00"/>
         </svg>"##;
-        let (_, w, h) = rasterize(svg).unwrap();
+        let (_, w, h) = rasterize(tiny).unwrap();
         assert_eq!((w, h), (128, 128), "16px icon caps at 8x, not 1600px");
+
+        let _ = rasterize(b"<svg"); // truncated: any Result, no panic
+        assert!(rasterize(b"not xml at all").is_err());
+        assert!(rasterize(b"").is_err());
+    }
+
+    /// `render` reports the SVG's own size (CSS pixels, viewBox, physical
+    /// units, or relative percentages without a viewBox) separately from the
+    /// scaled raster size (#1008).
+    #[test]
+    fn render_reports_natural_size_px_and_relative() {
+        let sized = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+            <rect width="200" height="100" fill="#0000ff"/>
+        </svg>"##;
+        let r = render(sized).unwrap();
+        assert_eq!(r.pixels, (1600, 800));
+        assert_eq!(r.natural, NaturalSize::Px(200.0, 100.0));
+
+        let relative = |w: &str, h: &str| NaturalSize::Relative(w.into(), h.into());
+        let cases = [
+            (
+                "viewBox only",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 25"/>"#,
+                NaturalSize::Px(50.0, 25.0),
+            ),
+            (
+                "physical units at 96px/in",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="1in" height="0.5in"/>"#,
+                NaturalSize::Px(96.0, 48.0),
+            ),
+            (
+                "percentage width and height without viewBox",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="50%"/>"#,
+                relative("50%", "50%"),
+            ),
+            (
+                "omitted width and height defaults to 100%",
+                r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#,
+                relative("100%", "100%"),
+            ),
+            (
+                "mixed explicit width and implicit 100% height",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="200"/>"#,
+                relative("200", "100%"),
+            ),
+            (
+                "percentage width resolves against viewBox",
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="50%" viewBox="0 0 80 40"/>"#,
+                NaturalSize::Px(40.0, 40.0),
+            ),
+        ];
+        for (label, svg, expected) in cases {
+            assert_eq!(render(svg.as_bytes()).unwrap().natural, expected, "{label}");
+        }
     }
 
     #[test]
@@ -383,113 +389,54 @@ mod tests {
         s.into_bytes()
     }
 
-    #[test]
-    fn a_deeply_nested_svg_is_refused_instead_of_overflowing_the_stack() {
-        // #1135: the XML parser recurses per level with no limit, and the
-        // overflow aborts the process (no panic hook, no hot exit).
-        let err = rasterize(&nested(50_000)).unwrap_err();
-        assert!(err.contains("nested too deeply"), "{err}");
-    }
-
-    #[test]
-    fn ordinary_nesting_still_renders() {
-        // Negative: real SVGs nest a few dozen levels at most.
-        let (png, _, _) = rasterize(&nested(100)).unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert!(
-            img.pixels().any(|p| p[2] == 255 && p[3] == 255),
-            "the rect draws"
-        );
-    }
-
-    #[test]
-    fn nesting_depth_skips_markup_that_opens_no_element() {
-        assert_eq!(
-            nesting_depth(b"<svg><g><g/></g><g></g></svg>", usize::MAX),
-            2
-        );
-        assert_eq!(
-            nesting_depth(
-                br#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "x>y">]><svg></svg>"#,
-                usize::MAX
-            ),
-            1
-        );
-        assert_eq!(
-            nesting_depth(
-                b"<svg><!-- <g><g><g> --><![CDATA[<g><g>]]></svg>",
-                usize::MAX
-            ),
-            1
-        );
-        assert_eq!(
-            nesting_depth(br#"<svg><g a="/>" b='>'><rect/></g></svg>"#, usize::MAX),
-            2
-        );
-        assert_eq!(
-            nesting_depth(b"<svg><g></svg>", usize::MAX),
-            2,
-            "unbalanced input still counts"
-        );
-    }
-
     fn wrapped(prolog: &str, levels: usize) -> Vec<u8> {
         let mut s = String::from(prolog);
         s.push_str(&String::from_utf8(nested(levels)).unwrap());
         s.into_bytes()
     }
 
+    /// `nesting_depth` skips non-element XML constructs, multiplies markup
+    /// inside entity values by `ENTITY_EXPANSION_DEPTH`, handles subset-less
+    /// DOCTYPEs, and stops once `limit` is passed.
     #[test]
-    fn a_bracket_quoted_in_the_doctype_does_not_hide_the_nesting() {
-        // A `[` inside the DOCTYPE's quoted system id opens no internal
-        // subset; treating it as one skipped the whole document.
-        let svg = wrapped(r#"<!DOCTYPE svg SYSTEM "a[b.dtd">"#, 50_000);
-        assert!(nesting_depth(&svg, MAX_SVG_DEPTH) > MAX_SVG_DEPTH);
-        let err = rasterize(&svg).unwrap_err();
-        assert!(err.contains("nested too deeply"), "{err}");
-    }
+    fn nesting_depth_counts_xml_constructs_and_limits_scan() {
+        let cases: [(&str, &[u8], usize); 6] = [
+            (
+                "self-closing and siblings",
+                b"<svg><g><g/></g><g></g></svg>",
+                2,
+            ),
+            (
+                "PI and DOCTYPE entity with >",
+                br#"<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY a "x>y">]><svg></svg>"#,
+                1,
+            ),
+            (
+                "comments and CDATA",
+                b"<svg><!-- <g><g><g> --><![CDATA[<g><g>]]></svg>",
+                1,
+            ),
+            (
+                "quoted /> and > in attributes",
+                br#"<svg><g a="/>" b='>'><rect/></g></svg>"#,
+                2,
+            ),
+            ("unbalanced tags still count", b"<svg><g></svg>", 2),
+            (
+                "entity markup counts per expansion",
+                br#"<!DOCTYPE svg [<!ENTITY a "<g><g>x</g></g>">]><svg>&a;</svg>"#,
+                1 + 2 * ENTITY_EXPANSION_DEPTH,
+            ),
+        ];
+        for (label, svg, expected) in cases {
+            assert_eq!(nesting_depth(svg, usize::MAX), expected, "{label}");
+        }
 
-    #[test]
-    fn an_unterminated_internal_subset_does_not_hide_the_nesting() {
-        let svg = wrapped("<!DOCTYPE svg [ <!ENTITY a 'b'> >", 50_000);
-        assert!(nesting_depth(&svg, MAX_SVG_DEPTH) > MAX_SVG_DEPTH);
-    }
+        // DOCTYPE without an internal subset ends at its first unquoted `>`.
+        let doctype_only = wrapped(r#"<!DOCTYPE svg SYSTEM "x>y.dtd">"#, 3);
+        assert_eq!(nesting_depth(&doctype_only, usize::MAX), 4);
 
-    #[test]
-    fn a_quoted_subset_end_does_not_hide_the_nesting() {
-        // `]>` inside an entity value does not close the internal subset.
-        let svg = wrapped(r#"<!DOCTYPE svg [ <!ENTITY a "]>"> ]>"#, 50_000);
-        assert!(nesting_depth(&svg, MAX_SVG_DEPTH) > MAX_SVG_DEPTH);
-    }
-
-    #[test]
-    fn nesting_hidden_in_an_entity_is_refused() {
-        // The parser expands `&deep;` in place, so the markup in its value
-        // nests as deep as if it were written out.
-        let mut deep = "<g>".repeat(50_000);
-        deep.push_str(&"</g>".repeat(50_000));
-        let mut s = format!(r#"<!DOCTYPE svg [ <!ENTITY deep "{deep}"> ]>"#);
-        s.push_str(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">&deep;</svg>"#,
-        );
-        assert!(nesting_depth(s.as_bytes(), MAX_SVG_DEPTH) > MAX_SVG_DEPTH);
-        let err = rasterize(s.as_bytes()).unwrap_err();
-        assert!(err.contains("nested too deeply"), "{err}");
-    }
-
-    #[test]
-    fn markup_in_an_entity_counts_once_per_possible_expansion() {
-        let svg = br#"<!DOCTYPE svg [<!ENTITY a "<g><g>x</g></g>">]><svg>&a;</svg>"#;
-        assert_eq!(
-            nesting_depth(svg, usize::MAX),
-            1 + 2 * ENTITY_EXPANSION_DEPTH
-        );
-    }
-
-    #[test]
-    fn the_scan_stops_once_the_limit_is_passed() {
-        // Only "more than the limit" matters, so a huge file is not
-        // walked to its end.
+        // Scan stops immediately once `limit` is exceeded.
         assert_eq!(
             nesting_depth(&nested(50_000), MAX_SVG_DEPTH),
             MAX_SVG_DEPTH + 1
@@ -497,11 +444,48 @@ mod tests {
         assert_eq!(nesting_depth(&nested(3), MAX_SVG_DEPTH), 4);
     }
 
+    /// Deeply nested SVGs and DOCTYPE/entity obfuscations are refused before
+    /// XML parsing overflows the stack (#1135), while ordinary nesting and
+    /// plain namespace entities still render.
     #[test]
-    fn an_svg_with_plain_entities_still_renders() {
-        // Negative: Illustrator exports declare namespace entities in an
-        // internal subset; those add no nesting.
-        let svg = wrapped(
+    fn deep_nesting_and_doctype_bypasses_are_refused_while_safe_svgs_render() {
+        let mut deep_entity = format!(
+            r#"<!DOCTYPE svg [ <!ENTITY deep "{}{}"> ]>"#,
+            "<g>".repeat(50_000),
+            "</g>".repeat(50_000)
+        );
+        deep_entity.push_str(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">&deep;</svg>"#,
+        );
+
+        let refused = [
+            ("plain deep nesting", nested(50_000)),
+            (
+                "quoted [ in DOCTYPE system id",
+                wrapped(r#"<!DOCTYPE svg SYSTEM "a[b.dtd">"#, 50_000),
+            ),
+            (
+                "unterminated internal subset",
+                wrapped("<!DOCTYPE svg [ <!ENTITY a 'b'> >", 50_000),
+            ),
+            (
+                "quoted ]> in entity value",
+                wrapped(r#"<!DOCTYPE svg [ <!ENTITY a "]>"> ]>"#, 50_000),
+            ),
+            ("nesting hidden in entity", deep_entity.into_bytes()),
+        ];
+        for (label, svg) in refused {
+            assert!(
+                nesting_depth(&svg, MAX_SVG_DEPTH) > MAX_SVG_DEPTH,
+                "{label}"
+            );
+            let err = rasterize(&svg).unwrap_err();
+            assert!(err.contains("nested too deeply"), "{label}: {err}");
+        }
+
+        // Negative: ordinary nesting and Illustrator-style plain entities render.
+        let ordinary = nested(100);
+        let illustrator = wrapped(
             r#"<?xml version="1.0"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [
   <!ENTITY ns_svg "http://www.w3.org/2000/svg">
@@ -510,23 +494,17 @@ mod tests {
 "#,
             100,
         );
-        assert_eq!(nesting_depth(&svg, usize::MAX), 101);
-        let (png, _, _) = rasterize(&svg).unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert!(img.pixels().any(|p| p[2] == 255 && p[3] == 255));
-    }
-
-    #[test]
-    fn a_doctype_without_a_subset_still_counts_what_follows() {
-        // Negative: a DOCTYPE ends at its first unquoted `>`.
-        let svg = wrapped(r#"<!DOCTYPE svg SYSTEM "x>y.dtd">"#, 3);
-        assert_eq!(nesting_depth(&svg, usize::MAX), 4);
-    }
-
-    #[test]
-    fn invalid_svg_reports_an_error_instead_of_panicking() {
-        let _ = rasterize(b"<svg"); // truncated: any Result, no panic
-        assert!(rasterize(b"not xml at all").is_err());
-        assert!(rasterize(b"").is_err());
+        assert_eq!(nesting_depth(&illustrator, usize::MAX), 101);
+        for (label, svg) in [
+            ("ordinary nesting", ordinary),
+            ("plain entities", illustrator),
+        ] {
+            let (png, _, _) = rasterize(&svg).unwrap();
+            let img = image::load_from_memory(&png).unwrap().to_rgba8();
+            assert!(
+                img.pixels().any(|p| p[2] == 255 && p[3] == 255),
+                "{label}: the rect draws"
+            );
+        }
     }
 }
