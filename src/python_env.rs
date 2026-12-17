@@ -18,6 +18,13 @@ pub(crate) fn venv_python_in(dir: &Path) -> Option<PathBuf> {
         .find(|py| crate::proc::find::runnable(py))
 }
 
+/// The venv folder directly in `dir` (`<dir>/.venv`, `<dir>/venv`, or
+/// `<dir>/.env`) whose `bin/python` is runnable (#1372).
+pub(crate) fn venv_dir_in(dir: &Path) -> Option<PathBuf> {
+    let py = venv_python_in(dir)?;
+    py.parent()?.parent().map(Path::to_path_buf)
+}
+
 /// The venv nearest `start`, walking up to and including `workspace_root`:
 /// its python and the folder holding it, the natural folder to run in.
 ///

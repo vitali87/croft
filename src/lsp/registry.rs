@@ -58,7 +58,7 @@ impl ServerRegistry {
             .iter()
             .copied()
             .filter(|s| {
-                manifest::parse(s)
+                manifest::parse_shared(s)
                     .map(|m| !disabled.contains(&m.id))
                     .unwrap_or(true)
             })
@@ -67,7 +67,7 @@ impl ServerRegistry {
             user_sources
                 .iter()
                 .copied()
-                .filter(|s| manifest::parse(s).is_ok_and(|m| !disabled.contains(&m.id))),
+                .filter(|s| manifest::parse_shared(s).is_ok_and(|m| !disabled.contains(&m.id))),
         );
         Self::from_manifest_sources(&enabled)
     }
@@ -78,7 +78,7 @@ impl ServerRegistry {
     pub fn from_manifest_sources(sources: &[&str]) -> Self {
         let mut entries: Vec<manifest::ServerEntry> = Vec::new();
         for src in sources {
-            let parsed = manifest::parse(src).expect("bundled manifest must parse");
+            let parsed = manifest::parse_shared(src).expect("bundled manifest must parse");
             entries.extend(manifest::entries(&parsed));
         }
         entries.sort_by_key(|e| e.priority);

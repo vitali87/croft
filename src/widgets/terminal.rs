@@ -177,6 +177,11 @@ struct ScrollClock {
     /// `history_size` at the last tick: fallback delta source for the rare
     /// windows where the tracer died (screen clear, alt-screen round trip).
     hist: i64,
+    /// Where the reader's next timestamp pass starts, set by a resize that
+    /// re-wrapped the rows (#953 review): the reader's own record of the
+    /// cursor's row id predates the re-wrap and would stamp rows the cursor
+    /// never passed.
+    stamp_cursor: Option<i64>,
 }
 
 /// One destructive clear [`WipeSniffer::scan`] found: the chunk offset just
@@ -278,6 +283,12 @@ pub struct PtyTerminal {
     /// background job it left running can hold the pty open for good, so
     /// the exit is reported after [`EXIT_OUTPUT_GRACE`] all the same.
     reaped_at: Option<std::time::Instant>,
+    /// Last time `try_wait` was polled while the PTY reader was still alive,
+    /// avoiding 29/s `wait4(WNOHANG)` syscalls during idle.
+    last_exit_poll: Option<std::time::Instant>,
+    /// Set when [`Self::ensure_started`] promotes a deferred placeholder pane
+    /// into a live hosted pane so the app persists its host socket.
+    promoted_needs_session_save: bool,
     /// Process-wide stable identity for this pane, assigned at spawn. Vec
     /// positions shift on close/insert/reorder; anything keying long-lived
     /// state to a pane (the build-diagnostic ownership, #119) uses this.
@@ -420,6 +431,9 @@ pub struct PtyTerminal {
     /// Paint the right-edge HH:MM:SS gutter (the "Terminal: Toggle
     /// Timestamps" palette command flips this on every pane).
     pub show_timestamps: bool,
+    /// Columns the timestamps gutter took at the last paint: a change is the
+    /// gutter opening or closing, which re-wraps the rows (#953 review).
+    ts_gutter: u16,
     /// Paint redact-trigger matches as themselves for a moment ("Terminal:
     /// Reveal Redacted Secrets"); the app sets it on every pane per frame.
     pub reveal_redactions: bool,
@@ -453,12 +467,13 @@ pub struct PtyTerminal {
     watch_set: Arc<std::sync::Mutex<std::sync::Arc<crate::problem_matchers::WatchSet>>>,
     pane_watch:
         Arc<std::sync::Mutex<Option<std::sync::Arc<crate::problem_matchers::CompiledMatcher>>>>,
-    /// Published watch batches (cwd at publish time + diagnostics),
-    /// awaiting the app's drain into PROBLEMS.
+    /// Published watch batches (cwd at publish time + diagnostics, their
+    /// `fileLocation` paths not yet resolved, #1065), awaiting the app's
+    /// drain into PROBLEMS.
     #[allow(clippy::type_complexity)]
     watch_rx: std::sync::mpsc::Receiver<(
         Option<std::path::PathBuf>,
-        Vec<crate::build_matchers::BuildDiag>,
+        crate::problem_matchers::ScannedBatch,
     )>,
     /// The theme's 16 ANSI colors; Named and Indexed 0-15 cell colors render
     /// through it so panes look the same on every host terminal (VS Code
@@ -498,6 +513,13 @@ struct RenderScratch {
     trig_paint: render::TrigRowPaint,
     hi_spans: Vec<crate::triggers::HighlightSpan>,
     redact_spans: Vec<crate::triggers::RedactSpan>,
+    /// Cache key for [`Self::cached_rows`]: `(pty_output_bytes, display_offset,
+    /// alt_screen, reveal_redactions, trigger_set_ptr, cols, rows)`. When
+    /// unchanged across frames (e.g. typing in the editor while a terminal
+    /// pane is visible), trigger/redaction regexes do not rerun at all.
+    cached_key: Option<(u64, usize, bool, bool, usize, u16, u16)>,
+    cached_rows: Vec<Option<render::TrigRowPaint>>,
+    cached_redacted_spans: usize,
 }
 
 /// One captured inline image at its recording-time anchor, keyed on the
@@ -618,6 +640,8 @@ impl PtyTerminal {
         let mut p = Processor::<StdSyncHandler>::new();
         let mut term = self.term.lock();
         p.advance(&mut *term, bytes);
+        self.pty_output_bytes
+            .fetch_add(bytes.len().max(1) as u64, Ordering::Relaxed);
     }
 
     /// Test-only: the pane's grid lock, for tests that must observe what
