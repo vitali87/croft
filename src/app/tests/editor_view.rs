@@ -2009,7 +2009,7 @@ fn non_utf8_files_get_git_gutter_marks() {
     draw(&mut app, 100, 30);
     assert_eq!(
         app.editor.git_mark_at(3),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
     assert_eq!(app.editor.git_mark_at(1), None);
 
@@ -2027,7 +2027,7 @@ fn non_utf8_files_get_git_gutter_marks() {
     draw(&mut app2, 100, 30);
     assert_eq!(
         app2.editor.git_mark_at(2),
-        Some(crate::widgets::editor::GitMark::Added)
+        Some(crate::widgets::editor::GitMark::Added { staged: false })
     );
 }
 

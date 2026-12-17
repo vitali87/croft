@@ -1950,10 +1950,40 @@ fn git_gutter_marks_added_modified_and_deleted_lines() {
     e.set_git_head_lines(PathBuf::from("f.rs"), head(&["a", "b", "c", "d"]));
     e.refresh_git_marks();
     assert_eq!(e.git_mark_at(0), None, "unchanged line carries no mark");
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
-    assert_eq!(e.git_mark_at(2), Some(GitMark::Added));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
+    assert_eq!(e.git_mark_at(2), Some(GitMark::Added { staged: false }));
     // `c` survives at line 3 with the deletion of `d` just below it.
-    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted));
+    assert_eq!(e.git_mark_at(3), Some(GitMark::Deleted { staged: false }));
+}
+
+#[test]
+fn git_gutter_background_marks_track_staged_lines_and_drop_stale_jobs() {
+    let mut e = editor_with("x");
+    let added = super::gutter::GIT_MARKS_BG_THRESHOLD + 1;
+    e.lines = (0..added).map(|i| format!("new {i}")).collect();
+    e.lines.extend(["a".into(), "B".into()]);
+    e.set_git_head_lines(PathBuf::from("f.rs"), head(&["a", "b"]));
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "B"]));
+    e.refresh_git_marks();
+    assert!(e.git_marks_job.is_some());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !e.poll_git_marks() {
+        assert!(std::time::Instant::now() < deadline, "gutter job stalled");
+        std::thread::yield_now();
+    }
+    assert_eq!(e.git_mark_at(0), Some(GitMark::Added { staged: false }));
+    assert_eq!(e.git_mark_at(added), None);
+    assert_eq!(
+        e.git_mark_at(added + 1),
+        Some(GitMark::Modified { staged: true })
+    );
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "b"]));
+    e.refresh_git_marks();
+    assert!(e.git_marks_job.is_some());
+    assert_eq!(e.current_git_mark_at(added + 1), None);
+    e.set_git_index_lines(PathBuf::from("f.rs"), head(&["a", "B"]));
+    assert!(e.git_marks_job.is_none());
+    assert!(!e.poll_git_marks());
 }
 
 #[test]
@@ -1975,7 +2005,7 @@ fn git_gutter_recomputes_after_an_edit() {
     e.cursor_col = 1;
     e.insert_char('X');
     e.refresh_git_marks();
-    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
 }
 
 /// The provenance lens paints a bar in the seat's hue in the gutter's
