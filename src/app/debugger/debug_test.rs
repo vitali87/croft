@@ -172,7 +172,13 @@ impl App {
             Some(crate::testing::worker::Runner::Go) => {
                 self.start_delve_test_session(&root, &name, breakpoints);
             }
-            Some(crate::testing::worker::Runner::Vitest | crate::testing::worker::Runner::Jest) => {
+            Some(
+                crate::testing::worker::Runner::Vitest
+                | crate::testing::worker::Runner::Jest
+                | crate::testing::worker::Runner::NodeTest
+                | crate::testing::worker::Runner::Mocha
+                | crate::testing::worker::Runner::NpmScript,
+            ) => {
                 // No session will start, so the armed breakpoint has nothing
                 // to be cleaned up by (#373).
                 self.disarm_failure_breakpoint();

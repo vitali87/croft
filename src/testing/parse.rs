@@ -236,7 +236,7 @@ pub fn parse_pytest_collect_line(line: &str) -> Option<String> {
 /// The extensions a JS/TS test file can carry. A vitest ID's first ` > `
 /// segment is always the test file, so requiring one of these excludes chrome
 /// that happens to contain the separator.
-const JS_TEST_EXTS: [&str; 6] = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"];
+const JS_TEST_EXTS: [&str; 8] = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"];
 
 pub(crate) fn is_js_test_file(segment: &str) -> bool {
     JS_TEST_EXTS.iter().any(|e| segment.ends_with(e))

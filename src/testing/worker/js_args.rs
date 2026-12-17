@@ -131,18 +131,22 @@ pub(super) fn run_vitest(tx: &EpochTx, root: &Path, args: &[String]) -> Option<b
 /// including duplicate titles in different files or describe blocks.
 fn report_js(tx: &EpochTx, root: &Path, report: &str) {
     for (case, message) in parse_jest_json(root, report) {
-        let detail = if case.status == TestStatus::Failed {
-            message
-                .as_deref()
-                .and_then(|text| crate::testing::failure_site::Failure::javascript(root, text))
-                .map(|failure| TestResponse::Failure(case.name.clone(), failure))
-        } else {
-            None
-        };
-        tx.send(TestResponse::Case(case));
-        if let Some(detail) = detail {
-            tx.send(detail);
-        }
+        report_js_case(tx, root, case, message.as_deref());
+    }
+}
+
+/// All JS reporters use the same path validation and per-run diagnostics.
+pub(super) fn report_js_case(tx: &EpochTx, root: &Path, case: TestCase, message: Option<&str>) {
+    let detail = if case.status == TestStatus::Failed {
+        message
+            .and_then(|text| crate::testing::failure_site::Failure::javascript(root, text))
+            .map(|failure| TestResponse::Failure(case.name.clone(), failure))
+    } else {
+        None
+    };
+    tx.send(TestResponse::Case(case));
+    if let Some(detail) = detail {
+        tx.send(detail);
     }
 }
 
