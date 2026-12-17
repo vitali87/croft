@@ -386,9 +386,38 @@ impl Editor {
             {
                 return Ok(());
             }
-            let head_bom_text = encoding_rs::Encoding::for_bom(&head).is_some();
+            let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
+            let head_bom_text = head_bom.is_some();
             if !head_bom_text && is_binary(&head) {
                 return self.open_hex(path);
+            }
+            // Over-limit plain-text files (#935) open in the windowed read-only
+            // log viewer instead of hitting a "File too large" dead end; an
+            // explicit Reopen as Text (`force_text`) keeps the in-memory cap.
+            // The file is decoded as `load_text` would decode it: its BOM,
+            // else its declared encoding (a remembered choice, `.editorconfig`
+            // or `files_encoding`), else UTF-8. LogView splits lines on `\n`
+            // bytes, so an encoding where that byte is not always a line break
+            // (UTF-16, ISO-2022-JP) keeps an explicit refusal rather than
+            // rendering NULs and broken line splits.
+            if !self.force_text {
+                let enc = head_bom
+                    .or_else(|| {
+                        crate::file_encoding::declared_for(
+                            path,
+                            &crate::editorconfig::for_file(path),
+                        )
+                        .map(|c| c.encoding)
+                    })
+                    .unwrap_or(encoding_rs::UTF_8);
+                if !enc.is_ascii_compatible() {
+                    anyhow::bail!(
+                        "File too large ({} bytes; {} encoding is not supported by the windowed viewer)",
+                        meta.len(),
+                        enc.name()
+                    );
+                }
+                return self.open_large_text_log(path, enc);
             }
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
@@ -790,7 +819,7 @@ impl Editor {
         if self.path.is_none() || self.diff.is_some() || self.has_non_text_view() {
             return None;
         }
-        if self.disk_conflict || self.disk_report.is_some() || !self.disk_changed_externally() {
+        if self.disk_conflict || self.disk_report.is_some() {
             return None;
         }
         self.last_saved_bytes()
@@ -823,6 +852,17 @@ impl Editor {
     /// history, which would put the file's text back under the restored
     /// edits, and the authorship map, which described the file's lines.
     pub fn restore_unsaved_text(&mut self, text: &str) {
+        // If the disk file grew past MAX_FILE_BYTES while croft was closed and
+        // reopened in the read-only windowed log/hex viewer (#935), clear the
+        // viewer so the restored unsaved text remains visible and editable.
+        self.log = None;
+        self.hex = None;
+        if self.lang.is_none() {
+            self.lang = self
+                .path
+                .as_deref()
+                .and_then(crate::highlight::lang_for_path);
+        }
         self.lines = text.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -907,6 +947,7 @@ impl Editor {
         // The git-gutter baseline was decoded with the old encoding: drop it
         // so the next sweep refetches HEAD decoded the new way (#1242).
         self.git_baseline_for = None;
+        self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
@@ -1222,7 +1263,16 @@ impl Editor {
     ///
     /// A failed reload or a deletion is reported once, then the sweep stays
     /// quiet until disk changes again (#900).
+    #[cfg(test)]
     pub fn reload_or_flag_conflict(&mut self) -> ExternalChange {
+        self.reload_or_flag_conflict_with(&mut |_| {})
+    }
+
+    /// Run the observer after detecting the change and before replacing the text.
+    pub(super) fn reload_or_flag_conflict_with(
+        &mut self,
+        observe: &mut dyn FnMut(&Editor),
+    ) -> ExternalChange {
         // A PDF rebuild still rendering is this tab's reload under way: one
         // renders at a time, and the sweep looks again once it has landed
         // (#2827).
@@ -1233,6 +1283,7 @@ impl Editor {
             self.disk_report = None;
             return ExternalChange::Unchanged;
         }
+        observe(self);
         let found = self
             .path
             .as_deref()
@@ -1485,9 +1536,56 @@ impl Editor {
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }
 
+    /// O(1) equivalent of `crate::lsp::manager::document_end(&self.document_text())`,
+    /// avoiding a whole-buffer `\n` scan on large files during LSP sync.
+    pub fn lsp_document_end(&self) -> lsp_types::Position {
+        if self.sends_final_newline() {
+            lsp_types::Position::new(self.lines.len() as u32, 0)
+        } else {
+            let line = self.lines.len().saturating_sub(1) as u32;
+            let col = self.lines.last().map_or(0, |l| {
+                if l.is_ascii() {
+                    l.len()
+                } else {
+                    l.encode_utf16().count()
+                }
+            }) as u32;
+            lsp_types::Position::new(line, col)
+        }
+    }
+
+    /// O(1) equivalent of `crate::lsp::manager::rows_end(&self.document_text(), end_row)`.
+    pub fn lsp_rows_end(&self, end_row: u32) -> lsp_types::Position {
+        let end = self.lsp_document_end();
+        if end_row <= end.line {
+            lsp_types::Position::new(end_row, 0)
+        } else {
+            end
+        }
+    }
+
     /// Whether the buffer's last line ends in a line break on disk.
     pub fn has_final_newline(&self) -> bool {
         self.final_newline
+    }
+
+    /// Update whether the buffer writes an implicit trailing line break on
+    /// disk (synced across collab peers via `CollabEvent::DocMeta`, #1098).
+    /// Like [`Self::apply_peer_span_edit`], every held undo/redo snapshot
+    /// takes the new flag so undoing an earlier local edit does not reinstate
+    /// the pre-sync trailing newline and double it on save.
+    pub fn set_final_newline(&mut self, final_newline: bool) {
+        for snap in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            if snap.final_newline != final_newline {
+                snap.final_newline = final_newline;
+                // No save so far wrote the peer's newline-flag change.
+                snap.dirty = true;
+            }
+        }
+        if self.final_newline != final_newline {
+            self.final_newline = final_newline;
+            self.mark_buffer_changed();
+        }
     }
 
     /// The text a save writes: the lines joined with the file's EOL, and

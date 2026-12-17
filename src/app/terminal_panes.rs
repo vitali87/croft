@@ -118,6 +118,7 @@ impl App {
             self.show_terminal = true;
         }
         self.focus_pane(Pane::Terminal);
+        self.terminal_session_unrestored = false;
         self.save_terminal_session();
     }
 
@@ -137,6 +138,13 @@ impl App {
     pub fn save_terminal_session(&mut self) {
         // Never persist throwaway demo scratch paths into the session store.
         if self.tour.is_some() {
+            return;
+        }
+        // When startup skipped restoration (e.g. `--zen`) and the user has
+        // neither revealed nor explicitly replaced the terminal panel, leave
+        // any existing saved session on disk untouched instead of pruning it
+        // with the single deferred placeholder.
+        if self.terminal_session_unrestored {
             return;
         }
         let root = self.workspace_root().display().to_string();
@@ -214,6 +222,7 @@ impl App {
     /// shell fails to spawn is skipped. Focus returns to the pane that had
     /// it, or the first pane when that one was not brought back.
     pub(super) fn restore_terminal_session_with(&mut self, respawn: bool) {
+        self.terminal_session_unrestored = false;
         let map = crate::terminal_session::load(&self.terminal_session_path);
         let Some(rec) = map.get(&self.workspace_root().display().to_string()) else {
             return;
@@ -588,6 +597,15 @@ impl App {
         // map is keyed by uid, and an undo-close brings the pane back as an
         // ordinary one rather than re-seating an agent nobody asked for.
         self.lane_panes.remove(&term.uid());
+        if self
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.pane_uid == term.uid())
+            && let Some(rec) = self.recording.take()
+        {
+            let secs = rec.started.elapsed().as_secs_f64();
+            self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+        }
         self.closed_terminals.push(ClosedTerminal {
             term,
             idx,
@@ -983,10 +1001,18 @@ impl App {
         self.terminal_session_dirty = true;
     }
 
-    /// Write the pane session if a reorder marked it pending. Called once per
-    /// tick so a drag costs one write instead of one per motion report.
+    /// Write the pane session if a reorder or deferred-pane promotion marked it
+    /// pending. Called once per tick so a drag costs one write instead of one
+    /// per motion report.
     pub fn flush_terminal_session(&mut self) {
-        if std::mem::take(&mut self.terminal_session_dirty) {
+        let mut promoted = false;
+        for t in &mut self.terminals {
+            promoted |= t.take_promoted_needs_session_save();
+        }
+        if promoted {
+            self.terminal_session_unrestored = false;
+        }
+        if std::mem::take(&mut self.terminal_session_dirty) || promoted {
             self.save_terminal_session();
         }
     }
@@ -1184,20 +1210,33 @@ impl App {
 
     /// OR-fold dirty flags across all terminals while clearing each. Use `|`
     /// (not `||`) so every terminal's flag is consumed even after the first
-    /// dirty one is found.
+    /// dirty one is found. Only changes in the pinned recorded pane (#961)
+    /// append a frame to an open asciicast recording.
     pub fn drain_terminals_dirty(&mut self) -> bool {
-        let dirty = self
-            .terminals
-            .iter()
-            .fold(false, |acc, t| acc | t.take_dirty());
-        // A recording captures the SCREEN, not the byte stream (#356). The
-        // PTY bytes are consumed by the grid before the app sees them, so
-        // there is no text stream left to tee — and a cast of screens is
-        // what a player replays anyway. Sampled here because this fires
-        // exactly when something changed, so an idle session records
-        // nothing rather than a frame per tick.
-        if dirty && self.recording.is_some() {
-            self.record_active_screen();
+        let recorded_uid = self.recording.as_ref().map(|r| r.pane_uid);
+        let mut dirty = false;
+        let mut recorded_dirty = false;
+        let mut recorded_exists = false;
+        for t in &self.terminals {
+            let d = t.take_dirty();
+            dirty |= d;
+            if recorded_uid == Some(t.uid()) {
+                recorded_exists = true;
+                recorded_dirty |= d;
+            }
+        }
+        // A recording captures the SCREEN, not the byte stream (#356, #961).
+        // Only the pane that started the recording is snapshotted, so switching
+        // focus to another terminal pane never splices it into the cast.
+        if recorded_uid.is_some() {
+            if !recorded_exists {
+                if let Some(rec) = self.recording.take() {
+                    let secs = rec.started.elapsed().as_secs_f64();
+                    self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+                }
+            } else if recorded_dirty {
+                self.record_active_screen();
+            }
         }
         dirty
     }
@@ -1205,21 +1244,23 @@ impl App {
     /// Write a resize event to the open recording (#356).
     pub(super) fn record_resize(&mut self, cols: u16, rows: u16) {
         use std::io::Write as _;
-        let Some((rec, file, started)) = self.recording.as_mut() else {
+        let Some(state) = self.recording.as_mut() else {
             return;
         };
-        let line = rec.line(&crate::asciicast::Event::Resize {
-            at: started.elapsed().as_secs_f64(),
+        let line = state.rec.line(&crate::asciicast::Event::Resize {
+            at: state.started.elapsed().as_secs_f64(),
             cols,
             rows,
         });
-        if writeln!(file, "{line}").is_err() {
+        if writeln!(state.file, "{line}").is_err() {
             self.recording = None;
             self.status = String::from("Recording stopped: could not write to the cast file");
         }
     }
 
-    /// Write the active terminal's current screen to the open recording.
+    /// Write the recorded terminal's current screen to the open recording
+    /// (#356, #961), always targeting the pinned pane (`pane_uid`) rather than
+    /// whichever terminal currently holds focus.
     ///
     /// Clear-and-redraw rather than a delta: `\u{1b}[H\u{1b}[2J` then the
     /// rows. A delta would need the previous screen and a diff that agrees
@@ -1235,31 +1276,52 @@ impl App {
     /// its colour, as the scrollback dump's rows do: a mask spliced between
     /// escapes could break them.
     pub(super) fn record_active_screen(&mut self) {
-        // Read everything the frame needs from the pane in ONE borrow, then
-        // write. The two writes below both take `&mut self`, so interleaving
-        // them with pane reads would need the pane borrowed twice around
-        // them — which compiles but reads as an accident rather than as a
-        // decision.
+        self.record_pinned_screen(None);
+    }
+
+    /// Core of [`Self::record_active_screen`]; when `at_override` is `Some(t)`,
+    /// stamps the frame at timestamp `t` (used at recording start so the
+    /// initial screen lands at `t = 0.0` instead of leaving the player blank
+    /// until the first keystroke, #961).
+    fn record_pinned_screen(&mut self, at_override: Option<f64>) {
+        let Some(pane_uid) = self.recording.as_ref().map(|r| r.pane_uid) else {
+            return;
+        };
+        // Read everything the frame needs from the pinned pane in ONE borrow,
+        // then write.
         let triggers = self.triggers.clone();
-        let Some((size, lines, cursor)) = self.terminals.get(self.active_terminal).map(|t| {
-            // The VISIBLE screen only, never the scrollback above it: writing
-            // history after a clear scrolls the live screen straight off the
-            // top, so the cast would show the tail of the history rather
-            // than what the user was looking at, at ~400 KB per frame.
-            let (rows, cursor) = t.screen_ansi_wrapped();
-            let plains: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-            let wraps: Vec<bool> = rows.iter().map(|r| r.2).collect();
-            // Masked like a scrollback dump (#360): a cast is a file made to
-            // be shared, so every redact rule applies, and a reveal on
-            // screen never reaches it.
-            let masked = crate::triggers::mask_rows(&plains, &wraps, &triggers);
-            let lines: Vec<String> = rows
-                .into_iter()
-                .zip(masked)
-                .map(|((plain, ansi, _), masked)| if masked == plain { ansi } else { masked })
-                .collect();
-            ((t.last_inner.width, t.last_inner.height), lines, cursor)
-        }) else {
+        let Some((size, lines, cursor)) =
+            self.terminals
+                .iter()
+                .find(|t| t.uid() == pane_uid)
+                .map(|t| {
+                    // The VISIBLE screen only, never the scrollback above it: writing
+                    // history after a clear scrolls the live screen straight off the
+                    // top, so the cast would show the tail of the history rather
+                    // than what the user was looking at, at ~400 KB per frame.
+                    let (rows, cursor) = t.screen_ansi_wrapped();
+                    let plains: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+                    let wraps: Vec<bool> = rows.iter().map(|r| r.2).collect();
+                    // Masked like a scrollback dump (#360): a cast is a file made to
+                    // be shared, so every redact rule applies, and a reveal on
+                    // screen never reaches it.
+                    let masked = crate::triggers::mask_rows(&plains, &wraps, &triggers);
+                    let lines: Vec<String> = rows
+                        .into_iter()
+                        .zip(masked)
+                        .map(
+                            |((plain, ansi, _), masked)| {
+                                if masked == plain { ansi } else { masked }
+                            },
+                        )
+                        .collect();
+                    ((t.last_inner.width, t.last_inner.height), lines, cursor)
+                })
+        else {
+            if let Some(rec) = self.recording.take() {
+                let secs = rec.started.elapsed().as_secs_f64();
+                self.status = format!("Stopped recording after {secs:.1}s (terminal closed)");
+            }
             return;
         };
         // The resize goes FIRST, so a player has the new geometry before the
@@ -1272,7 +1334,7 @@ impl App {
         let mut frame = String::from("\u{1b}[H\u{1b}[2J");
         frame.push_str(&lines.join("\r\n"));
         frame.push_str(&cursor_suffix(cursor));
-        self.record_terminal_output(&frame);
+        self.record_terminal_output_at(&frame, at_override);
     }
 
     /// Like `drain_terminals_dirty` but does not clear the underlying flags.
@@ -1340,8 +1402,8 @@ impl App {
     /// which happened.
     pub(super) fn toggle_session_recording(&mut self) {
         use std::io::Write as _;
-        if let Some((_, _, started)) = self.recording.take() {
-            let secs = started.elapsed().as_secs_f64();
+        if let Some(state) = self.recording.take() {
+            let secs = state.started.elapsed().as_secs_f64();
             self.status = format!("Stopped recording after {secs:.1}s");
             return;
         }
@@ -1355,6 +1417,7 @@ impl App {
         // two rows taller than the content was wrapped for. The player then
         // wraps every long line at the wrong column.
         let (cols, rows) = (term.last_inner.width, term.last_inner.height);
+        let pane_uid = term.uid();
         if cols == 0 || rows == 0 {
             // A zero-sized header makes a cast every player refuses, and the
             // error names the file rather than the moment it was started.
@@ -1381,8 +1444,17 @@ impl App {
                     return;
                 }
                 self.recorded_size = (cols, rows);
-                self.recording = Some((rec, f, std::time::Instant::now()));
+                self.recording = Some(SessionRecording {
+                    rec,
+                    file: f,
+                    started: std::time::Instant::now(),
+                    pane_uid,
+                });
                 self.status = format!("\u{25cf} REC to {}", path.display());
+                // Capture the starting screen at t=0 (#961) so players display
+                // the initial prompt/output immediately instead of sitting on a
+                // blank screen until the first keystroke.
+                self.record_pinned_screen(Some(0.0));
             }
             Err(e) => self.status = format!("Could not create {}: {e}", path.display()),
         }
@@ -1394,20 +1466,27 @@ impl App {
     /// process's, because a cast's first event should be at ~0 — a player
     /// given a first timestamp of 4000 seconds sits on a blank screen for
     /// over an hour before anything happens.
+    #[cfg(test)]
     pub(crate) fn record_terminal_output(&mut self, data: &str) {
+        self.record_terminal_output_at(data, None);
+    }
+
+    /// Core of [`Self::record_terminal_output`] with an optional explicit
+    /// timestamp (used for the initial `t = 0.0` screen capture, #961).
+    fn record_terminal_output_at(&mut self, data: &str, at_override: Option<f64>) {
         use std::io::Write as _;
-        let Some((rec, file, started)) = self.recording.as_mut() else {
+        let Some(state) = self.recording.as_mut() else {
             return;
         };
-        let line = rec.line(&crate::asciicast::Event::Output {
-            at: started.elapsed().as_secs_f64(),
+        let line = state.rec.line(&crate::asciicast::Event::Output {
+            at: at_override.unwrap_or_else(|| state.started.elapsed().as_secs_f64()),
             data: data.to_string(),
         });
         // A write failure STOPS the recording rather than being ignored: a
         // half-written cast that keeps growing is worse than one that ends,
         // and the user needs to know the file they are about to share is
         // truncated.
-        if writeln!(file, "{line}").is_err() {
+        if writeln!(state.file, "{line}").is_err() {
             self.recording = None;
             self.status = String::from("Recording stopped: could not write to the cast file");
         }
@@ -1563,7 +1642,7 @@ impl App {
         let mut build_scans: Vec<(u64, Option<PathBuf>, String, String)> = Vec::new();
         // Watch-matcher batches published mid-run (#252): (pane uid, cwd,
         // the cycle's diagnostics — empty clears the pane's entries).
-        let mut watch_installs: Vec<(u64, Option<PathBuf>, Vec<crate::build_matchers::BuildDiag>)> =
+        let mut watch_installs: Vec<(u64, Option<PathBuf>, crate::problem_matchers::ScannedBatch)> =
             Vec::new();
         // A preLaunchTask completing settles the parked debug launch (#250);
         // recorded here and acted on after the sweep (launching mutates self).
@@ -1591,8 +1670,10 @@ impl App {
                     && p.watch
                     && p.pane == t.uid()
                 {
+                    // Counted before the paths resolve: where the files
+                    // are does not change how many errors the build had.
                     let errors = batch
-                        .iter()
+                        .diags()
                         .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
                         .count();
                     settled_watch = Some(errors);
@@ -1789,12 +1870,12 @@ impl App {
         // FinishedCommand rescan cannot resurrect stale cycles.
         // A batch has no command line to read `-ftabstop=` from, so its
         // tabs count at the default stop.
-        for (pane, cwd, diags) in watch_installs {
+        for (pane, cwd, batch) in watch_installs {
             self.watch_published_panes.insert(pane);
-            build_changed |= self.install_build_diags(
+            build_changed |= self.install_scanned_diags(
                 pane,
                 cwd.as_deref(),
-                diags,
+                batch,
                 crate::build_matchers::DEFAULT_TABSTOP,
             );
         }
@@ -1811,6 +1892,9 @@ impl App {
             }
             build_changed |= self.apply_build_scan(pane, cwd.as_deref(), &cmd, &output);
         }
+        // Batches whose paths resolved off the UI loop (#1065), installed
+        // after this tick's own so a newer one retires them first.
+        build_changed |= self.drain_resolved_problems();
         // Captures collect silently (iTerm2's model: the panel is the
         // surface, not the status bar), but still trigger a redraw.
         let had_captures = !captured.is_empty()

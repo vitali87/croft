@@ -300,6 +300,13 @@ pub(super) struct LaneCountKey {
 /// `App::lane_change_counts` (#345, #1051).
 pub(super) type LaneChangeEntry = (LaneCountKey, Option<(usize, usize)>);
 
+/// Limit expensive diffs to one at a time. The key invalidates stale results.
+pub(super) struct LaneCountJob {
+    pub row: (String, PathBuf),
+    pub key: LaneCountKey,
+    pub job: crate::jobs::Job<Option<(usize, usize)>>,
+}
+
 /// Both sides of an agent-lane row's diff and `+n −m` (#345, #1051), decoded
 /// the way the file's tab decodes it.
 pub(super) struct AgentLaneTexts {
@@ -341,12 +348,13 @@ pub(super) struct PreAgentRead {
     pub created: bool,
     /// When the write was attributed: Local History newer than this is not
     /// from before it.
-    pub cutoff_millis: u64,
+    pub cutoff: std::time::SystemTime,
 }
 
 /// A batch of [`PreAgentRead`]s on a job, with the `(path, token)` of each so
 /// a job that dies can still settle its rows.
 pub(super) type PreAgentJob = (
+    String,
     Vec<(PathBuf, u64)>,
     crate::jobs::Job<Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>>,
 );
@@ -397,17 +405,19 @@ pub(super) fn read_pre_agent_baseline(
                 PreAgentBaseline::Captured { millis }
             })
     };
-    if let Some(bytes) = read
-        .buffer
-        .as_deref()
-        .filter(|b| content_hash(b) != read.written_hash)
-    {
+    if let Some(bytes) = read.buffer.as_deref().filter(|b| fits(b)) {
         return capture(bytes);
     }
     if let Some(snap) = crate::history::entries_in(history_root, &read.path)
         .into_iter()
-        .find(|s| s.millis <= read.cutoff_millis)
-        && std::fs::read(&snap.file).is_ok_and(|bytes| fits(&bytes))
+        .find(|s| {
+            let cutoff = read
+                .cutoff
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            u128::from(s.millis) < cutoff.as_millis()
+                && std::fs::read(&s.file).is_ok_and(|bytes| fits(&bytes))
+        })
     {
         return PreAgentBaseline::History {
             millis: snap.millis,
@@ -421,22 +431,33 @@ pub(super) fn read_pre_agent_baseline(
         .and_then(crate::git::repo_toplevel)
         .and_then(|repo| Some((super::scm::relative_to_repo(&read.path, &repo)?, repo)));
     if let Some((rel, repo)) = repo {
-        let index = crate::git::read_bytes_at_index(&repo, &rel);
-        if let Ok(bytes) = &index
-            && fits(bytes)
-        {
-            return capture(bytes);
-        }
-        let head = crate::git::read_bytes_at_head(&repo, &rel);
-        if let Ok(bytes) = &head
-            && fits(bytes)
-        {
-            return capture(bytes);
-        }
-        // Tracked, but neither version is from before the agent: it staged
-        // or committed its own write, or the file moved on since.
-        if index.is_ok() || head.is_ok() {
+        // A later staging operation can replace the user's staged version
+        // before the worker runs. Never substitute HEAD for a rejected blob.
+        let Some(index) = crate::git::index_path(&repo) else {
             return PreAgentBaseline::Unavailable;
+        };
+        let stamp = || {
+            let m = std::fs::metadata(&index).ok()?;
+            Some((m.modified().ok()?, m.len(), m.created().ok()))
+        };
+        let before = stamp();
+        let staged = crate::git::read_bytes_at_index(&repo, &rel);
+        match staged {
+            Ok(Some(bytes))
+                if before == stamp()
+                    && before.is_some_and(|(modified, _, _)| modified < read.cutoff)
+                    && fits(&bytes) =>
+            {
+                return capture(&bytes);
+            }
+            Ok(None)
+                if read.created
+                    && read.before_hash.is_none()
+                    && crate::git::read_bytes_at_head(&repo, &rel).is_err() =>
+            {
+                return PreAgentBaseline::Empty;
+            }
+            _ => return PreAgentBaseline::Unavailable,
         }
     }
     // Created, and no lane saw the file before: nothing was there.
@@ -1873,6 +1894,7 @@ impl App {
         // (guests never write shared files). Diffing it against the doc
         // would broadcast a delete-everything/reinsert-the-old-file op set
         // and revert every peer; the attach pass below seeds it instead.
+        let is_owner = !self.is_collab_guest();
         let mut extract = |editors: &mut [crate::widgets::editor::Editor]| {
             for ed in editors.iter_mut() {
                 if ed.has_non_text_view() {
@@ -1881,11 +1903,14 @@ impl App {
                 let Some(file) = ed.path.as_ref().and_then(|p| collab_file_key(&root, p)) else {
                     continue;
                 };
-                if ed.collab_doc_gen == 0
-                    || ed.edit_seq == ed.collab_synced_seq
-                    || !session.is_live(&file)
-                {
+                if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
+                }
+                if ed.edit_seq == ed.collab_synced_seq {
+                    continue;
+                }
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
                 ed.collab_synced_seq = ed.edit_seq;
@@ -1900,7 +1925,7 @@ impl App {
         // requested file as a background tab when needed, so guest edits
         // land in a real buffer that saves, auto-saves, and reloads through
         // the one code path.
-        let events = session.poll(|file| self.owner_buffer_text(&root, file));
+        let events = session.poll_with_meta(|file| self.owner_buffer_doc(&root, file));
         for event in events {
             changed = true;
             match event {
@@ -2036,6 +2061,32 @@ impl App {
                         session.send_note(&note);
                     }
                 }
+                CollabEvent::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if let Some(path) = crate::collab::contained_path(&root, &file) {
+                        for ed in self
+                            .editor_layout
+                            .all_groups_mut(&mut self.editor)
+                            .flat_map(|g| g.editors.iter_mut())
+                        {
+                            if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
+                            {
+                                let was_synced = ed.edit_seq == ed.collab_synced_seq;
+                                ed.set_final_newline(final_newline);
+                                if was_synced {
+                                    // Echo suppression: `set_final_newline` bumps
+                                    // `edit_seq` (and `last_edit_at`) for delayed
+                                    // autosave; keep `collab_synced_seq` aligned
+                                    // when no unextracted local edit was pending.
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2061,7 +2112,15 @@ impl App {
                 let Some(doc_gen) = session.doc_gen(&file) else {
                     continue;
                 };
-                if ed.collab_doc_gen == doc_gen
+                if ed.collab_doc_gen == 0
+                    && is_owner
+                    && session.known_doc_final_newline(&file).is_none()
+                {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
+                let doc_fnl = session.known_doc_final_newline(&file);
+                let meta_differs = doc_fnl.is_some_and(|fnl| ed.has_final_newline() != fnl);
+                if (ed.collab_doc_gen == doc_gen && !meta_differs)
                     || (ed.collab_doc_gen != 0 && ed.edit_seq != ed.collab_synced_seq)
                 {
                     continue;
@@ -2074,6 +2133,12 @@ impl App {
                 // doc text: attach without a cursor-jolting replace.
                 if ed.lines.join("\n") != text {
                     ed.replace_all_lines(text.split('\n').map(str::to_string).collect());
+                    changed = true;
+                }
+                if let Some(doc_fnl) = doc_fnl
+                    && ed.has_final_newline() != doc_fnl
+                {
+                    ed.set_final_newline(doc_fnl);
                     changed = true;
                 }
                 ed.collab_synced_seq = ed.edit_seq;
@@ -2226,7 +2291,12 @@ impl App {
     /// buffer if any, else open it as a background tab (keeping the owner's
     /// focus where it was) and read that. None declines the request
     /// (missing, unreadable, or not a text buffer).
+    #[cfg(test)]
     pub(super) fn owner_buffer_text(&mut self, root: &Path, file: &str) -> Option<String> {
+        self.owner_buffer_doc(root, file).map(|(text, _)| text)
+    }
+
+    pub(super) fn owner_buffer_doc(&mut self, root: &Path, file: &str) -> Option<(String, bool)> {
         let path = crate::collab::contained_path(root, file)?;
         // First TEXT tab with the path: a diff tab of the same file found
         // first must not make the owner decline a share its real buffer
@@ -2243,7 +2313,7 @@ impl App {
             .flat_map(|g| g.editors.iter())
             .find(is_text)
         {
-            return Some(ed.lines.join("\n"));
+            return Some((ed.lines.join("\n"), ed.has_final_newline()));
         }
         if !path.is_file() {
             return None;
@@ -2253,7 +2323,8 @@ impl App {
         let opened = self.editor.active_index();
         self.editor.select(keep);
         let ed = &self.editor.editors[opened];
-        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none()).then(|| ed.lines.join("\n"))
+        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none())
+            .then(|| (ed.lines.join("\n"), ed.has_final_newline()))
     }
 
     /// Close a remote undo group in every text tab of `file` (#1207).
@@ -2974,51 +3045,13 @@ impl App {
         names
     }
 
-    /// Before a sweep reloads open tabs from disk, keep what each held
-    /// (#1051): the reload replaces the text with the new write, and for a
-    /// file an agent is writing for the first time that text is the one
-    /// exact record of what was there before. Kept at the sweep itself,
-    /// whichever path ran it (the watcher's drain or the faster poll), and
-    /// for every tab the sweep will reload, not only the paths the current
-    /// drain named, so a write that lands between the two is not missed.
-    /// The first copy wins until the write is attributed: a second reload
-    /// before that holds the agent's own text.
-    pub(super) fn stash_pre_agent_buffers(&mut self) {
-        let working = self.working_agents();
-        if working.is_empty() {
-            // Nothing can be attributed, so nothing kept can be used.
-            self.pre_agent_buffers.clear();
-            return;
-        }
-        let root_canons = self.root_canons();
-        let mut found = Vec::new();
-        for ed in self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-        {
-            let Some(path) = ed.path.as_deref() else {
-                continue;
-            };
-            let Some(under_root) = self.path_under_roots(&root_canons, path) else {
-                continue;
-            };
-            if working
-                .iter()
-                .all(|agent| self.agent_ledger.has_entry(agent, &under_root))
-            {
-                continue;
-            }
-            if let Some(bytes) = ed
-                .bytes_before_external_change()
-                .filter(|b| b.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES)
-            {
-                found.push((pre_agent_key(&under_root), bytes));
-            }
-        }
-        for (key, bytes) in found {
-            self.pre_agent_buffers.entry(key).or_insert(bytes);
-        }
+    /// A tab last synced after work started could already contain an
+    /// intermediate write from this watcher batch.
+    pub(super) fn agent_work_started(&self) -> Option<std::time::SystemTime> {
+        self.terminals
+            .iter()
+            .filter_map(|t| t.agent_started())
+            .min()
     }
 
     /// Record each changed file against every working agent, hashing its
@@ -3054,7 +3087,9 @@ impl App {
         // symlinked root the direct check never hits, so leaving it inside
         // would pay `files x roots` canonicalisations on every drain.
         let root_canons = self.root_canons();
-        let cutoff_millis = now_millis();
+        let started = self
+            .agent_work_started()
+            .unwrap_or_else(std::time::SystemTime::now);
         let mut reads = Vec::new();
         for orig in changed {
             // Only workspace files: an agent editing its own config under
@@ -3093,7 +3128,9 @@ impl App {
                             before_hash: self.agent_ledger.last_attributed_hash(path),
                             buffer: self.pre_agent_buffers.remove(&pre_agent_key(path)),
                             created: created.contains(orig) || created.contains(path),
-                            cutoff_millis,
+                            cutoff: std::fs::metadata(path)
+                                .and_then(|m| m.modified())
+                                .map_or(started, |stamp| stamp.min(started)),
                         });
                         crate::agent_lane::PreAgentBaseline::Pending { token }
                     } else {
@@ -3143,7 +3180,10 @@ impl App {
                 .collect()
         });
         match job {
-            Ok(job) => self.pre_agent_jobs.push((names, job)),
+            Ok(job) => {
+                self.pre_agent_jobs
+                    .push((agent_ledger_key(self.workspace_root()), names, job))
+            }
             // No thread, no read: say there is no baseline rather than leave
             // the rows waiting forever.
             Err(_) => {
@@ -3164,7 +3204,7 @@ impl App {
         let mut changed = false;
         let mut i = 0;
         while i < self.pre_agent_jobs.len() {
-            let settled = match self.pre_agent_jobs[i].1.poll() {
+            let settled = match self.pre_agent_jobs[i].2.poll() {
                 crate::jobs::Poll::Pending => {
                     i += 1;
                     continue;
@@ -3173,7 +3213,7 @@ impl App {
                 // The crash notice has said so; the rows say there is no
                 // baseline rather than wait forever.
                 crate::jobs::Poll::Died => self.pre_agent_jobs[i]
-                    .0
+                    .1
                     .iter()
                     .map(|(path, token)| {
                         (
@@ -3184,18 +3224,48 @@ impl App {
                     })
                     .collect(),
             };
-            self.pre_agent_jobs.remove(i);
-            for (path, token, baseline) in settled {
-                changed |= self.agent_ledger.settle_pre_agent(&path, token, baseline);
-            }
+            let (owner, _, _) = self.pre_agent_jobs.remove(i);
+            changed |= self.finish_baselines(&owner, settled);
         }
         changed
+    }
+
+    fn finish_baselines(
+        &mut self,
+        owner: &str,
+        results: Vec<(PathBuf, u64, crate::agent_lane::PreAgentBaseline)>,
+    ) -> bool {
+        let active = owner == agent_ledger_key(self.workspace_root());
+        let ledger = if active {
+            &mut self.agent_ledger
+        } else if let Some(ledger) = self.pending_ledgers.get_mut(owner) {
+            ledger
+        } else {
+            return false;
+        };
+        let mut changed = false;
+        for (path, token, baseline) in results {
+            changed |= ledger.settle_pre_agent(&path, token, baseline);
+        }
+        if !active
+            && changed
+            && let Some(store) = &self.agent_ledger_store
+        {
+            Self::store_agent_ledger(store, owner.to_owned(), ledger);
+        }
+        if !active
+            && self.agent_ledger_store.is_some()
+            && !self.pre_agent_jobs.iter().any(|(root, _, _)| root == owner)
+        {
+            self.pending_ledgers.remove(owner);
+        }
+        changed && active
     }
 
     /// Wait for every implicit-baseline read in flight and settle its rows.
     #[cfg(test)]
     pub(super) fn settle_pre_agent_reads(&mut self) {
-        for (names, job) in std::mem::take(&mut self.pre_agent_jobs) {
+        for (owner, names, job) in std::mem::take(&mut self.pre_agent_jobs) {
             let settled = job.wait().unwrap_or_else(|| {
                 names
                     .into_iter()
@@ -3208,9 +3278,7 @@ impl App {
                     })
                     .collect()
             });
-            for (path, token, baseline) in settled {
-                self.agent_ledger.settle_pre_agent(&path, token, baseline);
-            }
+            self.finish_baselines(&owner, settled);
         }
     }
 
@@ -3224,7 +3292,7 @@ impl App {
     /// here, since by now each may already hold the agent's change. Anything
     /// missing refuses rather than falls back to another baseline.
     fn agent_lane_baseline(
-        &self,
+        history_root: &Path,
         agent: &str,
         row: &crate::agent_lane::LaneFile,
     ) -> Result<(Vec<u8>, bool, Option<u64>), String> {
@@ -3237,8 +3305,7 @@ impl App {
                     path.display()
                 ));
             };
-            let Some(snap_file) =
-                crate::history::snapshot_file_in(&self.history_root, path, millis)
+            let Some(snap_file) = crate::history::snapshot_file_in(history_root, path, millis)
             else {
                 return Err(format!(
                     "The snapshot {} was reviewed against is no longer available",
@@ -3265,10 +3332,10 @@ impl App {
         };
         match row.pre_agent {
             PreAgentBaseline::History { millis } => {
-                Ok((read(&self.history_root, millis)?, false, Some(millis)))
+                Ok((read(history_root, millis)?, false, Some(millis)))
             }
             PreAgentBaseline::Captured { millis } => Ok((
-                read(&agent_baseline_store(&self.history_root), millis)?,
+                read(&agent_baseline_store(history_root), millis)?,
                 false,
                 None,
             )),
@@ -3295,15 +3362,36 @@ impl App {
         agent: &str,
         row: &crate::agent_lane::LaneFile,
     ) -> Result<AgentLaneTexts, String> {
+        Self::read_lane_texts(
+            &self.history_root,
+            self.open_tab_encoding(&row.path),
+            agent,
+            row,
+        )
+    }
+
+    pub(super) fn read_lane_texts(
+        history_root: &Path,
+        encoding: &'static encoding_rs::Encoding,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
+    ) -> Result<AgentLaneTexts, String> {
         let path = &row.path;
         if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {
             return Err(format!("{} is too large to diff", path.display()));
         }
-        let (baseline, reviewed, restore_millis) = self.agent_lane_baseline(agent, row)?;
+        let (baseline, reviewed, restore_millis) =
+            Self::agent_lane_baseline(history_root, agent, row)?;
         let disk =
             std::fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-        let encoding = self.open_tab_encoding(path);
-        let decode = |bytes: &[u8]| crate::widgets::editor::decode_blob(bytes, encoding);
+        let decode = |bytes: &[u8]| {
+            if let Some((bom, len)) = encoding_rs::Encoding::for_bom(bytes) {
+                return bom
+                    .decode_without_bom_handling_and_without_replacement(&bytes[len..])
+                    .map(|s| s.into_owned());
+            }
+            crate::widgets::editor::decode_blob(bytes, encoding)
+        };
         let (Some(before), Some(after)) = (decode(&baseline), decode(&disk)) else {
             return Err(format!(
                 "{} is not {} text - its changes cannot be shown line by line",
@@ -3485,6 +3573,37 @@ impl App {
             String::from("Review a file an agent changed"),
             rows,
         ));
+    }
+
+    /// Populate counts as they arrive even if the sidebar is hidden.
+    /// The selected file may have moved when another write arrived.
+    pub(super) fn refresh_lane_picker(&mut self) {
+        use crate::widgets::list_picker::ListPurpose;
+        if !self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| matches!(p.purpose, ListPurpose::AgentLaneFile))
+        {
+            return;
+        }
+        let Some(old) = self.list_picker.take() else {
+            return;
+        };
+        let selected = old
+            .selected_row()
+            .and_then(|r| r.id.parse::<usize>().ok())
+            .and_then(|i| self.pending_lane_picks.get(i))
+            .cloned();
+        self.pick_agent_lane_file();
+        if let Some(picker) = self.list_picker.as_mut() {
+            let id = self
+                .pending_lane_picks
+                .iter()
+                .position(|p| Some(p) == selected.as_ref())
+                .map(|i| i.to_string())
+                .unwrap_or_default();
+            picker.restore_view(old.query, old.cursor, &id, old.selected, old.scroll);
+        }
     }
 
     /// Diff one agent-lane row against the snapshot it was reviewed against
@@ -3955,9 +4074,13 @@ impl App {
             return;
         }
         let key = agent_ledger_key(self.workspace_root());
-        let ledger = self.agent_ledger.clone();
+        Self::store_agent_ledger(&store, key, &self.agent_ledger);
+        self.agent_ledger_saved = (generation, std::time::Instant::now());
+    }
+
+    fn store_agent_ledger(store: &Path, key: String, ledger: &crate::agent_lane::AgentLedger) {
         let result = crate::workspace::update_json_store::<crate::agent_lane::AgentLedger, _>(
-            &store,
+            store,
             |map| {
                 if ledger.is_empty() {
                     map.remove(&key);
@@ -3973,7 +4096,6 @@ impl App {
                 &format!("Could not save the agent review queue: {e}"),
             );
         }
-        self.agent_ledger_saved = (generation, std::time::Instant::now());
     }
 }
 

@@ -19,6 +19,17 @@ pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
 
+/// An auto-inserted closing bracket or quote eligible for type-over (#986).
+/// Tracked while edits stay inside `(open_col, close_col]` on `row` and
+/// `auto_closers_seq == edit_seq` (VS Code `editor.autoClosingOvertype: "auto"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCloser {
+    row: usize,
+    open_col: usize,
+    close_col: usize,
+    ch: char,
+}
+
 mod align;
 mod brackets;
 mod comments;
@@ -296,6 +307,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
+    /// A number no other tab of this run shares, so the tab strip can
+    /// remember which tab was active before the current one even as tabs
+    /// move and close (see `EditorTabs::recent`).
+    pub(crate) tab_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -385,10 +400,6 @@ pub struct Editor {
     /// re-running the search (a regex compile included) over the whole buffer
     /// per frame is input lag on a large file.
     ruler_search_cache: Option<(u64, String, crate::search::SearchOpts, Vec<usize>)>,
-    /// Overview ruler: each line's first visual row in wrap mode, text rows
-    /// only, keyed by `(edit_seq, wrap width)`. Comment-box rows are few and
-    /// change without an edit, so they are added at mapping time instead.
-    ruler_starts_cache: Option<(u64, usize, Vec<usize>)>,
     /// The caret's bracket-match highlight, keyed by `(edit_seq,
     /// highlight_generation, caret, protected_current)`: see
     /// `cached_bracket_match_pair`.
@@ -409,10 +420,17 @@ pub struct Editor {
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
     pub git_head_lines: Option<PackedLines>,
+    /// Index (staged) baseline for the git gutter: the index version's lines.
+    /// `None` when the file is untracked, outside a repo, or not in the index.
+    pub git_index_lines: Option<PackedLines>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
     pub git_baseline_for: Option<PathBuf>,
+    /// The path `git_index_lines` was fetched for, its own marker: staging
+    /// moves the index without the file path or HEAD changing, so the index
+    /// sweep is gated separately from the HEAD sweep (see `git_baseline_for`).
+    pub git_index_for: Option<PathBuf>,
     /// Per 0-based buffer line, how it differs from HEAD. Recomputed from
     /// `git_head_lines` vs `lines` whenever `edit_seq` moves (the diff is a
     /// whole-file Myers pass, so it runs once per edit-batch, not per frame).
@@ -442,6 +460,13 @@ pub struct Editor {
     /// there with no edits since — a pre-existing `()` in the file must
     /// never lose both sides to one backspace (#122 review).
     auto_pair_at: Option<(usize, usize, u64)>,
+    /// Auto-inserted closing brackets/quotes still eligible for type-over
+    /// (#986): pre-existing or manually typed closers are never typed over.
+    auto_closers: Vec<AutoCloser>,
+    /// `edit_seq` at which `auto_closers` was last synchronized; any untracked
+    /// edit (undo, paste, newline, reload, formatting) bumps `edit_seq` and
+    /// immediately invalidates the list.
+    auto_closers_seq: u64,
     /// The `edit_seq` and caret places after the last multi-cursor
     /// keystroke that inserted pairs (#1597): while nothing has edited or
     /// moved since, a multi-cursor Backspace inside an empty pair takes both
@@ -509,6 +534,11 @@ pub struct Editor {
     /// buffer changes (alongside `hscroll_content_cols`). Drives the vertical
     /// scrollbar's extent in wrap mode without an O(total chars) sweep/frame.
     wrap_total_cache: Vec<(usize, usize)>,
+    /// Fenwick trees (Binary Indexed Trees) of per-line wrapped row counts for
+    /// up to two active widths (e.g. `W` and `W - 1` when probing vertical
+    /// scrollbar overflow), keyed by `(edit_seq, width, fold_sig)` for O(log N)
+    /// prefix sums, binary-lifting row lookups, and single-line typing updates.
+    wrap_fenwick: std::cell::RefCell<[Option<WrapFenwick>; 2]>,
     /// Horizontal scroll offset in CHARACTERS. Long lines (e.g. minified
     /// JS, base64 blobs in HTML) need to scroll right so search hits and
     /// cursor positions deep in a line are reachable. The render slices
@@ -1167,7 +1197,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            tab_id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
@@ -1189,12 +1221,13 @@ impl Editor {
             mirrored_step: None,
             mirror_caret: None,
             ruler_search_cache: None,
-            ruler_starts_cache: None,
             bracket_pair_cache: None,
             collab_synced_seq: 0,
             collab_doc_gen: 0,
             git_head_lines: None,
+            git_index_lines: None,
             git_baseline_for: None,
+            git_index_for: None,
             git_marks: std::collections::HashMap::new(),
             git_marks_seq: u64::MAX,
             auto_close_pairs: true,
@@ -1202,6 +1235,8 @@ impl Editor {
             save_cleanup: SaveCleanup::default(),
             auto_close_tags: true,
             auto_pair_at: None,
+            auto_closers: Vec::new(),
+            auto_closers_seq: 0,
             multi_auto_pair: None,
             multi_typing: None,
             conflicts: Vec::new(),
@@ -1218,6 +1253,7 @@ impl Editor {
             scroll: 0,
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
+            wrap_fenwick: std::cell::RefCell::new([None, None]),
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
@@ -1411,17 +1447,43 @@ impl Editor {
         self.sync_bookmarks_to_buffer();
     }
 
+    /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
+    /// modified in place without changing `self.lines.len()`: preserves and
+    /// updates fresh `self.wrap_fenwick` slots in O(log N) instead of forcing
+    /// an O(N) wrap rebuild on the next render. Deferred during bulk paste
+    /// (`bookmark_sync_paused`) so long single-line pastes do not re-wrap
+    /// quadratically per inserted character.
+    pub(super) fn mark_single_line_changed(&mut self, row: usize) {
+        let prev_seq = self.edit_seq;
+        self.mark_buffer_changed();
+        if !self.bookmark_sync_paused {
+            self.update_wrap_fenwick_line(row, prev_seq);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn lines_for_test(&self) -> &[String] {
         &self.lines
     }
 
     fn line_char_len(&self, row: usize) -> usize {
-        self.lines.get(row).map(|s| s.chars().count()).unwrap_or(0)
+        self.lines
+            .get(row)
+            .map(|s| {
+                if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.chars().count()
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn byte_index(&self, row: usize, col: usize) -> usize {
         let line = &self.lines[row];
+        if line.is_ascii() {
+            return col.min(line.len());
+        }
         line.char_indices()
             .nth(col)
             .map(|(i, _)| i)

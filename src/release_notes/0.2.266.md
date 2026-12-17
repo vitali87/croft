@@ -1,0 +1,2 @@
+feature: Added a custom zero-allocation ANSI terminal compositor (`CroftAnsiBackend`) with independent fg/bg/modifier SGR delta tracking, relative cursor moves, allowlisted ECMA-48 REP compression, and single-syscall synchronized frame flushing, plus Kitty 2-layer z=1 minimap viewport updates and off-thread minimap PNG encoding.
+fix: Accelerated editor typing, soft-wrap layout, search, Quick Open, git status/diff gutters, terminal trigger scanning, LSP incremental sync and decoration debouncing, and idle wakeup cadence across large workspaces and high-RTT SSH links.

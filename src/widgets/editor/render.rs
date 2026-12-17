@@ -281,10 +281,18 @@ fn merge_overlay_into<'a>(
     }
     scratch.clear();
     scratch.reserve(base.len() + over.len());
+    // Both `base` and `over` arrive sorted by `start` and non-overlapping.
+    // Advance the overlay cursor monotonically so each span is visited O(1)
+    // times instead of O(B * O).
+    let mut oi = 0usize;
     for b in base {
-        // Emit the parts of this base span not covered by any overlay span.
+        while oi < over.len() && over[oi].end <= b.start {
+            oi += 1;
+        }
         let mut cur = b.start;
-        for o in over.iter().filter(|o| o.end > b.start && o.start < b.end) {
+        let mut j = oi;
+        while j < over.len() && over[j].start < b.end {
+            let o = &over[j];
             if o.start > cur {
                 scratch.push(HiSpan {
                     start: cur,
@@ -296,6 +304,7 @@ fn merge_overlay_into<'a>(
             if cur >= b.end {
                 break;
             }
+            j += 1;
         }
         if cur < b.end {
             scratch.push(HiSpan {
@@ -312,29 +321,34 @@ fn merge_overlay_into<'a>(
     // would silently stop the moment an LSP attached. Carve those ranges out
     // of each overlay span instead. Keywords are BOLD as well, so the tag
     // test is the tag hue, not BOLD alone.
+    let mut bi = 0usize;
     for o in over {
+        while bi < base.len() && base[bi].end <= o.start {
+            bi += 1;
+        }
         let mut cur = o.start;
-        for k in base
-            .iter()
-            .filter(|b| crate::highlight::is_comment_tag_style(b.style))
-            .filter(|k| k.end > o.start && k.start < o.end)
-        {
-            if k.start > cur {
+        let mut j = bi;
+        while j < base.len() && base[j].start < o.end {
+            let k = &base[j];
+            if crate::highlight::is_comment_tag_style(k.style) {
+                if k.start > cur {
+                    scratch.push(HiSpan {
+                        start: cur,
+                        end: k.start,
+                        style: o.style,
+                    });
+                }
                 scratch.push(HiSpan {
-                    start: cur,
-                    end: k.start,
-                    style: o.style,
+                    start: k.start.max(o.start),
+                    end: k.end.min(o.end),
+                    style: k.style,
                 });
+                cur = cur.max(k.end);
+                if cur >= o.end {
+                    break;
+                }
             }
-            scratch.push(HiSpan {
-                start: k.start.max(o.start),
-                end: k.end.min(o.end),
-                style: k.style,
-            });
-            cur = cur.max(k.end);
-            if cur >= o.end {
-                break;
-            }
+            j += 1;
         }
         if cur < o.end {
             scratch.push(HiSpan {
@@ -344,7 +358,7 @@ fn merge_overlay_into<'a>(
             });
         }
     }
-    scratch.sort_by_key(|s| s.start);
+    scratch.sort_unstable_by_key(|s| s.start);
     scratch.as_slice()
 }
 
@@ -1475,9 +1489,12 @@ impl Editor {
         // as a first cut, the colour already disambiguates.
         if first_row && let Some(mark) = self.git_marks.get(&line_idx) {
             let color = match mark {
-                GitMark::Added => self.theme.git_added(),
-                GitMark::Modified => self.theme.git_modified(),
-                GitMark::Deleted => self.theme.git_deleted(),
+                GitMark::Added { staged: false } => self.theme.git_added(),
+                GitMark::Added { staged: true } => self.theme.git_added_staged(),
+                GitMark::Modified { staged: false } => self.theme.git_modified(),
+                GitMark::Modified { staged: true } => self.theme.git_modified_staged(),
+                GitMark::Deleted { staged: false } => self.theme.git_deleted(),
+                GitMark::Deleted { staged: true } => self.theme.git_deleted_staged(),
             };
             // ┃ heavy vertical; ▎ left quarter block on a `surfaces`
             // theme, a crisp stripe on the cell edge rather than a line
@@ -2492,14 +2509,18 @@ impl RowCells {
     ) {
         self.start = start;
         self.before.clear();
-        self.before.push(0);
-        let mut cells = 0;
-        // Tab stops count from the row's left edge, `origin` cells before its
-        // first character. A grapheme cluster's first character takes the
-        // whole cluster's cells and the rest none ([`char_cells_from`]).
-        for (_, w) in char_cells_from(text, origin) {
-            cells += w;
-            self.before.push(cells);
+        // Fast path: printable ASCII without tabs is strictly 1 display cell
+        // per character (documented invariant: empty `before` means 1:1).
+        if !(text.is_ascii() && !text.bytes().any(|b| b == b'\t' || b < 0x20 || b == 0x7f)) {
+            self.before.push(0);
+            let mut cells = 0;
+            // Tab stops count from the row's left edge, `origin` cells before its
+            // first character. A grapheme cluster's first character takes the
+            // whole cluster's cells and the rest none ([`char_cells_from`]).
+            for (_, w) in char_cells_from(text, origin) {
+                cells += w;
+                self.before.push(cells);
+            }
         }
         self.hints.clear();
         self.hints.extend(hints);
@@ -2510,6 +2531,9 @@ impl RowCells {
     /// where the selection's newline cell sits.
     pub(super) fn text_before(&self, col: usize) -> usize {
         let i = col.saturating_sub(self.start);
+        if self.before.is_empty() {
+            return i;
+        }
         match self.before.get(i) {
             Some(&cells) => cells,
             None => {
@@ -2703,15 +2727,30 @@ pub(super) fn paint_selection_occurrences(
     row: &RowCells,
     theme: crate::theme::Theme,
 ) {
-    if needle.is_empty() {
+    if needle.is_empty() || needle.len() > raw_line.len() {
         return;
     }
     let bg = theme.ui(Color::Rgb(0x37, 0x61, 0x8e));
-    let needle_cols = needle.chars().count();
+    let ascii = raw_line.is_ascii();
+    let needle_cols = if needle.is_ascii() {
+        needle.len()
+    } else {
+        needle.chars().count()
+    };
+    let finder = memchr::memmem::Finder::new(needle.as_bytes());
+    let bytes = raw_line.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = raw_line[search_from..].find(needle) {
+    let mut prev_byte = 0usize;
+    let mut prev_char = 0usize;
+    while let Some(rel) = finder.find(&bytes[search_from..]) {
         let byte_start = search_from + rel;
-        let char_start = raw_line[..byte_start].chars().count();
+        let char_start = if ascii {
+            byte_start
+        } else {
+            prev_char += raw_line[prev_byte..byte_start].chars().count();
+            prev_byte = byte_start;
+            prev_char
+        };
         for absolute in char_start.max(row.start)..char_start + needle_cols {
             if !paint_row_cells(buf, text_x, y, text_width, row, absolute, |s| s.bg(bg)) {
                 break;

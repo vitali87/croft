@@ -189,9 +189,19 @@ impl EditorTabs {
     /// `skip` exempts paths from the sweep: a collab guest never reloads
     /// shared files from disk — its replica is authoritative, and the
     /// owner's own reload reaches it as ops (docs/MULTIPLAYER.md, Phase D).
+    #[cfg(test)]
     pub fn reload_externally_changed_tabs(
         &mut self,
         skip: &dyn Fn(&Path) -> bool,
+    ) -> ExternalReloadReport {
+        self.reload_externally_changed_tabs_with(skip, &mut |_| {})
+    }
+
+    /// Observe changed tabs at the point of reload, including inactive groups.
+    pub fn reload_externally_changed_tabs_with(
+        &mut self,
+        skip: &dyn Fn(&Path) -> bool,
+        observe: &mut dyn FnMut(&Editor),
     ) -> ExternalReloadReport {
         let mut report = ExternalReloadReport::default();
         for ed in &mut self.editors {
@@ -204,7 +214,7 @@ impl EditorTabs {
                 continue;
             }
             let path = ed.path.clone();
-            match ed.reload_or_flag_conflict() {
+            match ed.reload_or_flag_conflict_with(observe) {
                 ExternalChange::Reloaded => {
                     if let Some(p) = path {
                         report.reloaded.push(p);
@@ -398,6 +408,22 @@ impl EditorTabs {
         kept
     }
 
+    /// Note the active tab in the recently-active list (called every frame
+    /// and before a close, so the list holds each tab the reader stopped on).
+    pub(super) fn sync_recent(&mut self) {
+        let Some(id) = self.editors.get(self.active).map(|e| e.tab_id) else {
+            return;
+        };
+        if self.tab_strip.recent.last() == Some(&id) {
+            return;
+        }
+        self.tab_strip.recent.retain(|r| *r != id);
+        self.tab_strip.recent.push(id);
+        if self.tab_strip.recent.len() > 64 {
+            self.tab_strip.recent.remove(0);
+        }
+    }
+
     /// Close the tab at `idx`. When more than one tab is open the tab is
     /// removed and `self.active` is shifted so it still points at a valid
     /// tab. When this is the last remaining tab it is reset to the blank
@@ -417,12 +443,29 @@ impl EditorTabs {
             self.active = 0;
             return true;
         }
+        self.sync_recent();
         let closed = self.editors.remove(idx);
         self.release_bookmarks(&closed);
+        let was_active = idx == self.active;
         if self.active > idx {
             self.active -= 1;
         } else if self.active >= self.editors.len() {
             self.active = self.editors.len() - 1;
+        }
+        self.tab_strip
+            .recent
+            .retain(|r| self.editors.iter().any(|e| e.tab_id == *r));
+        // Closing the active tab goes back to the one active before it, not
+        // to the neighbour that slid into its place.
+        if was_active
+            && let Some(back) = self
+                .tab_strip
+                .recent
+                .iter()
+                .rev()
+                .find_map(|r| self.editors.iter().position(|e| e.tab_id == *r))
+        {
+            self.active = back;
         }
         for (i, ed) in self.editors.iter_mut().enumerate() {
             ed.focused = i == self.active;
@@ -1529,6 +1572,10 @@ impl DerefMut for EditorTabs {
 /// The tab strip's scroll position and button, see `EditorTabs::tab_strip`.
 #[derive(Default)]
 pub(super) struct TabStripState {
+    /// The `tab_id`s of the tabs that were active, the active one last: what
+    /// closing the active tab falls back to (VS Code's
+    /// `focusRecentEditorAfterClose`). Brought up to date each frame.
+    pub(super) recent: Vec<u64>,
     /// Index of the first tab drawn in the strip: it scrolls by tab when
     /// there are more of them than fit (wheel over the strip, or the active
     /// tab changing).
@@ -1708,6 +1755,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
 
 impl Widget for &mut EditorTabs {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.sync_recent();
         self.last_full_area = area;
         if area.height == 0 || area.width == 0 {
             // Ctrl+Shift+J maximises the terminal pane, which collapses

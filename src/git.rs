@@ -256,6 +256,12 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolve the index through Git so linked worktrees use their own file.
+pub fn index_path(root: &Path) -> Option<PathBuf> {
+    let path = run_git(root, &["rev-parse", "--git-path", "index"]).ok()?;
+    Some(root.join(path))
+}
+
 fn run_git(path: &Path, args: &[&str]) -> std::io::Result<String> {
     let path_str = path
         .to_str()

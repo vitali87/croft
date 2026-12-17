@@ -429,12 +429,30 @@ impl App {
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
         let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
-        // What each tab held, for an agent's first write it is about to
-        // replace (#1051).
-        self.stash_pre_agent_buffers();
-        let mut report = self.editor.reload_externally_changed_tabs(&skip);
+        let started = self.agent_work_started();
+        if started.is_none() {
+            self.pre_agent_buffers.clear();
+        }
+        let buffers = &mut self.pre_agent_buffers;
+        let mut observe = |ed: &crate::widgets::editor::Editor| {
+            if let Some(started) = started
+                && let Some((stamp, size)) = ed.disk_stamp()
+                && stamp < started
+                && size <= crate::agent_lane::MAX_HASH_BYTES
+                && let Some(path) = &ed.path
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    buffers.entry(pre_agent_key(path))
+                && let Some(bytes) = ed.bytes_before_external_change()
+                && bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+            {
+                slot.insert(bytes);
+            }
+        };
+        let mut report = self
+            .editor
+            .reload_externally_changed_tabs_with(&skip, &mut observe);
         for group in self.editor_layout.inactive_groups_mut() {
-            let extra = group.reload_externally_changed_tabs(&skip);
+            let extra = group.reload_externally_changed_tabs_with(&skip, &mut observe);
             report.reloaded.extend(extra.reloaded);
             report.conflicts.extend(extra.conflicts);
             report.failed.extend(extra.failed);
@@ -585,6 +603,11 @@ impl App {
             if poll.finder_relevant {
                 self.kick_file_finder_index_rebuild();
             }
+        }
+        // A root manifest no watch covers (the root is a boundary dir on
+        // macOS) refreshes Dependencies through the same debounce (#1074).
+        if poll.manifest_changed {
+            self.schedule_dependencies_refresh();
         }
         // Git used outside croft writes only to git's own folder, which the
         // watcher skips: a few stamps there, on the same cadence (#2577).
@@ -857,9 +880,21 @@ impl App {
         // is hidden and dropped from the ⋯ menu (the rule every reference editor
         // follows). The fetch only fires when the section is actually shown. ---
         // Compared in place: the root is copied only when it moved (#2062).
+        if self
+            .deps_refresh_at
+            .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.invalidate_dependencies();
+        }
         if self.deps_fetched.as_ref() != Some(&self.tree.root) {
+            self.deps_refresh_at = None;
+            self.deps_refetch_queued = false;
             let root = self.tree.root.clone();
             self.deps_fetched = Some(root.clone());
+            // Stamped before detection reads them, so a write from here on
+            // is seen by the poll even where no watch covers the root (#1074).
+            self.fs_watch
+                .watch_manifests(&crate::dependencies::root_manifest_paths(&root));
             self.dep_ecosystems = crate::dependencies::detect_ecosystems(&root);
             self.dependencies
                 .set_header(crate::widgets::dependencies::header_label(
@@ -903,6 +938,12 @@ impl App {
                 None => self.dependencies.set_failed(),
             }
             changed = true;
+            // A manifest change arrived while this lookup was still running:
+            // run one fresh lookup now that the previous job finished instead
+            // of spawning overlapping `cargo metadata` processes (#1074).
+            if std::mem::take(&mut self.deps_refetch_queued) {
+                self.deps_fetched = None;
+            }
         }
 
         // --- AGENT LANE: the first frame drew its rows without their
@@ -1123,7 +1164,7 @@ impl App {
         if now_visible {
             match view {
                 ExplorerView::Timeline => self.timeline_fetched = None,
-                ExplorerView::Dependencies => self.deps_fetched = None,
+                ExplorerView::Dependencies => self.invalidate_dependencies(),
                 _ => {}
             }
         }
@@ -1222,22 +1263,52 @@ impl App {
         {
             return *counts;
         }
-        let counts = self.agent_lane_texts(agent, row).ok().map(|texts| {
-            let before: Vec<&str> = texts.before.lines().collect();
-            let after: Vec<&str> = texts.after.lines().collect();
-            let diff = similar::TextDiff::from_slices(&before, &after);
-            let (mut added, mut removed) = (0, 0);
-            for change in diff.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => added += 1,
-                    similar::ChangeTag::Delete => removed += 1,
-                    similar::ChangeTag::Equal => {}
-                }
-            }
-            (added, removed)
+        if self.lane_count_job.is_some() {
+            return None;
+        }
+        let history_root = self.history_root.clone();
+        let row = row.clone();
+        let name = agent.to_owned();
+        let job = crate::jobs::Job::spawn("agent diff count", crate::jobs::Start::Now, move || {
+            Self::read_lane_texts(&history_root, key.encoding, &name, &row)
+                .ok()
+                .map(|texts| {
+                    let before: Vec<&str> = texts.before.lines().collect();
+                    let after: Vec<&str> = texts.after.lines().collect();
+                    let diff = similar::TextDiff::from_slices(&before, &after);
+                    let (mut added, mut removed) = (0, 0);
+                    for change in diff.iter_all_changes() {
+                        match change.tag() {
+                            similar::ChangeTag::Insert => added += 1,
+                            similar::ChangeTag::Delete => removed += 1,
+                            similar::ChangeTag::Equal => {}
+                        }
+                    }
+                    (added, removed)
+                })
+        })
+        .ok()?;
+        self.lane_count_job = Some(LaneCountJob {
+            row: cache_key,
+            key,
+            job,
         });
-        self.lane_change_counts.insert(cache_key, (key, counts));
-        counts
+        None
+    }
+
+    pub(super) fn poll_lane_count(&mut self) -> bool {
+        let Some(pending) = &self.lane_count_job else {
+            return false;
+        };
+        let counts = match pending.job.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(result) => result,
+            crate::jobs::Poll::Died => None,
+        };
+        if let Some(done) = self.lane_count_job.take() {
+            self.lane_change_counts.insert(done.row, (done.key, counts));
+        }
+        true
     }
 
     /// Cmd+K V (#345): make the AGENT LANE section visible and open, on the
@@ -1439,6 +1510,16 @@ impl App {
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.
             self.refresh_open_diff_views(false, &[], &drain.changed_files);
+            let touched_manifest = drain
+                .changed_files
+                .iter()
+                .chain(drain.created_files.iter())
+                .chain(drain.moved_in.iter())
+                .chain(drain.vanished.iter())
+                .any(|p| crate::dependencies::is_manifest_or_lockfile(&self.tree.root, p));
+            if touched_manifest {
+                self.schedule_dependencies_refresh();
+            }
         }
         // Attribute the writes to whichever agents were working when they
         // landed (#345). Done after the reload so an agent's write to the
@@ -1468,10 +1549,42 @@ impl App {
                     "File watcher overflowed: some agent changes may be missing from the review queue",
                 );
             }
+            self.schedule_dependencies_refresh();
         }
         let polled = self.poll_filesystem_changes();
         let baselines_landed = self.poll_pre_agent_reads();
-        drain.got_any || init_changed || polled || baselines_landed
+        let counts_landed = self.poll_lane_count();
+        if counts_landed || baselines_landed {
+            self.refresh_lane_picker();
+        }
+        counts_landed || drain.got_any || init_changed || polled || baselines_landed
+    }
+
+    /// Schedule a debounced refresh of the Explorer's Dependencies section
+    /// after an external manifest/lockfile change on disk (#1074).
+    pub(super) fn schedule_dependencies_refresh(&mut self) {
+        const DEPS_REFRESH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
+        self.deps_refresh_at = Some(std::time::Instant::now() + DEPS_REFRESH_DEBOUNCE);
+    }
+
+    /// Trigger a Dependencies refresh without spawning a concurrent lookup
+    /// while one is already running for the current workspace root (#1074).
+    pub(super) fn invalidate_dependencies(&mut self) {
+        self.deps_refresh_at = None;
+        if self.deps_fetch.is_some() && self.deps_fetched.as_ref() == Some(&self.tree.root) {
+            self.deps_refetch_queued = true;
+        } else {
+            self.deps_fetched = None;
+            self.deps_refetch_queued = false;
+        }
+    }
+
+    /// Immediately invalidate the cached Dependencies list when `path` is a
+    /// manifest or lockfile saved from croft (#1074).
+    pub(super) fn refresh_dependencies_if_manifest(&mut self, path: &Path) {
+        if crate::dependencies::is_manifest_or_lockfile(&self.tree.root, path) {
+            self.invalidate_dependencies();
+        }
     }
 
     /// Tell the language servers about files that changed on disk (#908):
@@ -2210,6 +2323,18 @@ impl App {
     }
 
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+        let leaving = agent_ledger_key(self.workspace_root());
+        if self
+            .pre_agent_jobs
+            .iter()
+            .any(|(owner, _, _)| *owner == leaving)
+        {
+            self.pending_ledgers
+                .insert(leaving, self.agent_ledger.clone());
+        }
+        self.pre_agent_buffers.clear();
+        self.lane_change_counts.clear();
+        self.lane_count_job = None;
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         let display = new_root.display().to_string();
@@ -2308,7 +2433,11 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        self.agent_ledger = self.load_agent_ledger(&new_root);
+        self.agent_ledger = self
+            .pending_ledgers
+            .remove(&agent_ledger_key(&new_root))
+            .unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        self.agent_ledger_saved = (self.agent_ledger.generation(), std::time::Instant::now());
         self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).
