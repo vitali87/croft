@@ -3388,6 +3388,30 @@ fn act_on_rows(
     (out, sh_git(root, &["show", ":f.txt"]))
 }
 
+#[test]
+fn stage_hunk_checks_index_identity_again_when_applying_a_gutter_deletion() {
+    let disk = "A\nC\nD\n";
+    let head = "A\nB\nC\nD\n";
+    let staged = "A\nB\nC\nD\nextra\n";
+    let tmp = repo_with_three_versions(head, staged, disk);
+    let root = tmp.path();
+    let (old, work, rows) = head_to_work_rows(root);
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &old,
+        work: &work,
+        rows: &rows,
+        picked: (1, 1),
+        whole_hunks: true,
+        action: HunkAction::Stage,
+    };
+    assert_eq!(
+        apply_hunk_at_snapshot(root, &req, Some(index_fingerprint(head.as_bytes()))),
+        Err(REFUSE_INDEX.into())
+    );
+    assert_eq!(sh_git(root, &["show", ":f.txt"]), staged);
+}
+
 /// #1090: the issue's repro. With only GAMMA staged, S on the hunk stages
 /// the rest and U on it unstages everything, instead of "patch does not
 /// apply".

@@ -424,6 +424,8 @@ pub struct Editor {
     /// Index (staged) baseline for the git gutter: the index version's lines.
     /// `None` when the file is untracked, outside a repo, or not in the index.
     pub git_index_lines: Option<std::sync::Arc<PackedLines>>,
+    /// Identity of the original bytes used to compute index-relative marks.
+    pub git_index_fingerprint: Option<[u8; 32]>,
     staged_diff: Option<std::sync::Arc<gutter::StagedDiff>>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
@@ -1265,6 +1267,7 @@ impl Editor {
             collab_doc_gen: 0,
             git_head_lines: None,
             git_index_lines: None,
+            git_index_fingerprint: None,
             staged_diff: None,
             git_baseline_for: None,
             git_index_for: None,

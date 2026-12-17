@@ -715,6 +715,7 @@ impl Editor {
     /// to recompute on the next render.
     pub fn set_git_index_lines(&mut self, path: PathBuf, index: Option<PackedLines>) {
         self.git_index_for = Some(path);
+        self.git_index_fingerprint = None;
         self.git_index_lines = index.map(std::sync::Arc::new);
         self.staged_diff = None;
         self.git_marks_job = None;
