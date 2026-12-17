@@ -56,6 +56,13 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
         // `cargo llvm-cov [TESTNAME] [-- <libtest args>]`, as `cargo test`,
         // a suite anchored as its plain run anchors it.
         Runner::Cargo => {
+            if let Some(filter) = coverage_doctest_filter(runner, scope) {
+                return vec![
+                    String::from("--doc"),
+                    String::from("--"),
+                    filter.to_string(),
+                ];
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {
@@ -78,6 +85,15 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
         // Refused before any argv is built (see run_coverage).
         Runner::Codeql => Vec::new(),
     }
+}
+
+/// The doctest filter of a coverage run scoped to one Rust doctest (#1383),
+/// to which [`run_coverage`] appends the doctest's skip arguments so only it
+/// runs and only it is measured.
+pub(super) fn coverage_doctest_filter(runner: Runner, scope: &CoverageScope) -> Option<&str> {
+    (runner == Runner::Cargo && scope.exact && !scope.suite)
+        .then(|| cargo_doctest_filter(&scope.name))
+        .flatten()
 }
 
 /// The run-everything argv with coverage on, writing LCOV into `dir`. Each
@@ -233,7 +249,22 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
     }
     let mut args = coverage_args(runner, &dir);
     match scope {
-        Some(scope) => args.extend(coverage_scope_args(runner, scope)),
+        Some(scope) => {
+            args.extend(coverage_scope_args(runner, scope));
+            // The doctest filter also catches other doctests; their tests
+            // must not run, or their code lands in this one's report.
+            if let Some(filter) = coverage_doctest_filter(runner, scope) {
+                let list = cargo_doctest_list_cmd(root, filter);
+                match cargo_doctest_skip_args(tx, list, &scope.name) {
+                    Some(skips) => args.extend(skips),
+                    None => {
+                        tx.send(TestResponse::Coverage(Err(CoverageError::NoReport)));
+                        tx.send(TestResponse::Finished { ok: Some(false) });
+                        return;
+                    }
+                }
+            }
+        }
         // The other runners run everything by default; `go test` only the
         // package in the current directory.
         None if runner == Runner::Go => args.push(String::from("./...")),

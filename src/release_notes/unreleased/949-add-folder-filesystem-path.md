@@ -1,0 +1,1 @@
+fix: allow "Workspaces: Add Folder to Workspace" and the directory jump popup to complete and accept typed filesystem paths (`/`, `~`, `./`, `../`) directly from disk even when `zoxide` is absent, title add-folder mode "Add Folder to Workspace", and keep `y`/`n` in typed paths from triggering the zoxide install prompt (#949).

@@ -226,8 +226,15 @@ impl Editor {
     /// name — the app runs it. Same geometry as the fold chevron, one cell
     /// left (`inner.x`, the sign margin the breakpoint dot shares).
     pub fn test_glyph_at(&self, col: u16, row: u16) -> Option<String> {
-        match self.sign_glyph(self.sign_line_at(col, row)?) {
-            Some(SignGlyph::TestPlay(name)) => Some(name.to_owned()),
+        self.test_glyph_with_line_at(col, row).map(|(name, _)| name)
+    }
+
+    /// Like [`Self::test_glyph_at`], also returning the 0-based buffer line
+    /// index of the clicked test definition (#1071).
+    pub fn test_glyph_with_line_at(&self, col: u16, row: u16) -> Option<(String, usize)> {
+        let line = self.sign_line_at(col, row)?;
+        match self.sign_glyph(line) {
+            Some(SignGlyph::TestPlay(name)) => Some((name.to_owned(), line)),
             _ => None,
         }
     }

@@ -1,0 +1,1 @@
+- Run Test at Cursor and the editor gutter play glyph build an exact pytest node ID (`file.py::[Class::]test_fn`) so parametrized functions and names shared across files run only that function instead of falling back to `pytest -k`.
