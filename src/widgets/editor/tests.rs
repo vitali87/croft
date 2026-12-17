@@ -3564,6 +3564,178 @@ fn a_column_wider_than_a_narrow_pane_is_drawn_clipped() {
 }
 
 #[test]
+fn xlsx_manual_consent_precedes_writes_and_bulk_saves_never_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_calc(
+        dir.path(),
+        "manual.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+        true,
+    );
+    let original = std::fs::read(&path).unwrap();
+    let mut ed = Editor::new();
+    ed.open(&path).unwrap();
+    let view = ed.sheet.as_mut().unwrap();
+    view.sheets[0].set_cell(0, 0, String::from("4"));
+    view.cell_edits.push((0, 0, 0));
+    view.dirty = true;
+    ed.set_dirty(true);
+    for direct in [false, false, true] {
+        let err = ed.sheet_save(false, direct).expect_err("must confirm");
+        assert!(err.to_string().contains("Manual calculation"));
+        assert!(ed.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    ed.sheet_save(false, true).unwrap();
+    assert!(!ed.dirty);
+    assert!(ed.status.contains("Recalculate"));
+    assert_eq!(
+        crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
+        "4"
+    );
+}
+
+#[test]
+fn xlsx_disk_confirmation_never_overwrites_a_new_formula_or_clears_manual_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        let write = |formula: &str| {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1"><v>1</v></c></row>
+            <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>{formula}</f><v>6</v></c></row>
+            </sheetData></worksheet>"#
+            );
+            crate::sheet::tests::formatted_report_with_calc(
+                dir.path(),
+                "conflict.xlsx",
+                false,
+                "",
+                Some(&xml),
+                manual,
+            )
+        };
+        let path = write("A2*2");
+        let mut ed = Editor::new();
+        ed.open(&path).unwrap();
+        let col = usize::from(!manual);
+        let view = ed.sheet.as_mut().unwrap();
+        view.sheets[0].set_cell(0, col, String::from("9"));
+        view.cell_edits.push((0, 0, col));
+        view.dirty = true;
+        ed.set_dirty(true);
+        assert_eq!(ed.sheet_save(false, true).is_err(), manual);
+        assert!(ed.dirty);
+        write("A2*3+100");
+        assert!(matches!(
+            ed.sheet_save(false, true),
+            Ok(SaveOutcome::DiskConflict)
+        ));
+        write("A2*4+200");
+        assert!(matches!(
+            ed.sheet_save(true, true),
+            Ok(SaveOutcome::DiskConflict)
+        ));
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(ed.sheet_save(true, true).is_err(), manual);
+        assert!(ed.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        ed.sheet_save(false, true).unwrap();
+        assert!(!ed.dirty);
+        assert_eq!(
+            crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, col),
+            "9"
+        );
+    }
+}
+
+#[test]
+fn xlsx_array_edits_remain_pending_while_neighboring_cells_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_grid(
+        dir.path(),
+        "array.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="C2"><f t="array" ref="C2:D3">A2:B3*2</f><v>6</v></c><c r="D2"><v>4</v></c></row>
+        <row r="3"><c r="C3"><v>8</v></c><c r="D3"><v>10</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    );
+    let mut ed = Editor::new();
+    ed.open(&path).unwrap();
+    let view = ed.sheet.as_mut().unwrap();
+    view.sheets[0].set_cell(0, 0, String::from("4"));
+    view.sheets[0].set_cell(1, 3, String::from("55"));
+    view.cell_edits.extend([(0, 0, 0), (0, 1, 3)]);
+    view.dirty = true;
+    ed.set_dirty(true);
+    for _ in 0..2 {
+        ed.sheet_save(false, true).unwrap();
+        assert!(ed.dirty);
+        assert!(ed.status.contains("Report!D3"), "{}", ed.status);
+        let view = ed.sheet.as_ref().unwrap();
+        assert_eq!(view.cell_edits, [(0, 1, 3)]);
+        assert_eq!(view.sheets[0].cell(1, 3), "55");
+        assert_eq!(
+            crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
+            "4"
+        );
+    }
+    let (_, cells) = ed.sheet_backup().unwrap();
+    let mut reopened = Editor::new();
+    reopened.open(&path).unwrap();
+    assert!(reopened.restore_sheet_edits(None, &cells, true).is_empty());
+    assert_eq!(reopened.sheet.as_ref().unwrap().sheets[0].cell(1, 3), "55");
+    reopened.sheet_save(false, true).unwrap();
+    assert!(reopened.dirty);
+    assert!(reopened.status.contains("Report!D3"));
+}
+
+#[test]
+fn xlsx_backups_keep_workbook_addresses_across_grid_origin_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = crate::sheet::tests::formatted_report_with_grid(
+        dir.path(),
+        "restore.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1"><f>B3+1</f></c></row>
+            <row r="2"><c r="B2"><v>11</v></c></row>
+            <row r="3"><c r="B3"><v>22</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    );
+    let mut ed = Editor::new();
+    ed.sheet = Some(crate::sheet::open_sheet(&file).unwrap());
+    let data = &ed.sheet.as_ref().unwrap().sheets[0];
+    assert_eq!(data.origin, (0, 0));
+    assert_eq!(data.value_origin, Some((1, 1)));
+    let name = data.name.clone();
+    let legacy = [(name.clone(), 0, 0, String::from("55"))];
+    assert!(ed.restore_sheet_edits(None, &legacy, false).is_empty());
+    assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(1, 1), "55");
+    let (_, cells) = ed.sheet_backup().unwrap();
+    assert_eq!(cells, [(name, 1, 1, String::from("55"))]);
+    let data = &mut ed.sheet.as_mut().unwrap().sheets[0];
+    data.origin = (1, 1);
+    assert!(ed.restore_sheet_edits(None, &cells, true).is_empty());
+    assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(0, 0), "55");
+}
+
+#[test]
 fn a_wide_glyph_that_would_straddle_the_cell_edge_is_left_out() {
     let area = Rect::new(0, 0, 6, 1);
     let mut buf = ratatui::buffer::Buffer::empty(area);

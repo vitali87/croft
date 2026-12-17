@@ -855,6 +855,46 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
+#[test]
+fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_calc(
+        dir.path(),
+        "manual.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+        true,
+    );
+    let original = std::fs::read(&path).unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.handle_sheet_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.editor.dirty);
+    for _ in 0..2 {
+        app.save_all();
+        assert!(app.editor.dirty);
+        assert!(!app.editor.sheet.as_ref().unwrap().confirm_manual);
+        assert!(app.status.contains("Manual calculation"), "{}", app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    app.save();
+    assert!(app.editor.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
+        "4"
+    );
+}
+
 /// #178 / #1141: XLSX grid editing writes plain cells on first Cmd+S while
 /// holding formula overwrites until a second confirming Cmd+S, and clicking
 /// another cell commits the active edit.
@@ -3475,4 +3515,53 @@ tool = "now"
     app.status.clear();
     app.run_extension_command("tcmd.now");
     assert!(!app.status.contains("unavailable"), "{}", app.status);
+}
+
+/// #1125 (review): after a save, every formula whose cached total was
+/// cleared shows its formula in the open grid, the header row's included
+/// (a total above its inputs), and the columns widen for it.
+#[test]
+fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("totals.xlsx");
+    let mut book = umya_spreadsheet::new_file();
+    let ws = book.sheet_mut(0).unwrap();
+    ws.cell_mut((1u32, 1u32)).set_value("Total");
+    ws.cell_mut((2u32, 1u32))
+        .set_formula("SUM(B2:B3)")
+        .set_formula_result_default("5");
+    ws.cell_mut((1u32, 2u32)).set_value("a");
+    ws.cell_mut((2u32, 2u32)).set_value_number(2);
+    ws.cell_mut((1u32, 3u32)).set_value("b");
+    ws.cell_mut((2u32, 3u32)).set_value_number(3);
+    ws.cell_mut((1u32, 4u32)).set_value("double");
+    ws.cell_mut((2u32, 4u32))
+        .set_formula("B2*2")
+        .set_formula_result_default("4");
+    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&p).unwrap();
+    {
+        let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(s.headers, ["Total", "5"]);
+        assert_eq!(s.cell(2, 1), "4");
+    }
+    // a's amount (0,1) becomes 7.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Char('7'), KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty, "saved: {}", app.status);
+
+    let s = &app.editor.sheet.as_ref().unwrap().sheets[0];
+    assert_eq!(
+        s.headers,
+        ["Total", "=SUM(B2:B3)"],
+        "the header row's total"
+    );
+    assert_eq!(s.cell(0, 1), "7");
+    assert_eq!(s.cell(2, 1), "=B2*2");
+    assert!(s.col_widths[1] as usize >= "=SUM(B2:B3)".len());
 }

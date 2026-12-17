@@ -1955,7 +1955,7 @@ impl Editor {
     /// serialised with the delimiter the file was read with. Same
     /// disk-conflict contract as text saves; never the text choke point
     /// (#185).
-    pub fn sheet_save(&mut self, force: bool, overwrite_formulas: bool) -> Result<SaveOutcome> {
+    pub fn sheet_save(&mut self, force: bool, direct_save: bool) -> Result<SaveOutcome> {
         let Some(path) = self.path.clone() else {
             anyhow::bail!("No file open");
         };
@@ -1971,7 +1971,8 @@ impl Editor {
             }
             _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
         };
-        if !force && self.disk_changed_externally() {
+        let disk_changed = self.disk_changed_externally();
+        if delim.is_some() && !force && disk_changed {
             self.disk_conflict = true;
             return Ok(SaveOutcome::DiskConflict);
         }
@@ -1997,15 +1998,55 @@ impl Editor {
                 self.status = format!("Saved {}", path.display());
             }
             None => {
-                // xlsx (#178): apply exactly the edited cells through
-                // umya. `force` doubles as formula-overwrite consent, the
-                // same double-press contract as disk conflicts; skipped
-                // formula cells stay pending so the tab stays dirty.
-                let edits = view.cell_edits.clone();
-                let report =
-                    crate::sheet::save_xlsx_edits(&path, &view.sheets, &edits, overwrite_formulas)
-                        .map_err(|e| anyhow::anyhow!("Workbook save failed: {e}"))?;
-                if report.formula_skipped.is_empty() {
+                // Disk changes, formula replacement and clearing manual
+                // results each require their own confirmation. Use the
+                // exact bytes about to be patched, even if the stamp was reused.
+                let stamp = Self::disk_stamp_of(&path);
+                let raw = std::fs::read(&path)?;
+                let revision = crate::sheet::workbook_revision(&raw);
+                if disk_changed
+                    || view.conflict_revision.is_some()
+                    || view.warning_revision.is_some_and(|old| old != revision)
+                {
+                    view.warning_revision = None;
+                    view.confirm_formulas = false;
+                    view.confirm_manual = false;
+                    if !(direct_save && force && view.conflict_revision == Some(revision)) {
+                        self.disk_conflict = true;
+                        view.conflict_revision = Some(revision);
+                        return Ok(SaveOutcome::DiskConflict);
+                    }
+                    view.conflict_revision = None;
+                    self.disk_stamp = stamp;
+                    self.disk_conflict = false;
+                }
+                let overwrite_formulas = direct_save && view.confirm_formulas;
+                let allow_manual = direct_save && view.confirm_manual;
+                let report = match crate::sheet::save_xlsx_snapshot(
+                    &path,
+                    &view.sheets,
+                    &view.cell_edits,
+                    overwrite_formulas,
+                    allow_manual,
+                    &raw,
+                    &mut crate::sheet::FormulaBudget::new(),
+                ) {
+                    Ok(report) => report,
+                    Err(e) if e == crate::sheet::CONFIRM_MANUAL_RECALC => {
+                        view.confirm_manual = direct_save;
+                        view.confirm_formulas = overwrite_formulas;
+                        view.warning_revision = direct_save.then_some(revision);
+                        if direct_save {
+                            anyhow::bail!("{e} Save again to confirm.");
+                        }
+                        anyhow::bail!("{e} Save this workbook separately to confirm.");
+                    }
+                    Err(e) => anyhow::bail!("Workbook save failed: {e}"),
+                };
+                view.confirm_manual = false;
+                view.confirm_formulas = direct_save && !report.formula_skipped.is_empty();
+                view.warning_revision = view.confirm_formulas.then_some(report.revision);
+                if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
                     view.dirty = false;
                     self.status = format!(
@@ -2019,12 +2060,14 @@ impl Editor {
                     let names = &view.sheets;
                     view.cell_edits.retain(|&(si, r, c)| {
                         names.get(si).is_some_and(|d| {
-                            report.formula_skipped.contains(&format!(
+                            let address = format!(
                                 "{}!{}{}",
                                 d.name,
                                 crate::sheet::column_letters_pub(d.origin.1 + c as u32 + 1),
                                 d.origin.0 + r as u32 + 2
-                            ))
+                            );
+                            report.formula_skipped.contains(&address)
+                                || report.array_blocked.contains(&address)
                         })
                     });
                     view.dirty = true;
@@ -2040,6 +2083,56 @@ impl Editor {
                         },
                         report.formula_skipped.join(", ")
                     );
+                }
+                if !report.array_blocked.is_empty() {
+                    self.status = format!(
+                        "Saved {} cells. Array or data table edits remain unsaved ({})",
+                        report.written,
+                        report.array_blocked.join(", ")
+                    );
+                    if !report.formula_skipped.is_empty() {
+                        self.status.push_str(&format!(
+                            ". Save again to replace formulas in {}",
+                            report.formula_skipped.join(", ")
+                        ));
+                    }
+                }
+                if report.manual_recalculation {
+                    self.status.push_str(" · Cached results cleared. Recalculate this manual workbook in your spreadsheet app.");
+                }
+                // The save dropped every formula's cached result (#1125):
+                // the grid shows those cells' formulas instead of totals
+                // that may no longer hold, header row included. A formula
+                // cell still holding a typed overwrite keeps it. One batch
+                // per sheet, so the columns are measured once.
+                let index: std::collections::HashMap<&str, usize> = view
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .map(|(si, s)| (s.name.as_str(), si))
+                    .collect();
+                let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    // The header row is the file's row `top + 1`.
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 1).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    let row = r.checked_sub(1);
+                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                        continue;
+                    }
+                    let display = crate::sheet::formula_display(formula);
+                    shown.entry(si).or_default().push((row, c, display));
+                }
+                for (si, cells) in shown {
+                    view.sheets[si].set_cells(cells);
                 }
             }
         }
@@ -2099,13 +2192,23 @@ impl Editor {
                     .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
                     .filter_map(|&(s, r, c)| {
                         let data = view.sheets.get(s)?;
-                        Some((data.name.clone(), r, c, data.cell_value(r, c).to_string()))
+                        Some((
+                            data.name.clone(),
+                            r + data.origin.0 as usize,
+                            c + data.origin.1 as usize,
+                            data.cell_value(r, c).to_string(),
+                        ))
                     })
                     .collect();
                 if let Some((s, r, c, value)) = pending
                     && let Some(data) = view.sheets.get(s)
                 {
-                    cells.push((data.name.clone(), r, c, value.to_string()));
+                    cells.push((
+                        data.name.clone(),
+                        r + data.origin.0 as usize,
+                        c + data.origin.1 as usize,
+                        value.to_string(),
+                    ));
                 }
                 (!cells.is_empty()).then_some((None, cells))
             }
@@ -2123,6 +2226,7 @@ impl Editor {
         &mut self,
         text: Option<&str>,
         cells: &[SheetCellEdit],
+        workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
             return cells.to_vec();
@@ -2145,17 +2249,29 @@ impl Editor {
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
                     let (name, r, c, value) = cell;
-                    let Some(s) = view
-                        .sheets
-                        .iter()
-                        .position(|d| d.name == *name && *r < d.rows.len())
-                    else {
+                    let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
+                        if data.name != *name {
+                            return None;
+                        }
+                        let old = if workbook_coordinates {
+                            (0, 0)
+                        } else {
+                            data.value_origin?
+                        };
+                        let r = r
+                            .checked_add(old.0 as usize)?
+                            .checked_sub(data.origin.0 as usize)?;
+                        let c = c
+                            .checked_add(old.1 as usize)?
+                            .checked_sub(data.origin.1 as usize)?;
+                        (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
+                    }) else {
                         unapplied.push(cell.clone());
                         continue;
                     };
-                    view.sheets[s].set_cell(*r, *c, value.clone());
-                    if !view.cell_edits.contains(&(s, *r, *c)) {
-                        view.cell_edits.push((s, *r, *c));
+                    view.sheets[s].set_cell(r, c, value.clone());
+                    if !view.cell_edits.contains(&(s, r, c)) {
+                        view.cell_edits.push((s, r, c));
                     }
                 }
                 if unapplied.len() == cells.len() {

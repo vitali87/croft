@@ -1877,6 +1877,34 @@ fn auto_save_surfaces_disk_conflict_and_encoding_refusal_without_overwriting() {
     );
 }
 
+#[test]
+fn deferred_launch_keeps_recovered_text_dirty_until_a_real_focus_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("draft.txt");
+    std::fs::write(&path, "original").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = true;
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    crate::app::finish_deferred_launch(&mut app, |app| {
+        app.editor.open_pinned(&path).unwrap();
+        app.focus_pane(Pane::Editor);
+        app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+            .unwrap();
+        app.focus_pane(Pane::Tree);
+    });
+    assert!(!app.tick_auto_save());
+    assert!(app.editor.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    app.focus_pane(Pane::Editor);
+    app.tick_auto_save();
+    app.focus_pane(Pane::Terminal);
+    assert!(app.tick_auto_save());
+    assert!(!app.editor.dirty);
+    assert!(std::fs::read_to_string(&path).unwrap().contains('x'));
+}
+
 /// #213: `files.autoSave: onFocusChange` writes when the editor loses focus to
 /// another pane or switches away from a dirty tab, and does nothing when off.
 #[test]

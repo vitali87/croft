@@ -366,6 +366,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                workbook_coordinates: false,
             });
         }
         // The other editor groups too: their tabs are not in `self.editor`,
@@ -413,6 +414,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 });
             }
         }
@@ -690,7 +692,8 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied = ed.restore_sheet_edits(unsaved, &tab.sheet_cells);
+            let unapplied =
+                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -1289,8 +1292,8 @@ impl App {
     }
 
     /// File: Save All (#852, `Cmd+Opt+S` / `Ctrl+Alt+S`): the active tab
-    /// saves exactly as `Cmd+S` would (format on save, hex and sheet edits,
-    /// the overwrite prompt), then every other dirty buffer in every split
+    /// saves with formatting, hex and sheet edits, but cannot confirm a
+    /// workbook warning. Every other dirty buffer in every split
     /// is written by the auto-save rules, which leave a tab that must not
     /// be written blind (a disk conflict, a lossy encoding, an unresolved
     /// merge, a hex or sheet edit) to its own `Cmd+S`.
@@ -1302,7 +1305,8 @@ impl App {
         }
         // A scratch tab (#951) has nothing to save, nor a refusal to report.
         if self.editor.dirty && !self.editor.scratch {
-            self.save();
+            self.save_active_tab(false);
+            self.sync_symbol_views();
         }
         let active_status = self.status.clone();
         self.sweep_dirty_buffers(false, true, false);
@@ -1352,7 +1356,7 @@ impl App {
     }
 
     pub(super) fn save(&mut self) {
-        self.save_active_tab();
+        self.save_active_tab(true);
         // The saved text is every same-file tab's text: settle them now, so
         // none reads as dirty or as changed on disk before the next tick
         // (#369). A format-on-save write lands later and settles them in
@@ -1361,8 +1365,8 @@ impl App {
     }
 
     /// Save only the active tab; its same-file siblings are left as they
-    /// are. Callers go through [`Self::save`].
-    pub(super) fn save_active_tab(&mut self) {
+    /// are. Only the explicit Save command can confirm workbook warnings.
+    fn save_active_tab(&mut self, direct_save: bool) {
         // A hex tab with pending overwrites saves through its own byte
         // path (#173) — never `write_buffer_to_disk`, whose #185 guard
         // refuses every preview kind. Same disk-conflict double-press
@@ -1414,11 +1418,7 @@ impl App {
         if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
             use crate::widgets::editor::SaveOutcome;
             let force = std::mem::take(&mut self.force_save_armed);
-            // Distinct consents (#194 review): overwriting an external
-            // disk change and replacing a FORMULA are different
-            // decisions, each armed by its own refusal message.
-            let overwrite_formulas = std::mem::take(&mut self.formula_overwrite_armed);
-            match self.editor.sheet_save(force, overwrite_formulas) {
+            match self.editor.sheet_save(force && direct_save, direct_save) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
                     if let Some(path) = self.editor.path.clone() {
@@ -1427,12 +1427,6 @@ impl App {
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
                         self.refresh_dependencies_if_manifest(&path);
-                    }
-                    // Formula cells held back (#178): the NEXT Cmd+S is
-                    // the explicit consent, same double-press contract
-                    // as disk conflicts.
-                    if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
-                        self.formula_overwrite_armed = true;
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {

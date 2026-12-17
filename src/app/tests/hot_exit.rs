@@ -1371,6 +1371,7 @@ fn hot_exit_holds_second_copy_of_duplicate_file_and_restores_other_buffers() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            workbook_coordinates: false,
         },
         disk_stamp: None,
     };
@@ -1460,6 +1461,7 @@ fn a_backup_at_this_crofts_own_path_is_moved_aside_before_restoring() {
             scroll_col: 0,
             unsaved_text: Some(String::from("zbravo\n")),
             sheet_cells: Vec::new(),
+            workbook_coordinates: false,
         },
         disk_stamp: None,
     };

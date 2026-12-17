@@ -2173,10 +2173,6 @@ pub struct App {
     /// Keyed by document: switching to another PDF starts fresh - a reader's
     /// first gesture there is not a repeat.
     last_pdf_wheel: Option<(std::time::Instant, i32, Option<PathBuf>)>,
-    /// One-shot consent to overwrite FORMULA cells on the next xlsx
-    /// save (#178/#194): armed by the save that held them back, distinct
-    /// from `force_save_armed` (the disk-conflict consent).
-    formula_overwrite_armed: bool,
     /// The activity-bar count badges, indexed by [`ActivityIcon`] (VS Code's
     /// `activityBarBadge`): unsaved files on the Explorer, Source Control
     /// changes, forwarded ports on Remote and failed tests on Testing (see
@@ -4211,7 +4207,6 @@ impl App {
             chrome_bake_next: None,
             welcome_bake: None,
             last_pdf_wheel: None,
-            formula_overwrite_armed: false,
             activity_badges: Default::default(),
             problems_badge_count: 0,
             problems_badge_cell: None,
@@ -5732,22 +5727,12 @@ pub fn run(
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
+    let mut handoff = None;
+    let mut defer_recovery = false;
     if let Some(session_path) = restore_session.as_ref() {
         match crate::session_state::SessionState::load(session_path) {
             Ok(state) => {
-                let left = app.apply_session_state(&state);
-                if app.hold_unrestored_tabs(left) {
-                    let _ = std::fs::remove_file(session_path);
-                } else {
-                    // Kept: it holds the only copy of cells not put back.
-                    app.status = format!(
-                        "Some unsaved xlsx cells could not be restored; the session is kept at {}",
-                        session_path.display()
-                    );
-                }
-                // The hot-exit backup follows what the relaunch brought
-                // back (#862), at once rather than after the first edit.
-                let _ = app.write_hot_exit();
+                handoff = Some((session_path, state));
             }
             // Kept: it may hold the only copy of unsaved text.
             Err(e) => {
@@ -5763,30 +5748,82 @@ pub fn run(
         // the last clean exit saved brings back its tabs when hot exit had
         // none, and its bookmarks either way; it is read once the first
         // frame is up, off this thread.
-        let restored = app.restore_hot_exit();
-        app.read_saved_session(!restored);
-    }
-    crate::startup_trace::mark("session restored");
-    // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
-    // window. "Move/Copy into New Window" launches the new window this way so it
-    // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
-    if zen {
-        app.show_tree = false;
-        app.show_terminal = false;
-    }
-    // `croft <root> --open-file <path>`: open the handed-off file (used by the
-    // new window that Move / Copy into New Window spawns).
-    if let Some(file) = open_file.as_ref() {
-        // `croft file:line[:col]` (#1606).
-        if app.open_file_at_launch(file)
-            && let Some((row, col)) = open_at
-        {
-            app.without_auto_hide(|app| app.place_caret_at(row, col));
+        // An orphan can contain a workbook. Do not parse its worksheet
+        // styles or consume the backup until the first frame is visible.
+        defer_recovery = app
+            .hot_exit_dir
+            .as_deref()
+            .is_some_and(|dir| !crate::hot_exit::orphaned(dir, app.workspace_root()).is_empty());
+        if !defer_recovery {
+            app.read_saved_session(true);
         }
     }
-    // A `croft://` link (#359) names what to land on.
-    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
-        app.land_launch_focus(&focus);
+    crate::startup_trace::mark("session restored");
+    // A ZIP signature can identify a workbook under any extension. Do
+    // not add a pre-frame read to decide which files need deferral. Apply
+    // the file, link and tour in order after restoring the launch workspace.
+    let launch_focus = std::env::var("CROFT_FOCUS").ok();
+    let defer_file =
+        app.editor.csv_viewer_enabled && (open_file.is_some() || launch_focus.is_some());
+    let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
+        state
+            .tabs
+            .iter()
+            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
+    });
+    let mut launch = Some(|app: &mut App| {
+        if let Some((session_path, state)) = handoff {
+            let left = app.apply_session_state(&state);
+            if app.hold_unrestored_tabs(left) {
+                let _ = std::fs::remove_file(session_path);
+            } else {
+                // Kept: it holds the only copy of cells not put back.
+                app.status = format!(
+                    "Some unsaved xlsx cells could not be restored; the session is kept at {}",
+                    session_path.display()
+                );
+            }
+            // The hot-exit backup follows what the relaunch brought
+            // back (#862), at once rather than after the first edit.
+            let _ = app.write_hot_exit();
+        }
+        if defer_recovery {
+            let restored = app.restore_hot_exit();
+            app.read_saved_session(!restored);
+        }
+        // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
+        // window. "Move/Copy into New Window" launches the new window this way so it
+        // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
+        if zen {
+            app.show_tree = false;
+            app.show_terminal = false;
+        }
+        // `croft <root> --open-file <path>`: open the handed-off file (used by the
+        // new window that Move / Copy into New Window spawns).
+        if let Some(file) = open_file.as_ref() {
+            // `croft file:line[:col]` (#1606).
+            if app.open_file_at_launch(file)
+                && let Some((row, col)) = open_at
+            {
+                app.without_auto_hide(|app| app.place_caret_at(row, col));
+            }
+        }
+        // A `croft://` link (#359) names what to land on.
+        if let Some(focus) = launch_focus {
+            app.land_launch_focus(&focus);
+        }
+        // A tour switches to its scratch workspace. Finish recovery in
+        // the launch workspace first, including deferred workbook edits.
+        if crate::tour::take_startup_demo() {
+            app.start_demo();
+        }
+    });
+    if !defer_file
+        && !defer_handoff
+        && !defer_recovery
+        && let Some(open) = launch.take()
+    {
+        open(&mut app);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();
@@ -5795,11 +5832,6 @@ pub fn run(
     if let Some(selector) = crate::pr_review::take_startup_pr() {
         app.start_pr_review(selector);
     }
-    // `croft demo` (#377): start the tour once the app is up.
-    if crate::tour::take_startup_demo() {
-        app.start_demo();
-    }
-
     // Sixel has no env var, and whether the terminal speaks the kitty
     // keyboard protocol has none either, so probe the host: the kitty query,
     // then DA1. This runs in raw mode but before the alt-screen switch and
@@ -5883,7 +5915,7 @@ pub fn run(
     let mut terminal: CroftTerminal = Terminal::new(backend).context("create terminal")?;
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal);
+    let result = main_loop(&mut app, &mut terminal, launch);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -6131,7 +6163,18 @@ fn consume_any_image_clear(app: &mut App) -> bool {
     fired.into_iter().any(|f| f)
 }
 
-fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+/// The first frame sampled a placeholder pane. Opening files and restoring
+/// dirty tabs is still startup, so the next tick establishes a new baseline.
+fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
+    open(app);
+    app.last_focus_signature = None;
+}
+
+fn main_loop(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    mut launch: Option<impl FnOnce(&mut App)>,
+) -> Result<()> {
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
@@ -6498,6 +6541,13 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 crate::gui_path::refresh_in_background();
             }
             needs_redraw = false;
+            if let Some(open) = launch.take() {
+                finish_deferred_launch(app, open);
+                needs_redraw = true;
+                // Paint the restored editor before polling or dispatching
+                // queued keys against a screen the user has not seen.
+                continue;
+            }
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;
         }
