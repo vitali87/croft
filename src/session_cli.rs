@@ -211,7 +211,6 @@ pub fn attach(path: Option<PathBuf>, session: Option<String>, solo: bool) -> Res
 
     if solo {
         let collab = collab_socket_path(&workspace);
-        crate::collab::ensure_relay(&collab)?;
         // The app reads these through CollabChannel::env_config, exactly as
         // the remote launch tail exports them over SSH. Startup here is
         // still single-threaded; the app's threads spawn inside run().
@@ -219,6 +218,7 @@ pub fn attach(path: Option<PathBuf>, session: Option<String>, solo: bool) -> Res
             std::env::set_var("CROFT_COLLAB_SOCKET", &collab);
             std::env::set_var("CROFT_COLLAB_ROLE", "guest");
         }
+        crate::collab::prepare_solo_relay(collab)?;
         return crate::app::run(workspace, None, None, None, false, Vec::new());
     }
 

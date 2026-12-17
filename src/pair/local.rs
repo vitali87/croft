@@ -32,7 +32,7 @@ fn explicit_max_tokens() -> Option<u64> {
     std::env::var("CROFT_PAIR_MAX_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.max_tokens))
+        .or_else(|| TUNING.with_borrow(|t| t.max_tokens))
 }
 
 /// Which wire a local endpoint speaks.
@@ -76,27 +76,21 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| {
-            TUNING
-                .lock()
-                .ok()
-                .and_then(|t| t.api.as_deref().and_then(spelled))
-        })
+        .or_else(|| TUNING.with_borrow(|t| t.api.as_deref().and_then(spelled)))
 }
 
-/// The workspace record's wire, reply cap and reasoning effort, set when the
-/// seat is created; the environment variables override them.
-static TUNING: Mutex<crate::session::PairTuning> = Mutex::new(crate::session::PairTuning {
-    api: None,
-    max_tokens: None,
-    reasoning: None,
-    timeout: None,
-});
+thread_local! {
+    // An editor or CLI owns its settings. Each queued turn carries a
+    // snapshot to its HTTP worker, so other seats cannot change it.
+    static TUNING: std::cell::RefCell<crate::session::PairTuning> = Default::default();
+}
 
 pub(crate) fn configure(tuning: &crate::session::PairTuning) {
-    if let Ok(mut t) = TUNING.lock() {
-        *t = tuning.clone();
-    }
+    TUNING.with_borrow_mut(|t| t.clone_from(tuning));
+}
+
+pub(super) fn turn_tuning() -> crate::session::PairTuning {
+    TUNING.with_borrow(Clone::clone)
 }
 
 /// `reasoning_effort` for the OpenAI wire: `CROFT_PAIR_REASONING`, else the
@@ -106,7 +100,7 @@ fn reasoning_effort() -> Option<String> {
         .ok()
         .map(|v| v.trim().to_lowercase())
         .filter(|v| !v.is_empty())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.reasoning.clone()))
+        .or_else(|| TUNING.with_borrow(|t| t.reasoning.clone()))
 }
 
 /// What the endpoint's model list says about the model, turned into this
@@ -137,6 +131,10 @@ pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
     let (Some(c), Some(w)) = (origin(configured), origin(wire_base)) else {
         return false;
     };
+    // A listed route carries the prompt and buffer even without a key.
+    if c.0 == "https" && w.0 != "https" {
+        return false;
+    }
     // A destination that has its own providers.toml entry is one the user
     // configured (and its key is its own).
     c == w
@@ -795,16 +793,7 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The log holds the submitted buffers: owner-only, however the
-        // umask is set.
-        opts.mode(0o600);
-    }
-    let Ok(mut f) = opts.open(path) else {
+    let Ok(mut f) = open_reply_log(std::path::Path::new(&path)) else {
         return;
     };
     #[cfg(unix)]
@@ -826,6 +815,66 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
     );
 }
 
+/// Raw prompts and replies belong to the user running the navigator.
+fn open_reply_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn raw_pair_logs_are_private_and_refuse_shared_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.log");
+    let log = open_reply_log(&path).unwrap();
+    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let link = dir.path().join("linked");
+    symlink(&path, &link).unwrap();
+    assert!(open_reply_log(&link).is_err());
+    log.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    assert!(open_reply_log(&path).is_err());
+}
+
+#[test]
+fn queued_tuning_is_independent_of_other_seats() {
+    let previous = turn_tuning();
+    let saved = crate::session::PairTuning {
+        max_tokens: Some(4321),
+        ..Default::default()
+    };
+    configure(&saved);
+    let snapshot = turn_tuning();
+    std::thread::spawn(move || {
+        assert_eq!(turn_tuning(), Default::default());
+        configure(&snapshot);
+        assert_eq!(turn_tuning().max_tokens, Some(4321));
+        configure(&Default::default());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(turn_tuning(), saved);
+    configure(&previous);
+}
+
 /// Default total wall-clock ceiling for one turn.
 const TURN_DEADLINE_SECS: u64 = 600;
 
@@ -837,7 +886,7 @@ fn turn_timeout() -> Duration {
     let secs = std::env::var("CROFT_PAIR_TIMEOUT")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.timeout))
+        .or_else(|| TUNING.with_borrow(|t| t.timeout))
         .unwrap_or(TURN_DEADLINE_SECS);
     Duration::from_secs(secs.clamp(10, 86_400))
 }
@@ -950,6 +999,22 @@ pub(crate) fn plan_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_route_must_not_downgrade_the_prompt_to_http() {
+        assert!(!trusted_wire_base(
+            "https://gateway.example",
+            "http://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "https://gateway.example",
+            "https://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "http://localhost:11434",
+            "http://localhost:11434/v1"
+        ));
+    }
 
     /// Only the GLOBAL timeout is the turn ceiling. The 5 second connect
     /// timeout also surfaces as `Error::Timeout`; reporting it as "exceeded

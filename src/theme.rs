@@ -395,10 +395,12 @@ impl Theme {
     pub fn all() -> &'static [Theme] {
         static REGISTRY: OnceLock<Vec<Theme>> = OnceLock::new();
         REGISTRY.get_or_init(|| {
-            let mut sources: Vec<String> = crate::lsp::manifest::BUNDLED_MANIFESTS
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            let mut sources: Vec<std::borrow::Cow<'static, str>> =
+                crate::lsp::manifest::BUNDLED_MANIFESTS
+                    .iter()
+                    .copied()
+                    .map(std::borrow::Cow::Borrowed)
+                    .collect();
             // Under test the registry must be hermetic: reading the developer's
             // real ~/.config/croft (user extensions + disabled set) made this
             // process-wide cache depend on machine state and on which test
@@ -406,18 +408,27 @@ impl Theme {
             let disabled = if cfg!(test) {
                 std::collections::BTreeSet::new()
             } else {
-                sources.extend(crate::lsp::manifest::read_extension_sources(
-                    &crate::lsp::manifest::user_extensions_dir(),
-                ));
+                sources.extend(
+                    crate::lsp::manifest::read_extension_sources(
+                        &crate::lsp::manifest::user_extensions_dir(),
+                    )
+                    .into_iter()
+                    .map(std::borrow::Cow::Owned),
+                );
                 crate::prefs::Prefs::load_or_default().disabled_extensions
             };
-            let themes: Vec<Theme> = sources
-                .iter()
-                .filter_map(|s| crate::lsp::manifest::parse(s).ok())
-                .filter(|m| !disabled.contains(&m.id))
-                .flat_map(|m| m.themes)
-                .map(|d| Theme::from_decl(&d))
-                .collect();
+            let mut themes: Vec<Theme> = Vec::new();
+            for s in &sources {
+                let Ok(m) = crate::lsp::manifest::parse_shared(s) else {
+                    continue;
+                };
+                if disabled.contains(&m.id) {
+                    continue;
+                }
+                for d in &m.themes {
+                    themes.push(Theme::from_decl(d));
+                }
+            }
             // Never empty: fall back to the baked-in const so the picker and
             // `default`/`from_id` always have something even if the themes
             // extension is disabled.
@@ -1095,14 +1106,29 @@ impl Theme {
         Color::Rgb(0x2e, 0xa0, 0x43)
     }
 
+    /// Git gutter bar for a staged added line (darker green).
+    pub fn git_added_staged(self) -> Color {
+        Color::Rgb(0x1a, 0x6a, 0x2e)
+    }
+
     /// Git gutter bar for a modified line (VS Code `editorGutter.modifiedBackground`).
     pub fn git_modified(self) -> Color {
         Color::Rgb(0x0c, 0x7d, 0xc4)
     }
 
+    /// Git gutter bar for a staged modified line (darker blue).
+    pub fn git_modified_staged(self) -> Color {
+        Color::Rgb(0x08, 0x58, 0x8e)
+    }
+
     /// Git gutter bar marking a deletion (VS Code `editorGutter.deletedBackground`).
     pub fn git_deleted(self) -> Color {
         Color::Rgb(0xf8, 0x51, 0x49)
+    }
+
+    /// Git gutter bar for a staged deletion (darker red).
+    pub fn git_deleted_staged(self) -> Color {
+        Color::Rgb(0xae, 0x39, 0x35)
     }
 
     /// The deletion/failure red as raw sRGB bytes, baked into the Testing

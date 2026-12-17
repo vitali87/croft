@@ -71,6 +71,12 @@ pub struct CollabDoc {
     /// delivery is never drained; the transport delivers each op once, so
     /// that leak never materializes.
     pending_insert_texts: std::collections::HashMap<(u64, usize), String>,
+    /// Which shared document this replica belongs to (#1382): the owner
+    /// mints one per document and every op, caret and stream state carries
+    /// it, so a message for a document that was renamed lands on it under
+    /// its new path, and one for a document whose path another file took
+    /// over never lands on that file. 0 = not known (an older owner).
+    instance: u64,
 }
 
 /// Identity of an insertion's text run: who inserted it and where the run
@@ -90,7 +96,19 @@ impl CollabDoc {
             text: initial.to_string(),
             text_gen: 1,
             pending_insert_texts: std::collections::HashMap::new(),
+            instance: 0,
         }
+    }
+
+    /// This replica as one of shared document `instance` (see the field).
+    pub fn with_instance(mut self, instance: u64) -> Self {
+        self.instance = instance;
+        self
+    }
+
+    /// Which shared document this replica belongs to; 0 when not known.
+    pub fn instance(&self) -> u64 {
+        self.instance
     }
 
     /// A second replica of this document for a new peer `id`, sharing the
@@ -104,6 +122,7 @@ impl CollabDoc {
             text: self.text.clone(),
             text_gen: 1,
             pending_insert_texts: self.pending_insert_texts.clone(),
+            instance: self.instance,
         }
     }
 
@@ -124,6 +143,7 @@ impl CollabDoc {
             text: text.to_string(),
             text_gen: 1,
             pending_insert_texts: std::collections::HashMap::new(),
+            instance: 0,
         })
     }
 
@@ -461,6 +481,10 @@ pub struct Envelope {
     pub file: String,
     pub site: u64,
     pub op: Op,
+    /// The document's [`CollabDoc::instance`] (#1382); 0 from a peer that
+    /// predates it, whose ops are routed by `file` alone.
+    #[serde(default)]
+    pub doc: u64,
 }
 
 impl Envelope {
@@ -473,6 +497,21 @@ impl Envelope {
         let json = serde_json::to_vec(self).unwrap_or_default();
         crate::session_host::encode_bytes_frame(&json)
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// When a participant set a file's `final_newline` flag (#1098): a Lamport
+/// version and the setter's site id, compared as a pair. Every participant
+/// keeps the value with the highest stamp, so concurrent changes settle on
+/// the same winner everywhere whatever order the relay delivers them in.
+/// Site ids are unique per participant, so two stamps never tie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MetaStamp {
+    pub version: u64,
+    pub site: u64,
 }
 
 /// Everything the collab socket carries: edit ops plus the bootstrap
@@ -499,6 +538,30 @@ pub enum CollabMsg {
         assigned_site: u64,
         text: String,
         replica: Vec<u8>,
+        /// The document's [`CollabDoc::instance`] (#1382); 0 from an owner
+        /// that predates it.
+        #[serde(default)]
+        doc: u64,
+        /// Whether the owner's buffer writes an implicit final newline outside
+        /// its line-joined `text` (#1098). Defaults to `true` for older owners.
+        #[serde(default = "default_true")]
+        final_newline: bool,
+        /// When `final_newline` was last set, so a `DocMeta` the joiner saw
+        /// while bootstrapping wins only when it is newer (#1098).
+        #[serde(default)]
+        final_newline_stamp: MetaStamp,
+    },
+    /// A participant's `final_newline` flag for `file` changed while live
+    /// (owner reload/undo/formatter, or an agent replacing with a single
+    /// newline, #1098). Receivers keep it only when `stamp` is newer than
+    /// the one they hold. Older peers drop this variant in `drain`.
+    DocMeta {
+        file: String,
+        final_newline: bool,
+        stamp: MetaStamp,
+        /// Live document identity, including across renames.
+        #[serde(default)]
+        doc: u64,
     },
     /// A participant's caret moved: peers with the file open paint it as a
     /// ghost caret in that participant's color, with a name tag while it
@@ -511,6 +574,9 @@ pub enum CollabMsg {
         col: usize,
         #[serde(default)]
         name: String,
+        /// The document's [`CollabDoc::instance`] (#1382); 0 when unknown.
+        #[serde(default)]
+        doc: u64,
     },
     /// An AI pilot's token stream into `file` started (`active`) or ended
     /// (finished, cancelled, or reverted). Peers surface the state (badge,
@@ -522,6 +588,10 @@ pub enum CollabMsg {
         name: String,
         file: String,
         active: bool,
+        /// The document's [`CollabDoc::instance`] (#1382); 0 before the
+        /// file is live, or from a peer that predates it.
+        #[serde(default)]
+        doc: u64,
     },
     /// Any participant asks the streaming pilot to stop and revert. Bare by
     /// design: at most one stream runs per relay (one pilot seat), so there
@@ -541,6 +611,14 @@ pub enum CollabMsg {
     OwnerHere {},
     /// The owner is quitting (#1147): guests stop deferring saves to it.
     OwnerLeft {},
+    /// The owner renamed or moved a file or folder (`from` -> `to`,
+    /// workspace-relative POSIX keys) (#1382). Peers re-key matching docs and
+    /// retarget open tabs so edits keep flowing without dropping. Older peers
+    /// drop this variant in `drain`.
+    Renamed {
+        from: String,
+        to: String,
+    },
 }
 
 impl CollabMsg {
@@ -552,12 +630,81 @@ impl CollabMsg {
     }
 }
 
+/// How long an empty collab relay waits before unlinking its socket and
+/// exiting (#1099). Long enough that a quick reattach or reconnect reuses the
+/// relay without a respawn round-trip, short enough that finished workspaces
+/// do not accumulate lingering relay processes.
+const RELAY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How often the relay checks whether its executable on disk has been replaced
+/// (#1099). Once replaced, an idle relay exits promptly and a busy relay exits
+/// as soon as its last participant disconnects.
+const RELAY_BINARY_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Grace period when a zero-byte liveness probe hits an already-stale relay
+/// while it has no other peers, so a caller that `ensure_relay` just told
+/// "alive" can still connect instead of racing into an unlinked socket.
+const RELAY_STALE_PROBE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a zero-byte connection may last and still count as a liveness
+/// probe rather than an idle participant.
+const RELAY_PROBE_MAX_LIFE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `(dev, ino)` identity of the file currently at `path`, matching
+/// `session_host::swap::image_identity`. An updated install replaces the
+/// binary via rename, moving the inode.
+fn path_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+struct RelayConfig {
+    idle_timeout: std::time::Duration,
+    binary_check_interval: std::time::Duration,
+    stale_probe_grace: std::time::Duration,
+    binary_watch: Option<(std::path::PathBuf, (u64, u64))>,
+}
+
+struct RelayState {
+    clients: Vec<Peer>,
+    /// When the relay last became empty (`Some` at startup and whenever the
+    /// last peer disconnects; `None` while at least one peer is connected).
+    empty_since: Option<std::time::Instant>,
+    /// True once the relay's binary on disk has been replaced.
+    binary_stale: bool,
+    /// Keep the latest probe's grace even if a participant remains
+    /// connected at the instant that probe disconnects.
+    probe_until: Option<std::time::Instant>,
+}
+
 /// Fan each participant's [`Envelope`] frames out to the *other* participants.
 /// A dumb multiplexer, exactly like the PTY broadcast: `cola` makes ordering
-/// the client's job, so the relay never inspects an op. Runs until the socket
-/// closes; one thread per client. Distinct socket from the PTY mux
-/// (`<hash>.collab.sock`), so it never carries terminal bytes.
+/// the client's job, so the relay never inspects an op. Exits and unlinks its
+/// socket once idle for [`RELAY_IDLE_TIMEOUT`] with no connected peers, or as
+/// soon as it is empty after its binary on disk is replaced (#1099). One
+/// thread per client. Distinct socket from the PTY mux (`<hash>.collab.sock`),
+/// so it never carries terminal bytes.
 pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
+    let binary_watch = std::env::current_exe()
+        .ok()
+        .and_then(|exe| path_identity(&exe).map(|id| (exe, id)));
+    relay_serve_with(
+        socket,
+        RelayConfig {
+            idle_timeout: RELAY_IDLE_TIMEOUT,
+            binary_check_interval: RELAY_BINARY_CHECK_INTERVAL,
+            stale_probe_grace: RELAY_STALE_PROBE_GRACE,
+            binary_watch,
+        },
+    )
+}
+
+/// Core accept/idle loop for [`relay_serve`], parameterized so unit tests can
+/// exercise short idle timeouts and synthetic binary replacements without
+/// sleeping for a minute.
+fn relay_serve_with(socket: &std::path::Path, config: RelayConfig) -> anyhow::Result<()> {
+    use std::os::unix::io::AsRawFd;
     // Attach-or-create: a live relay already owns the socket; binding over
     // it would strand that relay's connected clients mid-session. The
     // liveness check here is only a fast path - creation itself (stale-file
@@ -570,15 +717,192 @@ pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let listener = match crate::session::bind_socket_0600(socket) {
-        Ok(l) => l,
+    let mut listener = match crate::session::bind_socket_0600(socket) {
+        Ok(l) => Some(l),
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => return Ok(()),
         Err(e) => return Err(e.into()),
     };
+    let socket_id = path_identity(socket);
+    listener
+        .as_ref()
+        .expect("bound above")
+        .set_nonblocking(true)?;
 
-    let clients: std::sync::Arc<std::sync::Mutex<Vec<Peer>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    for stream in listener.incoming().flatten() {
+    let (mut wake_rx, wake_tx) = std::os::unix::net::UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+    let wake_tx = std::sync::Arc::new(wake_tx);
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new(RelayState {
+        clients: Vec::new(),
+        empty_since: Some(std::time::Instant::now()),
+        binary_stale: false,
+        probe_until: None,
+    }));
+
+    let mut last_check = std::time::Instant::now();
+    let mut missing_binary_checks: u8 = 0;
+    let mut woke = false;
+    let mut drain_buf = [0u8; 64];
+
+    loop {
+        // Admit every ready connection before considering shutdown so a peer
+        // already in the accept queue is never dropped on an idle boundary.
+        let mut accepted_any = false;
+        while let Some(l) = listener.as_ref() {
+            match l.accept() {
+                Ok((stream, _)) => {
+                    accepted_any = true;
+                    admit_relay_peer(stream, &state, &wake_tx, config.stale_probe_grace);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    accepted_any = true;
+                    let mut st = state.lock().unwrap();
+                    if st.clients.is_empty() {
+                        st.empty_since = Some(std::time::Instant::now());
+                        st.probe_until = Some(std::time::Instant::now() + config.stale_probe_grace);
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    // A transient resource limit must not drop every
+                    // established participant or spin on a ready backlog.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    break;
+                }
+            }
+        }
+        if accepted_any {
+            continue;
+        }
+
+        // Check whether our executable was replaced or our socket file vanished
+        // periodically and whenever the last peer just disconnected.
+        let mut socket_gone = false;
+        if woke || last_check.elapsed() >= config.binary_check_interval {
+            woke = false;
+            last_check = std::time::Instant::now();
+            if let Some((ref exe, start_id)) = config.binary_watch {
+                match path_identity(exe) {
+                    Some(now) if now != start_id => {
+                        state.lock().unwrap().binary_stale = true;
+                        missing_binary_checks = 0;
+                    }
+                    Some(_) => {
+                        missing_binary_checks = 0;
+                    }
+                    None => {
+                        // Treat a watched executable that stays unlinked across
+                        // consecutive checks as stale (avoiding false positives
+                        // from a single transient unlink during atomic install).
+                        missing_binary_checks = missing_binary_checks.saturating_add(1);
+                        if missing_binary_checks >= 2 {
+                            state.lock().unwrap().binary_stale = true;
+                        }
+                    }
+                }
+            }
+            if let Some(id) = socket_id
+                && path_identity(socket) != Some(id)
+            {
+                socket_gone = true;
+            }
+        }
+
+        let (should_exit, wait_for) = {
+            let st = state.lock().unwrap();
+            if st.clients.is_empty() {
+                if socket_gone {
+                    (true, std::time::Duration::ZERO)
+                } else {
+                    let grace = if st.binary_stale {
+                        st.probe_until
+                            .zip(st.empty_since)
+                            .map(|(until, empty)| until.saturating_duration_since(empty))
+                            .unwrap_or_default()
+                    } else {
+                        config.idle_timeout
+                    };
+                    let elapsed = st
+                        .empty_since
+                        .map(|t| t.elapsed())
+                        .unwrap_or(std::time::Duration::ZERO);
+                    if elapsed >= grace {
+                        (true, std::time::Duration::ZERO)
+                    } else {
+                        let until_idle = grace.saturating_sub(elapsed);
+                        let until_check = config
+                            .binary_check_interval
+                            .saturating_sub(last_check.elapsed());
+                        (false, until_idle.min(until_check))
+                    }
+                }
+            } else {
+                let until_check = config
+                    .binary_check_interval
+                    .saturating_sub(last_check.elapsed());
+                (false, until_check)
+            }
+        };
+
+        if should_exit
+            && try_shutdown_relay(
+                socket,
+                socket_id,
+                &mut listener,
+                &state,
+                &wake_tx,
+                config.stale_probe_grace,
+            )
+        {
+            return Ok(());
+        }
+
+        let Some(l) = listener.as_ref() else {
+            return Ok(());
+        };
+        let timeout_ms = wait_for.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut fds = [
+            libc::pollfd {
+                fd: l.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to 2 valid initialized `pollfd` structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        while matches!(wake_rx.read(&mut drain_buf), Ok(n) if n > 0) {
+            woke = true;
+        }
+    }
+}
+
+/// Register one accepted stream with `state` and spawn its forwarding thread.
+fn admit_relay_peer(
+    stream: std::os::unix::net::UnixStream,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
+) {
+    // On BSD/macOS an accepted stream inherits `O_NONBLOCK` from a non-blocking
+    // listener; reset it to blocking so `relay_client` reads block cleanly and
+    // respects `RELAY_WRITE_TIMEOUT`.
+    let cloned = stream.set_nonblocking(false).ok().and_then(|()| {
         // Bounded writes: forwarding holds the global client mutex, so one
         // peer that stops draining (SIGSTOPped, wedged mid-write) used to
         // block its writer forever — starving every other peer AND their
@@ -590,12 +914,95 @@ pub fn relay_serve(socket: &std::path::Path) -> anyhow::Result<()> {
         // a socket cannot block a write, so serve it rather than let one
         // dead accept kill the loop for every later peer.
         let _ = stream.set_write_timeout(Some(RELAY_WRITE_TIMEOUT));
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(stream.try_clone()?));
-        clients.lock().unwrap().push(std::sync::Arc::clone(&tx));
-        let clients = std::sync::Arc::clone(&clients);
-        std::thread::spawn(move || relay_client(stream, &tx, &clients));
+        stream.try_clone().ok()
+    });
+    let Some(cloned) = cloned else {
+        // Even if the peer vanished before we could spawn its thread (e.g. a
+        // fleeting `is_alive` probe), refresh the idle grace when empty so a
+        // caller that just observed "alive" still has time to connect.
+        let mut st = state.lock().unwrap();
+        if st.clients.is_empty() {
+            st.empty_since = Some(std::time::Instant::now());
+            st.probe_until = Some(std::time::Instant::now() + stale_probe_grace);
+        }
+        return;
+    };
+    let tx = std::sync::Arc::new(std::sync::Mutex::new(cloned));
+    {
+        let mut st = state.lock().unwrap();
+        st.clients.push(std::sync::Arc::clone(&tx));
+        st.empty_since = None;
     }
-    Ok(())
+    let state = std::sync::Arc::clone(state);
+    let wake_tx = std::sync::Arc::clone(wake_tx);
+    std::thread::spawn(move || relay_client(stream, &tx, &state, &wake_tx, stale_probe_grace));
+}
+
+/// Atomically unlink `socket` and close `listener` under the same `bind.lock`
+/// that `session::bind_socket_0600` uses, aborting if a peer arrived in the
+/// accept backlog while we were entering shutdown (#1099).
+fn try_shutdown_relay(
+    socket: &std::path::Path,
+    socket_id: Option<(u64, u64)>,
+    listener: &mut Option<std::os::unix::net::UnixListener>,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
+) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    // Acquire the binder lock if the socket directory still exists, so we
+    // never race a competing `bind_socket_0600` and unlink a successor's
+    // freshly published socket.
+    let _lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(socket.with_extension("bind.lock"))
+        .ok()
+        .and_then(|file| {
+            // SAFETY: `file` is a valid open descriptor owned by this scope.
+            (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0).then_some(file)
+        });
+
+    if let Some(l) = listener.as_ref() {
+        loop {
+            match l.accept() {
+                Ok((stream, _)) => {
+                    admit_relay_peer(stream, state, wake_tx, stale_probe_grace);
+                    return false;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    let mut st = state.lock().unwrap();
+                    if st.clients.is_empty() {
+                        st.empty_since = Some(std::time::Instant::now());
+                        st.probe_until = Some(std::time::Instant::now() + stale_probe_grace);
+                    }
+                    return false;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return false,
+            }
+        }
+    }
+    if !state.lock().unwrap().clients.is_empty() {
+        return false;
+    }
+    if socket_id.is_some_and(|id| path_identity(socket) == Some(id)) {
+        let _ = std::fs::remove_file(socket);
+    }
+    // Drop the listener while still holding `bind.lock` so the socket is both
+    // unlinked and closed before any successor probes or binds.
+    let _ = listener.take();
+    true
 }
 
 /// The argv (after the croft binary itself) that serves a relay on `socket`.
@@ -608,13 +1015,111 @@ fn detached_relay_argv(socket: &std::path::Path) -> Vec<String> {
     ]
 }
 
+/// Probe whether a relay is alive on `socket`, coordinated with
+/// `try_shutdown_relay` and `session::bind_socket_0600` via a shared lock on
+/// `bind.lock` (#1099). Because shutdown holds an exclusive lock across its
+/// final `accept()` drain, socket unlink, and listener drop, a probe cannot
+/// slip in between the drain and the unlink: either the probe runs first (so
+/// shutdown observes the queued connection and aborts exit) or shutdown runs
+/// first (so the probe sees the socket gone and `ensure_relay` spawns a fresh
+/// relay).
+///
+/// The probe never waits for the lock: `croft attach --solo` runs it before
+/// the first frame and the navigator host on the UI tick, and a holder that
+/// stalls would freeze either one. An exclusive holder is a relay binding or
+/// shutting down, so no live relay can be vouched for yet: the answer is "not
+/// alive", and `ensure_relay`'s spawn path settles it, since the spawned
+/// relay's binder waits for the lock in its own process and then binds or
+/// finds the survivor alive.
+fn probe_relay_alive(socket: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(socket.with_extension("bind.lock"))
+            .ok();
+        // Held until the probe's connect is done; a lock that cannot be
+        // taken for any other reason (no lock support) probes unlocked, as
+        // before the lock existed.
+        let _shared = match lock {
+            Some(file) => {
+                // SAFETY: `file` is a valid open descriptor owned by this scope.
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+                    Some(file)
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+                {
+                    return false;
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // A full accept queue must never block connect under LOCK_SH.
+        // The relay needs LOCK_EX before the final queue drain.
+        let attempt = || -> std::io::Result<()> {
+            let address = socket2::SockAddr::unix(socket)?;
+            let probe = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+            probe.set_nonblocking(true)?;
+            probe.connect(&address)
+        };
+        match attempt() {
+            Ok(()) => true,
+            Err(e) => matches!(
+                e.raw_os_error(),
+                Some(libc::EMFILE | libc::ENFILE | libc::EAGAIN | libc::ENOMEM | libc::EINPROGRESS)
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        crate::session::is_alive(socket)
+    }
+}
+
+thread_local! {
+    // The local attach command hands readiness to the UI on this thread.
+    static SOLO_RELAY: std::cell::Cell<Option<crate::jobs::Job<anyhow::Result<()>>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Start a local guest relay without delaying terminal initialization.
+pub(crate) fn prepare_solo_relay(socket: std::path::PathBuf) -> std::io::Result<()> {
+    let job = crate::jobs::Job::spawn("solo-relay", crate::jobs::Start::Now, move || {
+        ensure_relay(&socket)
+    })?;
+    SOLO_RELAY.set(Some(job));
+    Ok(())
+}
+
+/// Pending until the attach worker is done. Other collaboration launches
+/// have no worker and connect through the usual lazy path.
+pub(crate) fn solo_relay_ready() -> anyhow::Result<bool> {
+    let Some(job) = SOLO_RELAY.take() else {
+        return Ok(true);
+    };
+    match job.poll() {
+        crate::jobs::Poll::Pending => {
+            SOLO_RELAY.set(Some(job));
+            Ok(false)
+        }
+        crate::jobs::Poll::Done(result) => result.map(|()| true),
+        crate::jobs::Poll::Died => anyhow::bail!("relay startup worker stopped"),
+    }
+}
+
 /// Ensure a relay is serving `socket`: done if one is alive, otherwise spawn
 /// one detached (same null-stdio + setsid pattern as
 /// `session_host::spawn_detached_server`, so it outlives this participant's
 /// terminal) and wait for it to bind.
 pub fn ensure_relay(socket: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
-    if crate::session::is_alive(socket) {
+    if probe_relay_alive(socket) {
         return Ok(());
     }
     let exe = std::env::current_exe().context("resolving croft binary path")?;
@@ -633,7 +1138,7 @@ pub fn ensure_relay(socket: &std::path::Path) -> anyhow::Result<()> {
     }
     cmd.spawn().context("spawning collab relay")?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !crate::session::is_alive(socket) {
+    while !probe_relay_alive(socket) {
         if std::time::Instant::now() > deadline {
             anyhow::bail!("collab relay did not start on {}", socket.display());
         }
@@ -773,6 +1278,27 @@ impl CollabChannel {
     }
 }
 
+/// Rewrite `key` when it equals `from` or lives under directory `from/` (#1382).
+/// Returns `None` when `key` is unaffected (e.g., sibling `dir2/a.txt` when
+/// moving `dir` -> `pkg`).
+pub fn rekey_path(key: &str, from: &str, to: &str) -> Option<String> {
+    if key == from {
+        Some(to.to_string())
+    } else {
+        key.strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map(|rest| format!("{to}/{rest}"))
+    }
+}
+
+/// Whether `file` is a valid, non-traversing workspace-relative collab key.
+fn is_plain_collab_key(file: &str) -> bool {
+    !file.is_empty()
+        && std::path::Path::new(file)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Resolve a wire-supplied file key against the workspace root. Keys arrive
 /// from peers (snapshot requests, ops, carets) and the MCP collab agent
 /// forwards caller input verbatim, so containment is enforced here, not by
@@ -854,6 +1380,9 @@ enum DocState {
         /// see [`SNAPSHOT_RESEND`] and [`SNAPSHOT_RESEND_CAP`]).
         resend_every: std::time::Duration,
         buffered: Vec<Envelope>,
+        /// The newest `DocMeta` update that arrived while bootstrapping
+        /// (#1098), weighed against the `SnapshotReply`'s own stamp.
+        buffered_final_newline: Option<(bool, MetaStamp, u64)>,
     },
     // Boxed: CollabDoc is an order of magnitude larger than the bootstrap
     // variant, and per-file states live in a map for the session's life.
@@ -885,6 +1414,8 @@ pub enum CollabEvent {
     /// No owner answered within the deadline: lift the input gate and treat
     /// the file as local-only.
     BootstrapTimedOut { file: String },
+    /// A peer's `final_newline` metadata for `file` changed (#1098).
+    DocMeta { file: String, final_newline: bool },
     /// A peer's caret moved in `file`.
     Caret {
         file: String,
@@ -914,6 +1445,34 @@ pub enum CollabEvent {
     /// and they bootstrap from the new owner, merging the work done
     /// meanwhile.
     OwnerReturned { files: Vec<String> },
+    /// The owner renamed or moved a path (`from` -> `to`) (#1382): guests
+    /// retarget open tabs, carets, review boxes, and LSP state.
+    Renamed { from: String, to: String },
+}
+
+impl CollabEvent {
+    /// Move this event's file keys at or under `from` to `to` (#1382).
+    fn rekey(&mut self, from: &str, to: &str) {
+        let files: Vec<&mut String> = match self {
+            Self::RemoteEdit { file, .. }
+            | Self::DocMeta { file, .. }
+            | Self::Bootstrapped { file, .. }
+            | Self::BootstrapTimedOut { file }
+            | Self::Caret { file, .. }
+            | Self::StreamState { file, .. } => vec![file],
+            Self::OwnerReturned { files } => files.iter_mut().collect(),
+            Self::StreamCancel
+            | Self::Note(_)
+            | Self::NotesRequested
+            | Self::OwnerLeft
+            | Self::Renamed { .. } => Vec::new(),
+        };
+        for file in files {
+            if let Some(next) = rekey_path(file, from, to) {
+                *file = next;
+            }
+        }
+    }
 }
 
 /// One participant's collab state machine: per-file replicated documents
@@ -925,6 +1484,10 @@ pub struct CollabSession {
     pub role: CollabRole,
     channel: CollabChannel,
     docs: std::collections::HashMap<String, DocState>,
+    /// Whether the owner's buffer for each shared file tracks an implicit
+    /// trailing newline outside its line-joined CRDT text (#1098), and the
+    /// stamp of the change that set it.
+    doc_final_newline: std::collections::HashMap<String, (bool, MetaStamp)>,
     /// Owner: next site id to hand a joiner (the owner itself is site 1).
     /// Only the owner allocates, so ids never collide (a collision would
     /// permanently break convergence).
@@ -947,6 +1510,10 @@ pub struct CollabSession {
     /// Guest: files that went local-only because the owner left, rejoined
     /// when an owner comes back.
     orphaned: std::collections::HashSet<String>,
+    /// Owner: the next [`CollabDoc::instance`] to mint (#1382). Seeded from
+    /// the process id like `next_site`, so a restarted owner never mints an
+    /// identity a message still in flight from the previous one carries.
+    next_doc: u64,
 }
 
 impl CollabSession {
@@ -960,6 +1527,7 @@ impl CollabSession {
             role: channel.role,
             channel,
             docs: std::collections::HashMap::new(),
+            doc_final_newline: std::collections::HashMap::new(),
             // pid-seeded: a restarted owner allocating "2, 3, ..." again
             // would re-issue ids that guests surviving from the previous
             // owner already hold, permanently breaking convergence. Each
@@ -971,6 +1539,7 @@ impl CollabSession {
             owner_seen: None,
             owner_gone: false,
             orphaned: std::collections::HashSet::new(),
+            next_doc: ((std::process::id() as u64) << 32) | 1,
         }
     }
 
@@ -1030,6 +1599,69 @@ impl CollabSession {
         }
     }
 
+    /// Record whether the owner's buffer for `file` tracks an implicit final
+    /// newline outside its line-joined CRDT text, broadcasting a
+    /// [`CollabMsg::DocMeta`] update to live peers when the value changes
+    /// (#1098). The change is stamped one version past the newest this
+    /// participant has seen, so it wins over every change it saw before.
+    pub fn set_doc_final_newline(&mut self, file: &str, final_newline: bool) {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(value, _)| value == final_newline) {
+            return;
+        }
+        let site = match self.docs.get(file) {
+            Some(DocState::Live(doc)) => doc.site_id(),
+            _ if self.role == CollabRole::Owner => OWNER_SITE,
+            _ => 0,
+        };
+        let stamp = MetaStamp {
+            version: prev.map_or(0, |(_, stamp)| stamp.version) + 1,
+            site,
+        };
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        if self.is_live(file) && !self.channel.is_dead() {
+            self.channel.send(&CollabMsg::DocMeta {
+                file: file.to_string(),
+                final_newline,
+                stamp,
+                doc: match self.docs.get(file) {
+                    Some(DocState::Live(doc)) => doc.instance(),
+                    _ => 0,
+                },
+            });
+        }
+    }
+
+    /// Keep a peer's `final_newline` for `file` when its stamp is newer than
+    /// the one held (#1098). Returns whether the flag's value changed.
+    fn merge_doc_final_newline(
+        &mut self,
+        file: &str,
+        final_newline: bool,
+        stamp: MetaStamp,
+    ) -> bool {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(_, held)| held >= stamp) {
+            return false;
+        }
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        prev.is_none_or(|(value, _)| value != final_newline)
+    }
+
+    /// Whether `file`'s owner buffer tracks an implicit final newline outside
+    /// its line-joined CRDT text (#1098). Defaults to `true` when unknown.
+    pub fn doc_final_newline(&self, file: &str) -> bool {
+        self.known_doc_final_newline(file).unwrap_or(true)
+    }
+
+    /// Recorded implicit final-newline flag for `file`, or `None` if neither
+    /// bootstrap nor `DocMeta` has established one yet (#1098).
+    pub fn known_doc_final_newline(&self, file: &str) -> Option<bool> {
+        self.doc_final_newline.get(file).map(|&(value, _)| value)
+    }
+
     /// Every live file's current replicated text. Harvested as the offline
     /// merge base when the relay link is lost: it is the last text every
     /// participant agreed on, so a reconnect can replay only this side's
@@ -1083,6 +1715,7 @@ impl CollabSession {
                 resend_at: now + SNAPSHOT_RESEND,
                 resend_every: SNAPSHOT_RESEND,
                 buffered: Vec::new(),
+                buffered_final_newline: None,
             },
         );
     }
@@ -1100,6 +1733,7 @@ impl CollabSession {
             return false;
         }
         let site = doc.site_id();
+        let instance = doc.instance();
         let ops = text_delta_ops(doc, current);
         let sent = !ops.is_empty();
         for op in ops {
@@ -1107,6 +1741,7 @@ impl CollabSession {
                 file: file.to_string(),
                 site,
                 op,
+                doc: instance,
             }));
         }
         sent
@@ -1133,12 +1768,14 @@ impl CollabSession {
             return;
         };
         let site = doc.site_id();
+        let instance = doc.instance();
         self.channel.send(&CollabMsg::Caret {
             file: file.to_string(),
             site,
             row,
             col,
             name: self.name.clone(),
+            doc: instance,
         });
     }
 
@@ -1147,15 +1784,16 @@ impl CollabSession {
     /// file may have bootstrapped; `site` is best-effort identity, `name` is
     /// the real one.
     pub fn send_stream_state(&mut self, file: &str, active: bool) {
-        let site = match self.docs.get(file) {
-            Some(DocState::Live(doc)) => doc.site_id(),
-            _ => 0,
+        let (site, doc) = match self.docs.get(file) {
+            Some(DocState::Live(doc)) => (doc.site_id(), doc.instance()),
+            _ => (0, 0),
         };
         self.channel.send(&CollabMsg::StreamState {
             site,
             name: self.name.clone(),
             file: file.to_string(),
             active,
+            doc,
         });
     }
 
@@ -1169,6 +1807,99 @@ impl CollabSession {
         self.channel.send(&CollabMsg::NotesRequest {});
     }
 
+    /// Owner: re-key any shared documents at or under `from` to `to` and
+    /// broadcast [`CollabMsg::Renamed`] to guests (#1382). Keeps alias mappings
+    /// so in-flight guest ops keyed by `from` still apply to the renamed doc.
+    pub fn rename_path(&mut self, from: &str, to: &str) {
+        if self.role != CollabRole::Owner
+            || from == to
+            || !is_plain_collab_key(from)
+            || !is_plain_collab_key(to)
+        {
+            return;
+        }
+        self.apply_rename(from, to);
+        self.channel.send(&CollabMsg::Renamed {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
+
+    /// Where a message about document `doc`, sent keyed `file`, belongs on
+    /// this peer (#1382), or `None` to drop it. A known document is found by
+    /// its identity, so a message sent before its sender heard of a rename
+    /// lands under the new path. One whose document is not here is kept
+    /// keyed as sent unless another document now holds that path: then it
+    /// was for a file that moved away or was replaced, and applying it there
+    /// would splice one document's edits into another. `doc == 0` (a peer
+    /// that predates identities) routes by `file` alone.
+    fn route(&self, file: &str, doc: u64) -> Option<String> {
+        if doc == 0 {
+            return Some(file.to_string());
+        }
+        let held = self.docs.iter().find_map(|(key, state)| match state {
+            DocState::Live(live) if live.instance() == doc => Some(key.clone()),
+            _ => None,
+        });
+        if held.is_some() {
+            return held;
+        }
+        match self.docs.get(file) {
+            Some(DocState::Live(other)) if other.instance() != 0 => None,
+            _ => Some(file.to_string()),
+        }
+    }
+
+    /// Re-key tracked docs and orphan entries for `from -> to` (#1382). Each
+    /// document keeps its identity, which is how a message still keyed by the
+    /// old path finds it ([`Self::route`]). For any guest doc still
+    /// bootstrapping under `from`, immediately sends a fresh
+    /// `SnapshotRequest` for the new key.
+    fn apply_rename(&mut self, from: &str, to: &str) {
+        let moved_keys: Vec<(String, String)> = self
+            .docs
+            .keys()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        let mut re_request: Vec<(String, u64)> = Vec::new();
+        for (old_k, new_k) in moved_keys {
+            if let Some(mut state) = self.docs.remove(&old_k) {
+                if let DocState::Bootstrapping {
+                    nonce, resend_at, ..
+                } = &mut state
+                {
+                    *resend_at = std::time::Instant::now() + SNAPSHOT_RESEND;
+                    re_request.push((new_k.clone(), *nonce));
+                }
+                self.docs.insert(new_k, state);
+            }
+        }
+        for (file, nonce) in re_request {
+            self.channel
+                .send(&CollabMsg::SnapshotRequest { file, nonce });
+        }
+
+        let moved_flags: Vec<_> = self
+            .doc_final_newline
+            .keys()
+            .filter_map(|key| rekey_path(key, from, to).map(|new| (key.clone(), new)))
+            .collect();
+        for (old, new) in moved_flags {
+            if let Some(flag) = self.doc_final_newline.remove(&old) {
+                self.doc_final_newline.insert(new, flag);
+            }
+        }
+        let moved_orphans: Vec<(String, String)> = self
+            .orphaned
+            .iter()
+            .filter_map(|k| rekey_path(k, from, to).map(|next| (k.clone(), next)))
+            .collect();
+        for (old_k, new_k) in moved_orphans {
+            self.orphaned.remove(&old_k);
+            self.orphaned.insert(new_k);
+        }
+    }
+
     /// Ask whoever is streaming on this relay to stop and revert.
     pub fn send_stream_cancel(&mut self) {
         self.channel.send(&CollabMsg::StreamCancel {});
@@ -1180,26 +1911,44 @@ impl CollabSession {
     /// bootstrapped: return its current text (opening it if needed) or None
     /// to decline (unreadable, binary). Guests ignore the callback.
     pub fn poll(&mut self, mut owner_text: impl FnMut(&str) -> Option<String>) -> Vec<CollabEvent> {
+        self.poll_with_meta(|file| owner_text(file).map(|text| (text, true)))
+    }
+
+    /// Like [`Self::poll`], but `owner_doc` also supplies the owner buffer's
+    /// `final_newline` flag so guests (such as `collab-agent`, #1098) know
+    /// whether the owner tracks an implicit trailing newline outside `text`.
+    pub fn poll_with_meta(
+        &mut self,
+        mut owner_doc: impl FnMut(&str) -> Option<(String, bool)>,
+    ) -> Vec<CollabEvent> {
         let mut events = Vec::new();
+        // The renames this poll heard, which lead `events` (#1382).
+        let mut renames = 0;
         for msg in self.channel.drain() {
             match msg {
-                CollabMsg::Op(env) => match self.docs.get_mut(&env.file) {
-                    Some(DocState::Live(doc)) => {
-                        let spans = doc.apply_remote(&env.op);
-                        if !spans.is_empty() {
-                            events.push(CollabEvent::RemoteEdit {
-                                file: env.file,
-                                site: env.site,
-                                spans,
-                            });
+                CollabMsg::Op(mut env) => {
+                    let Some(file) = self.route(&env.file, env.doc) else {
+                        continue;
+                    };
+                    env.file = file;
+                    match self.docs.get_mut(&env.file) {
+                        Some(DocState::Live(doc)) => {
+                            let spans = doc.apply_remote(&env.op);
+                            if !spans.is_empty() {
+                                events.push(CollabEvent::RemoteEdit {
+                                    file: env.file,
+                                    site: env.site,
+                                    spans,
+                                });
+                            }
                         }
+                        Some(DocState::Bootstrapping { buffered, .. }) => buffered.push(env),
+                        // Not open on this peer (or degraded to local-only):
+                        // ignored until opened or rejoined, then the bootstrap
+                        // snapshot carries this edit anyway.
+                        None | Some(DocState::LocalOnly) => {}
                     }
-                    Some(DocState::Bootstrapping { buffered, .. }) => buffered.push(env),
-                    // Not open on this peer (or degraded to local-only):
-                    // ignored until opened or rejoined, then the bootstrap
-                    // snapshot carries this edit anyway.
-                    None | Some(DocState::LocalOnly) => {}
-                },
+                }
                 CollabMsg::SnapshotRequest { file, nonce } => {
                     // Only the owner answers, so a request never draws
                     // competing replies (and site allocation stays single-
@@ -1208,12 +1957,17 @@ impl CollabSession {
                         continue;
                     }
                     if !self.docs.contains_key(&file) {
-                        let Some(text) = owner_text(&file) else {
+                        let Some((text, final_newline)) = owner_doc(&file) else {
                             continue;
                         };
+                        let instance = self.next_doc;
+                        self.next_doc += 1;
+                        self.set_doc_final_newline(&file, final_newline);
                         self.docs.insert(
                             file.clone(),
-                            DocState::Live(Box::new(CollabDoc::new(OWNER_SITE, &text))),
+                            DocState::Live(Box::new(
+                                CollabDoc::new(OWNER_SITE, &text).with_instance(instance),
+                            )),
                         );
                     }
                     let Some(DocState::Live(doc)) = self.docs.get(&file) else {
@@ -1221,12 +1975,20 @@ impl CollabSession {
                     };
                     let assigned_site = self.next_site;
                     self.next_site += 1;
+                    let (final_newline, final_newline_stamp) = self
+                        .doc_final_newline
+                        .get(&file)
+                        .copied()
+                        .unwrap_or((true, MetaStamp::default()));
                     self.channel.send(&CollabMsg::SnapshotReply {
                         file,
                         nonce,
                         assigned_site,
                         text: doc.text().to_string(),
                         replica: doc.encode(),
+                        doc: doc.instance(),
+                        final_newline,
+                        final_newline_stamp,
                     });
                 }
                 CollabMsg::SnapshotReply {
@@ -1235,10 +1997,14 @@ impl CollabSession {
                     assigned_site,
                     text,
                     replica,
+                    doc: instance,
+                    final_newline,
+                    final_newline_stamp,
                 } => {
                     let Some(DocState::Bootstrapping {
                         nonce: want,
                         buffered,
+                        buffered_final_newline,
                         ..
                     }) = self.docs.get_mut(&file)
                     else {
@@ -1251,20 +2017,34 @@ impl CollabSession {
                         continue;
                     }
                     let buffered = std::mem::take(buffered);
-                    let Ok(mut doc) = CollabDoc::from_snapshot(assigned_site, &text, &replica)
-                    else {
+                    let buffered_fnl = buffered_final_newline.take();
+                    let Ok(doc) = CollabDoc::from_snapshot(assigned_site, &text, &replica) else {
                         // Corrupt snapshot: give up as if nobody answered.
                         self.docs.insert(file.clone(), DocState::LocalOnly);
                         events.push(CollabEvent::BootstrapTimedOut { file });
                         continue;
                     };
+                    let mut doc = doc.with_instance(instance);
                     // Ops that raced the reply fold into the bootstrap text;
                     // ones the snapshot already contained integrate as
-                    // duplicates (no-ops).
+                    // duplicates (no-ops). One for another document that held
+                    // this path (#1382) is not this document's.
                     for env in &buffered {
-                        let _ = doc.apply_remote(&env.op);
+                        if env.doc == 0 || instance == 0 || env.doc == instance {
+                            let _ = doc.apply_remote(&env.op);
+                        }
                     }
                     let final_text = doc.text().to_string();
+                    // The snapshot's flag, unless a change stamped after it
+                    // arrived while bootstrapping.
+                    let resolved = buffered_fnl
+                        .filter(|&(_, stamp, doc)| {
+                            stamp > final_newline_stamp
+                                && (doc == 0 || instance == 0 || doc == instance)
+                        })
+                        .map(|(flag, stamp, _)| (flag, stamp))
+                        .unwrap_or((final_newline, final_newline_stamp));
+                    self.doc_final_newline.insert(file.clone(), resolved);
                     self.docs
                         .insert(file.clone(), DocState::Live(Box::new(doc)));
                     events.push(CollabEvent::Bootstrapped {
@@ -1272,30 +2052,68 @@ impl CollabSession {
                         text: final_text,
                     });
                 }
+                CollabMsg::DocMeta {
+                    file,
+                    final_newline,
+                    stamp,
+                    doc,
+                } => {
+                    let Some(file) = self.route(&file, doc) else {
+                        continue;
+                    };
+                    if let Some(DocState::Bootstrapping {
+                        buffered_final_newline,
+                        ..
+                    }) = self.docs.get_mut(&file)
+                    {
+                        if buffered_final_newline.is_none_or(|(_, held, _)| held < stamp) {
+                            *buffered_final_newline = Some((final_newline, stamp, doc));
+                        }
+                        continue;
+                    }
+                    if self.merge_doc_final_newline(&file, final_newline, stamp) {
+                        events.push(CollabEvent::DocMeta {
+                            file,
+                            final_newline,
+                        });
+                    }
+                }
                 CollabMsg::Caret {
                     file,
                     site,
                     row,
                     col,
                     name,
-                } => events.push(CollabEvent::Caret {
-                    file,
-                    site,
-                    row,
-                    col,
-                    name,
-                }),
+                    doc,
+                } => {
+                    let Some(file) = self.route(&file, doc) else {
+                        continue;
+                    };
+                    events.push(CollabEvent::Caret {
+                        file,
+                        site,
+                        row,
+                        col,
+                        name,
+                    });
+                }
                 CollabMsg::StreamState {
                     site,
                     name,
                     file,
                     active,
-                } => events.push(CollabEvent::StreamState {
-                    file,
-                    site,
-                    name,
-                    active,
-                }),
+                    doc,
+                } => {
+                    let Some(file) = self.route(&file, doc) else {
+                        continue;
+                    };
+                    events.push(CollabEvent::StreamState {
+                        file,
+                        site,
+                        name,
+                        active,
+                    });
+                }
                 CollabMsg::StreamCancel {} => events.push(CollabEvent::StreamCancel),
                 CollabMsg::Note { note } => events.push(CollabEvent::Note(note)),
                 CollabMsg::NotesRequest {} => {
@@ -1321,6 +2139,26 @@ impl CollabSession {
                     self.orphan_live_files(&mut events);
                 }
                 CollabMsg::OwnerHere {} | CollabMsg::OwnerLeft {} => {}
+                CollabMsg::Renamed { from, to }
+                    if self.role == CollabRole::Guest
+                        && from != to
+                        && is_plain_collab_key(&from)
+                        && is_plain_collab_key(&to) =>
+                {
+                    self.apply_rename(&from, &to);
+                    // This poll's earlier events were resolved against the
+                    // old paths, but the docs have moved already: the app
+                    // must move its tabs first, then apply them under the new
+                    // paths. A bootstrap handled the other way round replayed
+                    // a reconnecting guest's offline edits against the old
+                    // path, which no longer had a doc, and lost them.
+                    for event in &mut events[renames..] {
+                        event.rekey(&from, &to);
+                    }
+                    events.insert(renames, CollabEvent::Renamed { from, to });
+                    renames += 1;
+                }
+                CollabMsg::Renamed { .. } => {}
             }
         }
         let now = std::time::Instant::now();
@@ -1419,9 +2257,13 @@ type Peer = std::sync::Arc<std::sync::Mutex<std::os::unix::net::UnixStream>>;
 fn relay_client(
     mut rx: std::os::unix::net::UnixStream,
     me: &Peer,
-    clients: &std::sync::Arc<std::sync::Mutex<Vec<Peer>>>,
+    state: &std::sync::Arc<std::sync::Mutex<RelayState>>,
+    wake_tx: &std::sync::Arc<std::os::unix::net::UnixStream>,
+    stale_probe_grace: std::time::Duration,
 ) {
     use crate::session_host::{Frame, FrameReader, encode_bytes_frame};
+    let connected_at = std::time::Instant::now();
+    let mut received_any = false;
     let mut reader = FrameReader::new();
     let mut buf = [0u8; 16384];
     loop {
@@ -1429,13 +2271,14 @@ fn relay_client(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        received_any = true;
         for frame in reader.push(&buf[..n]) {
             let Frame::Bytes(payload) = frame else {
                 continue;
             };
             let out = encode_bytes_frame(&payload);
-            let mut peers = clients.lock().unwrap();
-            peers.retain(|c| {
+            let mut st = state.lock().unwrap();
+            st.clients.retain(|c| {
                 if std::sync::Arc::ptr_eq(c, me) {
                     return true;
                 }
@@ -1451,10 +2294,23 @@ fn relay_client(
             });
         }
     }
-    clients
-        .lock()
-        .unwrap()
-        .retain(|c| !std::sync::Arc::ptr_eq(c, me));
+    let became_empty = {
+        let mut st = state.lock().unwrap();
+        st.clients.retain(|c| !std::sync::Arc::ptr_eq(c, me));
+        let now = std::time::Instant::now();
+        if !received_any && connected_at.elapsed() < RELAY_PROBE_MAX_LIFE {
+            st.probe_until = Some(now + stale_probe_grace);
+        }
+        if st.clients.is_empty() {
+            st.empty_since = Some(now);
+            true
+        } else {
+            false
+        }
+    };
+    if became_empty {
+        let _ = (&**wake_tx).write(&[1]);
+    }
 }
 
 #[cfg(test)]
@@ -1623,6 +2479,7 @@ mod tests {
                 file: "src/f.rs".into(),
                 site: 1,
                 op,
+                doc: 9,
             }),
             CollabMsg::SnapshotRequest {
                 file: "src/f.rs".into(),
@@ -1634,6 +2491,18 @@ mod tests {
                 assigned_site: 2,
                 text: a.text().to_string(),
                 replica: a.encode(),
+                doc: 9,
+                final_newline: true,
+                final_newline_stamp: MetaStamp::default(),
+            },
+            CollabMsg::DocMeta {
+                doc: 9,
+                file: "src/f.rs".into(),
+                final_newline: false,
+                stamp: MetaStamp {
+                    version: 3,
+                    site: 2,
+                },
             },
         ] {
             let bytes = serde_json::to_vec(&msg).expect("serialize");
@@ -1656,6 +2525,7 @@ mod tests {
             row: 1,
             col: 3,
             name: "claude".into(),
+            doc: 9,
         };
         match serde_json::from_slice::<CollabMsg>(&serde_json::to_vec(&named).unwrap()).unwrap() {
             CollabMsg::Caret { name, row, col, .. } => {
@@ -1669,6 +2539,7 @@ mod tests {
             name: "claude".into(),
             file: "src/f.rs".into(),
             active: true,
+            doc: 9,
         };
         match serde_json::from_slice::<CollabMsg>(&serde_json::to_vec(&state).unwrap()).unwrap() {
             CollabMsg::StreamState {
@@ -1676,6 +2547,7 @@ mod tests {
                 name,
                 file,
                 active,
+                ..
             } => {
                 assert_eq!(
                     (site, name.as_str(), file.as_str(), active),
@@ -2202,6 +3074,400 @@ mod tests {
         );
     }
 
+    /// A collab relay must stay alive while any client is connected, survive a
+    /// brief disconnect inside its idle grace period, and then unlink its
+    /// socket and exit once idle past the grace period (#1099).
+    #[test]
+    fn relay_exits_and_unlinks_socket_after_idle_grace() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("idle.collab.sock");
+        let s = socket.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_millis(200),
+                    binary_check_interval: Duration::from_millis(25),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: None,
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let client_a = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Stay connected well past `idle_timeout`: the relay must stay up.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !handle.is_finished(),
+            "relay must not exit while a participant is still connected"
+        );
+        drop(client_a);
+
+        // Reconnect inside the grace period: resets the idle countdown.
+        std::thread::sleep(Duration::from_millis(60));
+        let client_b = UnixStream::connect(&socket)
+            .expect("relay should still accept a reconnect inside its grace period");
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !handle.is_finished(),
+            "reconnected participant must keep the relay alive"
+        );
+        drop(client_b);
+
+        // Once the last participant leaves and the grace elapses, the relay
+        // exits and cleans up its socket file.
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "relay did not exit after becoming idle"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "relay must unlink its socket before exiting"
+        );
+    }
+
+    /// When the croft binary on disk is replaced while a relay is idle, the
+    /// relay exits promptly without waiting out the full idle grace; while a
+    /// participant is connected it stays up and exits as soon as that
+    /// participant leaves (#1099).
+    #[test]
+    fn relay_exits_promptly_when_binary_is_replaced() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("stale.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    // Long enough that normal idle timeout cannot mask stale exit.
+                    idle_timeout: Duration::from_secs(30),
+                    binary_check_interval: Duration::from_millis(20),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "relay never came up");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Send a framed payload so this peer is unambiguously a real client.
+        client
+            .write_all(&CollabMsg::OwnerHere {}.encode())
+            .expect("write frame");
+
+        // Replace the binary atomically via rename (new inode, same path).
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+
+        // Active participant must not be kicked mid-session.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !handle.is_finished(),
+            "stale relay must keep serving active participants until they leave"
+        );
+
+        // As soon as the last participant leaves, exit immediately instead of
+        // waiting out the 30s idle grace.
+        drop(client);
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "stale relay should exit immediately once its last client disconnects"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("stale relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "stale relay must unlink its socket before exiting"
+        );
+    }
+
+    /// An idle relay whose binary is replaced exits promptly even if no
+    /// participant ever reconnects (#1099).
+    #[test]
+    fn idle_relay_exits_promptly_when_binary_is_replaced() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("idle-stale.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_secs(30),
+                    binary_check_interval: Duration::from_millis(20),
+                    stale_probe_grace: Duration::from_millis(50),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "idle relay did not exit promptly after binary replacement"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle
+            .join()
+            .unwrap()
+            .expect("idle stale relay exited cleanly");
+        assert!(
+            !socket.exists(),
+            "idle stale relay must unlink its socket before exiting"
+        );
+    }
+
+    /// Regression (#1099 review): if the binary is replaced between periodic
+    /// checks and a zero-byte liveness probe (`ensure_relay`) disconnects
+    /// before `binary_stale` flips true, its wake triggers the binary check
+    /// but must still honour `stale_probe_grace` so the caller's real
+    /// connection succeeds instead of racing an immediate unlink.
+    #[test]
+    fn probe_before_binary_check_keeps_grace_for_following_client() {
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("croft-bin");
+        std::fs::write(&fake_bin, b"v1").unwrap();
+        let start_id = path_identity(&fake_bin).unwrap();
+        let socket = dir.path().join("probe-race.collab.sock");
+
+        let s = socket.clone();
+        let bin = fake_bin.clone();
+        let handle = std::thread::spawn(move || {
+            relay_serve_with(
+                &s,
+                RelayConfig {
+                    idle_timeout: Duration::from_secs(30),
+                    // Very long check interval so only the probe's wake checks
+                    // the binary before the client connects.
+                    binary_check_interval: Duration::from_secs(30),
+                    stale_probe_grace: Duration::from_millis(400),
+                    binary_watch: Some((bin, start_id)),
+                },
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Replace binary while binary_stale is still false, then run a
+        // zero-byte liveness probe (just like `ensure_relay`).
+        let replacement = dir.path().join("croft-bin.new");
+        std::fs::write(&replacement, b"v2").unwrap();
+        std::fs::rename(&replacement, &fake_bin).unwrap();
+        assert!(crate::session::is_alive(&socket));
+
+        // Give the probe's wake time to run the binary check and flip
+        // `binary_stale = true`, still well inside `stale_probe_grace`.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !handle.is_finished(),
+            "stale relay must keep stale_probe_grace after a pre-staleness probe"
+        );
+        let mut client =
+            UnixStream::connect(&socket).expect("real client connects during probe grace");
+        client
+            .write_all(&CollabMsg::OwnerHere {}.encode())
+            .expect("client writes frame");
+
+        // Once the real client leaves, the stale relay exits promptly.
+        drop(client);
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < exit_deadline,
+                "stale relay should exit promptly once real client leaves"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        handle.join().unwrap().expect("relay exited cleanly");
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn a_probe_before_the_last_participant_leaves_reserves_its_grace() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let (probe, rx) = UnixStream::pair().unwrap();
+        let me = Arc::new(Mutex::new(rx.try_clone().unwrap()));
+        let (peer, _participant) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(RelayState {
+            clients: vec![me.clone(), Arc::new(Mutex::new(peer))],
+            empty_since: None,
+            binary_stale: true,
+            probe_until: None,
+        }));
+        let (_wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        drop(probe);
+        relay_client(rx, &me, &state, &Arc::new(wake_tx), Duration::from_secs(2));
+        let st = state.lock().unwrap();
+        assert_eq!(st.clients.len(), 1);
+        assert!(st.empty_since.is_none());
+        assert!(st.probe_until.is_some());
+    }
+
+    /// Regression (#1099 review): `probe_relay_alive` acquires a shared
+    /// `bind.lock`, so it cannot probe true in the window between
+    /// `try_shutdown_relay`'s final `accept()` drain and its socket unlink.
+    /// The probe never waits for the lock. During shutdown it reports the
+    /// relay as unavailable even while the socket still accepts.
+    #[test]
+    fn probe_relay_alive_coordinates_with_shutdown_under_bind_lock() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("lock-race.collab.sock");
+        let raw_listener = crate::session::bind_socket_0600(&socket).unwrap();
+        raw_listener.set_nonblocking(true).unwrap();
+        let socket_id = path_identity(&socket);
+        let mut listener = Some(raw_listener);
+        let (_wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        let wake_tx = std::sync::Arc::new(wake_tx);
+        let state = std::sync::Arc::new(std::sync::Mutex::new(RelayState {
+            clients: Vec::new(),
+            empty_since: Some(std::time::Instant::now()),
+            binary_stale: true,
+            probe_until: None,
+        }));
+
+        // 1. A probe that completes before shutdown takes `LOCK_EX` queues a
+        // connection that forces `try_shutdown_relay` to abort exit.
+        assert!(probe_relay_alive(&socket));
+        assert!(
+            !try_shutdown_relay(
+                &socket,
+                socket_id,
+                &mut listener,
+                &state,
+                &wake_tx,
+                Duration::from_millis(200),
+            ),
+            "shutdown must abort after observing a probe queued before LOCK_EX"
+        );
+        assert!(
+            socket.exists(),
+            "aborted shutdown must keep socket in place"
+        );
+
+        // Drain the admitted probe client so shutdown can proceed on the next call.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !state.lock().unwrap().clients.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // 2. While shutdown holds `LOCK_EX` (drained, socket not yet unlinked),
+        // `probe_relay_alive` answers false at once instead of waiting for it
+        // or racing the unlink.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(socket.with_extension("bind.lock"))
+            .unwrap();
+        // SAFETY: `lock_file` is a valid open descriptor owned by this scope.
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+
+        assert!(
+            crate::session::is_alive(&socket),
+            "precondition: the socket still accepts mid-shutdown"
+        );
+        // On a thread, so a probe that waits for the lock fails this test
+        // instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sock_for_probe = socket.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_relay_alive(&sock_for_probe));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(false),
+            "probe_relay_alive must answer \"not alive\" without waiting while \
+             bind.lock is held exclusively"
+        );
+        // The queued zero-byte connect from the precondition above is the only
+        // thing in the backlog; the probe added none.
+        let mut queued = 0;
+        while listener.as_ref().unwrap().accept().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 1, "a refused probe must not connect");
+
+        let _ = std::fs::remove_file(&socket);
+        let _ = listener.take();
+        drop(lock_file);
+
+        assert!(
+            !probe_relay_alive(&socket),
+            "after shutdown the probe observes the socket dead"
+        );
+    }
+
     /// A relay that hangs up must be visible: EOF on the drain marks the
     /// channel dead and the session disconnected, so the app can drop it
     /// and reconnect. EOF used to read exactly like an idle socket, so a
@@ -2467,6 +3733,7 @@ mod tests {
                 file: "f.rs".into(),
                 site: 2,
                 op: op_b,
+                doc: 0,
             }
             .encode(),
         )
@@ -2481,6 +3748,7 @@ mod tests {
                 file: "f.rs".into(),
                 site: 1,
                 op: op_a,
+                doc: 0,
             }
             .encode(),
         )
@@ -2491,5 +3759,427 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// #1382: re-keying on rename preserves live docs for single files and
+    /// folder moves, and routes in-flight ops keyed by the old path into the
+    /// renamed document instead of dropping them.
+    #[test]
+    fn collab_rename_rekeys_docs_folders_and_in_flight_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("collab.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::session::is_alive(&sock) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut owner = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Owner).unwrap(),
+            "owner".into(),
+        );
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).unwrap(),
+            "guest".into(),
+        );
+        guest.request_file("dir/a.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !guest.is_live("dir/a.txt") {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|f| (f == "dir/a.txt").then(|| String::from("hello")));
+            guest.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Owner renames the containing folder `dir` -> `pkg` before the guest
+        // polls the rename; guest sends an in-flight edit under `dir/a.txt`.
+        owner.rename_path("dir", "pkg");
+        assert!(!owner.is_live("dir/a.txt"));
+        assert!(owner.is_live("pkg/a.txt"));
+
+        assert_eq!(owner.known_doc_final_newline("dir/a.txt"), None);
+        assert!(owner.doc_final_newline("pkg/a.txt"));
+        guest.set_doc_final_newline("dir/a.txt", false);
+        assert!(guest.local_change("dir/a.txt", "hello world"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut guest_saw_rename = false;
+        while !(guest_saw_rename && owner.doc_text("pkg/a.txt") == Some("hello world")) {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|_| None);
+            for ev in guest.poll(|_| None) {
+                if matches!(ev, CollabEvent::Renamed { ref from, ref to } if from == "dir" && to == "pkg")
+                {
+                    guest_saw_rename = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!owner.doc_final_newline("pkg/a.txt"));
+        assert!(!guest.doc_final_newline("pkg/a.txt"));
+        assert!(guest.is_live("pkg/a.txt"));
+        assert!(!guest.is_live("dir/a.txt"));
+
+        // Follow-up file rename `pkg/a.txt` -> `pkg/b.txt`: edits flow both ways.
+        owner.rename_path("pkg/a.txt", "pkg/b.txt");
+        assert!(owner.local_change("pkg/b.txt", "owner + hello world"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while guest.doc_text("pkg/b.txt") != Some("owner + hello world") {
+            assert!(std::time::Instant::now() < deadline);
+            owner.poll(|_| None);
+            guest.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// A relay on a fresh socket, and a session of `role` connected to it.
+    fn relay_for_test(dir: &std::path::Path) -> std::path::PathBuf {
+        let sock = dir.join("collab.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !crate::session::is_alive(&sock) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        sock
+    }
+
+    fn session_on(sock: &std::path::Path, role: CollabRole, name: &str) -> CollabSession {
+        CollabSession::new(
+            CollabChannel::connect(sock, role).unwrap(),
+            name.to_string(),
+        )
+    }
+
+    /// #1382: a path that a renamed file left behind can be taken by a new
+    /// file, and edits never cross between the two. An edit a guest sent to
+    /// the renamed file under its old path, before it heard of the rename,
+    /// lands in the renamed file on the owner, not in the new file at that
+    /// path; and edits to the new file never land in the renamed one on a
+    /// guest that still has it open.
+    #[test]
+    fn edits_never_cross_between_a_renamed_file_and_a_new_one_at_its_old_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = relay_for_test(tmp.path());
+        let mut owner = session_on(&sock, CollabRole::Owner, "owner");
+        let mut g1 = session_on(&sock, CollabRole::Guest, "g1");
+        let mut g2 = session_on(&sock, CollabRole::Guest, "g2");
+        let settle = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        g1.request_file("a.txt");
+        settle("g1 shares a.txt", &mut || {
+            owner.poll(|f| (f == "a.txt").then(|| String::from("hello")));
+            g1.poll(|_| None);
+            g2.poll(|_| None);
+            g1.is_live("a.txt")
+        });
+
+        // The owner renames it, and a new a.txt is shared with g2 before g1
+        // has heard of the rename.
+        owner.rename_path("a.txt", "b.txt");
+        let mut g2_heard = false;
+        settle("g2 hears of the rename", &mut || {
+            g2_heard |= g2
+                .poll(|_| None)
+                .iter()
+                .any(|event| matches!(event, CollabEvent::Renamed { .. }));
+            g2_heard
+        });
+        g2.request_file("a.txt");
+        settle("g2 shares the new a.txt", &mut || {
+            owner.poll(|f| (f == "a.txt").then(|| String::from("fresh")));
+            g2.poll(|_| None);
+            g2.is_live("a.txt")
+        });
+        assert!(
+            g1.local_change("a.txt", "hello g1"),
+            "sent under the old path"
+        );
+        assert!(g2.local_change("a.txt", "fresh g2"));
+
+        settle("every edit lands where it belongs", &mut || {
+            owner.poll(|_| None);
+            g1.poll(|_| None);
+            g2.poll(|_| None);
+            owner.doc_text("b.txt") == Some("hello g1")
+                && owner.doc_text("a.txt") == Some("fresh g2")
+                && g1.is_live("b.txt")
+        });
+        // Anything still in flight lands too.
+        for _ in 0..20 {
+            owner.poll(|_| None);
+            g1.poll(|_| None);
+            g2.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(owner.doc_text("b.txt"), Some("hello g1"));
+        assert_eq!(owner.doc_text("a.txt"), Some("fresh g2"));
+        assert_eq!(g1.doc_text("b.txt"), Some("hello g1"), "no g2 edit in it");
+        assert_eq!(g2.doc_text("a.txt"), Some("fresh g2"), "no g1 edit in it");
+    }
+
+    /// #1382: a guest that hears its snapshot and then the file's rename in
+    /// one poll is told of the rename first, and of the bootstrap under the
+    /// new path, where its document now is: handled the other way round,
+    /// the app replayed a reconnecting guest's offline edits against the old
+    /// path, which had no document any more, and they were lost.
+    #[test]
+    fn a_rename_heard_with_a_snapshot_is_reported_before_it() {
+        use std::io::{Read as _, Write as _};
+        let (guest_end, mut owner_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        guest_end.set_nonblocking(true).unwrap();
+        owner_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut guest = CollabSession::new(
+            CollabChannel {
+                stream: guest_end,
+                reader: crate::session_host::FrameReader::new(),
+                role: CollabRole::Guest,
+                dead: false,
+            },
+            String::from("guest"),
+        );
+        guest.request_file("dir/a.txt");
+        let mut reader = crate::session_host::FrameReader::new();
+        let mut buf = [0u8; 4096];
+        let nonce = 'read: loop {
+            let n = owner_end.read(&mut buf).expect("the request arrives");
+            for frame in reader.push(&buf[..n]) {
+                if let crate::session_host::Frame::Bytes(payload) = frame
+                    && let Ok(CollabMsg::SnapshotRequest { nonce, .. }) =
+                        serde_json::from_slice(&payload)
+                {
+                    break 'read nonce;
+                }
+            }
+        };
+        let doc = CollabDoc::new(OWNER_SITE, "hello").with_instance(7);
+        for msg in [
+            CollabMsg::SnapshotReply {
+                file: String::from("dir/a.txt"),
+                nonce,
+                assigned_site: 2,
+                text: doc.text().to_string(),
+                replica: doc.encode(),
+                doc: doc.instance(),
+                final_newline: true,
+                final_newline_stamp: MetaStamp::default(),
+            },
+            CollabMsg::Renamed {
+                from: String::from("dir"),
+                to: String::from("pkg"),
+            },
+        ] {
+            owner_end.write_all(&msg.encode()).unwrap();
+        }
+
+        let events = guest.poll(|_| None);
+        let order: Vec<String> = events
+            .iter()
+            .map(|event| match event {
+                CollabEvent::Renamed { from, to } => format!("renamed {from} -> {to}"),
+                CollabEvent::Bootstrapped { file, .. } => format!("bootstrapped {file}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["renamed dir -> pkg", "bootstrapped pkg/a.txt"],
+            "one poll, rename first"
+        );
+        assert!(guest.local_change("pkg/a.txt", "hello offline"));
+    }
+
+    /// #1098: a `DocMeta` that arrives while a guest is bootstrapping is
+    /// weighed against the `SnapshotReply` by stamp: one set after the
+    /// snapshot was taken survives adoption, and one set before it does not
+    /// overwrite the snapshot's newer flag.
+    #[test]
+    fn bootstrap_reconciles_racing_doc_meta_over_stale_snapshot_flag() {
+        use crate::session_host::{Frame, FrameReader};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        /// Ask for `file` and read the request's nonce off `peer`. The relay
+        /// may register `peer` after the first request went out (`connect`
+        /// returns before the accept loop adds it), so the guest is polled
+        /// while waiting: that re-sends the request, as a real guest does.
+        fn request_nonce(
+            guest: &mut CollabSession,
+            peer: &mut UnixStream,
+            reader: &mut FrameReader,
+            file: &str,
+        ) -> u64 {
+            guest.request_file(file);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut buf = [0u8; 4096];
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: no request reached the peer"
+                );
+                guest.poll(|_| None);
+                let n = match peer.read(&mut buf) {
+                    Ok(0) => panic!("relay closed the peer"),
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("peer read failed: {e}"),
+                };
+                for frame in reader.push(&buf[..n]) {
+                    if let Frame::Bytes(payload) = frame
+                        && let Ok(CollabMsg::SnapshotRequest { file: asked, nonce }) =
+                            serde_json::from_slice(&payload)
+                        && asked == file
+                    {
+                        return nonce;
+                    }
+                }
+            }
+        }
+
+        /// Poll the guest until `file` is live.
+        fn await_bootstrap(guest: &mut CollabSession, file: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !guest.is_live(file) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: guest never bootstrapped"
+                );
+                guest.poll(|_| None);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("r.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).expect("guest connects"),
+            String::from("guest"),
+        );
+        // `peer` stands in for the owner.
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut reader = FrameReader::new();
+        let snap_doc = CollabDoc::new(OWNER_SITE, "\n");
+        let reply =
+            |file: &str, nonce: u64, final_newline: bool, version: u64| CollabMsg::SnapshotReply {
+                file: file.to_string(),
+                nonce,
+                assigned_site: 2,
+                text: snap_doc.text().to_string(),
+                replica: snap_doc.encode(),
+                doc: 0,
+                final_newline,
+                final_newline_stamp: MetaStamp {
+                    version,
+                    site: OWNER_SITE,
+                },
+            };
+        let meta = |file: &str, final_newline: bool, version: u64| CollabMsg::DocMeta {
+            doc: 0,
+            file: file.to_string(),
+            final_newline,
+            stamp: MetaStamp {
+                version,
+                site: OWNER_SITE,
+            },
+        };
+
+        // A change made after the snapshot was taken races ahead of it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "newer.txt");
+        peer.write_all(&meta("newer.txt", false, 2).encode())
+            .unwrap();
+        peer.write_all(&reply("newer.txt", nonce, true, 1).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "newer.txt");
+        assert!(
+            !guest.doc_final_newline("newer.txt"),
+            "a DocMeta stamped after the snapshot must survive its adoption"
+        );
+
+        // A change the snapshot already superseded arrives before it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "older.txt");
+        peer.write_all(&meta("older.txt", false, 1).encode())
+            .unwrap();
+        peer.write_all(&reply("older.txt", nonce, true, 2).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "older.txt");
+        assert!(
+            guest.doc_final_newline("older.txt"),
+            "a DocMeta stamped before the snapshot must not overwrite its newer flag"
+        );
+    }
+
+    /// #1098: concurrent `final_newline` changes settle on the same
+    /// value for every participant. The owner removes and restores the
+    /// final newline while the guest, before seeing either, clears it; each
+    /// side receives the other's changes after making its own. Taking the
+    /// last message received left the owner on `false` and the guest on
+    /// `true` for good, so they saved and read the file differently.
+    #[test]
+    fn concurrent_final_newline_changes_converge_on_one_value() {
+        let (_dir, mut owner, mut guest) = session_pair();
+        guest.request_file("f.txt");
+        pump(&mut owner, &mut guest, "a", |_, ge| {
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
+        });
+        assert!(owner.doc_final_newline("f.txt") && guest.doc_final_newline("f.txt"));
+
+        owner.set_doc_final_newline("f.txt", false);
+        owner.set_doc_final_newline("f.txt", true);
+        guest.set_doc_final_newline("f.txt", false);
+        // A caret sent after the changes arrives after them, so seeing each
+        // other's caret means each side has taken in the other's changes.
+        owner.send_caret("f.txt", 0, 0);
+        guest.send_caret("f.txt", 0, 0);
+        let caret = |events: &[CollabEvent]| {
+            events
+                .iter()
+                .any(|e| matches!(e, CollabEvent::Caret { .. }))
+        };
+        pump(&mut owner, &mut guest, "a", |oe, ge| caret(oe) && caret(ge));
+
+        assert_eq!(
+            owner.doc_final_newline("f.txt"),
+            guest.doc_final_newline("f.txt"),
+            "owner and guest must agree on the final newline"
+        );
+        assert!(
+            owner.doc_final_newline("f.txt"),
+            "the owner's restore was made after more changes than the guest's clear had seen"
+        );
     }
 }

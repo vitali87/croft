@@ -127,11 +127,13 @@ pub fn spawn(spec: &PaneSpec) -> Result<()> {
     }
     cmd.spawn().context("spawning pane host")?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut sleep_ms = 1u64;
     while Instant::now() < deadline {
         if crate::session::is_alive(&spec.socket) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        sleep_ms = (sleep_ms * 2).min(15);
     }
     anyhow::bail!("the pane host did not start ({})", spec.socket.display())
 }

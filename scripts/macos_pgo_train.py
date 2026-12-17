@@ -38,6 +38,15 @@ from pathlib import Path
 # flushing `.profraw`).
 SCROLL_KEYS: list[bytes] = [b"\x1b[6~"] * 10 + [b"\x1b[B"] * 10
 
+# Interactive workload exercising scrolling, in-file find (Ctrl+F -> query ->
+# Esc), and quick open (Ctrl+P -> query -> Esc) using strictly non-mutating
+# keys so Ctrl+Q exits cleanly without triggering an unsaved-changes prompt.
+INTERACTIVE_KEYS: list[bytes] = (
+    SCROLL_KEYS
+    + [b"\x06", b"f", b"n", b" ", b"\x1b"]
+    + [b"\x10", b"m", b"o", b"d", b"\x1b"]
+)
+
 ARCH_FILE_PATTERNS: dict[str, re.Pattern[str]] = {
     "aarch64-apple-darwin": re.compile(r"Mach-O 64-bit.*arm64e?"),
     "x86_64-apple-darwin": re.compile(r"Mach-O 64-bit.*(x86_64|x86-64)"),
@@ -273,6 +282,7 @@ def run_tui_workload(
         buf = b""
         answered_da1 = False
         sent_keys = False
+        last_quit_at = 0.0
         t0 = time.monotonic()
         try:
             while time.monotonic() - t0 < timeout_s:
@@ -291,14 +301,23 @@ def run_tui_workload(
                         if not safe_write(master_fd, b"\x1b[?62;c"):
                             break
                         answered_da1 = True
-                    if not sent_keys and len(buf) > 512 and time.monotonic() - t0 > 0.35:
-                        sent_keys = True
-                        for key in keys or []:
-                            if not safe_write(master_fd, key):
-                                break
-                            time.sleep(0.03)
-                        time.sleep(0.15)
-                        safe_write(master_fd, b"\x11")
+                now = time.monotonic()
+                if not sent_keys and len(buf) > 512 and now - t0 > 0.35:
+                    sent_keys = True
+                    for key in keys or []:
+                        if not safe_write(master_fd, key):
+                            break
+                        time.sleep(0.03)
+                    time.sleep(0.15)
+                    safe_write(master_fd, b"\x11")
+                    last_quit_at = time.monotonic()
+                elif sent_keys and proc.poll() is None and now - last_quit_at >= 0.35:
+                    # A first-run message card (e.g. UNSUPPORTED TERMINAL under
+                    # xterm-256color) consumes the first keystroke to dismiss;
+                    # re-sending Ctrl+Q exits promptly instead of stalling.
+                    if not safe_write(master_fd, b"\x11"):
+                        break
+                    last_quit_at = now
             if proc.poll() is None:
                 safe_write(master_fd, b"\x11")
                 try:
@@ -458,10 +477,10 @@ def cmd_train(args: argparse.Namespace) -> int:
         tui_cases: list[tuple[str, str, list[str], list[bytes] | None]] = [
             ("empty_zen", fx["empty_ws"], ["--zen"], None),
             ("empty_full", fx["empty_ws"], [], None),
-            ("large_rs", fx["large_rs"], ["--zen"], SCROLL_KEYS),
+            ("large_rs", fx["large_rs"], ["--zen"], INTERACTIVE_KEYS),
             ("large_cs", fx["large_cs"], ["--zen"], SCROLL_KEYS),
-            ("large_cpp", fx["large_cpp"], ["--zen"], None),
-            ("large_md", fx["large_md"], ["--zen"], SCROLL_KEYS),
+            ("large_cpp", fx["large_cpp"], ["--zen"], SCROLL_KEYS),
+            ("large_md", fx["large_md"], ["--zen"], INTERACTIVE_KEYS),
             ("sqlite", fx["sqlite"], ["--zen"], None),
             ("csv", fx["csv"], ["--zen"], None),
             ("svg", fx["svg"], ["--zen"], None),

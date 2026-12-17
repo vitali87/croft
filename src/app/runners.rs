@@ -601,30 +601,104 @@ impl App {
     /// enclosing `fn` and runs it by name; results stream into the
     /// Testing view like any other run.
     pub(super) fn run_test_at_cursor(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some((name, def_row)) = crate::testing::locate::enclosing_fn_with_row(
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status = String::from("Run Test at Cursor: no function at the caret");
             return;
         };
-        self.run_named_test(name);
+        self.run_named_test_at(name, Some(def_row));
     }
 
     /// Start the test `name` through the worker and reveal the Testing view —
     /// the shared tail of run-at-cursor and the editor's gutter play glyph.
     /// A leaf unique in the discovered tree resolves to its full name for an
     /// exact run; otherwise cargo's substring filter is the best available.
+    #[cfg(test)]
     pub(super) fn run_named_test(&mut self, name: String) {
+        self.run_named_test_at(name, None);
+    }
+
+    /// Like [`Self::run_named_test`], with the 0-based `def_row` of the test
+    /// definition in the active editor so Python tests build an exact
+    /// `file.py::Class::func` node ID instead of falling back to `pytest -k`
+    /// (#1071).
+    pub(super) fn run_named_test_at(&mut self, name: String, def_row: Option<usize>) {
         if self.refuse_test_run_while_busy() || !self.testing_runner_available() {
             return;
         }
-        self.test_run_with_unsaved_saved(|app| app.run_named_test_now(name));
+        self.test_run_with_unsaved_saved(|app| app.run_named_test_now(name, def_row));
     }
 
-    pub(super) fn run_named_test_now(&mut self, name: String) {
-        let (run, exact) = match self.testing.sole_case_with_leaf(&name) {
-            Some(full) => (full, true),
-            None => (name, false),
+    /// Resolve a Python test function `name` in the active `.py` buffer to its
+    /// positional pytest node ID (`file.py::[Class::]name`), returning
+    /// `(node_id, exact)` (#1071). Returns `None` outside Python files or when
+    /// the file sits outside the active test root.
+    fn pytest_node_for_active_editor(
+        &self,
+        name: &str,
+        def_row: Option<usize>,
+    ) -> Option<(String, bool)> {
+        if name.contains(".py::") {
+            return None;
+        }
+        let path = self.editor.path.as_deref()?;
+        if path.extension().and_then(|e| e.to_str()) != Some("py") {
+            return None;
+        }
+        let rel = file_test_suite(
+            crate::testing::worker::Runner::Pytest,
+            &self.active_test_root,
+            path,
+        )
+        .or_else(|| {
+            let root = self.active_test_root.canonicalize().ok()?;
+            let canon = path.canonicalize().ok()?;
+            file_test_suite(crate::testing::worker::Runner::Pytest, &root, &canon)
+        })?;
+        let row = def_row
+            .or_else(|| {
+                crate::testing::locate::enclosing_fn_with_row(
+                    &self.editor.lines,
+                    self.editor.cursor_row,
+                )
+                .filter(|(n, _)| n == name)
+                .map(|(_, r)| r)
+            })
+            .or_else(|| {
+                (0..self.editor.lines.len()).find(|&idx| {
+                    crate::testing::locate::test_fn_on_line(Some(path), &self.editor.lines, idx)
+                        == Some(name)
+                })
+            });
+        let classes = row
+            .map(|r| crate::testing::locate::enclosing_py_classes(&self.editor.lines, r))
+            .unwrap_or_default();
+        if let Some(found) = self.testing.pytest_node_for_file_test(
+            &rel,
+            &classes,
+            name,
+            Some((&self.active_test_root, path)),
+        ) {
+            return Some(found);
+        }
+        let node = if classes.is_empty() {
+            format!("{rel}::{name}")
+        } else {
+            format!("{rel}::{}::{name}", classes.join("::"))
+        };
+        Some((node, false))
+    }
+
+    pub(super) fn run_named_test_now(&mut self, name: String, def_row: Option<usize>) {
+        let (run, exact) = if let Some(py) = self.pytest_node_for_active_editor(&name, def_row) {
+            py
+        } else {
+            match self.testing.sole_case_with_leaf(&name) {
+                Some(full) => (full, true),
+                None => (name, false),
+            }
         };
         if exact {
             self.testing.start_single(&run);
@@ -1153,18 +1227,29 @@ impl App {
         folder: PathBuf,
     ) -> Option<u64> {
         let pane_name = format!("Task: {}", task.label);
+        let subst_ctx = crate::dap::configs::SubstCtx {
+            workspace_folder: folder.clone(),
+            file: self.editor.path.clone(),
+            inputs: Default::default(),
+            folders: self.workspace_folders(),
+        };
         // The task's problemMatcher (#252), translated up front so both the
         // reuse and fresh-pane paths assign the same thing (or clear a
-        // previous task's leftover).
+        // previous task's leftover). `${cwd}` expands to the task's resolved
+        // working directory rather than always reusing the workspace root
+        // (#1065).
+        let task_cwd = task.resolved_cwd(&subst_ctx);
         let matcher = task
             .problem_matcher
             .as_ref()
-            .and_then(crate::problem_matchers::from_tasks_json)
+            .and_then(|v| {
+                crate::problem_matchers::from_tasks_json_with_cwd(v, &folder, task_cwd.as_deref())
+            })
             .map(std::sync::Arc::new);
         // The line cleared first: the idle shell's line editor may hold a
         // half-typed command that would otherwise concatenate and run
         // (same rule `format_cd_command` pins for the cd seed).
-        let line = match self.task_command_line_in(&task, folder.clone()) {
+        let line = match task.command_line(&subst_ctx) {
             Ok(line) => line,
             Err(e) => {
                 self.status = format!("Task \u{201c}{}\u{201d} not run: {e}", task.label);
