@@ -3,6 +3,29 @@
 
 use super::*;
 
+impl SearchToggle {
+    /// Apply a mode to the options owned by this particular search surface.
+    pub fn flip(self, opts: &mut SearchOpts) -> bool {
+        let flag = match self {
+            Self::CaseSensitive => &mut opts.case_sensitive,
+            Self::WholeWord => &mut opts.whole_word,
+            Self::UseRegex => &mut opts.use_regex,
+            Self::PreserveCase => &mut opts.preserve_case,
+        };
+        *flag = !*flag;
+        *flag
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CaseSensitive => "Match Case",
+            Self::WholeWord => "Match Whole Word",
+            Self::UseRegex => "Use Regular Expression",
+            Self::PreserveCase => "Preserve Case",
+        }
+    }
+}
+
 impl SearchPanel {
     /// Clear the search like VS Code's "Clear Search Results": empty the query
     /// (and the replace text typed against it) and drop every hit, resetting
@@ -212,14 +235,7 @@ impl SearchPanel {
     /// row's `AB`), from a click or `Alt+C` / `Alt+W` / `Alt+R` / `Alt+P`
     /// (#860, #1612). Returns the new state.
     pub fn toggle_opt(&mut self, toggle: SearchToggle) -> bool {
-        let flag = match toggle {
-            SearchToggle::CaseSensitive => &mut self.opts.case_sensitive,
-            SearchToggle::WholeWord => &mut self.opts.whole_word,
-            SearchToggle::UseRegex => &mut self.opts.use_regex,
-            SearchToggle::PreserveCase => &mut self.opts.preserve_case,
-        };
-        *flag = !*flag;
-        *flag
+        toggle.flip(&mut self.opts)
     }
 
     /// `(results, files)` for the header: every occurrence counts, two on

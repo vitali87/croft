@@ -4338,6 +4338,34 @@ fn quick_select_handles_wrapped_urls_redaction_and_pane_switch() {
     );
 }
 
+/// #947: terminal find bar owns its own Aa / ab / .* toggles too, independent
+/// of the Search sidebar, and flips them with Alt+C / Alt+W / Alt+R and clicks.
+#[test]
+fn terminal_find_bar_mode_toggles_are_independent_of_sidebar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.search.opts.use_regex = true;
+    app.focus_pane(Pane::Terminal);
+    app.open_terminal_find();
+    assert!(
+        !app.terminal_find.as_ref().unwrap().opts.use_regex,
+        "terminal find must not silently inherit sidebar regex mode"
+    );
+    app.terminal_find_set_query(String::from("err("));
+    app.handle_terminal_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    let st = app.terminal_find.as_mut().unwrap();
+    assert!(st.opts.use_regex);
+    assert_eq!(
+        st.query, "err(",
+        "Alt+R must not type 'r' into terminal find"
+    );
+    assert!(
+        st.query_error()
+            .is_some_and(|e| e.starts_with("Invalid regex:")),
+        "terminal find should also expose invalid regex errors"
+    );
+}
+
 /// Terminal find bar lifecycle: Cmd+F opens and captures typing/backspace/Esc,
 /// leaving the terminal closes it, navigation stays anchored across streaming
 /// output, clearing resets anchor & count, and switching panes closes find and
