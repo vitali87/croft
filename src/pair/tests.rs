@@ -2937,9 +2937,10 @@ fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
     let url = "http://localhost:52625/v1";
     let local = history::local_path(ws, "navigator", url);
     std::fs::create_dir_all(local.parent().unwrap()).unwrap();
-    std::fs::write(&local, "[]").unwrap();
+    std::fs::write(&local, r#"[{"role":"user","content":"old"}]"#).unwrap();
     history::forget_conversation(ws, "navigator", Some(url)).unwrap();
-    assert!(!local.exists());
+    assert_eq!(std::fs::read(&local).unwrap(), b"[]");
+    std::fs::remove_file(&local).unwrap();
     // Nothing to forget is not an error.
     history::forget_conversation(ws, "navigator", None).unwrap();
     std::fs::create_dir(&local).unwrap();

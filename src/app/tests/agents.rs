@@ -592,19 +592,21 @@ fn new_navigator_conversation_uses_the_effective_local_address_and_respects_the_
     let local = crate::pair::history_path(&app.tree.root, &record.name, "http://localhost:11434");
     let other = crate::pair::history_path(&app.tree.root, &record.name, "http://localhost:11435");
     std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    let previous = br#"[{"role":"user","content":"previous"}]"#;
     for path in [&local, &other] {
-        std::fs::write(path, "[]").unwrap();
+        std::fs::write(path, previous).unwrap();
     }
     #[cfg(unix)]
     {
         let _owner = crate::session::try_acquire_pair_host_lock(&app.pair.host_lock_path).unwrap();
         app.new_navigator_conversation();
-        assert!(local.exists());
+        assert_eq!(std::fs::read(&local).unwrap(), previous);
         assert!(app.status.contains("hosting"), "{}", app.status);
     }
     app.new_navigator_conversation();
-    assert!(!local.exists(), "{}", app.status);
-    assert!(other.exists());
+    assert_eq!(std::fs::read(&local).unwrap(), b"[]", "{}", app.status);
+    assert_eq!(std::fs::read(&other).unwrap(), previous);
+    std::fs::remove_file(local).unwrap();
     std::fs::remove_file(other).unwrap();
 }
 
