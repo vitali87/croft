@@ -24,7 +24,7 @@ caret: hidden
 15|    │                              │  PROBLEMS 1  OUTPUT   TERMINAL   PORTS   |
 16|    │                              │                           All ▾   Grouped  |
 17|    │                              │▾  main.rs src  1                          |
-18|   └──────────────────────────────┘    unused variable: `count` rust-analyzer |
+18|   └──────────────────────────────┘    unused variable: `count` [Ln 21, Col 9]|
 19|     ▸ OUTLINE                                                                  |
 20|   ────────────────────────────────                                            |
 21|     ▸ TIMELINE                                                                 |

@@ -139,7 +139,24 @@ impl LspManager {
     /// batch. A no-op when no spawned server advertises an `inlayHintProvider`.
     /// `end` is where the document ends ([`document_end`]).
     pub fn request_inlay_hints(&self, path: PathBuf, end: Position, seq: u64) {
-        let _ = self.cmd_tx.send(Cmd::RequestInlayHints { path, end, seq });
+        self.request_inlay_hints_range(path, 0, end, seq);
+    }
+
+    /// Ask for inlay hints scoped to `[start_line..end]` so large files only
+    /// query hints around the visible viewport.
+    pub fn request_inlay_hints_range(
+        &self,
+        path: PathBuf,
+        start_line: u32,
+        end: Position,
+        seq: u64,
+    ) {
+        let _ = self.cmd_tx.send(Cmd::RequestInlayHints {
+            path,
+            start_line,
+            end,
+            seq,
+        });
     }
 
     pub fn drain_inlay_hints(&self) -> Option<InlayHintsUpdate> {
@@ -221,9 +238,22 @@ impl LspManager {
 }
 
 impl WorkerState {
+    #[cfg(test)]
     pub(super) async fn request_inlay_hints(
         &mut self,
         path: PathBuf,
+        end: Position,
+        seq: u64,
+        tx: &std_mpsc::Sender<InlayHintsUpdate>,
+    ) {
+        self.request_inlay_hints_range(path, 0, end, seq, tx).await;
+    }
+
+    /// Request inlay hints over `[start_line..end]` from the document's server.
+    pub(super) async fn request_inlay_hints_range(
+        &mut self,
+        path: PathBuf,
+        start_line: u32,
         end: Position,
         seq: u64,
         tx: &std_mpsc::Sender<InlayHintsUpdate>,
@@ -239,7 +269,7 @@ impl WorkerState {
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut client = client_arc.lock().await.requests();
-            let resp = client.inlay_hints(uri, end).await;
+            let resp = client.inlay_hints_range(uri, start_line, end).await;
             drop(client);
             let hints = match resp {
                 Ok(Some(hints)) => hints.into_iter().map(normalise_inlay_hint).collect(),

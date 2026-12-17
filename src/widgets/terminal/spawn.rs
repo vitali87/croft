@@ -86,6 +86,122 @@ impl PtyTerminal {
         Self::new_shell(&shell, cwd)
     }
 
+    /// Lightweight placeholder pane with no forked shell or worker threads.
+    /// Promoted lazily via [`Self::ensure_started`] if the user opens the
+    /// terminal panel, eliminating ~12 ms of fork/exec/rc startup in `--zen`.
+    pub fn deferred(cwd: &std::path::Path) -> Self {
+        let cols = 80u16;
+        let rows = 24u16;
+        let uid = Self::next_pane_uid();
+        let (input_tx, _input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (_port_tx, port_rx) = std::sync::mpsc::channel::<crate::port_detect::PortHit>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<FinishedCommand>();
+        #[cfg(test)]
+        let finished_tx_for_test = finished_tx;
+        #[cfg(not(test))]
+        drop(finished_tx);
+        let (_trigger_tx, trigger_rx) = std::sync::mpsc::channel::<crate::triggers::TriggerHit>();
+        let (_watch_tx, watch_rx) = std::sync::mpsc::channel::<(
+            Option<std::path::PathBuf>,
+            crate::problem_matchers::ScannedBatch,
+        )>();
+        let size_shared = Arc::new(std::sync::Mutex::new((cols, rows)));
+        let bell = Arc::new(AtomicBool::new(false));
+        let clipboard_store = Arc::new(std::sync::Mutex::new(None));
+        let term = Arc::new(FairMutex::new(Term::new(
+            Config::default(),
+            &TermSize::new(cols as usize, rows as usize),
+            VoidListener::default(),
+        )));
+        let rewind = crate::rewind::budget().register();
+        Self {
+            term,
+            pty_dirty: Arc::new(AtomicBool::new(false)),
+            pty_pending_bytes: Arc::new(AtomicUsize::new(0)),
+            pty_output_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_output_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            agent: None,
+            program_status: Arc::new(std::sync::Mutex::new(
+                crate::program_status::Records::default(),
+            )),
+            status_mark: 0,
+            status_seated: 0,
+            port_rx,
+            backend: PaneBackend::Deferred {
+                cwd: cwd.to_path_buf(),
+            },
+            input_tx,
+            reader_thread: None,
+            reader_shutdown: None,
+            shell_pid: None,
+            exit: None,
+            reaped_at: None,
+            last_exit_poll: None,
+            promoted_needs_session_save: false,
+            uid,
+            input_seen: false,
+            last_input_ms: 0,
+            run_pane: false,
+            manual_name_seen: false,
+            cols,
+            rows,
+            size_shared,
+            focused: false,
+            broadcast_excluded: false,
+            collapsed: false,
+            focus_gradient: false,
+            theme: crate::theme::Theme::default(),
+            last_area: Rect::default(),
+            last_inner: Rect::default(),
+            selection: None,
+            copy_cursor: None,
+            sel_scrolled: 0,
+            clock: Arc::new(std::sync::Mutex::new(ScrollClock::new())),
+            alt_sel: None,
+            drag_selecting: false,
+            manual_name: None,
+            auto_label: String::new(),
+            search_needle: None,
+            search_opts: crate::search::SearchOpts::default(),
+            current_match: None,
+            bell,
+            clipboard_store,
+            marks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            osc7_cwd: Arc::new(std::sync::Mutex::new(None)),
+            osc7_host: Arc::new(std::sync::Mutex::new(None)),
+            accent: None,
+            accent_badge: None,
+            notifications: Arc::new(std::sync::Mutex::new(Vec::new())),
+            progress: Arc::new(std::sync::Mutex::new(None)),
+            line_times: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+            show_timestamps: false,
+            ts_gutter: 0,
+            reveal_redactions: false,
+            redacted_on_screen: 0,
+            annotations: Vec::new(),
+            finished_rx,
+            hints: None,
+            triggers: Arc::new(std::sync::Mutex::new(Arc::new(
+                crate::triggers::TriggerSet::default(),
+            ))),
+            trigger_rx,
+            watch_set: Arc::new(std::sync::Mutex::new(Arc::new(
+                crate::problem_matchers::WatchSet::default(),
+            ))),
+            pane_watch: Arc::new(std::sync::Mutex::new(None)),
+            watch_rx,
+            palette: crate::theme::VSCODE_ANSI,
+            images: Arc::new(std::sync::Mutex::new(Vec::new())),
+            capture_rows: Arc::new(std::sync::Mutex::new(CaptureRows::default())),
+            rewind,
+            render_scratch: RenderScratch::default(),
+            #[cfg(test)]
+            written_for_test: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(test)]
+            finished_tx_for_test,
+        }
+    }
+
     /// Spawn a shell with `transcript` already painted into the grid, for a
     /// pane restored from a saved session (#249).
     ///
@@ -399,7 +515,7 @@ impl PtyTerminal {
         let pane_watch_for_thread = pane_watch.clone();
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<(
             Option<std::path::PathBuf>,
-            Vec<crate::build_matchers::BuildDiag>,
+            crate::problem_matchers::ScannedBatch,
         )>();
 
         let reader_thread = std::thread::spawn(move || {
@@ -433,6 +549,8 @@ impl PtyTerminal {
             // Started by 133;C, finished by the next 133;D.
             let mut running: Option<RunningCommand> = None;
             let mut buf = [0u8; 65536];
+            let mut watch_marks: Vec<(usize, bool)> = Vec::new();
+            let mut stops: Vec<(usize, ReadStop)> = Vec::new();
             loop {
                 // A dev-server URL that ended the last read is held back in
                 // case the next read extends it; when the output goes quiet
@@ -485,19 +603,17 @@ impl PtyTerminal {
                         // the chunk, for the watch engine below (#1541): the
                         // lines before a task's `133;C` are the shell echoing
                         // its command line, not its output.
-                        let watch_marks: Vec<(usize, bool)> = osc_events
-                            .iter()
-                            .filter_map(|item| {
-                                use crate::shell_integration::OscEvent as E;
-                                match &item.event {
-                                    E::CommandStart => Some((item.end, true)),
-                                    E::PromptStart | E::PromptEnd | E::CommandEnd(_) => {
-                                        Some((item.end, false))
-                                    }
-                                    _ => None,
+                        watch_marks.clear();
+                        for item in &osc_events {
+                            use crate::shell_integration::OscEvent as E;
+                            match &item.event {
+                                E::CommandStart => watch_marks.push((item.end, true)),
+                                E::PromptStart | E::PromptEnd | E::CommandEnd(_) => {
+                                    watch_marks.push((item.end, false));
                                 }
-                            })
-                            .collect();
+                                _ => {}
+                            }
+                        }
                         // Notify/bell triggers match completed output lines,
                         // never inside a full-screen app (the alt screen owns
                         // the bytes; iTerm2 skips those too). The scanner
@@ -536,16 +652,18 @@ impl PtyTerminal {
                         // command's output start is moved right where a
                         // wipe erased its row, before the scroll clock
                         // loses count of what scrolls after it (#876).
-                        let mut stops: Vec<(usize, ReadStop)> = osc_events
-                            .into_iter()
-                            .map(|item| (item.end, ReadStop::Mark(item.event, item.authenticated)))
-                            .chain(wipes.into_iter().map(|w| (w.end, ReadStop::Wipe(w))))
-                            .chain(trigger_hits.iter().enumerate().filter_map(|(i, h)| {
-                                (h.action == crate::triggers::TriggerAction::Capture)
-                                    .then_some((h.end, ReadStop::Capture(i)))
-                            }))
-                            .collect();
-                        stops.sort_by_key(|(end, _)| *end);
+                        stops.clear();
+                        stops.extend(osc_events.into_iter().map(|item| {
+                            (item.end, ReadStop::Mark(item.event, item.authenticated))
+                        }));
+                        stops.extend(wipes.into_iter().map(|w| (w.end, ReadStop::Wipe(w))));
+                        stops.extend(trigger_hits.iter().enumerate().filter_map(|(i, h)| {
+                            (h.action == crate::triggers::TriggerAction::Capture)
+                                .then_some((h.end, ReadStop::Capture(i)))
+                        }));
+                        if stops.len() > 1 {
+                            stops.sort_by_key(|(end, _)| *end);
+                        }
                         // Record the WHOLE read, before the OSC split below.
                         // The loop advances the parser per segment and leaves
                         // `done` at the LAST mark, so recording `buf[done..n]`
@@ -582,7 +700,7 @@ impl PtyTerminal {
                             let _wants_keyframe = rb.push(at, &buf[..n]);
                         }
                         let mut done = 0usize;
-                        for (end, stop) in stops {
+                        for (end, stop) in stops.drain(..) {
                             processor.advance(&mut *t, &buf[done..end]);
                             done = end;
                             let (ev, mark_authenticated) = match stop {
@@ -794,6 +912,11 @@ impl PtyTerminal {
                             let mut lt = line_times_for_thread.lock().unwrap();
                             stamp_chunk(&mut t, &mut clock, &mut lt, &mut prev_stamp_id, now_ms);
                         }
+                        // Publish the new grid generation BEFORE releasing
+                        // `term`: an editor-driven redraw holding `term` must
+                        // never observe updated cells paired with the previous
+                        // generation and skip redaction via a stale cache hit.
+                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Release);
                         // Done with the screen. What follows reads only this
                         // read's own lines, so painting and typing go on
                         // while the problem matchers run.
@@ -847,7 +970,6 @@ impl PtyTerminal {
                             let _ = trigger_tx.send(h);
                         }
                         pty_pending_bytes_for_thread.fetch_add(n, Ordering::Relaxed);
-                        pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Relaxed);
                         last_output_ms_for_thread.store(
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -866,6 +988,7 @@ impl PtyTerminal {
                 let footer = b"\r\n\x1b[2m[Process exited]\x1b[22m\r\n";
                 let mut t = term_for_thread.lock();
                 processor.advance(&mut *t, footer);
+                pty_output_bytes_for_thread.fetch_add(footer.len() as u64, Ordering::Release);
                 drop(t);
                 if !pty_dirty_for_thread.swap(true, Ordering::Release) {
                     crate::idle_wait::notify();
@@ -891,6 +1014,8 @@ impl PtyTerminal {
             shell_pid,
             exit: None,
             reaped_at: None,
+            last_exit_poll: None,
+            promoted_needs_session_save: false,
             uid,
             input_seen: false,
             last_input_ms: 0,
@@ -928,6 +1053,7 @@ impl PtyTerminal {
             progress,
             line_times,
             show_timestamps: false,
+            ts_gutter: 0,
             reveal_redactions: false,
             redacted_on_screen: 0,
             annotations: Vec::new(),
@@ -967,6 +1093,8 @@ impl PtyTerminal {
         let mut p = Processor::<StdSyncHandler>::new();
         let mut term = self.term.lock();
         p.advance(&mut *term, &bytes);
+        self.pty_output_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Release);
     }
 }
 

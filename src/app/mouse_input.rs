@@ -48,7 +48,8 @@ impl HoverState {
 impl App {
     /// [`Self::ui_tooltip_at`], plus the hints whose text is what sits under
     /// the pointer rather than a control's name: a Search result row shows
-    /// its file's full path (#2008).
+    /// its file's full path (#2008), and a PROBLEMS row shows its full message
+    /// and location so long truncated diagnostics stay readable (#1104).
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
@@ -56,7 +57,31 @@ impl App {
     ) -> Option<std::borrow::Cow<'static, str>> {
         self.search_result_hint_at(col, row)
             .map(Into::into)
+            .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+    }
+
+    /// Full message, source/code, and location for the PROBLEMS diagnostic row
+    /// under `(col, row)` (#1104).
+    pub(super) fn problem_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.bottom_panel_tab == BottomPanelTab::Problems
+            && rect_contains(self.problems.last_area, col, row)
+            && !rect_contains(self.problems.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        let (path, item) = self.problems.live_diagnostic_at(row)?;
+        let file = self.status_path(&path);
+        let source = match &item.code {
+            Some(code) => code.label(&item.source),
+            None => item.source.clone(),
+        };
+        let meta = if source.is_empty() {
+            format!("{file}:{}:{}", item.line + 1, item.col + 1)
+        } else {
+            format!("{file}:{}:{} ({source})", item.line + 1, item.col + 1)
+        };
+        Some(format!("{}\n{meta}", item.message))
     }
 
     /// The full path of the Search result row under `(col, row)` (#2008):
@@ -191,32 +216,58 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search list changed under a resting
-    /// pointer (#2008): rows move as hits stream in or the list scrolls by
-    /// wheel, key or scrollbar, and empty when the search is cleared, so a
-    /// hint naming the file that was there would mislabel the row there now.
-    /// A changed hint waits out its own dwell, as one the pointer moved to.
-    /// An empty row a hit fills under the pointer gets its hint too, but a
-    /// control's hint that a click dismissed stays dismissed. Returns whether
-    /// a showing hint was taken down.
+    /// Read the hint again when the Search or Problems list changed under a
+    /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
+    /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
+    /// row would mislabel the row there now. A changed hint waits out its own
+    /// dwell, as one the pointer moved to. Returns whether a showing hint was
+    /// taken down.
     pub(super) fn reread_ui_tooltip(&mut self) -> bool {
-        let shown = (
+        let search_shown = (
             self.search.scroll,
             self.search.hits.len(),
             self.show_tree && self.sidebar_view == SidebarView::Search,
         );
-        if std::mem::replace(&mut self.search_hint_view, shown) == shown {
+        let search_changed =
+            std::mem::replace(&mut self.search_hint_view, search_shown) != search_shown;
+        let problems_shown = (
+            self.problems.hint_state(),
+            self.bottom_panel_tab == BottomPanelTab::Problems,
+        );
+        let problems_changed =
+            std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
+        if !search_changed && !problems_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
             return false;
         };
-        let result = self.search_result_hint_at(col, row);
-        let on_result = result.is_some();
-        let label = result
+        // If the pointer moved onto an open tooltip (e.g. to scroll a long
+        // diagnostic), validate against the tooltip's anchor row so an intact
+        // diagnostic stays open while a replaced/removed one dismisses (#1104).
+        if let Some(popup) = self.ui_tooltip.as_ref()
+            && rect_contains(popup.last_area, col, row)
+        {
+            let (ac, ar) = popup.anchor;
+            let anchor_label: Option<std::borrow::Cow<'static, str>> = self
+                .search_result_hint_at(ac, ar)
+                .or_else(|| self.problem_row_hint_at(ac, ar))
+                .map(Into::into);
+            if anchor_label == self.ui_tooltip_label {
+                return false;
+            }
+            self.ui_hover.clear();
+            self.ui_tooltip_label = None;
+            return self.ui_tooltip.take().is_some();
+        }
+        let row_hint = self
+            .search_result_hint_at(col, row)
+            .or_else(|| self.problem_row_hint_at(col, row));
+        let on_row = row_hint.is_some();
+        let label = row_hint
             .map(Into::into)
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into));
-        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_result) {
+        if label == self.ui_tooltip_label || (self.ui_tooltip_label.is_none() && !on_row) {
             return false;
         }
         self.ui_hover.clear();
@@ -262,6 +313,17 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.hover.dwell.clear();
+            return;
+        }
+        // Same for a scrollable UI tooltip (such as a long Problems diagnostic,
+        // #1104): moving onto the popup keeps it open so the wheel can scroll
+        // past its height cap.
+        if self
+            .ui_tooltip
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.ui_hover.clear();
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
@@ -636,7 +698,9 @@ impl App {
                 std::time::Instant::now(),
             );
         }
+        let vim_command_editor = self.vim_command_editor();
         self.recording_file_switches(|app| app.handle_mouse_inner(m));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         self.drop_unkeyed_palette_macro_keys();
         self.trim_auto_indents();
     }
@@ -1091,6 +1155,72 @@ impl App {
         }
     }
 
+    /// Move keyboard focus to whichever pane sits under `(col, row)` after a
+    /// left press outside an open palette or picker dismisses it (#966).
+    /// Deliberately changes pane focus only without forwarding the press into
+    /// buttons, tabs, or the editor caret, so dismissing a picker never closes
+    /// a tab or moves the cursor (#2674).
+    fn focus_pane_at_click(&mut self, col: u16, row: u16) {
+        if self.show_terminal {
+            match self.bottom_panel_tab {
+                BottomPanelTab::Terminal => {
+                    if let Some(idx) = self.terminal_at_pos(col, row) {
+                        self.activate_terminal_pane(idx);
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Problems => {
+                    if rect_contains(self.problems.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Output => {
+                    if rect_contains(self.output.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Ports => {
+                    if rect_contains(self.ports.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+                BottomPanelTab::Captures => {
+                    if rect_contains(self.captures.last_area, col, row) {
+                        self.focus_pane(Pane::Terminal);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.terminal_maximized {
+            return;
+        }
+        if self.editor_layout.is_split()
+            && let Some(target) = self.editor_layout.inactive_dfs_index_at(col, row)
+        {
+            let current = std::mem::take(&mut self.editor);
+            self.editor = self.editor_layout.refocus_to_dfs(current, target);
+            self.focus_pane(Pane::Editor);
+            self.sync_run_debug_if_file_changed();
+            return;
+        }
+        if rect_contains(self.editor.last_full_area, col, row) {
+            self.focus_pane(Pane::Editor);
+            return;
+        }
+        if self.show_tree
+            && self
+                .last_sidebar_area
+                .is_some_and(|r| rect_contains(r, col, row))
+        {
+            self.focus_pane(Pane::Tree);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn handle_mouse_inner(&mut self, m: MouseEvent) {
@@ -1248,31 +1378,60 @@ impl App {
             self.handle_shortcuts_modal_mouse(m);
             return;
         }
-        if self.file_finder.is_some() {
+        let outside_left = |rect: Rect| {
+            matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+                && !rect_contains(rect, m.column, m.row)
+        };
+        if let Some(rect) = self.file_finder.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_file_finder_mouse(m);
+            if outside && self.file_finder.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.process_picker.is_some() {
+        if let Some(rect) = self.process_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_process_picker_mouse(m);
+            if outside && self.process_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_palette.is_some() {
+        if let Some(rect) = self.command_palette.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_command_palette_mouse(m);
+            if outside && self.command_palette.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.workspace_symbols.is_some() {
+        if let Some(rect) = self.workspace_symbols.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_workspace_symbols_mouse(m);
+            if outside && self.workspace_symbols.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.go_to_symbol.is_some() {
+        if let Some(rect) = self.go_to_symbol.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_go_to_symbol_mouse(m);
+            if outside && self.go_to_symbol.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.zoxide_jump.is_some() {
+        if let Some(rect) = self.zoxide_jump.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_zoxide_jump_mouse(m);
+            if outside && self.zoxide_jump.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.command_history_popup.is_some() {
+        if let Some(rect) = self.command_history_popup.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             // Keyboard-first popup: a click anywhere dismisses it (Esc's
             // mouse equivalent); the wheel moves the selection.
             match m.kind {
@@ -1289,18 +1448,33 @@ impl App {
                 MouseEventKind::Down(_) => self.command_history_popup = None,
                 _ => {}
             }
+            if outside && self.command_history_popup.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.branch_picker.is_some() {
+        if let Some(rect) = self.branch_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_branch_picker_mouse(m);
+            if outside && self.branch_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.input_prompt.is_some() {
+        if let Some(rect) = self.input_prompt.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_input_prompt_mouse(m);
+            if outside && self.input_prompt.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
-        if self.list_picker.is_some() {
+        if let Some(rect) = self.list_picker.as_ref().map(|p| p.last_rect) {
+            let outside = outside_left(rect);
             self.handle_list_picker_mouse(m);
+            if outside && self.list_picker.is_none() && !self.popup_open() {
+                self.focus_pane_at_click(m.column, m.row);
+            }
             return;
         }
         // Source Control's menus (#871) take left clicks here, where they
@@ -1876,6 +2050,21 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(popup) = self.ui_tooltip.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(m.kind, MouseEventKind::Moved) {
             self.pointer_cell = Some((m.column, m.row));
             // Name the preview link under the pointer (#931), as a
@@ -2137,7 +2326,11 @@ impl App {
                         .collapsed_strips
                         .iter()
                         .any(|r| rect_contains(*r, m.column, m.row));
+                    let in_sidebar_y = self
+                        .last_sidebar_area
+                        .is_none_or(|s| m.row >= s.y && m.row < s.y.saturating_add(s.height));
                     if (m.column == x || m.column == x.saturating_sub(1))
+                        && in_sidebar_y
                         && !on_strip
                         && !outline_bar
                         && !graph_bar
@@ -2493,7 +2686,10 @@ impl App {
                     // splitter-drag and never reaches `node_at_y` -
                     // exactly the dead-zone the user hit on the last
                     // two files in the Explorer.
-                    let in_splitter_x_range = self.sidebar_splitter_x.is_none_or(|x| m.column >= x);
+                    let in_splitter_x_range = match self.last_panel_area {
+                        Some(p) => m.column >= p.x && m.column < p.x.saturating_add(p.width),
+                        None => self.sidebar_splitter_x.is_none_or(|x| m.column >= x),
+                    };
                     if in_splitter_x_range && (m.row == y || m.row == y.saturating_sub(1)) {
                         self.gesture = Some(Gesture::Splitter(SplitterDrag::Terminal));
                         return;

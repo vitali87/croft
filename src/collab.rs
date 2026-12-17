@@ -475,6 +475,21 @@ impl Envelope {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// When a participant set a file's `final_newline` flag (#1098): a Lamport
+/// version and the setter's site id, compared as a pair. Every participant
+/// keeps the value with the highest stamp, so concurrent changes settle on
+/// the same winner everywhere whatever order the relay delivers them in.
+/// Site ids are unique per participant, so two stamps never tie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MetaStamp {
+    pub version: u64,
+    pub site: u64,
+}
+
 /// Everything the collab socket carries: edit ops plus the bootstrap
 /// handshake. The relay stays a dumb fan-out (every message is a
 /// `Frame::Bytes` broadcast to the other participants); peers filter by
@@ -499,6 +514,23 @@ pub enum CollabMsg {
         assigned_site: u64,
         text: String,
         replica: Vec<u8>,
+        /// Whether the owner's buffer writes an implicit final newline outside
+        /// its line-joined `text` (#1098). Defaults to `true` for older owners.
+        #[serde(default = "default_true")]
+        final_newline: bool,
+        /// When `final_newline` was last set, so a `DocMeta` the joiner saw
+        /// while bootstrapping wins only when it is newer (#1098).
+        #[serde(default)]
+        final_newline_stamp: MetaStamp,
+    },
+    /// A participant's `final_newline` flag for `file` changed while live
+    /// (owner reload/undo/formatter, or an agent replacing with a single
+    /// newline, #1098). Receivers keep it only when `stamp` is newer than
+    /// the one they hold. Older peers drop this variant in `drain`.
+    DocMeta {
+        file: String,
+        final_newline: bool,
+        stamp: MetaStamp,
     },
     /// A participant's caret moved: peers with the file open paint it as a
     /// ghost caret in that participant's color, with a name tag while it
@@ -854,6 +886,9 @@ enum DocState {
         /// see [`SNAPSHOT_RESEND`] and [`SNAPSHOT_RESEND_CAP`]).
         resend_every: std::time::Duration,
         buffered: Vec<Envelope>,
+        /// The newest `DocMeta` update that arrived while bootstrapping
+        /// (#1098), weighed against the `SnapshotReply`'s own stamp.
+        buffered_final_newline: Option<(bool, MetaStamp)>,
     },
     // Boxed: CollabDoc is an order of magnitude larger than the bootstrap
     // variant, and per-file states live in a map for the session's life.
@@ -885,6 +920,8 @@ pub enum CollabEvent {
     /// No owner answered within the deadline: lift the input gate and treat
     /// the file as local-only.
     BootstrapTimedOut { file: String },
+    /// A peer's `final_newline` metadata for `file` changed (#1098).
+    DocMeta { file: String, final_newline: bool },
     /// A peer's caret moved in `file`.
     Caret {
         file: String,
@@ -925,6 +962,10 @@ pub struct CollabSession {
     pub role: CollabRole,
     channel: CollabChannel,
     docs: std::collections::HashMap<String, DocState>,
+    /// Whether the owner's buffer for each shared file tracks an implicit
+    /// trailing newline outside its line-joined CRDT text (#1098), and the
+    /// stamp of the change that set it.
+    doc_final_newline: std::collections::HashMap<String, (bool, MetaStamp)>,
     /// Owner: next site id to hand a joiner (the owner itself is site 1).
     /// Only the owner allocates, so ids never collide (a collision would
     /// permanently break convergence).
@@ -960,6 +1001,7 @@ impl CollabSession {
             role: channel.role,
             channel,
             docs: std::collections::HashMap::new(),
+            doc_final_newline: std::collections::HashMap::new(),
             // pid-seeded: a restarted owner allocating "2, 3, ..." again
             // would re-issue ids that guests surviving from the previous
             // owner already hold, permanently breaking convergence. Each
@@ -1030,6 +1072,65 @@ impl CollabSession {
         }
     }
 
+    /// Record whether the owner's buffer for `file` tracks an implicit final
+    /// newline outside its line-joined CRDT text, broadcasting a
+    /// [`CollabMsg::DocMeta`] update to live peers when the value changes
+    /// (#1098). The change is stamped one version past the newest this
+    /// participant has seen, so it wins over every change it saw before.
+    pub fn set_doc_final_newline(&mut self, file: &str, final_newline: bool) {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(value, _)| value == final_newline) {
+            return;
+        }
+        let site = match self.docs.get(file) {
+            Some(DocState::Live(doc)) => doc.site_id(),
+            _ if self.role == CollabRole::Owner => OWNER_SITE,
+            _ => 0,
+        };
+        let stamp = MetaStamp {
+            version: prev.map_or(0, |(_, stamp)| stamp.version) + 1,
+            site,
+        };
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        if self.is_live(file) && !self.channel.is_dead() {
+            self.channel.send(&CollabMsg::DocMeta {
+                file: file.to_string(),
+                final_newline,
+                stamp,
+            });
+        }
+    }
+
+    /// Keep a peer's `final_newline` for `file` when its stamp is newer than
+    /// the one held (#1098). Returns whether the flag's value changed.
+    fn merge_doc_final_newline(
+        &mut self,
+        file: &str,
+        final_newline: bool,
+        stamp: MetaStamp,
+    ) -> bool {
+        let prev = self.doc_final_newline.get(file).copied();
+        if prev.is_some_and(|(_, held)| held >= stamp) {
+            return false;
+        }
+        self.doc_final_newline
+            .insert(file.to_string(), (final_newline, stamp));
+        prev.is_none_or(|(value, _)| value != final_newline)
+    }
+
+    /// Whether `file`'s owner buffer tracks an implicit final newline outside
+    /// its line-joined CRDT text (#1098). Defaults to `true` when unknown.
+    pub fn doc_final_newline(&self, file: &str) -> bool {
+        self.known_doc_final_newline(file).unwrap_or(true)
+    }
+
+    /// Recorded implicit final-newline flag for `file`, or `None` if neither
+    /// bootstrap nor `DocMeta` has established one yet (#1098).
+    pub fn known_doc_final_newline(&self, file: &str) -> Option<bool> {
+        self.doc_final_newline.get(file).map(|&(value, _)| value)
+    }
+
     /// Every live file's current replicated text. Harvested as the offline
     /// merge base when the relay link is lost: it is the last text every
     /// participant agreed on, so a reconnect can replay only this side's
@@ -1083,6 +1184,7 @@ impl CollabSession {
                 resend_at: now + SNAPSHOT_RESEND,
                 resend_every: SNAPSHOT_RESEND,
                 buffered: Vec::new(),
+                buffered_final_newline: None,
             },
         );
     }
@@ -1180,6 +1282,16 @@ impl CollabSession {
     /// bootstrapped: return its current text (opening it if needed) or None
     /// to decline (unreadable, binary). Guests ignore the callback.
     pub fn poll(&mut self, mut owner_text: impl FnMut(&str) -> Option<String>) -> Vec<CollabEvent> {
+        self.poll_with_meta(|file| owner_text(file).map(|text| (text, true)))
+    }
+
+    /// Like [`Self::poll`], but `owner_doc` also supplies the owner buffer's
+    /// `final_newline` flag so guests (such as `collab-agent`, #1098) know
+    /// whether the owner tracks an implicit trailing newline outside `text`.
+    pub fn poll_with_meta(
+        &mut self,
+        mut owner_doc: impl FnMut(&str) -> Option<(String, bool)>,
+    ) -> Vec<CollabEvent> {
         let mut events = Vec::new();
         for msg in self.channel.drain() {
             match msg {
@@ -1208,9 +1320,10 @@ impl CollabSession {
                         continue;
                     }
                     if !self.docs.contains_key(&file) {
-                        let Some(text) = owner_text(&file) else {
+                        let Some((text, final_newline)) = owner_doc(&file) else {
                             continue;
                         };
+                        self.set_doc_final_newline(&file, final_newline);
                         self.docs.insert(
                             file.clone(),
                             DocState::Live(Box::new(CollabDoc::new(OWNER_SITE, &text))),
@@ -1221,12 +1334,19 @@ impl CollabSession {
                     };
                     let assigned_site = self.next_site;
                     self.next_site += 1;
+                    let (final_newline, final_newline_stamp) = self
+                        .doc_final_newline
+                        .get(&file)
+                        .copied()
+                        .unwrap_or((true, MetaStamp::default()));
                     self.channel.send(&CollabMsg::SnapshotReply {
                         file,
                         nonce,
                         assigned_site,
                         text: doc.text().to_string(),
                         replica: doc.encode(),
+                        final_newline,
+                        final_newline_stamp,
                     });
                 }
                 CollabMsg::SnapshotReply {
@@ -1235,10 +1355,13 @@ impl CollabSession {
                     assigned_site,
                     text,
                     replica,
+                    final_newline,
+                    final_newline_stamp,
                 } => {
                     let Some(DocState::Bootstrapping {
                         nonce: want,
                         buffered,
+                        buffered_final_newline,
                         ..
                     }) = self.docs.get_mut(&file)
                     else {
@@ -1251,6 +1374,7 @@ impl CollabSession {
                         continue;
                     }
                     let buffered = std::mem::take(buffered);
+                    let buffered_fnl = buffered_final_newline.take();
                     let Ok(mut doc) = CollabDoc::from_snapshot(assigned_site, &text, &replica)
                     else {
                         // Corrupt snapshot: give up as if nobody answered.
@@ -1265,12 +1389,40 @@ impl CollabSession {
                         let _ = doc.apply_remote(&env.op);
                     }
                     let final_text = doc.text().to_string();
+                    // The snapshot's flag, unless a change stamped after it
+                    // arrived while bootstrapping.
+                    let resolved = buffered_fnl
+                        .filter(|&(_, stamp)| stamp > final_newline_stamp)
+                        .unwrap_or((final_newline, final_newline_stamp));
+                    self.doc_final_newline.insert(file.clone(), resolved);
                     self.docs
                         .insert(file.clone(), DocState::Live(Box::new(doc)));
                     events.push(CollabEvent::Bootstrapped {
                         file,
                         text: final_text,
                     });
+                }
+                CollabMsg::DocMeta {
+                    file,
+                    final_newline,
+                    stamp,
+                } => {
+                    if let Some(DocState::Bootstrapping {
+                        buffered_final_newline,
+                        ..
+                    }) = self.docs.get_mut(&file)
+                    {
+                        if buffered_final_newline.is_none_or(|(_, held)| held < stamp) {
+                            *buffered_final_newline = Some((final_newline, stamp));
+                        }
+                        continue;
+                    }
+                    if self.merge_doc_final_newline(&file, final_newline, stamp) {
+                        events.push(CollabEvent::DocMeta {
+                            file,
+                            final_newline,
+                        });
+                    }
                 }
                 CollabMsg::Caret {
                     file,
@@ -1461,136 +1613,96 @@ fn relay_client(
 mod tests {
     use super::*;
 
-    /// Tests must never inherit a live collab seat from the shell that ran
-    /// the suite. Croft exports `CROFT_COLLAB_SOCKET`/`CROFT_COLLAB_ROLE`
-    /// into its child shells, so a `cargo test` launched from a croft
-    /// session (the dogfooding path) used to hand every test-built `App` a
-    /// `Some((_, Owner))` collab config — skipping the single-host lock
-    /// gate and deterministically failing five pair/collab tests (#55).
-    /// Under `cfg(test)` the env read must be inert no matter what the
-    /// environment holds. (Asserted through `env_config` itself rather
-    /// than by mutating the environment: `set_var` races sibling test
-    /// threads, #37.)
+    /// Under `cfg(test)`, `env_config` is hermetic (#55, #37), while the pure
+    /// `env_config_from` parser enforces the launch-tail role contract and
+    /// `detached_relay_argv` formats the relay CLI invocation.
     #[test]
-    fn env_config_is_hermetic_under_test() {
+    fn env_config_and_relay_argv_launch_contract() {
         assert_eq!(
             CollabChannel::env_config(),
             None,
             "a test-built App must not inherit the launching shell's collab seat"
         );
-    }
 
-    /// The launch-tail contract `env_config` enforces, pinned through the
-    /// pure parser so the hermetic `cfg(test)` default above can't hide a
-    /// parsing regression: both roles parse, an unknown role is refused
-    /// (forward-compat: a newer launch tail must not seat an old binary in
-    /// a role it doesn't understand), and a missing socket or role means
-    /// "not a collab participant".
-    #[test]
-    fn env_config_parses_the_launch_tail_exports() {
         let sock = std::ffi::OsString::from("/tmp/collab.sock");
+        for (label, s, role, expected) in [
+            (
+                "owner",
+                Some(sock.clone()),
+                Some("owner"),
+                Some((
+                    std::path::PathBuf::from("/tmp/collab.sock"),
+                    CollabRole::Owner,
+                )),
+            ),
+            (
+                "guest",
+                Some(sock.clone()),
+                Some("guest"),
+                Some((
+                    std::path::PathBuf::from("/tmp/collab.sock"),
+                    CollabRole::Guest,
+                )),
+            ),
+            ("unknown role", Some(sock.clone()), Some("navigator"), None),
+            ("missing role", Some(sock), None, None),
+            ("missing socket", None, Some("owner"), None),
+        ] {
+            assert_eq!(
+                CollabChannel::env_config_from(s, role.map(str::to_string)),
+                expected,
+                "{label}"
+            );
+        }
+
         assert_eq!(
-            CollabChannel::env_config_from(Some(sock.clone()), Some("owner".into())),
-            Some((
-                std::path::PathBuf::from("/tmp/collab.sock"),
-                CollabRole::Owner
-            )),
-        );
-        assert_eq!(
-            CollabChannel::env_config_from(Some(sock.clone()), Some("guest".into())),
-            Some((
-                std::path::PathBuf::from("/tmp/collab.sock"),
-                CollabRole::Guest
-            )),
-        );
-        assert_eq!(
-            CollabChannel::env_config_from(Some(sock.clone()), Some("navigator".into())),
-            None,
-            "an unrecognized role must refuse the seat, not guess one"
-        );
-        assert_eq!(CollabChannel::env_config_from(Some(sock), None), None);
-        assert_eq!(
-            CollabChannel::env_config_from(None, Some("owner".into())),
-            None
+            detached_relay_argv(std::path::Path::new("/x/abc.collab.sock")),
+            vec!["collab-relay", "--socket", "/x/abc.collab.sock"]
         );
     }
 
-    /// The defining CRDT property: two replicas that make *concurrent* edits
-    /// (each unaware of the other's) and then exchange ops must arrive at the
-    /// identical text. A naive "apply the remote edit at its original offset"
-    /// scheme diverges here (each side's earlier local edit shifted the other's
-    /// intended position); cola resolving positions is what makes it converge.
+    /// Concurrent inserts, overlapping insert+delete, and snapshot-bootstrapped
+    /// replicas all converge, while corrupt snapshot bytes fail loudly.
     #[test]
-    fn concurrent_edits_converge_on_both_replicas() {
+    fn collab_doc_concurrent_edits_and_snapshots_converge() {
+        // Concurrent inserts at opposite ends.
         let mut a = CollabDoc::new(1, "abc");
         let mut b = a.fork(2);
-
-        // Concurrent, position-conflicting inserts at opposite ends.
-        let op_a = a.local_insert(0, "X"); // a: "Xabc"
-        let op_b = b.local_insert(3, "Y"); // b: "abcY"
-
+        let op_a = a.local_insert(0, "X");
+        let op_b = b.local_insert(3, "Y");
         a.apply_remote(&op_b);
         b.apply_remote(&op_a);
-
-        assert_eq!(a.text(), b.text(), "replicas must converge");
+        assert_eq!(a.text(), b.text(), "concurrent inserts must converge");
         assert_eq!(a.text(), "XabcY");
-    }
 
-    /// Concurrent insert and delete over overlapping regions still converge.
-    #[test]
-    fn concurrent_insert_and_delete_converge() {
+        // Concurrent insert and delete over overlapping regions.
         let mut a = CollabDoc::new(1, "hello world");
         let mut b = a.fork(2);
-
-        let op_a = a.local_insert(5, " dear"); // a: "hello dear world"
-        let op_b = b.local_delete(6, 5); // b deletes "world" -> "hello "
-
+        let op_a = a.local_insert(5, " dear");
+        let op_b = b.local_delete(6, 5);
         a.apply_remote(&op_b);
         b.apply_remote(&op_a);
+        assert_eq!(a.text(), b.text(), "insert+delete must converge");
 
-        assert_eq!(a.text(), b.text(), "replicas must converge");
-    }
+        // Snapshot bootstrap round-trip and post-join concurrent convergence.
+        let mut a = CollabDoc::new(1, "fn main() {}\n");
+        let _ = a.local_insert(0, "// header\n");
+        let mut b = CollabDoc::from_snapshot(2, a.text(), &a.encode()).expect("decode snapshot");
+        assert_eq!(b.text(), a.text());
+        let op_a = a.local_insert(0, "A");
+        let at = b.text().len();
+        let op_b = b.local_insert(at, "B");
+        a.apply_remote(&op_b);
+        b.apply_remote(&op_a);
+        assert_eq!(a.text(), b.text(), "post-snapshot edits must converge");
 
-    /// Causally dependent ops delivered out of order must still converge:
-    /// cola backlogs an insertion whose context has not arrived, and the
-    /// backlog must be drained (with the stashed text) once the context lands.
-    /// Dropping the op instead permanently diverges the replicas.
-    #[test]
-    fn out_of_order_dependent_inserts_converge_via_the_backlog() {
-        let mut a = CollabDoc::new(1, "ab");
-        let mut b = a.fork(2);
-
-        let op_c = a.local_insert(2, "c");
-        let op_d = a.local_insert(3, "d");
-        let op_e = a.local_insert(4, "e");
-        assert_eq!(a.text(), "abcde");
-
-        // The network reorders: e and d arrive before their prerequisite c.
-        b.apply_remote(&op_e);
-        b.apply_remote(&op_d);
-        b.apply_remote(&op_c);
-
-        assert_eq!(b.text(), a.text(), "backlogged inserts must drain");
-    }
-
-    /// A deletion arriving before the insertion it deletes from is backlogged
-    /// and applied once the insertion lands (cola's own canonical example).
-    #[test]
-    fn deletion_arriving_before_its_insertion_converges_via_the_backlog() {
-        let mut a = CollabDoc::new(1, "Hello");
-        let mut b = a.fork(2);
-        let mut c = a.fork(3);
-
-        let ins = a.local_insert(5, " world!");
-        b.apply_remote(&ins);
-        let del = b.local_delete(5, 6); // b: "Hello!"
-
-        // c receives the deletion first, without its context.
-        c.apply_remote(&del);
-        c.apply_remote(&ins);
-
-        assert_eq!(c.text(), b.text(), "backlogged deletion must drain");
-        assert_eq!(c.text(), "Hello!");
+        // Corrupt snapshot bytes are rejected.
+        let c = CollabDoc::new(1, "abc");
+        let mut bytes = c.encode();
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 0xff;
+        }
+        assert!(CollabDoc::from_snapshot(2, c.text(), &bytes).is_err());
     }
 
     /// Replay every span a batch returns onto a shadow string, in order.
@@ -1602,63 +1714,62 @@ mod tests {
         }
     }
 
-    /// `apply_remote` reports exactly what changed, as sequentially
-    /// replayable spans — including the backlogged ops a drain applies.
+    /// Out-of-order dependent insertions and deletions arriving before their
+    /// prerequisite insertions drain cleanly via the backlog and emit
+    /// sequentially replayable `ResolvedSpan`s.
     #[test]
-    fn apply_remote_returns_sequentially_replayable_spans() {
+    fn collab_doc_out_of_order_backlog_drains_and_emits_replayable_spans() {
+        // Out-of-order dependent inserts: e and d arrive before c.
+        let mut a = CollabDoc::new(1, "ab");
+        let mut b = a.fork(2);
+        let op_c = a.local_insert(2, "c");
+        let op_d = a.local_insert(3, "d");
+        let op_e = a.local_insert(4, "e");
+        assert_eq!(a.text(), "abcde");
+        b.apply_remote(&op_e);
+        b.apply_remote(&op_d);
+        b.apply_remote(&op_c);
+        assert_eq!(b.text(), a.text(), "backlogged inserts must drain");
+
+        // Deletion arriving before its insertion.
+        let mut a = CollabDoc::new(1, "Hello");
+        let mut b = a.fork(2);
+        let mut c = a.fork(3);
+        let ins = a.local_insert(5, " world!");
+        b.apply_remote(&ins);
+        let del = b.local_delete(5, 6);
+        c.apply_remote(&del);
+        c.apply_remote(&ins);
+        assert_eq!(c.text(), b.text(), "backlogged deletion must drain");
+        assert_eq!(c.text(), "Hello!");
+
+        // Sequential span replay matches the replica across backlogged drain + delete.
         let mut a = CollabDoc::new(1, "ab");
         let mut b = a.fork(2);
         let mut shadow = String::from("ab");
-
         let op_c = a.local_insert(2, "c");
         let op_d = a.local_insert(3, "d");
-        let del = a.local_delete(0, 1); // a: "bcd"
-
-        // Out of order: d backlogs, then c's arrival drains it in one batch.
+        let del = a.local_delete(0, 1);
         replay(&mut shadow, &b.apply_remote(&op_d));
         replay(&mut shadow, &b.apply_remote(&op_c));
         replay(&mut shadow, &b.apply_remote(&del));
-
         assert_eq!(b.text(), a.text());
         assert_eq!(shadow, b.text(), "spans must replay the doc's changes");
     }
 
-    /// The bootstrap round-trip: a joiner rebuilt from `encode` + text
-    /// integrates ops both ways with the peer it joined.
+    /// Wire messages (`Op`, `SnapshotRequest`, `SnapshotReply`, legacy/named
+    /// `Caret`, `StreamState`, `StreamCancel`) and bare `Op`s round-trip
+    /// through JSON serde and integrate cleanly.
     #[test]
-    fn snapshot_bootstraps_a_new_peer_that_then_converges() {
-        let mut a = CollabDoc::new(1, "fn main() {}\n");
-        let _ = a.local_insert(0, "// header\n");
-
-        let mut b = CollabDoc::from_snapshot(2, a.text(), &a.encode()).expect("decode snapshot");
-        assert_eq!(b.text(), a.text());
-
-        // Concurrent edits after the join still converge.
-        let op_a = a.local_insert(0, "A");
-        let at = b.text().len();
-        let op_b = b.local_insert(at, "B");
-        a.apply_remote(&op_b);
-        b.apply_remote(&op_a);
-        assert_eq!(a.text(), b.text());
-    }
-
-    /// Corrupt snapshot bytes fail loudly instead of building a replica that
-    /// would silently diverge.
-    #[test]
-    fn snapshot_decode_rejects_corrupt_bytes() {
-        let a = CollabDoc::new(1, "abc");
-        let mut bytes = a.encode();
-        if let Some(last) = bytes.last_mut() {
-            *last ^= 0xff;
-        }
-        assert!(CollabDoc::from_snapshot(2, a.text(), &bytes).is_err());
-    }
-
-    /// The bootstrap handshake messages round-trip through the wire encoding.
-    #[test]
-    fn collab_msg_round_trips_through_serde() {
+    fn collab_wire_messages_and_ops_round_trip_through_serde() {
         let mut a = CollabDoc::new(1, "abc");
-        let op = a.local_insert(0, "X");
+        let mut b = a.fork(2);
+        let op = a.local_insert(1, "ZZ");
+        let op_bytes = serde_json::to_vec(&op).expect("serialize op");
+        let decoded_op: Op = serde_json::from_slice(&op_bytes).expect("deserialize op");
+        b.apply_remote(&decoded_op);
+        assert_eq!(b.text(), "aZZbc");
+
         for msg in [
             CollabMsg::Op(Envelope {
                 file: "src/f.rs".into(),
@@ -1675,6 +1786,16 @@ mod tests {
                 assigned_site: 2,
                 text: a.text().to_string(),
                 replica: a.encode(),
+                final_newline: true,
+                final_newline_stamp: MetaStamp::default(),
+            },
+            CollabMsg::DocMeta {
+                file: "src/f.rs".into(),
+                final_newline: false,
+                stamp: MetaStamp {
+                    version: 3,
+                    site: 2,
+                },
             },
         ] {
             let bytes = serde_json::to_vec(&msg).expect("serialize");
@@ -1684,15 +1805,10 @@ mod tests {
                 std::mem::discriminant(&msg)
             );
         }
-    }
 
-    /// A 0.1.632 peer's Caret (no `name` field on the wire) still parses —
-    /// the name defaults to empty — and a named caret round-trips.
-    #[test]
-    fn caret_without_name_parses_and_name_round_trips() {
+        // Legacy 0.1.632 Caret without `name` defaults empty; named Caret round-trips.
         let old = br#"{"Caret":{"file":"f","site":2,"row":0,"col":0}}"#;
-        let decoded: CollabMsg = serde_json::from_slice(old).expect("old caret parses");
-        match decoded {
+        match serde_json::from_slice::<CollabMsg>(old).expect("old caret parses") {
             CollabMsg::Caret { name, .. } => assert_eq!(name, ""),
             other => panic!("expected caret, got {other:?}"),
         }
@@ -1703,28 +1819,20 @@ mod tests {
             col: 3,
             name: "claude".into(),
         };
-        let bytes = serde_json::to_vec(&named).expect("serialize");
-        match serde_json::from_slice::<CollabMsg>(&bytes).expect("deserialize") {
+        match serde_json::from_slice::<CollabMsg>(&serde_json::to_vec(&named).unwrap()).unwrap() {
             CollabMsg::Caret { name, row, col, .. } => {
                 assert_eq!((name.as_str(), row, col), ("claude", 1, 3));
             }
             other => panic!("expected caret, got {other:?}"),
         }
-    }
 
-    /// The AI-stream wire messages round-trip: StreamState carries the
-    /// pilot's identity and target file, StreamCancel is a bare request any
-    /// participant may broadcast.
-    #[test]
-    fn stream_state_and_cancel_round_trip_through_serde() {
         let state = CollabMsg::StreamState {
             site: 2,
             name: "claude".into(),
             file: "src/f.rs".into(),
             active: true,
         };
-        let bytes = serde_json::to_vec(&state).expect("serialize");
-        match serde_json::from_slice::<CollabMsg>(&bytes).expect("deserialize") {
+        match serde_json::from_slice::<CollabMsg>(&serde_json::to_vec(&state).unwrap()).unwrap() {
             CollabMsg::StreamState {
                 site,
                 name,
@@ -1739,9 +1847,8 @@ mod tests {
             other => panic!("expected stream state, got {other:?}"),
         }
         let cancel = CollabMsg::StreamCancel {};
-        let bytes = serde_json::to_vec(&cancel).expect("serialize");
         assert!(matches!(
-            serde_json::from_slice::<CollabMsg>(&bytes).expect("deserialize"),
+            serde_json::from_slice::<CollabMsg>(&serde_json::to_vec(&cancel).unwrap()).unwrap(),
             CollabMsg::StreamCancel {}
         ));
     }
@@ -1772,216 +1879,150 @@ mod tests {
         assert!(matches!(msgs[0], CollabMsg::StreamCancel {}));
     }
 
-    /// An op serializes and deserializes across the wire (the control channel
-    /// will carry these), and integrating the decoded op matches integrating
-    /// the original.
+    /// `merge_offline_texts` preserves disjoint edits, prefers ours on
+    /// conflicting lines/insertions, keeps touching insertions and replacements
+    /// without dropping either, and short-circuits when one side is quiet.
     #[test]
-    fn ops_round_trip_through_serde() {
-        let mut a = CollabDoc::new(1, "abc");
-        let mut b = a.fork(2);
-
-        let op = a.local_insert(1, "ZZ"); // a: "aZZbc"
-        let bytes = serde_json::to_vec(&op).expect("serialize op");
-        let decoded: Op = serde_json::from_slice(&bytes).expect("deserialize op");
-
-        b.apply_remote(&decoded);
-        assert_eq!(b.text(), a.text());
-        assert_eq!(b.text(), "aZZbc");
-    }
-
-    /// Disjoint offline-era edits from both sides of a dead link must both
-    /// survive the reconnect merge.
-    #[test]
-    fn merge_offline_texts_keeps_disjoint_edits_from_both_sides() {
-        assert_eq!(
-            merge_offline_texts(
+    fn merge_offline_texts_handles_disjoint_conflicting_touching_and_quiet_cases() {
+        for (label, base, ours, theirs, expected) in [
+            (
+                "disjoint replacements",
                 "alpha\nbeta\ngamma",
                 "OFFLINE alpha\nbeta\ngamma",
                 "alpha\nbeta\nOWNER gamma",
+                "OFFLINE alpha\nbeta\nOWNER gamma",
             ),
-            "OFFLINE alpha\nbeta\nOWNER gamma"
-        );
-        // Insertions at different points both land.
-        assert_eq!(
-            merge_offline_texts("a\nb\nc", "x\na\nb\nc", "a\nb\nc\ny"),
-            "x\na\nb\nc\ny"
-        );
-        // Their deletion coexists with our disjoint edit.
-        assert_eq!(
-            merge_offline_texts("a\nb\nc", "a EDIT\nb\nc", "a\nc"),
-            "a EDIT\nc"
-        );
-    }
-
-    /// A genuine conflict (both sides touched the same line) keeps ours: the
-    /// offline buffer is the only home of that work, while their side still
-    /// lives in the replicas' history.
-    #[test]
-    fn merge_offline_texts_prefers_ours_on_a_conflicting_line() {
-        assert_eq!(
-            merge_offline_texts("alpha\nbeta", "OURS\nbeta", "THEIRS\nbeta"),
-            "OURS\nbeta"
-        );
-        // Same-point insertions collide: ours wins, theirs is dropped.
-        assert_eq!(merge_offline_texts("a\nb", "a\nX\nb", "a\nY\nb"), "a\nX\nb");
-    }
-
-    /// Touching is not conflicting: an insertion that merely shares its
-    /// start offset with the other side's replacement coexists with it —
-    /// dropping either side would silently lose retainable work.
-    #[test]
-    fn merge_offline_texts_keeps_touching_insertion_and_replacement() {
-        // Our insertion sits right before the line they replaced.
-        assert_eq!(merge_offline_texts("a\nb", "X\na\nb", "A\nb"), "X\nA\nb");
-        // The mirror image: our replacement, their adjacent insertion.
-        // (Order at the shared boundary is ours-first; nothing is lost.)
-        assert_eq!(merge_offline_texts("a\nb", "A\nb", "X\na\nb"), "A\nX\nb");
-    }
-
-    /// One quiet side means no merge at all: the other side's text is the
-    /// result verbatim.
-    #[test]
-    fn merge_offline_texts_with_one_quiet_side_is_the_other_text() {
-        assert_eq!(merge_offline_texts("base", "base", "theirs"), "theirs");
-        assert_eq!(merge_offline_texts("base", "ours", "base"), "ours");
-    }
-
-    /// The slice-4 extraction path: an arbitrary text-state transition on one
-    /// replica, expressed only as (old text, new text), produces ops that make
-    /// a fork converge to the new text.
-    #[test]
-    fn text_delta_ops_converge_a_fork_to_the_new_text() {
-        let mut a = CollabDoc::new(1, "hello world");
-        let mut b = a.fork(2);
-
-        let ops = text_delta_ops(&mut a, "hello brave new world");
-        assert!(!ops.is_empty(), "a real edit must emit ops");
-        assert_eq!(a.text(), "hello brave new world");
-        for op in &ops {
-            b.apply_remote(op);
+            (
+                "disjoint insertions",
+                "a\nb\nc",
+                "x\na\nb\nc",
+                "a\nb\nc\ny",
+                "x\na\nb\nc\ny",
+            ),
+            (
+                "their deletion with our edit",
+                "a\nb\nc",
+                "a EDIT\nb\nc",
+                "a\nc",
+                "a EDIT\nc",
+            ),
+            (
+                "conflicting line prefers ours",
+                "alpha\nbeta",
+                "OURS\nbeta",
+                "THEIRS\nbeta",
+                "OURS\nbeta",
+            ),
+            (
+                "same-point insertions prefer ours",
+                "a\nb",
+                "a\nX\nb",
+                "a\nY\nb",
+                "a\nX\nb",
+            ),
+            (
+                "our insertion touching their replacement",
+                "a\nb",
+                "X\na\nb",
+                "A\nb",
+                "X\nA\nb",
+            ),
+            (
+                "our replacement touching their insertion",
+                "a\nb",
+                "A\nb",
+                "X\na\nb",
+                "A\nX\nb",
+            ),
+            (
+                "ours quiet returns theirs",
+                "base",
+                "base",
+                "theirs",
+                "theirs",
+            ),
+            ("theirs quiet returns ours", "base", "ours", "base", "ours"),
+        ] {
+            assert_eq!(merge_offline_texts(base, ours, theirs), expected, "{label}");
         }
-        assert_eq!(b.text(), a.text());
     }
 
-    /// Multiple disjoint change runs (a delete at the front, a replace in the
-    /// middle, an insert at the end) all extract in one pass.
+    /// `text_delta_ops` extracts convergent ops for single edits, multiple
+    /// disjoint change runs, multibyte UTF-8, wholesale reloads, and concurrent
+    /// two-sided transitions, while emitting nothing when text is unchanged.
     #[test]
-    fn text_delta_ops_handle_multiple_change_runs() {
-        let mut a = CollabDoc::new(1, "aaa bbb ccc ddd");
-        let mut b = a.fork(2);
-
-        let ops = text_delta_ops(&mut a, "bbb XYZ ddd eee");
-        assert_eq!(a.text(), "bbb XYZ ddd eee");
-        for op in &ops {
-            b.apply_remote(op);
+    fn text_delta_ops_extract_and_converge_across_edits_multibyte_noop_and_concurrency() {
+        for (label, old, new, expect_ops) in [
+            ("basic insert", "hello world", "hello brave new world", true),
+            (
+                "multiple change runs",
+                "aaa bbb ccc ddd",
+                "bbb XYZ ddd eee",
+                true,
+            ),
+            (
+                "multibyte UTF-8",
+                "héllo wörld",
+                "héllo, schöne Wörld",
+                true,
+            ),
+            ("unchanged emits nothing", "same text", "same text", false),
+            (
+                "wholesale replacement",
+                "the quick brown fox\njumps over\n",
+                "an entirely different\nbuffer\nnow\n",
+                true,
+            ),
+        ] {
+            let mut a = CollabDoc::new(1, old);
+            let mut b = a.fork(2);
+            let ops = text_delta_ops(&mut a, new);
+            assert_eq!(!ops.is_empty(), expect_ops, "{label}");
+            assert_eq!(a.text(), new, "{label}");
+            for op in &ops {
+                b.apply_remote(op);
+            }
+            assert_eq!(b.text(), a.text(), "{label}");
         }
-        assert_eq!(b.text(), a.text());
-    }
 
-    /// Multibyte chars keep the byte cursor honest: the diff walks chars but
-    /// ops address bytes.
-    #[test]
-    fn text_delta_ops_handle_multibyte_text() {
-        let mut a = CollabDoc::new(1, "héllo wörld");
-        let mut b = a.fork(2);
-
-        let ops = text_delta_ops(&mut a, "héllo, schöne Wörld");
-        assert_eq!(a.text(), "héllo, schöne Wörld");
-        for op in &ops {
-            b.apply_remote(op);
-        }
-        assert_eq!(b.text(), a.text());
-    }
-
-    /// No change, no ops: the tick-time extraction must be quiescent when the
-    /// buffer has not moved (an op here would echo forever between peers).
-    #[test]
-    fn text_delta_ops_emit_nothing_when_unchanged() {
-        let mut a = CollabDoc::new(1, "same text");
-        let ops = text_delta_ops(&mut a, "same text");
-        assert!(ops.is_empty());
-        assert_eq!(a.text(), "same text");
-    }
-
-    /// A wholesale buffer swap (the owner's disk-reload path in slice 4) is
-    /// just one big transition and still converges a fork.
-    #[test]
-    fn text_delta_ops_handle_wholesale_replacement() {
-        let mut a = CollabDoc::new(1, "the quick brown fox\njumps over\n");
-        let mut b = a.fork(2);
-
-        let ops = text_delta_ops(&mut a, "an entirely different\nbuffer\nnow\n");
-        assert_eq!(a.text(), "an entirely different\nbuffer\nnow\n");
-        for op in &ops {
-            b.apply_remote(op);
-        }
-        assert_eq!(b.text(), a.text());
-    }
-
-    /// Extraction composes with concurrency: both replicas diff-extract
-    /// concurrent local edits, exchange, and converge.
-    #[test]
-    fn concurrent_text_delta_ops_converge() {
+        // Concurrent diff extraction on two forks converges.
         let mut a = CollabDoc::new(1, "shared base line");
         let mut b = a.fork(2);
-
         let ops_a = text_delta_ops(&mut a, "shared MODIFIED base line");
         let ops_b = text_delta_ops(&mut b, "shared base line plus tail");
-
         for op in &ops_b {
             a.apply_remote(op);
         }
         for op in &ops_a {
             b.apply_remote(op);
         }
-        assert_eq!(a.text(), b.text(), "replicas must converge");
+        assert_eq!(a.text(), b.text(), "concurrent delta ops must converge");
     }
 
+    /// `byte_offset` and `position` round-trip multibyte lines and align with
+    /// `CollabDoc`'s joined text coordinates.
     #[test]
-    fn char_column_maps_to_byte_offset_across_lines_and_multibyte() {
-        // "héllo" is 5 chars / 6 bytes (é is 2 bytes); "wörld" likewise.
+    fn byte_offset_and_position_round_trip_multibyte_and_integrate_with_doc() {
         let lines = vec![String::from("héllo"), String::from("wörld")];
-
-        // Within the first line: char col 3 is the second 'l', at byte 4.
         assert_eq!(byte_offset(&lines, 0, 3), 4);
-        // End of the first line: byte 6 (before the '\n').
         assert_eq!(byte_offset(&lines, 0, 5), 6);
-        // Second line, char col 2 ('r'): 6 bytes + '\n' + "wö" (3 bytes) = 10.
         assert_eq!(byte_offset(&lines, 1, 2), 10);
 
-        // Round-trips both directions for every valid position.
         for (row, line) in lines.iter().enumerate() {
             for col in 0..=line.chars().count() {
                 let off = byte_offset(&lines, row, col);
                 assert_eq!(position(&lines, off), (row, col), "row {row} col {col}");
             }
         }
-    }
 
-    /// The join text `byte_offset` addresses is exactly what `CollabDoc` holds,
-    /// so an editor edit expressed in (row, col) integrates at the right place.
-    #[test]
-    fn editor_position_edit_integrates_into_collabdoc() {
         let lines = vec![String::from("foo"), String::from("bar")];
         let joined = lines.join("\n");
         let mut a = CollabDoc::new(1, &joined);
         let mut b = a.fork(2);
-
-        // Insert "X" at editor position (row 1, col 0) = start of "bar".
-        let at = byte_offset(&lines, 1, 0);
-        let op = a.local_insert(at, "X");
+        let op = a.local_insert(byte_offset(&lines, 1, 0), "X");
         b.apply_remote(&op);
-
         assert_eq!(a.text(), "foo\nXbar");
         assert_eq!(b.text(), a.text());
-    }
-
-    #[test]
-    fn detached_relay_argv_serves_the_socket() {
-        assert_eq!(
-            detached_relay_argv(std::path::Path::new("/x/abc.collab.sock")),
-            vec!["collab-relay", "--socket", "/x/abc.collab.sock"]
-        );
     }
 
     /// `ensure_relay` and `relay_serve` are attach-or-create: a live relay on
@@ -2078,46 +2119,19 @@ mod tests {
         (oe, ge)
     }
 
-    /// #1147: an owner that stops heartbeating (a crash, no goodbye) is
-    /// taken for gone once [`OWNER_GONE_AFTER`] lapses, and the guest's live
-    /// files go local-only so it can save them.
+    /// #1147: a guest that never heard a heartbeat (legacy owner) never marks
+    /// the owner gone, while once heartbeats are heard a lapse past
+    /// [`OWNER_GONE_AFTER`] orphans live files to local-only and a subsequent
+    /// heartbeat rejoins them via `OwnerReturned`.
     #[test]
-    fn a_silent_owner_is_taken_for_gone_after_the_heartbeat_lapses() {
+    fn owner_heartbeat_lapse_orphans_files_while_silent_legacy_owner_stays_live() {
         let (_dir, mut owner, mut guest) = session_pair();
         guest.request_file("plan.txt");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !(guest.is_live("plan.txt") && guest.owner_seen.is_some()) {
-            assert!(std::time::Instant::now() < deadline, "never bootstrapped");
-            owner.poll(|_| Some("Due: Friday".to_string()));
-            guest.poll(|_| None);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        guest.owner_seen = Some(std::time::Instant::now() - OWNER_GONE_AFTER * 2);
-        let events = guest.poll(|_| None);
-        assert!(events.iter().any(|e| matches!(e, CollabEvent::OwnerLeft)));
-        assert!(guest.owner_gone() && guest.is_local_only("plan.txt"));
-        // Its heartbeat coming back rejoins the file.
-        let (_, ge) = pump(&mut owner, &mut guest, "Due: Friday", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::OwnerReturned { .. }))
-        });
-        assert!(ge.iter().any(|e| matches!(
-            e,
-            CollabEvent::OwnerReturned { files } if files == &vec!["plan.txt".to_string()]
-        )));
-        assert!(!guest.owner_gone() && !guest.is_local_only("plan.txt"));
-    }
 
-    /// A guest that never heard a heartbeat (an owner too old to send one)
-    /// never decides the owner left, and an owner's own session never does.
-    #[test]
-    fn no_heartbeat_heard_means_no_owner_left() {
-        let (_dir, mut owner, mut guest) = session_pair();
-        guest.request_file("plan.txt");
-        // Bootstrap with the owner answering but its heartbeat dropped.
+        // Phase 1: bootstrap with owner heartbeats suppressed (legacy owner).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !guest.is_live("plan.txt") {
-            assert!(std::time::Instant::now() < deadline);
+            assert!(std::time::Instant::now() < deadline, "never bootstrapped");
             owner.heartbeat_at = std::time::Instant::now() + OWNER_GONE_AFTER * 4;
             owner.poll(|_| Some("Due: Friday".to_string()));
             guest.poll(|_| None);
@@ -2131,13 +2145,38 @@ mod tests {
             assert!(!ev.iter().any(|e| matches!(e, CollabEvent::OwnerLeft)));
         }
         assert!(!guest.owner_gone() && guest.is_live("plan.txt"));
+
+        // Phase 2: let the owner heartbeat, then simulate a lapse and return.
+        owner.heartbeat_at = std::time::Instant::now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while guest.owner_seen.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no heartbeat heard");
+            owner.poll(|_| Some("Due: Friday".to_string()));
+            guest.poll(|_| None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        guest.owner_seen = Some(std::time::Instant::now() - OWNER_GONE_AFTER * 2);
+        let events = guest.poll(|_| None);
+        assert!(events.iter().any(|e| matches!(e, CollabEvent::OwnerLeft)));
+        assert!(guest.owner_gone() && guest.is_local_only("plan.txt"));
+
+        let (_, ge) = pump(&mut owner, &mut guest, "Due: Friday", |_, ge| {
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::OwnerReturned { .. }))
+        });
+        assert!(ge.iter().any(|e| matches!(
+            e,
+            CollabEvent::OwnerReturned { files } if files == &vec!["plan.txt".to_string()]
+        )));
+        assert!(!guest.owner_gone() && !guest.is_local_only("plan.txt"));
     }
 
-    /// The full slice-4 handshake headlessly: a guest bootstraps a file from
-    /// the owner through the relay, edits it, and the owner's replica
-    /// converges; carets travel too.
+    /// End-to-end session lifecycle over the relay: guest bootstrap allocates
+    /// pid-seeded site ids, single-sided edits and carets propagate, concurrent
+    /// edits converge on both sides, and unchanged re-extraction stays quiet
+    /// without echoing remote edits.
     #[test]
-    fn collab_sessions_bootstrap_and_converge_through_the_relay() {
+    fn collab_sessions_bootstrap_pid_sites_converge_and_do_not_echo() {
         let (_dir, mut owner, mut guest) = session_pair();
 
         guest.request_file("src/f.rs");
@@ -2157,7 +2196,14 @@ mod tests {
         assert!(guest.is_live("src/f.rs"));
         assert!(owner.is_live("src/f.rs"), "answering seeds the owner doc");
 
-        // Guest edits; the owner's replica converges through the relay.
+        let expected_site = ((std::process::id() as u64) << 32) | (OWNER_SITE + 1);
+        assert_eq!(
+            guest.my_site_ids(),
+            vec![expected_site],
+            "the first allocated site id must come from the pid-seeded range"
+        );
+
+        // Single-sided edit + caret propagation.
         assert!(guest.local_change("src/f.rs", "hello brave world"));
         guest.send_caret("src/f.rs", 0, 5);
         let (oe, _) = pump(&mut owner, &mut guest, "hello world", |oe, _| {
@@ -2169,12 +2215,35 @@ mod tests {
         assert!(oe.iter().any(
             |e| matches!(e, CollabEvent::Caret { row: 0, col: 5, name, .. } if name == "guest")
         ));
+
+        // Concurrent edits on both sides converge.
+        assert!(owner.local_change("src/f.rs", "MODIFIED hello brave world"));
+        assert!(guest.local_change("src/f.rs", "hello brave world plus tail"));
+        pump(&mut owner, &mut guest, "hello world", |oe, ge| {
+            oe.iter()
+                .any(|e| matches!(e, CollabEvent::RemoteEdit { .. }))
+                && ge
+                    .iter()
+                    .any(|e| matches!(e, CollabEvent::RemoteEdit { .. }))
+        });
+        assert_eq!(owner.doc_text("src/f.rs"), guest.doc_text("src/f.rs"));
+
+        // Re-extracting converged buffers emits nothing and the wire stays quiet.
+        let converged = owner.doc_text("src/f.rs").unwrap().to_string();
+        assert!(!owner.local_change("src/f.rs", &converged));
+        assert!(!guest.local_change("src/f.rs", &converged));
+        for _ in 0..20 {
+            assert!(owner.poll(|_| None).is_empty(), "owner must stay quiet");
+            assert!(guest.poll(|_| None).is_empty(), "guest must stay quiet");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
-    /// Sticky notes (#367) travel between sessions, and a joiner's request
-    /// reaches only the owner.
+    /// Session-level control traffic travels without any doc being live:
+    /// sticky notes (#367) travel both ways while `NotesRequest` reaches only
+    /// the owner, and `StreamState`/`StreamCancel` propagate across sessions.
     #[test]
-    fn collab_sessions_carry_sticky_notes_and_the_joiners_request() {
+    fn collab_sessions_carry_sticky_notes_and_stream_control_messages() {
         let (_dir, mut owner, mut guest) = session_pair();
         let mut notes = crate::sticky_notes::Notes::default();
         let note = notes.add("guest", "src/f.rs", 2, "let x = 1;", "why 1?");
@@ -2198,14 +2267,6 @@ mod tests {
             !ge.iter().any(|e| matches!(e, CollabEvent::NotesRequested)),
             "only the owner answers for the notes"
         );
-    }
-
-    /// Stream state and cancel travel between sessions without any doc being
-    /// live (they are session-level, not doc-gated: the pilot may broadcast
-    /// before the file bootstraps, and anyone may cancel).
-    #[test]
-    fn collab_sessions_carry_stream_state_and_cancel() {
-        let (_dir, mut owner, mut guest) = session_pair();
 
         guest.send_stream_state("src/f.rs", true);
         let (oe, _) = pump(&mut owner, &mut guest, "unused", |oe, _| {
@@ -2223,85 +2284,6 @@ mod tests {
             ge.iter().any(|e| matches!(e, CollabEvent::StreamCancel))
         });
         assert!(ge.iter().any(|e| matches!(e, CollabEvent::StreamCancel)));
-    }
-
-    /// Concurrent edits on both sides converge to the identical text.
-    #[test]
-    fn collab_sessions_concurrent_edits_converge() {
-        let (_dir, mut owner, mut guest) = session_pair();
-        guest.request_file("src/f.rs");
-        pump(&mut owner, &mut guest, "shared base", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
-        });
-
-        owner.local_change("src/f.rs", "MODIFIED shared base");
-        guest.local_change("src/f.rs", "shared base plus tail");
-        pump(&mut owner, &mut guest, "shared base", |oe, ge| {
-            oe.iter()
-                .any(|e| matches!(e, CollabEvent::RemoteEdit { .. }))
-                && ge
-                    .iter()
-                    .any(|e| matches!(e, CollabEvent::RemoteEdit { .. }))
-        });
-        assert_eq!(owner.doc_text("src/f.rs"), guest.doc_text("src/f.rs"));
-    }
-
-    /// No echo: once both sides converge and re-extract their (unchanged)
-    /// buffers, the wire goes quiet — an op re-emitted for a remote edit
-    /// would bounce between peers forever.
-    #[test]
-    fn collab_sessions_do_not_echo_applied_remote_edits() {
-        let (_dir, mut owner, mut guest) = session_pair();
-        guest.request_file("src/f.rs");
-        pump(&mut owner, &mut guest, "abc", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
-        });
-
-        owner.local_change("src/f.rs", "abcX");
-        pump(&mut owner, &mut guest, "abc", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::RemoteEdit { .. }))
-        });
-        assert_eq!(guest.doc_text("src/f.rs"), Some("abcX"));
-
-        // The app's tick re-extracts each side's buffer, which now equals
-        // the replica text: nothing may be sent or received after that.
-        assert!(!owner.local_change("src/f.rs", "abcX"));
-        assert!(!guest.local_change("src/f.rs", "abcX"));
-        for _ in 0..20 {
-            assert!(owner.poll(|_| None).is_empty(), "owner must stay quiet");
-            assert!(guest.poll(|_| None).is_empty(), "guest must stay quiet");
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
-
-    /// A guest with no owner on the relay stops waiting after the deadline
-    /// instead of gating input forever.
-    #[test]
-    fn bootstrap_times_out_without_an_owner() {
-        let (_dir, _owner, mut guest) = session_pair();
-        // The owner exists but never polls (never answers).
-        guest.request_file("src/f.rs");
-        let deadline =
-            std::time::Instant::now() + BOOTSTRAP_TIMEOUT + std::time::Duration::from_secs(3);
-        loop {
-            let events = guest.poll(|_| None);
-            if events
-                .iter()
-                .any(|e| matches!(e, CollabEvent::BootstrapTimedOut { .. }))
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "bootstrap never timed out"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(!guest.is_bootstrapping("src/f.rs"));
-        assert!(!guest.is_live("src/f.rs"));
     }
 
     /// One peer that stops reading (SIGSTOPped, or wedged mid-write) must
@@ -2418,27 +2400,6 @@ mod tests {
         );
     }
 
-    /// Site ids are identity: a restarted owner re-allocating from the same
-    /// fixed counter re-issues ids that surviving guests already hold,
-    /// which permanently breaks convergence. Seeding the counter from the
-    /// owner's process id keeps every owner incarnation's allocations
-    /// disjoint.
-    #[test]
-    fn an_owner_seeds_site_ids_from_its_process_id() {
-        let (_dir, mut owner, mut guest) = session_pair();
-        guest.request_file("src/f.rs");
-        pump(&mut owner, &mut guest, "abc", |_, ge| {
-            ge.iter()
-                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
-        });
-        let expected = ((std::process::id() as u64) << 32) | (OWNER_SITE + 1);
-        assert_eq!(
-            guest.my_site_ids(),
-            vec![expected],
-            "the first allocated site id must come from the pid-seeded range"
-        );
-    }
-
     /// A timed-out bootstrap is a latch, not a moment: the app's tick
     /// re-requests any open file that is neither live nor bootstrapping, so
     /// a timeout that merely forgot the file sent the guest straight back
@@ -2465,6 +2426,8 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(!guest.is_bootstrapping("src/f.rs"));
+        assert!(!guest.is_live("src/f.rs"));
         // The app tick re-requests unshared open files: a no-op now.
         guest.request_file("src/f.rs");
         assert!(
@@ -2660,9 +2623,6 @@ mod tests {
         // yet, but A *receiving* B's envelope proves both ends are
         // registered (B to be forwarded from, A to be forwarded to), so
         // A's own send below cannot fall into the registration window.
-        // (Live participants tolerate that window by design: joining the
-        // relay only promises messages sent after the join completes, and
-        // the bootstrap handshake is what synchronizes real sessions.)
         let op_b = b.local_insert(0, "Y"); // b: "Yabc"
         cb.write_all(
             &Envelope {
@@ -2693,5 +2653,182 @@ mod tests {
         assert_eq!(got.file, "f.rs");
         assert_eq!(b.text(), a.text());
         assert_eq!(b.text(), "YabcZ");
+    }
+
+    /// #1098: a `DocMeta` that arrives while a guest is bootstrapping is
+    /// weighed against the `SnapshotReply` by stamp: one set after the
+    /// snapshot was taken survives adoption, and one set before it does not
+    /// overwrite the snapshot's newer flag.
+    #[test]
+    fn bootstrap_reconciles_racing_doc_meta_over_stale_snapshot_flag() {
+        use crate::session_host::{Frame, FrameReader};
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        /// Ask for `file` and read the request's nonce off `peer`. The relay
+        /// may register `peer` after the first request went out (`connect`
+        /// returns before the accept loop adds it), so the guest is polled
+        /// while waiting: that re-sends the request, as a real guest does.
+        fn request_nonce(
+            guest: &mut CollabSession,
+            peer: &mut UnixStream,
+            reader: &mut FrameReader,
+            file: &str,
+        ) -> u64 {
+            guest.request_file(file);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut buf = [0u8; 4096];
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: no request reached the peer"
+                );
+                guest.poll(|_| None);
+                let n = match peer.read(&mut buf) {
+                    Ok(0) => panic!("relay closed the peer"),
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => panic!("peer read failed: {e}"),
+                };
+                for frame in reader.push(&buf[..n]) {
+                    if let Frame::Bytes(payload) = frame
+                        && let Ok(CollabMsg::SnapshotRequest { file: asked, nonce }) =
+                            serde_json::from_slice(&payload)
+                        && asked == file
+                    {
+                        return nonce;
+                    }
+                }
+            }
+        }
+
+        /// Poll the guest until `file` is live.
+        fn await_bootstrap(guest: &mut CollabSession, file: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !guest.is_live(file) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{file}: guest never bootstrapped"
+                );
+                guest.poll(|_| None);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("r.sock");
+        let s = sock.clone();
+        std::thread::spawn(move || {
+            let _ = relay_serve(&s);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sock.exists() {
+            assert!(Instant::now() < deadline, "relay never bound");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut guest = CollabSession::new(
+            CollabChannel::connect(&sock, CollabRole::Guest).expect("guest connects"),
+            String::from("guest"),
+        );
+        // `peer` stands in for the owner.
+        let mut peer = UnixStream::connect(&sock).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut reader = FrameReader::new();
+        let snap_doc = CollabDoc::new(OWNER_SITE, "\n");
+        let reply =
+            |file: &str, nonce: u64, final_newline: bool, version: u64| CollabMsg::SnapshotReply {
+                file: file.to_string(),
+                nonce,
+                assigned_site: 2,
+                text: snap_doc.text().to_string(),
+                replica: snap_doc.encode(),
+                final_newline,
+                final_newline_stamp: MetaStamp {
+                    version,
+                    site: OWNER_SITE,
+                },
+            };
+        let meta = |file: &str, final_newline: bool, version: u64| CollabMsg::DocMeta {
+            file: file.to_string(),
+            final_newline,
+            stamp: MetaStamp {
+                version,
+                site: OWNER_SITE,
+            },
+        };
+
+        // A change made after the snapshot was taken races ahead of it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "newer.txt");
+        peer.write_all(&meta("newer.txt", false, 2).encode())
+            .unwrap();
+        peer.write_all(&reply("newer.txt", nonce, true, 1).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "newer.txt");
+        assert!(
+            !guest.doc_final_newline("newer.txt"),
+            "a DocMeta stamped after the snapshot must survive its adoption"
+        );
+
+        // A change the snapshot already superseded arrives before it.
+        let nonce = request_nonce(&mut guest, &mut peer, &mut reader, "older.txt");
+        peer.write_all(&meta("older.txt", false, 1).encode())
+            .unwrap();
+        peer.write_all(&reply("older.txt", nonce, true, 2).encode())
+            .unwrap();
+        await_bootstrap(&mut guest, "older.txt");
+        assert!(
+            guest.doc_final_newline("older.txt"),
+            "a DocMeta stamped before the snapshot must not overwrite its newer flag"
+        );
+    }
+
+    /// #1098: concurrent `final_newline` changes settle on the same
+    /// value for every participant. The owner removes and restores the
+    /// final newline while the guest, before seeing either, clears it; each
+    /// side receives the other's changes after making its own. Taking the
+    /// last message received left the owner on `false` and the guest on
+    /// `true` for good, so they saved and read the file differently.
+    #[test]
+    fn concurrent_final_newline_changes_converge_on_one_value() {
+        let (_dir, mut owner, mut guest) = session_pair();
+        guest.request_file("f.txt");
+        pump(&mut owner, &mut guest, "a", |_, ge| {
+            ge.iter()
+                .any(|e| matches!(e, CollabEvent::Bootstrapped { .. }))
+        });
+        assert!(owner.doc_final_newline("f.txt") && guest.doc_final_newline("f.txt"));
+
+        owner.set_doc_final_newline("f.txt", false);
+        owner.set_doc_final_newline("f.txt", true);
+        guest.set_doc_final_newline("f.txt", false);
+        // A caret sent after the changes arrives after them, so seeing each
+        // other's caret means each side has taken in the other's changes.
+        owner.send_caret("f.txt", 0, 0);
+        guest.send_caret("f.txt", 0, 0);
+        let caret = |events: &[CollabEvent]| {
+            events
+                .iter()
+                .any(|e| matches!(e, CollabEvent::Caret { .. }))
+        };
+        pump(&mut owner, &mut guest, "a", |oe, ge| caret(oe) && caret(ge));
+
+        assert_eq!(
+            owner.doc_final_newline("f.txt"),
+            guest.doc_final_newline("f.txt"),
+            "owner and guest must agree on the final newline"
+        );
+        assert!(
+            owner.doc_final_newline("f.txt"),
+            "the owner's restore was made after more changes than the guest's clear had seen"
+        );
     }
 }

@@ -84,7 +84,7 @@ The gear's Color Theme picker offers:
   * The brand gradient along the focused pane's top edge.
   * A card-style Command Palette with keycap shortcuts.
   * Every pane and click target exactly where the other themes put it.
-* **Croft Presentability:** Croft Loch's layered obsidian surfaces bathed in a subtle dual-corner ambient radial glow (cool teal top-left, warm amber bottom-right) across every pane background, with the teal-to-amber brand gradient along the focused pane's top edge.
+* **Croft Present:** Croft Loch's layered obsidian surfaces bathed in a subtle dual-corner ambient radial glow (cool teal top-left, warm amber bottom-right) across every pane background, with the teal-to-amber brand gradient along the focused pane's top edge.
 * **Croft Dark (Blue)** (`#1e222e`).
 * **Croft Light.**
 * **Ten editor-inspired dark themes:** One Dark Pro, Dracula, Monokai, Nord, Gruvbox Dark, Tokyo Night, Catppuccin Mocha, Solarized Dark, GitHub Dark, Darcula.
@@ -190,7 +190,7 @@ The popup groups:
 
 * Visibility toggles: Activity Bar, Primary Side Bar, Secondary Side Bar, Panel, Status Bar.
 * **Primary Side Bar Position** — Left/Right; the activity bar moves with it.
-* **Panel Alignment** — Left/Center/Right/Justify, where Justify spans the panel across the full content width under the side bar.
+* **Panel Alignment** — Left/Center/Right/Justify: Center spans the editor column; Left and Right extend the panel under the left or right side bar (and activity bar); Justify spans the full content width.
 * **Quick Input Position** — Top/Center, for the Command Palette / Go to File.
 * **Zen Mode** (`Cmd`/`Ctrl`+`K` `Z`) — hides all chrome and restores it on the next toggle, or on `Esc` `Esc` in the editor.
   * It centres the editor too, as VS Code's `zenMode.centerLayout` does. Set `"zen_center_layout": false` under `layout` to keep the full width.

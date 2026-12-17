@@ -804,7 +804,7 @@ impl App {
             return;
         }
         let enc = self.encoding_of_open_tab(path);
-        let bytes = match std::fs::read(path) {
+        let bytes = match crate::widgets::editor::read_regular_text_bytes(path) {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.status = format!("Compare with Saved failed: {e}");
@@ -866,7 +866,7 @@ impl App {
             let enc = self.encoding_of_open_tab(&path);
             let (text, unsaved) = match self.live_text_in_any_group(&path) {
                 Some(pair) => pair,
-                None => match std::fs::read(&path) {
+                None => match crate::widgets::editor::read_regular_text_bytes(&path) {
                     Ok(bytes) => (
                         crate::widgets::editor::decode_blob(&bytes, enc)
                             .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
