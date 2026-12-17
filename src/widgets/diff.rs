@@ -1304,6 +1304,33 @@ impl DiffData {
             && self.bytes_differ_but_lines_equal == other.bytes_differ_but_lines_equal
     }
 
+    /// Whether this view still shows `left` and `right` line for line, line
+    /// endings and final newlines included. A hunk action reads both texts
+    /// again before it writes the index, and rows drawn from older text
+    /// would name other lines than the reader picked (#1090).
+    pub fn shows(&self, left: &str, right: &str) -> bool {
+        let side = |lines: &[String], crlf: &[bool], no_final_nl: bool, text: &str| {
+            text.lines().eq(lines.iter().map(String::as_str))
+                && text
+                    .split('\n')
+                    .take(lines.len())
+                    .map(|l| l.ends_with('\r'))
+                    .eq(crlf.iter().copied())
+                && (!text.is_empty() && !text.ends_with('\n')) == no_final_nl
+        };
+        side(
+            &self.left_lines,
+            &self.left_crlf,
+            self.left_no_final_nl,
+            left,
+        ) && side(
+            &self.right_lines,
+            &self.right_crlf,
+            self.right_no_final_nl,
+            right,
+        )
+    }
+
     /// Switch whitespace mode, recomputing the display classification.
     /// [`Self::rows`] is never touched, so staging is unaffected.
     pub fn set_whitespace_mode(&mut self, mode: DiffWhitespace) {
@@ -1421,180 +1448,6 @@ impl DiffData {
             e += 1;
         }
         Some((s, e))
-    }
-
-    /// A patch that stages ONLY the rows in `sel` (VS Code's "Stage
-    /// Selected Ranges"), with every other row of the surrounding hunk
-    /// represented as the index already has it: an unselected `+` is
-    /// dropped (it is not being staged) and an unselected `-` becomes a
-    /// context line (that line still exists in HEAD). Applied with `-R`
-    /// the same patch unstages exactly those lines.
-    ///
-    /// `None` when the range covers no changed row, so the caller can
-    /// fall back to the whole-hunk action.
-    pub fn selected_lines_patch(&self, rel_path: &str, sel: (usize, usize)) -> Option<String> {
-        const CTX: usize = 3;
-        let (sel_start, sel_end) = (sel.0.min(sel.1), sel.0.max(sel.1));
-        let is_change = |i: usize| !matches!(self.rows.get(i), Some(DiffRow::Equal { .. }) | None);
-        if !(sel_start..=sel_end.min(self.rows.len().saturating_sub(1))).any(is_change) {
-            return None;
-        }
-        // Widen to the enclosing change run so the patch carries the whole
-        // hunk (with the unselected rows neutralised), then add context.
-        let mut hs = sel_start;
-        while hs > 0 && is_change(hs - 1) {
-            hs -= 1;
-        }
-        let mut he = sel_end.min(self.rows.len().saturating_sub(1));
-        while he + 1 < self.rows.len() && is_change(he + 1) {
-            he += 1;
-        }
-        // A line whose only change is its final newline goes with any
-        // selection in its run: the lines added after it need that newline,
-        // and a deletion before it needs the line to lose it (#1232).
-        let newline_only = |i: usize| match self.rows.get(i) {
-            Some(DiffRow::Replaced { left, right }) => {
-                self.left_lines[*left] == self.right_lines[*right]
-                    && (*left + 1 == self.left_lines.len() || *right + 1 == self.right_lines.len())
-            }
-            _ => false,
-        };
-        let selected =
-            |i: usize| (i >= sel_start && i <= sel_end) || (i >= hs && i <= he && newline_only(i));
-        let s = hs.saturating_sub(CTX);
-        let e = (he + CTX).min(self.rows.len().saturating_sub(1));
-        const NO_NL: &str = "\\ No newline at end of file";
-        let left_line = |sig: char, i: usize| {
-            let cr = if self.left_crlf.get(i).copied().unwrap_or(false) {
-                "\r"
-            } else {
-                ""
-            };
-            format!("{sig}{}{cr}", self.left_lines[i])
-        };
-        let right_line = |sig: char, i: usize| {
-            let cr = if self.right_crlf.get(i).copied().unwrap_or(false) {
-                "\r"
-            } else {
-                ""
-            };
-            format!("{sig}{}{cr}", self.right_lines[i])
-        };
-        let left_last = |i: usize| i + 1 == self.left_lines.len() && self.left_no_final_nl;
-        let right_last = |i: usize| i + 1 == self.right_lines.len() && self.right_no_final_nl;
-        let mut old_start: Option<usize> = None;
-        let mut new_start: Option<usize> = None;
-        let mut old_count = 0usize;
-        let mut new_count = 0usize;
-        let mut body: Vec<String> = Vec::new();
-        let mut minus: Vec<String> = Vec::new();
-        let mut plus: Vec<String> = Vec::new();
-        // Emit a HEAD line as context: it exists on both sides of this
-        // patch, because the change touching it is not being staged.
-        // Emit a HEAD line as context: the change touching it is not being
-        // staged, so it exists unchanged on both sides of THIS patch.
-        // Only the old-side start is recorded here; the new side's start
-        // is derived below (an unselected change contributes no new-side
-        // line number of its own).
-        let push_context_left = |i: usize,
-                                 body: &mut Vec<String>,
-                                 old_start: &mut Option<usize>,
-                                 old_count: &mut usize,
-                                 new_count: &mut usize| {
-            old_start.get_or_insert(i + 1);
-            *old_count += 1;
-            *new_count += 1;
-            body.push(left_line(' ', i));
-            if left_last(i) {
-                body.push(NO_NL.into());
-            }
-        };
-        for i in s..=e {
-            match self.rows[i] {
-                DiffRow::Equal { left, right } => {
-                    body.append(&mut minus);
-                    body.append(&mut plus);
-                    old_start.get_or_insert(left + 1);
-                    new_start.get_or_insert(right + 1);
-                    old_count += 1;
-                    new_count += 1;
-                    body.push(left_line(' ', left));
-                    if left_last(left) && right_last(right) {
-                        body.push(NO_NL.into());
-                    }
-                }
-                DiffRow::Removed { left } => {
-                    if selected(i) {
-                        old_start.get_or_insert(left + 1);
-                        old_count += 1;
-                        minus.push(left_line('-', left));
-                        if left_last(left) {
-                            minus.push(NO_NL.into());
-                        }
-                    } else {
-                        body.append(&mut minus);
-                        body.append(&mut plus);
-                        push_context_left(
-                            left,
-                            &mut body,
-                            &mut old_start,
-                            &mut old_count,
-                            &mut new_count,
-                        );
-                    }
-                }
-                DiffRow::Added { right } => {
-                    if selected(i) {
-                        new_start.get_or_insert(right + 1);
-                        new_count += 1;
-                        plus.push(right_line('+', right));
-                        if right_last(right) {
-                            plus.push(NO_NL.into());
-                        }
-                    }
-                    // An unselected addition simply does not exist in the
-                    // index-to-be: nothing to emit.
-                }
-                DiffRow::Replaced { left, right } => {
-                    if selected(i) {
-                        old_start.get_or_insert(left + 1);
-                        new_start.get_or_insert(right + 1);
-                        old_count += 1;
-                        new_count += 1;
-                        minus.push(left_line('-', left));
-                        if left_last(left) {
-                            minus.push(NO_NL.into());
-                        }
-                        plus.push(right_line('+', right));
-                        if right_last(right) {
-                            plus.push(NO_NL.into());
-                        }
-                    } else {
-                        body.append(&mut minus);
-                        body.append(&mut plus);
-                        push_context_left(
-                            left,
-                            &mut body,
-                            &mut old_start,
-                            &mut old_count,
-                            &mut new_count,
-                        );
-                    }
-                }
-            }
-        }
-        body.append(&mut minus);
-        body.append(&mut plus);
-        let old_start = old_start.unwrap_or(1);
-        // No selected change contributed a new-side start, which happens
-        // when the patch opens on context (including a neutralised
-        // unselected change): the two sides are still in step there, so
-        // the old-side number is also the new-side one.
-        let new_start = new_start.unwrap_or(old_start);
-        Some(format!(
-            "--- a/{rel_path}\n+++ b/{rel_path}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}\n",
-            body.join("\n")
-        ))
     }
 
     /// A minimal unified diff containing only the hunk at `range` plus up
@@ -2466,21 +2319,6 @@ mod tests {
     }
 
     #[test]
-    fn selecting_only_the_added_line_still_carries_the_newline() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let (head, work) = ("a", "a\nb");
-        git_repo_with(&root, head);
-        std::fs::write(root.join("f.txt"), work).unwrap();
-        let d = head_diff(&root, head, work);
-        let patch = d.selected_lines_patch("f.txt", (1, 1)).unwrap();
-        if let Err(e) = git_apply(&root, &patch, &["--cached"]) {
-            panic!("stage failed:\n{patch}\n{e}");
-        }
-        assert_eq!(staged_text(&root), work);
-    }
-
-    #[test]
     fn hunk_patches_apply_to_crlf_files() {
         // `str::lines()` strips `\r`, so patches must restore CRLF endings.
         let tmp = tempfile::TempDir::new().unwrap();
@@ -2497,88 +2335,6 @@ mod tests {
         if let Err(e) = git_apply_check(&root, &patch) {
             panic!("git apply rejected the patch:\n{patch}\n{e}");
         }
-    }
-
-    /// Real `git apply --cached` accepts `selected_lines_patch` and stages only
-    /// the selected row, including when the hunk opens on an unselected change (#214).
-    #[test]
-    fn git_stages_only_selected_lines_including_unselected_leading_change() {
-        for (label, head, work, range, want_staged) in [
-            (
-                "opens on unselected leading change",
-                "a\nb\nc\n",
-                "X\nY\nc\n",
-                (1, 1),
-                "a\nY\nc\n",
-            ),
-            (
-                "stages only first of two mid-hunk replacements",
-                "a\nb\nc\nd\n",
-                "a\nX\nY\nd\n",
-                (1, 1),
-                "a\nX\nc\nd\n",
-            ),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path();
-            git_repo_with(root, head);
-            std::fs::write(root.join("f.txt"), work).unwrap();
-            let d = head_diff(root, head, work);
-            let patch = d.selected_lines_patch("f.txt", range).unwrap();
-            if let Err(e) = git_apply_check(root, &patch) {
-                panic!("{label}: git rejected the patch:\n{patch}\n{e}");
-            }
-            if let Err(e) = git_apply(root, &patch, &["--cached"]) {
-                panic!("{label}: git apply --cached failed:\n{patch}\n{e}");
-            }
-            assert_eq!(staged_text(root), want_staged, "{label}");
-        }
-    }
-
-    /// `selected_lines_patch` isolates selected replacements, single additions,
-    /// and single deletions while returning `None` for context-only ranges (#214).
-    #[test]
-    fn selected_lines_patch_formats_replacements_additions_deletions_and_context() {
-        let rep = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d"]),
-            lines(&["a", "X", "Y", "d"]),
-        );
-        assert_eq!(
-            rep.selected_lines_patch("f.txt", (1, 1)).unwrap(),
-            "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,4 @@\n a\n-b\n+X\n c\n d\n"
-        );
-
-        let add = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b"]),
-            lines(&["a", "x", "y", "b"]),
-        );
-        assert_eq!(
-            add.selected_lines_patch("f.txt", (1, 1)).unwrap(),
-            "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,3 @@\n a\n+x\n b\n"
-        );
-
-        let del = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c", "d"]),
-            lines(&["a", "d"]),
-        );
-        assert_eq!(
-            del.selected_lines_patch("f.txt", (1, 1)).unwrap(),
-            "--- a/f.txt\n+++ b/f.txt\n@@ -1,4 +1,3 @@\n a\n-b\n c\n d\n"
-        );
-
-        let ctx = DiffData::build(
-            PathBuf::new(),
-            PathBuf::new(),
-            lines(&["a", "b", "c"]),
-            lines(&["a", "B", "c"]),
-        );
-        assert!(ctx.selected_lines_patch("f.txt", (0, 0)).is_none());
     }
 
     /// `hunk_patch` isolates a single requested hunk with 3 context lines and

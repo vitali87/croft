@@ -1533,7 +1533,7 @@ impl Editor {
 
     /// The text a save writes: the lines joined with the file's EOL, and
     /// the final newline the file had. An emptied buffer writes nothing.
-    pub(super) fn content_for_disk(&self) -> String {
+    pub fn content_for_disk(&self) -> String {
         let mut content = self.lines.join(self.eol.sequence());
         if self.final_newline && !content.is_empty() {
             content.push_str(self.eol.sequence());
@@ -1860,11 +1860,9 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
-/// A file's text decoded the way the editor decodes it on open (a byte-order
-/// mark first, else the remembered, `.editorconfig` or default encoding,
-/// else UTF-8), for a list that only quotes lines of it. `None` for what the
-/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
-pub fn read_text_for_listing(path: &Path) -> Option<String> {
+/// Open nonblocking before checking the descriptor. A replacement FIFO
+/// must never stall the editor, even if the path was a regular file earlier.
+pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -1873,16 +1871,29 @@ pub fn read_text_for_listing(path: &Path) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+        return Err(std::io::Error::other(
+            "expected a regular file within the text size limit",
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
+        return Err(std::io::Error::other(
+            "expected a regular file within the text size limit",
+        ));
     }
+    Ok(bytes)
+}
+
+/// A file's text decoded the way the editor decodes it on open (a byte-order
+/// mark first, else the remembered, `.editorconfig` or default encoding,
+/// else UTF-8), for a list that only quotes lines of it. `None` for what the
+/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
+pub fn read_text_for_listing(path: &Path) -> Option<String> {
+    let bytes = read_regular_text_bytes(path).ok()?;
     let enc = match encoding_rs::Encoding::for_bom(&bytes) {
         Some((enc, _)) => enc,
         None => {

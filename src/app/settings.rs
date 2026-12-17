@@ -1971,11 +1971,14 @@ impl App {
             self.refresh_problems_badge();
         }
         if old.problems_project_scope != p.problems_project_scope {
-            self.problems_project_scope = if p.problems_project_scope.is_empty() {
-                String::from("auto")
+            self.problems_project_scope =
+                Self::project_scope_mode(&p.problems_project_scope).to_string();
+            self.project_check_auto_too_large = false;
+            if Self::project_scope_mode(&self.problems_project_scope) == "off" {
+                self.project_check_auto_due = None;
             } else {
-                p.problems_project_scope.clone()
-            };
+                self.arm_startup_project_check();
+            }
         }
         if old.diff_ignore_whitespace != p.diff_ignore_whitespace {
             // The default a diff opens with; one already open keeps its own.

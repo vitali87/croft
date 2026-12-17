@@ -1815,19 +1815,34 @@ pub struct App {
     /// TIMELINE once the snapshot actually exists on disk.
     history_done_rx: std::sync::mpsc::Receiver<PathBuf>,
     history_done_tx: std::sync::mpsc::Sender<PathBuf>,
-    /// The whole-project check in flight, if one is (#256). Its result is
-    /// where it ran and what the process did; the `io::Result` carries a
-    /// spawn failure separately from a run that produced output, because
-    /// those need different messages. While it runs, a second invocation
-    /// says so rather than stacking compilers; one whose thread crashed is
-    /// no longer running (#2562).
-    #[allow(clippy::type_complexity)]
-    project_check: Option<crate::jobs::Job<(PathBuf, std::io::Result<std::process::Output>)>>,
+    /// The whole-project check in flight, if one is (#256, #1105). While it
+    /// runs, an explicit invocation says so rather than stacking compilers and
+    /// saves coalesce via `project_check_auto_due` into one follow-up run; one
+    /// whose thread crashed is no longer running (#2562).
+    project_check: Option<crate::jobs::Job<ProjectCheckDone>>,
+    /// Whether the in-flight check should announce its outcome on the status
+    /// line: true for explicit `Problems: Check Whole Project` asks (including
+    /// when asked while an automatic run is already in flight), false for
+    /// background auto-runs (#1105).
+    project_check_announce: bool,
+    /// When the next debounced automatic whole-project check may start
+    /// (#1105): armed at workspace open (its thread then looks for a
+    /// `tsconfig.json`) and on saving a TypeScript/JavaScript/JSON file under
+    /// the root. Multiple saves before firing — or while a check is already
+    /// running — coalesce into one follow-up run.
+    project_check_auto_due: Option<std::time::Instant>,
+    /// Whether the current workspace exceeded `project_check_auto_limit` under
+    /// `auto` mode (#1105), so later saves do not re-walk a huge tree until
+    /// the workspace changes or the mode leaves `auto`.
+    project_check_auto_too_large: bool,
+    /// File-count cap for unasked `auto` runs (normally
+    /// [`Self::PROJECT_CHECK_AUTO_MAX_FILES`]; overridable in tests).
+    project_check_auto_limit: usize,
     /// How many rows the last sweep produced (#256), counted before its
     /// items join a store shared with every other producer.
     project_check_rows: usize,
     /// Whether the sweep may run unasked (#256): `auto`, `on` or `off`.
-    /// Read at startup; an unrecognised value behaves as `auto`.
+    /// Only an explicit user setting enables automatic execution.
     problems_project_scope: String,
     /// What gcc/clang-shaped build messages count their column in
     /// (`build_column_unit`), applied when a scan installs its rows.
@@ -3328,6 +3343,11 @@ pub struct App {
     /// pane's next scanned command replaces its previous run's diagnostics
     /// (VS Code clears a task's problems when the task re-runs).
     build_diag_files_by_pane: std::collections::HashMap<u64, Vec<PathBuf>>,
+    /// Per-pane map from diagnostic `source` (matcher name) to what last
+    /// produced its rows, so an unrelated command (`ls`, `git status`, `cd`)
+    /// never wipes an earlier build's PROBLEMS (#948).
+    build_diag_producers_by_pane:
+        std::collections::HashMap<u64, std::collections::HashMap<String, BuildProducer>>,
     /// The HEAD a warned Undo Last Commit (#1350) is armed for: a commit
     /// already on its upstream is undone on the second ask at that HEAD.
     undo_pushed_commit_armed: Option<String>,
@@ -3965,15 +3985,18 @@ impl App {
             history_done_rx,
             history_done_tx,
             project_check: None,
+            project_check_announce: false,
+            // Armed without looking for a tsconfig.json: that is the check's
+            // own thread's job, once it is due, after the first frame.
+            project_check_auto_due: Self::startup_project_check_due(&built.problems_project_scope),
+            project_check_auto_too_large: false,
+            project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
-            problems_project_scope: if built.problems_project_scope.is_empty() {
-                String::from("auto")
-            } else {
-                built.problems_project_scope.clone()
-            },
+            problems_project_scope: Self::project_scope_mode(&built.problems_project_scope)
+                .to_string(),
             build_column_unit: crate::build_matchers::ColumnUnit::from_pref(
                 &built.build_column_unit,
             ),
@@ -4487,6 +4510,7 @@ impl App {
             git_output_log: Vec::new(),
             build_diagnostics: std::collections::HashMap::new(),
             build_diag_files_by_pane: std::collections::HashMap::new(),
+            build_diag_producers_by_pane: std::collections::HashMap::new(),
             undo_pushed_commit_armed: None,
             reset_hard_armed: None,
             pending_discard_all: false,

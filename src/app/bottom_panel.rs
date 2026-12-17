@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// What last produced a terminal pane's PROBLEMS rows of one source (#948):
+/// the command line, and whether a user matcher of that name scanned it
+/// rather than the built-in table, so a later command clears them only when
+/// it reruns that producer.
+pub(super) struct BuildProducer {
+    pub(super) command: String,
+    pub(super) user_matcher: bool,
+}
+
 /// Rows the port toast takes: its box, a title line and a button row. The
 /// update card stacks above it when both are up.
 pub(super) const PORT_TOAST_HEIGHT: u16 = 4;
@@ -48,6 +57,27 @@ pub(super) fn plan_port_open(
         Some(url) => PortOpenAction::OpenDirect(url),
         None => PortOpenAction::Nothing,
     }
+}
+
+/// What a finished whole-project check job sends back to the UI thread
+/// (#256, #1105).
+pub(super) struct ProjectCheckDone {
+    pub(super) cwd: PathBuf,
+    pub(super) outcome: ProjectCheckOutcome,
+}
+
+/// How a whole-project check job ended (#1105).
+pub(super) enum ProjectCheckOutcome {
+    /// An unasked run found nothing to check: no `tsconfig.json` at the
+    /// root, or one naming no files. It looks on its own thread, so arming
+    /// and starting one never reads the disk on the UI thread.
+    NothingToCheck,
+    /// An unasked `auto` run found the workspace over the file cap and
+    /// declined without invoking `tsc`. `hinted`: it sent the session's
+    /// one-time size hint.
+    Declined { hinted: bool },
+    /// The checker ran, or could not be started.
+    Ran(std::io::Result<std::process::Output>),
 }
 
 impl App {
@@ -245,12 +275,13 @@ impl App {
         let Some(job) = self.project_check.as_ref() else {
             return false;
         };
-        let (cwd, done) = match job.poll() {
+        let done = match job.poll() {
             crate::jobs::Poll::Pending => return false,
             // The check's thread crashed. The crash notice has said so; the
             // check is no longer running, so the next one can start (#2562).
             crate::jobs::Poll::Died => {
                 self.project_check = None;
+                self.project_check_announce = false;
                 return true;
             }
             crate::jobs::Poll::Done(result) => {
@@ -258,8 +289,43 @@ impl App {
                 result
             }
         };
-        match done {
+        let announce = std::mem::take(&mut self.project_check_announce);
+        let result = match done.outcome {
+            ProjectCheckOutcome::Ran(result) => result,
+            unasked => {
+                if let ProjectCheckOutcome::Declined { hinted } = unasked {
+                    // The workspace passed the file cap: remember it for this
+                    // workspace so later saves do not re-walk the tree
+                    // (#1105).
+                    if Self::project_scope_mode(&self.problems_project_scope) == "auto" {
+                        self.project_check_auto_too_large = true;
+                    }
+                    // Spent by this run, so the check asked for below does
+                    // not send it a second time.
+                    self.project_check_hinted |= hinted;
+                }
+                // "Check Whole Project" was asked for while this unasked run
+                // was in flight. The cap, and looking for a tsconfig.json off
+                // this thread, are for unasked runs: the asked-for check runs
+                // now and reports, instead of being lost with this result.
+                if announce {
+                    return self.start_project_check(false);
+                }
+                // The tsconfig.json went away: the rows it gave are stale.
+                if self.project_check_rows > 0 {
+                    let changed = self.ingest_project_check(Some(&done.cwd), "");
+                    let panel = self.rebuild_problems();
+                    self.refresh_problems_badge();
+                    return changed || panel;
+                }
+                return false;
+            }
+        };
+        match result {
             Err(e) => {
+                if !announce {
+                    return false;
+                }
                 // true, not false: the status changed, so the frame must be
                 // redrawn or the message waits for an unrelated repaint.
                 self.status = format!("Could not run the project checker: {e}");
@@ -267,8 +333,19 @@ impl App {
             }
             Ok(out) => {
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                self.ingest_project_check(Some(&cwd), &text);
-                self.rebuild_problems();
+                let matched_rows = self.matchers.scan_batch(&text, "tsc").len();
+                if !announce && matched_rows == 0 && !out.status.success() {
+                    // An unasked background run whose checker could not run
+                    // (e.g. tsc not installed): stay silent and keep any
+                    // existing rows rather than clobbering status on every save.
+                    return false;
+                }
+                let scan_changed = self.ingest_project_check(Some(&done.cwd), &text);
+                let panel_changed = self.rebuild_problems();
+                self.refresh_problems_badge();
+                if !announce {
+                    return scan_changed || panel_changed;
+                }
                 let n = self.project_check_count();
                 if n == 0 && !out.status.success() {
                     // The first NON-BLANK line, from either stream. Which
@@ -295,6 +372,260 @@ impl App {
         }
     }
 
+    /// How long automatic whole-project checks wait after workspace open or a
+    /// qualifying save before spawning `tsc` (#1105).
+    pub(super) const PROJECT_CHECK_AUTO_DEBOUNCE: std::time::Duration =
+        std::time::Duration::from_secs(1);
+
+    /// Whether saving `path` under `root` can affect a TypeScript whole-project
+    /// check (#1105): `.ts`/`.tsx`/`.mts`/`.cts`/`.js`/`.jsx`/`.mjs`/`.cjs`/
+    /// `.json` files inside the workspace root, skipping `node_modules`/`.git`.
+    pub(crate) fn is_project_check_trigger_file(root: &Path, path: &Path) -> bool {
+        let rel = match path.strip_prefix(root) {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => {
+                let (Ok(c_root), Ok(c_path)) =
+                    (std::fs::canonicalize(root), std::fs::canonicalize(path))
+                else {
+                    return false;
+                };
+                match c_path.strip_prefix(&c_root) {
+                    Ok(r) => r.to_path_buf(),
+                    Err(_) => return false,
+                }
+            }
+        };
+        if rel
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | ".git")))
+        {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "json"
+        )
+    }
+
+    /// When the workspace's first automatic whole-project check is due:
+    /// a debounce from now unless auto-run is off for `scope` (#1105).
+    ///
+    /// Nothing is read here: whether the workspace has a `tsconfig.json` is
+    /// found out on the check's own thread once it is due, so neither the
+    /// first frame (this runs in [`App::new`]) nor a workspace switch waits
+    /// on the disk.
+    pub(super) fn startup_project_check_due(scope: &str) -> Option<std::time::Instant> {
+        (Self::project_scope_mode(scope) != "off")
+            .then(|| std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE)
+    }
+
+    /// Arm the initial debounced whole-project check for the current workspace
+    /// when auto-run is allowed (#1105).
+    pub(super) fn arm_startup_project_check(&mut self) {
+        self.project_check_auto_due = Self::startup_project_check_due(&self.problems_project_scope);
+    }
+
+    /// Schedule a debounced automatic whole-project check after `path` was
+    /// saved (#1105). Saves while a run is already in flight keep the deadline
+    /// armed so they coalesce into one follow-up run once it settles.
+    pub(super) fn note_saved_file_for_project_check(&mut self, path: &Path) {
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            return;
+        }
+        // Whether the workspace has a tsconfig.json is the check's own
+        // thread's question, not the save's.
+        if Self::is_project_check_trigger_file(self.workspace_root(), path) {
+            self.project_check_auto_due =
+                Some(std::time::Instant::now() + Self::PROJECT_CHECK_AUTO_DEBOUNCE);
+        }
+    }
+
+    /// Fire a due automatic whole-project check (#1105). If a check is still
+    /// running, leaves the deadline armed so the coalesced follow-up starts as
+    /// soon as the in-flight check finishes.
+    pub(super) fn tick_auto_project_check(&mut self) -> bool {
+        self.tick_auto_project_check_at(std::time::Instant::now())
+    }
+
+    pub(super) fn tick_auto_project_check_at(&mut self, now: std::time::Instant) -> bool {
+        let Some(due) = self.project_check_auto_due else {
+            return false;
+        };
+        let mode = Self::project_scope_mode(&self.problems_project_scope);
+        if mode == "off" || (self.project_check_auto_too_large && mode == "auto") {
+            self.project_check_auto_due = None;
+            return false;
+        }
+        if self.project_check.is_some() || now < due {
+            return false;
+        }
+        self.project_check_auto_due = None;
+        self.start_project_check(true)
+    }
+
+    /// Start a whole-project check, either explicitly asked for by the user
+    /// (`auto == false`) or scheduled automatically on startup / save
+    /// (`auto == true`) (#256, #1105). Returns true when UI state changed.
+    pub(super) fn start_project_check(&mut self, auto: bool) -> bool {
+        if auto {
+            // Unasked: what there is to check is worked out on the check's
+            // own thread, so firing one reads nothing on this one.
+            if self.project_check.is_some() {
+                return false;
+            }
+            return self.spawn_project_check(None, true);
+        }
+        let root = self.workspace_root().to_path_buf();
+        match Self::project_check_command(&root) {
+            None => {
+                self.status = String::from(
+                    "No whole-project checker for this workspace (expected tsconfig.json)",
+                );
+                true
+            }
+            Some(ProjectCheck::Empty) => {
+                self.status = String::from("Whole-project check: tsconfig.json includes no files");
+                true
+            }
+            Some(_) if self.project_check.is_some() => {
+                // Promote an in-flight background auto-run so its verdict
+                // appears on the status line once it lands; one that declines
+                // starts this asked-for check then (`drain_project_check`).
+                self.project_check_announce = true;
+                self.status = String::from("A whole-project check is already running");
+                true
+            }
+            Some(ProjectCheck::Run(runs)) => {
+                // An explicit run supersedes any pending debounced auto-run
+                // armed before this point; later saves re-arm it.
+                self.project_check_auto_due = None;
+                self.spawn_project_check(Some(runs), false)
+            }
+        }
+    }
+
+    /// Run the whole-project check `runs` on a thread of its own, or, for an
+    /// unasked check (`runs == None`), whatever the workspace's tsconfig.json
+    /// asks for, read on that thread (#256, #1105).
+    fn spawn_project_check(
+        &mut self,
+        runs: Option<Vec<(std::ffi::OsString, Vec<String>)>>,
+        auto: bool,
+    ) -> bool {
+        // Off the main loop: tsc on a large project takes tens of seconds, and
+        // running it inline froze input and redraw for the duration - the
+        // "Checking..." status below never even painted.
+        let root_for_thread = self.workspace_root().to_path_buf();
+        let mode = self.problems_project_scope.clone();
+        let hint_tx = self.project_hint_tx.clone();
+        // NOT set here: this fires for every explicit check, so a run under
+        // `on`, `off`, or an under-cap `auto` would consume the one-shot and a
+        // later oversized `auto` run would stay silent forever. The flag is
+        // set where the hint is RECEIVED, which is the only point that knows
+        // one was warranted.
+        let hinted = self.project_check_hinted;
+        let limit = self.project_check_auto_limit;
+        // Stoppable: one let go of (a workspace switch, #2903) kills its
+        // checker instead of compiling the old project to the end beside the
+        // new one's.
+        let job = crate::jobs::Job::spawn_stoppable(
+            "check-project",
+            crate::jobs::Start::Now,
+            move |unwanted| {
+                let done = |outcome| ProjectCheckDone {
+                    cwd: root_for_thread.clone(),
+                    outcome,
+                };
+                let runs = match runs {
+                    Some(runs) => runs,
+                    None => match Self::project_check_command(&root_for_thread) {
+                        Some(ProjectCheck::Run(runs)) => runs,
+                        _ => return done(ProjectCheckOutcome::NothingToCheck),
+                    },
+                };
+                // The cap's one-time hint (#256 criterion 5). Computed HERE,
+                // on the thread already spawned for the check, because it is a
+                // whole-workspace walk - never on the UI thread. An explicit
+                // run still proceeds; an unasked `auto` run declines without
+                // invoking `tsc` (#1105).
+                let auto_allowed = Self::project_check_auto_enabled(&root_for_thread, &mode, limit);
+                let hint = !hinted && !auto_allowed && Self::project_scope_mode(&mode) == "auto";
+                if hint {
+                    let _ = hint_tx.send(());
+                }
+                if auto && !auto_allowed {
+                    return done(ProjectCheckOutcome::Declined { hinted: hint });
+                }
+                let stopped = || {
+                    ProjectCheckOutcome::Ran(Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "the whole-project check was stopped",
+                    )))
+                };
+                if unwanted.load(std::sync::atomic::Ordering::Relaxed) {
+                    return done(stopped());
+                }
+                // Both streams kept, never inherited: the checker must not
+                // reach croft's TTY, or its diagnostics spray over the UI. One
+                // run per referenced project, merged: both streams
+                // concatenated, and the last failing status kept, so one
+                // failing project fails the sweep.
+                let mut merged: Option<std::io::Result<std::process::Output>> = None;
+                // tsc (or npx) is a Node program: under the node croft found
+                // off its PATH (#2809).
+                let node = crate::node::dir();
+                for (program, args) in runs {
+                    let mut cmd = std::process::Command::new(&program);
+                    cmd.args(&args).current_dir(&root_for_thread);
+                    crate::node::put(&mut cmd, node.as_deref());
+                    let Some(out) = Self::run_project_checker(&mut cmd, unwanted) else {
+                        // Let go of: nobody reads the result.
+                        return done(stopped());
+                    };
+                    merged = Some(match (merged, out) {
+                        (Some(Ok(mut acc)), Ok(o)) => {
+                            acc.stdout.extend(o.stdout);
+                            acc.stderr.extend(o.stderr);
+                            if !o.status.success() {
+                                acc.status = o.status;
+                            }
+                            Ok(acc)
+                        }
+                        (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+                        (None, Ok(o)) => Ok(o),
+                    });
+                    if matches!(merged, Some(Err(_))) {
+                        break;
+                    }
+                }
+                // `runs` is never empty, so `merged` is always set.
+                done(ProjectCheckOutcome::Ran(merged.unwrap_or_else(|| {
+                    Err(std::io::Error::other("no checker to run"))
+                })))
+            },
+        );
+        match job {
+            Ok(job) => {
+                self.project_check = Some(job);
+                self.project_check_announce = !auto;
+                if !auto {
+                    self.status = String::from("Checking the whole project...");
+                }
+                !auto
+            }
+            Err(e) => {
+                if !auto {
+                    self.status = format!("Could not start the project check: {e}");
+                }
+                !auto
+            }
+        }
+    }
+
     /// Queue a finished check as the REAL job WITHOUT draining (#256).
     ///
     /// Test-only. The sibling helper drains immediately, which is right for
@@ -315,7 +646,11 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            outcome: ProjectCheckOutcome::Ran(Ok(out)),
+        }));
     }
 
     /// Whether the session's one-shot size hint has been spent (#256).
@@ -357,7 +692,11 @@ impl App {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        self.project_check = Some(crate::jobs::Job::finished((cwd.to_path_buf(), Ok(out))));
+        self.project_check_announce = true;
+        self.project_check = Some(crate::jobs::Job::finished(ProjectCheckDone {
+            cwd: cwd.to_path_buf(),
+            outcome: ProjectCheckOutcome::Ran(Ok(out)),
+        }));
         self.drain_project_check();
     }
 
@@ -472,12 +811,8 @@ impl App {
 
     /// Whether the sweep may run WITHOUT the user asking, for `mode` (#256).
     ///
-    /// `on` and `off` are answers, not hints: a cap that only ever declined
-    /// would make `on` useless on the monorepos that most want it, and a cap
-    /// that could not be turned off would surprise someone who knows their
-    /// tree. `auto` asks the size question. Anything else reads as `auto`
-    /// rather than as `on`, so a typo cannot start a compile on a 100k-file
-    /// root - the failure the cap exists to prevent.
+    /// Only an explicit setting may start a workspace's compiler in
+    /// the background. The file-count cap applies in `auto` mode.
     pub(crate) fn project_check_auto_enabled(root: &Path, mode: &str, limit: usize) -> bool {
         match Self::project_scope_mode(mode) {
             "on" => true,
@@ -488,17 +823,13 @@ impl App {
 
     /// Normalise a `problems_project_scope` value (#256).
     ///
-    /// Mirrors `ProblemScope::from_config`: a hand-edited config saying
-    /// `"Off"` or `" off "` means off, and reading it as `auto` would give
-    /// the user a size-dependent maybe when they asked for never. Anything
-    /// unrecognised still becomes `auto`, so a typo cannot turn the sweep
-    /// ON. Returns a `&'static str` so the cycle and the predicate agree by
-    /// construction rather than by both remembering to normalise.
+    /// The compiler may be supplied by the workspace. Missing or
+    /// unrecognised settings leave automatic execution disabled.
     pub(crate) fn project_scope_mode(raw: &str) -> &'static str {
         match raw.trim().to_ascii_lowercase().as_str() {
             "on" | "always" => "on",
-            "off" | "never" => "off",
-            _ => "auto",
+            "auto" => "auto",
+            _ => "off",
         }
     }
 
@@ -671,17 +1002,102 @@ impl App {
         if self.watch_published_panes.remove(&pane) {
             return false;
         }
-        // A task-declared problemMatcher is exclusive for its pane
-        // (VS Code's model); otherwise user matchers claiming the command
-        // run alongside the built-in table.
-        let batch = match self.task_matcher_by_pane.get(&pane) {
-            Some(m) => m.scan(output),
-            None => crate::problem_matchers::ScannedBatch::resolved(
-                self.matchers.scan_batch(output, cmd),
-            ),
-        };
+        // A task-declared problemMatcher is exclusive for its pane (VS Code's
+        // model), and the whole-project checker owns its own synthetic pane;
+        // both replace their pane's batch wholesale.
+        if self.task_matcher_by_pane.contains_key(&pane) || pane == Self::PROJECT_CHECK_ID {
+            let batch = match self.task_matcher_by_pane.get(&pane) {
+                Some(m) => m.scan(output),
+                None => crate::problem_matchers::ScannedBatch::resolved(
+                    self.matchers.scan_batch(output, cmd),
+                ),
+            };
+            let tabstop = crate::build_matchers::tabstop_from_command(cmd);
+            return self.install_scanned_diags(pane, cwd, batch, tabstop);
+        }
+
+        // Interactive terminal pane (#948): scan with user + built-in
+        // matchers, and clear only sources that this command produced fresh
+        // diagnostics for or actually claims (via `applies_to`, built-in tool
+        // family, or rerunning the same producer command). Unrelated commands
+        // (`ls`, `git status`, `cd`) leave existing PROBLEMS intact.
+        let diags = self.matchers.scan_batch(output, cmd);
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
-        self.install_scanned_diags(pane, cwd, batch, tabstop)
+        let cleared_sources = self.build_sources_cleared_by_command(pane, cmd, &diags);
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, Some((cmd, &cleared_sources)))
+    }
+
+    /// Which diagnostic sources currently owned by `pane` a finished command
+    /// `cmd` is allowed to replace or clear (#948).
+    fn build_sources_cleared_by_command(
+        &self,
+        pane: u64,
+        cmd: &str,
+        new_diags: &[crate::build_matchers::BuildDiag],
+    ) -> std::collections::HashSet<String> {
+        use crate::build_matchers::{builtin_source_claims_command, same_producer_command};
+        let mut cleared = std::collections::HashSet::new();
+        for d in new_diags {
+            cleared.insert(d.source.clone());
+        }
+        let Some(producers) = self.build_diag_producers_by_pane.get(&pane) else {
+            return cleared;
+        };
+        // The user matchers whose `applies_to` glob claims `cmd`: it runs
+        // their tool.
+        let claiming: Vec<_> = self
+            .matchers
+            .matchers
+            .iter()
+            .filter(|m| m.scoped() && m.applies_to_command(cmd))
+            .collect();
+        for (source, producer) in producers {
+            if cleared.contains(source) {
+                continue;
+            }
+            if producer.user_matcher {
+                // A user matcher's rows go when it runs again: a scoped one
+                // when its glob claims `cmd`, one that scans every command
+                // when `cmd` reruns what produced them.
+                let scoped: Vec<_> = self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .filter(|m| m.name == *source && m.scoped())
+                    .collect();
+                let reran = if scoped.is_empty() {
+                    same_producer_command(cmd, &producer.command)
+                } else {
+                    scoped.iter().any(|m| m.applies_to_command(cmd))
+                };
+                if reran {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            // A built-in source. A command a scoped user matcher claims runs
+            // that matcher's tool, which leaves the built-in rows of another
+            // command alone (`python3 mylint.py` keeps `python3 app.py`'s
+            // traceback) unless it is that command again. Within the glob's
+            // own scope it reruns the producer as usual: under `cargo *`,
+            // `cargo check` clears what `cargo build` reported.
+            if !claiming.is_empty()
+                && !claiming
+                    .iter()
+                    .any(|m| m.applies_to_command(&producer.command))
+            {
+                if crate::build_matchers::same_command_line(cmd, &producer.command) {
+                    cleared.insert(source.clone());
+                }
+                continue;
+            }
+            if builtin_source_claims_command(source, cmd)
+                || same_producer_command(cmd, &producer.command)
+            {
+                cleared.insert(source.clone());
+            }
+        }
+        cleared
     }
 
     /// Install a scanned batch as pane `pane`'s PROBLEMS contribution, as
@@ -757,8 +1173,25 @@ impl App {
         &mut self,
         pane: u64,
         cwd: Option<&Path>,
+        diags: Vec<crate::build_matchers::BuildDiag>,
+        tabstop: usize,
+    ) -> bool {
+        self.install_build_diags_scoped(pane, cwd, diags, tabstop, None)
+    }
+
+    /// Core installer for [`Self::install_build_diags`] and
+    /// [`Self::apply_build_scan`]. When `scoped` is `None`, replaces every row
+    /// owned by `pane` (watch batches, exclusive task matchers, whole-project
+    /// checks). When `scoped` is `Some((cmd, cleared_sources))`, clears only
+    /// `pane`'s rows whose `source` is in `cleared_sources` and preserves
+    /// rows from unrelated producers (#948).
+    fn install_build_diags_scoped(
+        &mut self,
+        pane: u64,
+        cwd: Option<&Path>,
         mut diags: Vec<crate::build_matchers::BuildDiag>,
         tabstop: usize,
+        scoped: Option<(&str, &std::collections::HashSet<String>)>,
     ) -> bool {
         self.problem_paths_pending.remove(&pane);
         crate::build_matchers::convert_columns(
@@ -771,24 +1204,65 @@ impl App {
             .build_diag_files_by_pane
             .get(&pane)
             .is_some_and(|v| !v.is_empty());
-        if diags.is_empty() && !had_old {
+        if let Some((_, cleared)) = scoped {
+            if diags.is_empty() && cleared.is_empty() {
+                return false;
+            }
+        } else if diags.is_empty() && !had_old {
             return false;
         }
+        let mut remaining_files = Vec::new();
+        let mut removed_any = false;
         if let Some(files) = self.build_diag_files_by_pane.remove(&pane) {
             for f in files {
                 // Filter, never remove: another producer may hold rows on
                 // this same file, and dropping the entry took them too
                 // (#532). The entry goes only once nothing is left in it.
+                let mut pane_still_present = false;
                 if let Some(rows) = self.build_diagnostics.get_mut(&f) {
-                    rows.retain(|(owner, _)| *owner != pane);
+                    let before = rows.len();
+                    rows.retain(|(owner, item)| {
+                        if *owner != pane {
+                            return true;
+                        }
+                        let drop_row = match scoped {
+                            None => true,
+                            Some((_, cleared)) => cleared.contains(&item.source),
+                        };
+                        if !drop_row {
+                            pane_still_present = true;
+                        }
+                        !drop_row
+                    });
+                    if rows.len() != before {
+                        removed_any = true;
+                    }
                     if rows.is_empty() {
                         self.build_diagnostics.remove(&f);
+                    }
+                }
+                if pane_still_present {
+                    remaining_files.push(f);
+                }
+            }
+        }
+        match scoped {
+            None => {
+                self.build_diag_producers_by_pane.remove(&pane);
+            }
+            Some((_, cleared)) => {
+                if let Some(producers) = self.build_diag_producers_by_pane.get_mut(&pane) {
+                    producers.retain(|src, _| !cleared.contains(src));
+                    if producers.is_empty() {
+                        self.build_diag_producers_by_pane.remove(&pane);
                     }
                 }
             }
         }
         let base = cwd.unwrap_or(self.workspace_root()).to_path_buf();
-        let mut touched = Vec::new();
+        let producer_cmd = scoped.map(|(cmd, _)| cmd).unwrap_or("");
+        let mut touched = remaining_files;
+        let mut added_any = false;
         for d in diags {
             let path = {
                 let p = Path::new(&d.file);
@@ -801,6 +1275,25 @@ impl App {
             if d.needs_file && !path.is_file() {
                 continue;
             }
+            added_any = true;
+            // Whose rows these are: a user matcher may share a built-in's
+            // name (`go`), and each is rerun by different commands.
+            let user_matcher = scoped.is_some()
+                && self
+                    .matchers
+                    .matchers
+                    .iter()
+                    .any(|m| m.name == d.source && m.scans(producer_cmd));
+            self.build_diag_producers_by_pane
+                .entry(pane)
+                .or_default()
+                .insert(
+                    d.source.clone(),
+                    BuildProducer {
+                        command: producer_cmd.to_string(),
+                        user_matcher,
+                    },
+                );
             let entry = self.build_diagnostics.entry(path.clone()).or_default();
             // Unconditionally: recording only when the entry was empty meant
             // the SECOND producer to reach a file never listed it, so its
@@ -825,7 +1318,12 @@ impl App {
                 },
             ));
         }
-        self.build_diag_files_by_pane.insert(pane, touched);
+        if !touched.is_empty() {
+            self.build_diag_files_by_pane.insert(pane, touched);
+        }
+        if !removed_any && !added_any {
+            return false;
+        }
         self.rebuild_problems();
         true
     }
@@ -881,8 +1379,15 @@ impl App {
     pub(super) fn forget_build_problems(&mut self) {
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
         self.problem_paths_pending.clear();
         self.project_check = None;
+        self.project_check_announce = false;
+        self.project_check_auto_due = None;
+        self.project_check_auto_too_large = false;
+        self.project_check_hinted = false;
+        self.project_check_rows = 0;
+        while self.project_hint_rx.try_recv().is_ok() {}
         self.rebuild_problems();
         self.refresh_problems_badge();
     }
@@ -891,6 +1396,7 @@ impl App {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.build_diag_producers_by_pane.clear();
         self.problem_paths_pending.clear();
         self.rebuild_problems();
         self.status = format!(
