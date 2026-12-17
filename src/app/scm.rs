@@ -3705,7 +3705,7 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
-        let ctx = self.editor_hunk_context_at_caret()?;
+        let ctx = self.editor_hunk_context_at_caret(false)?;
         Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
     }
 
@@ -3739,7 +3739,7 @@ impl App {
         use crate::git::{HunkAction, IndexEdit};
         let target = match self.editor.diff.as_ref() {
             None => self
-                .editor_hunk_context_at_caret()
+                .editor_hunk_context_at_caret(action == HunkAction::Stage)
                 .map_err(str::to_string)
                 .map(|mut ctx| HunkTarget {
                     head: crate::git::FileLines::parse(&ctx.head_text),
@@ -3882,7 +3882,10 @@ impl App {
     }
 
     /// Context for an editor-tab hunk action.
-    fn editor_hunk_context_at_caret(&mut self) -> Result<EditorHunkContext, &'static str> {
+    fn editor_hunk_context_at_caret(
+        &mut self,
+        staging: bool,
+    ) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
@@ -3896,8 +3899,25 @@ impl App {
         let rel = self
             .repo_relative_path(&path)
             .ok_or("File is outside the repository")?;
-        let head = crate::git::read_file_at_head(&self.scm_root(), &rel)
-            .map_err(|_| "This file has no version in HEAD")?;
+        // Unstaged deletion bars are positioned against the index. Earlier
+        // staged deletions shift HEAD row numbers, so locate and stage the
+        // selected run against the same snapshot that produced the bar.
+        let unstaged_deletion = matches!(
+            mark,
+            crate::widgets::editor::GitMark::Deleted { staged: false }
+        );
+        let read_index = || {
+            crate::git::read_bytes_at_index(&self.scm_root(), &rel)
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+        };
+        let head = if staging && unstaged_deletion {
+            read_index().ok_or("Could not read the index version of this file")?
+        } else {
+            crate::git::read_file_at_head(&self.scm_root(), &rel)
+                .map_err(|_| "This file has no version in HEAD")?
+        };
         let disk = std::fs::read_to_string(&path).map_err(|_| "Could not read the file")?;
         let data = crate::widgets::diff::DiffData::build_with_byte_check(
             PathBuf::from(&rel),
@@ -3961,19 +3981,12 @@ impl App {
                 "No change against HEAD at the cursor: that bar marks a staged change or a neighbouring hunk",
             );
         }
-        if matches!(
-            mark,
-            crate::widgets::editor::GitMark::Deleted { staged: false }
-        ) {
+        if !staging && unstaged_deletion {
             // A staged substitution can make two different deletions land at
             // the same bar. Only apply a HEAD patch that also describes the
             // index-relative hunk shown by the gutter, including its anchor.
             let refusal = "The deletion against HEAD no longer matches the gutter";
-            let index = crate::git::read_bytes_at_index(&self.scm_root(), &rel)
-                .ok()
-                .flatten()
-                .and_then(|b| String::from_utf8(b).ok())
-                .ok_or(refusal)?;
+            let index = read_index().ok_or(refusal)?;
             if index != head {
                 let expected = data.hunk_range_at(at).ok_or(refusal)?;
                 let shown = crate::widgets::diff::DiffData::build_with_byte_check(
