@@ -3694,6 +3694,33 @@ fn rows_the_index_can_be_read_two_ways_are_refused() {
     );
 }
 
+#[test]
+fn repeated_rows_near_the_search_limit_still_refuse_an_ambiguous_selection() {
+    use crate::diff::DiffRow;
+    let head = FileLines::parse("a\nz\n");
+    let work = FileLines::parse(&format!("a\n{}z\n", "x\n".repeat(2000)));
+    let index = FileLines::parse(&format!("a\n{}z\n", "x\n".repeat(1000)));
+    let mut rows = vec![DiffRow::Equal { left: 0, right: 0 }];
+    rows.extend((1..=2000).map(|right| DiffRow::Added { right }));
+    rows.push(DiffRow::Equal {
+        left: 1,
+        right: 2001,
+    });
+    let req = HunkRequest {
+        rel: "f.txt",
+        head: &head,
+        work: &work,
+        rows: &rows,
+        picked: (1, 1999),
+        whole_hunks: false,
+        action: HunkAction::Stage,
+    };
+    assert_eq!(
+        index_hunks::plan_index_edit(&req, &index, false),
+        Err(index_hunks::REFUSE_AMBIGUOUS.to_string())
+    );
+}
+
 /// #1090 negative: a selection inside a hunk too large to read line by
 /// line on a keypress is refused; the whole hunk still works.
 #[test]

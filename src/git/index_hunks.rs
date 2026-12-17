@@ -412,18 +412,22 @@ fn mixed_region(
     }
     let mut out = Vec::new();
     for j in 0..k {
-        // Every way this row can sit in a full split: (index line, count).
-        let mut ways: Vec<(usize, usize)> = Vec::new();
-        for p in 0..=m {
+        // Only uniqueness matters. Stop at the second distinct
+        // (index line, count), even for thousands of repeated lines.
+        let mut ways = Vec::with_capacity(2);
+        'positions: for p in 0..=m {
             if !reach[cell(j, p)] {
                 continue;
             }
             for opt in &options[j] {
                 if let Some(n) = fits(opt, p)
                     && rest[cell(j + 1, p + n)]
-                    && !ways.contains(&(p, n))
+                    && ways.last() != Some(&(p, n))
                 {
                     ways.push((p, n));
+                    if ways.len() == 2 {
+                        break 'positions;
+                    }
                 }
             }
         }
