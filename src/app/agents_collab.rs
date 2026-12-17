@@ -144,6 +144,9 @@ pub(super) struct PairState {
     /// changes it, and the window that hosts the navigator then replaces its
     /// host.
     pub(super) seated_for: Option<SeatKey>,
+    /// The record and endpoint that supplied the pending or displayed choices.
+    pub(super) models_source: Option<(PathBuf, SeatKey)>,
+    pub(super) model_endpoints: Vec<(String, String)>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
     pub(super) models_rx: Option<std::sync::mpsc::Receiver<Vec<ServerModels>>>,
@@ -234,6 +237,8 @@ impl PairState {
             host: None,
             seated_for: None,
             models_rx: None,
+            models_source: None,
+            model_endpoints: Vec::new(),
             record_path: crate::session::pair_record_path(root),
             socket: crate::session::collab_socket_path(root),
             host_lock_path: crate::session::pair_host_lock_path(root),
@@ -1164,6 +1169,9 @@ impl App {
     /// [`Self::poll_navigator_models`] opens the picker when they land.
     pub(super) fn choose_navigator_model(&mut self) {
         let record = crate::session::read_pair_record(&self.pair.record_path);
+        self.pair.models_source = record
+            .as_ref()
+            .map(|r| (self.pair.record_path.clone(), seat_key(r)));
         let mut servers: Vec<(String, String)> = crate::pair::providers::load()
             .into_iter()
             .map(|p| (p.name, p.base_url))
@@ -1218,6 +1226,12 @@ impl App {
             Err(TryRecvError::Disconnected) => Vec::new(),
         };
         self.pair.models_rx = None;
+        let current = crate::session::read_pair_record(&self.pair.record_path)
+            .map(|r| (self.pair.record_path.clone(), seat_key(&r)));
+        if current != self.pair.models_source {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return true;
+        }
         let failed: Vec<String> = servers
             .iter()
             .filter_map(|s| {
@@ -1251,6 +1265,15 @@ impl App {
     pub(super) fn open_navigator_model_picker(&mut self, servers: &[ServerModels]) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
         let record = crate::session::read_pair_record(&self.pair.record_path);
+        if self.pair.models_source.is_none() {
+            self.pair.models_source = record
+                .as_ref()
+                .map(|r| (self.pair.record_path.clone(), seat_key(r)));
+        }
+        self.pair.model_endpoints = servers
+            .iter()
+            .map(|s| (s.name.clone(), s.base.clone()))
+            .collect();
         let current_model = record.as_ref().and_then(|r| r.model.clone());
         let current_base = record.as_ref().and_then(|r| r.base_url.clone());
         let listed = crate::pair::providers::load();
@@ -1311,11 +1334,27 @@ impl App {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
+        if self.pair.models_source.as_ref()
+            != Some(&(self.pair.record_path.clone(), seat_key(&record)))
+        {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return;
+        }
         if !server.is_empty() {
             let Some(p) = crate::pair::providers::find(server) else {
                 self.status = format!("Navigator: {server} is no longer in providers.toml");
                 return;
             };
+            if !self
+                .pair
+                .model_endpoints
+                .iter()
+                .any(|(name, base)| name == server && base == &p.base_url)
+            {
+                self.status =
+                    String::from("Navigator: the endpoint changed, refresh the model list");
+                return;
+            }
             // A server switch starts that server fresh: its address, limits
             // and wire, never the previous one's.
             record.provider = Some(String::from("local"));

@@ -137,7 +137,8 @@ pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
     }
     // A destination that has its own providers.toml entry is one the user
     // configured (and its key is its own).
-    c == w || c.0 == "https"
+    c == w
+        || c.0 == "https"
         || super::providers::for_base(&super::providers::load(), wire_base).is_some()
 }
 
