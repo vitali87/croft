@@ -999,9 +999,6 @@ pub(crate) fn plan_for_test(
 mod tests {
     use super::*;
 
-    /// Only the GLOBAL timeout is the turn ceiling. The 5 second connect
-    /// timeout also surfaces as `Error::Timeout`; reporting it as "exceeded
-    /// the 10 minute ceiling" after 5 seconds misnames the failure.
     #[test]
     fn a_model_route_must_not_downgrade_the_prompt_to_http() {
         assert!(!trusted_wire_base(
@@ -1018,6 +1015,9 @@ mod tests {
         ));
     }
 
+    /// Only the GLOBAL timeout is the turn ceiling. The 5 second connect
+    /// timeout also surfaces as `Error::Timeout`; reporting it as "exceeded
+    /// the 10 minute ceiling" after 5 seconds misnames the failure.
     #[test]
     fn a_connect_timeout_is_not_reported_as_the_turn_ceiling() {
         let connect = error_detail(&ureq::Error::Timeout(ureq::Timeout::Connect));
