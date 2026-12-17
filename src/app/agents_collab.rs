@@ -2003,10 +2003,6 @@ impl App {
         self.status = String::from("Navigator comments cleared");
     }
 
-    /// Palette: start the navigator's conversation over. The saved history
-    /// goes (the local conversation, the claude session id), so do the
-    /// comments, and the seat is replaced: its worker keeps the old
-    /// conversation in memory until it is.
     /// **Navigator: Show Thinking**: the last turn's reasoning in its own
     /// popup (not the OUTPUT channel, which truncates long lines).
     pub(super) fn show_navigator_thinking(&mut self) {
@@ -2028,6 +2024,10 @@ impl App {
         self.thinking_popup = Some(popup);
     }
 
+    /// Palette: start the navigator's conversation over. The saved history
+    /// goes (the local conversation, the claude session id), so do the
+    /// comments, and the seat is replaced: its worker keeps the old
+    /// conversation in memory until it is.
     pub(super) fn new_navigator_conversation(&mut self) {
         self.pair.thinking.clear();
         let Some(record) = crate::session::read_pair_record(&self.pair.record_path) else {
