@@ -2348,7 +2348,8 @@ pub struct App {
     /// needs (#263).
     coverage_at: Option<std::time::SystemTime>,
     coverage_lens_path: Option<PathBuf>,
-    coverage_install: Option<String>,
+    /// The missing tool and the install command for the active test root.
+    coverage_install: Option<(&'static str, String)>,
     /// How long one frame may spend serving `croft view` clients (see
     /// `drain_view_requests`). A field so a test on a loaded machine can
     /// stretch it: the fixed 20ms is shorter than one file open there.
