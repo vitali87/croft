@@ -65,11 +65,11 @@ build_pgo_use_flags() {
 -Ctarget-cpu=x86-64 \
 -Cstrip=none \
 -Cllvm-args=-pgso=true \
--Cllvm-args=-pgso-cutoff-instr-prof=999900 \
--Cllvm-args=-hot-callsite-threshold=300 \
--Cllvm-args=-locally-hot-callsite-threshold=150 \
--Cllvm-args=-inline-threshold=25 \
--Cllvm-args=-inlinehint-threshold=75 \
+-Cllvm-args=-pgso-cutoff-instr-prof=990000 \
+-Cllvm-args=-hot-callsite-threshold=400 \
+-Cllvm-args=-locally-hot-callsite-threshold=225 \
+-Cllvm-args=-inline-threshold=100 \
+-Cllvm-args=-inlinehint-threshold=175 \
 -Cllvm-args=-enable-merge-functions=true \
 -Clink-arg=-fuse-ld=lld \
 -Clink-arg=-Wl,--gc-sections \
@@ -285,15 +285,16 @@ def run_tui(name, target, extra_args, keys=None):
         raise RuntimeError(f"TUI PGO workload {name!r} produced no non-empty .profraw")
 
 scroll = list(ct.SCROLL_KEYS)
+interactive = scroll + [b"\x06", b"f", b"n", b" ", b"\x1b", b"\x10", b"m", b"o", b"d", b"\x1b"]
 with tempfile.TemporaryDirectory() as fx_dir:
     fx = ct.make_fixtures(fx_dir, ct.Path(repo_root))
     for wname, target, extra, keys in [
         ("empty_zen", fx["empty_ws"], ["--zen"], None),
         ("empty_norm", fx["empty_ws"], [], None),
-        ("large_rs", fx["large_rs"], ["--zen"], scroll),
+        ("large_rs", fx["large_rs"], ["--zen"], interactive),
         ("large_cs", fx["large_cs"], ["--zen"], scroll),
-        ("large_cpp", fx["large_cpp"], ["--zen"], None),
-        ("large_md", fx["large_md"], ["--zen"], None),
+        ("large_cpp", fx["large_cpp"], ["--zen"], scroll),
+        ("large_md", fx["large_md"], ["--zen"], interactive),
         ("sqlite", fx["sqlite"], ["--zen"], None),
         ("csv", fx["csv"], ["--zen"], None),
         ("svg", fx["svg"], ["--zen"], None),
