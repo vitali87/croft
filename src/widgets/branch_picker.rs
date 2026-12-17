@@ -57,18 +57,31 @@ pub struct BranchPicker {
     pub branches: Vec<BranchInfo>,
     pub selected: usize,
     pub scroll: usize,
+    /// Purpose-specific title shown in the top border (#988).
+    pub title: &'static str,
+    /// Whether typing an unmatched name offers a synthetic "Create new branch"
+    /// row (true for Checkout/Create; false for Merge/Rebase/Delete/CreateFrom, #988).
+    pub allow_create: bool,
     pub last_rect: Rect,
     pub last_inner_height: u16,
 }
 
 impl BranchPicker {
+    #[cfg(test)]
     pub fn new(branches: Vec<BranchInfo>) -> Self {
+        Self::for_purpose(branches, "Checkout / Create Branch", true)
+    }
+
+    /// Construct a branch picker tailored to a specific SCM verb (#988).
+    pub fn for_purpose(branches: Vec<BranchInfo>, title: &'static str, allow_create: bool) -> Self {
         Self {
             query: String::new(),
             cursor: 0,
             branches,
             selected: 0,
             scroll: 0,
+            title,
+            allow_create,
             last_rect: Rect::default(),
             last_inner_height: 0,
         }
@@ -91,6 +104,9 @@ impl BranchPicker {
     /// no existing branch already carries that exact display name. This is
     /// what makes the single picker serve both "checkout" and "create".
     fn create_name(&self) -> Option<String> {
+        if !self.allow_create {
+            return None;
+        }
         let name = self.query.trim();
         if name.is_empty() {
             return None;
@@ -132,14 +148,17 @@ impl BranchPicker {
         }
     }
 
-    /// The currently-highlighted *existing* branch, by the name git
-    /// switch/merge/rebase/delete expects (`checkout_name`). `None` when the
-    /// highlight is on the synthetic "create" row. Used by the merge /
-    /// rebase / delete / create-from purposes, which only ever act on an
-    /// existing branch.
+    /// The currently-highlighted *existing* branch ref (`track` for remote
+    /// branches such as `origin/release`, otherwise `checkout_name`). `None`
+    /// when the highlight is on the synthetic "create" row or no branches match.
+    /// Used by the merge / rebase / delete / create-from purposes, which only
+    /// ever act on an existing ref (#988).
     pub fn selected_existing_branch(&self) -> Option<String> {
         match self.rows().get(self.selected)? {
-            Row::Existing(i) => self.branches.get(*i).map(|b| b.checkout_name.clone()),
+            Row::Existing(i) => self
+                .branches
+                .get(*i)
+                .map(|b| b.track.as_ref().unwrap_or(&b.checkout_name).clone()),
             Row::Create(_) => None,
         }
     }
@@ -231,8 +250,18 @@ pub fn render_branch_picker(
     picker.last_rect = rect;
 
     Widget::render(Clear, rect, buf);
+    let max_title = rect.width.saturating_sub(2) as usize;
+    let full_title = format!(
+        " {} — Esc to close, ↑/↓ navigate, Enter select ",
+        picker.title
+    );
+    let title_text = if unicode_width::UnicodeWidthStr::width(full_title.as_str()) <= max_title {
+        full_title
+    } else {
+        format!(" {} ", picker.title)
+    };
     let title = Span::styled(
-        " Checkout / Create Branch — Esc to close, ↑/↓ navigate, Enter select ",
+        title_text,
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),
@@ -251,7 +280,7 @@ pub fn render_branch_picker(
     Widget::render(block, rect, buf);
     if theme.framed_overlays() {
         crate::widgets::surface::paint_overlay_frame(buf, rect, theme);
-        buf.set_span(rect.x + 1, rect.y, &title, title.width() as u16);
+        buf.set_span(rect.x + 1, rect.y, &title, max_title as u16);
     }
     let sel_bg = if theme.gradient() {
         let (r, g, b) = crate::gradient::POPUP_SEL_BG;
@@ -326,9 +355,14 @@ pub fn render_branch_picker(
 
     let rows = picker.rows();
     if rows.is_empty() {
+        let empty_msg = if picker.query.trim().is_empty() {
+            "  No branches"
+        } else {
+            "  No matching branches"
+        };
         Widget::render(
             Paragraph::new(Line::from(Span::styled(
-                "  No branches",
+                empty_msg,
                 Style::default().fg(theme.ui(picker_colours::DIM)),
             ))),
             list_rect,
@@ -545,5 +579,42 @@ mod tests {
             p.select_prev();
         }
         assert_eq!(p.selected, 0, "select_prev must not underflow");
+    }
+
+    #[test]
+    fn non_checkout_purpose_hides_create_row_renders_purpose_title_and_returns_full_remote_ref() {
+        let mut p = BranchPicker::for_purpose(
+            vec![
+                branch("feature/login", false, false),
+                branch("origin/release", false, true),
+            ],
+            "Merge Branch",
+            false,
+        );
+        p.select_next();
+        assert_eq!(
+            p.selected_existing_branch().as_deref(),
+            Some("origin/release"),
+            "remote branches return their full tracking ref for merge/rebase/create-from"
+        );
+        for c in "nonexistent".chars() {
+            p.push_char(c);
+        }
+        assert_eq!(
+            p.row_count(),
+            0,
+            "non-checkout purposes must not offer a dead Create new branch row"
+        );
+        assert_eq!(p.selected_existing_branch(), None);
+
+        let area = Rect::new(0, 0, 70, 8);
+        let mut buf = Buffer::empty(area);
+        render_branch_picker(&mut p, area, &mut buf, crate::theme::Theme::BLACK);
+        let top: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(top.contains("Merge Branch"), "top border: {top:?}");
+        assert!(
+            !top.contains("Checkout / Create Branch"),
+            "top border: {top:?}"
+        );
     }
 }
