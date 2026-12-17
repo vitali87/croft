@@ -325,7 +325,7 @@ src/
 │   ├── review.rs        pull-request review tabs (fetching with gh, viewed marks, checks, per-file diffs, worktree checkout) and the comment boxes in the editor: review threads, navigator notes and sticky notes
 │   ├── right_click.rs   what a right-click lands on (`right_click_target`), what the keys are on for Show Context Menu (`show_context_menu`), and the menu each of those things opens (`open_context_menu`)
 │   ├── runners.rs       the Testing view, Tasks (Run Task, the build task, task inputs, problem matchers), runnable Markdown blocks, notebooks and kernels, Fleet, Live Run and .http requests
-│   ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
+│   ├── save_restore.rs  saving (save all, auto save, format on save, sudo save, encoding loss, explicit confirmation for protected workbooks), unsaved prompts, hot exit, session save and restore, Revert, New Untitled, Save As and the launch file
 │   ├── scm.rs           Source Control: the panel and its keys, background git and its log, commits, push, pull and sync, stash, branches and pickers, hunks, permalinks, the commit graph, its dialogs, change gutters and inline blame
 │   ├── screencast.rs    Screencast Mode (Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
 │   ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (also over diffs and logs), Quick Open, and Switch Header/Source
@@ -334,7 +334,7 @@ src/
 │   ├── terminal_panes.rs terminal panes: split, layout, collapse, maximize and rail, reorder, profiles, rename, notes, close and undo, saving and restoring the panel, redraw tracking, recordings, bells and exits, labels and pane buttons
 │   ├── terminal_tools.rs typing into terminals (key encoding, broadcast, paste confirm, redaction, timestamps), find, quick select, copy mode, command history and decorations, CAPTURES, links and inline suggestions
 │   ├── tick.rs          the main loop's background pass: every poll and drain, in a fixed order of named steps, before anything is drawn, and whether the screen needs drawing; a test calls it to run one real pass
-│   ├── viewers.rs       read-only viewers: the spreadsheet, CSV and SQLite grid, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
+│   ├── viewers.rs       viewer controls, including spreadsheet edits and consent resets, the CSV and SQLite grid, PDF, archives, hex, rendered logs, and the Markdown preview with its scroll sync
 │   ├── welcome.rs       welcome-screen state: the "IN THIS RELEASE" highlights, read synchronously from `release_notes::release_notes()` (no thread, no network)
 │   ├── welcome_screen.rs the welcome page (logo picture and its bake, wordmark, Start list, release-note card, Loch layout) and the guided tour
 │   ├── workbench.rs     screen layout and Customize Layout, the activity bar and its badges, the Manage menu, side-bar auto-hide, splitter drags and screencast mode
@@ -480,7 +480,7 @@ src/
     │   ├── transforms.rs    text transforms: changing case, bumping the number at the caret, and transposing characters
     │   ├── typing.rs        typing and deleting: inserting and pasting text, overwrite mode, auto-closed pairs, quotes and tags, and what completion needs to know about the caret
     │   ├── undo.rs          undo and redo: snapshots, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
-    │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (their edits and saves too), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
+    │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (including edits, saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
     │   ├── wrap.rs          soft wrap and comment boxes: the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
     ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, case/whole-word/regex toggles and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
     ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
