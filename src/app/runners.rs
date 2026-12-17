@@ -601,14 +601,27 @@ impl App {
     /// enclosing `fn` and runs it by name; results stream into the
     /// Testing view like any other run.
     pub(super) fn run_test_at_cursor(&mut self) {
-        let Some((name, def_row)) = crate::testing::locate::enclosing_fn_with_row(
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
             &self.editor.lines,
             self.editor.cursor_row,
         ) else {
             self.status = String::from("Run Test at Cursor: no function at the caret");
             return;
         };
-        self.run_named_test_at(name, Some(def_row));
+        let def_row = self
+            .editor
+            .path
+            .as_deref()
+            .filter(|p| p.extension().is_some_and(|e| e == "py"))
+            .and_then(|_| {
+                crate::testing::locate::enclosing_fn_with_row(
+                    &self.editor.lines,
+                    self.editor.cursor_row,
+                )
+            })
+            .map(|(_, row)| row);
+        self.run_named_test_at(name, def_row);
     }
 
     /// Start the test `name` through the worker and reveal the Testing view —
@@ -880,9 +893,11 @@ impl App {
     /// tool. The report replaces the last one, and so describes only the
     /// code that test reached.
     pub(super) fn run_test_at_cursor_with_coverage(&mut self) {
-        let Some(name) =
-            crate::testing::locate::enclosing_fn_name(&self.editor.lines, self.editor.cursor_row)
-        else {
+        let Some(name) = crate::testing::locate::enclosing_test_name(
+            self.editor.path.as_deref(),
+            &self.editor.lines,
+            self.editor.cursor_row,
+        ) else {
             self.status =
                 String::from("Run Test at Cursor with Coverage: no function at the caret");
             return;
@@ -908,6 +923,9 @@ impl App {
                 name: run.clone(),
                 exact,
                 suite: false,
+                // As a plain run-at-cursor passes it (#1408): the caret's
+                // file picks the runner and scopes a JS title (#1080).
+                file: self.editor.path.clone(),
             });
         self.set_sidebar_view(SidebarView::Testing);
         self.status = format!("Running test {run} with coverage");
@@ -936,6 +954,7 @@ impl App {
                 name: name.clone(),
                 exact: !suite,
                 suite,
+                file: None,
             });
         self.status = if suite {
             format!("Running suite {name} with coverage")

@@ -31,6 +31,12 @@ croft ls                         # list running persistent sessions
 provider resumes its own session, so the CLI's usual context management applies. Set
 `CROFT_PAIR_HISTORY=fresh` to discard it and start over, or `CROFT_PAIR_HISTORY=off` to disable it.
 
+Local conversations are kept separately for each server. Older conversations have no
+server address and may contain source code. To import one, start Croft in that workspace
+with `CROFT_PAIR_HISTORY_FROM` set to the original server's base URL, including any path.
+Use the same seat name and server as before the upgrade. Remove the variable after the
+first launch. An existing conversation for that server always takes precedence.
+
 ## Shared sessions
 
 Several people (or several of your own windows) can `croft attach` the same

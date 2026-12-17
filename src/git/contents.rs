@@ -120,7 +120,21 @@ pub fn read_bytes_at_index(root: &Path, rel_path: &str) -> Result<Option<Vec<u8>
         .map_err(|e| format!("failed to spawn git: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.contains("is not in the cache") || stderr.contains("does not exist") {
+        // A new file can exist on disk while absent from the index.
+        // Verify absence without relying on Git's localized diagnostics.
+        if super::run_git(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                rel_path,
+            ],
+        )
+        .is_ok_and(|rows| rows.is_empty())
+        {
             return Ok(None);
         }
         return Err(if stderr.is_empty() {
