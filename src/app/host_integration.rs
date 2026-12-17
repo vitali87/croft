@@ -492,8 +492,9 @@ impl App {
                 self.lsp.paused_for_build = true;
                 // A format-on-save in flight dies with the manager, and its
                 // armed save would otherwise fire on some later, unrelated
-                // format reply. Save now, unformatted, as when a reply fails.
-                if self.format_request_id.take().is_some() {
+                // format reply. Save now, unformatted, as when a reply fails;
+                // its hold on the file's server text ends too (#1089).
+                if self.abandon_format_request() {
                     self.complete_pending_save();
                 }
                 // Re-open every tab against the servers that come back. The

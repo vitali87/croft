@@ -1389,6 +1389,7 @@ fn js_arg_builders_escape_anchor_and_scope_vitest_and_jest() {
                 name: String::from("src/math.test.js::add::works"),
                 exact: true,
                 suite: false,
+                file: None,
             },
         ),
         [
@@ -1427,6 +1428,7 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
         name: name.into(),
         exact,
         suite,
+        file: None,
     };
     assert_eq!(
         coverage_scope_args(Runner::Cargo, &scope("parse", false, true)),
@@ -2143,6 +2145,89 @@ fn vitest_projects_are_found_in_the_config_or_a_workspace_file() {
     assert!(vitest_has_projects(tmp.path()));
 }
 
+/// #1080 review: a run-at-cursor title from `.each`/`.for` is a template;
+/// its placeholders match what the runner filled in, so the cases it
+/// generated run, while plain text stays escaped.
+#[test]
+fn an_each_title_filters_on_the_names_its_cases_get() {
+    assert_eq!(title_filter_regex("doubles %i"), "doubles .*");
+    assert_eq!(title_filter_regex("adds $a + $b"), r"adds .* \+ .*");
+    assert_eq!(title_filter_regex("$row.user.name is ok."), r".* is ok\.");
+    assert_eq!(title_filter_regex("case %# of %$"), "case .* of .*");
+    assert_eq!(title_filter_regex("index $#"), "index .*");
+    assert_eq!(title_filter_regex("100%% sure"), "100%%? sure");
+    assert_eq!(title_filter_regex("costs $5 (net)"), r"costs \$5 \(net\)");
+    assert_eq!(title_filter_regex("50% off"), "50% off");
+    assert_eq!(title_filter_regex("equal values"), "equal values");
+
+    // The expansions vitest and jest report all match; a sibling does not.
+    let re = regex::Regex::new(&title_filter_regex("adds $a + $b = %i")).unwrap();
+    assert!(re.is_match("math adds 1 + 2 = 3"));
+    assert!(!re.is_match("math adds 1 - 2 = 3"));
+
+    assert_eq!(
+        vitest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "run",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--reporter=tap-flat"
+        ]
+    );
+    assert_eq!(
+        jest_filter_args("src/m.test.ts::doubles %i", false),
+        vec![
+            "--runTestsByPath",
+            "src/m.test.ts",
+            "-t",
+            "doubles .*",
+            "--json"
+        ]
+    );
+}
+
+/// #1080 review: run-at-cursor with coverage narrows a JS title to the
+/// caret's file, as its plain run does, so a title other files share adds
+/// neither their tests nor their coverage. Exact names, suites and other
+/// runners are as they were.
+#[test]
+fn a_coverage_run_at_cursor_keeps_to_the_carets_file() {
+    let root = Path::new("/w");
+    let at_cursor = CoverageScope {
+        name: String::from("equal values"),
+        exact: false,
+        suite: false,
+        file: Some(PathBuf::from("/w/src/math.test.ts")),
+    };
+    let scoped = scope_to_file(root, Runner::Vitest, &at_cursor);
+    assert_eq!(scoped.name, "src/math.test.ts::equal values");
+    assert_eq!(
+        coverage_scope_args(Runner::Vitest, &scoped),
+        vec!["src/math.test.ts", "-t", "equal values"]
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Jest, &at_cursor).name,
+        "src/math.test.ts::equal values"
+    );
+    assert_eq!(
+        scope_to_file(root, Runner::Pytest, &at_cursor),
+        at_cursor,
+        "only vitest and jest take a file::title name"
+    );
+    let exact = CoverageScope {
+        name: String::from("src/math.test.ts::equal values"),
+        exact: true,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &exact), exact);
+    let no_file = CoverageScope {
+        file: None,
+        ..at_cursor.clone()
+    };
+    assert_eq!(scope_to_file(root, Runner::Vitest, &no_file), no_file);
+}
+
 /// #1383: running a single Rust doctest passes `cargo test --doc` with a
 /// whitespace-free filter, the doctest's `<line>)` (for item and crate-level
 /// doctests alike), without `--exact`, while regular unit tests still run
@@ -2172,6 +2257,7 @@ fn cargo_one_args_routes_doctests_through_doc_without_exact() {
                 name: String::from("src/lib.rs - add (line 3)"),
                 exact: true,
                 suite: false,
+                file: None,
             },
         ),
         vec![
@@ -2187,6 +2273,7 @@ fn cargo_one_args_routes_doctests_through_doc_without_exact() {
                 name: String::from("src/lib.rs - (line 3)"),
                 exact: true,
                 suite: false,
+                file: None,
             },
         ),
         vec![

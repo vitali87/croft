@@ -1551,9 +1551,27 @@ pub struct App {
     pub timeline: TimelinePanel,
     /// The Explorer's AGENT LANE section (#345).
     pub agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel,
-    /// Per lane file, the `+n −m` its row shows and what it was counted
-    /// from: (reviewed snapshot, last agent write, disk mtime).
-    lane_change_counts: std::collections::HashMap<PathBuf, (LaneCountKey, Option<(usize, usize)>)>,
+    /// Per `(agent, path)` lane file, the `+n −m` its row shows and the
+    /// baseline/disk state it was counted from.
+    lane_change_counts: std::collections::HashMap<(String, PathBuf), LaneChangeEntry>,
+    lane_count_job: Option<LaneCountJob>,
+    /// The AGENT LANE was drawn without its counts while a launch was still
+    /// drawing its first frame; `sync_explorer_panels` asks for the frame
+    /// that adds them.
+    lane_counts_deferred: bool,
+    /// An open tab's last-saved text, kept by the sweep just before it
+    /// reloaded an external write, until the write's event is attributed
+    /// (#1051): for an agent's first write it is the exact record of what
+    /// the file held before. Keyed by [`pre_agent_key`].
+    pre_agent_buffers: std::collections::HashMap<PathBuf, Vec<u8>>,
+    pre_agent_dirs: Option<AgentDirectories>,
+    /// Implicit-baseline reads on jobs (#1051), settled by
+    /// `poll_pre_agent_reads`.
+    pre_agent_jobs: Vec<PreAgentJob>,
+    pending_ledgers: std::collections::HashMap<String, crate::agent_lane::AgentLedger>,
+    /// Names each implicit-baseline read, so its result lands only on the
+    /// row it was started for.
+    pre_agent_token: u64,
     /// The Explorer's DEPENDENCIES section: the workspace's packages, resolved
     /// off-thread per detected ecosystem. See [`DependenciesPanel`].
     pub dependencies: DependenciesPanel,
@@ -1680,9 +1698,25 @@ pub struct App {
     /// Latch set while a save is waiting on a format reply. `drain_lsp_format`
     /// consumes it to write the (now formatted) buffer to disk.
     save_after_format: Option<PathBuf>,
-    /// The project's Prettier formatting the active file (#1255), whose
+    /// Specific tab instance (`Editor::buffer_id`) that `save_after_format`
+    /// targets, so formatting a dirty inactive split never reads or writes a
+    /// clean copy of the same file in another split (#1089). `None` falls back
+    /// to path lookup.
+    save_after_format_buffer: Option<u64>,
+    /// True when `save_after_format` was armed by focus-change auto-save rather
+    /// than an explicit Cmd+S, so completing it uses auto-save semantics
+    /// (#1089, #1455).
+    save_after_format_auto: bool,
+    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
+    /// by focus-change auto-save when multiple eligible tabs lose focus
+    /// together (#1089).
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
+    /// Specific tab instance (`Editor::buffer_id`) that `prettier_job` was
+    /// started for (#1089).
+    prettier_job_buffer: Option<u64>,
 
     /// When a format-on-save stops waiting on its formatter and writes the
     /// file unformatted (#1491). Set with `save_after_format`.
@@ -2810,6 +2844,14 @@ pub struct App {
     /// The `edit_seq` of the tab the in-flight format request was computed
     /// against (#1127): a reply for a buffer typed into since is dropped.
     format_request_seq: Option<u64>,
+    /// Specific tab instance (`Editor::buffer_id`) that the in-flight LSP
+    /// format request targets (#1089).
+    format_request_buffer: Option<u64>,
+    /// File whose LSP text was temporarily overridden by a non-primary split's
+    /// in-flight formatting request (#1089); held back from `sync_lsp` until
+    /// that request settles so the primary split cannot overwrite the server
+    /// mid-format.
+    format_request_held_path: Option<PathBuf>,
     /// VS Code's `editor.formatOnType` (#254): typing a server trigger
     /// character runs onTypeFormatting at the spot. Off by default.
     format_on_type: bool,
@@ -3974,7 +4016,11 @@ impl App {
             auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
+            save_after_format_buffer: None,
+            save_after_format_auto: false,
+            auto_format_save_queue: std::collections::VecDeque::new(),
             prettier_job: None,
+            prettier_job_buffer: None,
 
             format_save_deadline: None,
             outline,
@@ -3982,6 +4028,13 @@ impl App {
             timeline,
             agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel::new(),
             lane_change_counts: std::collections::HashMap::new(),
+            lane_count_job: None,
+            lane_counts_deferred: false,
+            pre_agent_buffers: std::collections::HashMap::new(),
+            pre_agent_dirs: None,
+            pre_agent_jobs: Vec::new(),
+            pending_ledgers: std::collections::HashMap::new(),
+            pre_agent_token: 0,
             dependencies,
             dep_ecosystems,
             explorer_views,
@@ -4543,6 +4596,8 @@ impl App {
             prepare_rename_request: None,
             format_request_id: None,
             format_request_seq: None,
+            format_request_buffer: None,
+            format_request_held_path: None,
             format_request_selection: false,
             format_on_type: built.format_on_type,
             column_select_mode: built.column_select_mode,
