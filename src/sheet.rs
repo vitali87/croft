@@ -778,9 +778,9 @@ pub fn save_xlsx_edits(
         let Some(data) = sheets.get(si) else {
             continue;
         };
-        let Some(entry_path) = sheet_paths.get(&data.name) else {
-            continue;
-        };
+        let entry_path = sheet_paths
+            .get(&data.name)
+            .ok_or_else(|| format!("Cannot locate worksheet {:?} for saving", data.name))?;
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
         let value = data.cell(r, c).to_string();
@@ -1131,10 +1131,13 @@ fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
                 let mut rid = None;
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == b"name" {
-                        name = attr
-                            .normalized_value(NORMALIZE_XML_VERSION)
+                        // Calamine unescapes the raw name without XML
+                        // whitespace normalization. Changing a tab to a space
+                        // here would make a save miss the sheet it opened.
+                        name = std::str::from_utf8(attr.value.as_ref())
                             .ok()
-                            .map(|s| s.into_owned());
+                            .and_then(|raw| quick_xml::escape::unescape(raw).ok())
+                            .map(|name| name.into_owned());
                     } else if attr.key.as_ref() == b"r:id"
                         || attr.key.local_name().as_ref() == b"id"
                     {
@@ -2491,6 +2494,23 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
     use std::path::Path;
+
+    #[test]
+    fn worksheet_lookup_preserves_tabs_and_decodes_escapes_like_calamine() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            b"<workbook><sheets><sheet name='A\tB &amp; C' r:id='r1'/></sheets></workbook>",
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(b"<Relationships><Relationship Id='r1' Target='worksheets/sheet1.xml'/></Relationships>").unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let mut archive = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+        let paths = resolve_xlsx_sheet_paths(&mut archive).unwrap();
+        assert_eq!(paths["A\tB & C"], "xl/worksheets/sheet1.xml");
+    }
 
     /// A damaged zip (#2709): 16 bytes of junk in front shift every offset
     /// the archive records, and its one entry claims, through its zip64
