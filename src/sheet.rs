@@ -2827,6 +2827,7 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
                 }) else {
                     continue;
                 };
+                drop(r);
                 // Calamine exposes formula metadata and style IDs through
                 // separate readers. Only scan styles for a bounded range.
                 check_sheet_extent(&name, extent.0, extent.1).map_err(WorkbookError::TooLarge)?;
