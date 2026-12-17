@@ -566,6 +566,20 @@ impl App {
     #[inline(never)]
     pub(super) fn render(&mut self, frame: &mut ratatui::Frame) {
         let _turn = crate::proc::UiTurn::enter();
+        if self.show_terminal {
+            if self.terminal_session_unrestored {
+                self.restore_terminal_session();
+            }
+            let mut promoted = false;
+            for t in &mut self.terminals {
+                if t.is_deferred() && t.ensure_started().is_ok() {
+                    promoted |= t.take_promoted_needs_session_save();
+                }
+            }
+            if promoted {
+                self.save_terminal_session_if_hosted();
+            }
+        }
         // Set again by the welcome panel when it paints the button.
         self.welcome_tour_button = Rect::default();
         self.picture_cover.start_frame();
@@ -685,39 +699,10 @@ impl App {
         // must not permanently collapse the user's preferred sidebar width
         // (#1139).
 
-        // Panel Alignment = Justify spans the panel across the full content
-        // width (under the side bar): carve it off the bottom of `main` BEFORE
-        // the horizontal chrome split, so the side bars sit above it.
-        let justify_panel = self.show_terminal
-            && !self.terminal_maximized
-            && osk_h == 0
-            && self.panel_alignment == PanelAlignment::Justify;
-        let (chrome_area, justify_terminal) = if justify_panel {
-            let total_h = main_area.height;
-            let max_h = total_h
-                .saturating_sub(EDITOR_HEIGHT_MIN)
-                .max(TERMINAL_HEIGHT_MIN);
-            let term_h = self
-                .terminal_height
-                .unwrap_or(total_h / 3)
-                .clamp(TERMINAL_HEIGHT_MIN, max_h);
-            self.terminal_height = Some(term_h);
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(EDITOR_HEIGHT_MIN),
-                    Constraint::Length(term_h),
-                ])
-                .split(main_area);
-            (rows[0], Some(rows[1]))
-        } else {
-            (main_area, None)
-        };
-
         // Pure horizontal split of the workspace chrome (honors activity-bar
         // visibility, side bar position, and the secondary side bar).
         let chrome = compute_chrome_layout(
-            chrome_area,
+            main_area,
             self.activity_bar_visible,
             self.show_tree,
             self.secondary_side_bar_visible,
@@ -725,42 +710,15 @@ impl App {
             sidebar_w,
             SECONDARY_SIDEBAR_WIDTH,
         );
-        let activity_area = chrome.activity;
-        let side_area = chrome.primary_side;
-        let secondary_area = chrome.secondary_side;
         let right_area = chrome.right;
-        // Remember the Explorer column so the zoxide jump popup can anchor
-        // over it instead of centering on the whole frame.
-        self.last_sidebar_area = side_area;
         self.sidebar_splitter_x = chrome.sidebar_splitter_x;
         self.last_content_width = right_area.width;
-        self.last_content_height = right_area.height;
 
-        // Editor ↔ terminal split within the editor column. `terminal_band` is
-        // the full bottom strip; `terminal_area` is where the terminals draw
-        // (narrower than the band under Left/Right alignment).
-        let (editor_area, terminal_area, terminal_band) = if let Some(jt) = justify_terminal {
-            // The panel was already carved full-width from `main`; the editor
-            // fills the rest of its column and the splitter sits at the seam.
-            self.terminal_splitter_y = Some(jt.y);
-            (right_area, Some(jt), Some(jt))
-        } else if osk_h > 0 && self.focus == Pane::Terminal && self.show_terminal {
-            let zero_editor = Rect {
-                x: right_area.x,
-                y: right_area.y,
-                width: right_area.width,
-                height: 0,
-            };
-            self.terminal_splitter_y = None;
-            (zero_editor, Some(right_area), Some(right_area))
-        } else if osk_h > 0 {
-            self.terminal_splitter_y = None;
-            (right_area, None, None)
-        } else if self.show_terminal {
-            if self.terminal_maximized {
-                // Editor / welcome collapses; terminal fills the entire
-                // right column next to the Explorer. Splitter is hidden
-                // because there is nothing to drag against.
+        // Editor ↔ bottom panel split. Under Left/Right/Justify alignment
+        // (#1429), the panel extends under whichever side bar(s) lie on its
+        // extended edge(s), and those chrome columns end at the panel's top.
+        let (activity_area, side_area, secondary_area, editor_area, terminal_area) =
+            if osk_h > 0 && self.focus == Pane::Terminal && self.show_terminal {
                 let zero_editor = Rect {
                     x: right_area.x,
                     y: right_area.y,
@@ -768,42 +726,97 @@ impl App {
                     height: 0,
                 };
                 self.terminal_splitter_y = None;
-                (zero_editor, Some(right_area), Some(right_area))
-            } else {
-                let total_h = right_area.height;
-                let pinned = self.terminal_height.map(|h| {
-                    h.clamp(
-                        TERMINAL_HEIGHT_MIN,
-                        total_h
-                            .saturating_sub(EDITOR_HEIGHT_MIN)
-                            .max(TERMINAL_HEIGHT_MIN),
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    zero_editor,
+                    Some(right_area),
+                )
+            } else if osk_h > 0 {
+                self.terminal_splitter_y = None;
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    right_area,
+                    None,
+                )
+            } else if self.show_terminal {
+                if self.terminal_maximized {
+                    // Editor / welcome collapses; terminal fills the entire
+                    // right column next to the Explorer. Splitter is hidden
+                    // because there is nothing to drag against.
+                    let zero_editor = Rect {
+                        x: right_area.x,
+                        y: right_area.y,
+                        width: right_area.width,
+                        height: 0,
+                    };
+                    self.terminal_splitter_y = None;
+                    (
+                        chrome.activity,
+                        chrome.primary_side,
+                        chrome.secondary_side,
+                        zero_editor,
+                        Some(right_area),
                     )
-                });
-                let rows = if let Some(term_h) = pinned {
-                    self.terminal_height = Some(term_h);
-                    Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([
-                            Constraint::Min(EDITOR_HEIGHT_MIN),
-                            Constraint::Length(term_h),
-                        ])
-                        .split(right_area)
                 } else {
-                    Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-                        .split(right_area)
-                };
-                self.terminal_splitter_y = Some(rows[1].y);
-                let band = rows[1];
-                // Left/Right alignment hugs the panel to that half of the band.
-                let term = panel_band_rect(band, self.panel_alignment);
-                (rows[0], Some(term), Some(band))
-            }
-        } else {
-            self.terminal_splitter_y = None;
-            (right_area, None, None)
-        };
+                    let total_h = right_area.height;
+                    let pinned = self.terminal_height.map(|h| {
+                        h.clamp(
+                            TERMINAL_HEIGHT_MIN,
+                            total_h
+                                .saturating_sub(EDITOR_HEIGHT_MIN)
+                                .max(TERMINAL_HEIGHT_MIN),
+                        )
+                    });
+                    let rows = if let Some(term_h) = pinned {
+                        self.terminal_height = Some(term_h);
+                        Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([
+                                Constraint::Min(EDITOR_HEIGHT_MIN),
+                                Constraint::Length(term_h),
+                            ])
+                            .split(right_area)
+                    } else {
+                        Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+                            .split(right_area)
+                    };
+                    let term = panel_band_rect(
+                        main_area,
+                        right_area,
+                        rows[1].y,
+                        rows[1].height,
+                        self.panel_alignment,
+                    );
+                    self.terminal_splitter_y = Some(term.y);
+                    (
+                        clip_chrome_above_panel(chrome.activity, term),
+                        clip_chrome_above_panel(chrome.primary_side, term),
+                        clip_chrome_above_panel(chrome.secondary_side, term),
+                        rows[0],
+                        Some(term),
+                    )
+                }
+            } else {
+                self.terminal_splitter_y = None;
+                (
+                    chrome.activity,
+                    chrome.primary_side,
+                    chrome.secondary_side,
+                    right_area,
+                    None,
+                )
+            };
+        // Remember the Explorer column so the zoxide jump popup can anchor
+        // over it instead of centering on the whole frame.
+        self.last_sidebar_area = side_area;
+        self.last_panel_area = terminal_area;
+        self.last_content_height = right_area.height;
         // Centered Layout (#1585): the editor keeps its width in the middle
         // of the column and the margins stay plain background.
         let editor_area = if self.centered_layout_active() {
@@ -1249,18 +1262,6 @@ impl App {
         // last frame's, whose cells now belong to whatever is drawn there.
         self.panel_hits.reset();
         if let Some(area) = terminal_area {
-            // Left/Right panel alignment narrows the terminal to one half of
-            // its band; paint the leftover strip with the editor background so
-            // the vacated cells don't ghost the previous frame.
-            if let Some(band) = terminal_band
-                && (band.width != area.width || band.x != area.x)
-            {
-                frame.render_widget(
-                    ratatui::widgets::Block::default()
-                        .style(Style::default().bg(self.theme.editor_bg())),
-                    band,
-                );
-            }
             // The panel group's tab strip (PROBLEMS / TERMINAL) takes the top
             // row; the active tab's view fills the rest. Mirrors VS Code's
             // bottom-panel tab bar.
@@ -1826,13 +1827,21 @@ impl App {
             codeql_chip = Some((x, left.col - x));
             left.paint_str(" ", Style::default());
         }
-        if let Some((_, _, started)) = &self.recording {
-            // A terminal recording (#356) is the other state a user can
+        if let Some(rec) = &self.recording {
+            // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
-            // badge and says how long it has run.
-            let secs = started.elapsed().as_secs();
+            // badge, says how long it has run, and names which terminal pane
+            // is pinned when multiple panes exist.
+            let secs = rec.started.elapsed().as_secs();
+            let badge = if self.terminals.len() > 1
+                && let Some(idx) = self.terminals.iter().position(|t| t.uid() == rec.pane_uid)
+            {
+                format!("\u{25cf} CAST #{} {}:{:02}", idx + 1, secs / 60, secs % 60)
+            } else {
+                format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60)
+            };
             left.paint_spans(status_pill(
-                &format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60),
+                &badge,
                 self.theme.ui(Color::Rgb(0x8a, 0x1c, 0x5a)),
                 Color::White,
             ));
@@ -2445,6 +2454,10 @@ impl App {
                 frame.render_widget(&*popup, area);
                 tooltip_area = Some(area);
             }
+            // Where the box actually landed, after the shift: the mouse keeps a
+            // long hint open while the pointer is on it and wheel-scrolls its
+            // hidden lines against this rect (#1104).
+            popup.last_area = tooltip_area.unwrap_or_default();
         }
         // Record the box so the post-draw flush can RE-PAINT it on top of any
         // sidebar OSC-1337 illustration (the no-repo hero / SSH empty-state).
@@ -2710,8 +2723,14 @@ impl App {
         self.render_file_finder(frame);
         self.render_command_palette(frame);
         // Above the pickers a tour step opens (#863), so they never hide
-        // the caption explaining them.
-        self.render_tour_caption(frame);
+        // the caption explaining them. The theme picker its palette step
+        // opens is a list picker (#1036), drawn further up: the caption goes
+        // over that one, or its backdrop dims the caption.
+        let caption_over_list_picker = self.list_picker.is_some()
+            && self.tour.as_ref().is_some_and(|run| run.step_opened_modal);
+        if !caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
         self.render_go_to_symbol(frame);
         self.render_workspace_symbols(frame);
         self.render_process_picker(frame);
@@ -2723,6 +2742,9 @@ impl App {
         self.render_settings_editor(frame);
         self.render_input_prompt(frame);
         self.render_list_picker(frame);
+        if caption_over_list_picker {
+            self.render_tour_caption(frame);
+        }
         self.render_shortcuts_modal(frame);
         self.render_connect_dialog(frame);
         // The startup unsupported-terminal nudge renders last so it sits above

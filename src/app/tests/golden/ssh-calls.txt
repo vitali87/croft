@@ -1,6 +1,6 @@
 # Every ssh, rsync and scp call croft makes: src/remote/recorded_calls.rs. Rewrite with CROFT_BLESS=1 after a change meant to move one.
 ## SshControl::start
-ssh -M -S <master>/ctl -f -N -T -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
+ssh -M -S <master>/ctl -f -N -T -o ControlPersist=60s -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ## SshControl::command
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'echo command'
@@ -53,7 +53,7 @@ ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o
 ## remote_bulk::establish, a connection of its own
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -93,7 +93,7 @@ ssh -S <adopted>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -133,7 +133,7 @@ ssh -S <adopted>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -156,7 +156,7 @@ ssh -S <adopted>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -376,6 +376,8 @@ rm -f "$HOME/.cache/croft/updating"
 ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ## install_remote_croft: the cross-build ships
+ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'echo; cat >/dev/null'
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr nowhere | own process group
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'uname -m'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'mkdir -p "$HOME/.cargo/bin" "$HOME/.cache/croft"'
@@ -385,6 +387,8 @@ rsync -az --checksum -e 'ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=ye
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'chmod 755 "$HOME/.cargo/bin/croft.new" && mv "$HOME/.cargo/bin/croft.new" "$HOME/.cargo/bin/croft" && printf %s '\''<stamp>'\'' > "$HOME/.cache/croft/install-stamp" && rm -f "$HOME/.cache/croft/updating"'
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ## install_remote_croft on a terminal: no cross-build, so the remote compiles, as answered
+ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'echo; cat >/dev/null'
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr nowhere | own process group
 ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'mkdir -p "$HOME/.cache/croft/source" && find "$HOME/.cache/croft/source/." -mindepth 1 -maxdepth 1 ! -name '\''target'\'' ! -name '\''Cargo.toml'\'' ! -name '\''Cargo.lock'\'' ! -name '\''build.rs'\'' ! -name '\''build_ts_pack.rs'\'' ! -name '\''rust-toolchain.toml'\'' ! -name '\''src'\'' ! -name '\''assets'\'' ! -name '\''vendor'\'' -exec rm -rf {} +'
     in croft's folder | env unchanged | stdin terminal | stdout croft's | stderr croft's | croft's session
 rsync -a -z --delete --exclude=.git --exclude=target --exclude=.DS_Store --include=/Cargo.toml '--include=/Cargo.toml/***' --include=/Cargo.lock '--include=/Cargo.lock/***' --include=/build.rs '--include=/build.rs/***' --include=/build_ts_pack.rs '--include=/build_ts_pack.rs/***' --include=/rust-toolchain.toml '--include=/rust-toolchain.toml/***' --include=/src '--include=/src/***' --include=/assets '--include=/assets/***' --include=/vendor '--include=/vendor/***' '--exclude=*' -e 'ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10' <source>/ box:.cache/croft/source/
@@ -612,7 +616,7 @@ ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -636,7 +640,7 @@ ssh -S <master>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -645,14 +649,14 @@ rsync -az --checksum --bwlimit=<measured> -e 'ssh -S <scratch>/ctl -o ControlMas
 ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ## sync_config_now --diff
-ssh -M -S <scratch>/ctl -f -N -T -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -n box 'cat ~/.config/croft/keybindings.json 2>/dev/null'
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ## sync_config_now
-ssh -M -S <scratch>/ctl -f -N -T -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -n box 'mkdir -p ~/.config/croft'
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
@@ -660,7 +664,7 @@ ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5 box true
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'cat >/dev/null'
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
@@ -739,7 +743,7 @@ ssh -o ConnectTimeout=30 -n -o BatchMode=yes -o StrictHostKeyChecking=yes box --
 ssh -- box 'export PATH="$HOME/.cargo/bin:$PATH"; croft '\''decide'\'' '\''0123456789abcdef0123456789abcdef'\'' '\''allow'\'' '\''--path'\'' '\''./proj'\'''
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ## launch_only
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <adopted>/ctl -O exit box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
@@ -764,9 +768,9 @@ ssh -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=5
 ## launch_croft_with, no croft there, so it is installed first
 rsync -az --checksum -e 'ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10' <source>/target/x86_64-unknown-linux-musl/remote-fast/croft box:.cargo/bin/croft.new
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o BatchMode=yes -o IPQoS=throughput -o ConnectTimeout=10 -o ServerAliveInterval=15 box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
-ssh -M -S <scratch>/ctl -f -N -T -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
+ssh -M -S <scratch>/ctl -f -N -T -o ControlPersist=60s -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
 ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
@@ -782,6 +786,8 @@ ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -
     in croft's folder | env unchanged | stdin pipe | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'chmod 755 "$HOME/.cargo/bin/croft.new" && mv "$HOME/.cargo/bin/croft.new" "$HOME/.cargo/bin/croft" && printf %s '\''<stamp>'\'' > "$HOME/.cache/croft/install-stamp" && rm -f "$HOME/.cache/croft/updating"'
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
+ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'echo; cat >/dev/null'
+    in croft's folder | env unchanged | stdin pipe | stdout pipe | stderr nowhere | own process group
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'export PATH="$HOME/.cargo/bin:$PATH"; croft session-host --probe >/dev/null 2>&1 || command -v dtach >/dev/null 2>&1'
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ssh -S <scratch>/ctl -o ControlMaster=no -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 box 'if [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
