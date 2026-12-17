@@ -2151,6 +2151,74 @@ fn agent_lane_skips_history_equal_to_the_agent_output_and_refuses_malformed_boms
     assert_eq!(lane_changes(&mut app, &g), None);
 }
 
+#[test]
+fn agent_lane_tracks_atomic_arrivals_in_an_unborn_repository() {
+    use notify::event::{EventKind, ModifyKind, RenameMode};
+    use notify_debouncer_full::DebouncedEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    git_init_with_identity(dir.path());
+    let mut app = app_with_working_agent(dir.path(), hist.path(), "claude");
+    let root = app.tree.root.clone();
+    app.file_finder_index = Some(std::sync::Arc::new(crate::file_index::build_file_index(
+        &root,
+    )));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.fs_watch.set_test_events(rx);
+    let f = root.join("arrived.txt");
+    let temp = root.join("sibling");
+    std::fs::write(&temp, "new\n").unwrap();
+    std::fs::rename(&temp, &f).unwrap();
+    tx.send(Ok(vec![DebouncedEvent::new(
+        notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(f.clone()),
+        std::time::Instant::now(),
+    )]))
+    .unwrap();
+    app.drain_fs_events();
+    app.settle_pre_agent_reads();
+    assert_eq!(lane_changes(&mut app, &f), Some((1, 0)));
+}
+
+#[test]
+fn agent_lane_staging_an_unrelated_file_preserves_the_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    git_init_with_identity(dir.path());
+    std::fs::write(dir.path().join("f"), "original\n").unwrap();
+    git_ok(dir.path(), &["add", "f"]);
+    git_ok(dir.path(), &["commit", "-qm", "initial"]);
+    let mut app = app_with_working_agent(dir.path(), hist.path(), "claude");
+    let f = app.tree.root.join("f");
+    std::fs::write(&f, "edited\n").unwrap();
+    std::fs::write(app.tree.root.join("other"), "unrelated\n").unwrap();
+    git_ok(&app.tree.root, &["add", "other"]);
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    assert_eq!(lane_changes(&mut app, &f), Some((1, 1)));
+}
+
+#[test]
+fn agent_lane_verifies_the_prior_bytes_even_in_the_same_clock_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f");
+    std::fs::write(&path, "second").unwrap();
+    crate::history::record_in(hist.path(), &path, b"first", 42).unwrap();
+    let read = crate::app::agents_collab::PreAgentRead {
+        path,
+        token: 1,
+        written_hash: crate::agent_lane::content_hash(b"second"),
+        before_hash: Some(crate::agent_lane::content_hash(b"first")),
+        prior_millis: Some(42),
+        buffer: None,
+        created: false,
+        cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(42),
+    };
+    assert_eq!(
+        crate::app::agents_collab::read_pre_agent_baseline(hist.path(), dir.path(), &read),
+        crate::agent_lane::PreAgentBaseline::History { millis: 42 }
+    );
+}
+
 /// #345: reviewing an agent-written file records a fresh snapshot of the
 /// reviewed bytes rather than adopting an older unrelated save, opens diffs
 /// against that reviewed baseline, and updates `+added −removed` counts in the

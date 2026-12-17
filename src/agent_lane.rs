@@ -46,6 +46,9 @@ pub struct LaneFile {
     /// which put the file an agent touched an hour ago above the one it
     /// just wrote — the opposite of what a review queue is for.
     pub last_write_seq: u64,
+    /// Distinguish a later user save from history older than this write.
+    #[serde(default)]
+    pub last_write_millis: u64,
     /// Another agent was also working when this landed, so the attribution
     /// is ambiguous and is shown as such rather than guessed.
     pub shared: bool,
@@ -304,6 +307,10 @@ impl AgentLedger {
         let shared = working.len() > 1;
         self.write_seq = self.write_seq.saturating_add(1);
         let seq = self.write_seq;
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let mut changed = false;
         for agent in working {
             let lane = self.lanes.entry(agent.clone()).or_default();
@@ -318,6 +325,7 @@ impl AgentLedger {
                         entry.current_hash = hash;
                         entry.writes_since_review = entry.writes_since_review.saturating_add(1);
                         entry.last_write_seq = seq;
+                        entry.last_write_millis = millis;
                         entry.shared |= shared;
                         changed = true;
                     }
@@ -332,6 +340,7 @@ impl AgentLedger {
                             current_hash: hash,
                             writes_since_review: 1,
                             last_write_seq: seq,
+                            last_write_millis: millis,
                             shared,
                             pre_agent,
                         },
@@ -350,12 +359,11 @@ impl AgentLedger {
     /// lane, if one tracks it: what the file held just before a new agent's
     /// first write to it, unless something unattributed wrote it in between
     /// (#1051).
-    pub fn last_attributed_hash(&self, path: &Path) -> Option<u64> {
+    pub fn last_attributed_file(&self, path: &Path) -> Option<&LaneFile> {
         self.lanes
             .values()
             .filter_map(|lane| lane.get(path))
             .max_by_key(|f| f.last_write_seq)
-            .map(|f| f.current_hash)
     }
 
     /// Settle the implicit baseline whose read `token` named, on every row
@@ -709,8 +717,16 @@ mod tests {
         );
         // Another lane's last write is what the file held before a new
         // agent's first one.
-        assert_eq!(l.last_attributed_hash(&p("/w/a.rs")), Some(2));
-        assert_eq!(l.last_attributed_hash(&p("/w/b.rs")), None);
+        assert_eq!(
+            l.last_attributed_file(&p("/w/a.rs"))
+                .map(|r| r.current_hash),
+            Some(2)
+        );
+        assert_eq!(
+            l.last_attributed_file(&p("/w/b.rs"))
+                .map(|r| r.current_hash),
+            None
+        );
     }
 
     fn p(s: &str) -> PathBuf {

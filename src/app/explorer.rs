@@ -1254,7 +1254,7 @@ impl App {
             reviewed_hash: row.reviewed_hash,
             pre_agent: row.pre_agent,
             current_hash: row.current_hash,
-            encoding: self.open_tab_encoding(path),
+            encoding: self.lane_tab_encoding(path),
             mtime,
         };
         let cache_key = (agent.to_string(), path.clone());
@@ -1272,10 +1272,14 @@ impl App {
         let job = crate::jobs::Job::spawn("agent diff count", crate::jobs::Start::Now, move || {
             Self::read_lane_texts(&history_root, key.encoding, &name, &row)
                 .ok()
-                .map(|texts| {
+                .and_then(|texts| {
                     let before: Vec<&str> = texts.before.lines().collect();
                     let after: Vec<&str> = texts.after.lines().collect();
-                    let diff = similar::TextDiff::from_slices(&before, &after);
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(100);
+                    let diff = similar::TextDiff::configure()
+                        .deadline(deadline)
+                        .diff_slices(&before, &after);
                     let (mut added, mut removed) = (0, 0);
                     for change in diff.iter_all_changes() {
                         match change.tag() {
@@ -1284,7 +1288,7 @@ impl App {
                             similar::ChangeTag::Equal => {}
                         }
                     }
-                    (added, removed)
+                    (std::time::Instant::now() < deadline).then_some((added, removed))
                 })
         })
         .ok()?;
@@ -1490,6 +1494,19 @@ impl App {
             drain.moved_in.extend(d.moved_in);
             drain.vanished.extend(d.vanished);
             drain.rescan_dropped_events |= d.rescan_dropped_events;
+        }
+        if !drain.moved_in.is_empty()
+            && let Some(known) = self.file_finder_index.as_deref()
+        {
+            // A rename over an existing entry is a replacement. Only new
+            // destinations in the pre-drain workspace index count as creates.
+            drain.created_files.extend(
+                drain
+                    .moved_in
+                    .iter()
+                    .filter(|p| !known.iter().any(|e| e.path == **p))
+                    .cloned(),
+            );
         }
         self.forward_disk_changes_to_lsp(&drain);
         if drain.dirs_changed {
@@ -2433,11 +2450,18 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        self.agent_ledger = self
-            .pending_ledgers
-            .remove(&agent_ledger_key(&new_root))
-            .unwrap_or_else(|| self.load_agent_ledger(&new_root));
-        self.agent_ledger_saved = (self.agent_ledger.generation(), std::time::Instant::now());
+        let parked = self.pending_ledgers.remove(&agent_ledger_key(&new_root));
+        let retry = parked.is_some();
+        self.agent_ledger = parked.unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        let generation = self.agent_ledger.generation();
+        self.agent_ledger_saved = (
+            if retry {
+                generation.wrapping_sub(1)
+            } else {
+                generation
+            },
+            std::time::Instant::now(),
+        );
         self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).

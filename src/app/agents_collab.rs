@@ -292,7 +292,7 @@ pub(super) struct LaneCountKey {
     pub reviewed_hash: Option<u64>,
     pub pre_agent: crate::agent_lane::PreAgentBaseline,
     pub current_hash: u64,
-    pub encoding: &'static encoding_rs::Encoding,
+    pub encoding: Option<&'static encoding_rs::Encoding>,
     pub mtime: Option<std::time::SystemTime>,
 }
 
@@ -341,6 +341,7 @@ pub(super) struct PreAgentRead {
     /// then the file held exactly that before this write, and a source that
     /// holds anything else is out of date.
     pub before_hash: Option<u64>,
+    pub prior_millis: Option<u64>,
     /// An open tab's last-saved text, kept by the sweep just before the
     /// reload that brought this write in.
     pub buffer: Option<Vec<u8>>,
@@ -405,7 +406,13 @@ pub(super) fn read_pre_agent_baseline(
                 PreAgentBaseline::Captured { millis }
             })
     };
-    if let Some(bytes) = read.buffer.as_deref().filter(|b| fits(b)) {
+    // The observer captured the editor's saved text before this agent's
+    // working interval. A user save can supersede another lane's last hash.
+    if let Some(bytes) = read
+        .buffer
+        .as_deref()
+        .filter(|b| content_hash(b) != read.written_hash)
+    {
         return capture(bytes);
     }
     if let Some(snap) = crate::history::entries_in(history_root, &read.path)
@@ -415,8 +422,20 @@ pub(super) fn read_pre_agent_baseline(
                 .cutoff
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
-            u128::from(s.millis) < cutoff.as_millis()
-                && std::fs::read(&s.file).is_ok_and(|bytes| fits(&bytes))
+            let previous = read.before_hash;
+            let timely = u128::from(s.millis) < cutoff.as_millis();
+            if !timely && previous.is_none() {
+                return false;
+            }
+            std::fs::read(&s.file).is_ok_and(|bytes| {
+                let hash = content_hash(&bytes);
+                // A second edit can share a millisecond with the review of
+                // the first. An exact hash match independently verifies it.
+                let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && s.millis > t);
+                bytes.len() as u64 <= MAX_HASH_BYTES
+                    && hash != read.written_hash
+                    && (previous == Some(hash) || (timely && saved_after_prior))
+            })
         })
     {
         return PreAgentBaseline::History {
@@ -444,8 +463,10 @@ pub(super) fn read_pre_agent_baseline(
         let staged = crate::git::read_bytes_at_index(&repo, &rel);
         match staged {
             Ok(Some(bytes))
-                if before == stamp()
-                    && before.is_some_and(|(modified, _, _)| modified < read.cutoff)
+                if before.is_some_and(|(modified, _, _)| {
+                    modified < read.cutoff
+                        || crate::git::index_entry_predates(&repo, &rel, read.cutoff)
+                }) && before == stamp()
                     && fits(&bytes) =>
             {
                 return capture(&bytes);
@@ -3121,11 +3142,13 @@ impl App {
                     let pre_agent = if first_write {
                         self.pre_agent_token += 1;
                         let token = self.pre_agent_token;
+                        let prior = self.agent_ledger.last_attributed_file(path);
                         reads.push(PreAgentRead {
                             path: path.clone(),
                             token,
                             written_hash: hash,
-                            before_hash: self.agent_ledger.last_attributed_hash(path),
+                            before_hash: prior.map(|r| r.current_hash),
+                            prior_millis: prior.map(|r| r.last_write_millis),
                             buffer: self.pre_agent_buffers.remove(&pre_agent_key(path)),
                             created: created.contains(orig) || created.contains(path),
                             cutoff: std::fs::metadata(path)
@@ -3248,14 +3271,9 @@ impl App {
             changed |= ledger.settle_pre_agent(&path, token, baseline);
         }
         if !active
-            && changed
-            && let Some(store) = &self.agent_ledger_store
-        {
-            Self::store_agent_ledger(store, owner.to_owned(), ledger);
-        }
-        if !active
-            && self.agent_ledger_store.is_some()
             && !self.pre_agent_jobs.iter().any(|(root, _, _)| root == owner)
+            && let Some(store) = &self.agent_ledger_store
+            && Self::store_agent_ledger(store, owner.to_owned(), ledger)
         {
             self.pending_ledgers.remove(owner);
         }
@@ -3364,19 +3382,31 @@ impl App {
     ) -> Result<AgentLaneTexts, String> {
         Self::read_lane_texts(
             &self.history_root,
-            self.open_tab_encoding(&row.path),
+            self.lane_tab_encoding(&row.path),
             agent,
             row,
         )
     }
 
+    pub(super) fn lane_tab_encoding(&self, path: &Path) -> Option<&'static encoding_rs::Encoding> {
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .find(|e| e.diff.is_none() && e.path.as_deref() == Some(path))
+            .map(|e| e.encoding)
+    }
+
     pub(super) fn read_lane_texts(
         history_root: &Path,
-        encoding: &'static encoding_rs::Encoding,
+        encoding: Option<&'static encoding_rs::Encoding>,
         agent: &str,
         row: &crate::agent_lane::LaneFile,
     ) -> Result<AgentLaneTexts, String> {
         let path = &row.path;
+        let encoding = encoding.unwrap_or_else(|| {
+            crate::file_encoding::declared_for(path, &crate::editorconfig::for_file(path))
+                .map_or(encoding_rs::UTF_8, |c| c.encoding)
+        });
         if std::fs::metadata(path).is_ok_and(|m| m.len() > crate::agent_lane::MAX_HASH_BYTES) {
             return Err(format!("{} is too large to diff", path.display()));
         }
@@ -4070,15 +4100,34 @@ impl App {
         };
         let generation = self.agent_ledger.generation();
         let (saved, at) = self.agent_ledger_saved;
-        if generation == saved || (!now && at.elapsed() < std::time::Duration::from_secs(1)) {
+        if !now && at.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        // Retry failed inactive saves on the normal persistence cadence.
+        self.pending_ledgers.retain(|key, ledger| {
+            self.pre_agent_jobs.iter().any(|(owner, _, _)| owner == key)
+                || !Self::store_agent_ledger(&store, key.clone(), ledger)
+        });
+        self.agent_ledger_saved.1 = std::time::Instant::now();
+        if generation == saved {
             return;
         }
         let key = agent_ledger_key(self.workspace_root());
-        Self::store_agent_ledger(&store, key, &self.agent_ledger);
-        self.agent_ledger_saved = (generation, std::time::Instant::now());
+        if Self::store_agent_ledger(&store, key, &self.agent_ledger) {
+            self.agent_ledger_saved.0 = generation;
+        } else if now {
+            self.pending_ledgers.insert(
+                agent_ledger_key(self.workspace_root()),
+                self.agent_ledger.clone(),
+            );
+        }
     }
 
-    fn store_agent_ledger(store: &Path, key: String, ledger: &crate::agent_lane::AgentLedger) {
+    fn store_agent_ledger(
+        store: &Path,
+        key: String,
+        ledger: &crate::agent_lane::AgentLedger,
+    ) -> bool {
         let result = crate::workspace::update_json_store::<crate::agent_lane::AgentLedger, _>(
             store,
             |map| {
@@ -4095,7 +4144,9 @@ impl App {
                 crate::output::OutputLevel::Error,
                 &format!("Could not save the agent review queue: {e}"),
             );
+            return false;
         }
+        true
     }
 }
 

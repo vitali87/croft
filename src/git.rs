@@ -256,20 +256,65 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// A successful empty listing proves absence. A failed blob read alone
-/// can also mean a broken filter or an inaccessible object.
+/// Distinguish a new file from a failed blob or filter read. A symbolic
+/// HEAD with no matching branch is an unborn branch, including a new repo.
 pub fn absent_at_head(root: &Path, rel: &str) -> bool {
-    run_git(
+    match run_git(
         root,
         &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel],
-    )
-    .is_ok_and(|rows| rows.is_empty())
+    ) {
+        Ok(rows) => rows.is_empty(),
+        Err(_) => run_git(root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|branch| {
+            branch.starts_with("refs/heads/")
+                && run_git(
+                    root,
+                    &["for-each-ref", "--format=%(refname)", "--", &branch],
+                )
+                .is_ok_and(|rows| rows.is_empty())
+        }),
+    }
 }
 
 /// Resolve the index through Git so linked worktrees use their own file.
 pub fn index_path(root: &Path) -> Option<PathBuf> {
     let path = run_git(root, &["rev-parse", "--git-path", "index"]).ok()?;
     Some(root.join(path))
+}
+
+/// Git can rewrite the index for another file. Only trust this entry's
+/// own cached times when both are valid and precede the write boundary.
+/// A missing or unfamiliar stat record provides no evidence.
+pub fn index_entry_predates(root: &Path, rel: &str, cutoff: std::time::SystemTime) -> bool {
+    let Ok(list) = run_git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--debug",
+            "-z",
+            "--",
+            rel,
+        ],
+    ) else {
+        return false;
+    };
+    let Some((_, stat)) = list.split_once('\0') else {
+        return false;
+    };
+    let older = |field: &str| -> Option<bool> {
+        let value = stat
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(field))?;
+        let (s, ns) = value.trim().split_once(':')?;
+        let seconds = s.parse::<u64>().ok()?;
+        let nanos = ns.parse::<u32>().ok()?;
+        if seconds == 0 || nanos >= 1_000_000_000 {
+            return None;
+        }
+        let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, nanos))?;
+        Some(time < cutoff)
+    };
+    !stat.contains('\0') && older("mtime:") == Some(true) && older("ctime:") == Some(true)
 }
 
 fn run_git(path: &Path, args: &[&str]) -> std::io::Result<String> {
