@@ -1,0 +1,1 @@
+fix: Terminal Ctrl/Cmd+click now opens bare file paths (such as `Makefile` or `shop/cart.py` from `git status`/`ls`), quoted paths with spaces, pytest node IDs (`tests/test_pricing.py::test_total`, jumping directly to the test function), and non-ASCII file paths (`shop/données.py:2`) (#991).
