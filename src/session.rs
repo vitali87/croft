@@ -148,12 +148,40 @@ pub(crate) fn migrate_legacy_pair_record(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // If cache and state are on different volumes, publish a complete,
-    // private file from the destination directory before retiring the old one.
-    if std::fs::rename(&legacy, path).is_err()
-        && let Ok(bytes) = std::fs::read(&legacy)
-        && crate::session_state::write_private_atomically(path, &bytes).is_ok()
-    {
+    // Publish create-if-absent: a record saved by another croft after the
+    // check above wins, and the legacy file only retires once the new one is
+    // in place. The private copy is complete before it appears under `path`.
+    let Ok(bytes) = std::fs::read(&legacy) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.migrate.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let wrote = || -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    };
+    if wrote().is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // A hard link fails when the destination exists, which `rename` would
+    // silently replace. Where links are unsupported, fall back to the
+    // renaming publish (its window is the check above).
+    let published = match std::fs::hard_link(&tmp, path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => !path.exists() && std::fs::rename(&tmp, path).is_ok(),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if published {
         let _ = std::fs::remove_file(&legacy);
     }
 }
