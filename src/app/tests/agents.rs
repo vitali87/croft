@@ -2163,6 +2163,74 @@ fn agent_lane_skips_history_equal_to_the_agent_output_and_refuses_malformed_boms
 }
 
 #[test]
+fn agent_lane_preserves_history_bytes_through_a_coalesced_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    let mut app = app_with_working_agent(dir.path(), hist.path(), "claude");
+    let f = app.tree.root.join("f");
+    crate::history::record_in(hist.path(), &f, b"first\n", 100_000).unwrap();
+    std::fs::write(&f, "agent\n").unwrap();
+    attribute_agent_writes(&mut app, &[&f], &[]);
+    crate::history::record_in(hist.path(), &f, b"later\n", 101_000).unwrap();
+    assert!(crate::history::snapshot_file_in(hist.path(), &f, 100_000).is_none());
+    app.diff_agent_lane_row("claude", &f);
+    assert_eq!(open_diff_sides(&app).1, vec!["first"]);
+    assert_eq!(
+        app.history_restore
+            .as_ref()
+            .map(|(_, t, bytes)| (*t, bytes.as_slice())),
+        Some((100_000, b"first\n".as_slice()))
+    );
+}
+
+fn snapshot_agent_names(app: &mut App) {
+    app.snapshot_agent_directories();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_millis(500),
+        "agent directory snapshot",
+        || {
+            app.pre_agent_dirs
+                .as_deref()
+                .is_some_and(|dirs| dirs.get().is_some())
+        },
+    );
+}
+
+#[test]
+fn agent_lane_does_not_claim_atomic_replacements_missing_from_the_finder() {
+    use notify::event::{EventKind, ModifyKind, RenameMode};
+    use notify_debouncer_full::DebouncedEvent;
+    let dir = tempfile::tempdir().unwrap();
+    let hist = tempfile::tempdir().unwrap();
+    git_init_with_identity(dir.path());
+    std::fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    for file in ["ignored.txt", "stale.txt"] {
+        std::fs::write(dir.path().join(file), "old\n").unwrap();
+    }
+    let mut app = app_with_working_agent(dir.path(), hist.path(), "claude");
+    let root = app.tree.root.clone();
+    app.file_finder_index = Some(std::sync::Arc::new(Vec::new()));
+    snapshot_agent_names(&mut app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.fs_watch.set_test_events(rx);
+    for file in ["ignored.txt", "stale.txt"] {
+        let path = root.join(file);
+        let temp = root.join("sibling");
+        std::fs::write(&temp, "replacement\n").unwrap();
+        std::fs::rename(&temp, &path).unwrap();
+        tx.send(Ok(vec![DebouncedEvent::new(
+            notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(path.clone()),
+            std::time::Instant::now(),
+        )]))
+        .unwrap();
+        app.drain_fs_events();
+        app.settle_pre_agent_reads();
+        assert_eq!(lane_changes(&mut app, &path), None, "{file}");
+    }
+}
+
+#[test]
 fn agent_lane_tracks_atomic_arrivals_in_an_unborn_repository() {
     use notify::event::{EventKind, ModifyKind, RenameMode};
     use notify_debouncer_full::DebouncedEvent;
@@ -2171,9 +2239,8 @@ fn agent_lane_tracks_atomic_arrivals_in_an_unborn_repository() {
     git_init_with_identity(dir.path());
     let mut app = app_with_working_agent(dir.path(), hist.path(), "claude");
     let root = app.tree.root.clone();
-    app.file_finder_index = Some(std::sync::Arc::new(crate::file_index::build_file_index(
-        &root,
-    )));
+    app.file_finder_index = None;
+    snapshot_agent_names(&mut app);
     let (tx, rx) = std::sync::mpsc::channel();
     app.fs_watch.set_test_events(rx);
     let f = root.join("arrived.txt");
@@ -2224,10 +2291,17 @@ fn agent_lane_verifies_the_prior_bytes_even_in_the_same_clock_tick() {
         created: false,
         cutoff: std::time::UNIX_EPOCH + std::time::Duration::from_millis(42),
     };
-    assert_eq!(
-        crate::app::agents_collab::read_pre_agent_baseline(hist.path(), dir.path(), &read),
-        crate::agent_lane::PreAgentBaseline::History { millis: 42 }
-    );
+    let baseline =
+        crate::app::agents_collab::read_pre_agent_baseline(hist.path(), dir.path(), &read);
+    let crate::agent_lane::PreAgentBaseline::HistoryCopy {
+        millis: 42,
+        copy_millis,
+    } = baseline
+    else {
+        panic!("expected a verified copy of the first write, got {baseline:?}");
+    };
+    let copy = crate::history::snapshot_file_in(dir.path(), &read.path, copy_millis).unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"first");
 }
 
 /// #345: reviewing an agent-written file records a fresh snapshot of the

@@ -1564,6 +1564,7 @@ pub struct App {
     /// (#1051): for an agent's first write it is the exact record of what
     /// the file held before. Keyed by [`pre_agent_key`].
     pre_agent_buffers: std::collections::HashMap<PathBuf, Vec<u8>>,
+    pre_agent_dirs: Option<AgentDirectories>,
     /// Implicit-baseline reads on jobs (#1051), settled by
     /// `poll_pre_agent_reads`.
     pre_agent_jobs: Vec<PreAgentJob>,
@@ -3962,6 +3963,7 @@ impl App {
             lane_count_job: None,
             lane_counts_deferred: false,
             pre_agent_buffers: std::collections::HashMap::new(),
+            pre_agent_dirs: None,
             pre_agent_jobs: Vec::new(),
             pending_ledgers: std::collections::HashMap::new(),
             pre_agent_token: 0,

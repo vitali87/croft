@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Names known to exist before the agent worked, by canonical directory.
+pub(super) type AgentDirectories = std::sync::Arc<
+    std::sync::OnceLock<
+        std::collections::HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>,
+    >,
+>;
+
 /// Why the single-host lock was last refused, for announcing each reason
 /// once (see `PairState::lock_denied`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,32 +422,36 @@ pub(super) fn read_pre_agent_baseline(
     {
         return capture(bytes);
     }
-    if let Some(snap) = crate::history::entries_in(history_root, &read.path)
-        .into_iter()
-        .find(|s| {
-            let cutoff = read
-                .cutoff
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let previous = read.before_hash;
-            let timely = u128::from(s.millis) < cutoff.as_millis();
-            if !timely && previous.is_none() {
-                return false;
-            }
-            std::fs::read(&s.file).is_ok_and(|bytes| {
-                let hash = content_hash(&bytes);
-                // A second edit can share a millisecond with the review of
-                // the first. An exact hash match independently verifies it.
-                let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && s.millis > t);
-                bytes.len() as u64 <= MAX_HASH_BYTES
-                    && hash != read.written_hash
-                    && (previous == Some(hash) || (timely && saved_after_prior))
-            })
-        })
-    {
-        return PreAgentBaseline::History {
-            millis: snap.millis,
+    let cutoff = read
+        .cutoff
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    for snap in crate::history::entries_in(history_root, &read.path) {
+        let timely = u128::from(snap.millis) < cutoff.as_millis();
+        if !timely && read.before_hash.is_none() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&snap.file) else {
+            continue;
         };
+        let hash = content_hash(&bytes);
+        // A second edit can share a millisecond with the review of the
+        // first. An exact hash match independently verifies it.
+        let saved_after_prior = read.prior_millis.is_none_or(|t| t > 0 && snap.millis > t);
+        if bytes.len() as u64 <= MAX_HASH_BYTES
+            && hash != read.written_hash
+            && (read.before_hash == Some(hash) || (timely && saved_after_prior))
+        {
+            // A normal save can replace this timeline entry. Archive the
+            // exact bytes just checked before handing the row its anchor.
+            return App::record_review_baseline(store, &read.path, &bytes).map_or(
+                PreAgentBaseline::Unavailable,
+                |copy_millis| PreAgentBaseline::HistoryCopy {
+                    millis: snap.millis,
+                    copy_millis,
+                },
+            );
+        }
     }
     // The repository that owns the FILE, asked from its own folder: a
     // nested repository or submodule is not in the workspace's index.
@@ -2944,6 +2955,64 @@ impl App {
         }
     }
 
+    /// Capture complete, unfiltered directory listings at the beginning of a
+    /// working interval. A rename alone cannot distinguish a new file from
+    /// an atomic replacement. When no reliable listing exists we decline to
+    /// claim that the destination was absent.
+    pub(super) fn snapshot_agent_directories(&mut self) {
+        self.pre_agent_dirs = None;
+        let Some(start) = self.agent_work_started() else {
+            return;
+        };
+        let dirs: Vec<_> = self
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| node.is_dir && node.expanded)
+            .map(|node| node.path.clone())
+            .collect();
+        let snapshot = AgentDirectories::default();
+        let result = snapshot.clone();
+        let worker = std::thread::Builder::new()
+            .name("agent-directory-names".into())
+            .spawn(move || {
+                let mut known = std::collections::HashMap::new();
+                // Bound both the walk and the retained names. Only a complete
+                // listing is evidence, including hidden and ignored entries.
+                let mut budget = 32_768usize;
+                for dir in dirs {
+                    if budget == 0 || std::sync::Arc::strong_count(&result) == 1 {
+                        break;
+                    }
+                    let Ok(dir) = dir.canonicalize() else {
+                        continue;
+                    };
+                    let stamp = || std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
+                    let Some(before) = stamp().filter(|t| *t <= start) else {
+                        continue;
+                    };
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let names = entries
+                        .map(|entry| {
+                            budget = budget.checked_sub(1)?;
+                            Some(entry.ok()?.file_name())
+                        })
+                        .collect::<Option<std::collections::HashSet<_>>>();
+                    if let Some(names) = names
+                        && stamp() == Some(before)
+                    {
+                        known.insert(dir, names);
+                    }
+                }
+                let _ = result.set(known);
+            });
+        if worker.is_ok() {
+            self.pre_agent_dirs = Some(snapshot);
+        }
+    }
+
     /// Seat, re-judge, or unseat the agent in EVERY pane (#344), from the
     /// `(shell_pid, process_name)` samples the pill uses, and queue the
     /// transitions. Driven over panes rather than over samples: a pane whose
@@ -2957,6 +3026,7 @@ impl App {
         samples: &[(i32, String)],
         quiet_after: std::time::Duration,
     ) -> bool {
+        let previous_start = self.agent_work_started();
         let by_pid: std::collections::HashMap<i32, &str> = samples
             .iter()
             .map(|(pid, name)| (*pid, name.as_str()))
@@ -2994,6 +3064,9 @@ impl App {
             ));
             t.set_agent(next);
             changed = true;
+        }
+        if changed && self.agent_work_started() != previous_start {
+            self.snapshot_agent_directories();
         }
         changed
     }
@@ -3352,6 +3425,14 @@ impl App {
             PreAgentBaseline::History { millis } => {
                 Ok((read(history_root, millis)?, false, Some(millis)))
             }
+            PreAgentBaseline::HistoryCopy {
+                millis,
+                copy_millis,
+            } => Ok((
+                read(&agent_baseline_store(history_root), copy_millis)?,
+                false,
+                Some(millis),
+            )),
             PreAgentBaseline::Captured { millis } => Ok((
                 read(&agent_baseline_store(history_root), millis)?,
                 false,

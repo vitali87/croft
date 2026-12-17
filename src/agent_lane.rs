@@ -84,9 +84,8 @@ pub struct LaneFile {
 
 /// Where a never-reviewed row's implicit baseline lives (#1051).
 ///
-/// Every variant but `History`, `Captured` and `Empty` makes the diff refuse
-/// and the row show no count: a diff against a baseline croft cannot vouch
-/// for is worse than none, because the reader cannot tell which one they got.
+/// Only `History`, `HistoryCopy`, `Captured` and `Empty` support a diff.
+/// Other rows show no count because croft cannot verify their baseline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PreAgentBaseline {
     /// Nothing was decided: a row from before #1051, or one whose capture
@@ -100,6 +99,10 @@ pub enum PreAgentBaseline {
     /// before the agent's first write. Real bytes, so Restore Snapshot may
     /// write them back.
     History { millis: u64 },
+    /// Immutable copy of the original Local History bytes in the review
+    /// store. Keep the original timestamp for Restore Snapshot even when
+    /// the timeline coalesces that save with a later one.
+    HistoryCopy { millis: u64, copy_millis: u64 },
     /// Bytes croft captured itself at `millis` in the agent-baseline store:
     /// an open tab's last-saved text taken just before the reload that
     /// brought the agent's write in, or the git index / `HEAD` blob read

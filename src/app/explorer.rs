@@ -431,6 +431,7 @@ impl App {
         let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
         let started = self.agent_work_started();
         if started.is_none() {
+            self.pre_agent_dirs = None;
             self.pre_agent_buffers.clear();
         }
         let buffers = &mut self.pre_agent_buffers;
@@ -1495,18 +1496,22 @@ impl App {
             drain.vanished.extend(d.vanished);
             drain.rescan_dropped_events |= d.rescan_dropped_events;
         }
-        if !drain.moved_in.is_empty()
-            && let Some(known) = self.file_finder_index.as_deref()
-        {
-            // A rename over an existing entry is a replacement. Only new
-            // destinations in the pre-drain workspace index count as creates.
-            drain.created_files.extend(
-                drain
-                    .moved_in
-                    .iter()
-                    .filter(|p| !known.iter().any(|e| e.path == **p))
-                    .cloned(),
-            );
+        if drain.rescan_dropped_events {
+            self.pre_agent_dirs = None;
+        } else if let Some(known) = self.pre_agent_dirs.as_deref().and_then(|dirs| dirs.get()) {
+            // Quick Open omits ignored files and can be stale. Only a
+            // complete pre-work directory listing can prove absence.
+            for path in &drain.moved_in {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                    && let Ok(parent) = parent.canonicalize()
+                    && known
+                        .get(&parent)
+                        .is_some_and(|names| !names.contains(name))
+                    && !drain.vanished.contains(path)
+                {
+                    drain.created_files.insert(path.clone());
+                }
+            }
         }
         self.forward_disk_changes_to_lsp(&drain);
         if drain.dirs_changed {
@@ -2350,6 +2355,7 @@ impl App {
                 .insert(leaving, self.agent_ledger.clone());
         }
         self.pre_agent_buffers.clear();
+        self.pre_agent_dirs = None;
         self.lane_change_counts.clear();
         self.lane_count_job = None;
         // The review queue being left is saved under its own root first.
