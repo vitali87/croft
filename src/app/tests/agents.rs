@@ -3506,5 +3506,5 @@ fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
     .unwrap();
     app.maybe_seat_navigator();
     assert_eq!(crate::pair::local::configured_reply_cap(), 4321);
-    crate::pair::local::configure(None, None);
+    crate::pair::local::configure(&Default::default());
 }

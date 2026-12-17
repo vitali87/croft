@@ -591,6 +591,7 @@ impl Drop for PairHost {
         // `shutdown_blocking` instead, plus [`join_teardowns`] for drops
         // that happened shortly before exit.
         if let Some(p) = self.pilot.take() {
+            p.retire();
             let handle = std::thread::spawn(move || p.shutdown());
             let done = {
                 let mut reg = TEARDOWNS.lock().unwrap();

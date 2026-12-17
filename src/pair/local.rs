@@ -32,7 +32,7 @@ fn max_tokens() -> u64 {
     std::env::var("CROFT_PAIR_MAX_TOKENS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| TUNING.lock().ok().and_then(|t| t.1))
+        .or_else(|| TUNING.with_borrow(|t| t.max_tokens))
         .map_or(MAX_TOKENS, |n| n.clamp(256, 200_000))
 }
 
@@ -75,22 +75,21 @@ fn pinned_api() -> Option<Api> {
     std::env::var("CROFT_PAIR_API")
         .ok()
         .and_then(|v| spelled(&v))
-        .or_else(|| {
-            TUNING
-                .lock()
-                .ok()
-                .and_then(|t| t.0.as_deref().and_then(spelled))
-        })
+        .or_else(|| TUNING.with_borrow(|t| t.api.as_deref().and_then(spelled)))
 }
 
-/// The workspace record's wire and reply cap (`api`, `max_tokens`), set when
-/// the seat is created; the environment variables override them.
-static TUNING: Mutex<(Option<String>, Option<u64>)> = Mutex::new((None, None));
+thread_local! {
+    // An editor or CLI owns its settings. Each queued turn carries a
+    // snapshot to its HTTP worker, so other seats cannot change it.
+    static TUNING: std::cell::RefCell<crate::session::PairTuning> = Default::default();
+}
 
-pub(crate) fn configure(api: Option<&str>, max_tokens: Option<u64>) {
-    if let Ok(mut t) = TUNING.lock() {
-        *t = (api.map(str::to_owned), max_tokens);
-    }
+pub(crate) fn configure(tuning: &crate::session::PairTuning) {
+    TUNING.with_borrow_mut(|t| t.clone_from(tuning));
+}
+
+pub(super) fn turn_tuning() -> crate::session::PairTuning {
+    TUNING.with_borrow(Clone::clone)
 }
 
 /// Whether a 404 means "this server has no such route" rather than "the
@@ -654,11 +653,7 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let outcome = failure.unwrap_or("ok");
-    let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    else {
+    let Ok(mut f) = open_reply_log(std::path::Path::new(&path)) else {
         return;
     };
     if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
@@ -668,6 +663,66 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
         f,
         "===== request @{secs} {base_url} =====\n{asked}\n===== reply [{outcome}] =====\n{reply}\n===== end ====="
     );
+}
+
+/// Raw prompts and replies belong to the user running the navigator.
+fn open_reply_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn raw_pair_logs_are_private_and_refuse_shared_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turn.log");
+    let log = open_reply_log(&path).unwrap();
+    assert_eq!(log.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let link = dir.path().join("linked");
+    symlink(&path, &link).unwrap();
+    assert!(open_reply_log(&link).is_err());
+    log.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    assert!(open_reply_log(&path).is_err());
+}
+
+#[test]
+fn queued_tuning_is_independent_of_other_seats() {
+    let previous = turn_tuning();
+    let saved = crate::session::PairTuning {
+        max_tokens: Some(4321),
+        ..Default::default()
+    };
+    configure(&saved);
+    let snapshot = turn_tuning();
+    std::thread::spawn(move || {
+        assert_eq!(turn_tuning(), Default::default());
+        configure(&snapshot);
+        assert_eq!(turn_tuning().max_tokens, Some(4321));
+        configure(&Default::default());
+    })
+    .join()
+    .unwrap();
+    assert_eq!(turn_tuning(), saved);
+    configure(&previous);
 }
 
 /// Total wall-clock ceiling for one turn, enforced by the transport's
