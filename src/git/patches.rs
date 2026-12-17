@@ -187,7 +187,27 @@ pub fn apply_patch(
         }
         _ => retargeted,
     };
-    let patch = retargeted.as_str();
+    run_git_apply(path_str, &args, retargeted.as_str())
+}
+
+/// Apply `patch`, cut against the index's own current text (#1090), to the
+/// index as it is: `git apply --cached` with no rewriting, since its line
+/// numbers and every line's bytes already match the index. The caller has
+/// refused a filtered path (#1238), whose index text is not what it reads.
+pub(super) fn apply_patch_to_index(root: &Path, patch: &str) -> Result<String, String> {
+    let path_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8 workspace path".to_string())?;
+    run_git_apply(
+        path_str,
+        &["apply", "--whitespace=nowarn", "--cached", "-"],
+        patch,
+    )
+}
+
+/// Run `git <args>` in `path_str` with `patch` on stdin, logged to the
+/// OUTPUT panel's Git channel; git's verbatim error on failure.
+fn run_git_apply(path_str: &str, args: &[&str], patch: &str) -> Result<String, String> {
     crate::output::push(
         crate::output::CHANNEL_GIT,
         crate::output::OutputLevel::Info,
@@ -195,7 +215,7 @@ pub fn apply_patch(
     );
     let mut child = Git::new()
         .at(path_str)
-        .args(&args)
+        .args(args)
         .into_command()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
