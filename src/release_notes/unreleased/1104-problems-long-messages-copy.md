@@ -1,0 +1,1 @@
+- Long PROBLEMS rows now truncate their message with `…` so `[Ln, Col]` (and the file name in Flat mode) stay visible, hovering a row shows the full diagnostic message and location in a tooltip, and the row right-click menu now includes Copy and Copy Message.
