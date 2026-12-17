@@ -3426,10 +3426,16 @@ fn leaving_a_comment_reply_keeps_the_draft() {
         app.editor.reply_drafts.get(&4).map(String::as_str),
         Some("half-typed")
     );
+    // A frame with a different file's review boxes loaded.
+    let _ = draw_buffer(&mut app, 120, 40);
     let f = app.editor.focus_for_comment(4);
     assert_eq!(f.reply, "half-typed");
     assert_eq!(f.cursor, 10);
     assert!(app.editor.reply_drafts.is_empty());
+    app.editor.comment_focus = Some(f);
+    app.editor.release_comment_focus();
+    app.ignore_comment_box(4);
+    assert!(!app.editor.reply_drafts.contains_key(&4));
 }
 
 /// Pasting into the Ask Navigator prompt (and any input prompt) fills the
