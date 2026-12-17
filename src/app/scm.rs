@@ -734,6 +734,12 @@ impl App {
         self.editor.overwrite = self.overwrite_mode;
         self.editor.whitespace_mode =
             whitespace_mode_in(&self.language_prefs, self.whitespace_mode, scope);
+        let wrap = self
+            .language_prefs
+            .get(scope)
+            .and_then(|p| p.word_wrap)
+            .unwrap_or(self.word_wrap);
+        self.editor.set_wrap_default(wrap);
         if !self.inline_blame_enabled {
             self.blame_refetch_queued = false;
             return;
