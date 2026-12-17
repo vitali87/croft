@@ -17147,6 +17147,34 @@ fn landed_syntax_and_semantic_passes_hold_no_spare_capacity() {
     }
 }
 
+/// #850: crossing the size boundary skips the wait even if the previous
+/// pass was fast. Check the handoff itself, independent of machine speed.
+#[test]
+fn large_edits_leave_highlighting_to_the_worker_after_a_fast_pass() {
+    let mut text = String::from("fn main() { let s = \"(x)\"; }\n// [ignored] ");
+    text.push_str(&"a".repeat(HIGHLIGHT_ASYNC_MIN_BYTES - 1 - text.len()));
+    let mut e = editor_with(&text);
+    e.set_language(Some(LangKind::Rust));
+    let before = e.highlight_generation();
+    e.highlight_budget = Some(std::time::Duration::from_secs(10));
+    e.highlight_cost = std::time::Duration::ZERO;
+    e.cursor_col = 3;
+    e.insert_char('x');
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_generation(), before);
+    e.insert_char('y');
+    assert_eq!(e.highlight_generation(), before);
+    e.await_highlight_pass(None);
+    assert!(!e.highlight_pending());
+    assert!(e.protected_current);
+
+    let mut fresh = editor_with(&e.lines.join("\n"));
+    fresh.set_language(Some(LangKind::Rust));
+    assert_eq!(span_tuples(&e.highlights), span_tuples(&fresh.highlights));
+    assert_eq!(e.bracket_colors, fresh.bracket_colors);
+    assert_eq!(e.protected_ranges, fresh.protected_ranges);
+}
+
 /// Async highlight passes coalesce edits made mid-pass into one follow-up pass,
 /// carry spans in the interim, and drop passes for a language the buffer left.
 #[test]
@@ -17279,6 +17307,7 @@ fn random_edits_keep_carried_colors_sound_and_settle_on_a_fresh_pass() {
             "{kind:?}: settled colors are a whole-buffer pass's"
         );
         assert_eq!(e.bracket_colors, fresh.bracket_colors, "{kind:?}");
+        assert_eq!(e.protected_ranges, fresh.protected_ranges, "{kind:?}");
     }
 }
 
