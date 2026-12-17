@@ -95,10 +95,32 @@ impl Widget for &mut PtyTerminal {
         // The first frame cannot hit the cache. On later draws a busy
         // reader also means a miss, never an extra wait just to sample a key.
         let pane_key_opt = (|| {
-            if !self.render_scratch.pane_painted {
+            let can_cache_pane = area.width > 0
+                && area.height > 0
+                && self.selection.is_none()
+                && self.copy_cursor.is_none()
+                && self.search_needle.is_none()
+                && self.current_match.is_none()
+                && self.annotations.is_empty()
+                && self.hints.is_none()
+                && self.theme.ambient_glow().is_none();
+            if !can_cache_pane {
+                return None;
+            }
+            // Reserve the cells alongside the other first-draw scratch buffers.
+            // The next frame can populate them without allocating or taking
+            // any cache-only locks on the first draw.
+            if self.render_scratch.pane_cache_cells.capacity() == 0 {
+                let cells = usize::from(area.width) * usize::from(area.height);
+                if cells <= buf.content.len() {
+                    self.render_scratch.pane_cache_cells.reserve_exact(cells);
+                }
                 return None;
             }
             let progress_now = *self.progress.try_lock().ok()?;
+            if matches!(progress_now, Some((3, _))) {
+                return None;
+            }
             let pty_gen_fast = self.pty_output_bytes.load(Ordering::Acquire);
             let trigger_ptr_fast = {
                 let triggers = self.triggers.try_lock().ok()?;
@@ -110,19 +132,9 @@ impl Widget for &mut PtyTerminal {
             } else {
                 0
             };
-            let can_cache_pane = area.width > 0
-                && area.height > 0
-                && self.selection.is_none()
-                && self.copy_cursor.is_none()
-                && self.search_needle.is_none()
-                && self.current_match.is_none()
-                && self.annotations.is_empty()
-                && self.hints.is_none()
-                && !matches!(progress_now, Some((3, _)))
-                && self.theme.ambient_glow().is_none();
             // A cold pane needs only the full draw's sample. Fill grid fields
             // below while testing a cache hit, or after rendering on a miss.
-            can_cache_pane.then_some(PaneCacheKey {
+            Some(PaneCacheKey {
                 area,
                 pty_gen: pty_gen_fast,
                 display_offset: 0,
@@ -949,7 +961,6 @@ impl Widget for &mut PtyTerminal {
         }
         // Snapshot the rendered pane cells into the retained pane cache if this
         // render was cache-eligible and no newer PTY bytes arrived mid-render.
-        self.render_scratch.pane_painted = true;
         if let Some(mut key) = pane_key_opt
             && alt_screen_now == alt_screen
         {
