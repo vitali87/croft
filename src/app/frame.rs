@@ -422,11 +422,16 @@ impl App {
     /// own caret block in the query; no pane's caret shows there either
     /// (#2669).
     pub(super) fn quick_input_owns_caret(&self) -> bool {
-        self.theme.surfaces().is_some()
-            && (self.command_palette.is_some()
-                || self.file_finder.is_some()
-                || self.list_picker.is_some()
-                || self.input_prompt.is_some())
+        // The one-line input prompt hands the terminal's caret to its field
+        // on every theme; the other quick inputs only on a `surfaces` one.
+        self.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.last_caret.is_some())
+            || (self.theme.surfaces().is_some()
+                && (self.command_palette.is_some()
+                    || self.file_finder.is_some()
+                    || self.list_picker.is_some()
+                    || self.input_prompt.is_some()))
     }
 
     /// Where the terminal's caret goes while a quick input is open: the
@@ -1067,18 +1072,22 @@ impl App {
                     }
                 }
             }
-            // A focused box that vanished (ignored elsewhere, cleared, or
-            // re-anchored away) releases the keyboard back to the buffer.
+            if let Some(id) = self.reveal_box.take() {
+                self.editor.reveal_comment_box(id);
+            }
+            self.editor.comment_waiting = self.reply_waiting;
+            // Review boxes are loaded one file at a time. Losing sight of
+            // a thread must not discard a reply while its file is hidden.
             if let Some(focus) = &self.editor.comment_focus
                 && !self.editor.comment_boxes.iter().any(|b| b.id == focus.id)
             {
-                self.editor.comment_focus = None;
+                self.editor.release_comment_focus();
             }
             for group in self.editor_layout.inactive_groups_mut() {
                 for ed in &mut group.editors {
                     ed.stream_stop_line = None;
                     ed.comment_boxes.clear();
-                    ed.comment_focus = None;
+                    ed.release_comment_focus();
                 }
             }
             // Render the editor group layout tree. The active group is hoisted
