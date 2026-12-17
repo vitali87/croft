@@ -4681,7 +4681,7 @@ pub(crate) mod tests {
         formatted_report_with_grid(dir, name, date1904, date_serial, None)
     }
 
-    fn formatted_report_with_grid(
+    pub(crate) fn formatted_report_with_grid(
         dir: &Path,
         name: &str,
         date1904: bool,
@@ -4833,39 +4833,6 @@ pub(crate) mod tests {
         assert!(saved.contains("<v>42</v>"));
         assert!(saved.contains("<v>12</v>"));
         assert_eq!(saved.matches("<v>").count(), 2);
-    }
-
-    #[test]
-    fn xlsx_backups_keep_workbook_addresses_across_grid_origin_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = formatted_report_with_grid(
-            dir.path(),
-            "restore.xlsx",
-            false,
-            "",
-            Some(
-                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
-                <row r="1"><c r="A1"><f>B3+1</f></c></row>
-                <row r="2"><c r="B2"><v>11</v></c></row>
-                <row r="3"><c r="B3"><v>22</v></c></row>
-            </sheetData></worksheet>"#,
-            ),
-        );
-        let mut ed = crate::widgets::editor::Editor::new();
-        ed.sheet = Some(open_sheet(&file).unwrap());
-        let data = &ed.sheet.as_ref().unwrap().sheets[0];
-        assert_eq!(data.origin, (0, 0));
-        assert_eq!(data.value_origin, Some((1, 1)));
-        let name = data.name.clone();
-        let legacy = [(name.clone(), 0, 0, String::from("55"))];
-        assert!(ed.restore_sheet_edits(None, &legacy, false).is_empty());
-        assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(1, 1), "55");
-        let (_, cells) = ed.sheet_backup().unwrap();
-        assert_eq!(cells, [(name, 1, 1, String::from("55"))]);
-        let data = &mut ed.sheet.as_mut().unwrap().sheets[0];
-        data.origin = (1, 1);
-        assert!(ed.restore_sheet_edits(None, &cells, true).is_empty());
-        assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(0, 0), "55");
     }
 
     #[test]
