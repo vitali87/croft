@@ -3666,6 +3666,60 @@ fn xlsx_manual_consent_precedes_writes_and_bulk_saves_never_confirm() {
 }
 
 #[test]
+fn xlsx_disk_confirmation_never_overwrites_a_new_formula_or_clears_manual_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for manual in [false, true] {
+        let write = |formula: &str| {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+            <row r="1"><c r="A1"><v>1</v></c></row>
+            <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>{formula}</f><v>6</v></c></row>
+            </sheetData></worksheet>"#
+            );
+            crate::sheet::tests::formatted_report_with_calc(
+                dir.path(),
+                "conflict.xlsx",
+                false,
+                "",
+                Some(&xml),
+                manual,
+            )
+        };
+        let path = write("A2*2");
+        let mut ed = Editor::new();
+        ed.open(&path).unwrap();
+        let col = usize::from(!manual);
+        let view = ed.sheet.as_mut().unwrap();
+        view.sheets[0].set_cell(0, col, String::from("9"));
+        view.cell_edits.push((0, 0, col));
+        view.dirty = true;
+        ed.set_dirty(true);
+        assert_eq!(ed.sheet_save(false, true).is_err(), manual);
+        assert!(ed.dirty);
+        write("A2*3+100");
+        assert!(matches!(
+            ed.sheet_save(false, true),
+            Ok(SaveOutcome::DiskConflict)
+        ));
+        write("A2*4+200");
+        assert!(matches!(
+            ed.sheet_save(true, true),
+            Ok(SaveOutcome::DiskConflict)
+        ));
+        let before = std::fs::read(&path).unwrap();
+        assert_eq!(ed.sheet_save(true, true).is_err(), manual);
+        assert!(ed.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        ed.sheet_save(false, true).unwrap();
+        assert!(!ed.dirty);
+        assert_eq!(
+            crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, col),
+            "9"
+        );
+    }
+}
+
+#[test]
 fn xlsx_array_edits_remain_pending_while_neighboring_cells_save() {
     let dir = tempfile::tempdir().unwrap();
     let path = crate::sheet::tests::formatted_report_with_grid(
@@ -3701,6 +3755,14 @@ fn xlsx_array_edits_remain_pending_while_neighboring_cells_save() {
             "4"
         );
     }
+    let (_, cells) = ed.sheet_backup().unwrap();
+    let mut reopened = Editor::new();
+    reopened.open(&path).unwrap();
+    assert!(reopened.restore_sheet_edits(None, &cells, true).is_empty());
+    assert_eq!(reopened.sheet.as_ref().unwrap().sheets[0].cell(1, 3), "55");
+    reopened.sheet_save(false, true).unwrap();
+    assert!(reopened.dirty);
+    assert!(reopened.status.contains("Report!D3"));
 }
 
 #[test]

@@ -1973,7 +1973,8 @@ impl Editor {
             }
             _ => anyhow::bail!("This workbook format is read-only (xls/ods/xlsb)"),
         };
-        if !force && self.disk_changed_externally() {
+        let disk_changed = self.disk_changed_externally();
+        if delim.is_some() && !force && disk_changed {
             self.disk_conflict = true;
             return Ok(SaveOutcome::DiskConflict);
         }
@@ -1999,20 +2000,44 @@ impl Editor {
                 self.status = format!("Saved {}", path.display());
             }
             None => {
-                // Save All and Save and Close never grant consent. Direct
-                // saves can acknowledge only warnings in this workbook.
+                // Disk changes, formula replacement and clearing manual
+                // results each require their own confirmation. Use the
+                // exact bytes about to be patched, even if the stamp was reused.
+                let stamp = Self::disk_stamp_of(&path);
+                let raw = std::fs::read(&path)?;
+                let revision = crate::sheet::workbook_revision(&raw);
+                if disk_changed
+                    || view.conflict_revision.is_some()
+                    || view.warning_revision.is_some_and(|old| old != revision)
+                {
+                    view.warning_revision = None;
+                    view.confirm_formulas = false;
+                    view.confirm_manual = false;
+                    if !(direct_save && force && view.conflict_revision == Some(revision)) {
+                        self.disk_conflict = true;
+                        view.conflict_revision = Some(revision);
+                        return Ok(SaveOutcome::DiskConflict);
+                    }
+                    view.conflict_revision = None;
+                    self.disk_stamp = stamp;
+                    self.disk_conflict = false;
+                }
                 let overwrite_formulas = direct_save && view.confirm_formulas;
                 let allow_manual = direct_save && view.confirm_manual;
-                let report = match crate::sheet::save_xlsx_edits(
+                let report = match crate::sheet::save_xlsx_snapshot(
                     &path,
                     &view.sheets,
                     &view.cell_edits,
                     overwrite_formulas,
                     allow_manual,
+                    &raw,
+                    &mut crate::sheet::FormulaBudget::new(),
                 ) {
                     Ok(report) => report,
                     Err(e) if e == crate::sheet::CONFIRM_MANUAL_RECALC => {
                         view.confirm_manual = direct_save;
+                        view.confirm_formulas = overwrite_formulas;
+                        view.warning_revision = direct_save.then_some(revision);
                         if direct_save {
                             anyhow::bail!("{e} Save again to confirm.");
                         }
@@ -2022,6 +2047,7 @@ impl Editor {
                 };
                 view.confirm_manual = false;
                 view.confirm_formulas = direct_save && !report.formula_skipped.is_empty();
+                view.warning_revision = view.confirm_formulas.then_some(report.revision);
                 if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
                     view.dirty = false;
@@ -2062,7 +2088,7 @@ impl Editor {
                 }
                 if !report.array_blocked.is_empty() {
                     self.status = format!(
-                        "Saved {} cells. Array formula edits remain unsaved ({})",
+                        "Saved {} cells. Array or data table edits remain unsaved ({})",
                         report.written,
                         report.array_blocked.join(", ")
                     );
