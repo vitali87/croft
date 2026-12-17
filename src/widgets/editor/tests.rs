@@ -19921,6 +19921,53 @@ fn sheet_grid_keeps_readable_contrast_across_all_bundled_themes() {
     }
 }
 
+/// Closing the active tab goes back to the tab that was active before it (as
+/// VS Code does), not to the neighbour that slides into its place; closing a
+/// tab that is not active leaves the active one alone.
+#[test]
+fn closing_the_active_tab_activates_the_previously_active_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tabs = EditorTabs::new();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        let p = tmp.path().join(name);
+        std::fs::write(&p, "x\n").unwrap();
+        tabs.open_in_new_tab(&p).unwrap();
+        tabs.sync_recent();
+    }
+    let name = |t: &EditorTabs| {
+        t.editors[t.active]
+            .path
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_owned()
+    };
+    // Tabs: [blank?]a b c d; active d. Visit b, then c.
+    let at = |t: &EditorTabs, n: &str| {
+        t.editors
+            .iter()
+            .position(|e| e.path.as_ref().is_some_and(|p| p.ends_with(n)))
+            .unwrap()
+    };
+    tabs.active = at(&tabs, "b.txt");
+    tabs.sync_recent();
+    tabs.active = at(&tabs, "c.txt");
+    tabs.sync_recent();
+    // Closing c returns to b (not to d, which slid into c's slot).
+    let c = tabs.active;
+    tabs.close_tab(c);
+    assert_eq!(name(&tabs), "b.txt");
+    // Closing b returns to d (the one active before b was visited).
+    let b = tabs.active;
+    tabs.close_tab(b);
+    assert_eq!(name(&tabs), "d.txt");
+    // Closing a tab that is not active leaves the active tab alone.
+    let a = at(&tabs, "a.txt");
+    tabs.close_tab(a);
+    assert_eq!(name(&tabs), "d.txt");
+}
+
 /// #1017: when a multi-line selection ends at column 0 of the next line (as
 /// Shift+Down produces), every line command excludes that trailing line and
 /// keeps the selection attached to the moved/duplicated lines.
