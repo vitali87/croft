@@ -339,6 +339,67 @@ impl App {
         self.pending_test_debug = None;
         // Its names belong to the old project (#1535).
         self.last_test_run = None;
+        self.sync_test_failure_diagnostics();
+    }
+
+    /// Replace this runner's diagnostics, retaining any reports from
+    /// language servers and any cases outside a scoped rerun.
+    fn sync_test_failure_diagnostics(&mut self) -> bool {
+        use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+        let mut by_file = std::collections::BTreeMap::<PathBuf, Vec<Diagnostic>>::new();
+        for name in self.testing.failed_names() {
+            let Some(failure) = self.testing.failure(&name) else {
+                continue;
+            };
+            let Some((file, line)) = &failure.site else {
+                continue;
+            };
+            let row = line.saturating_sub(1);
+            by_file.entry(file.clone()).or_default().push(Diagnostic {
+                start_line: row,
+                start_char: 0,
+                end_line: row,
+                end_char: u16::MAX as u32,
+                severity: DiagnosticSeverity::Error,
+                message: format!("{}: {}", crate::testing::leaf_name(&name), failure.reason),
+                tags: Default::default(),
+                code: None,
+                origin: None,
+            });
+        }
+        let mut affected = Vec::new();
+        for (path, sources) in &mut self.lsp.diagnostics {
+            if let Some(old) = sources.get(TEST_RUNNER_DIAG_SOURCE) {
+                if by_file.get(path) == Some(old) {
+                    by_file.remove(path);
+                } else {
+                    sources.remove(TEST_RUNNER_DIAG_SOURCE);
+                    if !by_file.contains_key(path) {
+                        affected.push(path.clone());
+                    }
+                }
+            }
+        }
+        self.lsp
+            .diagnostics
+            .retain(|_, sources| !sources.is_empty());
+        for (file, diags) in by_file {
+            affected.push(file.clone());
+            self.lsp
+                .diagnostics
+                .entry(file)
+                .or_default()
+                .insert(TEST_RUNNER_DIAG_SOURCE.into(), diags);
+        }
+        if affected.is_empty() {
+            return false;
+        }
+        for path in &affected {
+            self.show_merged_diagnostics(path);
+        }
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+        true
     }
 
     /// Run everything with the runner's coverage tool (#263). Results
@@ -489,6 +550,9 @@ impl App {
         // "Running …" status (#856).
         let finished = self.testing.take_finished();
         let mut changed = self.announce_test_run_end(finished);
+        if finished.is_some() {
+            changed |= self.sync_test_failure_diagnostics();
+        }
         self.speak_test_run_end(finished, changed);
         if let Some(ok) = finished
             && self.testing.watch.finished(ok) == WatchNotice::NewlyRed
@@ -572,6 +636,18 @@ impl App {
     /// a whole-workspace walk, so it runs on a background thread and the jump
     /// lands via the drain in [`Self::sync_explorer_panels`].
     pub(super) fn jump_to_test_source(&mut self, name: String) {
+        if let Some(failure) = self.testing.failure(&name)
+            && let Some((file, line)) = &failure.site
+        {
+            let status = format!(
+                "Failed {}: {}",
+                crate::testing::leaf_name(&name),
+                failure.reason
+            );
+            self.go_to_definition(file.clone(), line.saturating_sub(1), 0);
+            self.status = status;
+            return;
+        }
         let root = self.active_test_root.clone();
         let tx = self.test_jump_tx.clone();
         self.status = format!("Locating test {name}");
@@ -2969,6 +3045,10 @@ pub(super) const LIVE_RUN_STOPPED: &str =
 
 /// The status when the test runner crashed with a run in flight (#2592).
 pub(super) const TEST_RUNNER_CRASHED: &str = "Test run stopped: the test runner crashed";
+
+/// Diagnostic source name under which failed-test assertion locations and
+/// reasons are published to PROBLEMS and open editors (#982).
+const TEST_RUNNER_DIAG_SOURCE: &str = "Test Runner";
 
 /// The status when the test runner crashed again soon after a restart and
 /// waits for the next run to start it (#2592).
