@@ -3240,6 +3240,16 @@ pub struct App {
     /// True while the zoxide popup is picking a folder to ADD to the
     /// workspace (#147) rather than re-rooting; reset on close.
     pub zoxide_add_folder: bool,
+    /// Lists the folder a path typed into the popup names (#949), for the
+    /// newest query: a mount that does not answer holds up only the
+    /// listing stuck on it, without a thread per key piling on.
+    zoxide_path_lister: PathLister,
+    /// Checks the folder an Enter in the popup takes, the highlighted row
+    /// or a typed path, off the input thread (#949), for the newest Enter.
+    zoxide_path_checker: PathChecker,
+    /// The Enter waiting on [`Self::zoxide_path_checker`] (#949); closing
+    /// the popup or editing the text lets go of it.
+    zoxide_path_check: Option<WaitingEnter>,
     pub branch_picker: Option<crate::widgets::branch_picker::BranchPicker>,
     /// Why the branch picker is open, so its Enter dispatches the right
     /// verb (checkout vs merge vs rebase vs delete vs create-from base).
@@ -4452,6 +4462,9 @@ impl App {
             watch_baseline_pending: false,
             zoxide_jump: None,
             zoxide_add_folder: false,
+            zoxide_path_lister: path_lister(),
+            zoxide_path_checker: path_checker(),
+            zoxide_path_check: None,
             branch_picker: None,
             branch_purpose: BranchPurpose::Checkout,
             blocked_switch: None,
@@ -5627,6 +5640,7 @@ pub fn run(
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
+    let mut defer_recovery = false;
     if let Some(session_path) = restore_session.as_ref() {
         match crate::session_state::SessionState::load(session_path) {
             Ok(state) => {
@@ -5658,8 +5672,15 @@ pub fn run(
         // the last clean exit saved brings back its tabs when hot exit had
         // none, and its bookmarks either way; it is read once the first
         // frame is up, off this thread.
-        let restored = app.restore_hot_exit();
-        app.read_saved_session(!restored);
+        // An orphan can contain a workbook. Do not parse its worksheet
+        // styles or consume the backup until the first frame is visible.
+        defer_recovery = app
+            .hot_exit_dir
+            .as_deref()
+            .is_some_and(|dir| !crate::hot_exit::orphaned(dir, app.workspace_root()).is_empty());
+        if !defer_recovery {
+            app.read_saved_session(true);
+        }
     }
     crate::startup_trace::mark("session restored");
     // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
@@ -5678,6 +5699,10 @@ pub fn run(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
     let mut launch = Some(|app: &mut App| {
+        if defer_recovery {
+            let restored = app.restore_hot_exit();
+            app.read_saved_session(!restored);
+        }
         // `croft <root> --open-file <path>`: open the handed-off file (used by the
         // new window that Move / Copy into New Window spawns).
         if let Some(file) = open_file.as_ref() {
@@ -5693,7 +5718,10 @@ pub fn run(
             app.land_launch_focus(&focus);
         }
     });
-    if !defer_sheet && let Some(open) = launch.take() {
+    if !defer_sheet
+        && !defer_recovery
+        && let Some(open) = launch.take()
+    {
         open(&mut app);
     }
     app.start_update_watch_if_remote();
@@ -6468,6 +6496,9 @@ fn main_loop(
             if let Some(open) = launch.take() {
                 open(app);
                 needs_redraw = true;
+                // Paint the restored editor before polling or dispatching
+                // queued keys against a screen the user has not seen.
+                continue;
             }
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;

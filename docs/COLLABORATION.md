@@ -23,6 +23,14 @@ croft ls                         # list running persistent sessions
 * Sessions started by an older croft under dtach keep reattaching through dtach
   until they end.
 
+### Navigator memory
+
+`croft pair` keeps the navigator's conversation between runs, per workspace and seat name. A
+`local` model gets its last three exchanges back (stored under croft's state directory, in
+`pair/`); older ones are dropped because each carried a now-stale copy of the buffer. The `claude`
+provider resumes its own session, so the CLI's usual context management applies. Set
+`CROFT_PAIR_HISTORY=fresh` to discard it and start over, or `CROFT_PAIR_HISTORY=off` to disable it.
+
 ## Shared sessions
 
 Several people (or several of your own windows) can `croft attach` the same
@@ -257,6 +265,15 @@ needs nothing extra: when `/v1/messages` answers a plain 404 ("Not Found", no mo
 body), croft retries the turn on `/v1/chat/completions` and remembers that for the session.
 `CROFT_PAIR_API=openai` (or `anthropic`) pins the wire and skips the probe. Reasoning models'
 `reasoning_content` is ignored; only the answer is fenced.
+
+**Context window.** A local model has a fixed window (whatever the server was started with) and
+croft cannot read it from every server, so declare it: `croft pair --provider local --model <m>
+--context 131072` (kept in the pair record; later `croft pair` runs inherit it). croft then keeps
+the conversation inside it: it estimates tokens pessimistically (about 3 bytes per token), drops the
+oldest exchanges first (whole, newest turn kept), reports the trim and a "context is N% full" warning
+at 80% in the OUTPUT panel, and refuses a single turn that cannot fit even alone, telling you to ask
+about a smaller selection or raise the
+limit. Room for the answer (up to 8192 tokens, a quarter of a small window) is always kept free.
 
 * Local turns go straight to `/v1/messages` with a minimal payload. The claude
   CLI's ~213 KB tool-schema prefill is exactly what local servers choke on.

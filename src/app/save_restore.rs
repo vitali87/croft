@@ -366,6 +366,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                workbook_coordinates: false,
             });
         }
         // The other editor groups too: their tabs are not in `self.editor`,
@@ -413,6 +414,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 });
             }
         }
@@ -690,7 +692,8 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied = ed.restore_sheet_edits(unsaved, &tab.sheet_cells);
+            let unapplied =
+                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
