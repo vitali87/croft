@@ -63,8 +63,8 @@ pub struct BranchInfo {
     /// remote-tracking branch.
     pub display: String,
     /// The branch's own name: the local name, or a remote branch's name
-    /// without its remote (`feat` for `upstream/feat`). What merge, rebase,
-    /// delete and create-from act on.
+    /// without its remote (`feat` for `upstream/feat`). Used when creating a
+    /// local tracking branch. Existing-ref actions use `track` for remotes.
     pub checkout_name: String,
     /// True for the branch currently checked out (marked in the picker,
     /// never offered as a checkout target).
@@ -84,16 +84,28 @@ pub struct BranchInfo {
 /// remote ref in `track`, so selecting `upstream/foo` runs `git switch
 /// --track upstream/foo` and the new local branch tracks that remote.
 pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
+    branch_choices(root, false)
+}
+
+/// Merge, rebase and create-from need the fetched tip even when the
+/// local copy has the same short name. Prefer the checked-out branch's
+/// upstream over a stale local branch with a similar name (#988).
+pub fn list_branch_bases(root: &Path) -> Result<Vec<BranchInfo>, String> {
+    branch_choices(root, true)
+}
+
+fn branch_choices(root: &Path, bases: bool) -> Result<Vec<BranchInfo>, String> {
     let locals_raw = run_git(
         root,
         &[
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname:short)%09%(HEAD)",
+            "--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream)",
             "refs/heads",
         ],
     )
     .map_err(|e| e.to_string())?;
+    let mut upstream = None;
     let mut branches: Vec<BranchInfo> = Vec::new();
     let mut local_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in locals_raw.lines() {
@@ -103,6 +115,9 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
             continue;
         }
         let is_current = parts.next().map(|m| m.trim() == "*").unwrap_or(false);
+        if is_current && bases {
+            upstream = parts.next().and_then(|r| r.strip_prefix("refs/remotes/"));
+        }
         local_names.insert(name.to_string());
         branches.push(BranchInfo {
             display: name.to_string(),
@@ -147,7 +162,7 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
             .find_map(|r| full.strip_prefix(r.as_str())?.strip_prefix('/'))
             .or_else(|| full.split_once('/').map(|(_, s)| s))
             .unwrap_or(full);
-        if local_names.contains(short) {
+        if !bases && local_names.contains(short) {
             continue;
         }
         branches.push(BranchInfo {
@@ -157,6 +172,13 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
             is_remote: true,
             track: Some(full.to_string()),
         });
+    }
+    if let Some(upstream) = upstream
+        && let Some(i) = branches
+            .iter()
+            .position(|b| b.track.as_deref() == Some(upstream))
+    {
+        branches[..=i].rotate_right(1);
     }
     Ok(branches)
 }
@@ -211,7 +233,38 @@ pub fn rename_branch(root: &Path, new_name: &str) -> Result<String, String> {
 /// refuses to drop unmerged work; the error is surfaced verbatim so the
 /// user can decide whether to force.
 pub fn delete_branch(root: &Path, name: &str) -> Result<String, String> {
-    run_mutation(root, &["branch", "-d", name])
+    run_mutation_with_env(root, &["branch", "-d", "--", name], &[ENGLISH_MESSAGES])
+}
+
+/// Record the exact local tip a force-delete prompt is about. A fetch
+/// or another client can move the branch while the prompt is open.
+pub fn local_branch_tip(root: &Path, name: &str) -> Option<String> {
+    run_git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ],
+    )
+    .ok()
+}
+
+/// Force-delete a local branch (`git branch -D <name>`) after the user
+/// confirms dropping unmerged commits (#988).
+pub fn force_delete_branch(root: &Path, name: &str, tip: &str) -> Result<String, String> {
+    if local_branch_tip(root, name).as_deref() != Some(tip) {
+        return Err(format!("branch '{name}' changed while confirming deletion"));
+    }
+    run_mutation(root, &["branch", "-D", "--", name])
+}
+
+/// Whether a `git branch -d` error indicates the branch still has unmerged
+/// commits (the prompt trigger for offering `git branch -D`, #988).
+pub fn is_unmerged_branch_error(err: &str) -> bool {
+    err.lines()
+        .any(|line| line.starts_with("error: ") && line.contains("not fully merged"))
 }
 
 /// Merge `branch` into the current branch (`git merge <branch>`).

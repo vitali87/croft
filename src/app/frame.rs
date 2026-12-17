@@ -2838,13 +2838,7 @@ impl App {
         if let Some(p) = &self.branch_picker {
             use super::scm::BranchPurpose;
             use crate::widgets::branch_picker::BranchAction;
-            let title = match self.branch_purpose {
-                BranchPurpose::Checkout => "Checkout / Create Branch",
-                BranchPurpose::CreateFrom => "Create Branch from",
-                BranchPurpose::Delete => "Delete Branch",
-                BranchPurpose::Merge => "Merge Branch",
-                BranchPurpose::Rebase => "Rebase onto Branch",
-            };
+            let title = self.branch_purpose.title();
             let item = if self.branch_purpose == BranchPurpose::Checkout {
                 p.selected_action().map(|a| match a {
                     BranchAction::Checkout(name) | BranchAction::Track { name, .. } => name,

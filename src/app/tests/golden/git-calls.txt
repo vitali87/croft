@@ -369,7 +369,14 @@ git -C <repo> symbolic-ref --short refs/remotes/origin/HEAD
 git -C <repo> rev-parse --verify --quiet main
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## list_branches
-git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:short)%09%(HEAD)' refs/heads
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream)' refs/heads
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname)%09%(symref)' refs/remotes
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> remote
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+## list_branch_bases
+git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname:lstrip=2)%09%(HEAD)%09%(upstream)' refs/heads
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> for-each-ref --sort=-committerdate '--format=%(refname)%09%(symref)' refs/remotes
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
@@ -397,7 +404,15 @@ git -C <repo> switch -c feature-local --track origin/feature
 git -C <repo> switch main
     in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
 ## delete_branch
-git -C <repo> branch -d topic-renamed
+git -C <repo> branch -d -- topic-renamed
+    in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
+## local_branch_tip
+git -C <repo> rev-parse --verify --quiet refs/heads/from-v1
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+## force_delete_branch
+git -C <repo> rev-parse --verify --quiet refs/heads/from-v1
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> branch -D -- from-v1
     in croft's folder | env GIT_TERMINAL_PROMPT=0 | stdin nowhere | stdout pipe | stderr pipe | own session
 ## merge_branch
 git -C <repo> merge feature
