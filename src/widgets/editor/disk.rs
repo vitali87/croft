@@ -386,9 +386,38 @@ impl Editor {
             {
                 return Ok(());
             }
-            let head_bom_text = encoding_rs::Encoding::for_bom(&head).is_some();
+            let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
+            let head_bom_text = head_bom.is_some();
             if !head_bom_text && is_binary(&head) {
                 return self.open_hex(path);
+            }
+            // Over-limit plain-text files (#935) open in the windowed read-only
+            // log viewer instead of hitting a "File too large" dead end; an
+            // explicit Reopen as Text (`force_text`) keeps the in-memory cap.
+            // The file is decoded as `load_text` would decode it: its BOM,
+            // else its declared encoding (a remembered choice, `.editorconfig`
+            // or `files_encoding`), else UTF-8. LogView splits lines on `\n`
+            // bytes, so an encoding where that byte is not always a line break
+            // (UTF-16, ISO-2022-JP) keeps an explicit refusal rather than
+            // rendering NULs and broken line splits.
+            if !self.force_text {
+                let enc = head_bom
+                    .or_else(|| {
+                        crate::file_encoding::declared_for(
+                            path,
+                            &crate::editorconfig::for_file(path),
+                        )
+                        .map(|c| c.encoding)
+                    })
+                    .unwrap_or(encoding_rs::UTF_8);
+                if !enc.is_ascii_compatible() {
+                    anyhow::bail!(
+                        "File too large ({} bytes; {} encoding is not supported by the windowed viewer)",
+                        meta.len(),
+                        enc.name()
+                    );
+                }
+                return self.open_large_text_log(path, enc);
             }
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
@@ -774,6 +803,17 @@ impl Editor {
     /// history, which would put the file's text back under the restored
     /// edits, and the authorship map, which described the file's lines.
     pub fn restore_unsaved_text(&mut self, text: &str) {
+        // If the disk file grew past MAX_FILE_BYTES while croft was closed and
+        // reopened in the read-only windowed log/hex viewer (#935), clear the
+        // viewer so the restored unsaved text remains visible and editable.
+        self.log = None;
+        self.hex = None;
+        if self.lang.is_none() {
+            self.lang = self
+                .path
+                .as_deref()
+                .and_then(crate::highlight::lang_for_path);
+        }
         self.lines = text.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
