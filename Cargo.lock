@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.264"
+version = "0.2.271"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -736,6 +736,7 @@ dependencies = [
  "tree-sitter-yaml",
  "tui-input",
  "umya-spreadsheet",
+ "unicode-ident",
  "unicode-normalization",
  "unicode-segmentation",
  "unicode-width",
