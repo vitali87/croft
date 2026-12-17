@@ -2740,6 +2740,10 @@ const MODEL_LIST: &str = r#"{"object":"list","data":[
 #[test]
 fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
     let models = parse(MODEL_LIST);
     assert_eq!(models.len(), 6);
     let ds = &models[0];

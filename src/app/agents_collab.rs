@@ -144,6 +144,8 @@ pub(super) struct PairState {
     /// changes it, and the window that hosts the navigator then replaces its
     /// host.
     pub(super) seated_for: Option<SeatKey>,
+    /// The record and endpoint that supplied the pending or displayed choices.
+    pub(super) models_source: Option<(PathBuf, SeatKey)>,
     /// The model list a "Navigator: Choose Model" fetch is bringing back (the
     /// request runs off the UI thread; the tick opens the picker).
     pub(super) models_rx:
@@ -235,6 +237,7 @@ impl PairState {
             host: None,
             seated_for: None,
             models_rx: None,
+            models_source: None,
             record_path: crate::session::pair_record_path(root),
             socket: crate::session::collab_socket_path(root),
             host_lock_path: crate::session::pair_host_lock_path(root),
@@ -1164,6 +1167,9 @@ impl App {
     /// opens the picker when it lands.
     pub(super) fn choose_navigator_model(&mut self) {
         let record = crate::session::read_pair_record(&self.pair.record_path);
+        self.pair.models_source = record
+            .as_ref()
+            .map(|r| (self.pair.record_path.clone(), seat_key(r)));
         let base = record
             .as_ref()
             .filter(|r| r.provider.as_deref() == Some("local"))
@@ -1201,6 +1207,12 @@ impl App {
             Err(TryRecvError::Disconnected) => Err(String::from("the request failed")),
         };
         self.pair.models_rx = None;
+        let current = crate::session::read_pair_record(&self.pair.record_path)
+            .map(|r| (self.pair.record_path.clone(), seat_key(&r)));
+        if current != self.pair.models_source {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return true;
+        }
         match result {
             Ok(models) => self.open_navigator_model_picker(&models),
             Err(e) => self.status = format!("Navigator: cannot list models: {e}"),
@@ -1215,8 +1227,13 @@ impl App {
         models: &[crate::pair::models::ModelInfo],
     ) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
-        let current =
-            crate::session::read_pair_record(&self.pair.record_path).and_then(|r| r.model);
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        if self.pair.models_source.is_none() {
+            self.pair.models_source = record
+                .as_ref()
+                .map(|r| (self.pair.record_path.clone(), seat_key(r)));
+        }
+        let current = record.and_then(|r| r.model);
         let usable: Vec<_> = models.iter().filter(|m| m.usable()).collect();
         let labels = crate::pair::models::aligned_labels(&usable);
         let rows: Vec<ListRow> = usable
@@ -1251,6 +1268,12 @@ impl App {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
+        if self.pair.models_source.as_ref()
+            != Some(&(self.pair.record_path.clone(), seat_key(&record)))
+        {
+            self.status = String::from("Navigator: the endpoint changed, refresh the model list");
+            return;
+        }
         record.model = Some(model.to_string());
         if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
             self.status = format!("Navigator: cannot save the model: {e}");

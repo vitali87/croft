@@ -147,7 +147,10 @@ pub(crate) fn parse(body: &str) -> Vec<ModelInfo> {
             let price = |side: &str| m["cost"]["text"][side]["price"].as_f64();
             Some(ModelInfo {
                 id,
-                chat: m["type"].as_str().is_none_or(|t| t == "chat"),
+                // Anthropic's list marks every model object `"type": "model"`.
+                chat: m["type"]
+                    .as_str()
+                    .is_none_or(|t| t == "chat" || t == "model"),
                 wire,
                 wire_base,
                 context: m["limit"]["context"].as_u64(),

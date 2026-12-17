@@ -623,6 +623,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         host,
         seated_for: _,
         models_rx,
+        models_source: _,
         record_path,
         socket,
         host_lock_path,
@@ -3558,6 +3559,13 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
         "the rest is kept"
     );
     assert!(app.status.contains("new"), "{}", app.status);
+    let mut changed = record;
+    changed.base_url = Some("http://localhost:2".to_string());
+    crate::session::write_pair_record(&app.pair.record_path, &changed).unwrap();
+    app.set_navigator_model("old");
+    assert!(app.status.contains("endpoint changed"));
+    let saved = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(saved.model.as_deref(), Some("new"));
 }
 
 /// A rewritten record (`croft pair --max-tokens N`) reaches the wire settings
