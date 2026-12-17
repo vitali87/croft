@@ -86,6 +86,12 @@ impl Pilot {
         }
     }
 
+    /// Block any further history commits before handing teardown to a
+    /// background thread. A replacement may start immediately.
+    pub(crate) fn retire(&self) {
+        history::retire(&self.stop);
+    }
+
     /// Tear the seat down: leave no stream badge behind, hang up, then reap.
     /// Claude: the real CLI does not reliably exit on stdin EOF (MCP
     /// teardown lingers), and the reader joins only when claude's stdout
@@ -273,7 +279,7 @@ pub(crate) fn seat_local(
     let session = connect_session(socket, name)?;
     let state = Arc::new(Mutex::new(PairState::new(session, events)));
     let stop = Arc::new(AtomicBool::new(false));
-    let (turns_tx, turns_rx) = std::sync::mpsc::channel::<String>();
+    let (turns_tx, turns_rx) = std::sync::mpsc::channel::<(String, crate::session::PairTuning)>();
     let (end_tx, turn_rx) = std::sync::mpsc::channel::<TurnEnd>();
     let sink = TurnSink::Local(turns_tx);
 
@@ -295,7 +301,11 @@ pub(crate) fn seat_local(
             // No fit here: a window can only be fitted with the new user
             // turn in place, or a trim could leave an assistant reply
             // without its question at the head of the conversation.
-            while let Ok(body) = turns_rx.recv() {
+            while let Ok((body, tuning)) = turns_rx.recv() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                local::configure(&tuning);
                 messages.push(json!({ "role": "user", "content": body }));
                 // One reserve per turn, read once: the fit and the reply
                 // ceiling must agree even if the tuning is rewritten between.

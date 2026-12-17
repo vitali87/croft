@@ -557,9 +557,11 @@ impl App {
             InputPrompt::new(
                 InputPurpose::ReloadConflict { paths },
                 title,
-                "type reload to discard your unsaved edits",
+                "type reload to discard edits, or compare to diff",
             )
-            .with_hint("reload + Enter discards your edits · anything else keeps them"),
+            .with_hint(
+                "reload + Enter discards your edits \u{b7} compare + Enter diffs disk vs buffer \u{b7} anything else keeps them",
+            ),
         );
     }
 

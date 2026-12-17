@@ -377,6 +377,12 @@ impl App {
                 }
                 true
             }
+            // Cmd+K Cmd+C: File: Compare Active File with Clipboard (#993).
+            // Must precede the plain Cmd+K C (Compare with Selected) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'c') => {
+                self.compare_active_file_with_clipboard();
+                true
+            }
             // Cmd+K C: diff the active file against the compare anchor.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'c') => {
                 match (self.compare_anchor.clone(), self.editor.path.clone()) {
@@ -582,6 +588,12 @@ impl App {
                     self.show_terminal = true;
                 }
                 self.restore_all_terminal_panes();
+                true
+            }
+            // Cmd+K Cmd+D: File: Compare Active File with Saved (#993). Must
+            // precede the plain Cmd+K D (Terminal: Open Scrollback) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'d') => {
+                self.compare_active_file_with_saved();
                 true
             }
             // Cmd+K D: dump the active terminal's scrollback into a scratch
@@ -1274,6 +1286,17 @@ impl App {
         // A focused comment-box reply field owns the keyboard: typing edits
         // the draft, Enter sends, Esc leaves, F4 hops on. Sits below the
         // real modals (palette, prompts) and above every editor key.
+        // Up/Down/PageUp/PageDown are not reply-field keys: they leave the
+        // box and move the caret, so a box scrolled out of sight (wheel,
+        // scrollbar) cannot keep swallowing the keyboard.
+        if self.editor.comment_focus.is_some()
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.editor.release_comment_focus();
+        }
         if self.editor.comment_focus.is_some() && self.focus == Pane::Editor {
             self.handle_comment_focus_key(key);
             return Ok(());

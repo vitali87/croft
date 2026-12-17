@@ -1443,7 +1443,7 @@ impl Editor {
 
     /// The text a save writes: the lines joined with the file's EOL, and
     /// the final newline the file had. An emptied buffer writes nothing.
-    pub(super) fn content_for_disk(&self) -> String {
+    pub fn content_for_disk(&self) -> String {
         let mut content = self.lines.join(self.eol.sequence());
         if self.final_newline && !content.is_empty() {
             content.push_str(self.eol.sequence());
