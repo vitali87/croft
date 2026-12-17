@@ -1538,6 +1538,17 @@ fn app_with_working_agent(root: &Path, hist: &Path, agent: &str) -> App {
 }
 
 fn set_working_agent(app: &mut App, agent: &str) {
+    // Files written during setup must demonstrably predate this agent,
+    // even when Linux gives every write in a clock tick the same stamp.
+    #[cfg(target_os = "linux")]
+    {
+        let setup = std::time::SystemTime::now();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_millis(100),
+            "a filesystem tick after the baseline fixtures",
+            || crate::agent_lane::baseline_clock() > setup,
+        );
+    }
     app.terminals[0].set_agent(Some(crate::agents::AgentLane {
         name: agent.to_string(),
         status: crate::agents::AgentStatus::Working,

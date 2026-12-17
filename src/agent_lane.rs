@@ -23,6 +23,26 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Earliest trusted wall-clock boundary for filesystem evidence. Linux
+/// timestamps writes using the coarse real-time clock. A file written
+/// just *after* SystemTime::now() can therefore have an *earlier* mtime.
+/// Reject that whole ambiguous tick when looking for pre-agent bytes.
+pub(crate) fn baseline_clock() -> std::time::SystemTime {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes one timespec into valid local storage.
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &mut ts) } == 0 {
+            return std::time::UNIX_EPOCH
+                + std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+        }
+    }
+    std::time::SystemTime::now()
+}
+
 /// One file in one agent's lane.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaneFile {
