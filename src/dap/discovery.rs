@@ -469,7 +469,10 @@ mod tests {
                     .into_iter()
                     .find(|t| t.pid == pid)
                     .map(|t| t.label);
-                label.is_some()
+                // A PID can be visible before the first complete argv sample.
+                label
+                    .as_ref()
+                    .is_some_and(|s| s.contains(&format!("-c {marker}")))
             },
         );
         let label = label.unwrap();

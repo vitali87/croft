@@ -167,6 +167,8 @@ editor | ctrl+k ctrl+6 | -
 editor | ctrl+k ctrl+7 | -
 editor | ctrl+k ctrl+8 | folded=11-14
 editor | ctrl+k ctrl+9 | -
+editor | ctrl+k ctrl+c | tabs=main.rs,*Clipboard ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: Clipboard ↔ main.rs"
+editor | ctrl+k ctrl+d | tabs=main.rs,*main.rs (on disk) ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: main.rs (on disk) ↔ main.rs"
 editor | ctrl+k ctrl+f | status="Select something to format"
 editor | ctrl+k ctrl+i | status="No hover information at the caret"
 editor | ctrl+k ctrl+j | -
@@ -256,7 +258,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -457,6 +459,8 @@ selection | ctrl+k ctrl+6 | -
 selection | ctrl+k ctrl+7 | -
 selection | ctrl+k ctrl+8 | folded=11-14
 selection | ctrl+k ctrl+9 | -
+selection | ctrl+k ctrl+c | tabs=main.rs,*Clipboard ↔ main.rs text=0L#811c9dc5 caret=0:0 sel=- status="Diff: Clipboard ↔ main.rs"
+selection | ctrl+k ctrl+d | tabs=main.rs,*main.rs (on disk) ↔ main.rs text=0L#811c9dc5 caret=0:0 sel=- status="Diff: main.rs (on disk) ↔ main.rs"
 selection | ctrl+k ctrl+f | status="No language server for this file"
 selection | ctrl+k ctrl+i | status="No hover information at the caret"
 selection | ctrl+k ctrl+j | -
@@ -546,7 +550,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -747,6 +751,8 @@ explorer | ctrl+k ctrl+6 | -
 explorer | ctrl+k ctrl+7 | -
 explorer | ctrl+k ctrl+8 | folded=11-14
 explorer | ctrl+k ctrl+9 | -
+explorer | ctrl+k ctrl+c | focus=editor tabs=main.rs,*Clipboard ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: Clipboard ↔ main.rs"
+explorer | ctrl+k ctrl+d | focus=editor tabs=main.rs,*main.rs (on disk) ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: main.rs (on disk) ↔ main.rs"
 explorer | ctrl+k ctrl+f | status="Select something to format"
 explorer | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 explorer | ctrl+k ctrl+j | -
@@ -836,7 +842,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -1036,6 +1042,8 @@ terminal | ctrl+k ctrl+6 | typed=0:"\u{b}\u{1e}"
 terminal | ctrl+k ctrl+7 | typed=0:"\u{b}\u{1f}"
 terminal | ctrl+k ctrl+8 | typed=0:"\u{b}\u{7f}"
 terminal | ctrl+k ctrl+9 | typed=0:"\u{b}"
+terminal | ctrl+k ctrl+c | typed=0:"\u{b}\u{3}"
+terminal | ctrl+k ctrl+d | typed=0:"\u{b}\u{4}"
 terminal | ctrl+k ctrl+f | status="Find in terminal: type to search, Enter next, Shift+Enter prev, Esc close" typed=0:"\u{b}" +terminal_find
 terminal | ctrl+k ctrl+i | typed=0:"\u{b}\t"
 terminal | ctrl+k ctrl+j | focus=editor panel=hidden typed=0:"\u{b}"
@@ -1125,7 +1133,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1326,6 +1334,8 @@ search | ctrl+k ctrl+6 | -
 search | ctrl+k ctrl+7 | -
 search | ctrl+k ctrl+8 | folded=11-14
 search | ctrl+k ctrl+9 | -
+search | ctrl+k ctrl+c | focus=editor tabs=main.rs,*Clipboard ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: Clipboard ↔ main.rs" search="total" hits=4@0
+search | ctrl+k ctrl+d | focus=editor tabs=main.rs,*main.rs (on disk) ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: main.rs (on disk) ↔ main.rs" search="total" hits=4@0
 search | ctrl+k ctrl+f | status="Select something to format"
 search | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 search | ctrl+k ctrl+j | -
@@ -1415,7 +1425,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1616,6 +1626,8 @@ scm | ctrl+k ctrl+6 | -
 scm | ctrl+k ctrl+7 | -
 scm | ctrl+k ctrl+8 | folded=11-14
 scm | ctrl+k ctrl+9 | -
+scm | ctrl+k ctrl+c | focus=editor tabs=main.rs,*Clipboard ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: Clipboard ↔ main.rs" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+k ctrl+d | focus=editor tabs=main.rs,*main.rs (on disk) ↔ main.rs text=0L#811c9dc5 caret=0:0 status="Diff: main.rs (on disk) ↔ main.rs" scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+k ctrl+f | status="Select something to format"
 scm | ctrl+k ctrl+i | status="Broadcast input needs at least two terminal panes (Cmd+T splits)"
 scm | ctrl+k ctrl+j | -
@@ -1705,7 +1717,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 417 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 419 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1907,6 +1919,8 @@ palette | ctrl+k ctrl+6 | -
 palette | ctrl+k ctrl+7 | -
 palette | ctrl+k ctrl+8 | -
 palette | ctrl+k ctrl+9 | -
+palette | ctrl+k ctrl+c | -
+palette | ctrl+k ctrl+d | -
 palette | ctrl+k ctrl+f | -
 palette | ctrl+k ctrl+i | -
 palette | ctrl+k ctrl+j | -
@@ -2200,6 +2214,8 @@ confirm | ctrl+k ctrl+6 | -
 confirm | ctrl+k ctrl+7 | -
 confirm | ctrl+k ctrl+8 | -
 confirm | ctrl+k ctrl+9 | -
+confirm | ctrl+k ctrl+c | -
+confirm | ctrl+k ctrl+d | -
 confirm | ctrl+k ctrl+f | -
 confirm | ctrl+k ctrl+i | -
 confirm | ctrl+k ctrl+j | -

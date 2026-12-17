@@ -2443,8 +2443,13 @@ fn sudo_save_guards_non_permission_errors_untitled_conflict_and_concurrent_pane(
     assert_eq!(app.terminals.len(), panes, "nothing staged yet");
     assert_eq!(app.pending_sudo_saves.len(), pending_before);
     assert!(app.editor.disk_conflict);
+    let expected_save = if cfg!(target_os = "macos") {
+        "Cmd+S again"
+    } else {
+        "Ctrl+S again"
+    };
     assert!(
-        app.status.contains("changed on disk") && app.status.contains("Cmd+S again"),
+        app.status.contains("changed on disk") && app.status.contains(expected_save),
         "{}",
         app.status
     );
@@ -3021,7 +3026,9 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("ON", "on"),
         ("always", "on"),
         ("never", "off"),
-        ("wat", "auto"),
+        ("wat", "off"),
+        ("", "off"),
+        (" Auto ", "auto"),
     ] {
         assert_eq!(App::project_scope_mode(raw), normalized, "mode {raw:?}");
     }
@@ -3050,16 +3057,16 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("off overrides max cap", "off", usize::MAX, false),
         ("padded off overrides max cap", " Off ", usize::MAX, false),
         (
-            "unknown falls back to auto (over)",
+            "unknown disables auto (over)",
             "definitely-not-a-mode",
             5,
             false,
         ),
         (
-            "unknown falls back to auto (under)",
+            "unknown disables auto (under)",
             "definitely-not-a-mode",
             100,
-            true,
+            false,
         ),
     ] {
         assert_eq!(

@@ -1,0 +1,1 @@
+- `croft collab-relay` now exits and cleans up its socket 60 seconds after the last participant disconnects, and exits promptly once empty if the `croft` binary has been updated on disk.
