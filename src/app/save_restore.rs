@@ -811,7 +811,7 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        let buffer_id = self.editor.buffer_id;
+        let buffer_id = self.editor.tab_id;
         self.arm_deferred_save_for(path, Some(buffer_id), false);
     }
 
@@ -859,7 +859,7 @@ impl App {
         if automatic {
             self.write_tab_to_disk_for(&path, buffer_id, true);
         } else if self.editor.path.as_deref() == Some(path.as_path())
-            && buffer_id.is_none_or(|id| self.editor.buffer_id == id)
+            && buffer_id.is_none_or(|id| self.editor.tab_id == id)
         {
             // Write the tab the save was ASKED for. The reply can land long
             // after the user moved on, and `write_current_to_disk` targets
@@ -951,12 +951,22 @@ impl App {
     #[inline(never)]
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
+        let reverted_theme = if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+        {
+            self.dismiss_list_picker();
+            true
+        } else {
+            false
+        };
         if !self.auto_save_on_focus_change {
-            return left_chord;
+            return left_chord || reverted_theme;
         }
         // An auto save: the caret lines keep their trailing whitespace,
         // since the user may be mid-word when they alt-tab away (#1455).
-        self.sweep_dirty_buffers(false, false, true) || left_chord
+        self.sweep_dirty_buffers(false, false, true) || left_chord || reverted_theme
     }
 
     /// Sample the current focus (pane, active tab, active path) and report
@@ -1075,9 +1085,9 @@ impl App {
                 // would meet the disk they changed and report a conflict
                 // croft caused itself.
                 && !(pending_format.as_deref() == e.path.as_deref()
-                    && (automatic || pending_format_buf.is_none_or(|id| id == e.buffer_id)))
+                    && (automatic || pending_format_buf.is_none_or(|id| id == e.tab_id)))
                 && !queued_format.iter().any(|(id, p)| {
-                    *id == e.buffer_id || (automatic && e.path.as_ref() == Some(p))
+                    *id == e.tab_id || (automatic && e.path.as_ref() == Some(p))
                 })
                 && (!require_delay
                     || e.last_edit_at
@@ -1099,7 +1109,7 @@ impl App {
                     };
                     if to_format
                         .iter()
-                        .any(|(id, p)| *id == e.buffer_id || (mirrored.contains(p) && p == path))
+                        .any(|(id, p)| *id == e.tab_id || (mirrored.contains(p) && p == path))
                         || e.disk_changed_externally()
                     {
                         continue;
@@ -1115,7 +1125,7 @@ impl App {
                         }
                         continue;
                     }
-                    to_format.push((e.buffer_id, path.clone()));
+                    to_format.push((e.tab_id, path.clone()));
                 }
             };
             collect(&self.editor.editors, keep_focused);
@@ -1137,7 +1147,7 @@ impl App {
             {
                 let _ = i;
                 if to_format.iter().any(|(id, p)| {
-                    *id == e.buffer_id
+                    *id == e.tab_id
                         || (mirrored.contains(p) && e.path.as_deref() == Some(p.as_path()))
                 }) {
                     continue;
@@ -1539,7 +1549,7 @@ impl App {
             .editor
             .path
             .as_deref()
-            .is_some_and(|p| self.pending_format_save_matches(p, Some(self.editor.buffer_id)))
+            .is_some_and(|p| self.pending_format_save_matches(p, Some(self.editor.tab_id)))
         {
             self.save_after_format_auto = false;
             self.save_without_formatting("saved again before the formatter answered");
@@ -1599,7 +1609,7 @@ impl App {
             .flat_map(|g| g.editors.iter_mut())
             .find(|e| match buffer_id {
                 Some(id) => {
-                    e.buffer_id == id
+                    e.tab_id == id
                         && e.diff.is_none()
                         && e.path.as_deref().is_some_and(|p| {
                             p == path
@@ -1670,7 +1680,7 @@ impl App {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();
                 if let Some(path) = self.editor.path.clone() {
-                    let active_buf = self.editor.buffer_id;
+                    let active_buf = self.editor.tab_id;
                     self.auto_format_save_queue
                         .retain(|(id, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();

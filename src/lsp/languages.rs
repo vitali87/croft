@@ -57,7 +57,7 @@ impl LangTable {
         let mut by_name = Vec::new();
         let mut records = HashMap::new();
         for src in sources {
-            let Ok(m) = manifest::parse(src) else {
+            let Ok(m) = manifest::parse_shared(src) else {
                 continue;
             };
             for decl in &m.languages {

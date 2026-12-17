@@ -68,6 +68,10 @@ impl PtyTerminal {
     /// `format_cd_command` for the line-clearing prefix and the path
     /// quoting strategy.
     pub fn change_cwd(&mut self, path: &std::path::Path) {
+        if let PaneBackend::Deferred { cwd } = &mut self.backend {
+            *cwd = path.to_path_buf();
+            return;
+        }
         self.write_input(&format_cd_command(path));
     }
 

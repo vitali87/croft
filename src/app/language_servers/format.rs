@@ -31,7 +31,7 @@ impl App {
         if let Some(id) = buffer_id {
             for group in self.editor_layout.all_groups(&self.editor) {
                 if let Some(ed) = group.editors.iter().find(|e| {
-                    e.buffer_id == id
+                    e.tab_id == id
                         && e.diff.is_none()
                         && e.path.as_deref().is_some_and(|p| paths_match(p, path))
                 }) {
@@ -62,7 +62,7 @@ impl App {
     ) -> Option<usize> {
         if let Some(id) = buffer_id {
             if let Some(ed) = self.editor.editors.iter_mut().find(|e| {
-                e.buffer_id == id
+                e.tab_id == id
                     && e.diff.is_none()
                     && e.path.as_deref().is_some_and(|p| paths_match(p, path))
             }) {
@@ -72,7 +72,7 @@ impl App {
             }
             for group in self.editor_layout.inactive_groups_mut() {
                 if let Some(ed) = group.editors.iter_mut().find(|e| {
-                    e.buffer_id == id
+                    e.tab_id == id
                         && e.diff.is_none()
                         && e.path.as_deref().is_some_and(|p| paths_match(p, path))
                 }) {
@@ -124,7 +124,7 @@ impl App {
             self.status = String::from("No file open");
             return;
         };
-        let buffer_id = self.editor.buffer_id;
+        let buffer_id = self.editor.tab_id;
         if self.format_on_save_in_flight_elsewhere(&path, Some(buffer_id)) {
             self.status = String::from(FORMAT_WAITS_FOR_SAVE);
             return;
@@ -174,7 +174,7 @@ impl App {
         let primary = self
             .lsp_doc_tabs()
             .find(|t| t.path.as_deref() == Some(path))
-            .map(|t| t.buffer_id);
+            .map(|t| t.tab_id);
         let held = buffer_id.is_some() && primary != buffer_id;
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
@@ -292,16 +292,15 @@ impl App {
         let start = self.editor.pos_to_utf16(sr, sc);
         let end = self.editor.pos_to_utf16(er, ec);
         let (tab_size, insert_spaces) = self.editor.indent_preference();
-        let buffer_id = self.editor.buffer_id;
+        let buffer_id = self.editor.tab_id;
         let seq = self.editor.edit_seq;
         if self.lsp.manager.is_none() {
             self.status = String::from("No language server for this file");
             return;
         }
-        // The same waits as Format Document's (#1089): neither another tab's
-        // format-on-save nor an approval check loses the server's text to
-        // this request.
-        if self.format_on_save_in_flight_elsewhere(&path, Some(buffer_id)) {
+        // A range reply cannot complete a whole-document save, even
+        // when both requests target the same tab.
+        if self.format_request_id.is_some() && self.save_after_format.is_some() {
             self.status = String::from(FORMAT_WAITS_FOR_SAVE);
             return;
         }

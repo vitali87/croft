@@ -94,6 +94,13 @@ pub(super) struct LspState {
     /// servers are restarted once it ends. Only a remote-launched croft
     /// ever sets it.
     pub(super) paused_for_build: bool,
+    /// Debounced heavy decoration RPCs (`semanticTokens`, `inlayHint`,
+    /// `documentLink`, `foldingRange`, `documentColor`) queued on edits so
+    /// rapid typing sends `didChange` immediately without spawning 5 full-file
+    /// RPCs on every keystroke.
+    #[cfg(not(test))]
+    pub(super) pending_decorations:
+        std::collections::HashMap<PathBuf, (u64, u32, lsp_types::Position, std::time::Instant)>,
 }
 
 /// The inputs of the last full [`App::sync_lsp`] and the `last_seen` it
@@ -132,6 +139,8 @@ impl LspState {
             questions: std::collections::VecDeque::new(),
             question: None,
             paused_for_build: false,
+            #[cfg(not(test))]
+            pending_decorations: std::collections::HashMap::new(),
         }
     }
 

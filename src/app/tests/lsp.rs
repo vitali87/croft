@@ -5211,18 +5211,18 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     // the clean on-disk copy while the dirty copy moves to the inactive split.
     app.editor.lines[1] = String::from("export const b = \"dirty\";");
     app.editor.mark_dirty();
-    let dirty_buf_id = app.editor.buffer_id;
+    let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
     assert!(!app.editor.dirty, "focused split holds clean disk copy");
     assert_ne!(
-        app.editor.buffer_id, dirty_buf_id,
+        app.editor.tab_id, dirty_buf_id,
         "split must create a distinct buffer_id"
     );
     assert!(
         app.editor_layout
             .inactive_groups()
             .flat_map(|g| g.editors.iter())
-            .any(|e| e.buffer_id == dirty_buf_id && e.dirty),
+            .any(|e| e.tab_id == dirty_buf_id && e.dirty),
         "inactive split still holds the dirty buffer"
     );
 
@@ -5244,7 +5244,7 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
         app.editor_layout
             .inactive_groups()
             .flat_map(|g| g.editors.iter())
-            .find(|e| e.buffer_id == dirty_buf_id)
+            .find(|e| e.tab_id == dirty_buf_id)
             .is_some_and(|e| !e.dirty),
         "dirty inactive split must be marked clean after save"
     );
@@ -5270,7 +5270,7 @@ fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Pat
     // on-disk copy while the dirty copy moves to the inactive split.
     app.editor.lines[0] = String::from("fn main() { let dirty = 2; }");
     app.editor.mark_dirty();
-    let dirty_buf_id = app.editor.buffer_id;
+    let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
     assert!(!app.editor.dirty);
 
@@ -5402,6 +5402,29 @@ fn explicit_formatting_waits_for_another_splits_format_on_save() {
     );
 }
 
+#[test]
+fn a_selection_in_the_saving_tab_cannot_replace_a_pending_document_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let (mut app, _) = split_format_on_save_in_flight(&tmp, &file);
+    app.focus_pane(Pane::Editor);
+    let id = app.editor.tab_id;
+    app.save_after_format_buffer = Some(id);
+    app.format_request_buffer = Some(id);
+    let pending = app.format_request_id;
+    assert!(pending.is_some());
+    assert!(app.pending_format_save_matches(&file, Some(id)));
+    app.editor.selection = Some(crate::widgets::editor::EditorSelection {
+        anchor: (0, 0),
+        head: (0, 2),
+    });
+    app.format_selection();
+    assert_eq!(app.format_request_id, pending);
+    assert!(!app.format_request_selection);
+    assert!(app.status.contains("format on save"));
+}
+
 /// #1089 (review): the server is sent the formatted tab's own text right
 /// before the request. `sync_lsp` tells two splits apart by edit count
 /// alone, so it can leave another split's text there; an answer computed
@@ -5519,9 +5542,9 @@ fn auto_save_spares_other_splits_of_a_file_awaiting_format_on_save() {
     app.auto_save_on_focus_change = false;
     app.editor.open_pinned(&file).unwrap();
     app.focus_pane(Pane::Editor);
-    let waiting = app.editor.buffer_id;
+    let waiting = app.editor.tab_id;
     app.split_editor();
-    assert_ne!(app.editor.buffer_id, waiting);
+    assert_ne!(app.editor.tab_id, waiting);
     // The split it is waiting on stands for a Cmd+S whose formatter has
     // not answered yet.
     app.arm_deferred_save_for(file.clone(), Some(waiting), false);

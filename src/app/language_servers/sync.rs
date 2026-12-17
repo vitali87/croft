@@ -23,16 +23,56 @@ impl App {
         if lsp.take_servers_restarted() {
             self.lsp.last_seen.clear();
             self.lsp.progress.clear();
+            #[cfg(not(test))]
+            self.lsp.pending_decorations.clear();
+        }
+        // Drain debounced heavy decoration RPCs (`semanticTokens`, `inlayHint`,
+        // `documentLink`, `foldingRange`, `documentColor`) whose 150 ms typing
+        // quiet window has elapsed.
+        #[cfg(not(test))]
+        {
+            const LSP_DECORATION_DEBOUNCE: std::time::Duration =
+                std::time::Duration::from_millis(150);
+            if !self.lsp.pending_decorations.is_empty() {
+                let now = std::time::Instant::now();
+                let due: Vec<(PathBuf, u64, u32, lsp_types::Position)> = self
+                    .lsp
+                    .pending_decorations
+                    .iter()
+                    .filter(|(_, (_, _, _, at))| now.duration_since(*at) >= LSP_DECORATION_DEBOUNCE)
+                    .map(|(p, &(seq, start, end, _))| (p.clone(), seq, start, end))
+                    .collect();
+                for (path, seq, hint_start, hint_end) in due {
+                    self.lsp.pending_decorations.remove(&path);
+                    if self.lsp.last_seen.get(&path).copied() != Some(seq) {
+                        continue;
+                    }
+                    let Some(lsp) = self.lsp.manager.as_ref() else {
+                        break;
+                    };
+                    lsp.request_semantic_tokens(path.clone(), seq);
+                    if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                        lsp.request_inlay_hints_range(path.clone(), hint_start, hint_end, seq);
+                    }
+                    lsp.request_document_links(path.clone(), seq);
+                    lsp.request_folding_ranges(path.clone(), seq);
+                    lsp.request_document_colors(path, seq);
+                }
+            }
         }
         if !self.lsp_sync_has_work() {
             return;
         }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        // `(is_open, path, text, seq, viewport)`. The viewport `(start, end)`
-        // lines are captured only for opens, so the first paint can fire a fast
-        // `semanticTokens/range` over what is on screen ahead of the
-        // whole-document request.
-        type DocSync = (bool, PathBuf, String, u64, Option<(u32, u32)>);
+        // `(is_open, path, text, seq, viewport_sem, hint_range)`.
+        type DocSync = (
+            bool,
+            PathBuf,
+            String,
+            u64,
+            Option<(u32, lsp_types::Position)>,
+            (u32, lsp_types::Position),
+        );
         let mut to_send: Vec<DocSync> = Vec::new();
         // Semantic-token batches recovered from the on-disk cache for files
         // being opened this tick. Applied after the tab loop (which borrows the
@@ -61,27 +101,44 @@ impl App {
             }
             let seq = tab.edit_seq;
             let prev = self.lsp.last_seen.get(path).copied();
+            // Request full-document inlay hints (computed in O(1) via
+            // `lsp_document_end()` and debounced on edits): scrolling does not
+            // re-query hints and `apply_inlay_hints` replaces the file's hint
+            // set, so slicing to the initial viewport drops hints after scroll.
+            let hint_range = (0u32, tab.lsp_document_end());
             match prev {
                 None => {
                     // A small look-ahead past the visible rows keeps colour
                     // stable through the first nudge of the scroll wheel
                     // before the full-document reply lands.
                     let start = tab.scroll as u32;
-                    let end = (tab.scroll + tab.page_size() + 16) as u32;
+                    let end = tab.lsp_rows_end((tab.scroll + tab.page_size() + 16) as u32);
                     let text = tab.document_text();
                     // Paint the last-known semantic colours instantly from the
-                    // disk cache, so an import-heavy file does not flash grey
-                    // then snap to the server's class/namespace colours seconds
-                    // later. A hit is identical to what the server will send, so
-                    // the live reply is a no-op repaint.
-                    if let Some((legend, data)) = crate::lsp::semantic_cache::load(path, &text) {
+                    // disk cache for normal-sized files (skip synchronous
+                    // SHA-256 on >512 KiB buffers so large opens never stall).
+                    if text.len() <= 512 * 1024
+                        && let Some((legend, data)) = crate::lsp::semantic_cache::load(path, &text)
+                    {
                         cache_hits.push((path.clone(), legend, data));
                     }
-                    to_send.push((true, path.clone(), text, seq, Some((start, end))));
+                    to_send.push((
+                        true,
+                        path.clone(),
+                        text,
+                        seq,
+                        Some((start, end)),
+                        hint_range,
+                    ));
                 }
-                Some(p) if p != seq => {
-                    to_send.push((false, path.clone(), tab.document_text(), seq, None))
-                }
+                Some(p) if p != seq => to_send.push((
+                    false,
+                    path.clone(),
+                    tab.document_text(),
+                    seq,
+                    None,
+                    hint_range,
+                )),
                 _ => {}
             }
         }
@@ -95,10 +152,7 @@ impl App {
             .iter()
             .any(|(is_open, path, ..)| *is_open && is_shell_script(path))
             && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
-        for (is_open, path, text, seq, viewport) in to_send {
-            let doc_end = crate::lsp::manager::document_end(&text);
-            let viewport =
-                viewport.map(|(start, end)| (start, crate::lsp::manager::rows_end(&text, end)));
+        for (is_open, path, text, seq, viewport, (hint_start, hint_end)) in to_send {
             if is_open {
                 lsp.open_doc(path.clone(), text);
                 // Paint the visible lines first: ty answers a viewport range
@@ -109,31 +163,35 @@ impl App {
                 if let Some((start, end)) = viewport {
                     lsp.request_semantic_tokens_range(path.clone(), start, end, seq);
                 }
+                lsp.request_semantic_tokens(path.clone(), seq);
+                if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                    lsp.request_inlay_hints_range(path.clone(), hint_start, hint_end, seq);
+                }
+                lsp.request_document_links(path.clone(), seq);
+                lsp.request_folding_ranges(path.clone(), seq);
+                lsp.request_document_colors(path.clone(), seq);
             } else {
                 lsp.change_doc(path.clone(), text);
+                #[cfg(not(test))]
+                {
+                    // Debounce heavy whole-document decoration requests during
+                    // rapid typing while `didChange` keeps completion/hover live.
+                    self.lsp.pending_decorations.insert(
+                        path.clone(),
+                        (seq, hint_start, hint_end, std::time::Instant::now()),
+                    );
+                }
+                #[cfg(test)]
+                {
+                    lsp.request_semantic_tokens(path.clone(), seq);
+                    if self.inlay_hints_enabled_for(path_scope_id(&path)) {
+                        lsp.request_inlay_hints_range(path.clone(), hint_start, hint_end, seq);
+                    }
+                    lsp.request_document_links(path.clone(), seq);
+                    lsp.request_folding_ranges(path.clone(), seq);
+                    lsp.request_document_colors(path.clone(), seq);
+                }
             }
-            // Refresh the whole document's semantic tokens whenever it is
-            // opened or changed. Gated by the same `seq` diff as did_change
-            // above, so this fires once per edit-batch, not per keystroke.
-            lsp.request_semantic_tokens(path.clone(), seq);
-            // Same cadence for inlay hints; the reply carries `seq` so a
-            // stale batch (computed against older text) is dropped on drain.
-            if self.inlay_hints_enabled_for(path_scope_id(&path)) {
-                lsp.request_inlay_hints(path.clone(), doc_end, seq);
-            }
-            // Document links ride the same cadence (#254); silent when no
-            // server advertises a documentLinkProvider, so Ctrl+click
-            // keeps meaning Go to Definition there.
-            lsp.request_document_links(path.clone(), seq);
-            // Fold spans ride the same cadence (#254); the worker drops
-            // the request silently when no server advertises the
-            // provider, which is what leaves the editor's indentation /
-            // region fallback in charge.
-            lsp.request_folding_ranges(path.clone(), seq);
-            // Document colors ride the same cadence (#254); the worker is
-            // silent when no server advertises a colorProvider, which is
-            // what keeps the swatches from ever appearing unadvertised.
-            lsp.request_document_colors(path.clone(), seq);
             self.lsp.last_seen.insert(path, seq);
         }
         let closed: Vec<PathBuf> = self
@@ -147,6 +205,8 @@ impl App {
         for p in closed {
             lsp.close_doc(p.clone());
             self.lsp.last_seen.remove(&p);
+            #[cfg(not(test))]
+            self.lsp.pending_decorations.remove(&p);
             // Drop the closed file's diagnostics so the store doesn't grow
             // unbounded across a long session of opening and closing files.
             dropped_any |= self.lsp.diagnostics.remove(&p).is_some();

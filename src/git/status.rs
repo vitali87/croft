@@ -80,71 +80,279 @@ impl GitStatus {
     }
 }
 
+/// Resolve a short upstream name emitted by `git status --porcelain=v2`
+/// (`# branch.upstream origin/main`) to its full refname
+/// (`refs/remotes/origin/main` or `refs/heads/...`) directly on disk when
+/// possible, falling back to `git rev-parse --symbolic-full-name @{u}` only
+/// if not found locally (e.g. packed-refs in a shared worktree commondir).
+fn resolve_upstream_ref(root: &Path, git_dir: &Path, short: &str) -> Option<String> {
+    if short.starts_with("refs/") {
+        return Some(short.to_string());
+    }
+    let remote = format!("refs/remotes/{short}");
+    if git_dir.join(&remote).is_file() {
+        return Some(remote);
+    }
+    let local = format!("refs/heads/{short}");
+    if git_dir.join(&local).is_file() {
+        return Some(local);
+    }
+    if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+        for line in packed.lines() {
+            if let Some((_, r)) = line.split_once(' ') {
+                let r = r.trim();
+                if r == remote || r == local {
+                    return Some(r.to_string());
+                }
+            }
+        }
+    }
+    run_git(root, &["rev-parse", "--symbolic-full-name", "@{u}"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("refs/"))
+}
+
+/// Find the byte offset right after the `n`-th ASCII space in `rec`.
+fn skip_spaces(rec: &[u8], n: usize) -> Option<&[u8]> {
+    let mut seen = 0usize;
+    for (i, &b) in rec.iter().enumerate() {
+        if b == b' ' {
+            seen += 1;
+            if seen == n {
+                return rec.get(i + 1..);
+            }
+        }
+    }
+    None
+}
+
+/// Parsed output of `git status --porcelain=v2 --branch -z --untracked-files=all`.
+struct PorcelainV2 {
+    branch: Option<String>,
+    head_oid: Option<String>,
+    upstream_short: Option<String>,
+    ahead: usize,
+    behind: usize,
+    changed_count: usize,
+    decorations: HashMap<PathBuf, GitDecoration>,
+}
+
+fn parse_porcelain_v2(root: &Path, prefix: &str, raw: &[u8]) -> PorcelainV2 {
+    let prefix = prefix.trim().as_bytes();
+    let mut out = PorcelainV2 {
+        branch: None,
+        head_oid: None,
+        upstream_short: None,
+        ahead: 0,
+        behind: 0,
+        changed_count: 0,
+        decorations: HashMap::new(),
+    };
+    let mut records = raw.split(|b| *b == 0);
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        if let Some(rest) = rec.strip_prefix(b"# ") {
+            if let Ok(line) = std::str::from_utf8(rest) {
+                if let Some(oid) = line.strip_prefix("branch.oid ") {
+                    let oid = oid.trim();
+                    if !oid.is_empty() && oid != "(initial)" {
+                        out.head_oid = Some(oid.to_string());
+                    }
+                } else if let Some(head) = line.strip_prefix("branch.head ") {
+                    let head = head.trim();
+                    if !head.is_empty() && head != "(detached)" {
+                        out.branch = Some(head.to_string());
+                    }
+                } else if let Some(up) = line.strip_prefix("branch.upstream ") {
+                    let up = up.trim();
+                    if !up.is_empty() {
+                        out.upstream_short = Some(up.to_string());
+                    }
+                } else if let Some(ab) = line.strip_prefix("branch.ab ") {
+                    let mut parts = ab.split_whitespace();
+                    if let Some(a) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                        out.ahead = a.parse().unwrap_or(0);
+                    }
+                    if let Some(b) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                        out.behind = b.parse().unwrap_or(0);
+                    }
+                }
+            }
+            continue;
+        }
+        let (x, y, path_bytes): (char, char, &[u8]) = match rec[0] {
+            b'1' if rec.len() >= 4 => {
+                let x = if rec[2] == b'.' { ' ' } else { rec[2] as char };
+                let y = if rec[3] == b'.' { ' ' } else { rec[3] as char };
+                let Some(p) = skip_spaces(rec, 8) else {
+                    continue;
+                };
+                (x, y, p)
+            }
+            b'2' if rec.len() >= 4 => {
+                let x = if rec[2] == b'.' { ' ' } else { rec[2] as char };
+                let y = if rec[3] == b'.' { ' ' } else { rec[3] as char };
+                let Some(p) = skip_spaces(rec, 9) else {
+                    continue;
+                };
+                // Skip the following `<origPath>` NUL record.
+                records.next();
+                (x, y, p)
+            }
+            b'u' if rec.len() >= 4 => {
+                let x = if rec[2] == b'.' { ' ' } else { rec[2] as char };
+                let y = if rec[3] == b'.' { ' ' } else { rec[3] as char };
+                let Some(p) = skip_spaces(rec, 10) else {
+                    continue;
+                };
+                (x, y, p)
+            }
+            b'?' if rec.len() >= 3 => ('?', '?', &rec[2..]),
+            _ => continue,
+        };
+        let kinds = status_kinds(x, y);
+        let count = kinds.into_iter().flatten().count();
+        out.changed_count += count;
+        let Some(rel) = path_bytes.strip_prefix(prefix) else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let Some(dec) = kinds
+            .into_iter()
+            .flatten()
+            .map(GitDecoration::from_kind)
+            .max()
+        else {
+            continue;
+        };
+        let mut path = join_raw(root, rel);
+        loop {
+            match out.decorations.get(&path) {
+                Some(&have) if have >= dec => break,
+                _ => {
+                    out.decorations.insert(path.clone(), dec);
+                }
+            }
+            match path.parent() {
+                Some(parent) if parent != root && parent.starts_with(root) => {
+                    path = parent.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+    }
+    out
+}
+
 pub fn query(root: &Path) -> GitStatus {
-    // One probe answers both questions is_git_repo asked: exit status is
-    // repo membership, stdout is the toplevel every repo-relative path
-    // must resolve against.
-    let Some(repo_root) = repo_toplevel(root) else {
+    // One batched `rev-parse` resolves repo membership, toplevel, prefix,
+    // git-dir, prepared commit message paths, and in-progress operation paths
+    // in a single subprocess instead of four.
+    let Some(rev_raw) = git_raw(
+        root,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--show-prefix",
+            "--git-dir",
+            "--git-path",
+            "MERGE_MSG",
+            "--git-path",
+            "SQUASH_MSG",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "rebase-apply",
+            "--git-path",
+            "MERGE_HEAD",
+            "--git-path",
+            "CHERRY_PICK_HEAD",
+            "--git-path",
+            "REVERT_HEAD",
+            "--git-path",
+            "BISECT_LOG",
+        ],
+        None,
+    ) else {
         return GitStatus::default();
     };
-    let branch = run_git(root, &["symbolic-ref", "--short", "HEAD"])
-        .ok()
-        .and_then(parse_branch);
-    let detached_hash = if branch.is_none() {
+    let rev_text = String::from_utf8_lossy(&rev_raw);
+    let rev_lines: Vec<&str> = rev_text.lines().collect();
+    if rev_lines.len() < 11 {
+        return GitStatus::default();
+    }
+    let repo_root = PathBuf::from(rev_lines[0].trim());
+    if repo_root.as_os_str().is_empty() {
+        return GitStatus::default();
+    }
+    let prefix = rev_lines[1];
+    let git_dir_raw = Path::new(rev_lines[2].trim());
+    let git_dir = if git_dir_raw.is_absolute() {
+        git_dir_raw.to_path_buf()
+    } else {
+        root.join(git_dir_raw)
+    };
+    let msg_paths: [PathBuf; 2] = [
+        root.join(rev_lines[3].trim()),
+        root.join(rev_lines[4].trim()),
+    ];
+    let op_paths: Vec<PathBuf> = rev_lines[5..11]
+        .iter()
+        .map(|l| root.join(l.trim()))
+        .collect();
+
+    // One `git status --porcelain=v2 --branch -z --untracked-files=all`
+    // replaces six separate git calls (branch, head oid, upstream, ahead/behind,
+    // dirty count, and per-file decorations).
+    let porcelain = git_raw(
+        root,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+        ],
+        None,
+    )
+    .unwrap_or_default();
+    let v2 = parse_porcelain_v2(root, prefix, &porcelain);
+    let branch = v2.branch;
+    let detached_hash = if branch.is_none() && v2.head_oid.is_some() {
         run_git(root, &["rev-parse", "--short", "HEAD"])
             .ok()
             .and_then(parse_branch)
     } else {
         None
     };
-    // Raw `-z` bytes: `run_git` trims stdout, which would shift the first
-    // record's status column (` M a.py` -> `M a.py`), and a lossy string
-    // would not key a non-UTF-8 filename to its real path.
-    let porcelain = git_raw(
-        root,
-        &["status", "--porcelain", "-z", "--untracked-files=all"],
-        None,
-    )
-    .unwrap_or_default();
-    let prefix = run_git(root, &["rev-parse", "--show-prefix"]).unwrap_or_default();
-    let decorations = parse_decorations(root, &prefix, &porcelain);
-    let changed_count = porcelain_z_rows(&porcelain);
-    let dirty = changed_count > 0;
-    // Only a branch has an upstream (`@{u}` fails on a detached HEAD), and
-    // there is nothing to count against without one.
-    let upstream = branch.as_ref().and_then(|_| {
-        run_git(root, &["rev-parse", "--symbolic-full-name", "@{u}"])
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| s.starts_with("refs/"))
-    });
-    let (ahead, behind) = match upstream.as_ref().map(|_| {
-        run_git(
-            root,
-            &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-        )
-    }) {
-        Some(Ok(s)) => parse_ahead_behind(&s),
-        _ => (0, 0),
+    let upstream = branch
+        .as_ref()
+        .and(v2.upstream_short.as_deref())
+        .and_then(|short| resolve_upstream_ref(root, &git_dir, short));
+    let (ahead, behind) = if upstream.is_some() {
+        (v2.ahead, v2.behind)
+    } else {
+        (0, 0)
     };
-    let head_oid = run_git(root, &["rev-parse", "HEAD"])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let prepared = prepared_message(root, &repo_root);
-
-    let operation = repo_operation(root);
+    let dirty = v2.changed_count > 0;
+    let prepared = prepared_message_from_paths(root, &repo_root, &msg_paths);
+    let operation = repo_operation_from_paths(&op_paths);
     GitStatus {
         in_repo: true,
         detached_hash,
         dirty,
         ahead,
         behind,
-        head_oid,
+        head_oid: v2.head_oid,
         ignored: Arc::new(query_ignored(root)),
-        decorations: Arc::new(decorations),
+        decorations: Arc::new(v2.decorations),
         repo_root: Some(repo_root),
-        changed_count,
+        changed_count: v2.changed_count,
         prepared_message: prepared,
         rebasing_branch: match (&branch, operation) {
             (None, Some(RepoOp::Rebase { .. })) => rebasing_branch(root),
@@ -157,23 +365,12 @@ pub fn query(root: &Path) -> GitStatus {
 }
 
 /// git's prepared message for the commit in progress (#1282): `MERGE_MSG`
-/// (a conflicted merge, cherry-pick or revert), else `SQUASH_MSG`, found
-/// through `--git-path` so a worktree or submodule reads its own; else the
-/// `commit.template` file (#1620). Comment lines are dropped as
+/// (a conflicted merge, cherry-pick or revert), else `SQUASH_MSG`, resolved
+/// through batched `--git-path` so a worktree or submodule reads its own; else
+/// the `commit.template` file (#1620). Comment lines are dropped as
 /// `commit.cleanup=strip` drops them, by git's own [`comment_marker`];
 /// nothing left is no message.
-pub(super) fn prepared_message(root: &Path, top: &Path) -> Option<String> {
-    let paths = run_git(
-        root,
-        &[
-            "rev-parse",
-            "--git-path",
-            "MERGE_MSG",
-            "--git-path",
-            "SQUASH_MSG",
-        ],
-    )
-    .ok()?;
+fn prepared_message_from_paths(root: &Path, top: &Path, msg_paths: &[PathBuf]) -> Option<String> {
     // Asked only once there is text to strip: most refreshes have none.
     let marker = std::cell::OnceCell::new();
     let strip = |text: String| {
@@ -182,9 +379,9 @@ pub(super) fn prepared_message(root: &Path, top: &Path) -> Option<String> {
             marker.get_or_init(|| comment_marker(root)).as_deref(),
         )
     };
-    paths
-        .lines()
-        .find_map(|p| strip(std::fs::read_to_string(root.join(p.trim())).ok()?))
+    msg_paths
+        .iter()
+        .find_map(|p| strip(std::fs::read_to_string(p).ok()?))
         .or_else(|| strip(commit_template(root, top)?))
 }
 
@@ -322,6 +519,7 @@ pub fn parse_branch(out: String) -> Option<String> {
 }
 
 /// `git rev-list --left-right --count HEAD...@{u}` returns "<ahead>\t<behind>".
+#[cfg(test)]
 pub fn parse_ahead_behind(out: &str) -> (usize, usize) {
     let mut parts = out.split_whitespace();
     let a = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);

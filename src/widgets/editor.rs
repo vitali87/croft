@@ -296,10 +296,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
-    /// Process-unique identifier for this tab instance, so deferred operations
-    /// such as format-on-save target the exact split copy even when the same
-    /// file is open in multiple splits (#1089).
-    pub(crate) buffer_id: u64,
+    /// A number no other tab of this run shares, so the tab strip can
+    /// remember which tab was active before the current one even as tabs
+    /// move and close (see `EditorTabs::recent`).
+    pub(crate) tab_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -389,10 +389,6 @@ pub struct Editor {
     /// re-running the search (a regex compile included) over the whole buffer
     /// per frame is input lag on a large file.
     ruler_search_cache: Option<(u64, String, crate::search::SearchOpts, Vec<usize>)>,
-    /// Overview ruler: each line's first visual row in wrap mode, text rows
-    /// only, keyed by `(edit_seq, wrap width)`. Comment-box rows are few and
-    /// change without an edit, so they are added at mapping time instead.
-    ruler_starts_cache: Option<(u64, usize, Vec<usize>)>,
     /// The caret's bracket-match highlight, keyed by `(edit_seq,
     /// highlight_generation, caret, protected_current)`: see
     /// `cached_bracket_match_pair`.
@@ -513,6 +509,11 @@ pub struct Editor {
     /// buffer changes (alongside `hscroll_content_cols`). Drives the vertical
     /// scrollbar's extent in wrap mode without an O(total chars) sweep/frame.
     wrap_total_cache: Vec<(usize, usize)>,
+    /// Fenwick trees (Binary Indexed Trees) of per-line wrapped row counts for
+    /// up to two active widths (e.g. `W` and `W - 1` when probing vertical
+    /// scrollbar overflow), keyed by `(edit_seq, width, fold_sig)` for O(log N)
+    /// prefix sums, binary-lifting row lookups, and single-line typing updates.
+    wrap_fenwick: std::cell::RefCell<[Option<WrapFenwick>; 2]>,
     /// Horizontal scroll offset in CHARACTERS. Long lines (e.g. minified
     /// JS, base64 blobs in HTML) need to scroll right so search hits and
     /// cursor positions deep in a line are reachable. The render slices
@@ -1171,9 +1172,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
-        static NEXT_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
-            buffer_id: NEXT_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            tab_id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
@@ -1195,7 +1196,6 @@ impl Editor {
             mirrored_step: None,
             mirror_caret: None,
             ruler_search_cache: None,
-            ruler_starts_cache: None,
             bracket_pair_cache: None,
             collab_synced_seq: 0,
             collab_doc_gen: 0,
@@ -1224,6 +1224,7 @@ impl Editor {
             scroll: 0,
             scroll_sub: 0,
             wrap_total_cache: Vec::new(),
+            wrap_fenwick: std::cell::RefCell::new([None, None]),
             scroll_col: 0,
             caret_scroll_allowed: false,
             vertical_goal: None,
@@ -1417,17 +1418,43 @@ impl Editor {
         self.sync_bookmarks_to_buffer();
     }
 
+    /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
+    /// modified in place without changing `self.lines.len()`: preserves and
+    /// updates fresh `self.wrap_fenwick` slots in O(log N) instead of forcing
+    /// an O(N) wrap rebuild on the next render. Deferred during bulk paste
+    /// (`bookmark_sync_paused`) so long single-line pastes do not re-wrap
+    /// quadratically per inserted character.
+    pub(super) fn mark_single_line_changed(&mut self, row: usize) {
+        let prev_seq = self.edit_seq;
+        self.mark_buffer_changed();
+        if !self.bookmark_sync_paused {
+            self.update_wrap_fenwick_line(row, prev_seq);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn lines_for_test(&self) -> &[String] {
         &self.lines
     }
 
     fn line_char_len(&self, row: usize) -> usize {
-        self.lines.get(row).map(|s| s.chars().count()).unwrap_or(0)
+        self.lines
+            .get(row)
+            .map(|s| {
+                if s.is_ascii() {
+                    s.len()
+                } else {
+                    s.chars().count()
+                }
+            })
+            .unwrap_or(0)
     }
 
     fn byte_index(&self, row: usize, col: usize) -> usize {
         let line = &self.lines[row];
+        if line.is_ascii() {
+            return col.min(line.len());
+        }
         line.char_indices()
             .nth(col)
             .map(|(i, _)| i)
