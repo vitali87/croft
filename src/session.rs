@@ -148,7 +148,12 @@ pub(crate) fn migrate_legacy_pair_record(path: &Path) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if std::fs::rename(&legacy, path).is_err() && std::fs::copy(&legacy, path).is_ok() {
+    // If cache and state are on different volumes, publish a complete,
+    // private file from the destination directory before retiring the old one.
+    if std::fs::rename(&legacy, path).is_err()
+        && let Ok(bytes) = std::fs::read(&legacy)
+        && crate::session_state::write_private_atomically(path, &bytes).is_ok()
+    {
         let _ = std::fs::remove_file(&legacy);
     }
 }
