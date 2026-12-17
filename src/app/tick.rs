@@ -399,6 +399,7 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
 fn tick_ai_tools(app: &mut App) -> bool {
     let mcp_changed = app.poll_mcp();
     let pair_changed = app.maybe_seat_navigator()
+        | app.recheck_inline_model()
         | app.poll_pair()
         | app.tick_proactive_navigator()
         | app.poll_navigator_models();
