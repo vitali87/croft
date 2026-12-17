@@ -433,6 +433,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Delete` / `Backspace` / `Cmd`+`Backspace` | Move every selected path to the OS Trash after a confirmation popup (`Enter` to trash, `Esc` to keep) |
 | `Cmd`+`Opt`+`R` (local macOS only) | Reveal the selected entry in Finder |
 | Right-click | Context menu: Cut, Copy, Paste, Rename, Delete, Reveal in Finder (local macOS), and New File / New Folder on empty space |
+| New File, New Folder or Rename | Enter a relative path such as `src/api/routes.py` to create missing folders. Rename also accepts `../` within the same workspace folder |
 | Click the Explorer root-folder icons | New File, New Folder, Refresh Explorer, Collapse Folders; shown while the Explorer is focused. New File / New Folder are also `Cmd+F` / `Cmd+Shift+N` |
 | Click the `⋯` button on the EXPLORER title line | Open the "Views and More Actions" menu: toggle the Explorer's sub-views (Open Editors, Folders, Outline, Timeline, and Dependencies when the root has a recognized manifest). Choices persist across launches |
 | Click a row in OPEN EDITORS | Activate that editor's tab (unsaved tabs show a dot) |

@@ -1198,17 +1198,21 @@ fn validate_new_name_and_target_resolution_rules() {
 #[test]
 fn create_file_folder_and_move_to_trash_lifecycle() {
     let tmp = TempDir::new().unwrap();
-    let file = create_file_in(tmp.path(), "new.txt").unwrap();
+    let file = create_file_in(tmp.path(), tmp.path(), "new.txt").unwrap();
     assert!(file.is_file() && fs::metadata(&file).unwrap().len() == 0);
     assert_eq!(
-        create_file_in(tmp.path(), "new.txt").unwrap_err().kind(),
+        create_file_in(tmp.path(), tmp.path(), "new.txt")
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
 
-    let dir = create_folder_in(tmp.path(), "newdir").unwrap();
+    let dir = create_folder_in(tmp.path(), tmp.path(), "newdir").unwrap();
     assert!(dir.is_dir());
     assert_eq!(
-        create_folder_in(tmp.path(), "newdir").unwrap_err().kind(),
+        create_folder_in(tmp.path(), tmp.path(), "newdir")
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::AlreadyExists
     );
     fs::write(dir.join("inner.txt"), "x").unwrap();
@@ -1217,6 +1221,64 @@ fn create_file_folder_and_move_to_trash_lifecycle() {
     assert!(!file.exists(), "trashed file must be gone");
     move_to_trash(&dir).unwrap();
     assert!(!dir.exists(), "trashed folder must be gone");
+}
+
+/// #969: parent directories are created only after validation and LSP
+/// preflight. Creating a leaf never overwrites another entry.
+#[test]
+fn nested_paths_create_parents_and_keep_renames_in_their_root() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let path = create_file_in(root, root, "pkg/src/app.rs").unwrap();
+    fs::write(&path, "keep").unwrap();
+    assert!(create_file_in(root, root, "pkg/src/app.rs").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    let folder = create_folder_in(root, root, "test/api/v2").unwrap();
+    assert!(folder.is_dir());
+    assert!(create_folder_in(root, root, "test/api/v2").is_err());
+    let dest = rename_target(root, &path, "../lib/mod.rs").unwrap();
+    assert_eq!(dest, root.join("pkg/lib/mod.rs"));
+    assert!(!root.join("pkg/lib").exists(), "preflight only");
+    assert_eq!(rename_in(root, &path, "../lib/mod.rs").unwrap(), dest);
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "keep");
+    assert!(rename_in(&root.join("pkg"), &dest, "../../escape.rs").is_err());
+    assert!(rename_in(root, &folder, "v2/missing/new").is_err());
+    assert!(!folder.join("missing").exists());
+    for bad in [
+        "../a",
+        "new/../a",
+        "new/./a",
+        "new//a",
+        "new/",
+        "/abs",
+        r"a\b",
+        "C:/x",
+        "bad\0name",
+    ] {
+        assert!(create_file_in(root, root, bad).is_err(), "{bad:?}");
+        assert!(create_folder_in(root, root, bad).is_err(), "{bad:?}");
+    }
+    assert!(!root.join("new").exists());
+    assert!(create_file_in(root, root, "pkg/lib/mod.rs/x").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_paths_refuse_outside_symlinks_and_existing_dangling_destinations() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let other = TempDir::new().unwrap();
+    symlink(other.path(), root.join("outside")).unwrap();
+    symlink(root.join("missing"), root.join("dangling")).unwrap();
+    let old = create_file_in(root, root, "old").unwrap();
+    assert!(create_file_in(root, root, "outside/sub/new").is_err());
+    assert!(create_folder_in(root, root, "outside/sub").is_err());
+    assert!(rename_in(root, &old, "outside/sub/new").is_err());
+    assert!(!other.path().join("sub").exists());
+    assert!(rename_in(root, &old, "dangling").is_err());
+    assert!(root.join("dangling").is_symlink());
+    assert!(old.is_file());
 }
 
 /// `rename_in` renames files and folders, treats same-name as a no-op, rejects
@@ -1259,18 +1321,25 @@ fn rename_in_handles_files_folders_noop_clashes_and_invalid_names() {
     // Hard link under the new name is still a clash; missing spelling is not a respelling.
     let linked = tmp.path().join("readme.md");
     fs::write(&linked, "x").unwrap();
-    fs::hard_link(&linked, tmp.path().join("README.md")).unwrap();
+    let insensitive = tmp.path().join("README.md").exists();
+    // A case-insensitive disk cannot hold two spellings of the same name.
+    // Still exercise the hard-link collision and the case-only exception.
+    let alias = if insensitive { "alias.md" } else { "README.md" };
+    fs::hard_link(&linked, tmp.path().join(alias)).unwrap();
     for err in [
-        rename_target(tmp.path(), &linked, "README.md").unwrap_err(),
-        rename_in(tmp.path(), &linked, "README.md").unwrap_err(),
+        rename_target(tmp.path(), &linked, alias).unwrap_err(),
+        rename_in(tmp.path(), &linked, alias).unwrap_err(),
     ] {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
     assert!(linked.exists());
-    assert!(!is_case_only_respelling(tmp.path(), &linked, "Readme.md"));
+    assert_eq!(
+        is_case_only_respelling(tmp.path(), &linked, "Readme.md"),
+        insensitive
+    );
 
     // Invalid names fail before syscall, leaving source intact.
-    for bad in ["sub/x.txt", "", ".", ".."] {
+    for bad in ["sub//x.txt", "", ".", ".."] {
         assert!(rename_in(tmp.path(), &new_file, bad).is_err(), "{bad:?}");
     }
     assert!(new_file.exists());

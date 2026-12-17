@@ -3625,6 +3625,39 @@ fn the_tree_breakpoint_section_follows_changes_without_duplicating() {
     ));
 }
 
+/// #969: both prompts reveal the result and a nested rename goes through
+/// the normal open-tab and history updates, including a move up one level.
+#[test]
+fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    new_file_prompt(&mut app, &root);
+    type_into_prompt(&mut app, "pkg/src/app.txt");
+    app.commit_prompt();
+    let first = root.join("pkg/src/app.txt");
+    assert_eq!(app.editor.path.as_deref(), Some(first.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, first);
+    crate::history::record_in(&app.history_root, &first, b"version", 1_000).unwrap();
+
+    app.open_rename_prompt(first.clone());
+    app.prompt.as_mut().unwrap().buffer = "../../../escape.txt".into();
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+    assert!(first.exists());
+    app.prompt.as_mut().unwrap().buffer = "../lib/main.txt".into();
+    app.commit_prompt();
+    let moved = root.join("pkg/lib/main.txt");
+    assert!(!first.exists());
+    assert!(moved.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, moved);
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &moved).len(),
+        1
+    );
+}
+
 /// Renaming files and moving folders preserves local history entries and
 /// updates every open background/active editor tab path along with them.
 #[test]
