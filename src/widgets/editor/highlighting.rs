@@ -168,6 +168,7 @@ impl Editor {
     pub(super) fn recompute_highlights_within(&mut self, wait: Option<std::time::Duration>) {
         self.highlight_requests = self.highlight_requests.wrapping_add(1);
         self.protected_current = false;
+        let total_bytes: usize = self.lines.iter().map(String::len).sum();
         match self.lang {
             Some(kind) => {
                 carry_highlights(
@@ -188,7 +189,14 @@ impl Editor {
                 if self.highlight_job.is_none() {
                     self.start_highlight_pass(kind);
                 }
-                self.await_highlight_pass(wait);
+                // A cheap previous pass (or none yet) says nothing about
+                // this edit. Include the newlines joined for the parser and
+                // let the next tick collect large files, even on a warm tree.
+                // Explicit synchronous views still need a completed pass.
+                let input_bytes = total_bytes.saturating_add(self.lines.len().saturating_sub(1));
+                if wait.is_none() || input_bytes < HIGHLIGHT_ASYNC_MIN_BYTES {
+                    self.await_highlight_pass(wait);
+                }
             }
             None => {
                 self.highlight_job = None;
@@ -201,15 +209,13 @@ impl Editor {
                 // plain text still colorize (VS Code does the same) — unless
                 // the buffer is big enough that the per-edit scan would make
                 // typing in a large log pay for every character.
-                let bytes: usize = self.lines.iter().map(String::len).sum();
-                self.bracket_colors = if bytes > BRACKET_SCAN_MAX_BYTES {
+                self.bracket_colors = if total_bytes > BRACKET_SCAN_MAX_BYTES {
                     Vec::new()
                 } else {
                     scan_bracket_colors(&self.lines, &[])
                 };
             }
         }
-        let total_bytes: usize = self.lines.iter().map(String::len).sum();
         self.color_swatches = if total_bytes > COLOR_SWATCH_SCAN_MAX_BYTES {
             Vec::new()
         } else {
@@ -599,7 +605,11 @@ pub(super) const HIGHLIGHT_WINDOW_MIN_BYTES: usize = 256 * 1024;
 pub(super) const HIGHLIGHT_WINDOW_MARGIN: usize = 400;
 pub(super) const HIGHLIGHT_WINDOW_REQUERY_EDGE: usize = 80;
 
-/// How long an edit waits for its background syntax pass before painting
+/// At 200 KB an interactive edit never waits for the syntax worker (#850).
+/// This also covers grammars with injections that cannot use a query window.
+pub(super) const HIGHLIGHT_ASYNC_MIN_BYTES: usize = 200_000;
+
+/// How long an edit in a small buffer waits for its background syntax pass before painting
 /// with the spans carried through it (#850). Half a 60 Hz frame: a pass that
 /// fits colors the keystroke in the same frame, as before; a longer one
 /// lands on a later tick instead of holding the keystroke.
