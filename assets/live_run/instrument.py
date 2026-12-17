@@ -115,6 +115,8 @@ def _note(line, label, value):
 
 def __lv_rec__(line, pairs):
     for label, value in pairs:
+        if value is _MISSING:
+            continue
         if isinstance(value, _SKIP_TYPES) and label.isidentifier():
             continue
         _note(line, label, value)
@@ -143,33 +145,42 @@ def __lv_call__(line, label, receiver, value):
     return value
 
 
-def _load(node):
-    node = ast.parse(ast.unparse(node), mode="eval").body
-    return node
+# An identifier Python source cannot bind. A local temporary keeps recursive
+# setters, coroutines and simultaneous runs independent, even on the same line.
+_RHS = "@croft:rhs"
+_MISSING = object()
 
 
-def _labels(target):
-    """(label, load-expression) pairs for an assignment target."""
+def __lv_part__(value, index):
+    # Never iterate a generator a second time, call a user-defined __getitem__
+    # or re-evaluate an index expression to explain a destructuring assignment.
+    if type(value) is tuple or type(value) is list:
+        if -len(value) <= index < len(value):
+            return value[index]
+    return _MISSING
+
+
+def _labels(target, rhs=None):
+    """The name just bound or the value supplied to a write-only target."""
     if isinstance(target, ast.Name):
         return [(target.id, ast.Name(target.id, ast.Load()))]
     if isinstance(target, (ast.Tuple, ast.List)):
         out = []
-        for elt in target.elts:
-            out.extend(_labels(elt))
+        # Positions after a starred target count from the end.
+        from_end = False
+        for i, elt in enumerate(target.elts):
+            if isinstance(elt, ast.Starred):
+                from_end = True
+                out.extend(_labels(elt.value))
+                continue
+            part = None
+            if rhs is not None:
+                index = i - len(target.elts) if from_end else i
+                part = ast.Call(ast.Name("__lv_part__", ast.Load()), [rhs, ast.Constant(index)], [])
+            out.extend(_labels(elt, part))
         return out
-    if isinstance(target, ast.Starred):
-        return _labels(target.value)
-    if isinstance(target, (ast.Attribute, ast.Subscript)):
-        # Re-reading `obj.attr` / `d[k]` is what the line just wrote; a call
-        # inside the target could have side effects, so fall back to the root.
-        if not any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.NamedExpr))
-                   for n in ast.walk(target)):
-            return [(ast.unparse(target), _load(target))]
-        root = target
-        while isinstance(root, (ast.Attribute, ast.Subscript)):
-            root = root.value
-        if isinstance(root, ast.Name):
-            return [(root.id, ast.Name(root.id, ast.Load()))]
+    if rhs is not None and isinstance(target, (ast.Attribute, ast.Subscript)):
+        return [(ast.unparse(target), rhs)]
     return []
 
 
@@ -207,10 +218,25 @@ def _prepend(body, stmt):
 class Instrument(ast.NodeTransformer):
     def _after(self, node, targets):
         self.generic_visit(node)
-        pairs = []
-        for t in targets:
-            pairs.extend(_labels(t))
-        return [node, _rec_stmt(node.lineno, pairs)] if pairs else node
+        # Reading back an attribute or subscript runs arbitrary user code
+        # (#1069). Preserve Python's stores and keep the RHS only until they
+        # succeed. An augmented store has no such RHS for the final value.
+        capture = not isinstance(node, ast.AugAssign) and any(
+            isinstance(part, (ast.Attribute, ast.Subscript))
+            for target in targets for part in ast.walk(target)
+        )
+        rhs = ast.Name(_RHS, ast.Load()) if capture else None
+        pairs = [pair for target in targets for pair in _labels(target, rhs)]
+        if not pairs:
+            return node
+        record = ast.copy_location(_rec_stmt(node.lineno, pairs), node)
+        if not capture:
+            return [node, record]
+        save = ast.Assign([ast.Name(_RHS, ast.Store())], node.value)
+        node.value = ast.copy_location(rhs, node.value)
+        clear = ast.Delete([ast.Name(_RHS, ast.Del())])
+        guarded = ast.Try(body=[node, record], handlers=[], orelse=[], finalbody=[clear])
+        return [ast.copy_location(save, node), ast.copy_location(guarded, node)]
 
     def visit_Assign(self, node):
         if _is_literal(node.value):
@@ -476,6 +502,7 @@ def main():
             __file__=TARGET,
             __builtins__=__builtins__,
             __lv_rec__=__lv_rec__,
+            __lv_part__=__lv_part__,
             __lv_ret__=__lv_ret__,
             __lv_expr__=__lv_expr__,
             __lv_call__=__lv_call__,

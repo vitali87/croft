@@ -704,6 +704,64 @@ mod tests {
         assert_eq!(r.stdout, "sum 6\n");
     }
 
+    /// The report must describe this program's reads, including the single
+    /// read required by +=. A failed store produces no assignment note.
+    #[test]
+    fn live_run_never_replays_property_or_item_reads_to_display_assignments() {
+        if !has_python3() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"class Account:
+    reads = gets = 0
+    @property
+    def balance(self):
+        self.reads += 1
+        return self.amount
+    @balance.setter
+    def balance(self, value):
+        self.amount = value
+    def __getitem__(self, key):
+        self.gets += 1
+        return self.amount
+    def __setitem__(self, key, value):
+        if key == 'bad':
+            raise ValueError()
+        self.amount = value
+
+acct = Account()
+acct.balance = int('100')
+acct.balance: int = acct.amount + 50
+acct['key'] = int('7')
+acct['key'] += 3
+print(acct.reads, acct.gets, acct.amount)
+acct.balance, *rest, acct['key'] = (int('4'), 5, 6)
+acct.balance, x = iter([8, 9])
+try:
+    acct['bad'] = int('42')
+except ValueError:
+    pass
+print(acct.reads, acct.gets, acct.amount, rest, x)
+"#;
+        let r = run(&Job {
+            path: dir.path().join("account.py"),
+            lines: script.lines().map(String::from).collect(),
+            python: PathBuf::from("python3"),
+        })
+        .unwrap();
+        assert_eq!(r.stdout, "0 1 10\n0 1 8 [5] 9\n", "{}", r.summary);
+        assert_eq!(r.coverage[&4], Coverage::NeverRan);
+        assert_eq!(r.coverage[&5], Coverage::NeverRan);
+        assert_eq!(r.notes[&18][0].0, "acct.balance = 100");
+        assert_eq!(r.notes[&19][0].0, "acct.balance = 150");
+        assert_eq!(r.notes[&20][0].0, "acct['key'] = 7");
+        assert_eq!(
+            r.notes[&23][0].0,
+            "acct.balance = 4  rest = [5]  acct['key'] = 6"
+        );
+        assert!(!r.notes.contains_key(&26));
+    }
+
     /// A script that floods stderr past the pipe's buffer still reports.
     #[test]
     fn a_script_that_floods_stderr_still_reports() {
