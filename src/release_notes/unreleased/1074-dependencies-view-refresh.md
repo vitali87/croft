@@ -1,1 +1,0 @@
-- Explorer Dependencies view now refreshes automatically when a manifest or lockfile (`pyproject.toml`, `requirements.txt`, `package.json`, `Cargo.toml`, `go.mod`, `uv.lock`, `Cargo.lock`, `package-lock.json`, `go.sum`, etc.) is saved in croft or modified on disk (#1074).

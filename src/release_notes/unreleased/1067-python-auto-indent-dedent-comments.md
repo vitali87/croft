@@ -1,1 +1,0 @@
-- Python auto-indent strips trailing `# …` comments before deciding indentation, dedents `else:` / `elif …:` / `except …:` / `finally:` to their matching opener when `:` is typed, and outdents after `return` / `pass` / `raise` / `break` / `continue`.
