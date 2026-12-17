@@ -25,6 +25,7 @@ impl Editor {
     pub(super) fn end_caret_action(&mut self) {
         self.last_edit_kind = None;
         self.vertical_goal = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_up(&mut self) {
@@ -37,6 +38,7 @@ impl Editor {
             self.land_on_goal(goal);
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_down(&mut self) {
@@ -53,6 +55,7 @@ impl Editor {
             }
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     /// The column a vertical move from the caret should aim for: the one an
