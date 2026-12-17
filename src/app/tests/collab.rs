@@ -208,24 +208,23 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
         },
     );
 
-    // Drain trailing caret frames (#56), then verify wire quiescence (no echo).
+    // A single empty poll does not prove that trailing caret frames have
+    // arrived. Require twenty consecutive quiet polls within the deadline.
+    let settled = owner.editor.lines.clone();
     let settle = Instant::now() + Duration::from_secs(5);
-    loop {
+    let mut quiet = 0;
+    while quiet < 20 {
         let owner_drained = owner.poll_collab();
         let guest_drained = guest.poll_collab();
-        if !owner_drained && !guest_drained {
-            break;
+        if owner_drained || guest_drained {
+            quiet = 0;
+        } else {
+            quiet += 1;
         }
         assert!(
             Instant::now() < settle,
             "the wire never went quiet: an echo storm, not a trailing caret"
         );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let settled = owner.editor.lines.clone();
-    for _ in 0..20 {
-        assert!(!owner.poll_collab(), "owner must be quiescent");
-        assert!(!guest.poll_collab(), "guest must be quiescent");
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(owner.editor.lines, settled);
