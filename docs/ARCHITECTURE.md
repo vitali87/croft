@@ -83,6 +83,7 @@ src/
 ├── glob_list.rs          comma-separated glob lists as VS Code settings and the Search include/exclude boxes write them (`*.{ts,tsx}, docs/**` is two entries, since commas inside braces are alternates); a leaf, so quickfix's rg seeding reads them without the Search widget
 ├── gradient.rs          shared orange→green corner gradient: the welcome activity box border and the Black-theme focused-pane border
 ├── gui_path.rs           PATH repair for GUI launches, run once at the top of `Cli::run`: detects a launchd/no-rc PATH and puts back the login shell's PATH as last remembered, asking the shell again in the background for the next launch
+├── ansi_backend.rs       custom zero-allocation ratatui ANSI compositor: independent fg/bg/modifier SGR delta tracking, relative cursor moves, allowlisted ECMA-48 REP, and single-syscall ?2026h/?2026l synchronized frame batching
 ├── ansi_text.rs          SGR span parser for colour-bearing text: one pass into visible text plus styled spans, dropping every non-SGR escape, and `ansi_color_to_tui`, which resolves a parsed colour through the theme at paint time; `parse_into` reuses a caller-owned line for bulk scans, and this is the ONE implementation of the stripping rules
 ├── http_file.rs          `.http`/`.rest` request files: REST-Client format parsed with `{{variables}}`, sent through `ureq` on a worker thread, response opened as an ordinary tab; an unresolved variable refuses to send rather than leak the hole
 ├── log_view.rs           windowed backing store for the rendered ANSI log view: a `memchr` line-offset index plus a 256 KiB parsed window around the viewport, head indexed sync and the tail in a background thread
@@ -183,7 +184,7 @@ src/
 │   ├── caret.rs          the navigator's caret: parking it at a row until the file is live, and this seat's site ids
 │   ├── claude_cli.rs     the claude CLI: its sandbox, finding it on a GUI PATH, its launch command, its stream-json events, and the tests' fake claude
 │   ├── fence.rs          the fence machine: the `<<<EDIT>>>` / `<<<NOTE>>>` markers, the events it resolves from streamed text, and its header parsers
-│   ├── local.rs          the navigator's local-model transport: one Anthropic-compatible `/v1/messages` streaming call per turn (Ollama, LM Studio, llama.cpp, vLLM), deliberately not the claude CLI; selected by `croft pair --provider ollama [--base-url <url>] --model <m>`
+│   ├── local.rs          the navigator's local-model transport: one Anthropic-compatible `/v1/messages` streaming call per turn (Ollama, LM Studio, llama.cpp, vLLM), deliberately not the claude CLI; selected by `croft pair --provider local [--base-url <url>] --model <m>`
 │   ├── notes.rs          the navigator's anchored notes: listing, dropping and replying to them, and landing one from the app side
 │   ├── offsets.rs        byte offsets into the replica text: a fence range or a note row as offsets, kept true through remote edits
 │   ├── proactive.rs      the proactive-look detector (pure text-in/row-out): tree-sitter judges that the driver completed a new construct since the navigator's last look; `App::tick_proactive_navigator` owns the gates and hands the seat a comment-only yield turn
@@ -541,7 +542,7 @@ src/
     │   ├── empty_state.rs    the "No repository detected" card and its Git fork drawing
     │   ├── message.rs        the commit message box: typing, the caret across subject and body, git's prepared message, and clearing it
     │   ├── palette.rs        the panel's colours and glyphs, and the width of a row's action icons
-    │   ├── render.rs         drawing the panel: header, branch, message box, Commit button, change list and feedback
+    │   ├── render.rs         drawing the panel: header, branch, message box, Commit button, change list and feedback, with space reserved for the first change and its staging controls
     │   ├── repositories.rs   the multi-root REPOSITORIES overview: its rows, drawing them, and the click that picks one
     │   ├── tests.rs          the Source Control panel's own tests
     ├── symbol_picker.rs VS Code "Go to Symbol in Editor" (Cmd/Ctrl+Shift+O): a fuzzy picker over the active file's outline symbols (kind-iconed, depth-indented); a `:` prefix switches to Go to Line; the App jumps via go_to_definition
@@ -835,7 +836,7 @@ GitHub review threads rendered as the editor's comment boxes, behind "Review: Lo
 
 ### theme.rs
 
-The IDE color theme. A `Theme` is a palette — background, accent, selection, button, gradient flag, OSK colors, 16-color ANSI, and a `SyntaxPalette` of eight code-highlight colors — loaded as data from `[[themes]]` blocks in bundled and user extension manifests. Croft Black, Loch, Presentability, Dark and Light ship in `assets/extensions/themes/` and are baked in. Croft Loch is the default a fresh config gets, and `Theme::LOCH` is a const fallback so croft is never themeless.
+The IDE color theme. A `Theme` is a palette — background, accent, selection, button, gradient flag, OSK colors, 16-color ANSI, and a `SyntaxPalette` of eight code-highlight colors — loaded as data from `[[themes]]` blocks in bundled and user extension manifests. Croft Black, Loch, Present, Dark and Light ship in `assets/extensions/themes/` and are baked in. Croft Loch is the default a fresh config gets, and `Theme::LOCH` is a const fallback so croft is never themeless.
 
 **Light themes.** `Theme::is_light` (background luma) flips the derived blends: sticky headers, ignored-file grey, occurrence tints, tab lift. `Theme::ui` adapts the legacy hardcoded dark-chrome constants — identity on every dark theme, a curated VS Code Light Modern mapping (plus a hue-keeping luminance-flip fallback) on light ones — so popups, pickers, sidebars and menus follow Croft Light without repainting dark themes. A theme declaring `high_contrast` (High Contrast and its light twin, #1548) takes a third path: chrome greys resolve to the pure foreground or background, tinted fills keep their color, and colored foregrounds are blended toward the foreground until they read at 7:1.
 
@@ -845,9 +846,9 @@ The IDE color theme. A `Theme` is a palette — background, accent, selection, b
 
 **Tab-strip chrome.** Strip background, inactive and active tab, hover lift and close pill are per-theme data too (`tab_*` manifest fields). The two built-ins pin their historical constants, and every other theme derives them from its palette — strip from `search`, active from `selection`, hover and pill from `accent` — so the tab bar follows the theme instead of staying navy.
 
-**Surfaces (Croft Loch / Croft Presentability).** A theme that declares `surfaces = true` draws the workbench as layered tones instead of boxed panes, VS Code 2026's structure: the editor and terminal on the theme background, the side bar, activity bar, tab strip, panel title row and status bar on `chrome`, overlays on `raised`, and a `hairline` where two meet (each derived from `background` when the manifest omits it). Panes keep `Borders::ALL`'s one-cell inset and paint it as padding through `widgets/surface.rs`, so every rect, hit target and content position is the same as under a boxed theme; only what the frame cells show changes. The workbench draws the seams in `App::paint_surface_seams`, because only the layout knows where two surfaces meet; the focused pane shows an accent rule along its top edge instead of the gradient box (sweeping the full teal-to-orange brand gradient under `ambient_glow`); overlays get a one-eighth-block card edge and a one-cell shadow. `Theme::ui` moves croft's navy-tinted chrome vocabulary onto the theme's surfaces, the way it moves it onto VS Code Light Modern for a light theme.
+**Surfaces (Croft Loch / Croft Present).** A theme that declares `surfaces = true` draws the workbench as layered tones instead of boxed panes, VS Code 2026's structure: the editor and terminal on the theme background, the side bar, activity bar, tab strip, panel title row and status bar on `chrome`, overlays on `raised`, and a `hairline` where two meet (each derived from `background` when the manifest omits it). Panes keep `Borders::ALL`'s one-cell inset and paint it as padding through `widgets/surface.rs`, so every rect, hit target and content position is the same as under a boxed theme; only what the frame cells show changes. The workbench draws the seams in `App::paint_surface_seams`, because only the layout knows where two surfaces meet; the focused pane shows an accent rule along its top edge instead of the gradient box (sweeping the full teal-to-orange brand gradient under `ambient_glow`); overlays get a one-eighth-block card edge and a one-cell shadow. `Theme::ui` moves croft's navy-tinted chrome vocabulary onto the theme's surfaces, the way it moves it onto VS Code Light Modern for a light theme.
 
-**Ambient backdrop glow (Croft Presentability).** A theme declaring `ambient_glow = true` (with optional `glow_top_left` / `glow_bottom_right` hex peaks, defaulting to Croft's presentation teal `#102826` and warm amber `#24140a`) runs `widgets::surface::paint_ambient_backdrop` once per frame after all panes and the status bar paint and before modals draw. Using a C2-smooth zero-`sqrt` radial falloff `(1 - d^2)^3`, it blends the dual-corner glow into resting pane surfaces (canvas at full strength, chrome and neutral hover fills slightly attenuated to preserve surface hierarchy) while leaving semantic fills, raised popups and explicit ANSI backgrounds intact. On Kitty-protocol terminals, above-background inline icon and welcome canvases (`z >= 0`) bake transparent so they composite over the glowing cells, while deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) placements keep `Color::Reset` backgrounds so images remain visible beneath popups; the raster minimap tints its own background pixels from the same field (deferred past `startup_gate::first_frame_pending()` on launch).
+**Ambient backdrop glow (Croft Present).** A theme declaring `ambient_glow = true` (with optional `glow_top_left` / `glow_bottom_right` hex peaks, defaulting to Croft's presentation teal `#102826` and warm amber `#24140a`) runs `widgets::surface::paint_ambient_backdrop` once per frame after all panes and the status bar paint and before modals draw. Using a C2-smooth zero-`sqrt` radial falloff `(1 - d^2)^3`, it blends the dual-corner glow into resting pane surfaces (canvas at full strength, chrome and neutral hover fills slightly attenuated to preserve surface hierarchy) while leaving semantic fills, raised popups and explicit ANSI backgrounds intact. On Kitty-protocol terminals, above-background inline icon and welcome canvases (`z >= 0`) bake transparent so they composite over the glowing cells, while deep-z (`KITTY_Z_BELOW_TEXT_AND_BG`) placements keep `Color::Reset` backgrounds so images remain visible beneath popups; the raster minimap tints its own background pixels from the same field (deferred past `startup_gate::first_frame_pending()` on launch).
 
 **Integrated terminal.** Each pane is prefilled with `theme.editor_bg()` before the grid paints, so default-bg cells show the theme background even on Ghostty and Kitty, which ignore the `SetColors` OSC that iTerm2 honors. Its 16-color ANSI palette comes from the theme's `ansi` array via `set_palette`.
 
@@ -1015,7 +1016,7 @@ The resident navigator's in-process host. The App spawns the pilot itself, the w
 
 **Teardown.** Dropping the host reverts, hangs up, and grace-kills the claude child. A local seat has no child: its turn queue closes and the worker drains out.
 
-**Backend.** It comes from the record's provider — claude by default, `ollama` meaning pair/local.rs — and the idle `◆` badge names the local model via `title()`.
+**Backend.** It comes from the record's provider — claude by default, `local` (older `ollama`) meaning pair/local.rs — and the idle `◆` badge names the local model via `title()`.
 
 ### marketplace.rs
 
@@ -1610,7 +1611,7 @@ A headless collab guest exposed as an MCP server on stdio, behind the hidden `cr
 
 ### pair/local.rs
 
-The navigator's local-model transport: one minimal Anthropic-compatible `/v1/messages` streaming call per turn, against Ollama, LM Studio, llama.cpp or vLLM. Selected with `croft pair --provider ollama [--base-url <url>] --model <m>`.
+The navigator's local-model transport: one minimal Anthropic-compatible `/v1/messages` streaming call per turn, against Ollama, LM Studio, llama.cpp or vLLM. Selected with `croft pair --provider local [--base-url <url>] --model <m>`.
 
 **Deliberately not the claude CLI.** The CLI's roughly `213 KB` tool-schema prefill `500s` local servers regardless of flags, so this transport talks to the endpoint directly instead.
 

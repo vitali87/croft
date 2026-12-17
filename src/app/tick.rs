@@ -260,7 +260,7 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     app.sync_sarif_step_marks();
     app.refresh_sarif_preview();
     let sarif_download_changed = app.poll_sarif_download();
-    app.sync_git_gutters();
+    let gutters_changed = app.sync_git_gutters();
     app.sync_blame();
     let provenance_changed = app.sync_provenance();
     let blame_changed = app.drain_blame()
@@ -271,6 +271,7 @@ fn tick_lint_gutters_and_blame(app: &mut App) -> bool {
     markdown_lint_changed
         || sarif_diagnostics_changed
         || sarif_download_changed
+        || gutters_changed
         || provenance_changed
         || blame_changed
 }
@@ -458,9 +459,10 @@ impl App {
         let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
             u128::from(since.elapsed().as_secs()) + 1
         });
-        let cast = self.recording.as_ref().map_or(0u128, |(_, _, started)| {
-            u128::from(started.elapsed().as_secs()) + 1
-        });
+        let cast = self
+            .recording
+            .as_ref()
+            .map_or(0u128, |r| u128::from(r.started.elapsed().as_secs()) + 1);
         let auto_approve = self.auto_approve.as_ref().map_or(0u128, |(_, until)| {
             u128::from(until.saturating_duration_since(now).as_secs()) + 1
         });

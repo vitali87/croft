@@ -261,6 +261,9 @@ pub struct ProblemsPanel {
     /// in the same burst, resolves against the groups the screen shows.
     drawn_groups: Option<Vec<ProblemGroup>>,
     viewport_rows: u16,
+    /// Monotonic counter bumped whenever groups, filters, collapse state, or
+    /// grouping change so resting row tooltips revalidate (#1104).
+    revision: u64,
 }
 
 impl ProblemsPanel {
@@ -286,6 +289,7 @@ impl ProblemsPanel {
             last_scroll: 0,
             drawn_groups: None,
             viewport_rows: 0,
+            revision: 0,
         }
     }
 
@@ -307,6 +311,7 @@ impl ProblemsPanel {
         // The first groups replaced since the frame are the ones on screen.
         self.drawn_groups.get_or_insert(old);
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -351,6 +356,7 @@ impl ProblemsPanel {
         // A collapse changes total row count, so a stale scroll could strand
         // the viewport past the new end.
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn scroll_down(&mut self, n: usize) {
@@ -411,6 +417,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::insert_at(t, at, s),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -426,6 +433,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_before(t, at, word),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -436,6 +444,7 @@ impl ProblemsPanel {
             |t, at| crate::widgets::line_edit::delete_at(t, at, word),
         ) {
             self.scroll = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -448,6 +457,7 @@ impl ProblemsPanel {
         self.text_filter.clear();
         self.text_filter_caret = None;
         self.scroll = 0;
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -532,6 +542,28 @@ impl ProblemsPanel {
         diagnostic_of(self.drawn_groups(), self.rows.get(self.last_scroll + line)?)
     }
 
+    /// The diagnostic at screen row `y` under the live groups, filters,
+    /// collapse state, and scroll — used for Problems hover tooltip
+    /// revalidation so scrolling or incoming diagnostics take down stale
+    /// tooltips even before the next frame paints (#1104).
+    pub fn live_diagnostic_at(&self, y: u16) -> Option<(PathBuf, ProblemItem)> {
+        let line = self.line_at_y(y)?;
+        let rows = self.layout();
+        diagnostic_of(&self.groups, rows.get(self.scroll + line)?)
+    }
+
+    /// Snapshot of the state affecting which diagnostic sits at each screen
+    /// row, so [`App::reread_ui_tooltip`] revalidates only on changes (#1104).
+    pub fn hint_state(&self) -> (u64, usize, usize, u16, u16) {
+        (
+            self.revision,
+            self.scroll,
+            self.last_scroll,
+            self.last_area.y,
+            self.last_area.height,
+        )
+    }
+
     /// The first diagnostic the next frame draws, with the screen row it is
     /// on, for a menu opened from the keyboard beside it. That frame lays
     /// the rows out afresh from the live groups, filter and scroll.
@@ -588,12 +620,14 @@ impl ProblemsPanel {
     fn cycle_filter(&mut self) {
         self.filter = self.filter.next();
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Toggle grouping diagnostics by file (toolbar). Resets scroll.
     fn toggle_group_by_file(&mut self) {
         self.group_by_file = !self.group_by_file;
         self.scroll = self.scroll.min(self.max_scroll());
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Handle a click at `(x, y)`. Returns true if it landed on a toolbar
@@ -794,15 +828,15 @@ impl ProblemsPanel {
             if let Some(bg) = crate::widgets::hover::row_hover_bg(row_rect, cx.pointer, cx.theme) {
                 buf.set_style(row_rect, Style::default().bg(bg));
             }
-            let spans = match render_row {
-                RenderRow::Header(g) => self.header_spans(cx, g),
-                RenderRow::Diag(g, i) => self.diag_spans(cx, g, i),
-                RenderRow::Related(g, i, r) => self.related_spans(cx, g, i, r),
-            };
             let text_rect = Rect {
                 x: row_rect.x + gutter.min(row_rect.width),
                 width: row_rect.width.saturating_sub(gutter),
                 ..row_rect
+            };
+            let spans = match render_row {
+                RenderRow::Header(g) => self.header_spans(cx, g),
+                RenderRow::Diag(g, i) => self.diag_spans(cx, g, i, text_rect.width as usize),
+                RenderRow::Related(g, i, r) => self.related_spans(cx, g, i, r),
             };
             Paragraph::new(Line::from(spans)).render(text_rect, buf);
         }
@@ -918,7 +952,7 @@ impl ProblemsPanel {
             ),
             Span::styled(
                 format!("{} ", icon.glyph),
-                Style::default().fg(cx.theme.ui(icon.color)),
+                Style::default().fg(cx.theme.icon_fg(icon.color)),
             ),
             Span::styled(
                 group.name.clone(),
@@ -947,7 +981,8 @@ impl ProblemsPanel {
         spans
     }
 
-    fn diag_spans(&self, cx: &ViewCx, g: usize, i: usize) -> Vec<Span<'static>> {
+    fn diag_spans(&self, cx: &ViewCx, g: usize, i: usize, avail_w: usize) -> Vec<Span<'static>> {
+        use unicode_width::UnicodeWidthStr as _;
         let item = &self.groups[g].items[i];
         let (glyph, color) = severity_glyph(item.severity, cx.theme);
         // The message can span several lines on the wire; collapse to one row.
@@ -959,39 +994,67 @@ impl ProblemsPanel {
             .fixing
             .as_ref()
             .is_some_and(|(path, line)| *path == self.groups[g].path && *line == item.line);
-        let lead = if fixing && !self.fix_glyph.is_empty() {
-            Span::styled(
-                format!("   {} ", self.fix_glyph),
-                Style::default().fg(cx.theme.ui(COLOR_INFO)),
-            )
+        let lead_str = if fixing && !self.fix_glyph.is_empty() {
+            format!("   {} ", self.fix_glyph)
         } else {
-            Span::styled(format!("   {glyph} "), Style::default().fg(color))
+            format!("   {glyph} ")
         };
-        let mut spans = vec![
-            lead,
-            Span::styled(message, Style::default().fg(cx.theme.ui(COLOR_MSG))),
-        ];
+        let lead_w = lead_str.width();
+        let lead = if fixing && !self.fix_glyph.is_empty() {
+            Span::styled(lead_str, Style::default().fg(cx.theme.ui(COLOR_INFO)))
+        } else {
+            Span::styled(lead_str, Style::default().fg(color))
+        };
         let source = match &item.code {
             Some(code) => code.label(&item.source),
             None => item.source.clone(),
         };
-        if !source.is_empty() {
+        let source_part = if source.is_empty() {
+            String::new()
+        } else {
+            format!(" {source}")
+        };
+        // Flat list has no file header, so keep the file name with the location.
+        let loc_part = if self.group_by_file {
+            format!(" [Ln {}, Col {}]", item.line + 1, item.col + 1)
+        } else {
+            format!(
+                " [Ln {}, Col {}] {}",
+                item.line + 1,
+                item.col + 1,
+                self.groups[g].name
+            )
+        };
+        let msg_w = message.width();
+        let source_w = source_part.width();
+        let loc_w = loc_part.width();
+        // Reserve the right end of the row for the location (and file name in
+        // Flat mode) so long messages truncate with `…` instead of pushing the
+        // identifying location off screen (#1104).
+        let (shown_msg, keep_source) = if avail_w == 0
+            || lead_w + msg_w + source_w + loc_w <= avail_w
+        {
+            (message, !source_part.is_empty())
+        } else {
+            let keep_source = !source_part.is_empty() && avail_w >= lead_w + source_w + loc_w + 12;
+            let tail_w = loc_w + if keep_source { source_w } else { 0 };
+            let max_msg_w = avail_w.saturating_sub(lead_w + tail_w);
+            (truncate_with_ellipsis(&message, max_msg_w), keep_source)
+        };
+        let mut spans = vec![
+            lead,
+            Span::styled(shown_msg, Style::default().fg(cx.theme.ui(COLOR_MSG))),
+        ];
+        if keep_source {
             spans.push(Span::styled(
-                format!(" {source} "),
+                source_part,
                 Style::default().fg(cx.theme.ui(COLOR_DIM)),
             ));
         }
         spans.push(Span::styled(
-            format!("[Ln {}, Col {}]", item.line + 1, item.col + 1),
+            loc_part,
             Style::default().fg(cx.theme.ui(COLOR_DIM)),
         ));
-        // Flat list has no file header, so name the file on the row itself.
-        if !self.group_by_file {
-            spans.push(Span::styled(
-                format!(" {}", self.groups[g].name),
-                Style::default().fg(cx.theme.ui(COLOR_DIM)),
-            ));
-        }
         spans
     }
 
@@ -1014,6 +1077,67 @@ impl ProblemsPanel {
                 Style::default().fg(cx.theme.ui(COLOR_MSG)),
             ),
         ]
+    }
+}
+
+/// Truncate `s` to fit within `max_w` terminal display cells, ending in `…`
+/// when shortened (#1104).
+fn truncate_with_ellipsis(s: &str, max_w: usize) -> String {
+    use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+    if max_w == 0 {
+        return String::new();
+    }
+    if s.width() <= max_w {
+        return s.to_string();
+    }
+    if max_w == 1 {
+        return String::from("\u{2026}");
+    }
+    let budget = max_w - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push('\u{2026}');
+    out
+}
+
+/// Format a PROBLEMS diagnostic for the "Copy" context-menu entry:
+/// `file:line:col: severity: message [source]` (#1104).
+pub fn format_problem_copy(rel_path: &str, item: &ProblemItem) -> String {
+    let sev = match item.severity {
+        DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Information => "info",
+        DiagnosticSeverity::Hint => "hint",
+    };
+    let source = match &item.code {
+        Some(code) => code.label(&item.source),
+        None => item.source.clone(),
+    };
+    if source.is_empty() {
+        format!(
+            "{rel_path}:{}:{}: {sev}: {}",
+            item.line + 1,
+            item.col + 1,
+            item.message
+        )
+    } else {
+        format!(
+            "{rel_path}:{}:{}: {sev}: {} [{source}]",
+            item.line + 1,
+            item.col + 1,
+            item.message
+        )
     }
 }
 
@@ -1068,6 +1192,288 @@ mod tests {
         out
     }
 
+    /// #256: with the list scoped to open files, an empty panel must not
+    /// claim the WORKSPACE is clean — unopened files may well have errors,
+    /// and that message would send the reader away believing there is
+    /// nothing to fix.
+    #[test]
+    fn the_empty_state_names_the_scope_it_actually_searched() {
+        let mut p = ProblemsPanel::new();
+        p.scope = ProblemScope::OpenFiles;
+        let text = render(&mut p, 90, 6);
+        assert!(text.contains("No problems"), "empty state: {text:?}");
+        assert!(
+            text.contains("open files"),
+            "scoped empty state must say so: {text:?}"
+        );
+        assert!(
+            !text.contains("in the workspace"),
+            "and must not claim the workspace is clean: {text:?}"
+        );
+
+        p.scope = ProblemScope::WholeProject;
+        let text = render(&mut p, 90, 6);
+        assert!(text.contains("No problems"), "empty state: {text:?}");
+        assert!(text.contains("workspace"), "unscoped keeps its wording");
+    }
+
+    /// Severity filtering hides lower severities, drops empty groups, and updates header badges while keeping tab counts unfiltered; grouping toggles to a flat list.
+    #[test]
+    fn severity_filter_grouping_counts_and_header_badge() {
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![
+            group(
+                "a.rs",
+                vec![
+                    diag(0, DiagnosticSeverity::Error, "boom"),
+                    diag(1, DiagnosticSeverity::Warning, "meh1"),
+                    diag(2, DiagnosticSeverity::Warning, "meh2"),
+                ],
+            ),
+            group(
+                "b.rs",
+                vec![diag(2, DiagnosticSeverity::Warning, "only warn")],
+            ),
+        ]);
+        assert_eq!(p.total_rows(), 6, "2 headers + 4 diagnostics");
+        assert_eq!(p.total_count(), 4);
+        assert_eq!(p.error_count(), 1);
+        assert_eq!(p.warning_count(), 3);
+
+        // Errors only: b.rs drops entirely, a.rs badge counts only its 1 error, tab counts stay unfiltered.
+        p.cycle_filter();
+        assert_eq!(p.filter, ProblemFilter::Errors);
+        assert_eq!(p.total_rows(), 2, "1 header + 1 error");
+        let header: String = p
+            .header_spans(&ViewCx::default(), 0)
+            .iter()
+            .map(|s| &*s.content)
+            .collect();
+        assert!(
+            header.ends_with(" 1"),
+            "header badge must count only passing diagnostics, got {header:?}"
+        );
+        assert_eq!(p.total_count(), 4);
+        assert_eq!(p.error_count(), 1);
+        assert_eq!(p.warning_count(), 3);
+
+        // Return to All and switch to flat mode: no headers, row 1 is a diagnostic.
+        p.cycle_filter();
+        p.cycle_filter();
+        assert_eq!(p.filter, ProblemFilter::All);
+        p.toggle_group_by_file();
+        assert!(!p.group_by_file);
+        assert_eq!(p.total_rows(), 4);
+        render(&mut p, 80, 6);
+        assert!(matches!(p.hit_at(1), Some(ProblemHit::Diagnostic { .. })));
+    }
+
+    /// Free-text filter matches messages, paths, displayed rule codes, and related rows case-insensitively and composes with the severity filter (#212, #1523, #1540).
+    #[test]
+    fn text_filter_matches_messages_paths_codes_and_related() {
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![
+            group(
+                "alpha.rs",
+                vec![
+                    diag(0, DiagnosticSeverity::Error, "Mismatched types"),
+                    diag(1, DiagnosticSeverity::Warning, "unused variable"),
+                ],
+            ),
+            group("beta.rs", vec![diag(0, DiagnosticSeverity::Error, "boom")]),
+        ]);
+        assert_eq!(p.total_rows(), 5, "2 headers + 3 diagnostics");
+        for c in "MISMATCH".chars() {
+            p.push_filter_char(c.to_ascii_lowercase());
+        }
+        assert_eq!(p.total_rows(), 2, "message match is case-insensitive");
+        while !p.text_filter.is_empty() {
+            p.pop_filter_char();
+        }
+        assert_eq!(p.total_rows(), 5);
+        for c in "beta".chars() {
+            p.push_filter_char(c);
+        }
+        assert_eq!(p.total_rows(), 2, "path substring matches");
+        while !p.text_filter.is_empty() {
+            p.pop_filter_char();
+        }
+        for c in "unused".chars() {
+            p.push_filter_char(c);
+        }
+        assert_eq!(p.total_rows(), 2);
+        while p.filter != ProblemFilter::Errors {
+            p.cycle_filter();
+        }
+        assert_eq!(p.total_rows(), 0, "text and severity filters compose");
+        assert!(p.clear_text_filter(), "clearing reports it had text");
+        assert!(!p.clear_text_filter(), "second clear is a no-op");
+
+        // #1540: rule label matches `code` and `source(code)`, not the replaced server name.
+        let mut coded = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
+        coded.code = Some(crate::lsp::manager::DiagnosticCode {
+            value: String::from("F401"),
+            source: Some(String::from("Ruff")),
+            href: None,
+        });
+        let plain = diag(1, DiagnosticSeverity::Warning, "unused variable");
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![group("app.py", vec![coded, plain])]);
+        for (query, rows, label) in [
+            ("f401", 2, "rule code matches"),
+            ("ruff(", 2, "source(code) label matches"),
+            ("rustc", 0, "replaced/uncoded server name does not match"),
+        ] {
+            p.clear_text_filter();
+            for c in query.chars() {
+                p.push_filter_char(c);
+            }
+            assert_eq!(p.total_rows(), rows, "{label}");
+        }
+
+        // #1523: related row message or file keeps the diagnostic with all its related rows.
+        let related = |rel_path: &str, message: &str| ProblemRelated {
+            path: PathBuf::from("/repo").join(rel_path),
+            rel_path: rel_path.to_string(),
+            line: 1,
+            col: 2,
+            message: message.to_string(),
+        };
+        let mut missing = diag(3, DiagnosticSeverity::Error, "Property 'foo' is missing");
+        missing.related = vec![
+            related("src/bar.ts", "'foo' is declared here."),
+            related("src/other.ts", "and used here."),
+        ];
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![group(
+            "a.ts",
+            vec![missing, diag(9, DiagnosticSeverity::Warning, "meh")],
+        )]);
+        for (query, label) in [
+            ("declared here", "related message matches"),
+            ("other.ts", "related file matches"),
+        ] {
+            p.clear_text_filter();
+            for c in query.chars() {
+                p.push_filter_char(c);
+            }
+            assert_eq!(p.total_rows(), 4, "{label}");
+        }
+    }
+
+    /// Toolbar controls are chipped only when off-default, respond to clicks, and stay bounded inside the panel under a long wide-character filter.
+    #[test]
+    fn toolbar_chips_clicks_and_wide_filter_clipping() {
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![group(
+            "a.rs",
+            vec![diag(0, DiagnosticSeverity::Error, "boom")],
+        )]);
+        let area = Rect::new(0, 0, 80, 6);
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+        let chip = ViewCx::default().theme.accent_chip_bg();
+        let cell_bg = |b: &Buffer, r: Rect| b[(r.x, r.y)].style().bg;
+
+        assert!(p.filter_rect.width > 0, "filter button rect recorded");
+        assert_ne!(
+            cell_bg(&buf, p.filter_rect),
+            Some(chip),
+            "All filter is plain, no chip"
+        );
+        assert!(
+            p.click(p.filter_rect.x, p.filter_rect.y),
+            "filter button consumes the click"
+        );
+        assert_eq!(p.filter, ProblemFilter::Errors);
+
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+        assert_eq!(
+            cell_bg(&buf, p.filter_rect),
+            Some(chip),
+            "non-default filter is chipped"
+        );
+        assert_ne!(
+            cell_bg(&buf, p.group_rect),
+            Some(chip),
+            "default grouping stays plain"
+        );
+        assert!(
+            p.click(p.group_rect.x, p.group_rect.y),
+            "group button consumes the click"
+        );
+        assert!(!p.group_by_file);
+        assert!(!p.click(0, 5), "body click is not consumed by toolbar");
+
+        // Long CJK filter stays unbounded in state while clipping cleanly inside a narrow toolbar.
+        let mut wide = ProblemsPanel::new();
+        wide.set_groups(vec![group(
+            "a.rs",
+            vec![diag(0, DiagnosticSeverity::Error, "boom")],
+        )]);
+        for c in "\u{5e83}\u{3044}\u{6587}\u{5b57}".repeat(20).chars() {
+            wide.push_filter_char(c);
+        }
+        let narrow = Rect::new(0, 0, 60, 6);
+        let mut buf = Buffer::empty(narrow);
+        wide.draw(&ViewCx::default(), narrow, &mut buf);
+        let row: String = (0..narrow.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(
+            row.contains("All"),
+            "severity control must survive a long filter, got {row:?}"
+        );
+        assert!(
+            wide.text_filter.chars().count() > FILTER_CHIP_CHARS,
+            "the filter itself stays unbounded; only its display is capped"
+        );
+    }
+
+    /// Hit testing maps headers and diagnostics, preserves per-source UTF-16 vs char column units, and hides collapsed rows (#288).
+    #[test]
+    fn hit_testing_collapse_and_column_units() {
+        let mut lsp_item = diag(4, DiagnosticSeverity::Error, "from a server");
+        lsp_item.col = 7;
+        lsp_item.col_utf16 = true;
+        let mut build_item = diag(9, DiagnosticSeverity::Warning, "from cargo");
+        build_item.col = 7;
+        let path = PathBuf::from("/repo/src/a.rs");
+
+        let mut p = ProblemsPanel::new();
+        p.set_groups(vec![group("a.rs", vec![lsp_item, build_item])]);
+        render(&mut p, 60, 6);
+        assert_eq!(p.hit_at(0), None, "row 0 is the toolbar, not a list row");
+        assert_eq!(p.hit_at(1), Some(ProblemHit::Header(path.clone())));
+        assert_eq!(
+            p.hit_at(2),
+            Some(ProblemHit::Diagnostic {
+                path: path.clone(),
+                line: 4,
+                col: 7,
+                col_utf16: true,
+            }),
+            "server diagnostic keeps UTF-16 column unit"
+        );
+        assert_eq!(
+            p.hit_at(3),
+            Some(ProblemHit::Diagnostic {
+                path: path.clone(),
+                line: 9,
+                col: 7,
+                col_utf16: false,
+            }),
+            "build-tool diagnostic keeps char column unit"
+        );
+        assert_eq!(p.hit_at(4), None, "below the last row");
+
+        p.toggle_collapse(&path);
+        render(&mut p, 60, 6);
+        assert_eq!(p.total_rows(), 1, "collapsed: header only");
+        assert_eq!(p.hit_at(1), Some(ProblemHit::Header(path)));
+        assert_eq!(p.hit_at(2), None, "no diagnostic row when collapsed");
+    }
+
+    /// Screen-reader top diagnostic tracks scroll position, severity filter, and folded files (#1295).
     #[test]
     fn the_top_diagnostic_follows_the_scroll_filters_and_folds() {
         use DiagnosticSeverity::{Error, Warning};
@@ -1099,230 +1505,26 @@ mod tests {
         assert_eq!(top(&p), Some(("b.rs".into(), "e2".into())));
     }
 
-    /// Review round 1: the toolbar chip carries user text, so a long or
-    /// wide-glyph filter must not push the group toggle off the row or
-    /// overflow the panel. The chip shows a bounded tail and both
-    /// controls still render inside the area.
+    /// Clicks read before the next redraw resolve against the drawn scroll and groups, while keyboard menus target the next frame (#2751).
     #[test]
-    fn a_long_or_wide_filter_keeps_the_toolbar_inside_the_panel() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![diag(0, DiagnosticSeverity::Error, "boom")],
-        )]);
-        for c in "\u{5e83}\u{3044}\u{6587}\u{5b57}".repeat(20).chars() {
-            p.push_filter_char(c);
-        }
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 60,
-            height: 6,
-        };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        // Every painted cell stays inside the buffer (a render that ran
-        // past `area` would have panicked above), and the severity label
-        // is still visible on the toolbar row beside the bounded filter.
-        let row: String = (0..area.width)
-            .map(|x| buf[(x, 0)].symbol().to_string())
-            .collect();
-        assert!(
-            row.contains("All"),
-            "the severity control must survive a long filter, got {row:?}"
-        );
-        assert!(
-            p.text_filter.chars().count() > FILTER_CHIP_CHARS,
-            "the filter itself stays unbounded; only its display is capped"
-        );
-    }
-
-    /// Issue #212: the free-text filter narrows by message AND path
-    /// substring, case-insensitively, composing with the severity cycle.
-    #[test]
-    fn text_filter_narrows_by_message_and_path() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![
-            group(
-                "alpha.rs",
-                vec![
-                    diag(0, DiagnosticSeverity::Error, "Mismatched types"),
-                    diag(1, DiagnosticSeverity::Warning, "unused variable"),
-                ],
-            ),
-            group("beta.rs", vec![diag(0, DiagnosticSeverity::Error, "boom")]),
-        ]);
-        assert_eq!(p.total_rows(), 5, "2 headers + 3 diagnostics");
-        // Message substring, case-insensitive.
-        for c in "MISMATCH".chars() {
-            p.push_filter_char(c.to_ascii_lowercase());
-        }
-        assert_eq!(p.total_rows(), 2, "one header + the one matching row");
-        // Backspace back to empty restores everything.
-        while !p.text_filter.is_empty() {
-            p.pop_filter_char();
-        }
-        assert_eq!(p.total_rows(), 5);
-        // Path substring: "beta" keeps the beta.rs group only.
-        for c in "beta".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 2);
-        // Composes with the severity cycle. Narrow the text to alpha's
-        // WARNING, then cycle to Errors-only: nothing survives both.
-        // (`Warnings` here means "Errors & Warnings", so Errors is the
-        // filter that actually excludes a warning.)
-        while !p.text_filter.is_empty() {
-            p.pop_filter_char();
-        }
-        for c in "unused".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 2, "the warning matches on its own");
-        while p.filter != ProblemFilter::Errors {
-            p.cycle_filter();
-        }
-        assert_eq!(p.total_rows(), 0, "text and severity filters compose");
-        assert!(p.clear_text_filter(), "clearing reports it had text");
-        assert!(!p.clear_text_filter(), "second clear is a no-op");
-    }
-
-    /// #1540: the rule label a row shows is matched by the text filter.
-    #[test]
-    fn text_filter_matches_the_displayed_rule_code() {
-        let mut coded = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
-        coded.code = Some(crate::lsp::manager::DiagnosticCode {
-            value: String::from("F401"),
-            source: Some(String::from("Ruff")),
-            href: None,
-        });
-        let plain = diag(1, DiagnosticSeverity::Warning, "unused variable");
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group("app.py", vec![coded, plain])]);
-        for c in "f401".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 2, "one header + the coded row");
-        p.clear_text_filter();
-        for c in "ruff(".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 2, "the source(code) label matches");
-        p.clear_text_filter();
-        // Negative: the server name the label replaced, and an uncoded
-        // row's source, are not matched.
-        for c in "rustc".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 0, "no row shows `rustc`");
-    }
-
-    /// #1523: text only a related row shows, its message or its file, finds
-    /// the diagnostic, which stays listed with all its related rows.
-    #[test]
-    fn text_filter_matches_a_related_rows_message_and_file() {
-        let related = |rel_path: &str, message: &str| ProblemRelated {
-            path: PathBuf::from("/repo").join(rel_path),
-            rel_path: rel_path.to_string(),
-            line: 1,
-            col: 2,
-            message: message.to_string(),
-        };
-        let mut missing = diag(3, DiagnosticSeverity::Error, "Property 'foo' is missing");
-        missing.related = vec![
-            related("src/bar.ts", "'foo' is declared here."),
-            related("src/other.ts", "and used here."),
-        ];
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.ts",
-            vec![missing, diag(9, DiagnosticSeverity::Warning, "meh")],
-        )]);
-        for c in "declared here".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 4, "header, diagnostic, both related rows");
-        p.clear_text_filter();
-        for c in "other.ts".chars() {
-            p.push_filter_char(c);
-        }
-        assert_eq!(p.total_rows(), 4, "a related row's file matches too");
-    }
-
-    /// The file header's count badge must reflect the ACTIVE severity
-    /// filter: with "Errors" selected, a file with 1 error and 2 warnings
-    /// used to still show 3 over a single listed row.
-    #[test]
-    fn the_header_count_follows_the_severity_filter() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![
-                diag(0, DiagnosticSeverity::Error, "boom"),
-                diag(1, DiagnosticSeverity::Warning, "meh1"),
-                diag(2, DiagnosticSeverity::Warning, "meh2"),
-            ],
-        )]);
-        while p.filter != ProblemFilter::Errors {
-            p.cycle_filter();
-        }
-        let text: String = p
-            .header_spans(&ViewCx::default(), 0)
-            .iter()
-            .map(|s| s.content.clone())
-            .collect();
-        assert!(
-            text.ends_with(" 1"),
-            "the badge must count only diagnostics passing the filter, got {text:?}"
-        );
-    }
-
-    #[test]
-    fn counts_aggregate_across_files() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![
-            group(
-                "a.rs",
-                vec![
-                    diag(0, DiagnosticSeverity::Error, "boom"),
-                    diag(1, DiagnosticSeverity::Warning, "meh"),
-                ],
-            ),
-            group("b.rs", vec![diag(2, DiagnosticSeverity::Error, "kaboom")]),
-        ]);
-        assert_eq!(p.total_count(), 3);
-        assert_eq!(p.error_count(), 2);
-        assert_eq!(p.warning_count(), 1);
-    }
-
-    /// #2751: a wheel step and a click read in the same burst: the click
-    /// meets the rows the last frame drew, not the ones the wheel has moved
-    /// there before the next frame.
-    #[test]
-    fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
+    fn stale_frame_click_resolution_after_scroll_or_group_change() {
+        // Wheel step before redraw: hit_at still matches the previously drawn row.
+        let mut scrolled = ProblemsPanel::new();
+        scrolled.set_groups(vec![group(
             "a.rs",
             (1..=40)
                 .map(|line| diag(line, DiagnosticSeverity::Error, "boom"))
                 .collect(),
         )]);
-        render(&mut p, 60, 10);
-        let drawn = p.hit_at(2);
+        render(&mut scrolled, 60, 10);
+        let drawn = scrolled.hit_at(2);
         assert!(drawn.is_some(), "a row is drawn there");
-        let before = p.scroll;
-        p.scroll_down(3);
-        assert!(p.scroll > before, "the wheel scrolled the rows");
-        assert_eq!(p.hit_at(2), drawn, "the row drawn there");
-    }
+        let before = scrolled.scroll;
+        scrolled.scroll_down(3);
+        assert!(scrolled.scroll > before);
+        assert_eq!(scrolled.hit_at(2), drawn);
 
-    /// #2751: a key that switches the scope, and so replaces the groups, and
-    /// a click read in the same burst: the click meets the diagnostic drawn
-    /// on its line, not the one the new groups hold at the drawn row's
-    /// place. A menu opened from the keyboard sits by the first diagnostic
-    /// the next frame draws, from the new groups.
-    #[test]
-    fn a_click_after_the_groups_change_meets_the_drawn_diagnostic() {
+        // Group replacement before redraw: clicks hit drawn groups, keyboard menu uses new groups.
         let mut p = ProblemsPanel::new();
         p.set_groups(vec![
             group("a.rs", vec![diag(1, DiagnosticSeverity::Error, "boom")]),
@@ -1352,76 +1554,6 @@ mod tests {
             (path, item.message.as_str()),
             (PathBuf::from("/repo/src/0.rs"), "first"),
             "the next frame draws the new groups"
-        );
-    }
-
-    #[test]
-    fn header_then_diag_rows_map_to_hits() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![
-                diag(4, DiagnosticSeverity::Error, "boom"),
-                diag(9, DiagnosticSeverity::Warning, "meh"),
-            ],
-        )]);
-        render(&mut p, 60, 6);
-        // Row 0 is the toolbar; the file header and diagnostics start at row 1.
-        assert_eq!(p.hit_at(0), None, "row 0 is the toolbar, not a list row");
-        assert_eq!(
-            p.hit_at(1),
-            Some(ProblemHit::Header(PathBuf::from("/repo/src/a.rs"))),
-            "row 1 is the file header",
-        );
-        assert_eq!(
-            p.hit_at(2),
-            Some(ProblemHit::Diagnostic {
-                path: PathBuf::from("/repo/src/a.rs"),
-                line: 4,
-                col: 0,
-                col_utf16: false,
-            }),
-        );
-        assert_eq!(
-            p.hit_at(3),
-            Some(ProblemHit::Diagnostic {
-                path: PathBuf::from("/repo/src/a.rs"),
-                line: 9,
-                col: 0,
-                col_utf16: false,
-            }),
-        );
-        assert_eq!(p.hit_at(4), None, "below the last row");
-    }
-
-    /// #288: the list mixes language-server diagnostics (UTF-16 columns) with
-    /// build-tool diagnostics (character columns), so the unit has to reach the
-    /// jump. If the hit dropped it, every build diagnostic on a line with an
-    /// astral character would be converted a second time and land left of its
-    /// real column.
-    #[test]
-    fn hit_carries_the_column_unit_of_each_source() {
-        let mut lsp_item = diag(4, DiagnosticSeverity::Error, "from a server");
-        lsp_item.col = 7;
-        lsp_item.col_utf16 = true;
-        let mut build_item = diag(9, DiagnosticSeverity::Error, "from cargo");
-        build_item.col = 7;
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group("a.rs", vec![lsp_item, build_item])]);
-        render(&mut p, 60, 6);
-        let utf16_of = |hit| match hit {
-            Some(ProblemHit::Diagnostic { col_utf16, .. }) => Some(col_utf16),
-            _ => None,
-        };
-        assert_eq!(
-            utf16_of(p.hit_at(2)),
-            Some(true),
-            "the server's diagnostic keeps its UTF-16 column"
-        );
-        assert_eq!(
-            utf16_of(p.hit_at(3)),
-            Some(false),
-            "the build tool's identical column is NOT UTF-16"
         );
     }
 
@@ -1474,52 +1606,29 @@ mod tests {
         assert!(row(&render(&mut p, 80, 6), 2).contains("src/lib.rs [Ln 3"));
     }
 
-    /// Croft Loch keeps a one-cell gutter left of every row, so the list's
-    /// text starts on the same column as a terminal's; a boxed theme's rows
-    /// stay flush, as they always were.
+    /// Diagnostic rows render verified codicons, rule codes with 1-based positions, theme gutters, and the active fix spinner (#374, #1540).
     #[test]
-    fn croft_loch_rows_keep_a_one_cell_gutter_and_black_stays_flush() {
-        let rows = |theme: crate::theme::Theme| {
-            let mut p = ProblemsPanel::new();
-            p.set_groups(vec![group(
-                "a.rs",
-                vec![diag(3, DiagnosticSeverity::Error, "boom")],
-            )]);
-            let cx = ViewCx {
-                theme,
-                ..ViewCx::default()
-            };
-            render_in(&mut p, &cx, 60, 4)
-                .lines()
-                .map(String::from)
-                .collect::<Vec<_>>()
-        };
-        let loch = rows(crate::theme::Theme::LOCH);
-        let black = rows(crate::theme::Theme::BLACK);
-        assert!(loch[1].starts_with(' '), "{loch:?}");
-        assert_eq!(loch[1][1..].trim_end(), black[1].trim_end(), "header row");
-        assert_eq!(
-            loch[2][1..].trim_end(),
-            black[2].trim_end(),
-            "diagnostic row"
-        );
-        assert!(!black[1].starts_with(' '), "{black:?}");
-    }
+    fn row_rendering_glyphs_rules_gutter_and_fix_spinner() {
+        let theme = crate::theme::Theme::default();
+        for (sev, glyph) in [
+            (DiagnosticSeverity::Error, '\u{ea87}'),
+            (DiagnosticSeverity::Warning, '\u{ea6c}'),
+            (DiagnosticSeverity::Information, '\u{ea74}'),
+            (DiagnosticSeverity::Hint, '\u{ea74}'),
+        ] {
+            assert_eq!(severity_glyph(sev, theme).0, glyph, "{sev:?}");
+        }
 
-    /// #1540: a row shows its rule as `source(code)`, with the diagnostic's
-    /// own source when it named one and the server's otherwise.
-    #[test]
-    fn a_row_shows_the_rule_code_after_the_message() {
-        let code = |source: Option<&str>| crate::lsp::manager::DiagnosticCode {
+        // #1540: rule codes render as `source(code)` with 1-based line numbers; uncoded rows keep bare source.
+        let mut named = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
+        named.source = String::from("ruff");
+        named.code = Some(crate::lsp::manager::DiagnosticCode {
             value: String::from("F401"),
-            source: source.map(String::from),
+            source: Some(String::from("Ruff")),
             href: Some(String::from(
                 "https://docs.astral.sh/ruff/rules/unused-import",
             )),
-        };
-        let mut named = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
-        named.source = String::from("ruff");
-        named.code = Some(code(Some("Ruff")));
+        });
         let mut unnamed = diag(1, DiagnosticSeverity::Error, "bad argument");
         unnamed.source = String::from("ty");
         unnamed.code = Some(crate::lsp::manager::DiagnosticCode {
@@ -1527,7 +1636,7 @@ mod tests {
             source: None,
             href: None,
         });
-        let plain = diag(2, DiagnosticSeverity::Error, "no code here");
+        let plain = diag(4, DiagnosticSeverity::Error, "no code here");
         let mut p = ProblemsPanel::new();
         p.set_groups(vec![group("app.py", vec![named, unnamed, plain])]);
         let screen = render(&mut p, 120, 8);
@@ -1539,225 +1648,72 @@ mod tests {
             screen.contains("bad argument ty(invalid-argument-type) [Ln 2"),
             "{screen}"
         );
-        // Negative: without a code the row is as before.
-        assert!(screen.contains("no code here rustc [Ln 3"), "{screen}");
+        assert!(screen.contains("no code here rustc [Ln 5"), "{screen}");
         assert!(!screen.contains("rustc("), "{screen}");
-    }
 
-    /// #1540: Fix with Navigator names the rule too.
-    #[test]
-    fn the_fix_prompt_names_the_rule() {
-        let mut item = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
-        item.source = String::from("ruff");
-        assert!(!fix_prompt(&item, "app.py", &[]).contains("rule"));
-        item.code = Some(crate::lsp::manager::DiagnosticCode {
-            value: String::from("F401"),
-            source: Some(String::from("Ruff")),
-            href: None,
-        });
-        assert!(
-            fix_prompt(&item, "app.py", &[])
-                .starts_with("Fix the warning reported by ruff (rule F401) at app.py:1:1")
-        );
-    }
-
-    #[test]
-    fn collapse_hides_diagnostic_rows() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![diag(0, DiagnosticSeverity::Error, "boom")],
-        )]);
-        let path = PathBuf::from("/repo/src/a.rs");
-        render(&mut p, 60, 6);
-        assert_eq!(p.total_rows(), 2, "header + one diagnostic");
-        p.toggle_collapse(&path);
-        render(&mut p, 60, 6);
-        assert_eq!(p.total_rows(), 1, "collapsed: header only");
-        // Row 0 is the toolbar; the header sits at row 1 and has no diag below.
-        assert_eq!(p.hit_at(2), None, "no diagnostic row when collapsed");
-        assert_eq!(p.hit_at(1), Some(ProblemHit::Header(path)));
-    }
-
-    /// #256: with the list scoped to open files, an empty panel must not
-    /// claim the WORKSPACE is clean — unopened files may well have errors,
-    /// and that message would send the reader away believing there is
-    /// nothing to fix.
-    #[test]
-    fn the_empty_state_names_the_scope_it_actually_searched() {
-        let mut p = ProblemsPanel::new();
-        p.scope = ProblemScope::OpenFiles;
-        let text = render(&mut p, 90, 6);
-        assert!(
-            text.contains("open files"),
-            "scoped empty state must say so: {text:?}"
-        );
-        assert!(
-            !text.contains("in the workspace"),
-            "and must not claim the workspace is clean: {text:?}"
-        );
-        p.scope = ProblemScope::WholeProject;
-        let text = render(&mut p, 90, 6);
-        assert!(text.contains("workspace"), "unscoped keeps its wording");
-    }
-
-    #[test]
-    fn empty_shows_no_problems_message() {
-        let mut p = ProblemsPanel::new();
-        let text = render(&mut p, 60, 3);
-        assert!(text.contains("No problems"), "empty state: {text:?}");
-    }
-
-    #[test]
-    fn severity_glyphs_are_the_verified_codicons() {
-        assert_eq!(
-            severity_glyph(DiagnosticSeverity::Error, crate::theme::Theme::default()).0,
-            '\u{ea87}'
-        );
-        assert_eq!(
-            severity_glyph(DiagnosticSeverity::Warning, crate::theme::Theme::default()).0,
-            '\u{ea6c}'
-        );
-        assert_eq!(
-            severity_glyph(
-                DiagnosticSeverity::Information,
-                crate::theme::Theme::default()
-            )
-            .0,
-            '\u{ea74}'
-        );
-        assert_eq!(
-            severity_glyph(DiagnosticSeverity::Hint, crate::theme::Theme::default()).0,
-            '\u{ea74}'
-        );
-    }
-
-    #[test]
-    fn severity_filter_hides_lower_severities_and_empty_groups() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![
-            group(
+        // Theme gutter: Croft Loch indents rows by one cell; boxed Black stays flush.
+        let rows_for = |theme: crate::theme::Theme| {
+            let mut panel = ProblemsPanel::new();
+            panel.set_groups(vec![group(
                 "a.rs",
-                vec![
-                    diag(0, DiagnosticSeverity::Error, "boom"),
-                    diag(1, DiagnosticSeverity::Warning, "meh"),
-                ],
-            ),
-            group(
-                "b.rs",
-                vec![diag(2, DiagnosticSeverity::Warning, "only warn")],
-            ),
-        ]);
-        // All: 2 headers + 3 diags = 5 rows.
-        assert_eq!(p.total_rows(), 5);
-        // Errors only: b.rs has no error, so it drops entirely; a.rs keeps its
-        // one error. 1 header + 1 diag = 2 rows.
-        p.cycle_filter();
-        assert_eq!(p.filter, ProblemFilter::Errors);
-        assert_eq!(p.total_rows(), 2);
-        // Tab badge counts stay unfiltered.
-        assert_eq!(p.total_count(), 3);
-        assert_eq!(p.error_count(), 1);
-    }
-
-    #[test]
-    fn group_by_file_toggle_flattens_to_diagnostics_only() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![
-            group("a.rs", vec![diag(0, DiagnosticSeverity::Error, "boom")]),
-            group("b.rs", vec![diag(2, DiagnosticSeverity::Error, "kaboom")]),
-        ]);
-        // Grouped: 2 headers + 2 diags.
-        assert_eq!(p.total_rows(), 4);
-        p.toggle_group_by_file();
-        assert!(!p.group_by_file);
-        // Flat: 2 diags, no headers.
-        assert_eq!(p.total_rows(), 2);
-        render(&mut p, 80, 6);
-        // Row 1 (below the toolbar) is a diagnostic, not a header.
-        assert!(matches!(p.hit_at(1), Some(ProblemHit::Diagnostic { .. })));
-    }
-
-    #[test]
-    fn active_toolbar_control_gets_the_accent_chip_default_is_plain() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![diag(0, DiagnosticSeverity::Error, "boom")],
-        )]);
-        // Default: filter All, grouped — neither control is chipped.
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: 80,
-            height: 6,
+                vec![diag(3, DiagnosticSeverity::Error, "boom")],
+            )]);
+            let cx = ViewCx {
+                theme,
+                ..ViewCx::default()
+            };
+            render_in(&mut panel, &cx, 60, 4)
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
         };
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
-        let chip = ViewCx::default().theme.accent_chip_bg();
-        let cell_bg = |b: &Buffer, r: Rect| b[(r.x, r.y)].style().bg;
-        assert_ne!(
-            cell_bg(&buf, p.filter_rect),
-            Some(chip),
-            "All filter is plain, no chip",
-        );
-
-        // Turn the filter off-default: it lights up with the accent chip.
-        p.cycle_filter();
-        let mut buf = Buffer::empty(area);
-        p.draw(&ViewCx::default(), area, &mut buf);
+        let loch = rows_for(crate::theme::Theme::LOCH);
+        let black = rows_for(crate::theme::Theme::BLACK);
+        assert!(loch[1].starts_with(' '), "{loch:?}");
+        assert_eq!(loch[1][1..].trim_end(), black[1].trim_end(), "header row");
         assert_eq!(
-            cell_bg(&buf, p.filter_rect),
-            Some(chip),
-            "a non-default filter is chipped with the theme accent",
+            loch[2][1..].trim_end(),
+            black[2].trim_end(),
+            "diagnostic row"
         );
-        assert_ne!(
-            cell_bg(&buf, p.group_rect),
-            Some(chip),
-            "grouping is still default, so its control stays plain",
+        assert!(!black[1].starts_with(' '), "{black:?}");
+
+        // #374: the fixing row wears the spinner in place of its severity glyph, and only that row.
+        let mut fp = ProblemsPanel::new();
+        let path = PathBuf::from("/w/src/a.rs");
+        fp.set_groups(vec![ProblemGroup {
+            path: path.clone(),
+            name: "a.rs".into(),
+            rel_dir: "src".into(),
+            items: vec![
+                diag(3, DiagnosticSeverity::Error, "first"),
+                diag(9, DiagnosticSeverity::Error, "second"),
+            ],
+        }]);
+        assert!(!render(&mut fp, 60, 6).contains('\u{25DC}'));
+
+        fp.fixing = Some((path.clone(), 9));
+        fp.fix_glyph = "\u{25DC}";
+        let out = render(&mut fp, 60, 6);
+        let rows: Vec<&str> = out.lines().collect();
+        let first = rows.iter().find(|r| r.contains("first")).unwrap();
+        let second = rows.iter().find(|r| r.contains("second")).unwrap();
+        assert!(
+            !first.contains('\u{25DC}'),
+            "other row keeps glyph: {first}"
+        );
+        assert!(second.contains('\u{25DC}'), "fixing row spins: {second}");
+        assert!(!second.contains(GLYPH_ERROR), "replaces glyph: {second}");
+        assert_eq!(
+            fp.diagnostic_at(2).map(|(pth, item)| (pth, item.line)),
+            Some((path, 3)),
+            "row under pointer resolves to its whole diagnostic"
         );
     }
 
+    /// `fix_prompt` formats severity, source, optional rule code, 1-based position, collapsed message, and server quick-fix hints (#374, #1540).
     #[test]
-    fn toolbar_click_cycles_filter_then_toggles_grouping() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![diag(0, DiagnosticSeverity::Error, "boom")],
-        )]);
-        render(&mut p, 80, 6);
-        let fr = p.filter_rect;
-        assert!(fr.width > 0, "filter button rect recorded");
-        assert!(p.click(fr.x, fr.y), "filter button consumes the click");
-        assert_eq!(p.filter, ProblemFilter::Errors);
-        let gr = p.group_rect;
-        assert!(p.click(gr.x, gr.y), "group button consumes the click");
-        assert!(!p.group_by_file);
-        // A click in the empty body is not consumed by the toolbar.
-        assert!(!p.click(0, 5));
-    }
-
-    #[test]
-    fn diag_row_shows_message_and_one_based_position() {
-        let mut p = ProblemsPanel::new();
-        p.set_groups(vec![group(
-            "a.rs",
-            vec![diag(
-                4,
-                DiagnosticSeverity::Error,
-                "function `run` is never used",
-            )],
-        )]);
-        let text = render(&mut p, 80, 4);
-        assert!(text.contains("function `run` is never used"), "{text:?}");
-        assert!(text.contains("Ln 5"), "one-based line: {text:?}");
-    }
-
-    /// #374: the fix instruction names the diagnostic precisely and carries
-    /// the server's quick fixes as hints; it never repeats the buffer, which
-    /// the turn composer appends itself.
-    #[test]
-    fn fix_prompt_names_the_diagnostic_and_carries_the_servers_hints() {
+    fn fix_prompt_formatting_rules_and_hints() {
         let mut item = diag(
             6,
             DiagnosticSeverity::Error,
@@ -1773,6 +1729,7 @@ mod tests {
             "a multi-line message collapses to one line: {text}"
         );
         assert!(!text.contains("quick fixes"), "no hints, no hint line");
+        assert!(!text.contains("rule"), "no code, no rule clause");
         assert!(text.contains("smallest change"));
 
         let hinted = fix_prompt(
@@ -1786,56 +1743,57 @@ mod tests {
         assert!(hinted.contains("quick fixes"));
         assert!(hinted.contains("Remove unused import; Fix all"));
 
+        let mut ruled = diag(0, DiagnosticSeverity::Warning, "`os` imported but unused");
+        ruled.source = String::from("ruff");
+        ruled.code = Some(crate::lsp::manager::DiagnosticCode {
+            value: String::from("F401"),
+            source: Some(String::from("Ruff")),
+            href: None,
+        });
+        assert!(
+            fix_prompt(&ruled, "app.py", &[])
+                .starts_with("Fix the warning reported by ruff (rule F401) at app.py:1:1")
+        );
+
         item.source.clear();
         item.severity = DiagnosticSeverity::Hint;
         let anon = fix_prompt(&item, "a.py", &[]);
         assert!(anon.starts_with("Fix the diagnostic reported by a diagnostic tool at a.py:7:5"));
     }
 
-    /// #374: the row being fixed wears the spinner instead of its severity
-    /// glyph, and only that row.
+    /// #1104: long PROBLEMS messages truncate with `…` so the `[Ln, Col]`
+    /// location (and file name in Flat mode) stay visible at narrow widths.
     #[test]
-    fn the_row_being_fixed_wears_the_spinner() {
+    fn long_messages_truncate_with_ellipsis_and_keep_location_and_flat_filename() {
         let mut p = ProblemsPanel::new();
-        let path = PathBuf::from("/w/src/a.rs");
+        let long_msg = "Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'?";
+        let mut item = diag(2, DiagnosticSeverity::Error, long_msg);
+        item.col = 42;
+        item.source = String::from("tsc");
         p.set_groups(vec![ProblemGroup {
-            path: path.clone(),
-            name: "a.rs".into(),
-            rel_dir: "src".into(),
-            items: vec![
-                diag(3, DiagnosticSeverity::Error, "first"),
-                diag(9, DiagnosticSeverity::Error, "second"),
-            ],
+            path: PathBuf::from("/w/src/main.ts"),
+            name: String::from("main.ts"),
+            rel_dir: String::from("src"),
+            items: vec![item],
         }]);
-        let before = render(&mut p, 60, 6);
+
+        // Grouped mode at 60 cols: truncated with `…`, `[Ln 3, Col 43]` stays visible.
+        let grouped = render(&mut p, 60, 5);
+        let grouped_row = grouped.lines().nth(2).unwrap_or("");
         assert!(
-            !before.contains('\u{25DC}'),
-            "no spinner while nothing is being fixed"
+            grouped_row.contains('\u{2026}') && grouped_row.contains("[Ln 3, Col 43]"),
+            "grouped row must keep ellipsis and location at 60 cols: {grouped_row:?}"
         );
 
-        p.fixing = Some((path.clone(), 9));
-        p.fix_glyph = "\u{25DC}";
-        let out = render(&mut p, 60, 6);
-        let rows: Vec<&str> = out.lines().collect();
-        let first = rows.iter().find(|r| r.contains("first")).unwrap();
-        let second = rows.iter().find(|r| r.contains("second")).unwrap();
+        // Flat mode at 60 cols: truncated with `…`, both location and `main.ts` stay visible.
+        p.toggle_group_by_file();
+        let flat = render(&mut p, 60, 5);
+        let flat_row = flat.lines().nth(1).unwrap_or("");
         assert!(
-            !first.contains('\u{25DC}'),
-            "the other row keeps its glyph: {first}"
-        );
-        assert!(
-            second.contains('\u{25DC}'),
-            "the fixing row shows the spinner: {second}"
-        );
-        assert!(
-            !second.contains(GLYPH_ERROR),
-            "in place of its severity glyph: {second}"
-        );
-
-        assert_eq!(
-            p.diagnostic_at(2).map(|(pth, item)| (pth, item.line)),
-            Some((path, 3)),
-            "the row under the pointer resolves to its whole diagnostic"
+            flat_row.contains('\u{2026}')
+                && flat_row.contains("[Ln 3, Col 43]")
+                && flat_row.contains("main.ts"),
+            "flat row must keep ellipsis, location, and file name at 60 cols: {flat_row:?}"
         );
     }
 }

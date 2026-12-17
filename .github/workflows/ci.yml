@@ -66,7 +66,14 @@ jobs:
     # version-bump.yml notes the crates that moved itself.
     name: release notes
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # Only the owner's pushes and same-repository PRs can request a worker.
+    # The controller checks the source independently before registering a
+    # single-use runner for this attempt. Unset CI_LINUX_POOL to opt out.
+    runs-on: &linux-runner >-
+      ${{ vars.CI_LINUX_POOL == 'croft-aci' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     # This job runs a SCRIPT from the submitted branch, so it takes the same
     # posture the doc-ownership job below documents: only what it needs to
     # read the diff, and no checkout token left in the local git config for
@@ -113,7 +120,7 @@ jobs:
     # is the exact fingerprint. Validated against both known instances.
     name: doc comments stay with their function
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: *linux-runner
     # This job runs a script FROM the submitted branch, so a PR can change what
     # executes here. Give it only what it needs to read the diff, and keep the
     # checkout token out of the local git config where that script could reach
@@ -177,9 +184,20 @@ jobs:
 
   test:
     name: clippy + tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: the ubuntu-26.04 image ubuntu-latest started
+    # rolling to (20261207) ships no Ubuntu archive in its apt sources, so
+    # `apt-get update` refreshes only packages.microsoft.com and the install
+    # step below cannot find zsh or poppler-utils on any runner it lands on.
+    # Move to 26.04 once that image installs them.
+    runs-on: >-
+      ${{ vars.CI_LINUX_POOL == 'croft-aci' && github.actor == github.repository_owner &&
+          (github.event_name == 'push' ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) &&
+          format('croft-aci-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The suite's terminal tests drive /bin/zsh (the shim they exist to
       # cover) and the PDF tests rasterise through poppler's pdftoppm - the
       # same binaries croft needs at runtime on a Linux box. The runner
@@ -291,7 +309,7 @@ jobs:
 
   cross-musl:
     name: ship-path build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: *linux-runner
     strategy:
       fail-fast: false
       matrix:
@@ -301,6 +319,8 @@ jobs:
           - aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup show
       - name: Add the target to the PINNED toolchain

@@ -84,7 +84,11 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                 dynamic_registration: Some(false),
                 context_support: Some(true),
                 completion_item: Some(CompletionItemCapability {
-                    snippet_support: Some(false),
+                    // Advertise snippet support (#978): the editor expands LSP
+                    // snippet bodies via `crate::snippets::parse_body`, and
+                    // `vscode-{json,css,html}-language-server` omit
+                    // `completionProvider` entirely when this is false.
+                    snippet_support: Some(true),
                     commit_characters_support: Some(false),
                     documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     deprecated_support: Some(true),
@@ -371,6 +375,7 @@ pub(super) struct ServerSupport {
     pub(super) supports_workspace_diagnostics: bool,
     pub(super) diagnostic_identifier: Option<String>,
     pub(super) save_notify: SaveNotify,
+    pub(super) supports_incremental_sync: bool,
     pub(super) supports_document_diagnostics: bool,
     pub(super) supports_hover: bool,
     pub(super) supports_definition: bool,
@@ -421,6 +426,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
     let supports_document_diagnostics = caps.diagnostic_provider.is_some();
     let diagnostic_identifier = diagnostic_identifier_of(&caps.diagnostic_provider);
     let save_notify = save_notify_of(&caps.text_document_sync);
+    let supports_incremental_sync = supports_incremental_sync_of(&caps.text_document_sync);
     let supports_hover = hover_supported(&caps.hover_provider);
     let supports_definition = one_of_supported(&caps.definition_provider);
     let supports_document_symbol = one_of_supported(&caps.document_symbol_provider);
@@ -481,6 +487,7 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
         supports_workspace_diagnostics,
         diagnostic_identifier,
         save_notify,
+        supports_incremental_sync,
         supports_document_diagnostics,
         supports_hover,
         supports_definition,
@@ -513,5 +520,18 @@ pub(super) fn server_support(caps: &ServerCapabilities, type_hierarchy: bool) ->
         supports_document_color,
         will_rename,
         did_rename,
+    }
+}
+
+/// Whether the server advertised `TextDocumentSyncKind::INCREMENTAL` so
+/// `didChange` can send minimal UTF-16 range deltas instead of full-file text.
+pub(super) fn supports_incremental_sync_of(
+    sync: &Option<lsp_types::TextDocumentSyncCapability>,
+) -> bool {
+    use lsp_types::{TextDocumentSyncCapability as Cap, TextDocumentSyncKind as Kind};
+    match sync {
+        Some(Cap::Kind(Kind::INCREMENTAL)) => true,
+        Some(Cap::Options(o)) => o.change == Some(Kind::INCREMENTAL),
+        _ => false,
     }
 }

@@ -766,7 +766,9 @@ impl App {
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press;
         let before = zen_esc.then(|| self.esc_fingerprint());
+        let vim_command_editor = self.vim_command_editor();
         let result = self.recording_file_switches(|app| app.handle_key_inner(key));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         // A line Enter only indented is cleared once the caret leaves it.
         self.trim_auto_indents();
         if leader_armed {
@@ -948,18 +950,23 @@ impl App {
             return Ok(());
         }
 
+        self.dismiss_stale_context_menu();
+
         // The tour (#377): Esc leaves it at any time, as its first caption
         // and its keys row say, from a palette, Quick Open or picker its step
         // opened too (#863). Esc there closed only that, so at the theme
         // picker a user taking the caption at its word stayed in the tour.
         // A modal the user opens mid-tour is theirs: its Esc just closes it.
+        // The theme picker the palette step opens is a list picker (#1036),
+        // dismissed as its own Esc would, so a theme it previews reverts.
         if key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
             && self.tour.as_ref().is_some_and(|run| run.step_opened_modal)
             && (self.command_palette.is_some()
                 || self.file_finder.is_some()
-                || self.context_menu.is_some())
+                || self.context_menu.is_some()
+                || self.list_picker.is_some())
         {
             if self.command_palette.is_some() {
                 self.close_command_palette();
@@ -969,6 +976,9 @@ impl App {
             }
             if self.context_menu.take().is_some() {
                 self.overlays.activity.mark_dirty();
+            }
+            if self.list_picker.is_some() {
+                self.dismiss_list_picker();
             }
             self.finish_tour();
             return Ok(());
@@ -1202,7 +1212,7 @@ impl App {
         // The tour (#377): with no picker or palette open, Enter moves on and
         // Esc leaves. Below the modal guards, so a picker a step opened keeps
         // its own Enter and Esc; the context menu is checked here because its
-        // guard comes later, and the theme picker is one.
+        // guard comes later.
         if self.tour.is_some()
             && self.context_menu.is_none()
             && key.kind == KeyEventKind::Press

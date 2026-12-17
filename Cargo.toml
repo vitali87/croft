@@ -1,6 +1,6 @@
 [package]
 name = "croft-software"
-version = "0.2.260"
+version = "0.2.271"
 edition = "2024"
 description = "VSCode-style TUI written in Rust"
 license = "MIT"
@@ -38,6 +38,8 @@ path = "src/main.rs"
 # Unix process control: `setsid` to detach a probe subprocess from croft's
 # controlling terminal so it can never hijack the tty (see lsp/install.rs).
 libc = "0.2"
+# Bounded Unix-socket probes while the relay bind lock is held.
+socket2 = "0.6"
 # Text codec for the status-bar "Reopen / Save with Encoding": decode non-UTF-8
 # files (UTF-16, Windows-1252, Shift-JIS, …) and re-encode on save. Firefox's
 # engine; already in the tree transitively.
@@ -75,6 +77,10 @@ unicode-segmentation = "1"
 # NFC normalisation for `croft theme-import` ids: canonically equivalent
 # theme names must mint one id, not two (#407). No transitive weight.
 unicode-normalization = "0.1"
+# XID_Continue, Python's rule for where a name ends, so Enter's Python
+# indent rules read `passé` as a name and not the keyword `pass` (#1067).
+# Already in the tree via proc-macro2.
+unicode-ident = "1"
 
 ignore = "0.4"
 grep-searcher = "0.1"
@@ -356,6 +362,68 @@ opt-level = 3
 [profile.release.package.ryu]
 opt-level = 3
 [profile.release.package.itoa]
+opt-level = 3
+[profile.release.package.vte]
+opt-level = 3
+[profile.release.package.compact_str]
+opt-level = 3
+[profile.release.package.kasuari]
+opt-level = 3
+[profile.release.package.parking_lot]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+[profile.release.package.regex]
+opt-level = 3
+[profile.release.package.fancy-regex]
+opt-level = 3
+[profile.release.package.grep-searcher]
+opt-level = 3
+[profile.release.package.grep-regex]
+opt-level = 3
+[profile.release.package.grep-matcher]
+opt-level = 3
+[profile.release.package.bstr]
+opt-level = 3
+[profile.release.package.globset]
+opt-level = 3
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.tokio-util]
+opt-level = 3
+[profile.release.package.async-lsp]
+opt-level = 3
+[profile.release.package.futures-util]
+opt-level = 3
+[profile.release.package.tower]
+opt-level = 3
+[profile.release.package.base64]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.color_quant]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3
+[profile.release.package.tailspin]
+opt-level = 3
+[profile.release.package.cola]
+opt-level = 3
+[profile.release.package.toml]
+opt-level = 3
+[profile.release.package.encoding_rs]
+opt-level = 3
+[profile.release.package.quick-xml]
+opt-level = 3
+[profile.release.package.zip]
+opt-level = 3
+[profile.release.package.calamine]
 opt-level = 3
 
 # Profile used by the local cross-build fast path in `croft <host>`. Drops

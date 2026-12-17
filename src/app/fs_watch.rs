@@ -11,6 +11,9 @@ use crate::widgets::editor::EditorTabs;
 use crate::widgets::file_tree::{FileTree, affected_dir_for_event};
 
 const FS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Fallback stat-poll interval once the OS kernel watcher (`inotify` /
+/// `FSEvents`) is installed and delivering events via `SendToUi`.
+const FS_WATCHED_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 const FS_WATCH_PROTECTED_NAMES: &[&str] = &["Library", ".Trash"];
 
@@ -39,6 +42,9 @@ pub struct FsPoll {
     pub open_file_changed: bool,
     pub dirs_changed: bool,
     pub finder_relevant: bool,
+    /// A dependency manifest or lockfile registered with
+    /// [`FsWatch::watch_manifests`] was written, created or removed (#1074).
+    pub manifest_changed: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +95,13 @@ pub struct FsWatch {
     /// not move its parent dir's mtime, so this stat is the only thing that can
     /// see it change. Bounded by the number of open tabs, once per poll tick.
     poll_open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
+    /// Stamps of the workspace root's dependency manifests and lockfiles
+    /// (#1074), missing ones included so a new one is seen. They sit directly
+    /// in the root, which is a boundary dir on macOS (no watch at all), and an
+    /// in-place write does not move the root's mtime, so like
+    /// `poll_open_files` this stat is the only thing that sees them change
+    /// there. Empty until the Dependencies view registers them.
+    poll_manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     /// The root this instance watches. Multi-root workspaces (#147) run
     /// one `FsWatch` per workspace root, and `drain` must attribute each
     /// event against ITS root — attributing against the shared tree's
@@ -127,6 +140,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: Self::snapshot_expanded_dir_mtimes(tree),
             poll_open_files: BTreeMap::new(),
+            poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             canon_watch_root: canon_of(root),
         }
@@ -147,6 +161,7 @@ impl FsWatch {
             poll_interval: FS_POLL_INTERVAL,
             poll_dir_mtimes: BTreeMap::new(),
             poll_open_files: BTreeMap::new(),
+            poll_manifests: BTreeMap::new(),
             watch_root: root.to_path_buf(),
             canon_watch_root: canon_of(root),
         }
@@ -181,6 +196,9 @@ impl FsWatch {
                 self._watcher = Some(w);
                 self.rx = Some(evrx);
                 self.init_rx = None;
+                if !cfg!(test) {
+                    self.poll_interval = self.poll_interval.max(FS_WATCHED_POLL_INTERVAL);
+                }
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -202,6 +220,28 @@ impl FsWatch {
         for p in reloaded {
             self.poll_open_files.insert(p.clone(), Self::file_stamp(p));
         }
+    }
+
+    /// Stamp `paths` (the workspace root's dependency manifests) as they are
+    /// now, so the poll reports any later write, creation or removal of one
+    /// in [`FsPoll::manifest_changed`] (#1074). Called each time the
+    /// Dependencies view looks them up, so a change the lookup already read
+    /// is not reported again.
+    pub fn watch_manifests(&mut self, paths: &[PathBuf]) {
+        self.poll_manifests = Self::stamp_all(paths);
+    }
+
+    /// Restamp the registered manifests; true when any stamp moved.
+    fn poll_manifest_change(&mut self) -> bool {
+        let mut changed = false;
+        for (path, stamp) in &mut self.poll_manifests {
+            let now = Self::file_stamp(path);
+            if *stamp != now {
+                *stamp = now;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn stamp_all(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<(SystemTime, u64)>> {
@@ -334,26 +374,12 @@ impl FsWatch {
         }
         self.watch_new_dirs(new_dirs, &mut out);
         if !affected.is_empty() {
-            // As in `poll`: one refresh of a compact row (#1486) re-reads
-            // every folder it shows, so the others in its chain are skipped.
-            // A bulk change (a checkout, an unpack) touches many folders of
-            // one chain, and refreshing the row once per folder would read
-            // the chain that many times over.
-            let mut reread: BTreeSet<PathBuf> = BTreeSet::new();
-            for dir in affected.iter().rev() {
-                if reread.contains(dir) {
-                    continue;
-                }
-                let idx = tree
-                    .index_of_dir(dir)
-                    .or_else(|| dir.canonicalize().ok().and_then(|c| tree.index_of_dir(&c)));
-                if let Some(idx) = idx {
-                    tree.refresh_children(idx);
-                    if let Some(row) = tree.nodes.get(idx) {
-                        reread.extend(row.shown_paths().map(Path::to_path_buf));
-                    }
-                }
-            }
+            // Bulk-refresh affected folders in one indexed pass (#1015) so
+            // touching thousands of collapsed folders never scans the tree
+            // quadratically or calls `realpath()` per node. Compact-folder
+            // chain deduplication (#1486) lives inside `refresh_dirs`.
+            let dirs: Vec<PathBuf> = affected.iter().cloned().collect();
+            tree.refresh_dirs(&dirs);
             self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
             out.dirs_changed = true;
             out.finder_relevant = affected.iter().any(|p| !self.is_noise_event_path(p));
@@ -421,6 +447,12 @@ impl FsWatch {
         self.poll_last_check.elapsed() >= self.poll_interval
     }
 
+    /// Time remaining until the next adaptive fallback poll is due.
+    pub fn time_until_poll(&self) -> Duration {
+        self.poll_interval
+            .saturating_sub(self.poll_last_check.elapsed())
+    }
+
     pub fn poll(&mut self, tree: &mut FileTree, open_paths: &[PathBuf]) -> FsPoll {
         let mut out = FsPoll::default();
         if !self.poll_due() {
@@ -429,6 +461,7 @@ impl FsWatch {
         let poll_start = Instant::now();
         self.poll_last_check = poll_start;
         out.open_file_changed = self.poll_open_file_change(open_paths);
+        out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
         let changed_dirs: Vec<PathBuf> = current
             .iter()
@@ -442,31 +475,18 @@ impl FsWatch {
             .collect();
         if changed_dirs.is_empty() {
             self.poll_dir_mtimes = current;
-            self.poll_interval = Self::back_off(poll_start);
+            self.poll_interval = self.back_off_for(poll_start);
             return out;
         }
-        // One refresh of a compact row (#1486) re-reads every folder it
-        // shows, so the others in its chain are skipped: a chain just
-        // expanded is all new stamps, and refreshing the row once per folder
-        // would read the chain that many times over.
-        let mut reread: BTreeSet<PathBuf> = BTreeSet::new();
-        for dir in changed_dirs.iter().rev() {
-            if reread.contains(dir) {
-                continue;
-            }
-            if let Some(idx) = tree.index_of_dir(dir) {
-                tree.refresh_children(idx);
-                if let Some(row) = tree.nodes.get(idx) {
-                    reread.extend(row.shown_paths().map(Path::to_path_buf));
-                }
-            }
-        }
+        // Bulk-refresh polled dirs with the same compact-chain dedup and
+        // indexed lookup (#1486, #1015).
+        tree.refresh_dirs(&changed_dirs);
         self.poll_dir_mtimes = Self::snapshot_expanded_dir_mtimes(tree);
         out.dirs_changed = true;
         out.finder_relevant = changed_dirs
             .iter()
             .any(|p| !self.is_noise_polled_dir(tree, p));
-        self.poll_interval = Self::back_off(poll_start);
+        self.poll_interval = self.back_off_for(poll_start);
         out
     }
 
@@ -483,11 +503,19 @@ impl FsWatch {
         changed
     }
 
-    fn back_off(poll_start: Instant) -> Duration {
+    /// Adaptive poll interval floor: 2 seconds once the kernel watcher
+    /// (`inotify` / `FSEvents`) is installed and delivering events via
+    /// `SendToUi`, or 50 ms while running poll-only.
+    fn back_off_for(&self, poll_start: Instant) -> Duration {
+        let floor = if self._watcher.is_some() && !cfg!(test) {
+            FS_WATCHED_POLL_INTERVAL
+        } else {
+            FS_POLL_INTERVAL
+        };
         poll_start
             .elapsed()
             .saturating_mul(10)
-            .clamp(FS_POLL_INTERVAL, Duration::from_secs(10))
+            .clamp(floor, Duration::from_secs(10))
     }
 
     fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {
