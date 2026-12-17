@@ -3026,7 +3026,9 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("ON", "on"),
         ("always", "on"),
         ("never", "off"),
-        ("wat", "auto"),
+        ("wat", "off"),
+        ("", "off"),
+        (" Auto ", "auto"),
     ] {
         assert_eq!(App::project_scope_mode(raw), normalized, "mode {raw:?}");
     }
@@ -3055,16 +3057,16 @@ fn project_check_auto_scope_threshold_mode_normalization_and_noise_exclusion() {
         ("off overrides max cap", "off", usize::MAX, false),
         ("padded off overrides max cap", " Off ", usize::MAX, false),
         (
-            "unknown falls back to auto (over)",
+            "unknown disables auto (over)",
             "definitely-not-a-mode",
             5,
             false,
         ),
         (
-            "unknown falls back to auto (under)",
+            "unknown disables auto (under)",
             "definitely-not-a-mode",
             100,
-            true,
+            false,
         ),
     ] {
         assert_eq!(

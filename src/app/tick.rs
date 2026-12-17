@@ -408,14 +408,16 @@ fn tick_ai_tools(app: &mut App) -> bool {
 }
 
 /// Voice input, hints and Screencast Mode that expire, the zoxide
-/// install, and language-server installs.
+/// install, the jump popup's folder listing and typed-path check, and
+/// language-server installs.
 #[inline(never)]
 fn tick_timers_and_installs(app: &mut App) -> bool {
     let voice_changed = app.drain_voice();
     let zen_hint_changed = app.expire_zen_hint(std::time::Instant::now());
     let cmd_k_changed = app.expire_cmd_k(std::time::Instant::now());
     let screencast_changed = app.screencast.expire(std::time::Instant::now());
-    let zoxide_changed = app.poll_zoxide_install();
+    let zoxide_changed =
+        app.poll_zoxide_install() | app.poll_zoxide_paths() | app.poll_zoxide_path_check();
     // Surface managed language-server install progress in the status bar so
     // the background work (which can take a few seconds) is visible.
     let install_status_changed = match crate::lsp::install::take_status() {
@@ -425,12 +427,20 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         }
         None => false,
     };
-    // When a managed install finishes, forget the LSP sync state for the
-    // docs that language serves so the next `sync_lsp` re-opens them. That
-    // re-open makes the manager re-probe and spawn the just-installed
-    // server, so "installed" becomes "working" without a further action.
+    // When a managed install finishes, re-probe any missing servers on the
+    // live roots of that language and of every other language its server
+    // serves (#1119) — including when a sibling server (such as ruff
+    // alongside ty) is already running — and forget sync state for open docs
+    // of that language so tabs that opened while zero servers were running
+    // get `didOpen` too.
     let just_installed = crate::lsp::install::take_just_installed();
-    if !just_installed.is_empty() {
+    let installed_changed = !just_installed.is_empty();
+    if installed_changed {
+        if let Some(lsp) = app.lsp.manager.as_ref() {
+            for &lang in &just_installed {
+                lsp.probe_installed_servers(lang);
+            }
+        }
         app.lsp
             .last_seen
             .retain(|path, _| !just_installed_covers_path(&just_installed, path));
@@ -441,6 +451,7 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
         || screencast_changed
         || zoxide_changed
         || install_status_changed
+        || installed_changed
 }
 
 impl App {

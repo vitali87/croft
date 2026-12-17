@@ -334,6 +334,23 @@ fn child_records_every_git_call() {
     s.step("apply_patch cached");
     let _ = apply_patch(&repo, patch, true, true);
     s.step("apply_patch cached reverse");
+    let head = FileLines::parse("one\nmore\n");
+    let work = FileLines::parse("one\nmore\npatched\n");
+    let rows = crate::diff::build_diff_rows(&head.lines, &work.lines);
+    let mut hunk = HunkRequest {
+        rel: "a.txt",
+        head: &head,
+        work: &work,
+        rows: &rows,
+        picked: (2, 2),
+        whole_hunks: true,
+        action: HunkAction::Stage,
+    };
+    let _ = apply_hunk_to_index(&repo, &hunk);
+    s.step("apply_hunk_to_index");
+    hunk.action = HunkAction::Unstage;
+    let _ = apply_hunk_to_index(&repo, &hunk);
+    s.step("apply_hunk_to_index unstage");
     let _ = stage_all(&repo);
     s.step("stage_all");
     let _ = unstage_all(&repo);
