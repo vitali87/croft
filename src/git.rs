@@ -67,6 +67,7 @@ pub use commits::unmerged_paths;
 pub use commits::worktree_fingerprint;
 use commits::*;
 pub use contents::read_bytes_at_head;
+pub use contents::read_bytes_at_index;
 pub use contents::read_file_at_head;
 pub use contents::read_file_at_rev;
 pub use contents::read_file_at_stage;
@@ -260,6 +261,25 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+/// Distinguish a new file from a failed blob or filter read. A symbolic
+/// HEAD with no matching branch is an unborn branch, including a new repo.
+pub fn absent_at_head(root: &Path, rel: &str) -> bool {
+    match run_git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel],
+    ) {
+        Ok(rows) => rows.is_empty(),
+        Err(_) => run_git(root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|branch| {
+            branch.starts_with("refs/heads/")
+                && run_git(
+                    root,
+                    &["for-each-ref", "--format=%(refname)", "--", &branch],
+                )
+                .is_ok_and(|rows| rows.is_empty())
+        }),
+    }
 }
 
 fn run_git(path: &Path, args: &[&str]) -> std::io::Result<String> {

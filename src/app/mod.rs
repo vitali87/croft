@@ -1724,27 +1724,15 @@ pub struct App {
     /// for (#1556), and where `git log` sends it. Kept once the card shows,
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
-    /// Off-thread `git show HEAD:<rel>` baselines for open editor gutters.
-    /// Tagged with [`Self::git_gutter_gen`] so a HEAD move invalidates stale
-    /// in-flight replies and never stalls startup or tab switches on the UI thread.
-    git_gutter_rx: std::sync::mpsc::Receiver<(
-        u64,
-        PathBuf,
-        &'static str,
-        Option<crate::packed_lines::PackedLines>,
-    )>,
+    /// Off-thread HEAD and index reads shared by the open tabs.
+    git_gutter_rx: std::sync::mpsc::Receiver<scm::GutterReply>,
     /// Sender paired with [`Self::git_gutter_rx`].
-    #[cfg_attr(test, allow(dead_code))]
-    git_gutter_tx: std::sync::mpsc::Sender<(
-        u64,
-        PathBuf,
-        &'static str,
-        Option<crate::packed_lines::PackedLines>,
-    )>,
-    /// Monotonic generation bumped when HEAD moves to discard stale gutter replies.
+    git_gutter_tx: std::sync::mpsc::Sender<scm::GutterReply>,
+    /// Identity of the most recently dispatched gutter batch.
     git_gutter_gen: u64,
-    /// `(path, encoding_name)` pairs with an in-flight off-thread HEAD fetch.
-    git_gutter_in_flight: std::collections::HashSet<(PathBuf, &'static str)>,
+    /// Outstanding gutter reads. A stale read stays registered with
+    /// `None` until it returns so another sweep cannot duplicate it.
+    git_gutter_in_flight: std::collections::HashMap<(PathBuf, &'static str), Option<u64>>,
     /// The network git operation in flight (push, pull, fetch, clone...),
     /// named for the status line, the folder whose repository Source
     /// Control showed when it started, and where its finisher arrives. One
@@ -4026,7 +4014,7 @@ impl App {
             git_gutter_rx,
             git_gutter_tx,
             git_gutter_gen: 0,
-            git_gutter_in_flight: std::collections::HashSet::new(),
+            git_gutter_in_flight: std::collections::HashMap::new(),
             git_net_job: None,
             git_view_job: None,
             git_file_lookup: None,
