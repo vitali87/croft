@@ -1,0 +1,1 @@
+fix: `croft collab-agent` MCP tools (`collab_open`, `collab_read`, `collab_replace`) now preserve the file's final newline cleanly instead of dropping it on read and appending an extra blank line at EOF on every replace.

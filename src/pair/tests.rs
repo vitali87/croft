@@ -2316,50 +2316,6 @@ fn yield_turn_suppresses_edits() {
     drop(host);
 }
 
-/// #1965: a reply turn is invited and can edit the buffer, while a following
-/// yield turn still discards edits. One seated model edits on every turn:
-/// reply 1 lands, yield 2 is discarded, reply 3 lands.
-#[test]
-fn a_yield_after_a_reply_still_discards_edits() {
-    if !is_on_path("python3") {
-        eprintln!("SKIPPED: python3 not on PATH");
-        return;
-    }
-    let harness = OwnerHarness::start("hello world");
-    let (cmd, log) = fake_claude_cmd(&harness, "repeat");
-    let mut host =
-        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "navigator", None, cmd).unwrap();
-    host.send_reply_turn("demo.txt", 0, "a note", "correct this", "hello world")
-        .unwrap();
-    wait_turn_done(&mut host);
-    harness.wait_until("reply 1's edit on the owner", |h| {
-        h.doc().as_deref() == Some("1hello world")
-    });
-
-    host.send_yield_turn("demo.txt", "1hello world").unwrap();
-    wait_turn_done(&mut host);
-    let seen = std::fs::read_to_string(&log).unwrap();
-    assert!(
-        seen.contains("yielded the turn"),
-        "the yield turn never reached the model: {seen}"
-    );
-
-    // Barrier: edits arrive in order, so once edit 3 lands any leaked edit 2
-    // would already be in the doc.
-    host.send_reply_turn("demo.txt", 0, "a note", "and again", "1hello world")
-        .unwrap();
-    wait_turn_done(&mut host);
-    harness.wait_until("reply 3's edit on the owner", |h| {
-        h.doc().is_some_and(|d| d.starts_with('3'))
-    });
-    assert_eq!(
-        harness.doc().as_deref(),
-        Some("31hello world"),
-        "the yield's edit must be suppressed"
-    );
-    drop(host);
-}
-
 /// #1382: the owner renames the file the navigator is streaming a
 /// replacement into. The rest of the stream lands in it under its new name,
 /// and an abort still puts the original text back, instead of both looking
@@ -2408,4 +2364,48 @@ fn a_stream_follows_its_file_when_the_owner_renames_it() {
     });
     stop.store(true, Ordering::Relaxed);
     pump.join().unwrap();
+}
+
+/// #1965: a reply turn is invited and can edit the buffer, while a following
+/// yield turn still discards edits. One seated model edits on every turn:
+/// reply 1 lands, yield 2 is discarded, reply 3 lands.
+#[test]
+fn a_yield_after_a_reply_still_discards_edits() {
+    if !is_on_path("python3") {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    let harness = OwnerHarness::start("hello world");
+    let (cmd, log) = fake_claude_cmd(&harness, "repeat");
+    let mut host =
+        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "navigator", None, cmd).unwrap();
+    host.send_reply_turn("demo.txt", 0, "a note", "correct this", "hello world")
+        .unwrap();
+    wait_turn_done(&mut host);
+    harness.wait_until("reply 1's edit on the owner", |h| {
+        h.doc().as_deref() == Some("1hello world")
+    });
+
+    host.send_yield_turn("demo.txt", "1hello world").unwrap();
+    wait_turn_done(&mut host);
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        seen.contains("yielded the turn"),
+        "the yield turn never reached the model: {seen}"
+    );
+
+    // Barrier: edits arrive in order, so once edit 3 lands any leaked edit 2
+    // would already be in the doc.
+    host.send_reply_turn("demo.txt", 0, "a note", "and again", "1hello world")
+        .unwrap();
+    wait_turn_done(&mut host);
+    harness.wait_until("reply 3's edit on the owner", |h| {
+        h.doc().is_some_and(|d| d.starts_with('3'))
+    });
+    assert_eq!(
+        harness.doc().as_deref(),
+        Some("31hello world"),
+        "the yield's edit must be suppressed"
+    );
+    drop(host);
 }

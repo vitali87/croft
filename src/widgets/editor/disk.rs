@@ -1441,6 +1441,25 @@ impl Editor {
         self.final_newline
     }
 
+    /// Update whether the buffer writes an implicit trailing line break on
+    /// disk (synced across collab peers via `CollabEvent::DocMeta`, #1098).
+    /// Like [`Self::apply_peer_span_edit`], every held undo/redo snapshot
+    /// takes the new flag so undoing an earlier local edit does not reinstate
+    /// the pre-sync trailing newline and double it on save.
+    pub fn set_final_newline(&mut self, final_newline: bool) {
+        for snap in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            if snap.final_newline != final_newline {
+                snap.final_newline = final_newline;
+                // No save so far wrote the peer's newline-flag change.
+                snap.dirty = true;
+            }
+        }
+        if self.final_newline != final_newline {
+            self.final_newline = final_newline;
+            self.mark_buffer_changed();
+        }
+    }
+
     /// The text a save writes: the lines joined with the file's EOL, and
     /// the final newline the file had. An emptied buffer writes nothing.
     pub(super) fn content_for_disk(&self) -> String {
