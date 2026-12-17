@@ -908,8 +908,11 @@ fn coverage_marks_gutter_dims_on_edit_or_reload_opens_report_and_clears() {
     app.sync_coverage();
     assert!(app.status.contains("cargo-llvm-cov"), "{}", app.status);
     assert_eq!(
-        app.coverage_install.as_deref(),
-        Some("cargo install cargo-llvm-cov")
+        app.coverage_install,
+        Some((
+            "cargo-llvm-cov",
+            String::from("cargo install cargo-llvm-cov")
+        ))
     );
 
     app.run_command(Command::CoverageClear);
@@ -932,6 +935,51 @@ fn coverage_marks_gutter_dims_on_edit_or_reload_opens_report_and_clears() {
         "{:?}",
         app.editor.lines
     );
+}
+
+/// #973: `Testing: Install Coverage Tool` tracks its terminal pane's command
+/// completion so the status bar settles to finished or failed instead of
+/// staying stuck on `"Installing: ..."`.
+#[test]
+fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.testing
+        .on_coverage(Err(crate::testing::worker::CoverageError::Missing {
+            tool: "pytest-cov",
+            install: String::from("echo install-check"),
+        }));
+    app.sync_coverage();
+    app.install_coverage_tool();
+    assert_eq!(app.status, "Installing: echo install-check");
+    let pane_idx = app.active_terminal;
+    assert_eq!(app.terminals[pane_idx].label(), "coverage install");
+
+    // Non-zero exit replaces "Installing: ..." with a failure status.
+    app.terminals[pane_idx].finish_command_for_test(Some(1), std::time::Duration::from_millis(500));
+    app.drain_terminal_bells();
+    assert!(
+        app.status.contains("pytest-cov install failed (exit 1"),
+        "expected failure status, got: {}",
+        app.status
+    );
+
+    // Zero exit replaces "Installing: ..." with a finished status.
+    app.install_coverage_tool();
+    let pane_idx2 = app.active_terminal;
+    app.terminals[pane_idx2]
+        .finish_command_for_test(Some(0), std::time::Duration::from_millis(200));
+    app.drain_terminal_bells();
+    assert!(
+        app.status.contains("pytest-cov install finished (exit 0"),
+        "expected finished status, got: {}",
+        app.status
+    );
+
+    let other = tempfile::tempdir().unwrap();
+    app.reset_testing_to(other.path().to_path_buf());
+    app.install_coverage_tool();
+    assert_eq!(app.status, "No coverage tool is missing");
 }
 
 /// Acceptance for #263 against real pytest-cov: "Run All Tests with

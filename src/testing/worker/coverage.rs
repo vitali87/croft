@@ -168,6 +168,67 @@ pub(super) fn go_cover_profile(dir: &Path) -> PathBuf {
     dir.join("cover.out")
 }
 
+/// Install pytest-cov in the environment selected by the pytest runner.
+/// Never offer a global pip install. It can modify a different interpreter
+/// and is refused by externally managed Python installations (#973).
+pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
+    // The terminal will execute this text. Quote off-PATH installations
+    // (including Croft's managed uv) and exclude terminal control bytes.
+    let uv = uv
+        .and_then(Path::to_str)
+        .filter(|path| !path.chars().any(char::is_control))
+        .and_then(|path| shlex::try_quote(path).ok());
+    if root.join("uv.lock").is_file() {
+        return format!("{} add --dev pytest-cov", uv.as_deref().unwrap_or("uv"));
+    }
+    let Some(local) = crate::python_env::venv_python_in(root) else {
+        // Reserve the name first. A broken venv, symlink or folder the
+        // user created after seeing the offer must never be overwritten.
+        return match uv {
+            Some(uv) => format!(
+                "mkdir .venv && {uv} venv .venv && {uv} pip install --python .venv/bin/python pytest pytest-cov"
+            ),
+            None => String::from(
+                "mkdir .venv && python3 -m venv .venv && .venv/bin/python -m pip install pytest pytest-cov",
+            ),
+        };
+    };
+
+    // One project may have several venvs, only one with pytest. Restrict
+    // the relative shell path to the runner's fixed list of venv names.
+    let (selected, _) = pytest_launch_on(root, std::env::var_os("PATH").as_deref());
+    let venv = crate::python_env::VENV_NAMES
+        .into_iter()
+        .find(|name| root.join(name).join("bin/python") == selected)
+        .or_else(|| {
+            crate::python_env::VENV_NAMES
+                .into_iter()
+                .find(|name| root.join(name).join("bin/python") == local)
+        })
+        .expect("venv_python_in uses VENV_NAMES");
+    let dir = root.join(venv);
+    let python = format!("{venv}/bin/python");
+    let pip = format!("{python} -m pip install pytest-cov");
+    let has_pip = ["bin/pip", "bin/pip3"]
+        .iter()
+        .any(|name| dir.join(name).is_file());
+    let made_by_uv = std::fs::read_to_string(dir.join("pyvenv.cfg")).is_ok_and(|cfg| {
+        cfg.lines().any(|line| {
+            line.split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "uv")
+        })
+    });
+    if (made_by_uv || !has_pip)
+        && let Some(uv) = uv
+    {
+        format!("{uv} pip install --python {python} pytest-cov")
+    } else if !has_pip {
+        format!("{python} -m ensurepip && {pip}")
+    } else {
+        pip
+    }
+}
+
 /// What installs a runner's coverage tool, picked from the project's own
 /// package manager. `None` for jest, whose coverage is built in.
 pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static str, String)> {
@@ -179,13 +240,7 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
         )),
         Runner::Pytest => Some((
             "pytest-cov",
-            if has("uv.lock") {
-                String::from("uv add --dev pytest-cov")
-            } else if has(".venv") {
-                String::from(".venv/bin/python -m pip install pytest-cov")
-            } else {
-                String::from("python3 -m pip install pytest-cov")
-            },
+            pytest_cov_install(root, crate::lsp::install::uv_program().as_deref()),
         )),
         Runner::Vitest => Some((
             "@vitest/coverage-v8",
