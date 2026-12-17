@@ -1,0 +1,1 @@
+fix: Load rustc's bundled LLDB pretty-printers (`lldb_lookup.py` and `lldb_commands`) via `initCommands` for Rust `lldb-dap` sessions (F5, Debug Test, and `launch.json` Cargo/Rust configs, merged with any user `initCommands`) so `String`, `Vec`, `HashMap`, and slices display readable values, and strip rustc's `::h<16-hex>` disambiguator suffix from Call Stack frame names (#998).

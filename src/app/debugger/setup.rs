@@ -2,7 +2,8 @@
 //! and the JavaScript debugger (node and the js-debug server) are made ready
 //! on a job, and the launches that need them wait, parked, and start when
 //! the job answers. A launch whose tooling is ready starts at once, as
-//! before.
+//! before. A Rust launch under lldb-dap waits the same way while a job asks
+//! its toolchain's `rustc` where the LLDB formatters are (#998).
 
 use super::*;
 use crate::dap::install::{Ready, Tooling};
@@ -18,6 +19,11 @@ pub(in crate::app) enum ParkedLaunch {
     Resolved(Box<crate::dap::configs::ResolvedConfig>, LaunchSlot),
     /// Debug Test, for the test `name` in `file`.
     Test { name: String, file: Option<PathBuf> },
+    /// lldb-dap on a program already built, for `label` (its source, or
+    /// the program itself).
+    Built { binary: PathBuf, label: PathBuf },
+    /// lldb-dap on the cargo test binary cargo built, for the test `name`.
+    TestBinary { binary: PathBuf, name: String },
 }
 
 impl ParkedLaunch {
@@ -28,10 +34,32 @@ impl ParkedLaunch {
     }
 }
 
+/// What a setup job makes ready for the launches that wait on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Preparing {
+    /// A debugger's tooling, which stays ready once made (#2803).
+    Tooling(Tooling),
+    /// The Rust formatters for an lldb launch in this folder (#998), asked
+    /// of that folder's toolchain for each launch, as `rust-lldb` does.
+    RustFormatters(PathBuf),
+}
+
+impl Preparing {
+    /// What the status bar says while it is prepared.
+    fn status(&self) -> &'static str {
+        match self {
+            Preparing::Tooling(tooling) => tooling.preparing(),
+            Preparing::RustFormatters(_) => "Loading the Rust formatters for the debugger…",
+        }
+    }
+}
+
 /// A debugger being prepared on a job, and the launches waiting for it.
 pub(in crate::app) struct DebugSetup {
-    tooling: Tooling,
-    job: crate::jobs::Job<Result<(), String>>,
+    preparing: Preparing,
+    /// Answers the Rust formatters' `initCommands` (none for tooling), or
+    /// what to tell the user when it cannot be made ready.
+    job: crate::jobs::Job<Result<Vec<String>, String>>,
     waiting: Vec<ParkedLaunch>,
     /// A member of the set its launches join ended while this was being
     /// prepared: the set has not ended while they wait, so its
@@ -51,37 +79,81 @@ impl App {
         tooling: Tooling,
         then: impl FnOnce() -> ParkedLaunch,
     ) -> Option<Ready> {
-        let preparing = self.debug.setups.iter().any(|s| s.tooling == tooling);
-        if !preparing && let Some(ready) = self.debug.tooling.ready(tooling) {
+        let preparing = Preparing::Tooling(tooling);
+        let busy = self.debug.setups.iter().any(|s| s.preparing == preparing);
+        if !busy && let Some(ready) = self.debug.tooling.ready(tooling) {
             return Some(ready);
         }
-        let then = then();
+        let tools = std::sync::Arc::clone(&self.debug.tooling);
+        self.park_on_setup(preparing, then(), move || {
+            tools.prepare(tooling).map(|()| Vec::new())
+        });
+        None
+    }
+
+    /// The `initCommands` that load the Rust formatters for an lldb launch
+    /// in `cwd` (#998), or `None` with the launch parked while a job asks
+    /// that folder's `rustc` for them: rustup can take a while to answer,
+    /// and a UI turn never waits on a program. An answer is only for the
+    /// launches that waited on it, so the next launch asks again and finds
+    /// a toolchain switched meanwhile.
+    pub(in crate::app) fn rust_formatters_or_park(
+        &mut self,
+        cwd: &Path,
+        then: impl FnOnce() -> ParkedLaunch,
+    ) -> Option<Vec<String>> {
+        if let Some((dir, cmds)) = &self.debug.rust_formatters
+            && dir == cwd
+        {
+            return Some(cmds.clone());
+        }
+        let tools = std::sync::Arc::clone(&self.debug.tooling);
+        let dir = cwd.to_path_buf();
+        self.park_on_setup(
+            Preparing::RustFormatters(cwd.to_path_buf()),
+            then(),
+            move || Ok(tools.rust_formatters(&dir)),
+        );
+        None
+    }
+
+    /// Park `then` until `preparing` is ready: on the job already preparing
+    /// it, or on a new one running `work`. A launch that does not join the
+    /// running set supersedes every launch already waiting.
+    fn park_on_setup(
+        &mut self,
+        preparing: Preparing,
+        then: ParkedLaunch,
+        work: impl FnOnce() -> Result<Vec<String>, String> + Send + 'static,
+    ) {
         if !then.joins() {
             self.forget_parked_setup_launches();
         }
-        if let Some(setup) = self.debug.setups.iter_mut().find(|s| s.tooling == tooling) {
+        let status = preparing.status();
+        if let Some(setup) = self
+            .debug
+            .setups
+            .iter_mut()
+            .find(|s| s.preparing == preparing)
+        {
             setup.waiting.push(then);
         } else {
-            let tools = std::sync::Arc::clone(&self.debug.tooling);
-            match crate::jobs::Job::spawn("debug-setup", crate::jobs::Start::Now, move || {
-                tools.prepare(tooling)
-            }) {
+            match crate::jobs::Job::spawn("debug-setup", crate::jobs::Start::Now, work) {
                 Ok(job) => self.debug.setups.push(DebugSetup {
-                    tooling,
+                    preparing,
                     job,
                     waiting: vec![then],
                     set_end_deferred: false,
                 }),
                 Err(e) => {
                     self.debug_error(format!("Debugger setup failed: {e}"));
-                    return None;
+                    return;
                 }
             }
         }
-        self.status = String::from(tooling.preparing());
-        self.run_debug.feedback = Some(String::from(tooling.preparing()));
+        self.status = String::from(status);
+        self.run_debug.feedback = Some(String::from(status));
         self.run_debug.feedback_is_error = false;
-        None
     }
 
     /// The Python debug venv's interpreter, or `None` with the launch
@@ -191,18 +263,29 @@ impl App {
                 )),
             };
             let setup = self.debug.setups.remove(i);
-            settled.push((setup.waiting, setup.set_end_deferred, answer));
+            settled.push((
+                setup.preparing,
+                setup.waiting,
+                setup.set_end_deferred,
+                answer,
+            ));
         }
         let changed = !settled.is_empty();
         // What could start starts first, so a set whose other member could
         // not is seen still running.
-        settled.sort_by_key(|(_, _, answer)| answer.is_err());
-        for (waiting, deferred, answer) in settled {
+        settled.sort_by_key(|(_, _, _, answer)| answer.is_err());
+        for (preparing, waiting, deferred, answer) in settled {
             match answer {
-                Ok(()) => {
+                Ok(formatters) => {
+                    // The Rust formatters are there for the launches that
+                    // waited on them while they start, and no longer.
+                    if let Preparing::RustFormatters(dir) = preparing {
+                        self.debug.rust_formatters = Some((dir, formatters));
+                    }
                     for launch in waiting {
                         self.resume_parked_launch(launch);
                     }
+                    self.debug.rust_formatters = None;
                 }
                 Err(why) if !waiting.is_empty() => {
                     self.debug_error(why);
@@ -228,6 +311,10 @@ impl App {
             ParkedLaunch::JsFile(path) => self.start_js_debug_session(&path),
             ParkedLaunch::Resolved(rc, slot) => self.launch_resolved_in(*rc, slot),
             ParkedLaunch::Test { name, file } => self.debug_test_in(name, file),
+            ParkedLaunch::Built { binary, label } => self.launch_lldb(&binary, &label),
+            ParkedLaunch::TestBinary { binary, name } => {
+                self.launch_lldb_test_debug(&binary, &name)
+            }
         }
     }
 }
