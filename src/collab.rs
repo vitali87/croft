@@ -1028,6 +1028,7 @@ impl CollabEvent {
     fn rekey(&mut self, from: &str, to: &str) {
         let files: Vec<&mut String> = match self {
             Self::RemoteEdit { file, .. }
+            | Self::DocMeta { file, .. }
             | Self::Bootstrapped { file, .. }
             | Self::BootstrapTimedOut { file }
             | Self::Caret { file, .. }
