@@ -3076,12 +3076,34 @@ mod tests {
         assert!(!socket.exists());
     }
 
+    #[test]
+    fn a_probe_before_the_last_participant_leaves_reserves_its_grace() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let (probe, rx) = UnixStream::pair().unwrap();
+        let me = Arc::new(Mutex::new(rx.try_clone().unwrap()));
+        let (peer, _participant) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(RelayState {
+            clients: vec![me.clone(), Arc::new(Mutex::new(peer))],
+            empty_since: None,
+            binary_stale: true,
+            probe_until: None,
+        }));
+        let (_wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        drop(probe);
+        relay_client(rx, &me, &state, &Arc::new(wake_tx), Duration::from_secs(2));
+        let st = state.lock().unwrap();
+        assert_eq!(st.clients.len(), 1);
+        assert!(st.empty_since.is_none());
+        assert!(st.probe_until.is_some());
+    }
+
     /// Regression (#1099 review): `probe_relay_alive` acquires a shared
     /// `bind.lock`, so it cannot probe true in the window between
     /// `try_shutdown_relay`'s final `accept()` drain and its socket unlink.
-    /// It never waits for that lock (it runs before `croft attach --solo`'s
-    /// first frame): while shutdown holds it, the relay is reported dead at
-    /// once, even though its socket still accepts.
+    /// The probe never waits for the lock. During shutdown it reports the
+    /// relay as unavailable even while the socket still accepts.
     #[test]
     fn probe_relay_alive_coordinates_with_shutdown_under_bind_lock() {
         use std::os::unix::fs::OpenOptionsExt;
