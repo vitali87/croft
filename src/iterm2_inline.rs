@@ -629,8 +629,8 @@ fn known_host_probe_from_env() -> Option<HostProbe> {
 ///
 /// Asked and answered in two steps: [`ask_host`] sends the queries and
 /// [`PendingHostProbe::try_answer_nonblocking`] / [`PendingHostProbe::answer`]
-/// reads the replies, so startup paints Frame 1 without waiting out an SSH
-/// round trip when the reply is still in flight.
+/// read the replies. Startup overlaps the round trip, and only the unspent
+/// part of the budget can delay the first frame.
 #[cfg(unix)]
 pub fn ask_host() -> PendingHostProbe {
     if let Some(known) = known_host_probe_from_env() {
@@ -638,6 +638,7 @@ pub fn ask_host() -> PendingHostProbe {
             sent: false,
             known: Some(known),
             partial: Vec::new(),
+            started: std::time::Instant::now(),
         };
     }
     use std::io::Write;
@@ -646,6 +647,7 @@ pub fn ask_host() -> PendingHostProbe {
         sent: out.write_all(b"\x1b[?u\x1b[?69$p\x1b[c").is_ok() && out.flush().is_ok(),
         known: None,
         partial: Vec::with_capacity(48),
+        started: std::time::Instant::now(),
     }
 }
 
@@ -655,6 +657,7 @@ pub struct PendingHostProbe {
     sent: bool,
     known: Option<HostProbe>,
     partial: Vec<u8>,
+    started: std::time::Instant,
 }
 
 #[cfg(unix)]
@@ -662,7 +665,7 @@ impl PendingHostProbe {
     /// Drain any already-buffered probe reply bytes from stdin with a 0 ms
     /// timeout. Returns `Some(probe)` if the full reply (through DA1's `c`
     /// terminator) is already ready or known from the environment, otherwise
-    /// `None` so Frame 1 can render immediately without blocking on SSH RTT.
+    /// `None` when the caller still needs to finish reading the reply.
     pub fn try_answer_nonblocking(&mut self) -> Option<HostProbe> {
         if let Some(known) = self.known.take() {
             return Some(known);
@@ -692,7 +695,7 @@ impl PendingHostProbe {
         read_da1_reply_into(
             std::io::stdin().as_raw_fd(),
             &mut self.partial,
-            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(250).saturating_sub(self.started.elapsed()),
         );
         HostProbe::parse(&self.partial)
     }

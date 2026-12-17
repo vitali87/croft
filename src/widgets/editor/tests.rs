@@ -16031,9 +16031,6 @@ fn bracket_sample() -> Editor {
     e
 }
 
-/// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
-/// brackets inside strings/comments in highlighted code, jump from inside a
-/// string to the enclosing code pair, and match plain-text brackets as before.
 #[test]
 fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
     let text = format!(
@@ -16060,6 +16057,9 @@ fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
     assert_eq!(e.bracket_match_pair(), pair);
 }
 
+/// #1634: bracket matching, Go to Bracket, and Select to Bracket ignore
+/// brackets inside strings/comments in highlighted code, jump from inside a
+/// string to the enclosing code pair, and match plain-text brackets as before.
 #[test]
 fn bracket_matching_skips_strings_and_comments_in_code() {
     let mut e = bracket_sample();

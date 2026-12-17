@@ -5710,24 +5710,23 @@ pub fn run(
 
     // Sixel has no env var, and whether the terminal speaks the kitty
     // keyboard protocol or DECLRMM mode 69 has none either, so probe the host:
-    // kitty query, DECRQM ?69$p, then DA1. Check non-blockingly (0 ms) before
-    // Frame 1: local terminals and env fast-paths resolve immediately, while
-    // high-latency SSH links paint Frame 1 immediately with 0 ms stall and
-    // finish reading the probe reply right after Frame 1 flushes (still before
-    // crossterm's lazy event reader touches stdin).
-    let mut host_declrmm = false;
+    // kitty query, DECRQM ?69$p, then DA1. Overlap the round trip with
+    // startup. Finish reading before showing the first interactive frame:
+    // once the file is visible the next byte may be the user's first key.
+    #[cfg(not(unix))]
+    let host_declrmm = false;
     #[cfg(unix)]
-    let pending_host_probe = if let Some(host) = host_probe.try_answer_nonblocking() {
+    let host_declrmm = {
+        let host = host_probe
+            .try_answer_nonblocking()
+            .unwrap_or_else(|| host_probe.answer());
         if app.inline_protocol == crate::iterm2_inline::InlineImageProtocol::None {
             app.sixel_supported = host.sixel && !crate::iterm2_inline::detect_tmux();
             crate::widgets::terminal::SIXEL_HOST
                 .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
         }
         app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
-        host_declrmm = host.declrmm;
-        None
-    } else {
-        Some(host_probe)
+        host.declrmm
     };
     crate::startup_trace::mark("host terminal answered");
     let mut out = stdout();
@@ -5793,9 +5792,6 @@ pub fn run(
     terminal.set_declrmm(host_declrmm);
     crate::startup_trace::mark("screen set up");
 
-    #[cfg(unix)]
-    let result = main_loop(&mut app, &mut terminal, launch, pending_host_probe);
-    #[cfg(not(unix))]
     let result = main_loop(&mut app, &mut terminal, launch);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
@@ -6098,7 +6094,6 @@ fn main_loop(
     app: &mut App,
     terminal: &mut CroftTerminal,
     mut launch: Option<impl FnOnce(&mut App)>,
-    #[cfg(unix)] mut pending_host_probe: Option<StartupProbe>,
 ) -> Result<()> {
     use std::os::fd::AsFd;
 
@@ -6459,26 +6454,6 @@ fn main_loop(
             needs_redraw = false;
             if std::mem::take(&mut first_frame) {
                 crate::startup_trace::mark("first frame on screen");
-                // Complete any in-flight SSH host capability probe right after
-                // Frame 1 hits the wire and strictly before crossterm touches
-                // stdin for the first time.
-                #[cfg(unix)]
-                if let Some(probe) = pending_host_probe.take() {
-                    let host = probe.answer();
-                    let prev_sixel = app.sixel_supported;
-                    if app.inline_protocol == crate::iterm2_inline::InlineImageProtocol::None {
-                        app.sixel_supported = host.sixel && !crate::iterm2_inline::detect_tmux();
-                        crate::widgets::terminal::SIXEL_HOST
-                            .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
-                    terminal.set_declrmm(host.declrmm);
-                    if app.sixel_supported && !prev_sixel {
-                        app.init_graphics();
-                        app.arm_terminal_warning();
-                        needs_redraw = true;
-                    }
-                }
                 // The work held back for the frame starts now.
                 crate::startup_gate::open();
                 // Pre-warm the workspace's evident language servers
