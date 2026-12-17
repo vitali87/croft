@@ -752,6 +752,28 @@ impl App {
             }
             InputPurpose::ReloadConflict { paths } => {
                 self.close_input_prompt();
+                if value.trim().eq_ignore_ascii_case("compare") {
+                    // A sheet or other non-text tab has no buffer text to
+                    // show, so its pending edits would read as "no changes".
+                    let comparable = |p: &PathBuf| !self.only_non_text_tabs_hold(p);
+                    let target = self
+                        .editor
+                        .path
+                        .as_ref()
+                        .filter(|p| paths.contains(p) && comparable(p))
+                        .or_else(|| paths.iter().find(|p| comparable(p)))
+                        .cloned();
+                    match target {
+                        Some(target) => self.compare_file_with_saved(&target),
+                        None => {
+                            self.status = format!(
+                                "{}; kept your unsaved edits",
+                                super::diff_merge::COMPARE_SAVED_TEXT_ONLY
+                            );
+                        }
+                    }
+                    return;
+                }
                 if !value.eq_ignore_ascii_case("reload") {
                     self.status = String::from(
                         "Kept your unsaved edits; saving asks before overwriting the disk version",

@@ -1238,6 +1238,60 @@ impl EditorTabs {
         Ok(())
     }
 
+    /// Open a side-by-side comparison diff tab beside the active tab (never
+    /// replacing a text editor tab, clean or dirty), reusing an existing diff
+    /// tab with the same `(left_label, right)` pair (#993).
+    pub fn open_compare_diff_tab(
+        &mut self,
+        left_label: PathBuf,
+        left_text: &str,
+        right_text: &str,
+        right: &Path,
+        right_is_unsaved: bool,
+        text_encoding: &'static encoding_rs::Encoding,
+    ) {
+        let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
+        let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
+        let mut data = crate::widgets::diff::DiffData::build_with_byte_check(
+            left_label.clone(),
+            right.to_path_buf(),
+            left_lines,
+            right_lines,
+            Some(left_text),
+            Some(right_text),
+        );
+        data.set_whitespace_mode(self.diff_ws_default);
+        if let Some(row) = data.first_change_row() {
+            data.scroll_to_row(row);
+        }
+        data.left_is_git_head = false;
+        data.right_is_unsaved = right_is_unsaved;
+        data.text_encoding = text_encoding;
+        data.source = crate::widgets::diff::DiffSource::Static;
+        let mut e = Editor::new();
+        e.focused = self.editors[self.active].focused;
+        e.preview = false;
+        e.path = Some(right.to_path_buf());
+        e.diff = Some(data);
+        if self.is_blank_initial() {
+            self.replace_tab(self.active, e);
+            return;
+        }
+        if let Some(idx) = self.editors.iter().position(|tab| {
+            tab.diff
+                .as_ref()
+                .is_some_and(|d| d.left_path == left_label && d.right_path == right)
+        }) {
+            self.replace_tab(idx, e);
+            self.select(idx);
+            return;
+        }
+        let pos = self.active + 1;
+        self.editors.insert(pos, e);
+        self.editors[self.active].focused = false;
+        self.active = pos;
+    }
+
     /// Open a single-pane unified diff that paints every line of
     /// `head_text` as a removed line. `path` is the workspace-relative
     /// path that no longer exists on disk; it doubles as the display
