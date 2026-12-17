@@ -756,6 +756,11 @@ impl Editor {
     /// Reply/Ignore footer unreachable with a line-granular top. Pulls the
     /// cursor along like `scroll_view_to`.
     pub(super) fn nonwrap_set_top(&mut self, row: usize) {
+        self.nonwrap_set_top_inner(row, false);
+    }
+
+    fn nonwrap_set_top_inner(&mut self, row: usize, preserve_caret: bool) {
+        let old_scroll = (self.scroll, self.scroll_sub);
         let viewport = self.text_rows();
         if viewport == 0 || self.lines.is_empty() {
             self.scroll = 0;
@@ -795,6 +800,11 @@ impl Editor {
             self.scroll
         };
         let floor = self.caret_floor_row().max(first_visible).min(last_visible);
+        if preserve_caret && !(floor..=last_visible).contains(&self.cursor_row) {
+            // The sticky header can raise the floor even for a visible line.
+            (self.scroll, self.scroll_sub) = old_scroll;
+            return;
+        }
         // A reply field whose box left the screen no longer holds the keys.
         if let Some(focus) = &self.comment_focus {
             let anchor = self
@@ -880,7 +890,7 @@ impl Editor {
         if caret_row < new_top || caret_row >= new_top + viewport {
             return;
         }
-        self.nonwrap_set_top(new_top);
+        self.nonwrap_set_top_inner(new_top, true);
     }
 
     /// Release the reply field's focus, keeping a non-empty draft for when
