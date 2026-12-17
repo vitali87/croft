@@ -1021,6 +1021,35 @@ impl App {
         }
     }
 
+    /// An incompatible local seat must not silently redirect the buffer
+    /// to the cloud just because an API key also exists.
+    pub(super) fn inline_model_for_record(
+        record: Option<crate::session::PairRecord>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        let local = if let Some(r) =
+            record.filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
+        {
+            let url = r
+                .base_url
+                .unwrap_or_else(|| String::from("http://localhost:11434"));
+            if r.tuning
+                .api
+                .as_deref()
+                .is_some_and(|api| api.eq_ignore_ascii_case("openai"))
+                || crate::pair::local::learned_openai(&url)
+            {
+                return Err(String::from(
+                    "the active local navigator uses an unsupported API for inline suggestions",
+                ));
+            }
+            Some((url, r.model))
+        } else {
+            None
+        };
+        crate::inline_complete::resolve(local, env)
+    }
+
     /// Editor: Toggle Inline Suggestions (#607, Cmd+K Shift+G). Turning it on
     /// resolves the backend first and says plainly when there is none; a
     /// file whose language server offers suggestions needs no model.
@@ -1034,36 +1063,8 @@ impl App {
             self.status = String::from("Inline suggestions: off");
             return;
         }
-        let local = crate::session::read_pair_record(&crate::session::pair_record_path(&self.tree.root))
-                .filter(|r| crate::pair::is_local(r.provider.as_deref()))
-                // The inline worker only speaks /v1/messages and has no
-                // fallback to /v1/chat/completions. A record that says its
-                // server is OpenAI-wire (`api = "openai"`), or one the
-                // navigator already found to be (its /v1/messages is a 404),
-                // is left out; it would fail every request. An unpinned
-                // record keeps its local server (an ollama record is written
-                // that way), so a local user's code never goes to the cloud
-                // because of a pin they did not make.
-                .filter(|r| {
-                    let pinned_openai = r
-                        .tuning
-                        .api
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case("openai"));
-                    let learned_openai = r
-                        .base_url
-                        .as_deref()
-                        .is_some_and(crate::pair::local::learned_openai);
-                    !pinned_openai && !learned_openai
-                })
-                .map(|r| {
-                    (
-                        r.base_url
-                            .unwrap_or_else(|| String::from("http://localhost:11434")),
-                        r.model,
-                    )
-                });
-        match crate::inline_complete::resolve(local, |k| std::env::var(k).ok()) {
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        match Self::inline_model_for_record(record, |k| std::env::var(k).ok()) {
             Ok(config) => self.turn_inline_model_on(config),
             Err(why) if self.editor_offers_inline_completion() => {
                 self.inline_config = None;

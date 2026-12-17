@@ -54,11 +54,62 @@ fn dir_in(state: &Path) -> PathBuf {
 /// server never receives what the local one was sent (buffer contents
 /// included). The same server resumes.
 pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
+    let dir = dir_in(&crate::paths::state_dir());
     let server = base_url.trim_end_matches('/');
-    dir_in(&crate::paths::state_dir()).join(format!(
+    let current = dir.join(format!(
         "{}.messages.json",
         key(workspace, &format!("{name}@{server}"))
-    ))
+    ));
+    if mode() == Mode::On
+        && let Ok(source) = std::env::var("CROFT_PAIR_HISTORY_FROM")
+    {
+        let legacy = dir.join(format!("{}.messages.json", key(workspace, name)));
+        import_legacy_history(&legacy, &current, server, &source);
+    }
+    current
+}
+
+/// Old transcripts include buffer text but no server identity. Only the
+/// user can associate one with an endpoint. Serialise competing imports
+/// and never replace a new conversation with the legacy copy.
+fn import_legacy_history(legacy: &Path, current: &Path, server: &str, source: &str) {
+    use std::io::Read;
+    if server.is_empty() || source.trim_end_matches('/') != server || current.exists() {
+        return;
+    }
+    let Ok(mut old) = std::fs::File::open(legacy) else {
+        return;
+    };
+    if old.try_lock().is_err() || !legacy.is_file() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if old.read_to_end(&mut bytes).is_ok()
+        && serde_json::from_slice::<Vec<Value>>(&bytes).is_ok()
+        && crate::session_state::create_private_atomically(current, &bytes).is_ok()
+    {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+#[test]
+fn legacy_history_requires_an_explicit_server_and_never_overwrites_a_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.json");
+    let new = dir.path().join("new.json");
+    let local = "http://localhost:11434";
+    let bytes = br#"[{"role":"user","content":"private"}]"#;
+    std::fs::write(&old, bytes).unwrap();
+    import_legacy_history(&old, &new, "https://elsewhere.invalid", local);
+    assert!(!new.exists());
+    assert!(old.exists());
+    import_legacy_history(&old, &new, local, "http://localhost:11434/");
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(!old.exists());
+    std::fs::write(&old, b"[]").unwrap();
+    import_legacy_history(&old, &new, local, local);
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(old.exists());
 }
 
 fn session_path(workspace: &Path, name: &str) -> PathBuf {

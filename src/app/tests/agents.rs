@@ -3695,6 +3695,16 @@ fn inline_suggestions_keep_an_unpinned_local_record_and_skip_an_openai_one() {
     app.inline_config = None;
     app.inline_enabled = false;
     crate::session::write_pair_record(&path, &record(Some("openai"))).unwrap();
+    let key = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| String::from("sk-test"));
+    assert!(App::inline_model_for_record(Some(record(Some("openai"))), key).is_err());
+    let mut disabled = record(Some("openai"));
+    disabled.enabled = false;
+    assert!(matches!(
+        App::inline_model_for_record(Some(disabled), key)
+            .unwrap()
+            .backend,
+        crate::inline_complete::Backend::Claude { .. }
+    ));
     app.toggle_inline_suggestions();
     assert!(!matches!(
         app.inline_config.as_ref().map(|c| &c.backend),
