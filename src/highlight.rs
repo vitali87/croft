@@ -1852,14 +1852,20 @@ fn enclosing_scope_start(tree: &tree_sitter::Tree, byte_offset: usize) -> usize 
     node.start_byte().min(byte_offset)
 }
 
-/// Highlight `text` from an already-parsed `tree`, optionally restricting work
-/// to `byte_window` (for O(log N) viewport highlighting on huge files).
+/// The worker tracks strings and comments across the whole document, even
+/// when only a viewport needs spans. Scrolling reuses that protection map.
+pub enum HighlightWindow {
+    Document(std::ops::Range<usize>),
+    Viewport(std::ops::Range<usize>),
+}
+
+/// Highlight `text` from an already-parsed `tree` with an optional span window.
 pub fn highlight_tree_with_protected(
     kind: LangKind,
     tree: &tree_sitter::Tree,
     text: &[u8],
     line_starts: &[usize],
-    byte_window: Option<std::ops::Range<usize>>,
+    byte_window: Option<HighlightWindow>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
     let palette = *SYNTAX.read().unwrap();
@@ -1874,7 +1880,7 @@ fn highlight_tree_with_palette_cancel<'a>(
     text: &'a [u8],
     line_starts: &[usize],
     palette: &SyntaxPalette,
-    byte_window: Option<std::ops::Range<usize>>,
+    byte_window: Option<HighlightWindow>,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
     use streaming_iterator::StreamingIterator;
@@ -1888,8 +1894,12 @@ fn highlight_tree_with_palette_cancel<'a>(
     let lut = PaletteLut::from_palette(palette);
     let default_idx = HIGHLIGHT_NAMES.len() as u8;
 
+    let span_window = match &byte_window {
+        Some(HighlightWindow::Document(win)) => Some(win.clone()),
+        _ => None,
+    };
     let (emit_start, emit_end, query_start) = match byte_window {
-        Some(win) => {
+        Some(HighlightWindow::Viewport(win)) => {
             let s = win.start.min(text.len());
             let e = win.end.min(text.len()).max(s);
             let qs = if cfg.has_locals {
@@ -1899,7 +1909,7 @@ fn highlight_tree_with_palette_cancel<'a>(
             };
             (s, e, qs)
         }
-        None => (0usize, text.len(), 0usize),
+        Some(HighlightWindow::Document(_)) | None => (0usize, text.len(), 0usize),
     };
 
     let mut cursor = tree_sitter::QueryCursor::new();
@@ -1953,6 +1963,17 @@ fn highlight_tree_with_palette_cancel<'a>(
                 _ => protected.push((cs, ce)),
             }
         }
+        // Retain document-wide protection for matching brackets, but only
+        // allocate styled spans in the requested viewport.
+        let (cs, ce) = if let Some(win) = &span_window {
+            let range = (cs.max(win.start), ce.min(win.end));
+            if range.0 >= range.1 {
+                return;
+            }
+            range
+        } else {
+            (cs, ce)
+        };
         let style = lut.styles[idx];
         if lut.is_comment[idx] {
             for (ks, ke, st) in comment_keyword_spans(text, cs, ce, style, lut.is_light) {
@@ -4182,7 +4203,7 @@ fn f() {\n\
             &base_tree,
             base.as_bytes(),
             &ls,
-            Some(win_bytes.clone()),
+            Some(HighlightWindow::Viewport(win_bytes.clone())),
             None,
         )
         .expect("windowed highlight");

@@ -16035,6 +16035,32 @@ fn bracket_sample() -> Editor {
 /// brackets inside strings/comments in highlighted code, jump from inside a
 /// string to the enclosing code pair, and match plain-text brackets as before.
 #[test]
+fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
+    let text = format!(
+        "fn main() {{\n{}    let text = \"}}\"; // }}\n{}    if true {{}}\n}}",
+        "\n".repeat(600),
+        "\n".repeat(600)
+    );
+    let mut e = editor_with(&text);
+    e.lang = Some(LangKind::Rust);
+    let last = e.lines.len() - 1;
+    let pass = run_highlight_pass_incremental(LangKind::Rust, text, None, None, Some((0, 20)));
+    assert!(e.land_highlight_pass(pass, 0));
+    assert!(e.highlights[last - 1].is_empty());
+    let pair = Some(((0, 10), (last, 0)));
+    (e.cursor_row, e.cursor_col) = (0, 10);
+    assert_eq!(e.bracket_match_pair(), pair);
+    e.scroll = last - 10;
+    e.ensure_highlight_window(10);
+    assert!(e.highlight_window.unwrap().0 > 601);
+    e.rehighlight_for_theme();
+    assert_eq!(e.bracket_colors[last], vec![(0, 0)]);
+    assert_eq!(e.bracket_colors[last - 1], vec![(12, 1), (13, 1)]);
+    (e.cursor_row, e.cursor_col) = (last, 0);
+    assert_eq!(e.bracket_match_pair(), pair);
+}
+
+#[test]
 fn bracket_matching_skips_strings_and_comments_in_code() {
     let mut e = bracket_sample();
     // `Regex::new("\\(")`: string's `(` is skipped.

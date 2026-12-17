@@ -28,16 +28,15 @@ impl Editor {
                     .unwrap_or(packed.as_str().len());
                 b0..b1
             });
-            if let Some((spans, protected)) = crate::highlight::highlight_tree_with_protected(
+            if let Some((spans, _)) = crate::highlight::highlight_tree_with_protected(
                 kind,
                 &tree,
                 packed.as_str().as_bytes(),
                 &line_starts,
-                byte_window,
+                byte_window.map(crate::highlight::HighlightWindow::Viewport),
                 None,
             ) {
                 self.highlights = spans;
-                self.protected_ranges = protected;
                 self.highlight_generation = self.highlight_generation.wrapping_add(1);
                 restyled_from_tree = true;
             }
@@ -169,19 +168,19 @@ impl Editor {
             .get(new_hi)
             .copied()
             .unwrap_or(packed.as_str().len());
-        let Some((spans, protected)) = crate::highlight::highlight_tree_with_protected(
+        let Some((spans, _)) = crate::highlight::highlight_tree_with_protected(
             kind,
             &tree,
             packed.as_str().as_bytes(),
             &line_starts,
-            Some(b0..b1),
+            Some(crate::highlight::HighlightWindow::Viewport(b0..b1)),
             None,
         ) else {
             return;
         };
         self.highlights = spans;
-        self.bracket_colors = scan_bracket_colors_window(&packed, new_lo..new_hi, &protected);
-        self.protected_ranges = protected;
+        // The worker already computed bracket nesting and protected ranges
+        // for the entire file. A viewport change leaves both maps valid.
         self.highlight_window = Some((new_lo, new_hi));
         self.highlight_generation = self.highlight_generation.wrapping_add(1);
     }
@@ -573,65 +572,11 @@ pub(super) fn scan_bracket_colors<S: AsRef<str>>(
 
 /// Large-file thresholds above which syntax highlighting materializes only a
 /// viewport window (`±HIGHLIGHT_WINDOW_MARGIN` lines around `scroll`), cutting
-/// both query time and `HiSpan` memory from O(file) to O(viewport).
+/// scroll-time query work and `HiSpan` storage outside the viewport.
 pub(super) const HIGHLIGHT_WINDOW_MIN_LINES: usize = 4_000;
 pub(super) const HIGHLIGHT_WINDOW_MIN_BYTES: usize = 256 * 1024;
 pub(super) const HIGHLIGHT_WINDOW_MARGIN: usize = 400;
 pub(super) const HIGHLIGHT_WINDOW_REQUERY_EDGE: usize = 80;
-
-/// Scan bracket colors only within `range` of `lines` (for windowed large-file
-/// highlighting), keeping `out.len() == lines.len()` with zero allocations for
-/// lines outside the window.
-fn scan_bracket_colors_window(
-    lines: &PackedLines,
-    range: std::ops::Range<usize>,
-    protected: &[(usize, usize)],
-) -> BracketColors {
-    let mut out = vec![Vec::new(); lines.len()];
-    let lo = range.start.min(lines.len());
-    let hi = range.end.min(lines.len()).max(lo);
-    if lo >= hi {
-        return out;
-    }
-    let mut stack: Vec<char> = Vec::new();
-    let mut abs = lines.line_start(lo);
-    let mut pi = protected.partition_point(|&(_, end)| end <= abs);
-    for (li, out_line) in out.iter_mut().enumerate().take(hi).skip(lo) {
-        let line = lines.get(li).unwrap_or("");
-        for (ci, ch) in line.chars().enumerate() {
-            let b = abs;
-            abs += ch.len_utf8();
-            while pi < protected.len() && protected[pi].1 <= b {
-                pi += 1;
-            }
-            if pi < protected.len() && protected[pi].0 <= b {
-                continue;
-            }
-            match ch {
-                '(' | '[' | '{' => {
-                    out_line.push((bracket_col(ci), (stack.len() % BRACKET_COLOR_CYCLE) as u8));
-                    stack.push(ch);
-                }
-                ')' | ']' | '}' => {
-                    let want = match ch {
-                        ')' => '(',
-                        ']' => '[',
-                        _ => '{',
-                    };
-                    if stack.last() == Some(&want) {
-                        stack.pop();
-                        out_line.push((bracket_col(ci), (stack.len() % BRACKET_COLOR_CYCLE) as u8));
-                    } else {
-                        out_line.push((bracket_col(ci), UNEXPECTED_BRACKET));
-                    }
-                }
-                _ => {}
-            }
-        }
-        abs += 1;
-    }
-    out
-}
 
 /// How long an edit waits for its background syntax pass before painting
 /// with the spans carried through it (#850). Half a 60 Hz frame: a pass that
@@ -816,7 +761,7 @@ fn run_highlight_pass_cancel(
             &parsed,
             text.as_bytes(),
             &line_starts,
-            byte_win,
+            byte_win.map(crate::highlight::HighlightWindow::Document),
             cancel,
         )?;
         (Some(std::sync::Arc::new(parsed)), eff_win, spans, protected)
@@ -870,10 +815,9 @@ fn run_highlight_pass_cancel(
             PackedLines::from(&lines[..])
         }
     };
-    let mut brackets = match effective_window {
-        Some((lo, hi)) => scan_bracket_colors_window(&lines, lo..hi, &protected),
-        None => scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected),
-    };
+    // Start at the first line so an opener above the viewport still
+    // determines the depth and colour of each visible closing bracket.
+    let mut brackets = scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected);
     // The result lives as long as the tab (#1707): trim only vectors that
     // actually have noticeable spare capacity to avoid thousands of no-op
     // reallocs on huge files.
