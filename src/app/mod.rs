@@ -10,7 +10,6 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
-    Terminal,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -2622,6 +2621,9 @@ pub struct App {
     screen_reader_command: Option<String>,
     announcer: crate::a11y::Announcer,
     announce_pos: Option<(u16, u16)>,
+    /// Hardware cursor position placed during the latest [`Self::render`] pass,
+    /// forwarded to [`crate::ansi_backend::CroftScreen::draw_with_scroll`].
+    pub(super) last_frame_cursor: Option<ratatui::layout::Position>,
     /// The latest event screen reader mode reads out whatever has focus
     /// (#1547), numbered so a repeat is still read.
     a11y_event: Option<(u64, String)>,
@@ -4293,6 +4295,7 @@ impl App {
             screen_reader_command: built.screen_reader_command.clone(),
             announcer: crate::a11y::Announcer::default(),
             announce_pos: None,
+            last_frame_cursor: None,
             a11y_event: None,
             debug: debugger::DebugState::new(),
             term_suggest_enabled: true,
@@ -5528,7 +5531,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-type CroftTerminal = Terminal<crate::ansi_backend::CroftAnsiBackend<CountingWriter>>;
+type CroftTerminal = crate::ansi_backend::CroftScreen<CountingWriter>;
 
 /// Queue `sources` for an scp upload to `alias` as a drop on the Remote
 /// Explorer does, then run them as the main loop does, on a screen of a
@@ -5554,7 +5557,7 @@ pub(crate) fn run_scp_uploads_for_record(
         stdout(),
         Default::default(),
     ));
-    let mut terminal: CroftTerminal = Terminal::with_options(
+    let mut terminal: CroftTerminal = CroftTerminal::with_options(
         backend,
         ratatui::TerminalOptions {
             viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
@@ -5572,13 +5575,9 @@ pub fn run(
     workspace_folders: Vec<PathBuf>,
 ) -> Result<()> {
     // What building the editor reads that takes real work to make: the
-    // bundled extension manifests (one TOML parse each) and the built-in
-    // secret and agent-prompt regexes. Together they were most of what a
-    // launch did before its first frame, all on this thread. Each starts on
-    // a thread of its own now, while this one binds sockets and spawns the
-    // shell, and whatever reaches one before it is done waits only for the
-    // rest of it.
-    std::thread::spawn(crate::lsp::manifest::prewarm_bundled);
+    // built-in secret and agent-prompt regexes (bundled extension manifests
+    // are pre-compiled at build time). Starting this off the UI thread keeps
+    // it off the critical path to Frame 1.
     std::thread::spawn(crate::triggers::prewarm_builtin_redactions);
     // Every job from here on that the first frame never shows waits for it
     // (see `startup_gate`), so the UI thread has the CPU to itself.
@@ -5612,7 +5611,7 @@ pub fn run(
     // after it, which over SSH is a network round trip off the first frame.
     enable_raw_mode().context("enable raw mode")?;
     #[cfg(unix)]
-    let host_probe = StartupProbe(Some(crate::iterm2_inline::ask_host()));
+    let mut host_probe = StartupProbe(Some(crate::iterm2_inline::ask_host()));
     #[cfg(not(test))]
     DEFER_STARTUP_TERMINAL.store(zen, std::sync::atomic::Ordering::Release);
     let mut app = App::new(root.clone())?;
@@ -5709,25 +5708,26 @@ pub fn run(
     }
 
     // Sixel has no env var, and whether the terminal speaks the kitty
-    // keyboard protocol has none either, so probe the host: the kitty query,
-    // then DA1. This runs in raw mode but before the alt-screen switch and
-    // long before the event loop's first poll, so crossterm's (lazily-started)
-    // event reader can't swallow the reply. A non-sixel terminal (e.g. Apple
-    // Terminal) answers DA1 without attribute 4; init_graphics then promotes
-    // the protocol to Sixel only when neither iTerm2 nor Kitty was detected
-    // from the environment and the reply lists it. tmux answers DA1 itself,
-    // listing sixel when it was built with it whatever the terminal around
-    // it can draw, so there the reply says nothing about the screen.
+    // keyboard protocol or DECLRMM mode 69 has none either, so probe the host:
+    // kitty query, DECRQM ?69$p, then DA1. Check non-blockingly (0 ms) before
+    // Frame 1: local terminals and env fast-paths resolve immediately, while
+    // high-latency SSH links paint Frame 1 immediately with 0 ms stall and
+    // finish reading the probe reply right after Frame 1 flushes (still before
+    // crossterm's lazy event reader touches stdin).
+    let mut host_declrmm = false;
     #[cfg(unix)]
-    {
-        let host = host_probe.answer();
+    let pending_host_probe = if let Some(host) = host_probe.try_answer_nonblocking() {
         if app.inline_protocol == crate::iterm2_inline::InlineImageProtocol::None {
             app.sixel_supported = host.sixel && !crate::iterm2_inline::detect_tmux();
             crate::widgets::terminal::SIXEL_HOST
                 .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
         }
         app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
-    }
+        host_declrmm = host.declrmm;
+        None
+    } else {
+        Some(host_probe)
+    };
     crate::startup_trace::mark("host terminal answered");
     let mut out = stdout();
     // Alt screen + mouse + bracketed paste + SteadyBar cursor (thin vertical
@@ -5788,9 +5788,13 @@ pub fn run(
     let perf_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.perf.attach_counter(perf_bytes.clone());
     let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
-    let mut terminal: CroftTerminal = Terminal::new(backend).context("create terminal")?;
+    let mut terminal: CroftTerminal = CroftTerminal::new(backend).context("create terminal")?;
+    terminal.set_declrmm(host_declrmm);
     crate::startup_trace::mark("screen set up");
 
+    #[cfg(unix)]
+    let result = main_loop(&mut app, &mut terminal, pending_host_probe);
+    #[cfg(not(unix))]
     let result = main_loop(&mut app, &mut terminal);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
@@ -5948,6 +5952,12 @@ struct StartupProbe(Option<crate::iterm2_inline::PendingHostProbe>);
 
 #[cfg(unix)]
 impl StartupProbe {
+    fn try_answer_nonblocking(&mut self) -> Option<crate::iterm2_inline::HostProbe> {
+        let probe = self.0.as_mut()?.try_answer_nonblocking()?;
+        self.0 = None;
+        Some(probe)
+    }
+
     fn answer(mut self) -> crate::iterm2_inline::HostProbe {
         self.0
             .take()
@@ -5978,11 +5988,35 @@ struct ImageUnderlays {
 }
 
 impl App {
+    /// Collect zero-allocation hardware scroll hints from any editor or
+    /// terminal pane that vertically scrolled during the just-rendered frame.
+    fn take_scroll_hints(&mut self) -> [Option<crate::ansi_backend::ScrollHint>; 4] {
+        let mut out = [None; 4];
+        let mut idx = 0usize;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            if let Some(hint) = group.take_scroll_hint()
+                && idx < out.len()
+            {
+                out[idx] = Some(hint);
+                idx += 1;
+            }
+        }
+        for pane in &mut self.terminals {
+            if let Some(hint) = pane.take_scroll_hint()
+                && idx < out.len()
+            {
+                out[idx] = Some(hint);
+                idx += 1;
+            }
+        }
+        out
+    }
+
     /// Compute the maximum time `idle_wait::poll` may sleep before servicing
     /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
-    /// or non-notifying jobs) this relaxes to 1000 ms (capped by `fs_watch`'s
-    /// next poll deadline); all input, IPC, PTY, FS, git, and LSP events wake
-    /// immediately via the wake pipe.
+    /// or non-notifying jobs) this relaxes to 60 s (1 s when the F8 perf HUD is
+    /// visible, capped by `fs_watch`'s next poll deadline); all input, IPC, PTY,
+    /// FS, git, and LSP events wake immediately via the wake pipe.
     fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
         let fast = Duration::from_millis(64);
         #[cfg(not(test))]
@@ -6015,8 +6049,14 @@ impl App {
         {
             return fast;
         }
+        let ceiling = if self.perf.status_span().is_some() || (self.auto_save && self.editor.dirty)
+        {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(60)
+        };
         let fs_due = self.fs_watch.time_until_poll();
-        Duration::from_millis(1000).min(fs_due.max(fast))
+        ceiling.min(fs_due.max(fast))
     }
 }
 
@@ -6039,7 +6079,11 @@ fn consume_any_image_clear(app: &mut App) -> bool {
     fired.into_iter().any(|f| f)
 }
 
-fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+fn main_loop(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    #[cfg(unix)] mut pending_host_probe: Option<StartupProbe>,
+) -> Result<()> {
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
@@ -6202,7 +6246,13 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             let draw_start = std::time::Instant::now();
             // The frame ratatui just drew, read in place by the picture
             // flushes below rather than copied (#2062).
-            let mut drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
+            let mut drawn = terminal.draw_with_scroll(|f| {
+                app.render_for_terminal(f);
+                (
+                    app.take_scroll_hints().into_iter().flatten(),
+                    app.last_frame_cursor,
+                )
+            })?;
             crate::startup_trace::mark("frame drawn");
             let mut underlays = app.image_underlays(drawn);
             frames_in_window += 1;
@@ -6215,7 +6265,13 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 app.overlays.welcome.mark_dirty();
                 app.overlays.hero.mark_dirty();
                 app.forget_sent_images();
-                drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
+                drawn = terminal.draw_with_scroll(|f| {
+                    app.render_for_terminal(f);
+                    (
+                        app.take_scroll_hints().into_iter().flatten(),
+                        app.last_frame_cursor,
+                    )
+                })?;
                 underlays = app.image_underlays(drawn);
             }
             post_overlay_buf.clear();
@@ -6384,8 +6440,29 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // (including inline images and sync framing) so the F8 HUD shows
             // accurate remote latency and bandwidth.
             app.perf.record_draw(draw_start.elapsed().as_micros());
+            needs_redraw = false;
             if std::mem::take(&mut first_frame) {
                 crate::startup_trace::mark("first frame on screen");
+                // Complete any in-flight SSH host capability probe right after
+                // Frame 1 hits the wire and strictly before crossterm touches
+                // stdin for the first time.
+                #[cfg(unix)]
+                if let Some(probe) = pending_host_probe.take() {
+                    let host = probe.answer();
+                    let prev_sixel = app.sixel_supported;
+                    if app.inline_protocol == crate::iterm2_inline::InlineImageProtocol::None {
+                        app.sixel_supported = host.sixel && !crate::iterm2_inline::detect_tmux();
+                        crate::widgets::terminal::SIXEL_HOST
+                            .store(app.sixel_supported, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    app.legacy_ctrl_punct = host.answered && !host.kitty_keyboard;
+                    terminal.set_declrmm(host.declrmm);
+                    if app.sixel_supported && !prev_sixel {
+                        app.init_graphics();
+                        app.arm_terminal_warning();
+                        needs_redraw = true;
+                    }
+                }
                 // The work held back for the frame starts now.
                 crate::startup_gate::open();
                 // Pre-warm the workspace's evident language servers
@@ -6405,7 +6482,6 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 // compete for the CPU with the frame and the pane's shell.
                 crate::gui_path::refresh_in_background();
             }
-            needs_redraw = false;
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;
         }

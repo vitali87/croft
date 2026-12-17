@@ -520,6 +520,41 @@ struct RenderScratch {
     cached_key: Option<(u64, usize, bool, bool, usize, u16, u16)>,
     cached_rows: Vec<Option<render::TrigRowPaint>>,
     cached_redacted_spans: usize,
+    /// Retained rendered cells for the entire `PtyTerminal` pane (`area`) so
+    /// frames where this pane did not change (e.g. typing in the editor) copy
+    /// cells directly into ratatui's buffer with zero allocations and without
+    /// walking alacritty's grid or command decorations.
+    pane_cache_key: Option<PaneCacheKey>,
+    pane_cache_badge: Option<String>,
+    pane_cache_cells: Vec<ratatui::buffer::Cell>,
+    pane_cache_inner: Rect,
+    pane_cache_redacted: usize,
+    /// `(inner_rect, scroll_anchor)` from the previous primary-screen render,
+    /// used to emit hardware scroll hints during streaming shell output.
+    last_scroll_frame: Option<(Rect, i64)>,
+    pending_scroll_hint: Option<crate::ansi_backend::ScrollHint>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaneCacheKey {
+    area: Rect,
+    pty_gen: u64,
+    display_offset: usize,
+    alt_screen: bool,
+    cursor_visible: bool,
+    cursor_line: i32,
+    cursor_col: usize,
+    focused: bool,
+    focus_gradient: bool,
+    theme: crate::theme::Theme,
+    accent: Option<(u8, u8, u8)>,
+    show_timestamps: bool,
+    reveal_redactions: bool,
+    trigger_ptr: usize,
+    progress: Option<(u8, u8)>,
+    marks_len: usize,
+    line_times_len: usize,
+    palette: [(u8, u8, u8); 16],
 }
 
 /// One captured inline image at its recording-time anchor, keyed on the

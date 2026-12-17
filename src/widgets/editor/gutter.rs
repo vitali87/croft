@@ -690,6 +690,7 @@ impl Editor {
         self.git_baseline_for = Some(path);
         self.git_head_lines = head;
         self.git_marks_seq = u64::MAX;
+        self.git_marks_job = None;
     }
 
     /// Install (or clear) per-line git blame for `path`. The app fetches this
@@ -797,17 +798,41 @@ impl Editor {
             .map(|(_, _, hash)| hash.as_str())
     }
 
+    /// Poll any off-thread git-gutter diff job; returns `true` when fresh marks
+    /// landed and the gutter should repaint.
+    pub(super) fn poll_git_marks(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(job) = self.git_marks_job.as_ref() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok((seq, marks)) => {
+                self.git_marks_job = None;
+                self.git_marks = marks;
+                if seq != self.edit_seq {
+                    self.git_marks_seq = u64::MAX;
+                }
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.git_marks_job = None;
+                false
+            }
+        }
+    }
+
     /// Recompute the per-line git marks from the cached HEAD baseline if the
     /// buffer has changed since they were last built. Cheap no-op when the
     /// `edit_seq` is unchanged, so the render loop can call it every frame.
     pub(super) fn refresh_git_marks(&mut self) {
-        use crate::diff::DiffRow;
         if self.git_marks_seq == self.edit_seq {
             return;
         }
         self.git_marks_seq = self.edit_seq;
-        self.git_marks.clear();
         let Some(head) = self.git_head_lines.as_ref() else {
+            self.git_marks.clear();
+            self.git_marks_job = None;
             return;
         };
         let hl = head.len();
@@ -820,6 +845,8 @@ impl Editor {
             .take_while(|(a, b)| *a == b.as_str())
             .count();
         if prefix == hl && prefix == ll {
+            self.git_marks.clear();
+            self.git_marks_job = None;
             return;
         }
         let max_suffix = hl.min(ll) - prefix;
@@ -834,38 +861,37 @@ impl Editor {
         let l_end = ll - suffix;
         // Common single-line in-place edit: mark directly with zero diff work.
         if h_end == prefix + 1 && l_end == prefix + 1 {
+            self.git_marks.clear();
             self.git_marks.insert(prefix, GitMark::Modified);
+            self.git_marks_job = None;
             return;
         }
-        // Only diff the trimmed changed band, shifting `right` indices by `+ prefix`.
-        let head_mid: Vec<&str> = head.lines_in(prefix..h_end).collect();
-        let rows = crate::diff::build_diff_rows(&head_mid, &self.lines[prefix..l_end]);
-        let mut pending_delete = false;
-        for row in &rows {
-            match *row {
-                DiffRow::Added { right } => {
-                    self.git_marks.insert(prefix + right, GitMark::Added);
-                    pending_delete = false;
-                }
-                DiffRow::Replaced { right, .. } => {
-                    self.git_marks.insert(prefix + right, GitMark::Modified);
-                    pending_delete = false;
-                }
-                DiffRow::Removed { .. } => pending_delete = true,
-                DiffRow::Equal { right, .. } => {
-                    if pending_delete {
-                        self.git_marks.insert(prefix + right, GitMark::Deleted);
-                        pending_delete = false;
-                    }
-                }
+        // Offload large changed bands off the UI thread so pasting or reverting
+        // hundreds of lines never stalls a render frame.
+        if (h_end - prefix) + (l_end - prefix) > GIT_MARKS_BG_THRESHOLD && !cfg!(test) {
+            let head_mid: Vec<String> = head.lines_in(prefix..h_end).map(str::to_string).collect();
+            let lines_mid: Vec<String> = self.lines[prefix..l_end].to_vec();
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let task = GitMarksTask {
+                seq: self.edit_seq,
+                head_mid,
+                lines_mid,
+                prefix,
+                l_end,
+                ll,
+                cancel: std::sync::Arc::clone(&cancel),
+                tx,
+            };
+            if enqueue_git_marks_task(task) {
+                self.git_marks_job = Some(GitMarksJob { cancel, rx });
+                return;
             }
         }
-        // A deletion at the end of the changed band attaches to the first
-        // surviving line of the common suffix (or the last line at EOF).
-        if pending_delete && !self.lines.is_empty() {
-            let target = if l_end < ll { l_end } else { ll - 1 };
-            self.git_marks.entry(target).or_insert(GitMark::Deleted);
-        }
+        let head_mid: Vec<&str> = head.lines_in(prefix..h_end).collect();
+        self.git_marks =
+            compute_git_marks_band(&head_mid, &self.lines[prefix..l_end], prefix, l_end, ll);
+        self.git_marks_job = None;
     }
 
     /// The overview ruler's ticks for a track `track_rows` cells tall: one
@@ -1317,4 +1343,120 @@ pub(super) fn paint_overview_ruler(
         cell.set_symbol("\u{2501}"); // ━ heavy horizontal: a tick across the track
         cell.set_fg(mark.color(theme));
     }
+}
+
+/// Changed-band line sum (`head_mid.len() + lines_mid.len()`) above which
+/// [`Editor::refresh_git_marks`] offloads Myers diffing to a background worker
+/// so large pastes or reverts never stall the UI frame.
+pub(super) const GIT_MARKS_BG_THRESHOLD: usize = 512;
+
+/// Handle for an in-flight background git-gutter diff computation. Dropping
+/// the job cancels stale work before the worker starts it.
+pub(super) struct GitMarksJob {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<(u64, std::collections::HashMap<usize, GitMark>)>,
+}
+
+impl Drop for GitMarksJob {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct GitMarksTask {
+    seq: u64,
+    head_mid: Vec<String>,
+    lines_mid: Vec<String>,
+    prefix: usize,
+    l_end: usize,
+    ll: usize,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: std::sync::mpsc::Sender<(u64, std::collections::HashMap<usize, GitMark>)>,
+}
+
+/// Enqueue a large git-gutter diff on the persistent background worker. Returns
+/// `false` if the worker thread could not be spawned (caller falls back inline).
+fn enqueue_git_marks_task(task: GitMarksTask) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::sync::{OnceLock, mpsc};
+
+    static WORKER: OnceLock<Option<mpsc::Sender<GitMarksTask>>> = OnceLock::new();
+    let tx = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<GitMarksTask>();
+        let spawned = std::thread::Builder::new()
+            .name("croft-git-gutter".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    // Drain queued requests so superseded edits (whose job
+                    // was dropped and marked cancelled) are skipped without
+                    // running Myers diff on obsolete snapshots.
+                    let mut batch = vec![first];
+                    while let Ok(next) = rx.try_recv() {
+                        batch.push(next);
+                    }
+                    for item in batch {
+                        if item.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let marks = compute_git_marks_band(
+                            &item.head_mid,
+                            &item.lines_mid,
+                            item.prefix,
+                            item.l_end,
+                            item.ll,
+                        );
+                        if item.cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if item.tx.send((item.seq, marks)).is_ok() {
+                            crate::idle_wait::notify();
+                        }
+                    }
+                }
+            });
+        spawned.ok().map(|_| tx)
+    });
+    tx.as_ref().is_some_and(|s| s.send(task).is_ok())
+}
+
+/// Diff the trimmed changed band between HEAD (`head_mid`) and the buffer
+/// (`lines_mid`), returning absolute 0-based line marks shifted by `prefix`.
+fn compute_git_marks_band<S: AsRef<str>>(
+    head_mid: &[S],
+    lines_mid: &[String],
+    prefix: usize,
+    l_end: usize,
+    ll: usize,
+) -> std::collections::HashMap<usize, GitMark> {
+    use crate::diff::DiffRow;
+    let mut marks = std::collections::HashMap::new();
+    let rows = crate::diff::build_diff_rows(head_mid, lines_mid);
+    let mut pending_delete = false;
+    for row in &rows {
+        match *row {
+            DiffRow::Added { right } => {
+                marks.insert(prefix + right, GitMark::Added);
+                pending_delete = false;
+            }
+            DiffRow::Replaced { right, .. } => {
+                marks.insert(prefix + right, GitMark::Modified);
+                pending_delete = false;
+            }
+            DiffRow::Removed { .. } => pending_delete = true,
+            DiffRow::Equal { right, .. } => {
+                if pending_delete {
+                    marks.insert(prefix + right, GitMark::Deleted);
+                    pending_delete = false;
+                }
+            }
+        }
+    }
+    // A deletion at the end of the changed band attaches to the first
+    // surviving line of the common suffix (or the last line at EOF).
+    if pending_delete && ll > 0 {
+        let target = if l_end < ll { l_end } else { ll - 1 };
+        marks.entry(target).or_insert(GitMark::Deleted);
+    }
+    marks
 }

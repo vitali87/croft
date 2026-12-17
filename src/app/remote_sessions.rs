@@ -1495,8 +1495,13 @@ impl App {
         let area = frame.area();
         use ratatui::widgets::Widget as _;
         dialog.render(area, frame.buffer_mut());
-        if visible && let Some((cx, cy)) = dialog.cursor_screen_pos() {
-            frame.set_cursor_position((cx, cy));
+        let caret = if visible {
+            dialog.cursor_screen_pos()
+        } else {
+            None
+        };
+        if let Some((cx, cy)) = caret {
+            self.set_frame_cursor(frame, (cx, cy));
         }
     }
 }

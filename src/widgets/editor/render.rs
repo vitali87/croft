@@ -90,6 +90,11 @@ impl Editor {
     pub(crate) fn sync_tab_cells(&self) {
         set_tab_cells(self.indent_style().width as usize);
     }
+
+    /// Take the hardware scroll hint emitted by the most recent render pass.
+    pub fn take_scroll_hint(&mut self) -> Option<crate::ansi_backend::ScrollHint> {
+        self.pending_scroll_hint.take()
+    }
 }
 
 pub(super) fn set_tab_cells(n: usize) {
@@ -559,6 +564,8 @@ struct RowFrame<'a> {
 
 impl Widget for &mut Editor {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.pending_scroll_hint = None;
+        let prev_scroll_frame = self.last_scroll_frame.take();
         self.settle_semantic_carry();
         self.clamp_to_symbol_view();
         self.sync_tab_cells();
@@ -923,6 +930,28 @@ impl Widget for &mut Editor {
         };
         if let Some(metrics) = scrollbar_metrics {
             self.last_scrollbar = metrics.area;
+        }
+        self.ensure_highlight_window(text_height);
+        if !wrap && text_height >= 4 && self.theme.ambient_glow().is_none() {
+            let scroll_w = (gutter_width + 1 + text_width).min(inner.width);
+            let scroll_rect = Rect {
+                x: inner.x,
+                y: inner.y,
+                width: scroll_w,
+                height: text_height as u16,
+            };
+            if let Some((prev_rect, prev_scroll)) = prev_scroll_frame
+                && prev_rect == scroll_rect
+                && prev_scroll != self.scroll
+            {
+                let delta = (self.scroll as i64 - prev_scroll as i64)
+                    .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                self.pending_scroll_hint = Some(crate::ansi_backend::ScrollHint {
+                    rect: scroll_rect,
+                    delta,
+                });
+            }
+            self.last_scroll_frame = Some((scroll_rect, self.scroll));
         }
 
         // Clamp horizontal scroll (non-wrap only) so a wheel swipe can't

@@ -80,8 +80,107 @@ impl PtyTerminal {
     }
 }
 
+impl PtyTerminal {
+    /// Take the hardware scroll hint emitted by the most recent render pass.
+    pub fn take_scroll_hint(&mut self) -> Option<crate::ansi_backend::ScrollHint> {
+        self.render_scratch.pending_scroll_hint.take()
+    }
+}
+
 impl Widget for &mut PtyTerminal {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_scratch.pending_scroll_hint = None;
+        let prev_scroll_frame = self.render_scratch.last_scroll_frame.take();
+        let surfaces = self.theme.surfaces().is_some() && self.accent.is_none();
+        let progress_now = *self.progress.lock().unwrap();
+        let pty_gen_fast = self.pty_output_bytes.load(Ordering::Acquire);
+        let trigger_ptr_fast = Arc::as_ptr(&self.triggers.lock().unwrap()) as usize;
+        let marks_len_fast = self.marks.lock().unwrap().len();
+        let line_times_len_fast = if self.show_timestamps {
+            self.line_times.lock().unwrap().len()
+        } else {
+            0
+        };
+        let can_cache_pane = area.width > 0
+            && area.height > 0
+            && self.selection.is_none()
+            && self.copy_cursor.is_none()
+            && self.search_needle.is_none()
+            && self.current_match.is_none()
+            && self.annotations.is_empty()
+            && self.hints.is_none()
+            && !matches!(progress_now, Some((3, _)))
+            && self.theme.ambient_glow().is_none();
+        let mut pane_key_opt: Option<PaneCacheKey> = None;
+        if can_cache_pane {
+            let (alt_now, disp_now, cur_vis_now, cur_pt_now, scroll_anchor_now) = {
+                let term = self.term.lock();
+                let alt = term.mode().contains(TermMode::ALT_SCREEN);
+                let disp = term.grid().display_offset();
+                let cur_vis = term.mode().contains(TermMode::SHOW_CURSOR) && self.focused;
+                let cur_pt = term.grid().cursor.point;
+                let anchor = if alt {
+                    0
+                } else {
+                    self.clock_now(&term) - disp as i64
+                };
+                (alt, disp, cur_vis, cur_pt, anchor)
+            };
+            let key = PaneCacheKey {
+                area,
+                pty_gen: pty_gen_fast,
+                display_offset: disp_now,
+                alt_screen: alt_now,
+                cursor_visible: cur_vis_now,
+                cursor_line: cur_pt_now.line.0,
+                cursor_col: cur_pt_now.column.0,
+                focused: self.focused,
+                focus_gradient: self.focus_gradient,
+                theme: self.theme,
+                accent: self.accent,
+                show_timestamps: self.show_timestamps,
+                reveal_redactions: self.reveal_redactions,
+                trigger_ptr: trigger_ptr_fast,
+                progress: progress_now,
+                marks_len: marks_len_fast,
+                line_times_len: line_times_len_fast,
+                palette: self.palette,
+            };
+            let expected_cells = usize::from(area.width) * usize::from(area.height);
+            if self.render_scratch.pane_cache_key == Some(key)
+                && self.render_scratch.pane_cache_badge.as_deref() == self.accent_badge.as_deref()
+                && self.render_scratch.pane_cache_cells.len() == expected_cells
+            {
+                let w = usize::from(area.width);
+                let buf_area = buf.area;
+                let buf_w = usize::from(buf_area.width);
+                if area.x >= buf_area.x
+                    && area.y >= buf_area.y
+                    && area.right() <= buf_area.right()
+                    && area.bottom() <= buf_area.bottom()
+                {
+                    for row in 0..usize::from(area.height) {
+                        let dst_start = usize::from(area.y - buf_area.y) * buf_w
+                            + row * buf_w
+                            + usize::from(area.x - buf_area.x);
+                        let src_start = row * w;
+                        buf.content[dst_start..dst_start + w].clone_from_slice(
+                            &self.render_scratch.pane_cache_cells[src_start..src_start + w],
+                        );
+                    }
+                    self.last_area = area;
+                    self.last_inner = self.render_scratch.pane_cache_inner;
+                    self.redacted_on_screen = self.render_scratch.pane_cache_redacted;
+                    if !alt_now && self.last_inner.height >= 4 {
+                        self.render_scratch.last_scroll_frame =
+                            Some((self.last_inner, scroll_anchor_now));
+                    }
+                    return;
+                }
+            }
+            pane_key_opt = Some(key);
+        }
+
         // A host-accent rule outranks the focus color: a production pane
         // must read as dangerous whether or not it holds focus.
         let block_style = if let Some((r, g, b)) = self.accent {
@@ -112,7 +211,6 @@ impl Widget for &mut PtyTerminal {
         // pane's carries the accent lip. A host accent keeps a full box
         // there too, because a production pane must read as dangerous at a
         // glance.
-        let surfaces = self.theme.surfaces().is_some() && self.accent.is_none();
         let block = if surfaces {
             crate::widgets::surface::pane_block(self.theme.editor_bg())
         } else {
@@ -815,6 +913,66 @@ impl Widget for &mut PtyTerminal {
                     }));
                 }
             }
+            if self.last_inner.height >= 4 && self.theme.ambient_glow().is_none() {
+                let anchor = self.clock_now(&term) - display_offset as i64;
+                if let Some((prev_rect, prev_anchor)) = prev_scroll_frame
+                    && prev_rect == self.last_inner
+                    && prev_anchor != anchor
+                {
+                    let delta =
+                        (anchor - prev_anchor).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    self.render_scratch.pending_scroll_hint =
+                        Some(crate::ansi_backend::ScrollHint {
+                            rect: self.last_inner,
+                            delta,
+                        });
+                }
+                self.render_scratch.last_scroll_frame = Some((self.last_inner, anchor));
+            }
+        }
+        // Snapshot the rendered pane cells into the retained pane cache if this
+        // render was cache-eligible and no newer PTY bytes arrived mid-render.
+        if let Some(mut key) = pane_key_opt {
+            // Re-stamp with the post-lock values (e.g. if `resize` ran above).
+            key.pty_gen = pty_gen;
+            key.display_offset = display_offset;
+            key.alt_screen = alt_screen;
+            key.cursor_visible = cursor_visible;
+            key.cursor_line = cursor_point.line.0;
+            key.cursor_col = cursor_point.column.0;
+            key.trigger_ptr = Arc::as_ptr(&trigger_set) as usize;
+            let buf_area = buf.area;
+            if area.x >= buf_area.x
+                && area.y >= buf_area.y
+                && area.right() <= buf_area.right()
+                && area.bottom() <= buf_area.bottom()
+            {
+                let w = usize::from(area.width);
+                let h = usize::from(area.height);
+                let buf_w = usize::from(buf_area.width);
+                let total = w * h;
+                if self.render_scratch.pane_cache_cells.len() != total {
+                    self.render_scratch
+                        .pane_cache_cells
+                        .resize(total, ratatui::buffer::Cell::default());
+                }
+                for row in 0..h {
+                    let src_start = usize::from(area.y - buf_area.y) * buf_w
+                        + row * buf_w
+                        + usize::from(area.x - buf_area.x);
+                    let dst_start = row * w;
+                    self.render_scratch.pane_cache_cells[dst_start..dst_start + w]
+                        .clone_from_slice(&buf.content[src_start..src_start + w]);
+                }
+                self.render_scratch.pane_cache_key = Some(key);
+                if self.render_scratch.pane_cache_badge.as_deref() != self.accent_badge.as_deref() {
+                    self.render_scratch.pane_cache_badge = self.accent_badge.clone();
+                }
+                self.render_scratch.pane_cache_inner = self.last_inner;
+                self.render_scratch.pane_cache_redacted = self.redacted_on_screen;
+            }
+        } else {
+            self.render_scratch.pane_cache_key = None;
         }
     }
 }

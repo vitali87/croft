@@ -81,17 +81,33 @@ impl Policy {
     }
 }
 
-/// Whether this build can ask its allocator to return freed heap: glibc
-/// Linux and macOS. musl and the other targets have no such call.
-pub const SUPPORTED: bool = cfg!(any(
-    all(target_os = "linux", target_env = "gnu"),
-    target_os = "macos"
-));
+/// Whether this build can ask its allocator to return freed heap: Linux
+/// (glibc and musl via mimalloc) and macOS.
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
-/// What [`Policy`] watches: the resident size on Linux, the default
-/// malloc zone's allocated-but-unused bytes on macOS. 0 where unsupported.
+#[cfg(all(not(test), not(target_os = "android")))]
+unsafe extern "C" {
+    /// Force mimalloc to aggressively collect and purge unused segments back
+    /// to the OS (`madvise(MADV_DONTNEED)` / `MADV_FREE`).
+    fn mi_collect(force: bool);
+    #[cfg(target_os = "macos")]
+    fn mi_process_info(
+        elapsed_msecs: *mut usize,
+        user_msecs: *mut usize,
+        system_msecs: *mut usize,
+        current_rss: *mut usize,
+        peak_rss: *mut usize,
+        current_commit: *mut usize,
+        peak_commit: *mut usize,
+        page_faults: *mut usize,
+    );
+}
+
+/// What [`Policy`] watches: the resident size on Linux (glibc and musl) and
+/// non-test macOS (via `mi_process_info`), or the default malloc zone's
+/// allocated-but-unused bytes in macOS test builds. 0 where unsupported.
 pub fn measure() -> usize {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(target_os = "linux")]
     {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(0) as usize;
         std::fs::read_to_string("/proc/self/statm")
@@ -99,7 +115,24 @@ pub fn measure() -> usize {
             .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
             .map_or(0, |pages| pages * page)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let mut current_rss = 0usize;
+        unsafe {
+            mi_process_info(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut current_rss,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        current_rss
+    }
+    #[cfg(all(target_os = "macos", test))]
     {
         let mut stats = libc::malloc_statistics_t {
             blocks_in_use: 0,
@@ -110,7 +143,7 @@ pub fn measure() -> usize {
         unsafe { libc::malloc_zone_statistics(libc::malloc_default_zone(), &mut stats) };
         stats.size_allocated.saturating_sub(stats.size_in_use)
     }
-    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         0
     }
@@ -125,17 +158,30 @@ unsafe extern "C" {
 }
 
 /// Ask the allocator to return its free pages to the OS. True when it
-/// released any.
+/// released any (or asked mimalloc to purge segments on targets without a
+/// libc trim return code).
 pub fn release_free_memory() -> bool {
+    #[cfg(all(not(test), not(target_os = "android")))]
+    unsafe {
+        // Purge unused Rust heap pages held by mimalloc before trimming the
+        // C libc allocator used by tree-sitter and sqlite3.
+        mi_collect(true);
+    }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        unsafe { libc::malloc_trim(0) != 0 }
+        let trimmed = unsafe { libc::malloc_trim(0) != 0 };
+        trimmed || cfg!(not(test))
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+    {
+        cfg!(not(test))
     }
     #[cfg(target_os = "macos")]
     {
-        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) > 0 }
+        let relieved = unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) > 0 };
+        relieved || cfg!(not(test))
     }
-    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         false
     }

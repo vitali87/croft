@@ -26,6 +26,8 @@
 // so the package files that shape the binary (and flip `-dirty`) are
 // re-declared alongside. Outside a git tree nothing is emitted and cargo's
 // default behavior stands.
+#[path = "src/lsp/build_manifests.rs"]
+mod build_manifests;
 #[path = "src/release_notes/select.rs"]
 mod select;
 #[path = "build_ts_pack.rs"]
@@ -69,6 +71,10 @@ fn main() {
     bake_release_notes();
     let root = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    build_manifests::generate_bundled_manifests(
+        std::path::Path::new(&root),
+        std::path::Path::new(&out_dir),
+    );
     ts_build::build_compressed_grammars(
         std::path::Path::new(&root),
         std::path::Path::new(&out_dir),

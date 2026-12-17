@@ -20097,3 +20097,90 @@ fn line_commands_exclude_trailing_row_when_selection_ends_at_col_zero() {
     e.delete_caret_lines();
     assert_eq!(e.lines, vec!["h0", "h1", "keep"]);
 }
+
+/// Partial-range inlay hint updates merge without wiping off-range hints,
+/// `cached_syntax_tree` yields identical outline symbols to a fresh parse, and
+/// `rehighlight_for_theme` restyles spans from the cached tree.
+#[test]
+fn wave2_inlay_range_merge_shared_ast_outline_and_theme_restyle() {
+    use crate::lsp::manager::InlayHintItem;
+
+    let mut e = Editor::new();
+    let path = PathBuf::from("/tmp/wave2_test.rs");
+    e.path = Some(path.clone());
+    e.lang = Some(crate::highlight::LangKind::Rust);
+    e.lines = vec![
+        "struct Alpha { x: i32 }".into(),
+        "fn first(a: i32) -> i32 {".into(),
+        "    let v = a + 1;".into(),
+        "    v".into(),
+        "}".into(),
+        "fn second(b: i32) -> i32 {".into(),
+        "    let w = b * 2;".into(),
+        "    w".into(),
+        "}".into(),
+    ];
+    e.edit_seq = 1;
+
+    // 1. Partial-range inlay hint merge preserves hints outside the window.
+    let hint = |line: u32, label: &str| InlayHintItem {
+        line,
+        character: 8,
+        label: label.to_string(),
+    };
+    e.apply_inlay_hints_range(
+        path.clone(),
+        None,
+        vec![hint(1, ": old1"), hint(4, ": old4"), hint(7, ": old7")],
+    );
+    e.apply_inlay_hints_range(path.clone(), Some((3, 5)), vec![hint(4, ": new4")]);
+    let labels: Vec<(u32, &str)> = {
+        let mut v: Vec<(u32, &str)> = e
+            .inlay_hints
+            .iter()
+            .map(|h| (h.line, h.label.as_str()))
+            .collect();
+        v.sort_by_key(|(l, _)| *l);
+        v
+    };
+    assert_eq!(
+        labels,
+        vec![(1, ": old1"), (4, ": new4"), (7, ": old7")],
+        "off-range hints must survive partial viewport merge"
+    );
+
+    // 2. Cached syntax tree produces identical outline symbols to fresh parse.
+    e.recompute_highlights();
+    let (kind, tree, packed) = e
+        .cached_syntax_tree()
+        .expect("rehighlight retains syntax tree");
+    assert_eq!(kind, crate::highlight::LangKind::Rust);
+    let src_bytes = packed.as_str().as_bytes();
+    let from_tree = crate::outline_syntax::symbols_for_tree(kind, &tree, src_bytes);
+    let from_fresh = crate::outline_syntax::symbols_for(kind, src_bytes);
+    assert_eq!(format!("{from_tree:?}"), format!("{from_fresh:?}"));
+    assert!(
+        from_tree.iter().any(|s| s.name == "Alpha")
+            && from_tree.iter().any(|s| s.name == "first")
+            && from_tree.iter().any(|s| s.name == "second")
+    );
+
+    // 3. Theme restyle updates span colors directly from cached syntax tree.
+    let tree_ptr = std::sync::Arc::as_ptr(&tree);
+    crate::highlight::set_thread_syntax_palette(Some(crate::theme::SyntaxPalette::BASE16));
+    e.rehighlight_for_theme();
+    let base16_kw = e.highlights[0][0].style.fg;
+    crate::highlight::set_thread_syntax_palette(Some(crate::theme::SyntaxPalette::LOCH));
+    e.rehighlight_for_theme();
+    let loch_kw = e.highlights[0][0].style.fg;
+    crate::highlight::set_thread_syntax_palette(None);
+    assert_ne!(base16_kw, loch_kw, "theme restyle must recolor spans");
+    let (_, after_tree, _) = e
+        .cached_syntax_tree()
+        .expect("cached syntax tree survives theme restyle");
+    assert_eq!(
+        std::sync::Arc::as_ptr(&after_tree),
+        tree_ptr,
+        "theme restyle must reuse cached AST without reparsing"
+    );
+}

@@ -1,8 +1,8 @@
 # async-lsp 0.2.4, patched for croft
 
 This is the crates.io release of [async-lsp](https://github.com/oxalica/async-lsp)
-0.2.4, MIT OR Apache-2.0, with two changes. croft builds it from here through
-`[patch.crates-io]` in its own `Cargo.toml`.
+0.2.4, MIT OR Apache-2.0, with three changes. croft builds it from here through
+[patch.crates-io] in its own `Cargo.toml`.
 
 Its `Cargo.toml` is the published one without the example, test and bench
 targets and the dev-dependencies, whose files are not copied here, and with
@@ -43,8 +43,21 @@ guarantees (`tokio#8587` / RUSTSEC-2026-0386) and replaced it with
 already documented on `PipeStdin`/`PipeStdout`'s `IoSafe` impls, and `Cargo.toml`
 requires `tokio >= 1.54.0`.
 
+## Third change: automatic `$/cancelRequest` and `outgoing` cleanup on drop
+
+Published, `MainLoop` assigned each outgoing request id inside the loop and kept
+its response sender in `outgoing` until a response arrived with that id, so
+dropping or timing out a `ServerSocket::request` / `ClientSocket::request`
+future leaked the `outgoing` entry and left the peer computing the stale result.
+
+Now `PeerSocket` assigns the monotonic `RequestId` up front via an
+`Arc<AtomicI32>` and `PeerSocketRequestFuture`'s `Drop` impl sends
+`MainLoopEvent::CancelOutgoing(id)` if the future is dropped before completing.
+`MainLoop` removes `id` from `outgoing` and forwards a standard LSP
+`$/cancelRequest` notification to the peer whenever an active entry was removed.
+
 `cargo test -p async-lsp --lib` runs this crate's tests, the patch's among
 them; croft's CI runs them beside its own.
 
 Drop this copy, and the `[patch.crates-io]` entry, once upstream reads messages
-without the buffering.
+without the buffering and supports request cancellation on drop.

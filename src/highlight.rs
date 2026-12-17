@@ -1221,8 +1221,30 @@ fn standard_captures(query: &str) -> String {
 /// pattern to capture a node wins.
 const C_CHAR_OVERLAY_QUERY: &str = "(char_literal) @string";
 
-fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
-    let mut cfg = match kind {
+/// Language grammar + query strings shared by both `tree-sitter-highlight`
+/// (injection-bearing languages) and the direct incremental `tree_sitter::Tree`
+/// highlighter.
+struct LangQueries {
+    language: tree_sitter::Language,
+    name: &'static str,
+    highlights: std::borrow::Cow<'static, str>,
+    injections: &'static str,
+    locals: std::borrow::Cow<'static, str>,
+}
+
+/// True when `kind` uses the direct incremental `tree_sitter::Tree` engine
+/// (every bundled language except the 4 injection-heavy markup grammars
+/// `Markdown`, `Html`, `Vue`, and `Svelte`).
+pub fn supports_incremental(kind: LangKind) -> bool {
+    !matches!(
+        kind,
+        LangKind::Markdown | LangKind::Html | LangKind::Vue | LangKind::Svelte
+    )
+}
+
+fn lang_queries(kind: LangKind) -> LangQueries {
+    use std::borrow::Cow;
+    match kind {
         LangKind::Rust => {
             // Prepend a broad `(identifier) @variable` carrier so the locals
             // query can emit a parameter reference's resolved colour (the
@@ -1236,14 +1258,13 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 RUST_MODULE_OVERLAY_QUERY,
                 RUST_USE_OVERLAY_QUERY,
             );
-            HighlightConfiguration::new(
-                tree_sitter_rust::LANGUAGE.into(),
-                "rust",
-                &highlights,
-                tree_sitter_rust::INJECTIONS_QUERY,
-                RUST_LOCALS_QUERY,
-            )
-            .ok()?
+            LangQueries {
+                language: tree_sitter_rust::LANGUAGE.into(),
+                name: "rust",
+                highlights: Cow::Owned(highlights),
+                injections: tree_sitter_rust::INJECTIONS_QUERY,
+                locals: Cow::Borrowed(RUST_LOCALS_QUERY),
+            }
         }
         LangKind::Python => {
             // The bundled Python highlights.scm emits no
@@ -1257,14 +1278,13 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 PYTHON_PARAM_OVERLAY_QUERY,
                 PYTHON_NAMESPACE_TYPE_OVERLAY_QUERY,
             );
-            HighlightConfiguration::new(
-                tree_sitter_python::LANGUAGE.into(),
-                "python",
-                &combined,
-                "",
-                PYTHON_LOCALS_QUERY,
-            )
-            .ok()?
+            LangQueries {
+                language: tree_sitter_python::LANGUAGE.into(),
+                name: "python",
+                highlights: Cow::Owned(combined),
+                injections: "",
+                locals: Cow::Borrowed(PYTHON_LOCALS_QUERY),
+            }
         }
         LangKind::JavaScript => {
             // Prepend parameter-definition captures so plain
@@ -1285,14 +1305,13 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 tree_sitter_javascript::HIGHLIGHT_QUERY,
                 JS_PARAM_HIGHLIGHTS_OVERLAY_QUERY,
             );
-            HighlightConfiguration::new(
-                tree_sitter_javascript::LANGUAGE.into(),
-                "javascript",
-                &highlights,
-                tree_sitter_javascript::INJECTIONS_QUERY,
-                &locals,
-            )
-            .ok()?
+            LangQueries {
+                language: tree_sitter_javascript::LANGUAGE.into(),
+                name: "javascript",
+                highlights: Cow::Owned(highlights),
+                injections: tree_sitter_javascript::INJECTIONS_QUERY,
+                locals: Cow::Owned(locals),
+            }
         }
         LangKind::TypeScript => {
             // The bundled TypeScript highlights.scm captures only @type,
@@ -1320,14 +1339,13 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 tree_sitter_typescript::LOCALS_QUERY,
                 TS_LOCALS_OVERLAY_QUERY,
             );
-            HighlightConfiguration::new(
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                "typescript",
-                &combined,
-                "",
-                &locals,
-            )
-            .ok()?
+            LangQueries {
+                language: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                name: "typescript",
+                highlights: Cow::Owned(combined),
+                injections: "",
+                locals: Cow::Owned(locals),
+            }
         }
         LangKind::Tsx => {
             // Same fix as TypeScript above (JS query prepended for
@@ -1349,110 +1367,98 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 tree_sitter_typescript::LOCALS_QUERY,
                 TS_LOCALS_OVERLAY_QUERY,
             );
-            HighlightConfiguration::new(
-                tree_sitter_typescript::LANGUAGE_TSX.into(),
-                "tsx",
-                &combined,
-                "",
-                &locals,
-            )
-            .ok()?
+            LangQueries {
+                language: tree_sitter_typescript::LANGUAGE_TSX.into(),
+                name: "tsx",
+                highlights: Cow::Owned(combined),
+                injections: "",
+                locals: Cow::Owned(locals),
+            }
         }
-        LangKind::Json => HighlightConfiguration::new(
-            tree_sitter_json::LANGUAGE.into(),
-            "json",
-            tree_sitter_json::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Xml => HighlightConfiguration::new(
-            tree_sitter_xml::LANGUAGE_XML.into(),
-            "xml",
-            tree_sitter_xml::XML_HIGHLIGHT_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Toml => HighlightConfiguration::new(
-            tree_sitter_toml_ng::LANGUAGE.into(),
-            "toml",
-            tree_sitter_toml_ng::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Yaml => HighlightConfiguration::new(
-            tree_sitter_yaml::LANGUAGE.into(),
-            "yaml",
-            tree_sitter_yaml::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Markdown => {
-            let highlights = format!(
+        LangKind::Json => LangQueries {
+            language: tree_sitter_json::LANGUAGE.into(),
+            name: "json",
+            highlights: Cow::Borrowed(tree_sitter_json::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Xml => LangQueries {
+            language: tree_sitter_xml::LANGUAGE_XML.into(),
+            name: "xml",
+            highlights: Cow::Borrowed(tree_sitter_xml::XML_HIGHLIGHT_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Toml => LangQueries {
+            language: tree_sitter_toml_ng::LANGUAGE.into(),
+            name: "toml",
+            highlights: Cow::Borrowed(tree_sitter_toml_ng::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Yaml => LangQueries {
+            language: tree_sitter_yaml::LANGUAGE.into(),
+            name: "yaml",
+            highlights: Cow::Borrowed(tree_sitter_yaml::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Markdown => LangQueries {
+            language: tree_sitter_md::LANGUAGE.into(),
+            name: "markdown",
+            highlights: Cow::Owned(format!(
                 "{}\n{}",
                 tree_sitter_md::HIGHLIGHT_QUERY_BLOCK,
                 MARKDOWN_BLOCK_OVERLAY_QUERY,
-            );
-            HighlightConfiguration::new(
-                tree_sitter_md::LANGUAGE.into(),
-                "markdown",
-                &highlights,
-                MARKDOWN_BLOCK_INJECTION_QUERY,
-                "",
-            )
-            .ok()?
-        }
-        LangKind::Go => HighlightConfiguration::new(
-            tree_sitter_go::LANGUAGE.into(),
-            "go",
-            tree_sitter_go::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Html => HighlightConfiguration::new(
-            tree_sitter_html::LANGUAGE.into(),
-            "html",
-            tree_sitter_html::HIGHLIGHTS_QUERY,
-            HTML_INJECTIONS_QUERY,
-            "",
-        )
-        .ok()?,
-        LangKind::Vue | LangKind::Svelte => HighlightConfiguration::new(
-            tree_sitter_html::LANGUAGE.into(),
-            "html",
-            tree_sitter_html::HIGHLIGHTS_QUERY,
-            SFC_INJECTIONS_QUERY,
-            "",
-        )
-        .ok()?,
-        LangKind::Css => HighlightConfiguration::new(
-            tree_sitter_css::LANGUAGE.into(),
-            "css",
-            tree_sitter_css::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Bash => HighlightConfiguration::new(
-            tree_sitter_bash::LANGUAGE.into(),
-            "bash",
-            tree_sitter_bash::HIGHLIGHT_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::C => HighlightConfiguration::new(
-            tree_sitter_c::LANGUAGE.into(),
-            "c",
-            &format!("{}\n{C_CHAR_OVERLAY_QUERY}", tree_sitter_c::HIGHLIGHT_QUERY),
-            "",
-            "",
-        )
-        .ok()?,
+            )),
+            injections: MARKDOWN_BLOCK_INJECTION_QUERY,
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Go => LangQueries {
+            language: tree_sitter_go::LANGUAGE.into(),
+            name: "go",
+            highlights: Cow::Borrowed(tree_sitter_go::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Html => LangQueries {
+            language: tree_sitter_html::LANGUAGE.into(),
+            name: "html",
+            highlights: Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
+            injections: HTML_INJECTIONS_QUERY,
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Vue | LangKind::Svelte => LangQueries {
+            language: tree_sitter_html::LANGUAGE.into(),
+            name: "html",
+            highlights: Cow::Borrowed(tree_sitter_html::HIGHLIGHTS_QUERY),
+            injections: SFC_INJECTIONS_QUERY,
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Css => LangQueries {
+            language: tree_sitter_css::LANGUAGE.into(),
+            name: "css",
+            highlights: Cow::Borrowed(tree_sitter_css::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Bash => LangQueries {
+            language: tree_sitter_bash::LANGUAGE.into(),
+            name: "bash",
+            highlights: Cow::Borrowed(tree_sitter_bash::HIGHLIGHT_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::C => LangQueries {
+            language: tree_sitter_c::LANGUAGE.into(),
+            name: "c",
+            highlights: Cow::Owned(format!(
+                "{}\n{C_CHAR_OVERLAY_QUERY}",
+                tree_sitter_c::HIGHLIGHT_QUERY
+            )),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
         LangKind::Cpp => {
             // tree-sitter-cpp's highlights.scm only adds C++'s captures on
             // top of C's: its tree-sitter.json lists C's query first, and
@@ -1464,93 +1470,709 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
                 tree_sitter_c::HIGHLIGHT_QUERY,
                 tree_sitter_cpp::HIGHLIGHT_QUERY,
             );
-            HighlightConfiguration::new(tree_sitter_cpp::LANGUAGE.into(), "cpp", &combined, "", "")
-                .ok()?
+            LangQueries {
+                language: tree_sitter_cpp::LANGUAGE.into(),
+                name: "cpp",
+                highlights: Cow::Owned(combined),
+                injections: "",
+                locals: Cow::Borrowed(""),
+            }
         }
-        LangKind::Lua => {
-            let highlights = format!(
+        LangKind::Lua => LangQueries {
+            language: tree_sitter_lua::LANGUAGE.into(),
+            name: "lua",
+            highlights: Cow::Owned(format!(
                 "{}\n{}",
                 tree_sitter_lua::HIGHLIGHTS_QUERY,
                 LUA_OVERLAY_QUERY,
-            );
-            HighlightConfiguration::new(
-                tree_sitter_lua::LANGUAGE.into(),
-                "lua",
-                &highlights,
-                tree_sitter_lua::INJECTIONS_QUERY,
-                tree_sitter_lua::LOCALS_QUERY,
-            )
-            .ok()?
-        }
+            )),
+            injections: tree_sitter_lua::INJECTIONS_QUERY,
+            locals: Cow::Borrowed(tree_sitter_lua::LOCALS_QUERY),
+        },
         // Every capture in the bundled query is already one of
         // HIGHLIGHT_NAMES, so it needs no overlay.
-        LangKind::Ql => HighlightConfiguration::new(
-            tree_sitter_ql::LANGUAGE.into(),
-            "ql",
-            tree_sitter_ql::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Dbscheme => HighlightConfiguration::new(
-            tree_sitter_ql_dbscheme::LANGUAGE.into(),
-            "ql_dbscheme",
-            DBSCHEME_HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Java => HighlightConfiguration::new(
-            tree_sitter_java::LANGUAGE.into(),
-            "java",
-            tree_sitter_java::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Ruby => HighlightConfiguration::new(
-            tree_sitter_ruby::LANGUAGE.into(),
-            "ruby",
-            tree_sitter_ruby::HIGHLIGHTS_QUERY,
-            "",
-            tree_sitter_ruby::LOCALS_QUERY,
-        )
-        .ok()?,
-        LangKind::CSharp => HighlightConfiguration::new(
-            tree_sitter_c_sharp::LANGUAGE.into(),
-            "c_sharp",
-            tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Sql => HighlightConfiguration::new(
-            tree_sitter_sequel::LANGUAGE.into(),
-            "sql",
-            &standard_captures(tree_sitter_sequel::HIGHLIGHTS_QUERY),
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Make => HighlightConfiguration::new(
-            tree_sitter_make::LANGUAGE.into(),
-            "make",
-            &standard_captures(tree_sitter_make::HIGHLIGHTS_QUERY),
-            "",
-            "",
-        )
-        .ok()?,
-        LangKind::Dockerfile => HighlightConfiguration::new(
-            tree_sitter_containerfile::LANGUAGE.into(),
-            "dockerfile",
-            &standard_captures(tree_sitter_containerfile::HIGHLIGHTS_QUERY),
-            "",
-            "",
-        )
-        .ok()?,
-    };
+        LangKind::Ql => LangQueries {
+            language: tree_sitter_ql::LANGUAGE.into(),
+            name: "ql",
+            highlights: Cow::Borrowed(tree_sitter_ql::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Dbscheme => LangQueries {
+            language: tree_sitter_ql_dbscheme::LANGUAGE.into(),
+            name: "ql_dbscheme",
+            highlights: Cow::Borrowed(DBSCHEME_HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Java => LangQueries {
+            language: tree_sitter_java::LANGUAGE.into(),
+            name: "java",
+            highlights: Cow::Borrowed(tree_sitter_java::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Ruby => LangQueries {
+            language: tree_sitter_ruby::LANGUAGE.into(),
+            name: "ruby",
+            highlights: Cow::Borrowed(tree_sitter_ruby::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(tree_sitter_ruby::LOCALS_QUERY),
+        },
+        LangKind::CSharp => LangQueries {
+            language: tree_sitter_c_sharp::LANGUAGE.into(),
+            name: "c_sharp",
+            highlights: Cow::Borrowed(tree_sitter_c_sharp::HIGHLIGHTS_QUERY),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Sql => LangQueries {
+            language: tree_sitter_sequel::LANGUAGE.into(),
+            name: "sql",
+            highlights: Cow::Owned(standard_captures(tree_sitter_sequel::HIGHLIGHTS_QUERY)),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Make => LangQueries {
+            language: tree_sitter_make::LANGUAGE.into(),
+            name: "make",
+            highlights: Cow::Owned(standard_captures(tree_sitter_make::HIGHLIGHTS_QUERY)),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+        LangKind::Dockerfile => LangQueries {
+            language: tree_sitter_containerfile::LANGUAGE.into(),
+            name: "dockerfile",
+            highlights: Cow::Owned(standard_captures(
+                tree_sitter_containerfile::HIGHLIGHTS_QUERY,
+            )),
+            injections: "",
+            locals: Cow::Borrowed(""),
+        },
+    }
+}
+
+fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
+    let q = lang_queries(kind);
+    let mut cfg = HighlightConfiguration::new(
+        q.language,
+        q.name,
+        q.highlights.as_ref(),
+        q.injections,
+        q.locals.as_ref(),
+    )
+    .ok()?;
     cfg.configure(HIGHLIGHT_NAMES);
     Some(cfg)
+}
+
+/// Compiled direct `tree_sitter::Query` for incremental AST highlighting
+/// (locals + highlights concatenated in exact `tree-sitter-highlight` order).
+struct IncrementalConfig {
+    language: tree_sitter::Language,
+    query: tree_sitter::Query,
+    highlights_pattern_index: usize,
+    highlight_indices: Vec<Option<u8>>,
+    non_local_variable_patterns: Vec<bool>,
+    local_scope_capture_index: Option<u32>,
+    local_def_capture_index: Option<u32>,
+    local_def_value_capture_index: Option<u32>,
+    local_ref_capture_index: Option<u32>,
+    has_locals: bool,
+}
+
+static INCREMENTAL_CONFIGS: OnceLock<Mutex<HashMap<LangKind, &'static IncrementalConfig>>> =
+    OnceLock::new();
+
+fn shared_incremental_config(kind: LangKind) -> Option<&'static IncrementalConfig> {
+    if !supports_incremental(kind) {
+        return None;
+    }
+    let cache = INCREMENTAL_CONFIGS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cfg) = cache.lock().unwrap().get(&kind) {
+        return Some(cfg);
+    }
+    let built = build_incremental_config(kind)?;
+    let mut guard = cache.lock().unwrap();
+    Some(
+        guard
+            .entry(kind)
+            .or_insert_with(|| Box::leak(Box::new(built))),
+    )
+}
+
+fn build_incremental_config(kind: LangKind) -> Option<IncrementalConfig> {
+    let q = lang_queries(kind);
+    let has_locals = !q.locals.trim().is_empty();
+    let mut combined = String::with_capacity(q.locals.len() + q.highlights.len() + 1);
+    let locals_len = q.locals.len();
+    combined.push_str(q.locals.as_ref());
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    let highlights_offset = combined.len();
+    combined.push_str(q.highlights.as_ref());
+    let query = tree_sitter::Query::new(&q.language, &combined).ok()?;
+    let mut highlights_pattern_index = 0usize;
+    if locals_len > 0 {
+        for i in 0..query.pattern_count() {
+            if query.start_byte_for_pattern(i) < highlights_offset {
+                highlights_pattern_index = i + 1;
+            }
+        }
+    }
+    let non_local_variable_patterns = (0..query.pattern_count())
+        .map(|i| {
+            query
+                .property_predicates(i)
+                .iter()
+                .any(|(prop, positive)| !*positive && prop.key.as_ref() == "local")
+        })
+        .collect();
+    let mut local_scope_capture_index = None;
+    let mut local_def_capture_index = None;
+    let mut local_def_value_capture_index = None;
+    let mut local_ref_capture_index = None;
+    let mut highlight_indices = Vec::with_capacity(query.capture_names().len());
+    for (i, &cap_name) in query.capture_names().iter().enumerate() {
+        match cap_name {
+            "local.scope" => local_scope_capture_index = Some(i as u32),
+            "local.definition" => local_def_capture_index = Some(i as u32),
+            "local.definition-value" => local_def_value_capture_index = Some(i as u32),
+            "local.reference" => local_ref_capture_index = Some(i as u32),
+            _ => {}
+        }
+        // Match `HighlightConfiguration::configure`: longest dot-prefix in
+        // `HIGHLIGHT_NAMES` (e.g. `function.method.builtin` -> `function.method`).
+        let mut best: Option<(usize, u8)> = None;
+        for (hi, &recognized) in HIGHLIGHT_NAMES.iter().enumerate() {
+            if cap_name == recognized
+                || cap_name
+                    .strip_prefix(recognized)
+                    .is_some_and(|rest| rest.starts_with('.'))
+            {
+                let score = recognized.len();
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, hi as u8));
+                }
+            }
+        }
+        highlight_indices.push(best.map(|(_, hi)| hi));
+    }
+    Some(IncrementalConfig {
+        language: q.language,
+        query,
+        highlights_pattern_index,
+        highlight_indices,
+        non_local_variable_patterns,
+        local_scope_capture_index,
+        local_def_capture_index,
+        local_def_value_capture_index,
+        local_ref_capture_index,
+        has_locals,
+    })
+}
+
+/// Precomputed style table indexed by `HIGHLIGHT_NAMES` position (plus default
+/// at index `HIGHLIGHT_NAMES.len()`), replacing per-token string matching with
+/// a single array lookup.
+struct PaletteLut {
+    styles: [Style; HIGHLIGHT_NAMES.len() + 1],
+    is_protected: [bool; HIGHLIGHT_NAMES.len() + 1],
+    is_comment: [bool; HIGHLIGHT_NAMES.len() + 1],
+    is_light: bool,
+}
+
+impl PaletteLut {
+    fn from_palette(palette: &SyntaxPalette) -> Self {
+        let mut styles = [Style::default(); HIGHLIGHT_NAMES.len() + 1];
+        let mut is_protected = [false; HIGHLIGHT_NAMES.len() + 1];
+        let mut is_comment = [false; HIGHLIGHT_NAMES.len() + 1];
+        for (i, &name) in HIGHLIGHT_NAMES.iter().enumerate() {
+            styles[i] = palette_style_for_name(palette, name);
+            is_protected[i] = name.starts_with("string") || name.starts_with("comment");
+            is_comment[i] = name.starts_with("comment");
+        }
+        styles[HIGHLIGHT_NAMES.len()] = palette_style_for_name(palette, "");
+        Self {
+            styles,
+            is_protected,
+            is_comment,
+            is_light: palette_is_light(palette),
+        }
+    }
+}
+
+/// Compute the byte-level `(row, col)` `tree_sitter::Point` at `offset` in
+/// `bytes` using SIMD `memchr` newline scans.
+fn byte_point(bytes: &[u8], offset: usize) -> tree_sitter::Point {
+    let prefix = &bytes[..offset];
+    let mut row = 0usize;
+    let mut last_nl = None;
+    for pos in memchr::memchr_iter(b'\n', prefix) {
+        row += 1;
+        last_nl = Some(pos);
+    }
+    let col = match last_nl {
+        Some(pos) => offset - (pos + 1),
+        None => offset,
+    };
+    tree_sitter::Point::new(row, col)
+}
+
+/// Advance `start` point across `slice` using SIMD `memchr` newline scans.
+fn advance_point(start: tree_sitter::Point, slice: &[u8]) -> tree_sitter::Point {
+    let mut row = start.row;
+    let mut last_nl = None;
+    for pos in memchr::memchr_iter(b'\n', slice) {
+        row += 1;
+        last_nl = Some(pos);
+    }
+    let col = match last_nl {
+        Some(pos) => slice.len() - (pos + 1),
+        None => start.column + slice.len(),
+    };
+    tree_sitter::Point::new(row, col)
+}
+
+/// Compute the minimal `tree_sitter::InputEdit` transforming `old` into `new`
+/// from their common prefix and suffix. Returns `None` when `old == new`.
+pub fn compute_input_edit(old: &[u8], new: &[u8]) -> Option<tree_sitter::InputEdit> {
+    let min_len = old.len().min(new.len());
+    // Fast word-sized prefix scan before narrowing to exact byte offset.
+    let mut prefix = 0usize;
+    while prefix + 64 <= min_len && old[prefix..prefix + 64] == new[prefix..prefix + 64] {
+        prefix += 64;
+    }
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    if prefix == old.len() && prefix == new.len() {
+        return None;
+    }
+    // Keep `prefix` on a UTF-8 char boundary in both `old` and `new` so
+    // multibyte edits stay clean without indexing past EOF on appends/truncations.
+    while prefix > 0
+        && ((prefix < old.len() && (old[prefix] & 0xC0) == 0x80)
+            || (prefix < new.len() && (new[prefix] & 0xC0) == 0x80))
+    {
+        prefix -= 1;
+    }
+    let max_suffix = (old.len() - prefix).min(new.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix + 64 <= max_suffix
+        && old[old.len() - suffix - 64..old.len() - suffix]
+            == new[new.len() - suffix - 64..new.len() - suffix]
+    {
+        suffix += 64;
+    }
+    while suffix < max_suffix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut old_end = old.len() - suffix;
+    let mut new_end = new.len() - suffix;
+    while (old_end < old.len() && (old[old_end] & 0xC0) == 0x80)
+        || (new_end < new.len() && (new[new_end] & 0xC0) == 0x80)
+    {
+        if old_end < old.len() {
+            old_end += 1;
+        }
+        if new_end < new.len() {
+            new_end += 1;
+        }
+    }
+    let start_position = byte_point(old, prefix);
+    let old_end_position = advance_point(start_position, &old[prefix..old_end]);
+    let new_end_position = advance_point(start_position, &new[prefix..new_end]);
+    Some(tree_sitter::InputEdit {
+        start_byte: prefix,
+        old_end_byte: old_end,
+        new_end_byte: new_end,
+        start_position,
+        old_end_position,
+        new_end_position,
+    })
+}
+
+/// Parse `text` with `kind`'s grammar, incrementally reusing `prev` (`(old_tree,
+/// old_text)`) via `Tree::edit` whenever supplied. Aborts promptly and returns
+/// `None` if `cancel` is set to non-zero.
+pub fn parse_tree_incremental(
+    kind: LangKind,
+    text: &[u8],
+    prev: Option<(&tree_sitter::Tree, &[u8])>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<tree_sitter::Tree> {
+    let cfg = shared_incremental_config(kind)?;
+    if let Some((old_tree, old_text)) = prev
+        && old_text == text
+    {
+        return Some(old_tree.clone());
+    }
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&cfg.language).ok()?;
+    let edited_old = prev.map(|(old_tree, old_text)| {
+        let mut cloned = old_tree.clone();
+        if let Some(edit) = compute_input_edit(old_text, text) {
+            cloned.edit(&edit);
+        }
+        cloned
+    });
+    let mut opts = tree_sitter::ParseOptions::new();
+    let mut cb = |_state: &tree_sitter::ParseState| {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    };
+    if cancel.is_some() {
+        opts = opts.progress_callback(&mut cb);
+    }
+    let mut slice_cb = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
+        text.get(byte_offset..).unwrap_or(&[])
+    };
+    parser.parse_with_options(&mut slice_cb, edited_old.as_ref(), Some(opts))
+}
+
+/// Find the enclosing top-level AST child containing `byte_offset` so
+/// viewport-scoped queries with `locals` still see parameter/local definitions
+/// from the start of the enclosing function/impl/class.
+fn enclosing_scope_start(tree: &tree_sitter::Tree, byte_offset: usize) -> usize {
+    let root = tree.root_node();
+    let Some(mut node) = root.descendant_for_byte_range(byte_offset, byte_offset) else {
+        return byte_offset;
+    };
+    while let Some(parent) = node.parent() {
+        if parent.id() == root.id() {
+            break;
+        }
+        node = parent;
+    }
+    node.start_byte().min(byte_offset)
+}
+
+/// Highlight `text` from an already-parsed `tree`, optionally restricting work
+/// to `byte_window` (for O(log N) viewport highlighting on huge files).
+pub fn highlight_tree_with_protected(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    text: &[u8],
+    line_starts: &[usize],
+    byte_window: Option<std::ops::Range<usize>>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
+    let palette = *SYNTAX.read().unwrap();
+    #[cfg(test)]
+    let palette = thread_syntax_palette().unwrap_or(palette);
+    highlight_tree_with_palette_cancel(kind, tree, text, line_starts, &palette, byte_window, cancel)
+}
+
+fn highlight_tree_with_palette_cancel<'a>(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    text: &'a [u8],
+    line_starts: &[usize],
+    palette: &SyntaxPalette,
+    byte_window: Option<std::ops::Range<usize>>,
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<HighlightWithProtected> {
+    use streaming_iterator::StreamingIterator;
+
+    let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
+    let mut protected: Vec<(usize, usize)> = Vec::new();
+    let cfg = match shared_incremental_config(kind) {
+        Some(c) => c,
+        None => return Some((per_line, protected)),
+    };
+    let lut = PaletteLut::from_palette(palette);
+    let default_idx = HIGHLIGHT_NAMES.len() as u8;
+
+    let (emit_start, emit_end, query_start) = match byte_window {
+        Some(win) => {
+            let s = win.start.min(text.len());
+            let e = win.end.min(text.len()).max(s);
+            let qs = if cfg.has_locals {
+                enclosing_scope_start(tree, s)
+            } else {
+                s
+            };
+            (s, e, qs)
+        }
+        None => (0usize, text.len(), 0usize),
+    };
+
+    let mut cursor = tree_sitter::QueryCursor::new();
+    if query_start > 0 || emit_end < text.len() {
+        cursor.set_byte_range(query_start..emit_end);
+    }
+
+    struct LocalDef<'a> {
+        name: &'a str,
+        value_end: usize,
+        highlight: Option<u8>,
+    }
+    struct LocalScope<'a> {
+        inherits: bool,
+        end: usize,
+        defs: Vec<LocalDef<'a>>,
+    }
+
+    let mut scope_stack: Vec<LocalScope<'a>> = vec![LocalScope {
+        inherits: false,
+        end: usize::MAX,
+        defs: Vec::new(),
+    }];
+    // Active nested highlight stack: `(end_byte, highlight_index)`.
+    let mut hi_stack: Vec<(usize, u8)> = Vec::new();
+    let mut pos = query_start;
+    let mut cursor_line = if emit_start > 0 {
+        match line_starts.binary_search(&emit_start) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        }
+    } else {
+        0usize
+    };
+
+    let emit_source = |s: usize,
+                       e: usize,
+                       hi: u8,
+                       protected: &mut Vec<(usize, usize)>,
+                       cursor_line: &mut usize,
+                       per_line: &mut [Vec<HiSpan>]| {
+        let cs = s.max(emit_start);
+        let ce = e.min(emit_end);
+        if cs >= ce {
+            return;
+        }
+        let idx = hi as usize;
+        if lut.is_protected[idx] {
+            match protected.last_mut() {
+                Some(last) if last.1 >= cs => last.1 = last.1.max(ce),
+                _ => protected.push((cs, ce)),
+            }
+        }
+        let style = lut.styles[idx];
+        if lut.is_comment[idx] {
+            for (ks, ke, st) in comment_keyword_spans(text, cs, ce, style, lut.is_light) {
+                project_range(ks, ke, st, line_starts, cursor_line, per_line);
+            }
+        } else {
+            project_range(cs, ce, style, line_starts, cursor_line, per_line);
+        }
+    };
+
+    struct NodeCapture {
+        pattern_index: usize,
+        capture_index: u32,
+        scope_inherits: bool,
+        def_value_end: usize,
+    }
+
+    let flush_node = |node_range: std::ops::Range<usize>,
+                      node_caps: &[NodeCapture],
+                      scope_stack: &mut Vec<LocalScope<'a>>,
+                      hi_stack: &mut Vec<(usize, u8)>,
+                      pos: &mut usize,
+                      protected: &mut Vec<(usize, usize)>,
+                      cursor_line: &mut usize,
+                      per_line: &mut [Vec<HiSpan>]| {
+        if node_caps.is_empty() || node_range.is_empty() {
+            return;
+        }
+        while scope_stack.last().is_some_and(|s| node_range.start > s.end) {
+            scope_stack.pop();
+        }
+        let mut reference_highlight: Option<u8> = None;
+        let mut def_slot: Option<(usize, usize)> = None;
+        let mut has_highlight_cap = false;
+        let mut current_highlight: Option<u8> = None;
+
+        for nc in node_caps {
+            if nc.pattern_index < cfg.highlights_pattern_index {
+                if Some(nc.capture_index) == cfg.local_scope_capture_index {
+                    def_slot = None;
+                    scope_stack.push(LocalScope {
+                        inherits: nc.scope_inherits,
+                        end: node_range.end,
+                        defs: Vec::new(),
+                    });
+                } else if Some(nc.capture_index) == cfg.local_def_capture_index {
+                    reference_highlight = None;
+                    def_slot = None;
+                    if let Ok(name) = std::str::from_utf8(&text[node_range.clone()]) {
+                        let scope_idx = scope_stack.len() - 1;
+                        let scope = &mut scope_stack[scope_idx];
+                        let def_idx = scope.defs.len();
+                        scope.defs.push(LocalDef {
+                            name,
+                            value_end: nc.def_value_end,
+                            highlight: None,
+                        });
+                        def_slot = Some((scope_idx, def_idx));
+                    }
+                } else if Some(nc.capture_index) == cfg.local_ref_capture_index
+                    && def_slot.is_none()
+                    && let Ok(name) = std::str::from_utf8(&text[node_range.clone()])
+                {
+                    for scope in scope_stack.iter().rev() {
+                        if let Some(hi) = scope.defs.iter().rev().find_map(|def| {
+                            if def.name == name && node_range.start >= def.value_end {
+                                Some(def.highlight)
+                            } else {
+                                None
+                            }
+                        }) {
+                            reference_highlight = hi;
+                            break;
+                        }
+                        if !scope.inherits {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                if has_highlight_cap
+                    && (def_slot.is_some() || reference_highlight.is_some())
+                    && cfg.non_local_variable_patterns[nc.pattern_index]
+                {
+                    continue;
+                }
+                has_highlight_cap = true;
+                current_highlight = cfg.highlight_indices[nc.capture_index as usize];
+            }
+        }
+
+        if !has_highlight_cap {
+            return;
+        }
+        if let Some((si, di)) = def_slot {
+            scope_stack[si].defs[di].highlight = current_highlight;
+        }
+        let Some(resolved) = reference_highlight.or(current_highlight) else {
+            return;
+        };
+
+        // Close any active highlight spans that end at or before this node.
+        let start = node_range.start.max(*pos);
+        while let Some(&(top_end, top_hi)) = hi_stack.last() {
+            if top_end <= start {
+                if top_end > *pos {
+                    emit_source(*pos, top_end, top_hi, protected, cursor_line, per_line);
+                    *pos = top_end;
+                }
+                hi_stack.pop();
+            } else {
+                break;
+            }
+        }
+        if start > *pos {
+            let active = hi_stack.last().map_or(default_idx, |&(_, h)| h);
+            emit_source(*pos, start, active, protected, cursor_line, per_line);
+            *pos = start;
+        }
+        if node_range.end > *pos {
+            hi_stack.push((node_range.end, resolved));
+        }
+    };
+
+    let mut cur_node_id: Option<usize> = None;
+    let mut cur_node_range: std::ops::Range<usize> = 0..0;
+    let mut cur_caps: Vec<NodeCapture> = Vec::with_capacity(4);
+    let mut seen_captures = 0usize;
+
+    let mut captures = cursor.captures(&cfg.query, tree.root_node(), text);
+    while let Some((m, cap_idx)) = captures.next() {
+        seen_captures += 1;
+        if seen_captures & 0xFF == 0
+            && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0)
+        {
+            return None;
+        }
+        let cap = m.captures[*cap_idx];
+        let node = cap.node;
+        let nid = node.id();
+        if cur_node_id != Some(nid) {
+            if cur_node_id.is_some() {
+                flush_node(
+                    cur_node_range.clone(),
+                    &cur_caps,
+                    &mut scope_stack,
+                    &mut hi_stack,
+                    &mut pos,
+                    &mut protected,
+                    &mut cursor_line,
+                    &mut per_line,
+                );
+                cur_caps.clear();
+            }
+            cur_node_id = Some(nid);
+            cur_node_range = node.byte_range();
+        }
+        let mut scope_inherits = true;
+        let mut def_value_end = 0usize;
+        if m.pattern_index < cfg.highlights_pattern_index {
+            if Some(cap.index) == cfg.local_scope_capture_index {
+                for prop in cfg.query.property_settings(m.pattern_index) {
+                    if prop.key.as_ref() == "local.scope-inherits" {
+                        scope_inherits = prop.value.as_ref().is_none_or(|r| r.as_ref() == "true");
+                    }
+                }
+            } else if Some(cap.index) == cfg.local_def_capture_index {
+                for other in m.captures {
+                    if Some(other.index) == cfg.local_def_value_capture_index {
+                        def_value_end = other.node.byte_range().end;
+                    }
+                }
+            }
+        }
+        cur_caps.push(NodeCapture {
+            pattern_index: m.pattern_index,
+            capture_index: cap.index,
+            scope_inherits,
+            def_value_end,
+        });
+    }
+    if cur_node_id.is_some() {
+        flush_node(
+            cur_node_range,
+            &cur_caps,
+            &mut scope_stack,
+            &mut hi_stack,
+            &mut pos,
+            &mut protected,
+            &mut cursor_line,
+            &mut per_line,
+        );
+    }
+
+    // Drain any remaining nested spans and trailing uncaptured text up to `emit_end`.
+    while let Some((top_end, top_hi)) = hi_stack.pop() {
+        let clamped = top_end.min(emit_end);
+        if clamped > pos {
+            emit_source(
+                pos,
+                clamped,
+                top_hi,
+                &mut protected,
+                &mut cursor_line,
+                &mut per_line,
+            );
+            pos = clamped;
+        }
+    }
+    if emit_end > pos {
+        emit_source(
+            pos,
+            emit_end,
+            default_idx,
+            &mut protected,
+            &mut cursor_line,
+            &mut per_line,
+        );
+    }
+    Some((per_line, protected))
 }
 
 /// One styled byte-range inside a line.
@@ -1559,7 +2181,7 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
 /// largest thing it holds, and `usize` offsets made each 32 bytes rather
 /// than 24. Nothing is lost: tree-sitter's own offsets are `u32`, and the
 /// editor refuses files past `MAX_FILE_BYTES`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HiSpan {
     pub start: u32,
     pub end: u32,
@@ -1699,7 +2321,11 @@ pub fn prewarm_configs() {
         LangKind::Tsx,
         LangKind::JavaScript,
     ] {
-        let _ = shared_config(kind);
+        if supports_incremental(kind) {
+            let _ = shared_incremental_config(kind);
+        } else {
+            let _ = shared_config(kind);
+        }
     }
 }
 
@@ -1745,7 +2371,11 @@ pub fn prewarm_configs_for_workspace(root: &std::path::Path, open_file: Option<&
         kinds.extend([LangKind::Rust, LangKind::Python, LangKind::TypeScript]);
     }
     for kind in kinds {
-        let _ = shared_config(kind);
+        if supports_incremental(kind) {
+            let _ = shared_incremental_config(kind);
+        } else {
+            let _ = shared_config(kind);
+        }
     }
 }
 
@@ -1840,6 +2470,18 @@ fn highlight_text_with_palette_cancel(
     palette: &SyntaxPalette,
     cancel: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Option<HighlightWithProtected> {
+    if supports_incremental(kind) {
+        let tree = parse_tree_incremental(kind, text, None, cancel)?;
+        return highlight_tree_with_palette_cancel(
+            kind,
+            &tree,
+            text,
+            line_starts,
+            palette,
+            None,
+            cancel,
+        );
+    }
     let mut per_line: Vec<Vec<HiSpan>> = vec![Vec::new(); line_starts.len()];
     let mut protected: Vec<(usize, usize)> = Vec::new();
     let cfg = match registry.get(kind) {
@@ -2101,10 +2743,8 @@ fn utf16_span_to_bytes(line: &str, start_u16: u32, len_u16: u32) -> Option<(usiz
 /// Build a `line_starts` table from raw bytes.
 pub fn compute_line_starts(text: &[u8]) -> Vec<usize> {
     let mut out = vec![0usize];
-    for (i, &b) in text.iter().enumerate() {
-        if b == b'\n' {
-            out.push(i + 1);
-        }
+    for pos in memchr::memchr_iter(b'\n', text) {
+        out.push(pos + 1);
     }
     out
 }
@@ -3434,5 +4074,141 @@ fn f() {\n\
                 .unwrap_or_else(|| panic!("{kind:?}: no span on {kw_word:?}"));
             assert_eq!(kw_span.style, keyword, "{kind:?}: {kw_word:?}");
         }
+    }
+
+    /// Incremental `compute_input_edit` + `parse_tree_incremental` must match a
+    /// fresh parse across ASCII, multiline, and multibyte edits, and windowed
+    /// `highlight_tree_with_protected` must match full-file spans inside the
+    /// window (even when multiline strings and `locals` scopes cross the start).
+    #[test]
+    fn incremental_tree_edit_and_windowed_highlight_match_full_parse() {
+        let base = "fn alpha(param: &str) -> usize {\n\
+            let banner = \"line one\n\
+            line two\";\n\
+            let n = param.len();\n\
+            n + banner.len()\n\
+        }\n\
+        fn beta(item: i32) -> i32 {\n\
+            let doubled = item * 2;\n\
+            doubled + item\n\
+        }\n";
+
+        let edits = [
+            // Single-char ASCII insert
+            base.replace("item * 2", "item * 20"),
+            // Pure EOF append (`prefix == old.len()`)
+            format!("{base}const TAIL: i32 = 1;"),
+            // Pure EOF truncation (`prefix == new.len()`)
+            base[..base.len() - 12].to_string(),
+            // Truncation to empty buffer
+            String::new(),
+            // Multiline deletion & replacement
+            base.replace("let doubled = item * 2;\n    doubled + item", "item + 1"),
+            // Multibyte UTF-8 edit inside string
+            base.replace("line two", "line 🚀 東京"),
+            // Shared UTF-8 lead byte (`é` 0xC3 0xA9 -> `è` 0xC3 0xA8)
+            base.replace("line two", "café"),
+        ];
+        // Shared lead-byte transition directly via `compute_input_edit`
+        assert!(
+            compute_input_edit(
+                "let s = \"café\";".as_bytes(),
+                "let s = \"cafè\";".as_bytes()
+            )
+            .is_some()
+        );
+        assert!(compute_input_edit(b"value = 1", b"value = 12").is_some());
+        assert!(compute_input_edit(b"value = 12", b"value = 1").is_some());
+        assert!(compute_input_edit(b"", b"fn x() {}").is_some());
+
+        let base_tree =
+            parse_tree_incremental(LangKind::Rust, base.as_bytes(), None, None).expect("base tree");
+        for edited in edits {
+            let inc_tree = parse_tree_incremental(
+                LangKind::Rust,
+                edited.as_bytes(),
+                Some((&base_tree, base.as_bytes())),
+                None,
+            )
+            .expect("incremental tree");
+            let fresh_tree = parse_tree_incremental(LangKind::Rust, edited.as_bytes(), None, None)
+                .expect("fresh tree");
+            assert_eq!(
+                inc_tree.root_node().to_sexp(),
+                fresh_tree.root_node().to_sexp(),
+                "incremental AST must match fresh parse"
+            );
+
+            let ls = compute_line_starts(edited.as_bytes());
+            let inc_hi = highlight_tree_with_protected(
+                LangKind::Rust,
+                &inc_tree,
+                edited.as_bytes(),
+                &ls,
+                None,
+                None,
+            )
+            .expect("incremental highlight");
+            let fresh_hi = highlight_tree_with_protected(
+                LangKind::Rust,
+                &fresh_tree,
+                edited.as_bytes(),
+                &ls,
+                None,
+                None,
+            )
+            .expect("fresh highlight");
+            assert_eq!(inc_hi.0, fresh_hi.0, "spans must match full parse");
+            assert_eq!(inc_hi.1, fresh_hi.1, "protected spans must match");
+        }
+
+        // Windowed highlight starting mid-function (inside multiline string and
+        // after `param` binding) must match full-file spans on every row in range.
+        let ls = compute_line_starts(base.as_bytes());
+        let full = highlight_tree_with_protected(
+            LangKind::Rust,
+            &base_tree,
+            base.as_bytes(),
+            &ls,
+            None,
+            None,
+        )
+        .expect("full highlight");
+        let lo_line = 2; // "line two\";" inside alpha(), after `param` declaration
+        let hi_line = 6; // up to fn beta
+        let win_bytes = ls[lo_line]..ls[hi_line];
+        let windowed = highlight_tree_with_protected(
+            LangKind::Rust,
+            &base_tree,
+            base.as_bytes(),
+            &ls,
+            Some(win_bytes.clone()),
+            None,
+        )
+        .expect("windowed highlight");
+        for line in lo_line..hi_line {
+            assert_eq!(
+                windowed.0[line], full.0[line],
+                "windowed spans on line {line} must match full-file spans"
+            );
+        }
+        let expected_protected: Vec<(usize, usize)> = full
+            .1
+            .iter()
+            .copied()
+            .filter_map(|(s, e)| {
+                let cs = s.max(win_bytes.start);
+                let ce = e.min(win_bytes.end);
+                (cs < ce).then_some((cs, ce))
+            })
+            .collect();
+        assert_eq!(
+            windowed.1, expected_protected,
+            "windowed protected ranges must equal full-file protected ranges clipped to the window"
+        );
+        assert!(
+            windowed.0[0].is_empty() && windowed.0[hi_line + 1].is_empty(),
+            "lines outside the window stay empty"
+        );
     }
 }

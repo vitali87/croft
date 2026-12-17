@@ -5,6 +5,9 @@ mod agent_lane;
 mod agents;
 #[cfg(test)]
 mod alloc_count;
+#[cfg(all(not(test), not(target_os = "android")))]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod ansi_backend;
 mod ansi_text;
 mod app;

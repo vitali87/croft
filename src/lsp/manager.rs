@@ -215,6 +215,7 @@ enum Cmd {
         start_line: u32,
         end: Position,
         seq: u64,
+        partial: bool,
     },
     RequestDocumentLinks {
         path: PathBuf,
@@ -697,6 +698,9 @@ impl LspManager {
     }
 }
 
+/// Per-document `(result_id, flattened_data)` cache for `semanticTokens/full/delta`.
+type SemanticPrevCache = Arc<TokioMutex<HashMap<PathBuf, (String, Vec<u32>)>>>;
+
 struct ManagedClient {
     name: String,
     /// Child process id captured at spawn for live RSS reporting (#694).
@@ -794,6 +798,14 @@ struct ManagedClient {
     /// slow whole-tree enumeration (e.g. basedpyright). See
     /// `request_semantic_tokens`.
     semantic_supports_range: bool,
+    /// Whether the server's `semanticTokensProvider` advertises
+    /// `full.delta == true` (`textDocument/semanticTokens/full/delta`).
+    semantic_supports_delta: bool,
+    /// Last `(result_id, flattened_data)` returned by this server per document
+    /// path so subsequent edits can issue `semanticTokens/full/delta` and
+    /// splice tiny `SemanticTokensEdit`s locally instead of re-fetching full
+    /// arrays.
+    semantic_prev: SemanticPrevCache,
     /// Whether the server advertises an `inlayHintProvider`
     /// (rust-analyzer, vtsls, gopls do; ruff does not).
     supports_inlay_hints: bool,
@@ -846,6 +858,7 @@ impl ManagedClient {
             supports_code_action,
             semantic_legend,
             semantic_supports_range,
+            semantic_supports_delta,
             supports_inlay_hints,
             supports_document_link,
             supports_code_lens,
@@ -898,6 +911,8 @@ impl ManagedClient {
             supports_code_action,
             semantic_legend,
             semantic_supports_range,
+            semantic_supports_delta,
+            semantic_prev: Arc::new(TokioMutex::new(HashMap::new())),
             supports_inlay_hints,
             supports_document_link,
             supports_code_lens,
@@ -956,6 +971,10 @@ struct WorkerState {
     // notifications (rust-analyzer indexing, etc.) reach the status bar.
     progress_tx: std_mpsc::Sender<ServerUpdate>,
     restarts: ServerRestarts,
+    /// Latest in-flight background decoration task per `(path, kind)` so a new
+    /// edit/scroll immediately aborts superseded RPCs (which also triggers
+    /// `$/cancelRequest` via `async-lsp`'s `Drop` hook).
+    in_flight_decorations: HashMap<(PathBuf, &'static str), tokio::task::JoinHandle<()>>,
 }
 
 /// Restart bookkeeping for servers that exited under a live workspace.
