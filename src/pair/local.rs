@@ -53,18 +53,17 @@ pub(crate) fn reply_cap(base_url: &str, model: &str) -> u64 {
     plan(info.as_ref(), base_url, None, explicit_max_tokens()).max_tokens
 }
 
-/// Whether a record pins the OpenAI wire, which the inline-suggestion worker
-/// (Anthropic `/v1/messages` only) cannot speak.
-pub(crate) fn pins_openai(tuning: &crate::session::PairTuning) -> bool {
-    tuning
-        .api
-        .as_deref()
-        .is_some_and(|a| a.eq_ignore_ascii_case("openai"))
-}
-
 /// Endpoints whose `/v1/messages` was a route-level 404 this session; their
 /// turns go straight to `/v1/chat/completions`.
 static OPENAI_ENDPOINTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether this run found `base_url` to be an OpenAI-wire server (its
+/// /v1/messages was a missing route and the fallback worked).
+pub(crate) fn learned_openai(base_url: &str) -> bool {
+    OPENAI_ENDPOINTS
+        .lock()
+        .is_ok_and(|l| l.iter().any(|u| u == base_url))
+}
 
 /// `CROFT_PAIR_API`: `openai` or `anthropic` pins the wire; anything else
 /// (or unset) leaves it to the 404 probe.
@@ -136,7 +135,11 @@ pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
     if c.0 == "https" && w.0 != "https" {
         return false;
     }
-    c == w || c.0 == "https"
+    // A destination that has its own providers.toml entry is one the user
+    // configured (and its key is its own).
+    c == w
+        || c.0 == "https"
+        || super::providers::for_base(&super::providers::load(), wire_base).is_some()
 }
 
 fn plan(
@@ -412,11 +415,12 @@ fn stream_turn_with(
             );
         }
     }
+    let configured = base_url;
     let base_url = plan.base_url.as_str();
     // The model's own room and any explicit cap, never above what a small
     // declared window kept for the answer.
     let max_tok = plan.max_tokens.min(ceiling);
-    let token = std::env::var("ANTHROPIC_AUTH_TOKEN").ok();
+    let token = super::providers::token_for_route(configured, base_url);
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
         let (path, req) = match api {
@@ -517,9 +521,15 @@ fn stream_turn_with(
             Ok(mut r) if r.status().as_u16() == 404 => {
                 let body = r.body_mut().read_to_string().unwrap_or_default();
                 if is_missing_route(404, &body) {
-                    OPENAI_ENDPOINTS.lock().unwrap().push(base_url.to_string());
                     api = Api::OpenAi;
-                    send(api)
+                    let tried = send(api);
+                    // Remember the wire only once it has worked: a brief 404
+                    // on /v1/messages followed by a failing fallback leaves the
+                    // endpoint unclassified so the next turn tries it again.
+                    if tried.as_ref().is_ok_and(|r| r.status().is_success()) {
+                        OPENAI_ENDPOINTS.lock().unwrap().push(base_url.to_string());
+                    }
+                    tried
                 } else {
                     messages.pop();
                     end_turn(
@@ -786,6 +796,16 @@ fn log_reply(base_url: &str, system: &str, asked: &str, reply: &str, failure: Op
     let Ok(mut f) = open_reply_log(std::path::Path::new(&path)) else {
         return;
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // An older file may be wider than that; narrow it before appending.
+        if f.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+        {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
     if !SYSTEM_LOGGED.swap(true, Ordering::Relaxed) {
         let _ = writeln!(f, "===== system prompt =====\n{system}\n===== end =====");
     }

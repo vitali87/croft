@@ -32,6 +32,7 @@ mod notes;
 mod offsets;
 pub(crate) mod proactive;
 mod provider;
+pub(crate) mod providers;
 mod repl;
 mod seat;
 mod state;

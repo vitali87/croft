@@ -2854,6 +2854,80 @@ fn the_model_entry_configures_the_turn_unless_pinned() {
     assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
 }
 
+/// A fetch that fails after the picker published a list must not wipe it.
+#[test]
+fn a_late_failed_fetch_keeps_a_published_list() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/race-test";
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: None,
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::fail_for_test(base), Some(vec![m.clone()]));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
+/// A claude config directory that cannot be read right now does not erase
+/// the saved session id: the run starts a fresh conversation but the id is
+/// kept for when the directory is readable again.
+#[test]
+fn an_unreadable_claude_config_keeps_the_saved_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("x.session");
+    std::fs::write(&saved, "keep-me").unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    // `projects` is a file: reading it as a directory fails, not NotFound.
+    std::fs::write(config.join("projects"), "").unwrap();
+    let args = history::claude_args_in(&saved, &config, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+    // A config with no projects folder at all means no transcript: replaced.
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let args = history::claude_args_in(&saved, &empty, history::Mode::On);
+    assert_eq!(args[0], "--session-id");
+    assert_ne!(std::fs::read_to_string(&saved).unwrap(), "keep-me");
+}
+
+/// Anthropic's list marks every entry `"type": "model"`; those are chat
+/// models, and an embeddings entry still is not.
+#[test]
+fn anthropic_model_objects_are_chat_models() {
+    let list = super::models::parse(
+        r#"{"data":[{"id":"claude-x","type":"model"},{"id":"emb","type":"embedding"}]}"#,
+    );
+    let chat: Vec<_> = list
+        .iter()
+        .filter(|m| m.chat)
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(chat, ["claude-x"]);
+}
+
+/// A conversation resumes on the same server only: a switch to another one
+/// starts empty instead of sending the old transcript there.
+#[test]
+fn history_is_keyed_by_server() {
+    let ws = std::path::Path::new("/w");
+    let local = history::local_path(ws, "navigator", "http://localhost:52625/v1");
+    assert_eq!(
+        local,
+        history::local_path(ws, "navigator", "http://localhost:52625/v1/")
+    );
+    assert_ne!(
+        local,
+        history::local_path(ws, "navigator", "https://hosted.example/v1")
+    );
+}
+
 /// A retired seat's late write never lands over its replacement's, and a write
 /// made before retirement stays.
 #[test]

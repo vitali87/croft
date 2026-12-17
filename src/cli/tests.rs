@@ -821,6 +821,7 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             context: None,
             reasoning: None,
             timeout: None,
+            endpoint: None,
             off: false,
             repl: false,
         })
@@ -849,6 +850,7 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             name,
             task,
             provider: None,
+            endpoint: None,
             base_url: None,
             context: None,
             api: None,
@@ -1046,4 +1048,28 @@ fn the_default_seat_name_follows_the_backend() {
         pair_seat_name(Some("claude".into()), Some("local"), Some("ollama"), None),
         "claude"
     );
+}
+
+#[test]
+fn endpoint_names_a_server_from_the_list() {
+    let cli = Cli::parse_from([
+        "croft",
+        "pair",
+        "--endpoint",
+        "opencode",
+        "--model",
+        "glm-5.3-flash",
+    ]);
+    match cli.command {
+        Some(CliCommand::Pair {
+            endpoint,
+            provider,
+            base_url,
+            ..
+        }) => {
+            assert_eq!(endpoint.as_deref(), Some("opencode"));
+            assert!(provider.is_none() && base_url.is_none());
+        }
+        _ => panic!("expected Pair"),
+    }
 }

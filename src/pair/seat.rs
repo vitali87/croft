@@ -375,6 +375,7 @@ pub(crate) fn seat_local(
                 // The turn reports its end here first: the history is
                 // committed BEFORE the host hears "done", so a REPL that
                 // exits right after the last turn cannot beat the save.
+                let asked_at = messages.len().saturating_sub(1);
                 let (inner_tx, inner_rx) = std::sync::mpsc::channel::<TurnEnd>();
                 local::stream_turn_capped(
                     &base_url,
@@ -385,13 +386,19 @@ pub(crate) fn seat_local(
                     &inner_tx,
                     ceiling,
                 );
+                let ends: Vec<TurnEnd> = inner_rx.try_iter().collect();
+                // A cancelled turn is not a completed exchange: the ask and
+                // whatever the endpoint still streamed back are dropped, so a
+                // later run never sends them to the model again.
+                if ends.iter().any(|e| e.cancelled) {
+                    messages.truncate(asked_at);
+                }
                 // A seat retired mid-request (toggled off, maybe on again)
-                // must not overwrite what its replacement has saved since:
-                // the check and the rename are one step against `retire`.
+                // must not overwrite what its replacement has saved since.
                 if let Some(h) = &history {
                     history::save_local_unless_retired(h, &messages, &stop);
                 }
-                for end in inner_rx.try_iter() {
+                for end in ends {
                     let _ = end_tx.send(end);
                 }
             }

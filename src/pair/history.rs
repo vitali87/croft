@@ -49,8 +49,67 @@ fn dir_in(state: &Path) -> PathBuf {
     state.join("pair")
 }
 
-pub(crate) fn local_path(workspace: &Path, name: &str) -> PathBuf {
-    dir_in(&crate::paths::state_dir()).join(format!("{}.messages.json", key(workspace, name)))
+/// The conversation a local seat resumes. The server is part of the key: a
+/// switch from a loopback model to a hosted one starts empty, and the hosted
+/// server never receives what the local one was sent (buffer contents
+/// included). The same server resumes.
+pub(crate) fn local_path(workspace: &Path, name: &str, base_url: &str) -> PathBuf {
+    let dir = dir_in(&crate::paths::state_dir());
+    let server = base_url.trim_end_matches('/');
+    let current = dir.join(format!(
+        "{}.messages.json",
+        key(workspace, &format!("{name}@{server}"))
+    ));
+    if mode() == Mode::On
+        && let Ok(source) = std::env::var("CROFT_PAIR_HISTORY_FROM")
+    {
+        let legacy = dir.join(format!("{}.messages.json", key(workspace, name)));
+        import_legacy_history(&legacy, &current, server, &source);
+    }
+    current
+}
+
+/// Old transcripts include buffer text but no server identity. Only the
+/// user can associate one with an endpoint. Serialise competing imports
+/// and never replace a new conversation with the legacy copy.
+fn import_legacy_history(legacy: &Path, current: &Path, server: &str, source: &str) {
+    use std::io::Read;
+    if server.is_empty() || source.trim_end_matches('/') != server || current.exists() {
+        return;
+    }
+    let Ok(mut old) = std::fs::File::open(legacy) else {
+        return;
+    };
+    if old.try_lock().is_err() || !legacy.is_file() {
+        return;
+    }
+    let mut bytes = Vec::new();
+    if old.read_to_end(&mut bytes).is_ok()
+        && serde_json::from_slice::<Vec<Value>>(&bytes).is_ok()
+        && crate::session_state::create_private_atomically(current, &bytes).is_ok()
+    {
+        let _ = std::fs::remove_file(legacy);
+    }
+}
+
+#[test]
+fn legacy_history_requires_an_explicit_server_and_never_overwrites_a_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.json");
+    let new = dir.path().join("new.json");
+    let local = "http://localhost:11434";
+    let bytes = br#"[{"role":"user","content":"private"}]"#;
+    std::fs::write(&old, bytes).unwrap();
+    import_legacy_history(&old, &new, "https://elsewhere.invalid", local);
+    assert!(!new.exists());
+    assert!(old.exists());
+    import_legacy_history(&old, &new, local, "http://localhost:11434/");
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(!old.exists());
+    std::fs::write(&old, b"[]").unwrap();
+    import_legacy_history(&old, &new, local, local);
+    assert_eq!(std::fs::read(&new).unwrap(), bytes);
+    assert!(old.exists());
 }
 
 fn session_path(workspace: &Path, name: &str) -> PathBuf {
@@ -195,12 +254,31 @@ fn new_uuid() -> String {
 
 /// True when the claude CLI already has a transcript for `id` under any
 /// project directory of its config dir.
-fn claude_knows(config: &Path, id: &str) -> bool {
-    let Ok(rd) = std::fs::read_dir(config.join("projects")) else {
-        return false;
-    };
-    rd.flatten()
-        .any(|e| e.path().join(format!("{id}.jsonl")).is_file())
+fn claude_knows(config: &Path, id: &str) -> Known {
+    match std::fs::read_dir(config.join("projects")) {
+        Ok(rd) => {
+            if rd
+                .flatten()
+                .any(|e| e.path().join(format!("{id}.jsonl")).is_file())
+            {
+                Known::Yes
+            } else {
+                Known::No
+            }
+        }
+        // No projects folder: the CLI has no transcripts at all.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Known::No,
+        // Unreadable right now: do not conclude the transcript is gone.
+        Err(_) => Known::Unknown,
+    }
+}
+
+/// Whether the claude CLI has a transcript: a failed lookup is not "no".
+#[derive(Debug, PartialEq, Eq)]
+enum Known {
+    Yes,
+    No,
+    Unknown,
 }
 
 fn claude_config_dir() -> PathBuf {
@@ -234,13 +312,22 @@ pub(crate) fn claude_args_in(path: &Path, config: &Path, mode: Mode) -> Vec<Stri
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    if mode == Mode::On
+    let known = match (&mode, &saved) {
+        (Mode::On, Some(id)) => claude_knows(config, id),
+        _ => Known::No,
+    };
+    if known == Known::Yes
         && let Some(id) = &saved
-        && claude_knows(config, id)
     {
         return vec!["--resume".into(), id.clone()];
     }
     let id = new_uuid();
+    if known == Known::Unknown {
+        // The lookup failed: start an empty conversation for this run but
+        // keep the saved id, so the real one resumes when the config dir
+        // is readable again.
+        return vec!["--session-id".into(), id];
+    }
     if let Some(parent) = path.parent() {
         private_dir(parent);
     }

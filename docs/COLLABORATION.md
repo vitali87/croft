@@ -31,6 +31,12 @@ croft ls                         # list running persistent sessions
 provider resumes its own session, so the CLI's usual context management applies. Set
 `CROFT_PAIR_HISTORY=fresh` to discard it and start over, or `CROFT_PAIR_HISTORY=off` to disable it.
 
+Local conversations are kept separately for each server. Older conversations have no
+server address and may contain source code. To import one, start Croft in that workspace
+with `CROFT_PAIR_HISTORY_FROM` set to the original server's base URL, including any path.
+Use the same seat name and server as before the upgrade. Remove the variable after the
+first launch. An existing conversation for that server always takes precedence.
+
 ## Shared sessions
 
 Several people (or several of your own windows) can `croft attach` the same
@@ -280,6 +286,26 @@ names the model's wire and base URL (OpenCode does) croft uses them, and without
 the model's own output room (up to 65536) so reasoning does not eat the reply. A model on a wire croft does not speak
 (`responses`, `interactions`) is refused with a clear message. A plain OpenAI-style list (ids only) changes nothing.
 `CROFT_PAIR_MODELS=off` skips the lookup.
+
+**Servers list.** Write the servers once in `providers.toml` in croft's config directory (`~/.config/croft/` unless
+`XDG_CONFIG_HOME` says otherwise):
+
+```toml
+[fastflow]
+base_url = "http://127.0.0.1:52625/v1"
+timeout = 3600
+
+[opencode]
+base_url = "https://opencode.ai/inference/go/v1"
+key_env = "OPENCODE_API_KEY"   # the NAME of the variable that holds the key, never the key
+max_tokens = 16384
+```
+
+Each entry may also set `api` (`openai` or `anthropic`), `reasoning`, `timeout` and `context`. `croft pair --endpoint
+opencode --model glm-5.3-flash` seats the navigator on that server with its settings; flags given alongside win.
+**Navigator: Choose Model** then lists every server's models in one picker, each row led by its server's name, and
+choosing one moves the seat to that server's address and limits. A server's `key_env` key goes only to that server (by
+scheme, host and port); a server without one falls back to `ANTHROPIC_AUTH_TOKEN`. Without the file nothing changes.
 
 **Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
 list lookup uses 5 s to connect and 10 s overall). `croft pair --timeout <seconds>` (or `CROFT_PAIR_TIMEOUT`, recorded
