@@ -1,0 +1,1 @@
+fix: support Vitest/Jest `it(...)` and `test(...)` declarations, including `.each` tables and titles that start on a later line, for Run Test at Cursor (with or without coverage), Debug Test at Cursor, and editor gutter play glyphs (#1080)
