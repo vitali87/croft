@@ -1,1 +1,0 @@
-fix: Running unrelated commands (such as `ls`, `git status`, `cd`, or `cat`) in a terminal pane no longer wipes PROBLEMS entries produced by an earlier build, traceback, or custom matcher; entries are cleared only when a matching producer command reruns (#948).
