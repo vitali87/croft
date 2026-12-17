@@ -208,24 +208,23 @@ fn collab_solo_apps_bootstrap_edit_and_gate_saves() {
         },
     );
 
-    // Drain trailing caret frames (#56), then verify wire quiescence (no echo).
+    // A single empty poll does not prove that trailing caret frames have
+    // arrived. Require twenty consecutive quiet polls within the deadline.
+    let settled = owner.editor.lines.clone();
     let settle = Instant::now() + Duration::from_secs(5);
-    loop {
+    let mut quiet = 0;
+    while quiet < 20 {
         let owner_drained = owner.poll_collab();
         let guest_drained = guest.poll_collab();
-        if !owner_drained && !guest_drained {
-            break;
+        if owner_drained || guest_drained {
+            quiet = 0;
+        } else {
+            quiet += 1;
         }
         assert!(
             Instant::now() < settle,
             "the wire never went quiet: an echo storm, not a trailing caret"
         );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let settled = owner.editor.lines.clone();
-    for _ in 0..20 {
-        assert!(!owner.poll_collab(), "owner must be quiescent");
-        assert!(!guest.poll_collab(), "guest must be quiescent");
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(owner.editor.lines, settled);
@@ -902,4 +901,288 @@ fn peer_edits_carry_caret_scroll_interleaved_turns_and_fade_labels() {
         assert!(app.collab_labels_dirty(), "expired tag: one redraw");
         assert!(!app.collab_labels_dirty(), "stays hidden: quiet");
     }
+}
+
+/// #1382: when the session owner renames a shared file (or moves a folder
+/// containing one), the guest retargets its tab to the new path, subsequent
+/// edits flow in both directions, in-flight edits keyed by the old name land
+/// on the renamed buffer, and if a shared file disappears on disk without a
+/// rename the guest's Ctrl+S offers Save As instead of claiming edits are live.
+#[test]
+fn collab_owner_rename_and_folder_move_retarget_guest_and_preserve_edits() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "v1").unwrap();
+    let socket = root.join("collab.sock");
+    {
+        let s = socket.clone();
+        std::thread::spawn(move || {
+            let _ = crate::collab::relay_serve(&s);
+        });
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) {
+        assert!(Instant::now() < deadline, "relay never came up");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut owner = App::new(root.to_path_buf()).unwrap();
+    owner.collab.config = Some((socket.clone(), crate::collab::CollabRole::Owner));
+    let mut guest = App::new(root.to_path_buf()).unwrap();
+    guest.collab.config = Some((socket.clone(), crate::collab::CollabRole::Guest));
+    owner.open_file_at_launch(&a);
+    guest.open_file_at_launch(&a);
+
+    let pump_until =
+        |owner: &mut App, guest: &mut App, what: &str, done: &dyn Fn(&App, &App) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(owner, guest) {
+                assert!(Instant::now() < deadline, "never settled: {what}");
+                owner.poll_collab();
+                guest.poll_collab();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+    pump_until(&mut owner, &mut guest, "bootstrap sub/a.txt", &|o, g| {
+        o.collab
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_live("sub/a.txt"))
+            && g.collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_live("sub/a.txt"))
+    });
+
+    // 1. Owner renames `sub/a.txt` -> `sub/b.txt`. Before the guest polls the
+    // rename, the guest edits under the old tab path (`in-flight` op).
+    assert!(owner.run_file_move(FileMove::Rename {
+        parent: dir.clone(),
+        old: a.clone(),
+        new_name: String::from("b.txt"),
+    }));
+    let b = dir.join("b.txt");
+    assert_eq!(owner.editor.path.as_deref(), Some(b.as_path()));
+
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # in-flight");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "guest tab retargets and in-flight edit lands in owner b.txt",
+        &|o, g| {
+            g.editor.path.as_deref() == Some(b.as_path())
+                && o.editor.lines[0].contains("# in-flight")
+                && g.editor.lines == o.editor.lines
+        },
+    );
+
+    // 2. Subsequent edits from both guest and owner flow under `sub/b.txt`.
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # guest");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "post-rename guest edit reaches owner",
+        &|o, g| o.editor.lines[0].contains("# guest") && o.editor.lines == g.editor.lines,
+    );
+
+    owner.editor.cursor_row = 0;
+    owner.editor.cursor_col = owner.editor.lines[0].len();
+    owner.editor.insert_str(" # owner");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "post-rename owner edit reaches guest",
+        &|o, g| g.editor.lines[0].contains("# owner") && o.editor.lines == g.editor.lines,
+    );
+
+    // 3. Moving the containing folder `sub` -> `pkg` re-keys `sub/b.txt` ->
+    // `pkg/b.txt` on both sides and keeps edits flowing.
+    assert!(owner.run_file_move(FileMove::Rename {
+        parent: root.to_path_buf(),
+        old: dir.clone(),
+        new_name: String::from("pkg"),
+    }));
+    let pkg_b = root.join("pkg/b.txt");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "folder rename retargets guest tab",
+        &|_, g| g.editor.path.as_deref() == Some(pkg_b.as_path()),
+    );
+    guest.editor.cursor_row = 0;
+    guest.editor.cursor_col = guest.editor.lines[0].len();
+    guest.editor.insert_str(" # moved");
+    pump_until(
+        &mut owner,
+        &mut guest,
+        "edit after folder move reaches owner",
+        &|o, g| o.editor.lines[0].contains("# moved") && o.editor.lines == g.editor.lines,
+    );
+
+    // 4. Backstop: if the shared file vanishes on disk (e.g. external delete
+    // or older owner), guest Ctrl+S opens Save As instead of falsely claiming
+    // "your edits are already live".
+    std::fs::remove_file(&pkg_b).unwrap();
+    guest.save();
+    assert!(
+        guest
+            .prompt
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, PromptKind::SaveAs)),
+        "expected Save As prompt when shared file is missing on disk, status={}",
+        guest.status
+    );
+    assert!(
+        guest.status.contains("no longer exists on disk"),
+        "{}",
+        guest.status
+    );
+}
+
+/// #1098: when a peer clears the implicit `final_newline` flag via `DocMeta`
+/// (e.g. replacing a file with a single `"\n"`), an earlier local undo snapshot
+/// must not reinstate `final_newline == true` on Ctrl+Z and double the newline
+/// on save.
+#[test]
+fn undo_after_peer_doc_meta_preserves_final_newline_false() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "alpha\nbeta\n");
+    assert!(owner.editor.has_final_newline());
+
+    // Owner makes a local edit (pushing a snapshot while final_newline == true).
+    owner.editor.cursor_row = 0;
+    owner.editor.cursor_col = "alpha".len();
+    owner.editor.insert_str("!");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pilot
+        .doc_text("f.txt")
+        .is_some_and(|t| t.starts_with("alpha!"))
+    {
+        assert!(Instant::now() < deadline, "pilot never saw owner's edit");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Peer replaces the buffer with a single explicit newline and clears
+    // final_newline so disk serialization stays 1 byte (`"\n"`), not `"\n\n"`.
+    pilot.set_doc_final_newline("f.txt", false);
+    pilot_writes(&mut owner, &mut pilot, "\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Undoing the earlier local edit must keep final_newline == false and
+    // stay dirty so saving writes 1 byte (`"\n"`), not `"\n\n"`.
+    assert!(owner.editor.undo());
+    assert!(
+        !owner.editor.has_final_newline(),
+        "undo must not restore stale final_newline == true after peer DocMeta"
+    );
+    assert!(owner.editor.dirty, "buffer must remain dirty after undo");
+    owner.save();
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("f.txt")).unwrap(),
+        "\n"
+    );
+}
+
+/// #1098: splitting a live shared file after a peer sent `DocMeta` must sync
+/// the newly created sibling pane's `final_newline` flag from the session and
+/// must never rebroadcast the stale on-disk `final_newline == true` back to
+/// peers.
+#[test]
+fn splitting_after_peer_doc_meta_inherits_final_newline_without_rebroadcast() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "alpha\n");
+    assert!(owner.editor.has_final_newline());
+
+    // Peer switches the live document to `final_newline = false` while disk
+    // still holds `"alpha\n"`.
+    pilot.set_doc_final_newline("f.txt", false);
+    pilot_writes(&mut owner, &mut pilot, "\n");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Owner splits the editor: the new sibling pane loads from disk (where
+    // `final_newline == true`). Attaching must inherit `false` and never
+    // flip the peer back to `true`.
+    owner.split_editor_dir(crate::app::editor_layout::SplitDir::Horizontal, true);
+    for _ in 0..20 {
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for group in owner.editor_layout.all_groups(&owner.editor) {
+        for ed in &group.editors {
+            assert!(
+                !ed.has_final_newline(),
+                "split sibling pane must inherit session final_newline == false"
+            );
+        }
+    }
+    assert!(
+        !pilot.doc_final_newline("f.txt"),
+        "split sibling pane must not rebroadcast stale final_newline == true"
+    );
+}
+
+/// #1098: a metadata-only `DocMeta` change (e.g. replacing `"\n\n"` with `"\n"`,
+/// where replicated lines stay `["", ""]` and only `final_newline` flips from
+/// `true` to `false`) must set `last_edit_at` and bump `edit_seq` so delayed
+/// autosave writes the updated single-newline file to disk.
+#[test]
+fn metadata_only_doc_meta_change_schedules_delayed_autosave() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut owner, mut pilot) = owner_and_pilot_on(&tmp, "\n\n");
+    assert!(owner.editor.has_final_newline());
+    assert!(
+        owner.editor.last_edit_at.is_none(),
+        "freshly opened file has no pending autosave timestamp"
+    );
+
+    // Metadata-only flip: replicated body is already `"\n"`, only final_newline changes.
+    let seq_before = owner.editor.edit_seq;
+    pilot.set_doc_final_newline("f.txt", false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while owner.editor.has_final_newline() {
+        assert!(Instant::now() < deadline, "owner never received DocMeta");
+        owner.poll_collab();
+        pilot.poll(|_| None);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(owner.editor.dirty);
+    assert!(
+        owner.editor.last_edit_at.is_some(),
+        "metadata-only DocMeta change must arm delayed autosave timestamp"
+    );
+    assert_ne!(
+        owner.editor.edit_seq, seq_before,
+        "metadata-only DocMeta change must advance edit_seq"
+    );
+    assert_eq!(
+        owner.editor.collab_synced_seq, owner.editor.edit_seq,
+        "remote DocMeta must stay echo-suppressed"
+    );
 }

@@ -1793,6 +1793,79 @@ fn ask_and_reply_turns_park_the_navigator_caret() {
     });
 }
 
+#[test]
+fn a_note_inside_an_edited_block_keeps_its_row() {
+    let text = "a\nb\nc\nd\ne";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        // On "c" (row 2), inside rows 1..=3.
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 4,
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (1, 0),
+            end: (3, 1),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("B\nC\nD\nX\nY")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    let (row, short) = {
+        let st = state.lock().unwrap();
+        let lines = st.doc_lines("demo.txt").unwrap();
+        let n = &st.notes[0];
+        (position(&lines, n.offset).0, lines.len())
+    };
+    // New text "a B C D X Y e": the note was the block's second row (index 1
+    // of "b c d"), so it sits on "C" (row 2), not past the block on "e".
+    assert_eq!((row, short), (2, 7));
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A note offset left inside a multi-byte character (kept across a rebootstrap)
+/// must not make the edit's note placement slice the text and panic.
+#[test]
+fn a_note_offset_inside_a_multibyte_character_survives_an_edit() {
+    let text = "aéx";
+    let harness = OwnerHarness::start(text);
+    let (state, stop, pump) = pumped_state(&harness);
+    {
+        let mut st = state.lock().unwrap();
+        st.begin_turn("demo.txt", text, false);
+        let id = st.take_note_id();
+        st.notes.push(Note {
+            id,
+            file: String::from("demo.txt"),
+            offset: 2, // inside "é" (bytes 1..3)
+            body: String::from("remark"),
+        });
+    }
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 0),
+            end: (0, 3),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("new")));
+    apply_fence_event(&state, FenceEvent::EditEnd);
+    assert!(state.lock().is_ok(), "the state mutex is not poisoned");
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
 /// Region edge cases: an inverted whole-line range discards the edit via the
 /// Navigator OUTPUT channel (not stderr) without mutating the doc, and
 /// aborting a streamed edit un-shifts every note anchor (below, at, and inside
@@ -2078,14 +2151,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
@@ -2257,7 +2345,11 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
         expected
     );
 
-    host.append_to_note(id_a, "you: tell me more");
+    assert!(host.append_to_note(id_a, "you: tell me more"));
+    assert!(
+        !host.append_to_note(9999, "to a box that is gone"),
+        "a missing note reports the failed write"
+    );
     let expected = vec![
         first.clone(),
         (id_a, 0, "turn summary\nyou: tell me more".to_string()),
@@ -2330,6 +2422,56 @@ fn yield_turn_suppresses_edits() {
     wait_output("suppressed");
     wait_output("[claude] mcp server starting");
     drop(host);
+}
+
+/// #1382: the owner renames the file the navigator is streaming a
+/// replacement into. The rest of the stream lands in it under its new name,
+/// and an abort still puts the original text back, instead of both looking
+/// for the old path, finding no document, and leaving half a replacement.
+#[test]
+fn a_stream_follows_its_file_when_the_owner_renames_it() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let renamed = |h: &OwnerHarness| {
+        h.owner
+            .lock()
+            .unwrap()
+            .doc_text("renamed.txt")
+            .map(str::to_string)
+    };
+
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 6),
+            end: (0, 11),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("stream")));
+    harness.wait_until("the first chunk to land", |h| {
+        h.doc().as_deref() == Some("hello stream")
+    });
+
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .rename_path("demo.txt", "renamed.txt");
+    harness.wait_until("the navigator to hear of the rename", |_| {
+        state.lock().unwrap().session.is_live("renamed.txt")
+    });
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("ed edit")));
+    harness.wait_until("the rest of the stream to land in the renamed file", |h| {
+        renamed(h).as_deref() == Some("hello streamed edit")
+    });
+
+    apply_fence_event(&state, FenceEvent::EditAbort);
+    harness.wait_until("the abort to restore the original text", |h| {
+        renamed(h).as_deref() == Some("hello world")
+    });
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
 }
 
 /// #1965: a reply turn is invited and can edit the buffer, while a following
@@ -2663,6 +2805,10 @@ const MODEL_LIST: &str = r#"{"object":"list","data":[
 #[test]
 fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
     let models = parse(MODEL_LIST);
     assert_eq!(models.len(), 6);
     let ds = &models[0];

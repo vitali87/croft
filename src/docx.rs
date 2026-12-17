@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 /// bytes a member may yield, which is why it is generous.
 pub const MAX_DOC_BYTES: u64 = 50 * 1024 * 1024;
 
+const CONTENT_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_1;
+const NORMALIZE_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_0;
+
 /// Pre-parse cap on the FILE, checked before `ZipArchive::new` (#506).
 ///
 /// A different limit from [`MAX_DOC_BYTES`], and conflating them is the bug
@@ -238,13 +241,13 @@ fn rel_targets(rels: &str) -> std::collections::HashMap<String, String> {
                     match a.key.local_name().as_ref() {
                         b"Id" => {
                             id = a
-                                .decode_and_unescape_value(dec)
+                                .decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                                 .ok()
                                 .map(|v| v.into_owned())
                         }
                         b"Target" => {
                             target = a
-                                .decode_and_unescape_value(dec)
+                                .decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                                 .ok()
                                 .map(|v| v.into_owned())
                         }
@@ -276,7 +279,12 @@ fn attr_count(
     e.attributes()
         .flatten()
         .find(|a| a.key.local_name().as_ref() == name)
-        .and_then(|a| a.decode_and_unescape_value(dec).ok()?.parse().ok())
+        .and_then(|a| {
+            a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+                .ok()?
+                .parse()
+                .ok()
+        })
         .unwrap_or(1)
         .clamp(1, MAX_REPEAT)
 }
@@ -342,6 +350,142 @@ pub(crate) fn push_table(md: &mut String, mut rows: Vec<Vec<String>>, mut cut: b
     }
 }
 
+/// Open `<w:tbl>` frame on the `.docx` walker's table stack (#1145).
+struct DocxTable {
+    rows: Vec<Vec<String>>,
+    /// How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
+    span: usize,
+    /// Some nested-table text in this table was clipped at
+    /// [`MAX_NESTED_TABLE_BYTES`], so the preview must say the table is not
+    /// shown in full.
+    cut: bool,
+}
+
+/// Maximum tracked `.docx` table nesting depth (#1145). Deeper nested tables
+/// stream directly into the deepest tracked cell so a crafted deeply nested
+/// document cannot trigger quadratic cell-copying.
+const MAX_NESTED_TABLE_DEPTH: usize = 8;
+
+/// Byte cap for nested-table text flattened into a single outer Markdown table
+/// cell (#1145). Only nested content is capped: an ordinary top-level cell
+/// keeps all of its own text, and any clip is reported under the table.
+const MAX_NESTED_TABLE_BYTES: usize = 64 * 1024;
+
+/// Append `text` to a table cell, space-separated from what is already there.
+/// With a `limit`, the cell stops at that many bytes and the clip point is
+/// marked with `…`. Returns whether any of `text` was dropped, so the caller
+/// can flag the table as cut and the preview says so (#1145).
+fn push_cell_text(cell: &mut String, text: &str, limit: Option<usize>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let sep = usize::from(!cell.is_empty());
+    let Some(limit) = limit.filter(|&l| cell.len() + sep + text.len() > l) else {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(text);
+        return false;
+    };
+    let mut end = limit.saturating_sub(cell.len() + sep);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // `md_escape` writes `\` before metacharacters: a clip must not keep the
+    // escape and drop the character it escapes.
+    let trailing = text[..end]
+        .bytes()
+        .rev()
+        .take_while(|&b| b == b'\\')
+        .count();
+    end -= trailing % 2;
+    if end > 0 {
+        if sep == 1 {
+            cell.push(' ');
+        }
+        cell.push_str(&text[..end]);
+    }
+    if !cell.ends_with('\u{2026}') {
+        cell.push('\u{2026}');
+    }
+    true
+}
+
+/// Open `<w:p>` frame on the `.docx` walker's paragraph stack (#1145), so
+/// nested paragraphs (e.g. inside text boxes) do not wipe the enclosing
+/// paragraph's text.
+#[derive(Default)]
+struct DocxPara {
+    text: String,
+    heading: usize,
+    listed: bool,
+    /// Active tracked table stack depth (`tables.len()`) when this paragraph
+    /// opened, so a table inside a text box inside an outer paragraph routes
+    /// its cell paragraphs into the table cell rather than the outer paragraph.
+    table_depth: usize,
+}
+
+/// Flatten a nested table's non-empty cells into single-line text suitable for
+/// placement inside an outer Markdown pipe-table cell (which cannot nest pipe
+/// tables or contain unescaped `|`) (#1145).
+fn flatten_nested_table(rows: &[Vec<String>]) -> String {
+    let mut flat_rows = Vec::new();
+    for row in rows {
+        let cells: Vec<&str> = row
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cells.is_empty() {
+            flat_rows.push(cells.join(" \u{00b7} "));
+        }
+    }
+    flat_rows.join("; ")
+}
+
+/// Positions of field openings without a matching end. A broken field
+/// must not suppress the rest of the story. Documents without complex
+/// fields skip the extra XML walk.
+fn unmatched_fields(xml: &str) -> Vec<u64> {
+    let mut stack = Vec::new();
+    if !xml.contains("fldChar") {
+        return stack;
+    }
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut deleted = 0usize;
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Eof => break,
+            Event::Start(ref e) if matches!(e.local_name().as_ref(), b"del" | b"moveFrom") => {
+                deleted += 1
+            }
+            Event::End(ref e) if matches!(e.local_name().as_ref(), b"del" | b"moveFrom") => {
+                deleted = deleted.saturating_sub(1)
+            }
+            Event::Start(e) | Event::Empty(e)
+                if deleted == 0 && e.local_name().as_ref() == b"fldChar" =>
+            {
+                for a in e.attributes().flatten() {
+                    if a.key.local_name().as_ref() == b"fldCharType"
+                        && let Ok(v) =
+                            a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, reader.decoder())
+                    {
+                        match v.as_ref() {
+                            "begin" => stack.push(reader.buffer_position()),
+                            "end" => {
+                                stack.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    stack
+}
+
 fn docx_to_md(
     xml: &str,
     rels: &str,
@@ -353,111 +497,241 @@ fn docx_to_md(
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
-    let mut para = String::new();
-    let mut heading = 0usize;
-    let mut listed = false;
+    let mut para_stack: Vec<DocxPara> = Vec::new();
+    // Flatten deeper text boxes into the innermost tracked paragraph,
+    // bounding the number of times any run can be copied on the way out.
+    const MAX_PARAGRAPH_DEPTH: usize = 16;
+    let mut extra_paragraphs = 0usize;
+    let mut unmatched = unmatched_fields(xml).into_iter().peekable();
     let mut bold = false;
     let mut italic = false;
     let mut in_rpr = false;
-    let mut table: Option<Vec<Vec<String>>> = None;
-    // How many grid columns the open cell covers (`<w:gridSpan>`, #1225).
-    let mut span = 1usize;
+    let mut tables: Vec<DocxTable> = Vec::new();
+    // Tracked deletions (`<w:del>`, `<w:delText>`, `<w:moveFrom>`) and field
+    // instructions (`<w:instrText>`, `<w:delInstrText>`, `<w:fldData>`, and
+    // complex fields between `begin` and `separate`) are hidden in Word's
+    // final view and must not render as live body text (#1145).
+    let mut del_depth = 0usize;
+    let mut hidden_text_depth = 0usize;
+    // Stack of open complex fields (`<w:fldChar>`): `false` while reading
+    // instructions (`begin`..`separate`), `true` once past `separate` (result).
+    // `instr_fields` tracks how many stack entries are `false` so every text
+    // event checks instruction state in O(1) time (#1145).
+    let mut field_stack: Vec<bool> = Vec::new();
+    let mut instr_fields = 0usize;
+    let mut table_nesting = 0usize;
     while let Ok(ev) = r.read_event() {
+        let is_start = matches!(&ev, Event::Start(_));
         match &ev {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"p" => {
-                    para.clear();
-                    heading = 0;
-                    listed = false;
+                b"del" | b"moveFrom" if is_start => del_depth += 1,
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" if is_start => {
+                    hidden_text_depth += 1;
                 }
-                b"gridSpan" => span = attr_count(e, dec, b"val"),
-                b"rPr" => in_rpr = true,
-                b"b" if in_rpr => bold = true,
-                b"i" if in_rpr => italic = true,
-                b"pStyle" => {
+                b"fldChar" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"val"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(n) = v.strip_prefix("Heading")
+                        if a.key.local_name().as_ref() == b"fldCharType"
+                            && let Ok(v) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                         {
-                            heading = n.parse().unwrap_or(0);
+                            match v.as_ref() {
+                                "begin" => {
+                                    if unmatched.next_if_eq(&r.buffer_position()).is_some() {
+                                        // Keep a stack entry so a separator cannot
+                                        // switch an enclosing field to its result.
+                                        field_stack.push(true);
+                                    } else {
+                                        field_stack.push(false);
+                                        instr_fields += 1;
+                                    }
+                                }
+                                "separate" => {
+                                    if let Some(top) = field_stack.last_mut()
+                                        && !*top
+                                    {
+                                        *top = true;
+                                        instr_fields = instr_fields.saturating_sub(1);
+                                    }
+                                }
+                                "end" => {
+                                    if let Some(in_result) = field_stack.pop()
+                                        && !in_result
+                                    {
+                                        instr_fields = instr_fields.saturating_sub(1);
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
-                b"numPr" => listed = true,
-                b"tbl" => table = Some(Vec::new()),
-                b"tr" => {
-                    if let Some(t) = table.as_mut() {
-                        t.push(Vec::new());
+                b"p" if is_start && para_stack.len() == MAX_PARAGRAPH_DEPTH => {
+                    extra_paragraphs += 1;
+                    if let Some(p) = para_stack.last_mut()
+                        && !p.text.is_empty()
+                        && !p.text.ends_with(' ')
+                    {
+                        p.text.push(' ');
                     }
                 }
-                b"tc" => {
-                    span = 1;
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(String::new());
+                b"p" if is_start => para_stack.push(DocxPara {
+                    table_depth: tables.len(),
+                    ..DocxPara::default()
+                }),
+                b"gridSpan" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.span = attr_count(e, dec, b"val");
                     }
                 }
-                b"blip" => {
+                b"rPr" if is_start => in_rpr = true,
+                b"b" if in_rpr => bold = true,
+                b"i" if in_rpr => italic = true,
+                b"pStyle" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"val"
+                                && let Ok(v) =
+                                    a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+                                && let Some(n) = v.strip_prefix("Heading")
+                            {
+                                p.heading = n.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                b"numPr" => {
+                    if let Some(p) = para_stack.last_mut() {
+                        p.listed = true;
+                    }
+                }
+                b"tbl" if is_start => {
+                    table_nesting += 1;
+                    if table_nesting <= MAX_NESTED_TABLE_DEPTH {
+                        tables.push(DocxTable {
+                            rows: Vec::new(),
+                            span: 1,
+                            cut: false,
+                        });
+                    }
+                }
+                b"tr" if is_start && table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.rows.push(Vec::new());
+                    }
+                }
+                b"tc" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        t.span = 1;
+                        if let Some(row) = t.rows.last_mut() {
+                            row.push(String::new());
+                        }
+                    }
+                }
+                b"blip" if del_depth == 0 => {
                     for a in e.attributes().flatten() {
                         if a.key.local_name().as_ref() == b"embed"
-                            && let Ok(id) = a.decode_and_unescape_value(dec)
+                            && let Ok(id) =
+                                a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
                             && let Some(member) = targets.get(id.as_ref())
                             && let Some(p) = extract_image(z, member, scratch, used_scratch)
+                            && let Some(para) = para_stack.last_mut()
                         {
-                            para.push_str(&format!("![image]({})", p.display()));
+                            para.text.push_str(&format!("![image]({})", p.display()));
                         }
                     }
                 }
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
+                b"del" | b"moveFrom" => del_depth = del_depth.saturating_sub(1),
+                b"delText" | b"instrText" | b"delInstrText" | b"fldData" => {
+                    hidden_text_depth = hidden_text_depth.saturating_sub(1);
+                }
                 b"rPr" => in_rpr = false,
                 b"r" => {
                     bold = false;
                     italic = false;
                 }
+                b"p" if extra_paragraphs > 0 => extra_paragraphs -= 1,
                 b"p" => {
-                    let text = para.trim();
-                    if let Some(row) = table
-                        .as_mut()
-                        .and_then(|t| t.last_mut())
-                        .and_then(|r| r.last_mut())
+                    let Some(finished) = para_stack.pop() else {
+                        continue;
+                    };
+                    let text = finished.text.trim();
+                    // Cells of a nested table, and text streamed in from tables
+                    // nested past the depth cap, are nested content and capped;
+                    // an ordinary top-level cell keeps all of its text.
+                    let nested = tables.len() > 1 || table_nesting > tables.len();
+                    if let Some(outer) = para_stack.last_mut()
+                        && outer.table_depth == finished.table_depth
                     {
                         if !text.is_empty() {
-                            if !row.is_empty() {
-                                row.push(' ');
+                            if !outer.text.is_empty() {
+                                outer.text.push(' ');
                             }
-                            row.push_str(text);
+                            outer.text.push_str(text);
+                        }
+                    } else if finished.table_depth > 0
+                        && let Some(t) = tables.last_mut()
+                        && let Some(cell) = t.rows.last_mut().and_then(|r| r.last_mut())
+                    {
+                        if push_cell_text(cell, text, nested.then_some(MAX_NESTED_TABLE_BYTES)) {
+                            t.cut = true;
                         }
                     } else if !text.is_empty() {
-                        if heading > 0 {
-                            md.push_str(&"#".repeat(heading.min(6)));
+                        if finished.heading > 0 {
+                            md.push_str(&"#".repeat(finished.heading.min(6)));
                             md.push(' ');
-                        } else if listed {
+                        } else if finished.listed {
                             md.push_str("- ");
                         }
                         md.push_str(text);
                         md.push_str("\n\n");
                     }
-                    para.clear();
                 }
                 // A merged cell holds every grid column it covers, so the
                 // cells after it stay under their own headers.
-                b"tc" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.extend(std::iter::repeat_n(String::new(), span - 1));
+                b"tc" if table_nesting == tables.len() => {
+                    if let Some(t) = tables.last_mut() {
+                        if let Some(row) = t.rows.last_mut() {
+                            row.extend(std::iter::repeat_n(
+                                String::new(),
+                                t.span.saturating_sub(1),
+                            ));
+                        }
+                        t.span = 1;
                     }
-                    span = 1;
                 }
                 b"tbl" => {
-                    if let Some(rows) = table.take() {
-                        push_table(&mut md, rows, false);
+                    if table_nesting == tables.len()
+                        && let Some(finished) = tables.pop()
+                    {
+                        let parent_is_top = tables.len() == 1;
+                        if let Some(parent) = tables.last_mut()
+                            && let Some(cell) = parent.rows.last_mut().and_then(|r| r.last_mut())
+                        {
+                            let flat = flatten_nested_table(&finished.rows);
+                            // A top-level cell keeps its own text in full;
+                            // only the nested table is capped.
+                            let own = if parent_is_top { cell.len() } else { 0 };
+                            let limit = own + MAX_NESTED_TABLE_BYTES;
+                            let clipped = push_cell_text(cell, &flat, Some(limit));
+                            parent.cut |= finished.cut || clipped;
+                        } else {
+                            push_table(&mut md, finished.rows, finished.cut);
+                        }
                     }
+                    table_nesting = table_nesting.saturating_sub(1);
                 }
                 _ => {}
             },
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
+                if del_depth > 0 || hidden_text_depth > 0 || instr_fields > 0 {
+                    continue;
+                }
+                if let Ok(text) = t.xml_content(CONTENT_XML_VERSION)
+                    && let Some(para) = para_stack.last_mut()
+                {
                     let text = md_escape(&text);
                     let styled = if bold && italic {
                         format!("***{text}***")
@@ -468,7 +742,7 @@ fn docx_to_md(
                     } else {
                         text
                     };
-                    para.push_str(&styled);
+                    para.text.push_str(&styled);
                 }
             }
             Event::Eof => break,
@@ -476,6 +750,37 @@ fn docx_to_md(
         }
     }
     md
+}
+
+/// Space count on an ODF `<text:s/>` element (`text:c`, defaulting to 1 when
+/// omitted and allowing explicit `0`). Capped so a crafted attribute cannot
+/// allocate an unbounded string.
+fn odt_space_count(e: &quick_xml::events::BytesStart<'_>, dec: quick_xml::Decoder) -> usize {
+    for a in e.attributes().flatten() {
+        if a.key.local_name().as_ref() == b"c"
+            && let Ok(v) = a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+        {
+            return v.trim().parse::<usize>().unwrap_or(1).min(64);
+        }
+    }
+    1
+}
+
+#[derive(Default)]
+struct OdtPara {
+    text: String,
+    heading: usize,
+    in_table_cell: bool,
+    deferred_blocks: Vec<String>,
+}
+
+#[derive(Default)]
+struct OdtNote {
+    citation: String,
+    in_citation: bool,
+    in_body: bool,
+    para_stack: Vec<String>,
+    body_paras: Vec<String>,
 }
 
 fn odt_to_md(
@@ -487,134 +792,407 @@ fn odt_to_md(
     let mut md = String::new();
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
-    let mut para = String::new();
-    let mut heading = 0usize;
+    // Stack of open paragraphs/headings so nested `<text:p>` elements (e.g.
+    // inside `<draw:text-box>`) never clear or corrupt the enclosing paragraph
+    // (#1146).
+    let mut para_stack: Vec<OdtPara> = Vec::new();
+    let mut note_stack: Vec<OdtNote> = Vec::new();
+    let mut footnotes: Vec<(String, String)> = Vec::new();
+    // Labels already given out, and the next number to try for a note whose
+    // citation is empty or taken (at least one past the notes so far). The
+    // counter only moves forward, so every note costs one set lookup plus
+    // its share of a single upward walk, not a scan of every earlier note.
+    let mut used_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_label = 1usize;
+    // Depth inside ignored subtrees (`text:tracked-changes`, `office:annotation`,
+    // non-body metadata/style containers). Incremented only on `Event::Start`.
+    let mut skip_depth = 0usize;
     let mut list_depth = 0usize;
     let mut table: Option<Vec<Vec<String>>> = None;
+    // How many paragraphs were open when the current table cell opened. A
+    // paragraph opened at exactly that depth is the cell's own content and
+    // joins the cell, even when the whole table sits in a text box anchored
+    // inside an outer paragraph; a deeper one (a text box inside the cell's
+    // paragraph) is not.
+    let mut cell_para_depth: Option<usize> = None;
     // The open row's and cell's `number-*-repeated` counts.
     let mut row_repeat = 1usize;
     let mut cell_repeat = 1usize;
+    let push_text = |text: &str, para_stack: &mut Vec<OdtPara>, note_stack: &mut Vec<OdtNote>| {
+        if let Some(note) = note_stack.last_mut() {
+            if note.in_citation {
+                note.citation.push_str(text);
+            } else if note.in_body {
+                if note.para_stack.is_empty() {
+                    note.para_stack.push(String::new());
+                }
+                if let Some(p) = note.para_stack.last_mut() {
+                    p.push_str(&md_escape(text));
+                }
+            }
+        } else if let Some(p) = para_stack.last_mut() {
+            p.text.push_str(&md_escape(text));
+        }
+    };
+
     while let Ok(ev) = r.read_event() {
         let empty = matches!(&ev, Event::Empty(_));
+        if skip_depth > 0 {
+            match ev {
+                Event::Start(_) => skip_depth += 1,
+                Event::End(_) => skip_depth -= 1,
+                Event::Eof => break,
+                _ => {}
+            }
+            continue;
+        }
         match &ev {
-            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"table" if !empty => table = Some(Vec::new()),
-                b"table-row" => {
-                    if let Some(t) = table.as_mut() {
-                        t.push(Vec::new());
-                        row_repeat = attr_count(e, dec, b"number-rows-repeated");
-                        if empty {
+            Event::Start(e) | Event::Empty(e) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                // Skip whole non-live / non-body subtrees (`tracked-changes`,
+                // review `annotation`s, `change-info`, styles, scripts, forms).
+                if !empty
+                    && matches!(
+                        name,
+                        b"tracked-changes"
+                            | b"deletion"
+                            | b"annotation"
+                            | b"change-info"
+                            | b"automatic-styles"
+                            | b"font-face-decls"
+                            | b"scripts"
+                            | b"forms"
+                    )
+                {
+                    skip_depth = 1;
+                    continue;
+                }
+                if name == b"note" {
+                    if !empty {
+                        note_stack.push(OdtNote::default());
+                    }
+                    continue;
+                }
+                if let Some(note) = note_stack.last_mut() {
+                    match name {
+                        b"note-citation" if !empty => note.in_citation = true,
+                        b"note-body" if !empty => note.in_body = true,
+                        b"p" | b"h" if !empty && note.in_body => {
+                            note.para_stack.push(String::new());
+                        }
+                        b"tab" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                p.push(' ');
+                            }
+                        }
+                        b"line-break" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                p.push(' ');
+                            }
+                        }
+                        b"s" if note.in_body => {
+                            if let Some(p) = note.para_stack.last_mut() {
+                                let n = odt_space_count(e, dec);
+                                p.extend(std::iter::repeat_n(' ', n));
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match name {
+                    b"table" if !empty => {
+                        table = Some(Vec::new());
+                        cell_para_depth = None;
+                    }
+                    b"table-row" => {
+                        if let Some(t) = table.as_mut() {
+                            t.push(Vec::new());
+                            row_repeat = attr_count(e, dec, b"number-rows-repeated");
+                            if empty {
+                                repeat_last(t, row_repeat);
+                            }
+                        }
+                    }
+                    // A spanned cell is followed by a covered cell for each
+                    // column it covers, so a covered cell is an empty one and
+                    // the span itself needs no padding.
+                    b"table-cell" | b"covered-table-cell" => {
+                        if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
+                            row.push(String::new());
+                            cell_repeat = attr_count(e, dec, b"number-columns-repeated");
+                            if empty {
+                                repeat_last(row, cell_repeat);
+                            } else {
+                                cell_para_depth = Some(para_stack.len());
+                            }
+                        }
+                    }
+                    b"h" if !empty => {
+                        let mut level = 1usize;
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"outline-level"
+                                && let Ok(v) =
+                                    a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+                            {
+                                level = v.parse().unwrap_or(1);
+                            }
+                        }
+                        let in_table_cell = cell_para_depth == Some(para_stack.len());
+                        para_stack.push(OdtPara {
+                            heading: level,
+                            in_table_cell,
+                            ..Default::default()
+                        });
+                    }
+                    b"p" if !empty => {
+                        let in_table_cell = cell_para_depth == Some(para_stack.len());
+                        para_stack.push(OdtPara {
+                            in_table_cell,
+                            ..Default::default()
+                        });
+                    }
+                    b"tab" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            p.text.push(' ');
+                        }
+                    }
+                    b"line-break" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            if p.in_table_cell {
+                                p.text.push(' ');
+                            } else {
+                                p.text.push_str("  \n");
+                            }
+                        }
+                    }
+                    b"s" => {
+                        if let Some(p) = para_stack.last_mut() {
+                            let n = odt_space_count(e, dec);
+                            p.text.extend(std::iter::repeat_n(' ', n));
+                        }
+                    }
+                    b"list" if !empty => list_depth += 1,
+                    b"image" => {
+                        for a in e.attributes().flatten() {
+                            if a.key.local_name().as_ref() == b"href"
+                                && let Ok(v) =
+                                    a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, dec)
+                                && let Some(p) = extract_image(z, v.as_ref(), scratch, used_scratch)
+                            {
+                                let img = format!("![image]({})", p.display());
+                                if let Some(para) = para_stack.last_mut() {
+                                    para.text.push_str(&img);
+                                } else {
+                                    md.push_str(&img);
+                                    md.push_str("\n\n");
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(e) => {
+                let local = e.local_name();
+                let name = local.as_ref();
+                if !note_stack.is_empty() {
+                    match name {
+                        b"note" => {
+                            if let Some(mut finished) = note_stack.pop() {
+                                for leftover in finished.para_stack.drain(..) {
+                                    let t = leftover.trim();
+                                    if !t.is_empty() {
+                                        finished.body_paras.push(t.to_string());
+                                    }
+                                }
+                                let body = finished.body_paras.join(" ");
+                                if !body.is_empty() {
+                                    let cleaned: String = finished
+                                        .citation
+                                        .trim()
+                                        .chars()
+                                        .filter(|c| !c.is_whitespace() && *c != '[' && *c != ']')
+                                        .collect();
+                                    let label =
+                                        if !cleaned.is_empty() && !used_labels.contains(&cleaned) {
+                                            cleaned
+                                        } else {
+                                            next_label = next_label.max(footnotes.len() + 1);
+                                            while used_labels.contains(&next_label.to_string()) {
+                                                next_label += 1;
+                                            }
+                                            let n = next_label;
+                                            next_label += 1;
+                                            n.to_string()
+                                        };
+                                    used_labels.insert(label.clone());
+                                    // Plain, escaped `[label]` text: the preview's
+                                    // renderer has no footnote syntax, so `[^1]`
+                                    // would turn into a link and hide the note.
+                                    let marker = md_escape(&format!("[{label}]"));
+                                    if let Some(parent_note) = note_stack.last_mut() {
+                                        if let Some(p) = parent_note.para_stack.last_mut() {
+                                            p.push_str(&marker);
+                                        }
+                                    } else if let Some(p) = para_stack.last_mut() {
+                                        p.text.push_str(&marker);
+                                    }
+                                    footnotes.push((label, body));
+                                }
+                            }
+                        }
+                        b"note-citation" => {
+                            if let Some(note) = note_stack.last_mut() {
+                                note.in_citation = false;
+                            }
+                        }
+                        b"note-body" => {
+                            if let Some(note) = note_stack.last_mut() {
+                                note.in_body = false;
+                            }
+                        }
+                        b"p" | b"h" => {
+                            if let Some(note) = note_stack.last_mut()
+                                && note.in_body
+                                && let Some(p) = note.para_stack.pop()
+                            {
+                                let t = p.trim();
+                                if !t.is_empty() {
+                                    note.body_paras.push(t.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match name {
+                    b"table" => {
+                        if let Some(rows) = table.take() {
+                            // A table in a text box anchored inside a paragraph
+                            // follows that paragraph's text, like the text box's
+                            // other paragraphs.
+                            if let Some(parent) = para_stack.last_mut() {
+                                let mut block = String::new();
+                                push_table(&mut block, rows, false);
+                                if !block.is_empty() {
+                                    parent.deferred_blocks.push(block);
+                                }
+                            } else {
+                                push_table(&mut md, rows, false);
+                            }
+                        }
+                        cell_para_depth = None;
+                    }
+                    b"table-row" => {
+                        if let Some(t) = table.as_mut() {
                             repeat_last(t, row_repeat);
                         }
+                        row_repeat = 1;
                     }
-                }
-                // A spanned cell is followed by a covered cell for each
-                // column it covers, so a covered cell is an empty one and
-                // the span itself needs no padding.
-                b"table-cell" | b"covered-table-cell" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        row.push(String::new());
-                        cell_repeat = attr_count(e, dec, b"number-columns-repeated");
-                        if empty {
+                    b"table-cell" | b"covered-table-cell" => {
+                        if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
                             repeat_last(row, cell_repeat);
                         }
+                        cell_repeat = 1;
+                        cell_para_depth = None;
                     }
-                }
-                b"h" => {
-                    heading = 1;
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"outline-level"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
+                    b"h" | b"p" => {
+                        let Some(finished) = para_stack.pop() else {
+                            continue;
+                        };
+                        let text = finished.text.trim();
+                        // Text inside a table cell joins that cell (#1225), checked
+                        // first so a table in a text box inside an outer paragraph
+                        // keeps its rows and columns.
+                        if finished.in_table_cell
+                            && let Some(cell) = table
+                                .as_mut()
+                                .and_then(|t| t.last_mut())
+                                .and_then(|r| r.last_mut())
                         {
-                            heading = v.parse().unwrap_or(1);
+                            if !text.is_empty() {
+                                if !cell.is_empty() {
+                                    cell.push(' ');
+                                }
+                                cell.push_str(text);
+                            }
+                            for block in finished.deferred_blocks {
+                                let t = block.trim();
+                                if !t.is_empty() {
+                                    if !cell.is_empty() {
+                                        cell.push(' ');
+                                    }
+                                    cell.push_str(&t.replace('\n', " "));
+                                }
+                            }
+                        } else if !para_stack.is_empty() {
+                            // Nested paragraph (e.g. inside `<draw:text-box>`):
+                            // queue it after the enclosing paragraph instead of
+                            // overwriting the outer buffer (#1146).
+                            if !text.is_empty() {
+                                let mut block = String::new();
+                                if finished.heading > 0 {
+                                    block.push_str(&"#".repeat(finished.heading.clamp(1, 6)));
+                                    block.push(' ');
+                                }
+                                block.push_str(text);
+                                block.push_str("\n\n");
+                                if let Some(parent) = para_stack.last_mut() {
+                                    parent.deferred_blocks.push(block);
+                                    parent.deferred_blocks.extend(finished.deferred_blocks);
+                                }
+                            } else if let Some(parent) = para_stack.last_mut() {
+                                parent.deferred_blocks.extend(finished.deferred_blocks);
+                            }
+                        } else {
+                            if !text.is_empty() {
+                                if finished.heading > 0 {
+                                    md.push_str(&"#".repeat(finished.heading.clamp(1, 6)));
+                                    md.push(' ');
+                                } else if list_depth > 0 {
+                                    md.push_str("- ");
+                                }
+                                md.push_str(text);
+                                md.push_str("\n\n");
+                            }
+                            for block in finished.deferred_blocks {
+                                md.push_str(&block);
+                            }
                         }
                     }
-                    para.clear();
+                    b"list" => list_depth = list_depth.saturating_sub(1),
+                    _ => {}
                 }
-                b"p" => para.clear(),
-                b"list" if matches!(&ev, Event::Start(_)) => list_depth += 1,
-                b"image" => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"href"
-                            && let Ok(v) = a.decode_and_unescape_value(dec)
-                            && let Some(p) = extract_image(z, v.as_ref(), scratch, used_scratch)
-                        {
-                            para.push_str(&format!("![image]({})", p.display()));
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Event::End(e) => match e.local_name().as_ref() {
-                b"table" => {
-                    if let Some(rows) = table.take() {
-                        push_table(&mut md, rows, false);
-                    }
-                }
-                b"table-row" => {
-                    if let Some(t) = table.as_mut() {
-                        repeat_last(t, row_repeat);
-                    }
-                    row_repeat = 1;
-                }
-                b"table-cell" | b"covered-table-cell" => {
-                    if let Some(row) = table.as_mut().and_then(|t| t.last_mut()) {
-                        repeat_last(row, cell_repeat);
-                    }
-                    cell_repeat = 1;
-                }
-                // Text inside a table cell joins that cell (#1225).
-                b"h" | b"p"
-                    if table
-                        .as_ref()
-                        .and_then(|t| t.last())
-                        .is_some_and(|r| !r.is_empty()) =>
-                {
-                    let text = para.trim();
-                    if let Some(cell) = table
-                        .as_mut()
-                        .and_then(|t| t.last_mut())
-                        .and_then(|r| r.last_mut())
-                        && !text.is_empty()
-                    {
-                        if !cell.is_empty() {
-                            cell.push(' ');
-                        }
-                        cell.push_str(text);
-                    }
-                    heading = 0;
-                    para.clear();
-                }
-                b"h" => {
-                    if !para.trim().is_empty() {
-                        md.push_str(&"#".repeat(heading.clamp(1, 6)));
-                        md.push(' ');
-                        md.push_str(para.trim());
-                        md.push_str("\n\n");
-                    }
-                    heading = 0;
-                    para.clear();
-                }
-                b"p" => {
-                    if !para.trim().is_empty() {
-                        if list_depth > 0 {
-                            md.push_str("- ");
-                        }
-                        md.push_str(para.trim());
-                        md.push_str("\n\n");
-                    }
-                    para.clear();
-                }
-                b"list" => list_depth = list_depth.saturating_sub(1),
-                _ => {}
-            },
+            }
             Event::Text(t) => {
-                if let Ok(text) = t.xml_content() {
-                    para.push_str(&md_escape(&text));
+                if let Ok(text) = t.xml_content(CONTENT_XML_VERSION) {
+                    push_text(&text, &mut para_stack, &mut note_stack);
+                }
+            }
+            Event::CData(c) => {
+                if let Ok(text) = std::str::from_utf8(c.as_ref()) {
+                    push_text(text, &mut para_stack, &mut note_stack);
                 }
             }
             Event::Eof => break,
             _ => {}
+        }
+    }
+    // Notes go under a rule as ordinary visible paragraphs, `[label] text`,
+    // since the preview renders plain markdown without footnote syntax. The
+    // rule needs text above it: a leading `---` would open front matter.
+    if !footnotes.is_empty() {
+        if !md.is_empty() {
+            md.push_str("---\n\n");
+        }
+        for (label, body) in footnotes {
+            md.push_str(&md_escape(&format!("[{label}]")));
+            md.push(' ');
+            md.push_str(&body);
+            md.push_str("\n\n");
         }
     }
     md
@@ -884,6 +1462,171 @@ mod tests {
         assert_eq!(md, "|x|x|y|\n|---|---|---|\n\n");
     }
 
+    /// #1146: footnotes, annotations, tracked deletions, tabs, line breaks,
+    /// repeated spaces, and nested text boxes must not lose outer heading or
+    /// paragraph text or leak deleted/comment metadata.
+    #[test]
+    fn odt_preserves_text_around_footnotes_comments_deletions_and_whitespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("report.odt");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("content.xml", o).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+  xmlns:dc="http://purl.org/dc/elements/1.1/"
+  office:version="1.2">
+<office:body><office:text>
+<text:tracked-changes><text:changed-region text:id="ct1"><text:deletion>
+  <office:change-info><dc:creator>Bob</dc:creator></office:change-info>
+  <text:p>Clause 4 is removed.</text:p>
+</text:deletion></text:changed-region></text:tracked-changes>
+<text:h text:outline-level="1">Quarterly results<text:note text:id="n1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Draft.</text:p></text:note-body></text:note></text:h>
+<text:p>Revenue grew 12% in Q3<text:note text:id="n2" text:note-class="footnote"><text:note-citation>2</text:note-citation><text:note-body><text:p>Unaudited figures.</text:p></text:note-body></text:note> and margins held.</text:p>
+<text:p>The board approved the plan<office:annotation><dc:creator>Ann</dc:creator><dc:date>2026-09-30T10:00:00</dc:date><text:p>Check with legal</text:p></office:annotation> on Monday.</text:p>
+<text:p>Owner<text:tab/>Alice<text:line-break/>Due<text:tab/>Friday</text:p>
+<text:p>Keep<text:s text:c="3"/>gaps<text:s/>here.<draw:frame><draw:text-box><text:p>Side callout.</text:p></draw:text-box></draw:frame></text:p>
+<text:p/>
+<text:p>END</text:p>
+</office:text></office:body></office:document-content>"#;
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("# Quarterly results\\[1\\]"), "{md}");
+        assert!(
+            md.contains("Revenue grew 12% in Q3\\[2\\] and margins held."),
+            "{md}"
+        );
+        assert!(
+            md.contains("The board approved the plan on Monday."),
+            "{md}"
+        );
+        assert!(md.contains("Owner Alice  \nDue Friday"), "{md}");
+        assert!(!md.contains("OwnerAliceDueFriday"), "{md}");
+        assert!(md.contains("Keep   gaps here."), "{md}");
+        assert!(md.contains("Side callout."), "{md}");
+        assert!(md.contains("END"), "{md}");
+        assert!(md.contains("\\[1\\] Draft."), "{md}");
+        assert!(md.contains("\\[2\\] Unaudited figures."), "{md}");
+        assert!(!md.contains("Clause 4 is removed."), "{md}");
+        assert!(!md.contains("Ann"), "{md}");
+        assert!(!md.contains("Bob"), "{md}");
+        assert!(!md.contains("Check with legal"), "{md}");
+
+        // What the preview shows, not just the markdown handed to it: the
+        // markers and the note text are both on screen.
+        let shown = rendered(&md);
+        assert!(
+            shown.iter().any(|l| l == "Quarterly results[1]"),
+            "{shown:?}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|l| l == "Revenue grew 12% in Q3[2] and margins held."),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|l| l == "[1] Draft."), "{shown:?}");
+        assert!(
+            shown.iter().any(|l| l == "[2] Unaudited figures."),
+            "{shown:?}"
+        );
+    }
+
+    /// The preview's lines as plain text, through the same markdown renderer
+    /// `open_doc_preview` uses.
+    fn rendered(md: &str) -> Vec<String> {
+        crate::markdown::render_markdown(
+            md,
+            crate::theme::Theme::default(),
+            &mut crate::highlight::LangRegistry::new(),
+        )
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .map(|l| l.trim_end().to_string())
+        .collect()
+    }
+
+    /// #1146 review: a table in a text box anchored inside a paragraph keeps
+    /// its rows and columns, and lands after that paragraph's own text.
+    #[test]
+    fn odt_table_in_a_text_box_inside_a_paragraph_stays_a_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("boxed.odt");
+        let rows = [odt_row(&["Region", "Q1"]), odt_row(&["North", "10"])].concat();
+        odt_fixture(
+            &p,
+            &format!(
+                "<text:p>See figures<draw:frame xmlns:draw=\"d\"><draw:text-box>\
+<table:table>{rows}</table:table></draw:text-box></draw:frame> below.</text:p>\
+<text:p>after</text:p>"
+            ),
+        );
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(
+            md,
+            "See figures below.\n\n|Region|Q1|\n|---|---|\n|North|10|\n\nafter\n\n"
+        );
+    }
+
+    /// #1146 review: a text box inside a table cell's paragraph still joins
+    /// that cell, after the cell's own text, rather than becoming a cell of
+    /// its own or leaving the table.
+    #[test]
+    fn odt_text_box_inside_a_cell_paragraph_joins_that_cell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("cellbox.odt");
+        let cell = "<table:table-cell><text:p>North<draw:frame xmlns:draw=\"d\"><draw:text-box>\
+<text:p>boxed</text:p></draw:text-box></draw:frame></text:p></table:table-cell>\
+<table:table-cell><text:p>10</text:p></table:table-cell>";
+        let rows = format!(
+            "{}<table:table-row>{cell}</table:table-row>",
+            odt_row(&["Region", "Q1"])
+        );
+        odt_fixture(&p, &format!("<table:table>{rows}</table:table>"));
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(md, "|Region|Q1|\n|---|---|\n|North boxed|10|\n\n");
+    }
+
+    /// #1146 review: repeated or empty note citations still get labels of
+    /// their own, numbered past the ones already in use.
+    #[test]
+    fn odt_repeated_and_empty_note_citations_get_distinct_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("notes.odt");
+        let note = |cite: &str, body: &str| {
+            format!(
+                "<text:note><text:note-citation>{cite}</text:note-citation>\
+<text:note-body><text:p>{body}</text:p></text:note-body></text:note>"
+            )
+        };
+        let body = format!(
+            "<text:p>a{}b{}c{}d{}</text:p>",
+            note("2", "first"),
+            note("2", "second"),
+            note("", "third"),
+            note("*", "fourth"),
+        );
+        odt_fixture(&p, &body);
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert_eq!(
+            md,
+            "a\\[2\\]b\\[3\\]c\\[4\\]d\\[\\*\\]\n\n---\n\n\
+\\[2\\] first\n\n\\[3\\] second\n\n\\[4\\] third\n\n\\[\\*\\] fourth\n\n"
+        );
+    }
+
     /// #1225: a .docx cell merged across two columns (`gridSpan`) holds both,
     /// so the cell after it stays under its own header.
     #[test]
@@ -954,6 +1697,199 @@ mod tests {
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
         assert!(to_markdown(&p, tmp.path()).is_none());
+    }
+
+    #[test]
+    fn malformed_fields_and_deep_text_boxes_keep_visible_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nested.docx");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        z.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="urn:w"><w:body>
+            <w:p><w:fldChar w:fldCharType="begin"/><w:instrText>hidden</w:instrText><w:t>Before</w:t></w:p>
+            <w:p><w:fldChar w:fldCharType="begin"/><w:t>code</w:t><w:fldChar w:fldCharType="separate"/><w:t>Result</w:t><w:fldChar w:fldCharType="end"/></w:p>
+            {}<w:r><w:t>Inside</w:t></w:r>{}
+            <w:p><w:t>After</w:t></w:p></w:body></w:document>"#,
+            "<w:p>".repeat(256),
+            "</w:p>".repeat(256)
+        );
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+        let text = to_markdown(&path, tmp.path()).expect("recognised");
+        for word in ["Before", "Result", "Inside", "After"] {
+            assert_eq!(text.matches(word).count(), 1, "{text}");
+        }
+        assert!(!text.contains("hidden") && !text.contains("code"));
+    }
+
+    /// #1145: `.docx` preview omits tracked deletions (`<w:del>` /
+    /// `<w:delText>`), skips field instruction codes (`<w:instrText>` and text
+    /// before `separate`) while keeping field results, and preserves all outer
+    /// cells when a table contains a nested table.
+    #[test]
+    fn docx_skips_tracked_deletions_and_field_codes_and_preserves_nested_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("contract.docx");
+        let f = std::fs::File::create(&p).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        z.start_file("word/document.xml", o).unwrap();
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+            r#"<w:tbl>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A1</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner X</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Inner Y</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+            r#"<w:p><w:r><w:t></w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"<w:tr><w:tc><w:p><w:r><w:t>Outer A2</w:t></w:r></w:p></w:tc>"#,
+            r#"<w:tc><w:p><w:r><w:t>Outer B2</w:t></w:r></w:p></w:tc></w:tr>"#,
+            r#"</w:tbl>"#,
+            r#"<w:p><w:pPr><w:rPr><w:del/></w:rPr></w:pPr>"#,
+            r#"<w:r><w:t xml:space="preserve">Tracked: </w:t></w:r>"#,
+            r#"<w:ins w:id="1" w:author="a"><w:r><w:t>INSERTED-TEXT</w:t></w:r></w:ins>"#,
+            r#"<w:del w:id="2" w:author="a"><w:r><w:delText>DELETED-TEXT</w:delText></w:r></w:del></w:p>"#,
+            r#"<w:p><w:r><w:t xml:space="preserve">Page </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>3</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#,
+            r#"<w:r><w:t xml:space="preserve"> of contents: </w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#,
+            r#"<w:r><w:instrText>TOC \o "1-3" \h \z \u</w:instrText></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#,
+            r#"<w:r><w:t>Section 1</w:t></w:r>"#,
+            r#"<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            r#"</w:body></w:document>"#,
+        );
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+
+        let md = to_markdown(&p, tmp.path()).expect("recognised");
+        assert!(md.contains("|Outer A1|Inner X \u{00b7} Inner Y|"), "{md}");
+        assert!(md.contains("|Outer A2|Outer B2|"), "{md}");
+        assert!(md.contains("Tracked: INSERTED-TEXT"), "{md}");
+        assert!(!md.contains("DELETED-TEXT"), "deleted text leaked: {md}");
+        assert!(md.contains("Page 3 of contents: Section 1"), "{md}");
+        assert!(!md.contains("PAGE"), "PAGE field code leaked: {md}");
+        assert!(!md.contains("TOC"), "TOC field code leaked: {md}");
+
+        // Text-box table nested inside an anchor paragraph keeps its table
+        // structure, and deep table/field nesting stays bounded (#3040 review).
+        let p2 = tmp.path().join("textbox_and_deep.docx");
+        let f2 = std::fs::File::create(&p2).unwrap();
+        let mut z2 = zip::ZipWriter::new(f2);
+        z2.start_file("word/document.xml", o).unwrap();
+        let mut xml2 = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>"#,
+        );
+        xml2.push_str(
+            r#"<w:p><w:r><w:t>Anchor text</w:t></w:r><w:r><w:drawing><w:txbxContent><w:tbl>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxH1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxH2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(
+            r#"<w:tr><w:tc><w:p><w:r><w:t>BoxV1</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>BoxV2</w:t></w:r></w:p></w:tc></w:tr>"#,
+        );
+        xml2.push_str(r#"</w:tbl></w:txbxContent></w:drawing></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"<w:tbl><w:tr><w:tc>"#);
+        }
+        xml2.push_str(r#"<w:p><w:r><w:t>DeepCell</w:t></w:r></w:p>"#);
+        for _ in 0..40 {
+            xml2.push_str(r#"</w:tc></w:tr></w:tbl>"#);
+        }
+        xml2.push_str(r#"</w:body></w:document>"#);
+        z2.write_all(xml2.as_bytes()).unwrap();
+        z2.finish().unwrap();
+
+        let md2 = to_markdown(&p2, tmp.path()).expect("recognised");
+        assert!(md2.contains("|BoxH1|BoxH2|"), "text-box table lost: {md2}");
+        assert!(
+            md2.contains("|BoxV1|BoxV2|"),
+            "text-box table row lost: {md2}"
+        );
+        assert!(md2.contains("Anchor text"), "anchor paragraph lost: {md2}");
+        assert!(md2.contains("DeepCell"), "deeply nested cell lost: {md2}");
+    }
+
+    /// #3040 review: the nested-table byte cap applies to nested content only.
+    /// An ordinary cell keeps every paragraph however long it is, and when a
+    /// nested table is clipped the preview marks the cut and says so under the
+    /// table instead of dropping text silently.
+    #[test]
+    fn docx_caps_only_nested_table_text_and_reports_the_clip() {
+        const NOTE: &str = "*The rest of this table is too large to preview.*";
+        let tmp = tempfile::tempdir().unwrap();
+        let long = "a".repeat(MAX_NESTED_TABLE_BYTES + 1024);
+        let render = |name: &str, body: &str| {
+            let p = tmp.path().join(name);
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("word/document.xml", o).unwrap();
+            z.write_all(
+                format!(
+                    r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            z.finish().unwrap();
+            to_markdown(&p, tmp.path()).expect("recognised")
+        };
+        let para = |t: &str| format!("<w:p><w:r><w:t>{t}</w:t></w:r></w:p>");
+
+        // An ordinary top-level cell: the paragraph after a 65 KiB one stays.
+        let md = render(
+            "plain.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para(&long),
+                para("TailText"),
+                para("Next"),
+            ),
+        );
+        assert!(
+            md.contains(&format!("|{long} TailText|Next|")),
+            "cell text lost"
+        );
+        assert!(
+            !md.contains('\u{2026}') && !md.contains(NOTE),
+            "nothing was cut"
+        );
+
+        // A nested table past the cap is clipped, marked, and reported, while
+        // the outer cell's own text and the other rows stay whole.
+        let md = render(
+            "nested.docx",
+            &format!(
+                "<w:tbl><w:tr><w:tc>{}</w:tc><w:tc><w:tbl><w:tr><w:tc>{}{}</w:tc></w:tr></w:tbl>{}</w:tc></w:tr>\
+                 <w:tr><w:tc>{}</w:tc><w:tc>{}</w:tc></w:tr></w:tbl>",
+                para("Outer"),
+                para(&long),
+                para("NestedTail"),
+                para("OwnTail"),
+                para("R2A"),
+                para("R2B"),
+            ),
+        );
+        assert!(md.starts_with("|Outer|"), "outer cell lost");
+        assert!(md.contains("\u{2026} OwnTail|"), "clip not marked");
+        assert!(
+            !md.contains("NestedTail"),
+            "text past the cap must be dropped"
+        );
+        assert!(md.contains("|R2A|R2B|"), "later rows lost");
+        assert!(md.contains(NOTE), "clipped nested table not reported");
     }
 
     #[cfg(unix)]

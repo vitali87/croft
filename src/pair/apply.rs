@@ -73,7 +73,10 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             }
             if wait_live(state, &file) {
                 let mut st = state.lock().unwrap();
-                open_region(&mut st, &file, start, end);
+                // Cancellation can land while the file is bootstrapping.
+                if !st.cancelled {
+                    open_region(&mut st, &file, start, end);
+                }
             } else {
                 state.lock().unwrap().discarding = true;
                 diag(
@@ -109,6 +112,23 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 inserted: delta.clone(),
             };
             shift_notes(&mut st.notes, &file, std::slice::from_ref(&span));
+            // The notes the edit displaced do not ride the streamed text
+            // (an insert at a note's offset pushes it right, which would
+            // carry it past the whole new block): they wait at the start of
+            // the region until EditEnd puts each back on its row.
+            if let Some((start, ids)) = st
+                .region
+                .as_ref()
+                .map(|r| (r.start, r.displaced.iter().map(|d| d.0).collect::<Vec<_>>()))
+            {
+                for n in st
+                    .notes
+                    .iter_mut()
+                    .filter(|n| n.file == file && ids.contains(&n.id))
+                {
+                    n.offset = start;
+                }
+            }
             let next = anchor + delta.len();
             if let Some(r) = st.region.as_mut() {
                 r.anchor = next;
@@ -124,6 +144,7 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
                 return; // already reverted by the cancel
             }
             if let Some(r) = st.region.take() {
+                place_displaced_notes(&mut st, &r);
                 st.session.send_stream_state(&r.file, false);
             }
         }
@@ -296,6 +317,41 @@ pub(super) fn open_region(
     st.caret_now(file, row, col);
 }
 
+/// A finished edit: each note that sat inside the replaced range goes back
+/// on the same row of the new text, counted from the range's first row, or on
+/// its last row when the new text is shorter. A note on line 120 of a block
+/// the model rewrote stays inside that block instead of landing below it.
+fn place_displaced_notes(st: &mut PairState, r: &StreamRegion) {
+    let Some(doc) = st.session.doc_text(&r.file).map(str::to_string) else {
+        return;
+    };
+    let start = r.start.min(doc.len());
+    let anchor = r.anchor.clamp(start, doc.len());
+    let block = &doc[start..anchor];
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(block.match_indices('\n').map(|(i, _)| i + 1))
+        // A newline that ends the block opens no row of it.
+        .filter(|&i| i < block.len() || i == 0)
+        .collect();
+    for (id, delta) in &r.displaced {
+        // Count newline BYTES in the bounded prefix: a retained note offset
+        // can fall inside a multi-byte character after a rebootstrap, where
+        // slicing the str would panic (and poison the shared state).
+        let rows_before = r.original.as_bytes()[..(*delta).min(r.original.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        let row = rows_before.min(starts.len() - 1);
+        if let Some(n) = st
+            .notes
+            .iter_mut()
+            .find(|n| n.id == *id && n.file == r.file)
+        {
+            n.offset = start + starts[row];
+        }
+    }
+}
+
 /// Put the streamed region's original slice back (cancel, abort, or exit)
 /// and broadcast the stream as inactive. No-op without an open region.
 pub(super) fn revert_region(st: &mut PairState) {
@@ -333,6 +389,50 @@ pub(super) fn revert_region(st: &mut PairState) {
     st.session.send_stream_state(&r.file, false);
 }
 
+impl PairState {
+    /// The owner renamed or moved `from` to `to` (#1382), and the seat's
+    /// session has moved its documents already: move every file this seat
+    /// remembers with them. A replacement streaming into a renamed file
+    /// then keeps writing into it, and a cancel still reverts it, instead of
+    /// both looking for the old path and finding no document.
+    fn rekey_paths(&mut self, from: &str, to: &str) {
+        let rekey = |file: &mut String| {
+            if let Some(next) = crate::collab::rekey_path(file, from, to) {
+                *file = next;
+            }
+        };
+        if let Some(region) = self.region.as_mut() {
+            rekey(&mut region.file);
+        }
+        for note in &mut self.notes {
+            rekey(&mut note.file);
+        }
+        if let Some((file, ..)) = self.note_in_flight.as_mut() {
+            rekey(file);
+        }
+        if let Some(file) = self.target_file.as_mut() {
+            rekey(file);
+        }
+        if let Some((file, _)) = self.pending_caret.as_mut() {
+            rekey(file);
+        }
+        let moved: Vec<String> = self
+            .last_seen
+            .keys()
+            .filter(|file| crate::collab::rekey_path(file, from, to).is_some())
+            .cloned()
+            .collect();
+        for file in moved {
+            if let (Some(next), Some(seen)) = (
+                crate::collab::rekey_path(&file, from, to),
+                self.last_seen.remove(&file),
+            ) {
+                self.last_seen.insert(next, seen);
+            }
+        }
+    }
+}
+
 /// One pump tick: drain the relay; remote spans shift the streamed region's
 /// offsets (concurrent human edits), StreamCancel interrupts and reverts.
 pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &AtomicU64) {
@@ -353,6 +453,9 @@ pub(super) fn pump_session(state: &Mutex<PairState>, sink: &TurnSink, req_id: &A
                     }
                     shift_notes(&mut st.notes, &file, &spans);
                 }
+                // Before this tick's other events, which already name the
+                // new path (`CollabSession::poll`).
+                CollabEvent::Renamed { from, to } => st.rekey_paths(&from, &to),
                 CollabEvent::StreamCancel => {
                     if !st.turn_active || st.cancelled {
                         continue;

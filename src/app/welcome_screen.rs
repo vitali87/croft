@@ -1507,10 +1507,9 @@ impl App {
 
     /// Where the tour's caption panel goes in `area`, with the caption it
     /// shows: centred above the status bar, as tall as the wrapped caption
-    /// plus the keys row. A menu it would overlap moves it beside the menu
-    /// (#863): the theme picker a step opens stands the frame's full height
-    /// on the left, and covered the caption's start. `None` between steps,
-    /// or in a frame too small to hold it.
+    /// plus the keys row. A menu or list picker it would overlap moves it
+    /// beside that (#863): a picker a step opens once covered the caption's
+    /// start. `None` between steps, or in a frame too small to hold it.
     pub(super) fn tour_caption_panel(&self, area: Rect) -> Option<(Rect, String)> {
         let run = self.tour.as_ref()?;
         let step = run.tour.current()?;
@@ -1541,7 +1540,14 @@ impl App {
             }
         };
         let mut rect = panel(area.x + 1, area.right() - 1);
-        if let Some(menu) = self.menu_rect()
+        // The theme picker is a list picker (#1036), placed as it was last
+        // drawn; the caption is drawn over it, after it.
+        let picker = self
+            .list_picker
+            .as_ref()
+            .map(|p| p.last_rect)
+            .filter(|r| !r.is_empty());
+        if let Some(menu) = self.menu_rect().or(picker)
             && menu.intersects(rect)
         {
             // The wider side of the menu, while it leaves a readable column;
@@ -1567,6 +1573,7 @@ impl App {
         self.command_palette = None;
         self.file_finder = None;
         self.context_menu = None;
+        self.close_list_picker();
     }
 
     pub fn welcome_image_emit_payload(&self) -> Option<(&str, &WelcomeLayout)> {

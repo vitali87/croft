@@ -49,6 +49,7 @@ pub(super) async fn worker_loop(
             Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
+            Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,
             Cmd::SetExtraRoots { roots } => {
                 for root in &roots {
@@ -132,9 +133,14 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
-            Cmd::RequestInlayHints { path, end, seq } => {
+            Cmd::RequestInlayHints {
+                path,
+                start_line,
+                end,
+                seq,
+            } => {
                 state
-                    .request_inlay_hints(path, end, seq, &tx.inlay_hints)
+                    .request_inlay_hints_range(path, start_line, end, seq, &tx.inlay_hints)
                     .await
             }
             Cmd::RequestCodeLens { path, seq } => {

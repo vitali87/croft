@@ -1431,10 +1431,29 @@ pub fn build_compressed_grammars(manifest_dir: &Path, out_dir: &Path) {
 
     let is_release = std::env::var("PROFILE").as_deref() == Ok("release");
     let zstd_level = if is_release { 22 } else { 3 };
-    // Keep the 5 benchmark/most-common grammars in fast C zstd (~1 ms inflate)
-    // with -O2 lexers; compress the remaining 21 grammars with LZMA1 (lc=0,
+    // Keep all mainstream grammars in fast C zstd (~1 ms inflate) with -O2
+    // lexers; compress only the largest/less-common tables with LZMA1 (lc=0,
     // lp=2, pb=2 for u16/u32 parse tables) and compile their lexers at -Oz.
-    const HOT_GRAMMARS: &[&str] = &["rust", "c_sharp", "cpp", "markdown", "markdown_inline"];
+    const HOT_GRAMMARS: &[&str] = &[
+        "rust",
+        "c_sharp",
+        "cpp",
+        "c",
+        "markdown",
+        "markdown_inline",
+        "python",
+        "typescript",
+        "tsx",
+        "javascript",
+        "go",
+        "java",
+        "json",
+        "yaml",
+        "html",
+        "css",
+        "bash",
+        "toml",
+    ];
 
     let compress_lzma1 = |raw: &[u8]| -> Option<Vec<u8>> {
         use std::io::Write;
