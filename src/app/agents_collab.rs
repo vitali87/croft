@@ -1235,6 +1235,11 @@ impl App {
             }
             self.pair.navigator_down = false;
         }
+        // A detached rollback may be blocked on the relay this very tick
+        // needs to drain. Leave the app responsive and retry on the next poll.
+        if crate::pair_host::retiring(&self.pair.socket) {
+            return record_changed;
+        }
         // The pilot died or failed to seat: do not respawn it every second.
         // The user re-activates (off/on) to try again; a fresh croft retries.
         if self.pair.navigator_down {

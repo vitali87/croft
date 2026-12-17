@@ -2151,14 +2151,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
