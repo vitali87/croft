@@ -273,6 +273,22 @@ Reasoning models spend the reply budget on hidden thinking; when a turn ends wit
 cap with `--max-tokens` (default 8192, range 256-200000). `--api` and `--max-tokens` are saved in the workspace's
 `pair.json` (`~/.local/state/croft/pair/`); `CROFT_PAIR_API` / `CROFT_PAIR_MAX_TOKENS` override them for one run.
 
+**Model list.** The endpoint's own `GET /v1/models` is used two ways. The palette command **Navigator: Choose Model**
+lists the chat models it offers (context and output limits, `free`, and a warning when the provider trains on your
+requests) and reseats the navigator on the one you pick. And each turn reads the chosen model's entry: when the list
+names the model's wire and base URL (OpenCode does) croft uses them, and without an explicit `--max-tokens` it asks for
+the model's own output room (up to 65536) so reasoning does not eat the reply. A model on a wire croft does not speak
+(`responses`, `interactions`) is refused with a clear message. A plain OpenAI-style list (ids only) changes nothing.
+`CROFT_PAIR_MODELS=off` skips the lookup.
+
+**Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
+list lookup uses 5 s to connect and 10 s overall). `croft pair --timeout <seconds>` (or `CROFT_PAIR_TIMEOUT`, recorded
+with the workspace) changes the ceiling: raise it for a slow local model, lower it for a cloud endpoint so a dead
+connection is given up on sooner. There is no separate idle or first-token timeout yet.
+
+**Reasoning.** `croft pair --reasoning low|high|...` (or `CROFT_PAIR_REASONING`) sends `reasoning_effort` on the OpenAI
+wire; `low` answers faster and leaves more of the reply cap for the answer. It is recorded with the workspace.
+
 **Raw replies.** `CROFT_PAIR_LOG=/path/to/file` appends every local-model reply, exactly as streamed and before
 the fence parser sees it, preceded by the request's last user message (question plus buffer), with the endpoint
 and the turn's outcome; the system prompt is written once per run. Use it to see how a model deviates from the

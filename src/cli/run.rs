@@ -354,6 +354,8 @@ impl Cli {
                 context,
                 api,
                 max_tokens,
+                reasoning,
+                timeout,
                 off,
                 repl,
             }) => {
@@ -416,6 +418,16 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.tuning.max_tokens))
                             .flatten()
                     }),
+                    reasoning: reasoning.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.reasoning.clone()))
+                            .flatten()
+                    }),
+                    timeout: timeout.or_else(|| {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
+                            .flatten()
+                    }),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;
@@ -423,6 +435,7 @@ impl Cli {
                     name,
                     current.as_ref().map(|r| r.name.as_str()),
                     provider.as_deref(),
+                    current.as_ref().and_then(|r| r.provider.as_deref()),
                 );
                 if off {
                     crate::session::write_pair_record(

@@ -27,6 +27,7 @@ mod context;
 mod fence;
 mod history;
 pub(crate) mod local;
+pub(crate) mod models;
 mod notes;
 mod offsets;
 pub(crate) mod proactive;

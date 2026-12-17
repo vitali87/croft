@@ -319,7 +319,16 @@ pub(crate) fn seat_local(
                 messages.push(json!({ "role": "user", "content": body }));
                 // One reserve per turn, read once: the fit and the reply
                 // ceiling must agree even if the tuning is rewritten between.
-                let reserve = context.map(context::reserve);
+                // Keep an explicit seat limit. Otherwise use the selected
+                // model's advertised window, including after a restart.
+                let context = context.or_else(|| {
+                    super::models::lookup(&base_url, &model)
+                        .and_then(|info| info.context)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                });
+                let reserve =
+                    context.map(|l| context::reserve(l, local::reply_cap(&base_url, &model)));
                 if let Some(limit) = context {
                     // Fit a copy: a turn that cannot fit even alone is refused
                     // and must leave the saved conversation as it was.

@@ -622,6 +622,8 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
     let crate::app::agents_collab::PairState {
         host,
         seated_for: _,
+        models_rx,
+        models_source: _,
         record_path,
         socket,
         host_lock_path,
@@ -642,6 +644,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         spawn_override,
     } = &app.pair;
     assert!(host.is_none());
+    assert!(models_rx.is_none());
     assert_eq!(*record_path, crate::session::pair_record_path(b.path()));
     assert_eq!(*socket, crate::session::collab_socket_path(b.path()));
     assert_eq!(
@@ -3487,6 +3490,84 @@ fn comment_reply_field_handles_delete_home_end() {
     assert_eq!(app.editor.comment_focus.as_ref().unwrap().reply, "abd");
 }
 
+/// "Navigator: Choose Model": the picker lists the endpoint's usable chat
+/// models with the seat's current one marked, and a pick is recorded.
+#[test]
+fn choosing_a_navigator_model_records_it_in_the_pair_record() {
+    use crate::pair::models::{ModelInfo, Wire};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    // No local seat configured: say so instead of fetching.
+    app.choose_navigator_model();
+    assert!(app.status.contains("local endpoint"), "{}", app.status);
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: Some("old".into()),
+            name: "navigator".into(),
+            enabled: false,
+            task: None,
+            provider: Some("local".into()),
+            base_url: Some("http://localhost:1".into()),
+            context: None,
+            tuning: Default::default(),
+        },
+    )
+    .unwrap();
+    let m = |id: &str, chat: bool, wire: Option<Wire>| ModelInfo {
+        id: id.into(),
+        chat,
+        wire,
+        wire_base: None,
+        context: Some(1_000_000),
+        output: None,
+        training: false,
+        free: false,
+    };
+    app.open_navigator_model_picker(&[
+        m("old", true, None),
+        m("new", true, Some(Wire::OpenAi)),
+        m("embed", false, None),
+        m("resp", true, Some(Wire::Unsupported("responses".into()))),
+    ]);
+    let picker = app.list_picker.as_ref().expect("picker opens");
+    assert_eq!(
+        picker.rows.len(),
+        2,
+        "embeddings and unsupported wires are left out"
+    );
+    assert!(
+        picker.rows[0].label.starts_with("● old"),
+        "{}",
+        picker.rows[0].label
+    );
+    assert!(
+        picker.rows[1].label.starts_with("  new"),
+        "{}",
+        picker.rows[1].label
+    );
+    // Columns line up: the context column ends at the same offset in both rows.
+    let end = |l: &str| l[..l.find("1M").unwrap()].chars().count() + 2;
+    assert_eq!(end(&picker.rows[0].label), end(&picker.rows[1].label));
+    app.set_navigator_model("new");
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.model.as_deref(), Some("new"));
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("http://localhost:1"),
+        "the rest is kept"
+    );
+    assert!(app.status.contains("new"), "{}", app.status);
+    let mut changed = record;
+    changed.base_url = Some("http://localhost:2".to_string());
+    crate::session::write_pair_record(&app.pair.record_path, &changed).unwrap();
+    app.set_navigator_model("old");
+    assert!(app.status.contains("endpoint changed"));
+    let saved = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(saved.model.as_deref(), Some("new"));
+}
+
 /// A rewritten record (`croft pair --max-tokens N`) reaches the wire settings
 /// without reseating: they are applied whenever the record changes.
 #[test]
@@ -3505,13 +3586,13 @@ fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
             base_url: None,
             context: None,
             tuning: crate::session::PairTuning {
-                api: None,
                 max_tokens: Some(4321),
+                ..Default::default()
             },
         },
     )
     .unwrap();
     app.maybe_seat_navigator();
-    assert_eq!(crate::pair::local::configured_reply_cap(), 4321);
+    assert_eq!(crate::pair::local::reply_cap("http://h:1", "m"), 4321);
     crate::pair::local::configure(&Default::default());
 }

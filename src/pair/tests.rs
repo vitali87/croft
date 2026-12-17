@@ -2586,14 +2586,6 @@ fn a_busy_endpoint_is_retried_before_the_turn_fails() {
     pump.join().unwrap();
 }
 
-/// A window too small for the usual reserve leaves the answer a quarter of
-/// it, and that is what the request may ask for.
-#[test]
-fn a_small_context_window_caps_the_reply_it_asks_for() {
-    assert_eq!(context::reserve(4096), 1024);
-    assert_eq!(context::reserve(131_072), 8192);
-}
-
 /// Context accounting: nothing happens under the limit; over it the oldest
 /// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
 /// alone is reported, not sent.
@@ -2705,23 +2697,6 @@ fn pair_history_trims_roundtrips_and_picks_claude_flags() {
     assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
 }
 
-/// History holds whole buffers: nobody else on the machine may read it.
-#[cfg(unix)]
-#[test]
-fn saved_history_is_private_to_the_owner() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("pair/x.messages.json");
-    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
-    history::save_local(&f, &msgs);
-    history::save_local(&f, &msgs); // a replacement keeps the mode
-    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&f), 0o600);
-    assert_eq!(mode(f.parent().unwrap()), 0o700);
-    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
-    assert_eq!(leftovers, 1, "no temp file is left behind");
-}
-
 /// A base that already carries an API version keeps it (Gemini's
 /// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
 #[test]
@@ -2756,6 +2731,127 @@ fn the_endpoint_url_does_not_double_an_api_version() {
         u("https://host/vllm", chat),
         "https://host/vllm/v1/chat/completions"
     );
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096, 8192), 1024);
+    assert_eq!(context::reserve(131_072, 8192), 8192);
+    // A model with more output room keeps it, up to a quarter of the window.
+    assert_eq!(context::reserve(131_072, 65_536), 32_768);
+    assert_eq!(context::reserve(400_000, 65_536), 65_536);
+}
+
+/// A failed model-list fetch does not stand forever, and the picker's list
+/// replaces it.
+#[test]
+fn a_published_list_replaces_a_cached_failure() {
+    use super::models::{self, ModelInfo};
+    let base = "http://127.0.0.1:1/cache-test";
+    models::remember_failure_for_test(base);
+    let m = ModelInfo {
+        id: "m".into(),
+        chat: true,
+        wire: None,
+        wire_base: None,
+        context: None,
+        output: Some(32_000),
+        training: false,
+        free: false,
+    };
+    models::publish(base, std::slice::from_ref(&m));
+    assert_eq!(models::cached_for_test(base), Some(Some(vec![m])));
+}
+
+/// History holds whole buffers: nobody else on the machine may read it.
+#[cfg(unix)]
+#[test]
+fn saved_history_is_private_to_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("pair/x.messages.json");
+    let msgs = vec![serde_json::json!({ "role": "user", "content": "secret" })];
+    history::save_local(&f, &msgs);
+    history::save_local(&f, &msgs); // a replacement keeps the mode
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&f), 0o600);
+    assert_eq!(mode(f.parent().unwrap()), 0o700);
+    let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
+    assert_eq!(leftovers, 1, "no temp file is left behind");
+}
+
+const MODEL_LIST: &str = r#"{"object":"list","data":[
+ {"id":"deepseek-v4.1-flash","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":1000000,"output":384000},
+  "cost":{"text":{"input":{"price":0.15},"output":{"price":0.6}}},"go":{"training":false}},
+ {"id":"qwen3.8-flash","type":"chat","recommended_api":"messages",
+  "api":{"messages":{"base_url":"https://x.ai/go/anthropic/v1"}},
+  "limit":{"context":1000000,"output":131072},"go":{"training":false}},
+ {"id":"grok-4.7","type":"chat","recommended_api":"responses",
+  "api":{"responses":{"base_url":"https://x.ai/go/openai/v1"}},"limit":{"context":500000,"output":500000}},
+ {"id":"iceman-contributor-free","type":"chat","recommended_api":"chat-completions",
+  "api":{"chat-completions":{"base_url":"https://x.ai/go/openai/v1"}},
+  "limit":{"context":262144,"output":131072},
+  "cost":{"text":{"input":{"price":0},"output":{"price":0}}},"go":{"training":true}},
+ {"id":"text-embedding-3-small","type":"embedding","recommended_api":"embeddings"},
+ {"id":"plain-model"}
+]}"#;
+
+/// The endpoint's list is read for wire, base, limits and the training flag;
+/// a plain OpenAI-style entry (id only) stays unclassified.
+#[test]
+fn the_model_list_is_parsed_for_wire_limits_and_flags() {
+    use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
+    let models = parse(MODEL_LIST);
+    assert_eq!(models.len(), 6);
+    let ds = &models[0];
+    assert_eq!(ds.wire, Some(Wire::OpenAi));
+    assert_eq!(ds.wire_base.as_deref(), Some("https://x.ai/go/openai/v1"));
+    assert_eq!((ds.context, ds.output), (Some(1_000_000), Some(384_000)));
+    assert!(!ds.free && !ds.training && ds.usable());
+    assert_eq!(models[1].wire, Some(Wire::Anthropic));
+    assert!(!models[2].usable(), "the responses wire is not spoken");
+    assert!(models[3].free && models[3].training);
+    assert!(models[3].label().contains("trains on your data"));
+    assert!(
+        !models[4].usable(),
+        "an embedding model is not a chat model"
+    );
+    assert!(models[5].usable() && models[5].wire.is_none());
+    // Not a model list at all.
+    assert!(parse("<html>").is_empty() && parse("{\"error\":1}").is_empty());
+}
+
+/// The model's list entry picks the wire, its base and a reply cap; a pinned
+/// wire or an explicit cap wins.
+#[test]
+fn the_model_entry_configures_the_turn_unless_pinned() {
+    let models = super::models::parse(MODEL_LIST);
+    let given = "https://x.ai/go";
+    let p = local::plan_for_test(Some(&models[0]), given, None, None);
+    assert_eq!(p.0, "https://x.ai/go/openai/v1");
+    assert!(p.1 == Some("openai") && p.2 == 65_536 && p.3.is_none());
+    let p = local::plan_for_test(Some(&models[1]), given, None, None);
+    assert_eq!(
+        (p.0.as_str(), p.1),
+        ("https://x.ai/go/anthropic/v1", Some("anthropic"))
+    );
+    assert_eq!(p.2, 65_536);
+    let p = local::plan_for_test(Some(&models[2]), given, None, None);
+    assert_eq!(p.3.as_deref(), Some("responses"));
+    // Pinned wire: the base stays, the list's wire is not applied.
+    let p = local::plan_for_test(Some(&models[1]), given, Some("openai"), Some(1000));
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 1000));
+    // No list: today's behaviour.
+    let p = local::plan_for_test(None, given, None, None);
+    assert_eq!((p.0.as_str(), p.1, p.2), (given, None, 8192));
 }
 
 /// A retired seat's late write never lands over its replacement's, and a write
