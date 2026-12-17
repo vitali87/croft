@@ -101,6 +101,9 @@ pub struct SheetView {
     /// One-shot confirmations belong to the workbook and its current edit set.
     pub confirm_formulas: bool,
     pub confirm_manual: bool,
+    /// Each warning applies only to the workbook bytes that prompted it.
+    pub warning_revision: Option<[u8; 32]>,
+    pub conflict_revision: Option<[u8; 32]>,
     /// Frame-truth layout for mouse hit-testing, written by the render.
     pub grid: SheetGridLayout,
     /// SQLite paging state (#182/#201): per-sheet (table name, page).
@@ -121,6 +124,8 @@ impl SheetView {
         let (r, c) = (data.cur_row, data.cur_col);
         self.confirm_formulas = false;
         self.confirm_manual = false;
+        self.warning_revision = None;
+        self.conflict_revision = None;
         data.set_cell(r, c, edit.value);
         if !self.cell_edits.contains(&(current, r, c)) {
             self.cell_edits.push((current, r, c));
@@ -243,6 +248,8 @@ pub fn view_from_sheets(
         cell_edits: Vec::new(),
         confirm_formulas: false,
         confirm_manual: false,
+        warning_revision: None,
+        conflict_revision: None,
         grid: SheetGridLayout::default(),
         sqlite_pages: Vec::new(),
     }
@@ -304,6 +311,8 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 cell_edits: Vec::new(),
                 confirm_formulas: false,
                 confirm_manual: false,
+                warning_revision: None,
+                conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
             })
@@ -326,10 +335,14 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                     check_sheet_extent(&name, rows, cols)?;
                 }
             }
-            let sheets = read_calamine_workbook(path, kind).map_err(|e| match e {
-                WorkbookError::TooLarge(e) => e,
-                WorkbookError::Calamine(e) => std::io::Error::other(format!("workbook open: {e}")),
-            })?;
+            let sheets = read_calamine_workbook(path, kind, &mut FormulaBudget::new()).map_err(
+                |e| match e {
+                    WorkbookError::TooLarge(e) => e,
+                    WorkbookError::Calamine(e) => {
+                        std::io::Error::other(format!("workbook open: {e}"))
+                    }
+                },
+            )?;
             if sheets.is_empty() {
                 return Err(std::io::Error::other("workbook has no sheets"));
             }
@@ -343,6 +356,8 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 cell_edits: Vec::new(),
                 confirm_formulas: false,
                 confirm_manual: false,
+                warning_revision: None,
+                conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
             })
@@ -806,6 +821,8 @@ fn quoted_fields(raw: &[u8], delim: u8) -> Vec<bool> {
 
 /// Outcome of an xlsx edit save (#178, #1125).
 pub struct XlsxSaveReport {
+    /// Revision after the partial save, for a possible follow-up warning.
+    pub revision: [u8; 32],
     pub written: usize,
     /// In manual mode a recalculation request on load is insufficient.
     pub manual_recalculation: bool,
@@ -821,6 +838,52 @@ pub struct XlsxSaveReport {
     pub cleared_formulas: Vec<(String, u32, u32, String)>,
 }
 
+/// A compressed shared template can expand into a separate formula per cell.
+/// Limit retained text across all sheets, including rewritten dependents.
+pub(crate) struct FormulaBudget(usize);
+
+impl FormulaBudget {
+    pub(crate) fn new() -> Self {
+        Self(64 * 1024 * 1024)
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| String::from("Workbook exceeds the formula memory limit"))?;
+        Ok(())
+    }
+}
+
+/// Compare the exact workbook behind a warning, even on filesystems with
+/// coarse timestamps. A partial save can produce a different revision.
+pub fn workbook_revision(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// Exercise the same snapshot writer against a file read at save time.
+#[cfg(test)]
+fn save_xlsx_edits(
+    path: &Path,
+    sheets: &[SheetData],
+    edits: &[(usize, usize, usize)],
+    overwrite_formulas: bool,
+    allow_manual_recalculation: bool,
+) -> Result<XlsxSaveReport, String> {
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    save_xlsx_snapshot(
+        path,
+        sheets,
+        edits,
+        overwrite_formulas,
+        allow_manual_recalculation,
+        &raw,
+        &mut FormulaBudget::new(),
+    )
+}
+
 /// Write grid cell edits back into the workbook by patching only the edited
 /// worksheet XML entries inside the `.xlsx` zip (#178): every untouched part
 /// (styles, column widths, charts, drawings, shared strings, untouched cells)
@@ -834,19 +897,20 @@ pub struct XlsxSaveReport {
 /// result (`<v>`) and `xl/workbook.xml` asks for a full recalculation on load
 /// (#1125): croft cannot recalculate, and a cached total left in place would
 /// be shown as current by every reader after the inputs changed.
-pub fn save_xlsx_edits(
+pub(crate) fn save_xlsx_snapshot(
     path: &Path,
     sheets: &[SheetData],
     edits: &[(usize, usize, usize)],
     overwrite_formulas: bool,
     allow_manual_recalculation: bool,
+    raw_zip: &[u8],
+    budget: &mut FormulaBudget,
 ) -> Result<XlsxSaveReport, String> {
     use std::collections::{BTreeMap, HashMap};
     use std::io::{Read, Write};
 
-    let raw_zip = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(&raw_zip)).map_err(|e| e.to_string())?;
+        zip::ZipArchive::new(std::io::Cursor::new(raw_zip)).map_err(|e| e.to_string())?;
 
     let sheet_paths = resolve_xlsx_sheet_paths(&mut archive)?;
 
@@ -894,7 +958,13 @@ pub fn save_xlsx_edits(
         if row_edits.is_empty() {
             continue;
         }
-        let patch = patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
+        let patch = patch_worksheet_xml(
+            &xml_bytes,
+            &sheet_name,
+            row_edits,
+            overwrite_formulas,
+            budget,
+        )?;
         written += patch.written;
         formula_skipped.extend(patch.formula_skipped);
         any_formula_overwritten |= patch.formula_overwritten;
@@ -920,14 +990,14 @@ pub fn save_xlsx_edits(
         worksheets.sort();
         for (sheet_name, entry_path) in worksheets {
             let cleared = match patched_xml.get(entry_path) {
-                Some(xml) => clear_formula_caches(xml, sheet_name)?,
+                Some(xml) => clear_formula_caches(xml, sheet_name, budget)?,
                 None => {
                     let Ok(mut file) = archive.by_name(entry_path) else {
                         continue;
                     };
                     let mut xml = Vec::new();
                     file.read_to_end(&mut xml).map_err(|e| e.to_string())?;
-                    clear_formula_caches(&xml, sheet_name)?
+                    clear_formula_caches(&xml, sheet_name, budget)?
                 }
             };
             if let Some((xml, cells)) = cleared {
@@ -999,10 +1069,17 @@ pub fn save_xlsx_edits(
         writer.finish().map_err(|e| e.to_string())?;
     }
 
-    if written > 0 {
-        write_file_atomically(path, &out_buf.into_inner())?;
-    }
+    let saved = if written > 0 {
+        if !std::fs::read(path).is_ok_and(|current| current == raw_zip) {
+            return Err("Workbook changed during save. Save again to review the changes.".into());
+        }
+        write_file_atomically(path, out_buf.get_ref())?;
+        out_buf.get_ref().as_slice()
+    } else {
+        raw_zip
+    };
     Ok(XlsxSaveReport {
+        revision: workbook_revision(saved),
         array_blocked,
         written,
         formula_skipped,
@@ -1013,9 +1090,38 @@ pub fn save_xlsx_edits(
 
 pub const CONFIRM_MANUAL_RECALC: &str = "Manual calculation is enabled. Saving clears cached results. Recalculate in your spreadsheet app.";
 
-/// An array formula belongs to its entire rectangle, even where the XML
-/// has no cell element. Visit only the pending edits inside each rectangle.
-/// Overwriting the anchor with explicit consent releases its followers.
+/// The anchor and final result cell are inclusive, in one-based worksheet
+/// coordinates. What-If tables store input addresses separately in r1/r2.
+fn result_range(f: &quick_xml::events::BytesStart<'_>) -> Result<Option<[u32; 4]>, String> {
+    let mut grouped = false;
+    let mut range = None;
+    for attr in f.attributes() {
+        let attr = attr.map_err(|e| e.to_string())?;
+        let value = attr
+            .normalized_value(NORMALIZE_XML_VERSION)
+            .map_err(|e| e.to_string())?;
+        match attr.key.as_ref() {
+            b"t" => grouped = matches!(value.as_ref(), "array" | "dataTable"),
+            b"ref" => range = Some(value.replace('$', "")),
+            _ => {}
+        }
+    }
+    if !grouped {
+        return Ok(None);
+    }
+    let Some(range) = range else { return Ok(None) };
+    let (first, last) = range.split_once(':').unwrap_or((&range, &range));
+    let (left, top) = parse_cell_ref(first)
+        .filter(|&(c, r)| c > 0 && r > 0)
+        .ok_or("Invalid formula anchor")?;
+    let (right, bottom) = parse_cell_ref(last)
+        .filter(|&(c, r)| c >= left && r >= top && c <= 16_384 && r <= 1_048_576)
+        .ok_or("Invalid formula result range")?;
+    Ok(Some([left, top, right, bottom]))
+}
+
+/// Grouped results belong to their anchor even without a cell element.
+/// Visit only pending edits. Replacing the anchor with consent releases them.
 fn hold_array_followers(
     xml: &[u8],
     sheet: &str,
@@ -1028,38 +1134,9 @@ fn hold_array_followers(
     loop {
         match reader.read_event().map_err(|e| e.to_string())? {
             Event::Start(f) | Event::Empty(f) if f.local_name().as_ref() == b"f" => {
-                let mut array = false;
-                let mut range = None;
-                for attr in f.attributes() {
-                    let attr = attr.map_err(|e| e.to_string())?;
-                    match attr.key.as_ref() {
-                        b"t" => {
-                            array = attr
-                                .normalized_value(NORMALIZE_XML_VERSION)
-                                .map_err(|e| e.to_string())?
-                                .as_ref()
-                                == "array"
-                        }
-                        b"ref" => {
-                            range = Some(
-                                attr.normalized_value(NORMALIZE_XML_VERSION)
-                                    .map_err(|e| e.to_string())?
-                                    .replace('$', ""),
-                            )
-                        }
-                        _ => {}
-                    }
-                }
-                if !array {
-                    continue;
-                }
-                let Some((first, last)) = range.as_deref().and_then(|r| r.split_once(':')) else {
+                let Some([left, top, right, bottom]) = result_range(&f)? else {
                     continue;
                 };
-                let (left, top) = parse_cell_ref(first).ok_or("Invalid array formula anchor")?;
-                let (right, bottom) = parse_cell_ref(last)
-                    .filter(|&(c, r)| c >= left && r >= top)
-                    .ok_or("Invalid array formula range")?;
                 if overwrite_formulas && edits.get(&top).is_some_and(|row| row.contains_key(&left))
                 {
                     continue;
@@ -1202,6 +1279,7 @@ fn ensure_workbook_full_calc_on_load(xml: &[u8]) -> Result<Vec<u8>, String> {
 fn clear_formula_caches(
     xml: &[u8],
     sheet_name: &str,
+    budget: &mut FormulaBudget,
 ) -> Result<Option<(Vec<u8>, Vec<(String, u32, u32, String)>)>, String> {
     use quick_xml::events::{BytesEnd, BytesStart, Event};
     use std::collections::HashMap;
@@ -1213,7 +1291,7 @@ fn clear_formula_caches(
     let mut cleared = Vec::new();
     // Shared-formula anchors by `si`, for the cells that only point at one.
     let mut masters: HashMap<String, SharedFormulaMaster> = HashMap::new();
-    // Only the top-left cell of an array carries an <f>. Its ref covers
+    // Only the anchor of an array or data table carries an <f>. Its ref covers
     // cached results in the following cells. Keep ranges, never materialize
     // every coordinate in an untrusted workbook.
     let mut arrays: Vec<(u32, u32, u32)> = Vec::new();
@@ -1277,8 +1355,7 @@ fn clear_formula_caches(
                             let mut shared = None;
                             let mut has_ref = false;
                             let mut is_shared = false;
-                            let mut is_array = false;
-                            let mut range = None;
+
                             for attr in t.attributes().flatten() {
                                 let value = attr
                                     .normalized_value(NORMALIZE_XML_VERSION)
@@ -1286,29 +1363,19 @@ fn clear_formula_caches(
                                 match attr.key.as_ref() {
                                     b"t" => {
                                         is_shared = value.as_ref() == "shared";
-                                        is_array = value.as_ref() == "array";
                                     }
                                     b"si" => shared = Some(value.into_owned()),
                                     b"ref" => {
                                         has_ref = true;
-                                        range = Some(value.into_owned());
                                     }
                                     _ => {}
                                 }
                             }
-                            if is_array && let Some(range) = range {
-                                let range = range.replace('$', "");
-                                if let Some((first, last)) = range.split_once(':') {
-                                    let Some((right, bottom)) = parse_cell_ref(last)
-                                        .filter(|&(right, bottom)| right >= col && bottom >= row)
-                                    else {
-                                        return Err("Invalid array formula range".into());
-                                    };
-                                    if parse_cell_ref(first) != Some((col, row)) {
-                                        return Err("Invalid array formula anchor".into());
-                                    }
-                                    arrays.push((col, right, bottom));
+                            if let Some([left, top, right, bottom]) = result_range(t)? {
+                                if (left, top) != (col, row) {
+                                    return Err("Invalid formula result anchor".into());
                                 }
+                                arrays.push((col, right, bottom));
                             }
                             formula = Some((String::new(), shared.filter(|_| is_shared), has_ref));
                             if matches!(inner, Event::Start(_)) {
@@ -1405,6 +1472,7 @@ fn clear_formula_caches(
                     .map_err(|e| e.to_string())?;
                 let shown = match shared {
                     Some(si) if has_ref && !text.is_empty() => {
+                        budget.charge(text.len())?;
                         masters.insert(
                             si,
                             SharedFormulaMaster {
@@ -1424,6 +1492,12 @@ fn clear_formula_caches(
                     }),
                     _ => text,
                 };
+                budget.charge(
+                    shown
+                        .len()
+                        .saturating_add(sheet_name.len())
+                        .saturating_add(std::mem::size_of::<(String, u32, u32, String)>()),
+                )?;
                 cleared.push((sheet_name.to_string(), row, col, shown));
                 buf.clear();
                 continue;
@@ -2150,6 +2224,7 @@ fn collect_replaced_shared_masters(
 fn materialize_orphaned_shared_formulas(
     xml: &[u8],
     replaced_masters: &std::collections::HashMap<String, SharedFormulaMaster>,
+    budget: &mut FormulaBudget,
 ) -> Result<Vec<u8>, String> {
     use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
 
@@ -2274,6 +2349,7 @@ fn materialize_orphaned_shared_formulas(
                         col as i64 - master.col as i64,
                         row as i64 - master.row as i64,
                     );
+                    budget.charge(shifted.len())?;
                     write_standalone_f(&mut writer, e, &shifted)?;
                 } else {
                     writer.write_event(ev).map_err(|e| e.to_string())?;
@@ -2324,6 +2400,7 @@ fn materialize_orphaned_shared_formulas(
                     } else {
                         inner_text
                     };
+                    budget.charge(formula.len())?;
                     write_standalone_f(&mut writer, &tag_owned, &formula)?;
                 } else {
                     writer.write_event(ev).map_err(|e| e.to_string())?;
@@ -2351,6 +2428,7 @@ fn patch_worksheet_xml(
     sheet_name: &str,
     mut pending_rows: std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
     overwrite_formulas: bool,
+    budget: &mut FormulaBudget,
 ) -> Result<WorksheetPatch, String> {
     use quick_xml::events::{BytesEnd, Event};
 
@@ -2624,7 +2702,7 @@ fn patch_worksheet_xml(
 
     let mut xml = writer.into_inner();
     if !replaced_masters.is_empty() {
-        xml = materialize_orphaned_shared_formulas(&xml, &replaced_masters)?;
+        xml = materialize_orphaned_shared_formulas(&xml, &replaced_masters, budget)?;
     }
     Ok(WorksheetPatch {
         xml,
@@ -2898,13 +2976,59 @@ impl From<calamine::Error> for WorkbookError {
     }
 }
 
+/// Calamine reports a grouped formula as a normal formula, without its
+/// result rectangle. Read just the bounds so cleared or absent followers
+/// remain addressable on reopen, even for recovery of pending edits.
+fn xlsx_result_bounds(path: &Path) -> std::io::Result<std::collections::HashMap<String, [u32; 4]>> {
+    use quick_xml::events::Event;
+    use std::io::Error;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path)?).map_err(Error::other)?;
+    let parts = resolve_xlsx_sheet_paths(&mut archive).map_err(Error::other)?;
+    let mut bounds = std::collections::HashMap::new();
+    for (name, part) in parts {
+        let Ok(file) = archive.by_name(&part) else {
+            continue;
+        };
+        let mut reader = quick_xml::Reader::from_reader(std::io::BufReader::new(file));
+        let mut buf = Vec::new();
+        let mut extent = None;
+        let mut data = false;
+        loop {
+            match reader.read_event_into(&mut buf).map_err(Error::other)? {
+                Event::Start(e) if e.local_name().as_ref() == b"sheetData" => data = true,
+                Event::End(e) if e.local_name().as_ref() == b"sheetData" => break,
+                Event::Start(f) | Event::Empty(f) if data && f.local_name().as_ref() == b"f" => {
+                    if let Some([left, top, right, bottom]) =
+                        result_range(&f).map_err(Error::other)?
+                    {
+                        let [r0, c0, r1, c1] =
+                            extent.get_or_insert([top - 1, left - 1, bottom - 1, right - 1]);
+                        *r0 = (*r0).min(top - 1);
+                        *c0 = (*c0).min(left - 1);
+                        *r1 = (*r1).max(bottom - 1);
+                        *c1 = (*c1).max(right - 1);
+                    }
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        if let Some(rect) = extent {
+            bounds.insert(name, rect);
+        }
+    }
+    Ok(bounds)
+}
+
 /// The dense extent `(rows, columns)` of a sheet's values, from its cells
 /// streamed one at a time, so measuring it allocates nothing per cell.
 /// calamine builds the range from the first to the last non-empty cell.
 fn streamed_extent<E>(
+    results: Option<[u32; 4]>,
     mut next: impl FnMut() -> Result<Option<(u32, u32, bool)>, E>,
 ) -> Result<(u64, u64), E> {
-    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    let mut bounds = results.map(|[r0, c0, r1, c1]| (r0, r1, c0, c1));
     while let Some((r, c, empty)) = next()? {
         if empty {
             continue;
@@ -2938,10 +3062,19 @@ fn open_calamine(
     })
 }
 
-fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>, WorkbookError> {
+fn read_calamine_workbook(
+    path: &Path,
+    kind: SheetKind,
+    budget: &mut FormulaBudget,
+) -> Result<Vec<SheetData>, WorkbookError> {
     use calamine::{Data, DataRef, Reader};
     use std::collections::HashMap;
     let mut workbook = open_calamine(path, kind)?;
+    let result_bounds = if matches!(workbook, calamine::Sheets::Xlsx(_)) {
+        xlsx_result_bounds(path).map_err(WorkbookError::TooLarge)?
+    } else {
+        HashMap::new()
+    };
     // The xlsx number formats croft shows (#1004), one per entry of the
     // style palette calamine read with the workbook. Cells refer to them by
     // index. Only sheets with supported formats need the sparse style reader.
@@ -2949,6 +3082,7 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
     let sheet_names = workbook.sheet_names();
     let mut out: Vec<SheetData> = Vec::with_capacity(sheet_names.len());
     for name in sheet_names {
+        let result_bounds = result_bounds.get(&name).copied();
         // Absolute (row, col) -> palette index of each number cell whose
         // style has a format croft shows, keyed before the grid is shifted.
         let mut formatted: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2971,26 +3105,38 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
                 });
                 let any_format = formats.iter().any(Option::is_some);
                 let mut shared = std::collections::HashMap::new();
-                let Ok(extent) = streamed_extent(|| {
-                    r.next_cell_with_formula_metadata().map(|c| {
-                        c.map(|c| {
-                            let (row, col) = c.pos;
-                            let empty = matches!(c.value, DataRef::Empty);
-                            let formula = c
-                                .formula
-                                .and_then(|f| xlsx_formula_text(&mut shared, c.pos, f, empty));
-                            let shown = match formula {
-                                Some(f) if (uncached.len() as u64) < MAX_SHEET_CELLS => {
-                                    uncached.push((row, col, f));
-                                    true
-                                }
-                                _ => false,
-                            };
-                            (row, col, empty && !shown)
-                        })
-                    })
-                }) else {
-                    continue;
+                let measured: Result<_, Option<String>> = streamed_extent(result_bounds, || {
+                    let Some(c) = r.next_cell_with_formula_metadata().map_err(|_| None)? else {
+                        return Ok(None);
+                    };
+                    let (row, col) = c.pos;
+                    let empty = matches!(c.value, DataRef::Empty);
+                    let mut shown = false;
+                    if let Some(f) = c.formula {
+                        if let calamine::XlsxFormulaMetadata::Shared { formula, .. } = &f {
+                            budget.charge(formula.len()).map_err(Some)?;
+                        }
+                        if let Some(text) = xlsx_formula_text(&mut shared, c.pos, f, empty) {
+                            budget
+                                .charge(text.len().saturating_add(std::mem::size_of::<(
+                                    u32,
+                                    u32,
+                                    String,
+                                )>(
+                                )))
+                                .map_err(Some)?;
+                            uncached.push((row, col, text));
+                            shown = true;
+                        }
+                    }
+                    Ok(Some((row, col, empty && !shown)))
+                });
+                let extent = match measured {
+                    Ok(extent) => extent,
+                    Err(None) => continue,
+                    Err(Some(msg)) => {
+                        return Err(WorkbookError::TooLarge(std::io::Error::other(msg)));
+                    }
                 };
                 drop(r);
                 // Calamine exposes formula metadata and style IDs through
@@ -3011,7 +3157,7 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
                 let Ok(mut r) = x.worksheet_cells_reader(&name) else {
                     continue;
                 };
-                let Ok(extent) = streamed_extent(|| {
+                let Ok(extent) = streamed_extent(None, || {
                     r.next_cell().map(|c| {
                         c.map(|c| {
                             let (row, col) = c.get_position();
@@ -3069,8 +3215,8 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             }
             rows.push(shown);
         }
-        if !uncached.is_empty() {
-            (origin, rows) = place_uncached_formulas(origin, rows, uncached);
+        if !uncached.is_empty() || result_bounds.is_some() {
+            (origin, rows) = place_uncached_formulas(origin, rows, uncached, result_bounds);
         }
         let raw_values = raw_values
             .into_iter()
@@ -3154,6 +3300,7 @@ fn place_uncached_formulas(
     origin: (u32, u32),
     rows: Vec<Vec<String>>,
     formulas: Vec<(u32, u32, String)>,
+    results: Option<[u32; 4]>,
 ) -> ((u32, u32), Vec<Vec<String>>) {
     let width = rows.first().map_or(0, Vec::len);
     let values = !rows.is_empty() && width > 0;
@@ -3165,7 +3312,10 @@ fn place_uncached_formulas(
             origin.1 + width as u32 - 1,
         )
     });
-    for &(r, c, _) in &formulas {
+    let corners = results
+        .into_iter()
+        .flat_map(|[r0, c0, r1, c1]| [(r0, c0), (r1, c1)]);
+    for (r, c) in formulas.iter().map(|&(r, c, _)| (r, c)).chain(corners) {
         bounds = Some(match bounds {
             None => (r, c, r, c),
             Some((r0, c0, r1, c1)) => (r0.min(r), c0.min(c), r1.max(r), c1.max(c)),
@@ -4285,7 +4435,8 @@ pub(crate) mod tests {
         edits.insert(3, BTreeMap::from([(1, String::from("42"))]));
         edits.insert(4, BTreeMap::from([(1, String::from("true"))]));
 
-        let patch = patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        let patch =
+            patch_worksheet_xml(xml, "Sheet1", edits, false, &mut FormulaBudget::new()).unwrap();
         assert_eq!(patch.written, 3);
         assert!(patch.formula_skipped.is_empty());
         assert_strict_xml_valid(&patch.xml);
@@ -4310,7 +4461,14 @@ pub(crate) mod tests {
 <x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
         let mut sd_edits = BTreeMap::new();
         sd_edits.insert(1, BTreeMap::from([(1, String::from("Hi"))]));
-        let patch2 = patch_worksheet_xml(empty_sd, "Sheet1", sd_edits, false).unwrap();
+        let patch2 = patch_worksheet_xml(
+            empty_sd,
+            "Sheet1",
+            sd_edits,
+            false,
+            &mut FormulaBudget::new(),
+        )
+        .unwrap();
         assert_eq!(patch2.written, 1);
         assert_strict_xml_valid(&patch2.xml);
         let out2_str = String::from_utf8(patch2.xml).unwrap();
@@ -4344,7 +4502,8 @@ pub(crate) mod tests {
             ]),
         );
 
-        let patch = patch_worksheet_xml(xml, "Sheet1", edits, false).unwrap();
+        let patch =
+            patch_worksheet_xml(xml, "Sheet1", edits, false, &mut FormulaBudget::new()).unwrap();
         assert_eq!(patch.written, 2, "A2 and D2 written; formula C2 skipped");
         assert_eq!(patch.formula_skipped, vec![String::from("Sheet1!C2")]);
         assert!(!patch.formula_overwritten);
@@ -4926,6 +5085,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn xlsx_data_table_invalidates_only_its_results() {
+        let xml = br#"<worksheet><sheetData><row r="2"><c r="B2"><v>41</v></c><c r="C2"><f t="dataTable" ref="$C$2:$D$3" r1="B2"/><v>4</v></c><c r="D2"><v>6</v></c></row><row r="3"><c r="B3"><v>42</v></c><c r="C3"><v>8</v></c><c r="D3"><v>10</v></c></row><row r="4"><c r="C4"><v>12</v></c></row></sheetData></worksheet>"#;
+        let (saved, cleared) = clear_formula_caches(xml, "Report", &mut FormulaBudget::new())
+            .unwrap()
+            .unwrap();
+        let xml = String::from_utf8(saved).unwrap();
+        assert!(xml.contains(r#"t="dataTable""#));
+        assert_eq!(
+            cleared
+                .iter()
+                .map(|(_, r, c, _)| (*r, *c))
+                .collect::<Vec<_>>(),
+            [(2, 3), (2, 4), (3, 3), (3, 4)]
+        );
+        assert_eq!(xml.matches("<v>").count(), 3);
+        for n in [41, 42, 12] {
+            assert!(xml.contains(&format!("<v>{n}</v>")));
+        }
+    }
+
+    #[test]
+    fn xlsx_empty_result_ranges_count_towards_the_grid_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.xlsx");
+        for kind in ["array", "dataTable"] {
+            xlsx_with(
+                &path,
+                &format!(
+                    r#"<row r="1"><c r="A1"><f t="{kind}" ref="A1:XFD1048576">1</f></c></row>"#
+                ),
+            );
+            assert!(open_sheet(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn xlsx_shared_formulas_respect_one_budget_per_workbook_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.xlsx");
+        let cells = r#"<row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>3</v></c><c r="B2"><f t="shared" ref="B2:B4" si="1">A2+A2+A2+A2+A2</f></c></row><row r="3"><c r="B3"><f t="shared" si="1"/></c></row><row r="4"><c r="B4"><f t="shared" si="1"/></c></row>"#;
+        xlsx_with(&path, cells);
+        assert!(matches!(
+            read_calamine_workbook(&path, SheetKind::Xlsx, &mut FormulaBudget(90)),
+            Err(WorkbookError::TooLarge(_))
+        ));
+        xlsx_with(
+            &path,
+            &cells
+                .replace("</f>", "</f><v>15</v>")
+                .replace(r#"si="1"/>"#, r#"si="1"/><v>15</v>"#),
+        );
+        let mut view = open_sheet(&path).unwrap();
+        view.sheets[0].set_cell(0, 0, String::from("8"));
+        view.cell_edits.push((0, 0, 0));
+        let original = std::fs::read(&path).unwrap();
+        let err = save_xlsx_snapshot(
+            &path,
+            &view.sheets,
+            &view.cell_edits,
+            false,
+            false,
+            &original,
+            &mut FormulaBudget(130),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("formula memory limit"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(view.cell_edits, [(0, 0, 0)]);
+    }
+
+    #[test]
     fn xlsx_manual_calculation_is_detected_and_preserved() {
         let xml = br#"<workbook><calcPr calcMode="manual"/></workbook>"#;
         assert!(workbook_manual_calculation(xml).unwrap());
@@ -4940,7 +5171,9 @@ pub(crate) mod tests {
     #[test]
     fn xlsx_array_followers_lose_cached_results_but_not_neighboring_values() {
         let xml = br#"<worksheet><sheetData><row r="2"><c r="C2"><f t="array" ref="C2:D3">A2:B3*2</f><v>4</v></c><c r="D2"><v>6</v></c></row><row r="3"><c r="B3"><v>42</v></c><c r="C3"><v>8</v></c><c r="D3"><v>10</v></c></row><row r="4"><c r="C4"><v>12</v></c></row></sheetData></worksheet>"#;
-        let (saved, cleared) = clear_formula_caches(xml, "Report").unwrap().unwrap();
+        let (saved, cleared) = clear_formula_caches(xml, "Report", &mut FormulaBudget::new())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             cleared
                 .iter()
@@ -5205,7 +5438,9 @@ pub(crate) mod tests {
 </worksheet>"#;
 
         let edits = BTreeMap::from([(2u32, BTreeMap::from([(2u32, "999".to_string())]))]);
-        let patch = patch_worksheet_xml(sheet_xml, "Sheet1", edits, true).unwrap();
+        let patch =
+            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true, &mut FormulaBudget::new())
+                .unwrap();
         assert_eq!(patch.written, 1);
         assert!(patch.formula_skipped.is_empty());
         assert!(patch.formula_overwritten);
@@ -5248,7 +5483,14 @@ pub(crate) mod tests {
   </sheetData>
 </worksheet>"#;
         let edits = BTreeMap::from([(3u32, BTreeMap::from([(1u32, "777".to_string())]))]);
-        let patch = patch_worksheet_xml(implicit_xml, "Sheet1", edits, true).unwrap();
+        let patch = patch_worksheet_xml(
+            implicit_xml,
+            "Sheet1",
+            edits,
+            true,
+            &mut FormulaBudget::new(),
+        )
+        .unwrap();
         assert_eq!(patch.written, 1);
         assert!(patch.formula_skipped.is_empty());
         assert!(patch.formula_overwritten);
