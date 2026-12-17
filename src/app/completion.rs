@@ -1021,6 +1021,35 @@ impl App {
         }
     }
 
+    /// An incompatible local seat must not silently redirect the buffer
+    /// to the cloud just because an API key also exists.
+    pub(super) fn inline_model_for_record(
+        record: Option<crate::session::PairRecord>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<crate::inline_complete::Config, String> {
+        let local = if let Some(r) =
+            record.filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
+        {
+            let url = r
+                .base_url
+                .unwrap_or_else(|| String::from("http://localhost:11434"));
+            if r.tuning
+                .api
+                .as_deref()
+                .is_some_and(|api| api.eq_ignore_ascii_case("openai"))
+                || crate::pair::local::learned_openai(&url)
+            {
+                return Err(String::from(
+                    "the active local navigator uses an unsupported API for inline suggestions",
+                ));
+            }
+            Some((url, r.model))
+        } else {
+            None
+        };
+        crate::inline_complete::resolve(local, env)
+    }
+
     /// Resolve the inline-suggestions model backend for this workspace: only an
     /// active (`enabled`) local `croft pair` seat (`local` or `ollama`) takes
     /// precedence over `ANTHROPIC_API_KEY` (#1045).
@@ -1028,36 +1057,10 @@ impl App {
         &self,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<crate::inline_complete::Config, String> {
-        let local = crate::session::read_pair_record(&self.pair.record_path)
-            .filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
-                // The inline worker only speaks /v1/messages and has no
-                // fallback to /v1/chat/completions. A record that says its
-                // server is OpenAI-wire (`api = "openai"`), or one the
-                // navigator already found to be (its /v1/messages is a 404),
-                // is left out; it would fail every request. An unpinned
-                // record keeps its local server (an ollama record is written
-                // that way), so a local user's code never goes to the cloud
-                // because of a pin they did not make.
-                .filter(|r| {
-                    let pinned_openai = r
-                        .tuning
-                        .api
-                        .as_deref()
-                        .is_some_and(|a| a.eq_ignore_ascii_case("openai"));
-                    let learned_openai = r
-                        .base_url
-                        .as_deref()
-                        .is_some_and(crate::pair::local::learned_openai);
-                    !pinned_openai && !learned_openai
-                })
-            .map(|r| {
-                (
-                    r.base_url
-                        .unwrap_or_else(|| String::from("http://localhost:11434")),
-                    r.model,
-                )
-            });
-        crate::inline_complete::resolve(local, env)
+        Self::inline_model_for_record(
+            crate::session::read_pair_record(&self.pair.record_path),
+            env,
+        )
     }
 
     /// Resolve the inline-suggestions model again once the pair record
@@ -1357,17 +1360,21 @@ impl App {
         if worker.is_stopped() {
             return changed;
         }
-        // The record poll runs only once a second. Recheck the local
-        // destination on the submission path, after the typing debounce,
-        // so a disabled seat cannot receive one last prompt.
-        if matches!(
+        // The record poll runs only once a second. Between polls an active
+        // local seat can replace the cloud destination, or become incompatible.
+        // Verify the destination before constructing a prompt with buffer text.
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        let check_destination = matches!(
             config.backend,
             crate::inline_complete::Backend::Local { .. }
-        ) && self
-            .resolve_inline_model(|k| std::env::var(k).ok())
+        ) || record
             .as_ref()
-            .ok()
-            != Some(config)
+            .is_some_and(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()));
+        if check_destination
+            && Self::inline_model_for_record(record, |k| std::env::var(k).ok())
+                .as_ref()
+                .ok()
+                != Some(config)
         {
             return self.refresh_inline_model(|k| std::env::var(k).ok()) || changed;
         }

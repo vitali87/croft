@@ -2479,6 +2479,32 @@ fn tick_inline_until(app: &mut App, what: &str, mut done: impl FnMut(&App) -> bo
     });
 }
 
+#[test]
+fn a_local_only_record_stops_a_cached_cloud_job_before_submission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_paused_for_inline(tmp.path(), crate::inline_complete::Worker::spawn());
+    app.pair.record_path = tmp.path().join("local.pair.json");
+    let local = crate::session::PairRecord {
+        model: Some("test".into()),
+        name: "navigator".into(),
+        enabled: true,
+        task: None,
+        provider: Some("local".into()),
+        base_url: Some("http://localhost:11434".into()),
+        context: None,
+        tuning: crate::session::PairTuning {
+            api: Some("openai".into()),
+            ..Default::default()
+        },
+    };
+    crate::session::write_pair_record(&app.pair.record_path, &local).unwrap();
+    let before = app.inline_next_id;
+    app.tick_inline_complete();
+    assert_eq!(app.inline_next_id, before);
+    assert!(app.inline_config.is_none());
+    assert!(app.inline_job.is_none());
+}
+
 /// Inline completion HTTP lifecycle (#607): after a pause, a Claude request
 /// carries headers and `<CURSOR>`, Tab accepts the ghost text, and a failed
 /// request is not re-asked while the caret stays put.
@@ -3890,6 +3916,16 @@ fn inline_suggestions_keep_an_unpinned_local_record_and_skip_an_openai_one() {
     app.inline_config = None;
     app.inline_enabled = false;
     crate::session::write_pair_record(&path, &record(Some("openai"))).unwrap();
+    let key = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| String::from("sk-test"));
+    assert!(App::inline_model_for_record(Some(record(Some("openai"))), key).is_err());
+    let mut disabled = record(Some("openai"));
+    disabled.enabled = false;
+    assert!(matches!(
+        App::inline_model_for_record(Some(disabled), key)
+            .unwrap()
+            .backend,
+        crate::inline_complete::Backend::Claude { .. }
+    ));
     app.toggle_inline_suggestions();
     assert!(!matches!(
         app.inline_config.as_ref().map(|c| &c.backend),
