@@ -1,0 +1,1 @@
+fix: Editor and terminal Find each remember their own Match Case, Whole Word and Regex settings. Click the buttons or use Alt+C, Alt+W and Alt+R. Invalid patterns show the regex error. Replace also offers Preserve Case with Alt+P.
