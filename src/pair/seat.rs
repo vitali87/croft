@@ -86,6 +86,24 @@ impl Pilot {
         }
     }
 
+    /// Invalidate queued turns and future commits immediately, without
+    /// waiting for a relay write or a history flush on the UI thread.
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            state.cancelled = true;
+        }
+    }
+
+    /// Drain any in-flight history commit and roll back before a replacement
+    /// can take the seat. Both operations can block and belong on the worker.
+    pub(crate) fn retire(&self) {
+        history::retire(&self.stop);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        revert_region(&mut st);
+    }
+
     /// Tear the seat down: leave no stream badge behind, hang up, then reap.
     /// Claude: the real CLI does not reliably exit on stdin EOF (MCP
     /// teardown lingers), and the reader joins only when claude's stdout
@@ -95,18 +113,18 @@ impl Pilot {
     /// detached, not joined, because a mid-stream HTTP read can take minutes
     /// — the armed `cancelled` flag guarantees it applies nothing more.
     pub(crate) fn shutdown(self) {
+        self.retire();
+        self.shutdown_retired();
+    }
+
+    pub(crate) fn shutdown_retired(self) {
         let Pilot {
-            state,
+            state: _,
             sink,
             turn_rx: _,
-            stop,
+            stop: _,
             transport,
         } = self;
-        {
-            let mut st = state.lock().unwrap();
-            revert_region(&mut st);
-        }
-        history::retire(&stop);
         match transport {
             Transport::Claude {
                 mut guard,
@@ -133,8 +151,6 @@ impl Pilot {
                 let _ = reader.join();
             }
             Transport::Local { pump } => {
-                // Nothing from a still-draining stream may land after this.
-                state.lock().unwrap().cancelled = true;
                 drop(sink); // closes the turn queue; the worker exits after its stream
                 let _ = pump.join();
             }
@@ -273,7 +289,7 @@ pub(crate) fn seat_local(
     let session = connect_session(socket, name)?;
     let state = Arc::new(Mutex::new(PairState::new(session, events)));
     let stop = Arc::new(AtomicBool::new(false));
-    let (turns_tx, turns_rx) = std::sync::mpsc::channel::<String>();
+    let (turns_tx, turns_rx) = std::sync::mpsc::channel::<(String, crate::session::PairTuning)>();
     let (end_tx, turn_rx) = std::sync::mpsc::channel::<TurnEnd>();
     let sink = TurnSink::Local(turns_tx);
 
@@ -295,13 +311,20 @@ pub(crate) fn seat_local(
             // No fit here: a window can only be fitted with the new user
             // turn in place, or a trim could leave an assistant reply
             // without its question at the head of the conversation.
-            while let Ok(body) = turns_rx.recv() {
+            while let Ok((body, tuning)) = turns_rx.recv() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                local::configure(&tuning);
                 messages.push(json!({ "role": "user", "content": body }));
+                // One reserve per turn, read once: the fit and the reply
+                // ceiling must agree even if the tuning is rewritten between.
+                let reserve = context.map(context::reserve);
                 if let Some(limit) = context {
                     // Fit a copy: a turn that cannot fit even alone is refused
                     // and must leave the saved conversation as it was.
                     let mut fitted = messages.clone();
-                    let verdict = context::fit(&system, &mut fitted, limit);
+                    let verdict = context::fit(&system, &mut fitted, limit, reserve.unwrap_or(0));
                     if !matches!(verdict, context::Fit::TooBig { .. }) {
                         messages = fitted;
                     }
@@ -334,9 +357,11 @@ pub(crate) fn seat_local(
                         context::Fit::Ok { .. } => {}
                     }
                 }
-                let max_tokens = match context {
-                    Some(limit) => (context::reserve(limit) as u64).clamp(1, local::MAX_TOKENS),
-                    None => local::MAX_TOKENS,
+                // The reply may not outgrow what the window kept for it (an
+                // explicit larger cap is lowered to this, never raised).
+                let ceiling = match reserve {
+                    Some(r) => (r as u64).max(1),
+                    None => u64::MAX,
                 };
                 // The turn reports its end here first: the history is
                 // committed BEFORE the host hears "done", so a REPL that
@@ -349,7 +374,7 @@ pub(crate) fn seat_local(
                     &mut messages,
                     &state,
                     &inner_tx,
-                    max_tokens,
+                    ceiling,
                 );
                 // A seat retired mid-request (toggled off, maybe on again)
                 // must not overwrite what its replacement has saved since:

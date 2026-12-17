@@ -816,6 +816,8 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             task: None,
             provider: None,
             base_url: None,
+            api: None,
+            max_tokens: None,
             context: None,
             off: false,
             repl: false,
@@ -847,6 +849,8 @@ fn parses_pair_subcommand_flags_repl_task_and_providers() {
             provider: None,
             base_url: None,
             context: None,
+            api: None,
+            max_tokens: None,
             off: false,
             repl: true,
         }) => {

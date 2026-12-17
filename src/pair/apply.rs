@@ -73,7 +73,10 @@ pub(super) fn apply_fence_event(state: &Mutex<PairState>, event: FenceEvent) {
             }
             if wait_live(state, &file) {
                 let mut st = state.lock().unwrap();
-                open_region(&mut st, &file, start, end);
+                // Cancellation can land while the file is bootstrapping.
+                if !st.cancelled {
+                    open_region(&mut st, &file, start, end);
+                }
             } else {
                 state.lock().unwrap().discarding = true;
                 diag(

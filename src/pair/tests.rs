@@ -2151,14 +2151,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
@@ -2503,6 +2518,118 @@ fn a_yield_after_a_reply_still_discards_edits() {
     drop(host);
 }
 
+/// A busy endpoint (503) is asked again after a pause instead of failing the
+/// turn; the second attempt's stream is the answer.
+#[test]
+fn a_busy_endpoint_is_retried_before_the_turn_fails() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let ok_body = format!(
+        "event: content_block_delta\ndata: {}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fine"}})
+    );
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(h) = text.find("\r\n\r\n") {
+                    let cl = text[..h]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= h + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            served += 1;
+            let resp = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\nbusy"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{ok_body}"
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes());
+        }
+        served
+    });
+    let (turn_tx, turn_rx) = std::sync::mpsc::channel();
+    let mut messages = vec![json!({ "role": "user", "content": "hi" })];
+    state.lock().unwrap().turn_active = true;
+    local::stream_turn_until(
+        &base_url,
+        "test-model",
+        PAIR_SYSTEM_PROMPT,
+        &mut messages,
+        &state,
+        &turn_tx,
+        Instant::now() + Duration::from_secs(30),
+    );
+    assert_eq!(server.join().unwrap(), 2, "asked twice");
+    let end = turn_rx.try_recv().expect("turn ended");
+    assert!(!end.is_error, "the retry answered: {}", end.text);
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
+}
+
+/// A window too small for the usual reserve leaves the answer a quarter of
+/// it, and that is what the request may ask for.
+#[test]
+fn a_small_context_window_caps_the_reply_it_asks_for() {
+    assert_eq!(context::reserve(4096), 1024);
+    assert_eq!(context::reserve(131_072), 8192);
+}
+
+/// Context accounting: nothing happens under the limit; over it the oldest
+/// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
+/// alone is reported, not sent.
+#[test]
+fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
+    use super::context::*;
+    use serde_json::json;
+    let big = "x".repeat(30_000); // ~10k tokens
+    let mk = |role: &str, text: &str| json!({ "role": role, "content": text });
+    let mut m = vec![
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", &big),
+        mk("assistant", "ok"),
+        mk("user", "now"),
+    ];
+    assert!(matches!(
+        fit("sys", &mut m.clone(), 100_000, 8192),
+        Fit::Ok { .. }
+    ));
+    // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
+    let r = fit("sys", &mut m, 24_000, 6_000);
+    assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
+    assert_eq!(m.last().unwrap()["content"], "now");
+    assert_eq!(m[0]["role"], "user");
+    assert!(estimate("sys", &m) <= 18_000);
+    // A single turn bigger than the whole window is refused, and kept.
+    let mut one = vec![mk("user", &"y".repeat(300_000))];
+    assert!(matches!(
+        fit("sys", &mut one, 24_000, 6_000),
+        Fit::TooBig { .. }
+    ));
+    assert_eq!(one.len(), 1);
+    assert!(too_big_message(100_000, 24_000).contains("--context"));
+}
+
 /// `local` and the older `ollama` both seat a local endpoint; anything else
 /// is the claude CLI.
 #[test]
@@ -2523,6 +2650,19 @@ fn local_and_ollama_both_name_a_local_endpoint() {
         Provider::Claude
     );
     assert!(!crate::pair::is_local(None));
+}
+
+/// An OpenCode gateway wants a session header; no other host gets one, and a
+/// look-alike domain does not count.
+#[test]
+fn only_opencode_gateways_get_the_session_header() {
+    use local::wants_session_header as w;
+    assert!(w("https://opencode.ai/inference/go"));
+    assert!(w("https://api.opencode.ai/x"));
+    assert!(!w("http://localhost:11434"));
+    assert!(!w("https://notopencode.ai/x"));
+    assert!(!w("https://opencode.ai.evil.example/x"));
+    assert!(!w("https://evil.example/opencode.ai"));
 }
 
 /// History: trimming keeps the tail starting on a user message; saved local
@@ -2565,47 +2705,6 @@ fn pair_history_trims_roundtrips_and_picks_claude_flags() {
     assert!(claude_args_in(&sess, &cfg, Mode::Off).is_empty());
 }
 
-/// Context accounting: nothing happens under the limit; over it the oldest
-/// exchanges go first, whole, keeping the newest turn; a turn that cannot fit
-/// alone is reported, not sent.
-#[test]
-fn context_fit_trims_oldest_exchanges_and_refuses_oversized_turns() {
-    use super::context::*;
-    use serde_json::json;
-    let big = "x".repeat(30_000); // ~10k tokens
-    let mk = |role: &str, text: &str| json!({ "role": role, "content": text });
-    let mut m = vec![
-        mk("user", &big),
-        mk("assistant", "ok"),
-        mk("user", &big),
-        mk("assistant", "ok"),
-        mk("user", "now"),
-    ];
-    assert!(matches!(
-        fit("sys", &mut m.clone(), 100_000),
-        Fit::Ok { .. }
-    ));
-    // 24k window: reserve is a quarter (6k) -> 18k budget: one big turn fits.
-    let r = fit("sys", &mut m, 24_000);
-    assert!(matches!(r, Fit::Trimmed { .. }), "{r:?}");
-    assert_eq!(m.last().unwrap()["content"], "now");
-    assert_eq!(m[0]["role"], "user");
-    assert!(estimate("sys", &m) <= 18_000);
-    // A single turn bigger than the whole window is refused, and kept.
-    let mut one = vec![mk("user", &"y".repeat(300_000))];
-    assert!(matches!(fit("sys", &mut one, 24_000), Fit::TooBig { .. }));
-    assert_eq!(one.len(), 1);
-    assert!(too_big_message(100_000, 24_000).contains("--context"));
-}
-
-/// A window too small for the usual reserve leaves the answer a quarter of
-/// it, and that is what the request may ask for.
-#[test]
-fn a_small_context_window_caps_the_reply_it_asks_for() {
-    assert_eq!(context::reserve(4096), 1024);
-    assert_eq!(context::reserve(131_072), context::RESERVE_TOKENS);
-}
-
 /// History holds whole buffers: nobody else on the machine may read it.
 #[cfg(unix)]
 #[test]
@@ -2621,6 +2720,42 @@ fn saved_history_is_private_to_the_owner() {
     assert_eq!(mode(f.parent().unwrap()), 0o700);
     let leftovers = std::fs::read_dir(f.parent().unwrap()).unwrap().count();
     assert_eq!(leftovers, 1, "no temp file is left behind");
+}
+
+/// A base that already carries an API version keeps it (Gemini's
+/// `/v1beta/openai`, OpenAI-style `/v1`); a bare host or prefix gets `/v1`.
+#[test]
+fn the_endpoint_url_does_not_double_an_api_version() {
+    use local::endpoint_url as u;
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        u(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            chat
+        ),
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go/v1/", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("https://opencode.ai/inference/go", chat),
+        "https://opencode.ai/inference/go/v1/chat/completions"
+    );
+    assert_eq!(
+        u("http://localhost:11434", "/v1/messages"),
+        "http://localhost:11434/v1/messages"
+    );
+    assert_eq!(
+        u("https://api.example.com/v2", chat),
+        "https://api.example.com/v2/chat/completions"
+    );
+    // Not a version: names that merely start with a v.
+    assert_eq!(
+        u("https://host/vllm", chat),
+        "https://host/vllm/v1/chat/completions"
+    );
 }
 
 /// A retired seat's late write never lands over its replacement's, and a write

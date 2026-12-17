@@ -113,6 +113,24 @@ impl CollabState {
     }
 }
 
+/// A pair record's seat-defining fields: provider, server address, model and
+/// context window.
+pub(super) type SeatKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<usize>,
+);
+
+fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+    (
+        r.provider.clone(),
+        r.base_url.clone(),
+        r.model.clone(),
+        r.context,
+    )
+}
+
 /// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
 /// workspace's pair record, the single-host lock, the turn being streamed
 /// and the notes it left, and the proactive looks.
@@ -121,6 +139,11 @@ pub(super) struct PairState {
     /// host, seated while the workspace's pair record is enabled. Dropping
     /// it tears the seat down (revert, hang up, grace-kill).
     pub(super) host: Option<crate::pair_host::PairHost>,
+    /// What the seated host was built from (provider, server, model, window):
+    /// a record rewritten by ANOTHER window, or by `croft pair --context`,
+    /// changes it, and the window that hosts the navigator then replaces its
+    /// host.
+    pub(super) seated_for: Option<SeatKey>,
     /// Where the workspace's pair activation record lives. A field so tests
     /// point it at a tempdir instead of the real sessions dir.
     pub(super) record_path: PathBuf,
@@ -206,6 +229,7 @@ impl PairState {
     pub(super) fn new(root: &Path, proactive_navigator_enabled: bool) -> Self {
         Self {
             host: None,
+            seated_for: None,
             record_path: crate::session::pair_record_path(root),
             socket: crate::session::collab_socket_path(root),
             host_lock_path: crate::session::pair_host_lock_path(root),
@@ -1109,6 +1133,27 @@ impl App {
         }
     }
 
+    /// Tear down a seated host and what hangs off it: its parked caret, the
+    /// comment boxes, the turn counters.
+    fn drop_navigator_host(&mut self, host: crate::pair_host::PairHost) {
+        // Drop tears the seat down; its parked caret goes with it.
+        let sites = host.caret_sites();
+        self.collab.carets.retain(|s, _| !sites.contains(s));
+        drop(host);
+        self.pair.navigator_notes.clear();
+        self.pair.commentary_buf.clear();
+        self.pair.turn_origin = None;
+        // The turn counters die with the seat: leaking them made
+        // the NEXT seat's first TurnDone report a dead seat's notes.
+        self.pair.notes_this_turn = 0;
+        self.pair.last_noted_file = None;
+        self.pair.noted_files.clear();
+        self.pair.seated_for = None;
+        self.pair.reply_note = None;
+        self.reply_waiting = None;
+        self.editor.comment_focus = None;
+    }
+
     /// The resident navigator's activation check (docs/MULTIPLAYER.md):
     /// stat the workspace's pair record on a 1s cadence, seat or unseat the
     /// pilot on `enabled` transitions, and — on a plain launch with no
@@ -1135,8 +1180,14 @@ impl App {
         // observable transition. The record's BYTES are the signal (every
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
-        let raw = std::fs::read(&self.pair.record_path).ok();
-        if self.pair.last_record_raw != raw {
+        // An older croft's record moves over here, before the first read:
+        // only a missing record is worth the extra look.
+        let raw = std::fs::read(&self.pair.record_path).ok().or_else(|| {
+            crate::session::migrate_legacy_pair_record(&self.pair.record_path);
+            std::fs::read(&self.pair.record_path).ok()
+        });
+        let record_changed = self.pair.last_record_raw != raw;
+        if record_changed {
             if self.pair.last_record_raw.is_some() {
                 self.pair.navigator_down = false;
             }
@@ -1145,6 +1196,11 @@ impl App {
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        // The wire and reply cap travel with each turn. A different
+        // context window changes the seat itself.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(&r.tuning);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`
@@ -1156,29 +1212,33 @@ impl App {
             // spun the row (and woke the renderer) forever (#374 review).
             self.clear_problem_fix();
             if let Some(host) = self.pair.host.take() {
-                // Drop tears the seat down; its parked caret goes with it.
-                let sites = host.caret_sites();
-                self.collab.carets.retain(|s, _| !sites.contains(s));
-                self.pair.navigator_notes.clear();
-                self.pair.commentary_buf.clear();
-                self.pair.turn_origin = None;
-                // The turn counters die with the seat: leaking them made
-                // the NEXT seat's first TurnDone report a dead seat's notes.
-                self.pair.notes_this_turn = 0;
-                self.pair.last_noted_file = None;
-                self.pair.noted_files.clear();
-                // A replacement seat restarts note ids at 1: a reply target
-                // left here would append to an unrelated note.
-                self.pair.reply_note = None;
-                self.reply_waiting = None;
-                self.editor.comment_focus = None;
+                self.drop_navigator_host(host);
                 self.status = String::from("Navigator unseated");
                 return true;
             }
             return false;
         }
         if self.pair.host.is_some() {
-            return false;
+            // Another window may have chosen a different model or server in
+            // the shared record, or a new context window was saved: this one
+            // hosts the navigator, so it replaces its host (the single-host
+            // lock stays held).
+            let changed = record_changed
+                && record
+                    .as_ref()
+                    .is_some_and(|r| self.pair.seated_for.as_ref() != Some(&seat_key(r)));
+            if !changed {
+                return false;
+            }
+            if let Some(host) = self.pair.host.take() {
+                self.drop_navigator_host(host);
+            }
+            self.pair.navigator_down = false;
+        }
+        // A detached rollback may be blocked on the relay this very tick
+        // needs to drain. Leave the app responsive and retry on the next poll.
+        if crate::pair_host::retiring(&self.pair.socket) {
+            return record_changed;
         }
         // The pilot died or failed to seat: do not respawn it every second.
         // The user re-activates (off/on) to try again; a fresh croft retries.
@@ -1267,6 +1327,7 @@ impl App {
             )
             .with_context(record.context),
         };
+        crate::pair::local::configure(&record.tuning);
         #[cfg(test)]
         let spawned = match &self.pair.spawn_override {
             Some(spawn) => spawn(&cfg),
@@ -1281,6 +1342,7 @@ impl App {
                     host.title()
                 );
                 self.pair.host = Some(host);
+                self.pair.seated_for = Some(seat_key(&record));
             }
             Err(e) => {
                 self.status = format!("Navigator failed to seat: {e}");
@@ -1641,6 +1703,10 @@ impl App {
             // The declared window survives too: without it a toggled seat
             // stops trimming and refusing oversized turns.
             context: current.as_ref().and_then(|r| r.context),
+            tuning: current
+                .as_ref()
+                .map(|r| r.tuning.clone())
+                .unwrap_or_default(),
         };
         if let Some(dir) = self.pair.record_path.parent() {
             let _ = std::fs::create_dir_all(dir);

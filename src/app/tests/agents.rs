@@ -205,6 +205,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             provider: None,
             base_url: None,
             context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -269,6 +270,7 @@ fn navigator_record_seats_the_pilot_and_self_appoints_owner() {
             provider: None,
             base_url: None,
             context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -319,6 +321,7 @@ fn navigator_local_provider_mapping_and_toggle_preservation() {
             provider: Some(String::from("ollama")),
             base_url: Some(String::from("http://localhost:11500")),
             context: None,
+            tuning: Default::default(),
         },
     )
     .unwrap();
@@ -401,6 +404,7 @@ fn downed_navigator_latches_rearms_on_reactivation_or_rewrite_and_clears_turn_co
                 provider: None,
                 base_url: None,
                 context: None,
+                tuning: Default::default(),
             },
         )
         .unwrap();
@@ -513,6 +517,7 @@ fn only_one_croft_self_appoints_the_navigator_owner_and_reroot_reannounces_refus
         provider: None,
         base_url: None,
         context: None,
+        tuning: Default::default(),
     };
     for root in [first.path(), second.path()] {
         crate::session::write_pair_record(&crate::session::pair_record_path(root), &record)
@@ -616,6 +621,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
 
     let crate::app::agents_collab::PairState {
         host,
+        seated_for: _,
         record_path,
         socket,
         host_lock_path,
@@ -3479,4 +3485,33 @@ fn comment_reply_field_handles_delete_home_end() {
     assert_eq!(app.editor.comment_focus.as_ref().unwrap().cursor, 3);
     key(&mut app, KeyCode::Delete);
     assert_eq!(app.editor.comment_focus.as_ref().unwrap().reply, "abd");
+}
+
+/// A rewritten record (`croft pair --max-tokens N`) reaches the wire settings
+/// without reseating: they are applied whenever the record changes.
+#[test]
+fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("x.pair.json");
+    crate::session::write_pair_record(
+        &app.pair.record_path,
+        &crate::session::PairRecord {
+            model: None,
+            name: String::from("pilot"),
+            enabled: false,
+            task: None,
+            provider: Some(String::from("local")),
+            base_url: None,
+            context: None,
+            tuning: crate::session::PairTuning {
+                api: None,
+                max_tokens: Some(4321),
+            },
+        },
+    )
+    .unwrap();
+    app.maybe_seat_navigator();
+    assert_eq!(crate::pair::local::configured_reply_cap(), 4321);
+    crate::pair::local::configure(&Default::default());
 }
