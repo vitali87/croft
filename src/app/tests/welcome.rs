@@ -1119,6 +1119,13 @@ fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
     });
 }
 
+/// Whether the Color Theme picker is up: a list picker since #1036.
+fn theme_picker_up(app: &App) -> bool {
+    app.list_picker
+        .as_ref()
+        .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+}
+
 /// #377, #863: clicking the welcome tour button starts the tour, pressing Esc
 /// while a tour-opened picker (theme picker) is up closes both picker and
 /// tour without changing the theme, persists `tour_done`, and hides the
@@ -1142,17 +1149,23 @@ fn welcome_tour_button_starts_tour_and_esc_from_picker_persists_done() {
         let scratch = app.workspace_root().to_path_buf();
         let theme = app.theme;
         let mut presses = 0;
-        while app.context_menu.is_none() && app.tour.is_some() && presses < 20 {
+        while !theme_picker_up(&app) && app.tour.is_some() && presses < 20 {
             app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
             presses += 1;
         }
-        assert!(app.context_menu.is_some(), "fixture: theme picker is up");
-
+        assert!(theme_picker_up(&app), "fixture: the theme picker is up");
+        // An arrow previews another theme (#1036); leaving takes it back.
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+            .unwrap();
+        assert_ne!(app.theme, theme, "fixture: Down previews another theme");
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert!(app.tour.is_none(), "Esc leaves the tour from a picker");
-        assert!(app.context_menu.is_none(), "and the picker goes with it");
+        assert!(
+            app.list_picker.is_none() && app.context_menu.is_none(),
+            "and the picker goes with it"
+        );
         assert!(app.command_palette.is_none() && app.file_finder.is_none());
         assert_eq!(app.theme, theme, "leaving picked no theme");
         assert_eq!(app.workspace_root(), tmp.path());
@@ -1201,7 +1214,7 @@ fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
             app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
                 .unwrap();
             presses += 1;
-            saw_theme_picker |= app.context_menu.is_some();
+            saw_theme_picker |= theme_picker_up(&app);
             if let Some(path) = app.editor.path.clone()
                 && !opened.contains(&path)
             {
@@ -1219,7 +1232,9 @@ fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
         assert!(app.tour.is_none(), "Enter alone finishes the tour");
         assert!(presses <= 12, "{presses} presses for an 8-step tour");
         assert!(
-            app.context_menu.is_none() && app.command_palette.is_none(),
+            app.context_menu.is_none()
+                && app.command_palette.is_none()
+                && app.list_picker.is_none(),
             "no picker the tour opened outlives it"
         );
         assert!(
@@ -1297,7 +1312,9 @@ fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
                 "{when}: the keys row lost its hint: {keys:?}"
             );
             assert!(body.len() <= 3, "{when}: {} caption rows", body.len());
-            panel
+            // The panel and how its first cell is drawn, to tell a lit
+            // caption from one a picker's backdrop dimmed.
+            (panel, buf[(panel.x, panel.y)].style())
         };
 
         let mut steps = 0;
@@ -1315,15 +1332,21 @@ fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
                 .clone();
             check(&mut app, &format!("{action:?}"));
             if matches!(action, crate::tour::TourAction::Palette(_)) {
+                // The caption's look before the picker: its backdrop must
+                // not dim it.
+                let (_, lit) = check(&mut app, "before the theme picker");
+                // Enter runs the typed command: the theme picker, a list
+                // picker over the middle of the frame (#1036).
                 app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
                     .unwrap();
-                assert!(app.context_menu.is_some(), "the theme picker opened");
-                let panel = check(&mut app, "the theme picker");
-                let menu = app.menu_rect().unwrap();
+                assert!(theme_picker_up(&app), "the theme picker opened");
+                let (panel, style) = check(&mut app, "the theme picker");
+                let picker = app.list_picker.as_ref().unwrap().last_rect;
                 assert!(
-                    !panel.intersects(menu),
-                    "the picker {menu:?} covers the caption {panel:?}"
+                    !panel.intersects(picker),
+                    "the picker {picker:?} covers the caption {panel:?}"
                 );
+                assert_eq!(style, lit, "the picker's backdrop dims the caption");
                 saw_picker = true;
             }
             app.close_all_modals_for_test();

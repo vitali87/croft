@@ -13,6 +13,7 @@ impl ScrollClock {
             base: 0,
             planted: None,
             hist: 0,
+            stamp_cursor: None,
         }
     }
 
@@ -78,6 +79,9 @@ pub(super) fn stamp_chunk(
     if term.mode().contains(TermMode::ALT_SCREEN) {
         return;
     }
+    if let Some(id) = clock.stamp_cursor.take() {
+        *prev_id = id;
+    }
     let now = clock.tick(term);
     let cur_id = now + i64::from(term.grid().cursor.point.line.0);
     // Stamp from the PREVIOUS cursor row inclusive (last touch wins: the
@@ -94,6 +98,113 @@ pub(super) fn stamp_chunk(
     while lt.len() > 210_000 {
         lt.pop_first();
     }
+}
+
+/// Row stamps lifted off the grid for a resize that changes its width
+/// (#953 review): see [`hold_line_times`].
+pub(super) struct HeldTimes {
+    /// The grid's width when the stamps were lifted.
+    cols: usize,
+    /// Each stamped line, by its place among the line starts counted up from
+    /// the cursor's line ([`line_starts_upward`]), with the stamp of each of
+    /// its rows.
+    lines: Vec<(usize, Vec<Option<u64>>)>,
+    /// Stamps on rows below the cursor's line, by grid line.
+    below: Vec<(i32, u64)>,
+}
+
+/// The last row of the line the cursor is on: the cursor's row, or further
+/// down when that line soft-wraps on below it.
+fn cursor_line_end(term: &Term<VoidListener>) -> i32 {
+    let bottom = term.grid().bottommost_line().0;
+    let mut end = term.grid().cursor.point.line.0;
+    while end < bottom && row_wraps(term, end) {
+        end += 1;
+    }
+    end
+}
+
+/// Lift the row stamps off the grid before a resize re-wraps it (#953
+/// review). A stamp is keyed by the row it was printed on, and a re-wrap
+/// moves text to other rows: without this, a soft-wrapped line printed
+/// before the timestamps gutter opened (or the window narrowed) showed
+/// other rows' times. A resize keeps every line and their order, as
+/// [`CaptureRows::reflow`] relies on, so each stamp is held by its line's
+/// place among the line starts and its row within that line. `None` under a
+/// full-screen program, whose resize re-wraps the primary grid out of reach.
+pub(super) fn hold_line_times(
+    term: &mut Term<VoidListener>,
+    clock: &mut ScrollClock,
+    lt: &std::collections::BTreeMap<i64, u64>,
+) -> Option<HeldTimes> {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let now = clock.tick(term);
+    let starts = line_starts_upward(term);
+    let top = term.grid().topmost_line().0;
+    let bottom = term.grid().bottommost_line().0;
+    let end = cursor_line_end(term);
+    let mut held = HeldTimes {
+        cols: term.columns(),
+        lines: Vec::new(),
+        below: Vec::new(),
+    };
+    let range = now + i64::from(top)..=now + i64::from(bottom);
+    for (&id, &ms) in lt.range(range) {
+        let line = (id - now) as i32;
+        if line > end {
+            held.below.push((line, ms));
+            continue;
+        }
+        let k = starts.partition_point(|&s| s > line);
+        let first = starts[k];
+        let last = if k == 0 { end } else { starts[k - 1] - 1 };
+        let row = (line - first) as usize;
+        match held.lines.last_mut() {
+            Some((at, rows)) if *at == k => rows[row] = Some(ms),
+            _ => {
+                let mut rows = vec![None; (last - first + 1) as usize];
+                rows[row] = Some(ms);
+                held.lines.push((k, rows));
+            }
+        }
+    }
+    Some(held)
+}
+
+/// Put [`hold_line_times`]'s stamps back on the rows their lines now take.
+/// A row of a re-wrapped line takes the time of the old row its last cell
+/// came from, as a row is stamped when its last text lands. Stamps of lines
+/// pushed off the top of the scrollback go, and the reader's next pass
+/// starts from the cursor's row as it now stands.
+pub(super) fn restore_line_times(
+    term: &mut Term<VoidListener>,
+    clock: &mut ScrollClock,
+    lt: &mut std::collections::BTreeMap<i64, u64>,
+    held: HeldTimes,
+) {
+    let now = clock.tick(term);
+    let starts = line_starts_upward(term);
+    let end = cursor_line_end(term);
+    let cols = term.columns();
+    lt.clear();
+    for (k, rows) in held.lines {
+        let Some(&first) = starts.get(k) else {
+            continue;
+        };
+        let last = if k == 0 { end } else { starts[k - 1] - 1 };
+        for j in 0..=(last - first) as usize {
+            let from = ((j + 1) * cols - 1) / held.cols;
+            if let Some(ms) = rows[from.min(rows.len() - 1)] {
+                lt.insert(now + i64::from(first) + j as i64, ms);
+            }
+        }
+    }
+    for (line, ms) in held.below {
+        lt.insert(now + i64::from(line), ms);
+    }
+    clock.stamp_cursor = Some(now + i64::from(term.grid().cursor.point.line.0));
 }
 
 impl PtyTerminal {
