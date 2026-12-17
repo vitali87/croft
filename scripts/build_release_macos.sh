@@ -140,11 +140,11 @@ build_pgo_use_flags() {
   local flags=""
   flags="-Cprofile-use=$profdata"
   flags="$flags -Cllvm-args=-pgso=true"
-  flags="$flags -Cllvm-args=-pgso-cutoff-instr-prof=999900"
-  flags="$flags -Cllvm-args=-hot-callsite-threshold=300"
-  flags="$flags -Cllvm-args=-locally-hot-callsite-threshold=150"
-  flags="$flags -Cllvm-args=-inline-threshold=25"
-  flags="$flags -Cllvm-args=-inlinehint-threshold=75"
+  flags="$flags -Cllvm-args=-pgso-cutoff-instr-prof=990000"
+  flags="$flags -Cllvm-args=-hot-callsite-threshold=400"
+  flags="$flags -Cllvm-args=-locally-hot-callsite-threshold=225"
+  flags="$flags -Cllvm-args=-inline-threshold=100"
+  flags="$flags -Cllvm-args=-inlinehint-threshold=175"
   flags="$flags -Cllvm-args=-enable-merge-functions=true"
 
   if [ "$TARGET" = "aarch64-apple-darwin" ]; then

@@ -579,6 +579,33 @@ pub fn da1_advertises_sixel(reply: &[u8]) -> bool {
     tail[..end].split(';').any(|tok| tok.trim() == "4")
 }
 
+/// Fast-path host capabilities inferred directly from forwarded environment
+/// variables for terminals that unconditionally support both Kitty graphics
+/// (no sixel needed) and the Kitty keyboard protocol (`KITTY_WINDOW_ID` for
+/// Kitty; `GHOSTTY_RESOURCES_DIR` / `TERM_PROGRAM=ghostty` for Ghostty),
+/// outside terminal multiplexers (`tmux`/`screen`). Terminals whose Kitty
+/// keyboard support is user-configurable or version-dependent (such as WezTerm
+/// and iTerm2) still run the live `\x1b[?u\x1b[c` probe so `legacy_ctrl_punct`
+/// stays accurate when Kitty keyboard enhancement is disabled.
+#[cfg(unix)]
+fn known_host_probe_from_env() -> Option<HostProbe> {
+    if detect_tmux()
+        || std::env::var_os("STY").is_some()
+        || std::env::var("TERM").is_ok_and(|t| t.starts_with("screen"))
+    {
+        return None;
+    }
+    let term_program = std::env::var("TERM_PROGRAM").unwrap_or_default();
+    let known = std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
+        || term_program == "ghostty";
+    known.then_some(HostProbe {
+        sixel: false,
+        kitty_keyboard: true,
+        answered: true,
+    })
+}
+
 /// Probe the host terminal: the kitty keyboard query (`\x1b[?u`), then
 /// Primary Device Attributes (`\x1b[c`), which every terminal answers, so
 /// its reply ends the read. A terminal that stays silent, or answers
@@ -597,10 +624,17 @@ pub fn da1_advertises_sixel(reply: &[u8]) -> bool {
 /// SSH is the network's.
 #[cfg(unix)]
 pub fn ask_host() -> PendingHostProbe {
+    if let Some(known) = known_host_probe_from_env() {
+        return PendingHostProbe {
+            sent: false,
+            known: Some(known),
+        };
+    }
     use std::io::Write;
     let mut out = std::io::stdout();
     PendingHostProbe {
         sent: out.write_all(b"\x1b[?u\x1b[c").is_ok() && out.flush().is_ok(),
+        known: None,
     }
 }
 
@@ -608,12 +642,16 @@ pub fn ask_host() -> PendingHostProbe {
 #[cfg(unix)]
 pub struct PendingHostProbe {
     sent: bool,
+    known: Option<HostProbe>,
 }
 
 #[cfg(unix)]
 impl PendingHostProbe {
     /// Read the replies, waiting at most the probe's budget for them.
     pub fn answer(self) -> HostProbe {
+        if let Some(known) = self.known {
+            return known;
+        }
         use std::os::fd::AsRawFd;
         if !self.sent {
             return HostProbe::default();
@@ -1370,6 +1408,10 @@ pub const KITTY_ID_PLOT: u32 = KITTY_ID_BASE + 27;
 pub const KITTY_ID_CODEQL: u32 = KITTY_ID_BASE + 28;
 /// The sponsor heart above the activity-bar gear (#1940).
 pub const KITTY_ID_SPONSOR: u32 = KITTY_ID_BASE + 29;
+/// Translucent viewport-slider overlay placed at z=1 over `KITTY_ID_MINIMAP`
+/// so scrolling on Kitty moves only the small viewport box instead of
+/// re-encoding and re-uploading the entire minimap strip.
+pub const KITTY_ID_MINIMAP_VIEWPORT: u32 = KITTY_ID_BASE + 30;
 
 /// Apply tmux DCS passthrough wrapping to an inline-image escape when needed.
 /// Sixel passes through tmux natively (tmux built with sixel support renders it
@@ -1802,6 +1844,7 @@ mod tests {
             ("LAYOUT_PANEL", KITTY_ID_LAYOUT_PANEL),
             ("LAYOUT_CUSTOMIZE", KITTY_ID_LAYOUT_CUSTOMIZE),
             ("MINIMAP", KITTY_ID_MINIMAP),
+            ("MINIMAP_VIEWPORT", KITTY_ID_MINIMAP_VIEWPORT),
             ("TERMINAL", KITTY_ID_TERMINAL),
             ("MARKDOWN", KITTY_ID_MARKDOWN),
             ("SCM_BADGE", KITTY_ID_SCM_BADGE),
