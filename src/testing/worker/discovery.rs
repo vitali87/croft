@@ -96,12 +96,7 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
                 }
             })
         }
-        Runner::Cargo => {
-            let cmd = cargo_cmd(root, &["test", "--color=never", "--", "--list"]);
-            run_streaming(tx, cmd, |line| {
-                parse_list_line(line).map(not_run).into_iter().collect()
-            })
-        }
+        Runner::Cargo => run_cargo(root, tx, &["test","--color=never","--","--list"], true, None),
         // `go test -list` compiles each package's tests but runs none.
         Runner::Go => {
             let modules = crate::testing::gotest::Modules::of(root);

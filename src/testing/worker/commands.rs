@@ -11,7 +11,14 @@ use super::*;
 pub(super) fn workspace_args<'a>(root: &Path, args: &[&'a str]) -> Vec<&'a str> {
     let mut out = args.to_vec();
     let subcommand = matches!(args.first(), Some(&"test" | &"llvm-cov"));
-    if subcommand && !args.contains(&"--version") && declares_workspace(root) {
+    if subcommand
+        && !args.contains(&"--version")
+        && !args
+            .iter()
+            .take_while(|s| **s != "--")
+            .any(|s| matches!(*s, "-p" | "--package"))
+        && declares_workspace(root)
+    {
         out.insert(1, "--workspace");
     }
     out
