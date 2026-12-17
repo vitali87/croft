@@ -398,6 +398,22 @@ impl EditorTabs {
         kept
     }
 
+    /// Note the active tab in the recently-active list (called every frame
+    /// and before a close, so the list holds each tab the reader stopped on).
+    pub(super) fn sync_recent(&mut self) {
+        let Some(id) = self.editors.get(self.active).map(|e| e.tab_id) else {
+            return;
+        };
+        if self.tab_strip.recent.last() == Some(&id) {
+            return;
+        }
+        self.tab_strip.recent.retain(|r| *r != id);
+        self.tab_strip.recent.push(id);
+        if self.tab_strip.recent.len() > 64 {
+            self.tab_strip.recent.remove(0);
+        }
+    }
+
     /// Close the tab at `idx`. When more than one tab is open the tab is
     /// removed and `self.active` is shifted so it still points at a valid
     /// tab. When this is the last remaining tab it is reset to the blank
@@ -417,12 +433,29 @@ impl EditorTabs {
             self.active = 0;
             return true;
         }
+        self.sync_recent();
         let closed = self.editors.remove(idx);
         self.release_bookmarks(&closed);
+        let was_active = idx == self.active;
         if self.active > idx {
             self.active -= 1;
         } else if self.active >= self.editors.len() {
             self.active = self.editors.len() - 1;
+        }
+        self.tab_strip
+            .recent
+            .retain(|r| self.editors.iter().any(|e| e.tab_id == *r));
+        // Closing the active tab goes back to the one active before it, not
+        // to the neighbour that slid into its place.
+        if was_active
+            && let Some(back) = self
+                .tab_strip
+                .recent
+                .iter()
+                .rev()
+                .find_map(|r| self.editors.iter().position(|e| e.tab_id == *r))
+        {
+            self.active = back;
         }
         for (i, ed) in self.editors.iter_mut().enumerate() {
             ed.focused = i == self.active;
@@ -1238,6 +1271,60 @@ impl EditorTabs {
         Ok(())
     }
 
+    /// Open a side-by-side comparison diff tab beside the active tab (never
+    /// replacing a text editor tab, clean or dirty), reusing an existing diff
+    /// tab with the same `(left_label, right)` pair (#993).
+    pub fn open_compare_diff_tab(
+        &mut self,
+        left_label: PathBuf,
+        left_text: &str,
+        right_text: &str,
+        right: &Path,
+        right_is_unsaved: bool,
+        text_encoding: &'static encoding_rs::Encoding,
+    ) {
+        let left_lines: Vec<String> = left_text.lines().map(str::to_string).collect();
+        let right_lines: Vec<String> = right_text.lines().map(str::to_string).collect();
+        let mut data = crate::widgets::diff::DiffData::build_with_byte_check(
+            left_label.clone(),
+            right.to_path_buf(),
+            left_lines,
+            right_lines,
+            Some(left_text),
+            Some(right_text),
+        );
+        data.set_whitespace_mode(self.diff_ws_default);
+        if let Some(row) = data.first_change_row() {
+            data.scroll_to_row(row);
+        }
+        data.left_is_git_head = false;
+        data.right_is_unsaved = right_is_unsaved;
+        data.text_encoding = text_encoding;
+        data.source = crate::widgets::diff::DiffSource::Static;
+        let mut e = Editor::new();
+        e.focused = self.editors[self.active].focused;
+        e.preview = false;
+        e.path = Some(right.to_path_buf());
+        e.diff = Some(data);
+        if self.is_blank_initial() {
+            self.replace_tab(self.active, e);
+            return;
+        }
+        if let Some(idx) = self.editors.iter().position(|tab| {
+            tab.diff
+                .as_ref()
+                .is_some_and(|d| d.left_path == left_label && d.right_path == right)
+        }) {
+            self.replace_tab(idx, e);
+            self.select(idx);
+            return;
+        }
+        let pos = self.active + 1;
+        self.editors.insert(pos, e);
+        self.editors[self.active].focused = false;
+        self.active = pos;
+    }
+
     /// Open a single-pane unified diff that paints every line of
     /// `head_text` as a removed line. `path` is the workspace-relative
     /// path that no longer exists on disk; it doubles as the display
@@ -1529,6 +1616,10 @@ impl DerefMut for EditorTabs {
 /// The tab strip's scroll position and button, see `EditorTabs::tab_strip`.
 #[derive(Default)]
 pub(super) struct TabStripState {
+    /// The `tab_id`s of the tabs that were active, the active one last: what
+    /// closing the active tab falls back to (VS Code's
+    /// `focusRecentEditorAfterClose`). Brought up to date each frame.
+    pub(super) recent: Vec<u64>,
     /// Index of the first tab drawn in the strip: it scrolls by tab when
     /// there are more of them than fit (wheel over the strip, or the active
     /// tab changing).
@@ -1708,6 +1799,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
 
 impl Widget for &mut EditorTabs {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.sync_recent();
         self.last_full_area = area;
         if area.height == 0 || area.width == 0 {
             // Ctrl+Shift+J maximises the terminal pane, which collapses

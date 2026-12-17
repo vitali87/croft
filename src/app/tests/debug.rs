@@ -1265,6 +1265,7 @@ fn compound_launch_reports_failed_and_task_skipped_members_accurately() {
         fail: None,
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     }));
     assert!(live.is_empty(), "neither member can start: {live:?}");
     assert!(
@@ -1284,6 +1285,7 @@ fn compound_launch_reports_failed_and_task_skipped_members_accurately() {
         fail: None,
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     }));
     drop(release);
     assert!(
@@ -1363,6 +1365,7 @@ fn a_single_member_compound_launches_rather_than_citing_the_multi_session_limit(
         fail: None,
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     });
 
     pick_debug_row(&mut app, "Just Server");
@@ -4234,6 +4237,9 @@ fn debug_until_local(app: &mut App, local: &str, secs: u64) -> Option<String> {
     while std::time::Instant::now() < deadline {
         app.drain_terminal_bells();
         app.poll_dap();
+        // A launch parked on a setup job (the Rust formatters, #998) starts
+        // when the tick settles it.
+        app.poll_debug_setups();
         if let Some(v) = app
             .debug
             .sessions
@@ -5462,6 +5468,9 @@ struct HeldTooling {
     /// Looks ready as soon as preparing starts, before it is done, as the
     /// debug venv's `python` is there before debugpy is installed.
     looks_ready_early: std::sync::atomic::AtomicBool,
+    /// The folders asked for their Rust formatters (#998), held like a
+    /// preparing until released.
+    rust_asked: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl crate::dap::install::DebugTooling for HeldTooling {
@@ -5484,6 +5493,14 @@ impl crate::dap::install::DebugTooling for HeldTooling {
         }
         *self.ready.lock().unwrap() = Some(self.will_be.clone());
         Ok(())
+    }
+
+    fn rust_formatters(&self, cwd: &Path) -> Vec<String> {
+        self.rust_asked.lock().unwrap().push(cwd.to_path_buf());
+        let _ = self.release.lock().unwrap().recv();
+        vec![String::from(
+            "command script import \"/sysroot/lib/rustlib/etc/lldb_lookup.py\"",
+        )]
     }
 }
 
@@ -5513,6 +5530,7 @@ fn app_with_held_tooling(
         fail: fail.map(String::from),
         prepared: std::sync::atomic::AtomicUsize::new(0),
         looks_ready_early: std::sync::atomic::AtomicBool::new(false),
+        rust_asked: std::sync::Mutex::new(Vec::new()),
     });
     app.debug.tooling = tooling.clone();
     (tmp, app, tooling, tx)
@@ -6086,4 +6104,203 @@ while True:
     );
 
     app.debug_stop();
+}
+
+/// The fixture only needs a small executable. macOS keeps true in /usr/bin.
+fn lldb_fixture_executable() -> &'static str {
+    if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
+/// #998: F5 on an lldb config for a Rust program never waits on `rustc` in
+/// the key press: the launch parks while a job asks the program's folder
+/// for its toolchain's LLDB formatters, and starts once the job answers. A
+/// program outside any Cargo project starts at once, asking nothing.
+#[test]
+fn a_rust_lldb_launch_waits_for_its_formatters_off_the_ui_thread() {
+    let (_tmp, mut app, tooling, release) = app_with_held_tooling(
+        "main.rs",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = app.active_workspace_root();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let program = root.join("target/debug/app");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(lldb_fixture_executable(), &program).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let c_program = elsewhere.path().join("c_app");
+    std::fs::copy(lldb_fixture_executable(), &c_program).unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        serde_json::json!({ "configurations": [
+            { "name": "Rs", "type": "lldb", "request": "launch",
+              "program": "${workspaceFolder}/target/debug/app" },
+            { "name": "C", "type": "lldb", "request": "launch",
+              "program": c_program, "cwd": elsewhere.path() }
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    launch_named_1424(&mut app, "Rs");
+    if lldb_dap_path().is_none() {
+        assert!(
+            app.status.starts_with("lldb-dap not found"),
+            "{}",
+            app.status
+        );
+        return;
+    }
+    assert_eq!(app.status, "Loading the Rust formatters for the debugger…");
+    assert!(
+        app.debug.sessions.is_empty(),
+        "nothing starts while it waits"
+    );
+    assert_eq!(app.parked_setup_launches(), 1);
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert_eq!(*tooling.rust_asked.lock().unwrap(), vec![root.clone()]);
+    assert!(
+        app.status.starts_with("Debugging Rs"),
+        "it started once the formatters were known: {}",
+        app.status
+    );
+    assert!(!app.debug.sessions.is_empty());
+    assert!(
+        app.debug.rust_formatters.is_none(),
+        "the answer was for that launch alone"
+    );
+    app.debug_stop();
+
+    launch_named_1424(&mut app, "C");
+    assert!(app.status.starts_with("Debugging C"), "{}", app.status);
+    assert_eq!(
+        tooling.rust_asked.lock().unwrap().len(),
+        1,
+        "C asks nothing"
+    );
+    app.debug_stop();
+}
+
+/// #998 review: a Rust lldb launch with no `cwd` runs in the workspace
+/// folder it was started from. Focusing a file in another folder while it
+/// waits for its formatters moves neither the folder asked for them nor the
+/// folder the adapter starts in, where relative paths in `initCommands`
+/// resolve.
+#[test]
+fn a_rust_lldb_launch_keeps_its_folder_while_it_waits_for_formatters() {
+    let (_tmp, mut app, tooling, release) = app_with_held_tooling(
+        "main.rs",
+        |root| crate::dap::install::Ready::Python(root.join("no-such-python")),
+        None,
+    );
+    let root = app.active_workspace_root();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let program = root.join("target/debug/app");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(lldb_fixture_executable(), &program).unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        serde_json::json!({ "configurations": [
+            { "name": "Rs", "type": "lldb", "request": "launch",
+              "program": "${workspaceFolder}/target/debug/app",
+              "initCommands": ["platform shell touch adapter-dir.marker"] }
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let other_tmp = tempfile::tempdir().unwrap();
+    let other = other_tmp.path().canonicalize().unwrap();
+    std::fs::write(other.join("notes.txt"), "notes\n").unwrap();
+    app.add_workspace_folder(other.clone());
+
+    launch_named_1424(&mut app, "Rs");
+    if lldb_dap_path().is_none() {
+        assert!(
+            app.status.starts_with("lldb-dap not found"),
+            "{}",
+            app.status
+        );
+        return;
+    }
+    assert_eq!(app.parked_setup_launches(), 1);
+    // The user focuses a file in the other folder while the launch waits.
+    app.editor.open_pinned(&other.join("notes.txt")).unwrap();
+    assert_eq!(
+        app.active_workspace_root(),
+        other,
+        "staging: the active folder moved"
+    );
+    release.send(()).unwrap();
+    settle_debug_setup(&mut app);
+    assert!(
+        app.status.starts_with("Debugging Rs"),
+        "it started without waiting again: {}",
+        app.status
+    );
+    assert_eq!(
+        *tooling.rust_asked.lock().unwrap(),
+        vec![root.clone()],
+        "the formatters were asked of the folder the launch started in"
+    );
+    // The adapter runs in that folder too: the file its `initCommands`
+    // name by a relative path lands there.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !root.join("adapter-dir.marker").exists() && !other.join("adapter-dir.marker").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lldb-dap never ran the initCommands"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        root.join("adapter-dir.marker").exists(),
+        "the adapter started in the folder the launch started in"
+    );
+    assert!(!other.join("adapter-dir.marker").exists());
+    app.debug_stop();
+}
+
+/// #997: F5 on a Rust file starts its build on a thread and returns, as a
+/// C/C++ file's does (#1359), so a cold `cargo build` or a held Cargo lock
+/// never freezes the editor; the program lands through the same
+/// `poll_debug_build`. A loose file keeps the build quick (`rustc -g`).
+#[test]
+fn f5_on_a_rust_file_builds_it_off_the_ui_thread() {
+    use crate::lsp::manager::is_on_path;
+    if lldb_dap_path().is_none() || !is_on_path("rustc") {
+        return;
+    }
+    let _guard = relay_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let main = root.join("solo.rs");
+    std::fs::write(&main, "fn main() { println!(\"hi\"); }\n").unwrap();
+    with_relay_home(tmp.path(), || {
+        let mut app = App::new(root.clone()).unwrap();
+        app.editor.open_pinned(&main).unwrap();
+        app.start_debug_session();
+        assert_eq!(app.status, "Building solo.rs for debugging…");
+        assert!(app.debug.build.is_some(), "F5 returns while it builds");
+        assert!(
+            app.debug.sessions.is_empty(),
+            "nothing launches before the build lands"
+        );
+        let (source, built) = finished_debug_build(&mut app);
+        assert_eq!(source, main);
+        let built = built.unwrap_or_else(|f| panic!("{}\n{}", f.summary, f.output));
+        assert_eq!(built.how, "rustc -g");
+        assert!(built.binary.is_file(), "{}", built.binary.display());
+        assert!(
+            built.binary.starts_with(tmp.path().join(".cache")),
+            "the program lands in croft's cache: {}",
+            built.binary.display()
+        );
+    });
 }

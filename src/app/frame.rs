@@ -422,11 +422,16 @@ impl App {
     /// own caret block in the query; no pane's caret shows there either
     /// (#2669).
     pub(super) fn quick_input_owns_caret(&self) -> bool {
-        self.theme.surfaces().is_some()
-            && (self.command_palette.is_some()
-                || self.file_finder.is_some()
-                || self.list_picker.is_some()
-                || self.input_prompt.is_some())
+        // The one-line input prompt hands the terminal's caret to its field
+        // on every theme; the other quick inputs only on a `surfaces` one.
+        self.input_prompt
+            .as_ref()
+            .is_some_and(|p| p.last_caret.is_some())
+            || (self.theme.surfaces().is_some()
+                && (self.command_palette.is_some()
+                    || self.file_finder.is_some()
+                    || self.list_picker.is_some()
+                    || self.input_prompt.is_some()))
     }
 
     /// Where the terminal's caret goes while a quick input is open: the
@@ -1067,18 +1072,22 @@ impl App {
                     }
                 }
             }
-            // A focused box that vanished (ignored elsewhere, cleared, or
-            // re-anchored away) releases the keyboard back to the buffer.
+            if let Some(id) = self.reveal_box.take() {
+                self.editor.reveal_comment_box(id);
+            }
+            self.editor.comment_waiting = self.reply_waiting;
+            // Review boxes are loaded one file at a time. Losing sight of
+            // a thread must not discard a reply while its file is hidden.
             if let Some(focus) = &self.editor.comment_focus
                 && !self.editor.comment_boxes.iter().any(|b| b.id == focus.id)
             {
-                self.editor.comment_focus = None;
+                self.editor.release_comment_focus();
             }
             for group in self.editor_layout.inactive_groups_mut() {
                 for ed in &mut group.editors {
                     ed.stream_stop_line = None;
                     ed.comment_boxes.clear();
-                    ed.comment_focus = None;
+                    ed.release_comment_focus();
                 }
             }
             // Render the editor group layout tree. The active group is hoisted
@@ -1827,13 +1836,21 @@ impl App {
             codeql_chip = Some((x, left.col - x));
             left.paint_str(" ", Style::default());
         }
-        if let Some((_, _, started)) = &self.recording {
-            // A terminal recording (#356) is the other state a user can
+        if let Some(rec) = &self.recording {
+            // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
-            // badge and says how long it has run.
-            let secs = started.elapsed().as_secs();
+            // badge, says how long it has run, and names which terminal pane
+            // is pinned when multiple panes exist.
+            let secs = rec.started.elapsed().as_secs();
+            let badge = if self.terminals.len() > 1
+                && let Some(idx) = self.terminals.iter().position(|t| t.uid() == rec.pane_uid)
+            {
+                format!("\u{25cf} CAST #{} {}:{:02}", idx + 1, secs / 60, secs % 60)
+            } else {
+                format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60)
+            };
             left.paint_spans(status_pill(
-                &format!("\u{25cf} CAST {}:{:02}", secs / 60, secs % 60),
+                &badge,
                 self.theme.ui(Color::Rgb(0x8a, 0x1c, 0x5a)),
                 Color::White,
             ));
@@ -2446,6 +2463,10 @@ impl App {
                 frame.render_widget(&*popup, area);
                 tooltip_area = Some(area);
             }
+            // Where the box actually landed, after the shift: the mouse keeps a
+            // long hint open while the pointer is on it and wheel-scrolls its
+            // hidden lines against this rect (#1104).
+            popup.last_area = tooltip_area.unwrap_or_default();
         }
         // Record the box so the post-draw flush can RE-PAINT it on top of any
         // sidebar OSC-1337 illustration (the no-repo hero / SSH empty-state).
@@ -2832,7 +2853,12 @@ impl App {
             } else {
                 j.selected_path().map(|p| p.display().to_string())
             };
-            return picker("Jump to Directory", item);
+            let heading = if j.add_folder {
+                "Add Folder to Workspace"
+            } else {
+                "Jump to Directory"
+            };
+            return picker(heading, item);
         }
         if let Some(p) = &self.process_picker {
             return picker(

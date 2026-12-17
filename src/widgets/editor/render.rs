@@ -560,6 +560,7 @@ struct RowFrame<'a> {
 impl Widget for &mut Editor {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.settle_semantic_carry();
+        self.comment_caret.set(None);
         self.clamp_to_symbol_view();
         self.sync_tab_cells();
         let block_style = if self.focused {
@@ -859,6 +860,12 @@ impl Widget for &mut Editor {
                 let group = 1 + self.box_rows_between(self.scroll, self.scroll + 1, bw);
                 self.scroll_sub = self.scroll_sub.min(group - 1);
             }
+            // A buffer edit while a tall box fills the viewport: the caret's
+            // own text row is above the top, so edit where it can be seen.
+            let edited = std::mem::replace(&mut self.seen_edit_seq, self.edit_seq) != self.edit_seq;
+            if edited && self.cursor_row == self.scroll {
+                self.scroll_sub = 0;
+            }
             let scroll_before = self.scroll;
             if text_height > 0 {
                 if self.cursor_row < self.scroll {
@@ -873,8 +880,15 @@ impl Widget for &mut Editor {
                 // overestimate their height (the cursor stays visible).
                 if !self.comment_boxes.is_empty() {
                     let bw = inner.width.saturating_sub(gutter_width + 3) as usize;
+                    // Rows already scrolled into the top line's own box
+                    // (`scroll_sub`) are off screen and cost nothing.
+                    let into_box = if self.scroll == scroll_before {
+                        self.scroll_sub
+                    } else {
+                        0
+                    };
                     while self.cursor_row + self.box_rows_between(self.scroll, self.cursor_row, bw)
-                        >= self.scroll + text_height
+                        >= self.scroll + text_height + into_box
                     {
                         self.scroll += 1;
                     }
@@ -1489,9 +1503,12 @@ impl Editor {
         // as a first cut, the colour already disambiguates.
         if first_row && let Some(mark) = self.git_marks.get(&line_idx) {
             let color = match mark {
-                GitMark::Added => self.theme.git_added(),
-                GitMark::Modified => self.theme.git_modified(),
-                GitMark::Deleted => self.theme.git_deleted(),
+                GitMark::Added { staged: false } => self.theme.git_added(),
+                GitMark::Added { staged: true } => self.theme.git_added_staged(),
+                GitMark::Modified { staged: false } => self.theme.git_modified(),
+                GitMark::Modified { staged: true } => self.theme.git_modified_staged(),
+                GitMark::Deleted { staged: false } => self.theme.git_deleted(),
+                GitMark::Deleted { staged: true } => self.theme.git_deleted_staged(),
             };
             // ┃ heavy vertical; ▎ left quarter block on a `surfaces`
             // theme, a crisp stripe on the cell edge rather than a line
@@ -2342,6 +2359,11 @@ impl Editor {
     pub fn cursor_screen_pos(&self) -> Option<(u16, u16)> {
         if self.last_inner.height == 0 {
             return None;
+        }
+        // A focused comment-box reply field owns the caret: showing it in
+        // the buffer text while typing into the field misled the user.
+        if self.comment_focus.is_some() {
+            return self.comment_caret.get();
         }
         self.sync_tab_cells();
         let text_x = self.last_inner.x + self.last_gutter_width + 1;

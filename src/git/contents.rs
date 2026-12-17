@@ -107,6 +107,34 @@ pub fn read_file_at_rev(root: &Path, rev: &str, rel_path: &str) -> Result<String
     String::from_utf8(output.stdout).map_err(|_| format!("{rel_path} at {rev} is not UTF-8"))
 }
 
+/// Read a path's index (staged) content via `git show :0:<rel_path>`.
+/// Returns `Ok(Some(text))` when the path is in the index, `Ok(None)` when it
+/// is not (intent-to-add or untracked), and `Err(...)` on git failure.
+pub fn read_bytes_at_index(root: &Path, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
+    let path_str = root
+        .to_str()
+        .ok_or_else(|| "non-utf8 workspace path".to_string())?;
+    let spec = format!(":0:{rel_path}");
+    let output = show_blob(Path::new(path_str), &spec, rel_path)
+        .output()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.contains("is not in the cache") || stderr.contains("does not exist") {
+            return Ok(None);
+        }
+        return Err(if stderr.is_empty() {
+            format!(
+                "git show :0:{rel_path} failed with code {:?}",
+                output.status.code()
+            )
+        } else {
+            stderr
+        });
+    }
+    Ok(Some(output.stdout))
+}
+
 /// Read one index stage of an unmerged path via `git show :N:<rel_path>`
 /// — 1 = common ancestor (base), 2 = ours, 3 = theirs. The merge
 /// editor's input source (#253). Errors when the stage does not exist

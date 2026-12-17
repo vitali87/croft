@@ -19,6 +19,17 @@ pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
 
+/// An auto-inserted closing bracket or quote eligible for type-over (#986).
+/// Tracked while edits stay inside `(open_col, close_col]` on `row` and
+/// `auto_closers_seq == edit_seq` (VS Code `editor.autoClosingOvertype: "auto"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCloser {
+    row: usize,
+    open_col: usize,
+    close_col: usize,
+    ch: char,
+}
+
 mod align;
 mod brackets;
 mod comments;
@@ -62,6 +73,7 @@ pub use disk::SaveCleanup;
 pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
+pub use disk::read_regular_text_bytes;
 pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
@@ -296,6 +308,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
+    /// A number no other tab of this run shares, so the tab strip can
+    /// remember which tab was active before the current one even as tabs
+    /// move and close (see `EditorTabs::recent`).
+    pub(crate) tab_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -405,10 +421,17 @@ pub struct Editor {
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
     pub git_head_lines: Option<PackedLines>,
+    /// Index (staged) baseline for the git gutter: the index version's lines.
+    /// `None` when the file is untracked, outside a repo, or not in the index.
+    pub git_index_lines: Option<PackedLines>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
     pub git_baseline_for: Option<PathBuf>,
+    /// The path `git_index_lines` was fetched for, its own marker: staging
+    /// moves the index without the file path or HEAD changing, so the index
+    /// sweep is gated separately from the HEAD sweep (see `git_baseline_for`).
+    pub git_index_for: Option<PathBuf>,
     /// Per 0-based buffer line, how it differs from HEAD. Recomputed from
     /// `git_head_lines` vs `lines` whenever `edit_seq` moves (the diff is a
     /// whole-file Myers pass, so it runs once per edit-batch, not per frame).
@@ -438,6 +461,13 @@ pub struct Editor {
     /// there with no edits since — a pre-existing `()` in the file must
     /// never lose both sides to one backspace (#122 review).
     auto_pair_at: Option<(usize, usize, u64)>,
+    /// Auto-inserted closing brackets/quotes still eligible for type-over
+    /// (#986): pre-existing or manually typed closers are never typed over.
+    auto_closers: Vec<AutoCloser>,
+    /// `edit_seq` at which `auto_closers` was last synchronized; any untracked
+    /// edit (undo, paste, newline, reload, formatting) bumps `edit_seq` and
+    /// immediately invalidates the list.
+    auto_closers_seq: u64,
     /// The `edit_seq` and caret places after the last multi-cursor
     /// keystroke that inserted pairs (#1597): while nothing has edited or
     /// moved since, a multi-cursor Backspace inside an empty pair takes both
@@ -499,6 +529,10 @@ pub struct Editor {
     /// through a paragraph that wraps to more rows than the pane is tall.
     /// Always 0 outside wrap mode.
     scroll_sub: usize,
+    /// The `edit_seq` the last frame saw: an edit since then brings the
+    /// caret's own row into view even when a tall comment box fills the
+    /// viewport (wheeling there deliberately hides the caret).
+    seen_edit_seq: u64,
     /// Cached total visual-row counts for soft-wrap, one `(width, total)` entry
     /// per width probed this frame (the renderer tests both the wide and the
     /// vbar-narrowed width, so a single slot would thrash). Cleared when the
@@ -661,6 +695,17 @@ pub struct Editor {
     /// The reply draft riding the focused box's footer field. While set,
     /// the App routes typing here instead of the buffer.
     pub comment_focus: Option<CommentFocus>,
+    /// Unsent reply drafts of boxes whose field lost focus (arrow keys, a
+    /// click elsewhere, Esc), by box id: leaving the field must not destroy
+    /// what was typed. Restored when the box is focused again, shown dimmed
+    /// in its footer meanwhile, dropped on send or when the box goes.
+    pub reply_drafts: std::collections::HashMap<u64, String>,
+    /// The box whose reply the navigator is answering right now; its footer
+    /// says so (instead of the "Reply" hint) until the answer lands.
+    pub comment_waiting: Option<u64>,
+    /// Screen cell of the focused reply field's caret, recorded by the last
+    /// paint so the terminal's own caret can sit in the field.
+    pub comment_caret: std::cell::Cell<Option<(u16, u16)>>,
     /// Enclosing scope header lines to pin at the top of the viewport (VS Code
     /// "Sticky Scroll"), outermost first, set by `App` from the outline scope
     /// chain of the top visible line. Empty disables the feature (e.g. wrap
@@ -1168,7 +1213,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            tab_id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
@@ -1194,7 +1241,9 @@ impl Editor {
             collab_synced_seq: 0,
             collab_doc_gen: 0,
             git_head_lines: None,
+            git_index_lines: None,
             git_baseline_for: None,
+            git_index_for: None,
             git_marks: std::collections::HashMap::new(),
             git_marks_seq: u64::MAX,
             auto_close_pairs: true,
@@ -1202,6 +1251,8 @@ impl Editor {
             save_cleanup: SaveCleanup::default(),
             auto_close_tags: true,
             auto_pair_at: None,
+            auto_closers: Vec::new(),
+            auto_closers_seq: 0,
             multi_auto_pair: None,
             multi_typing: None,
             conflicts: Vec::new(),
@@ -1217,6 +1268,7 @@ impl Editor {
             provenance_overlay: false,
             scroll: 0,
             scroll_sub: 0,
+            seen_edit_seq: 0,
             wrap_total_cache: Vec::new(),
             wrap_fenwick: std::cell::RefCell::new([None, None]),
             scroll_col: 0,
@@ -1257,6 +1309,9 @@ impl Editor {
             stream_stop_line: None,
             comment_boxes: Vec::new(),
             comment_focus: None,
+            comment_waiting: None,
+            comment_caret: std::cell::Cell::new(None),
+            reply_drafts: std::collections::HashMap::new(),
             sticky_lines: Vec::new(),
             sticky_click_rows: Vec::new(),
             box_anchor: None,

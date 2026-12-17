@@ -22,7 +22,7 @@
 //! and env resolve exactly as if the user typed it.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One runnable task. `label` names it in the picker, `command` is the
 /// line written to the pane, `source` says which manifest declared it,
@@ -168,6 +168,32 @@ impl Task {
         out
     }
 
+    /// The working directory this task runs in (`options.cwd` expanded against
+    /// `ctx`, resolved relative to `ctx.workspace_folder` when relative, or
+    /// `ctx.workspace_folder` itself when omitted) (#1065). `None` when croft
+    /// cannot know it: the `cd` hands a variable croft does not expand
+    /// (`${HOME}`) to the shell, which may put the task anywhere. A known one
+    /// is the very folder [`Self::command_line`] `cd`s into.
+    pub fn resolved_cwd(&self, ctx: &crate::dap::configs::SubstCtx) -> Option<PathBuf> {
+        let Some(v) = &self.vscode else {
+            return Some(ctx.workspace_folder.clone());
+        };
+        let Some(raw_cwd) = &v.cwd else {
+            return Some(ctx.workspace_folder.clone());
+        };
+        let mut answered;
+        let ctx = if v.answers.is_empty() {
+            ctx
+        } else {
+            answered = ctx.clone();
+            answered
+                .inputs
+                .extend(v.answers.iter().map(|(k, a)| (k.clone(), a.clone())));
+            &answered
+        };
+        known_cwd(raw_cwd, ctx)
+    }
+
     /// The line to type into the task's shell. A tasks.json entry gets its
     /// `${workspaceFolder}` / `${file}` variables expanded (the shell would
     /// otherwise expand them to nothing and run `/scripts/build.sh`), each
@@ -219,7 +245,15 @@ impl Task {
         }
         let mut setup = Vec::new();
         if let Some(cwd) = &v.cwd {
-            setup.push(format!("cd {}", expand_task_text(cwd, ctx, true)?));
+            // A folder croft knows goes in as the absolute path `${cwd}`
+            // names too (#1065): a relative `cd sub` searches the shell's
+            // CDPATH and can land in another `sub`. Only one croft cannot
+            // work out is left for the shell to expand.
+            let dir = match known_cwd(cwd, ctx) {
+                Some(dir) => quote_word(&dir.to_string_lossy()),
+                None => expand_task_text(cwd, ctx, true)?,
+            };
+            setup.push(format!("cd {dir}"));
         }
         for (key, value) in &v.env {
             setup.push(format!(
@@ -318,6 +352,35 @@ fn expand_task_value(raw: &str, ctx: &crate::dap::configs::SubstCtx) -> Result<S
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The folder a task's `options.cwd` names, when croft can work it out
+/// (#1065): `raw` expanded against `ctx`, joined to the workspace folder
+/// when relative, as an absolute path with its `.` and `..` folded the way a
+/// shell's `cd` folds them. The task `cd`s into exactly this path, so it is
+/// where the task runs, whatever CDPATH or symlinks say. `None` when the
+/// shell would have to expand a variable croft does not know (`${HOME}`),
+/// or `raw` uses one croft refuses to run without.
+fn known_cwd(raw: &str, ctx: &crate::dap::configs::SubstCtx) -> Option<PathBuf> {
+    let expanded = expand_task_value(raw, ctx).ok()?;
+    if expanded.contains("${") {
+        return None;
+    }
+    let joined = ctx.workspace_folder.join(&expanded);
+    if !joined.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
 }
 
 /// The literal text of `raw` between its `${...}` variables.
@@ -716,43 +779,200 @@ fn js_runner(root: &Path) -> &'static str {
     }
 }
 
+/// Whether a trimmed Makefile line starts a `define ... endef` block
+/// (including optional `override` / `export` / `private` qualifiers), while
+/// leaving a target (`define:`) or ordinary assignment (`define = value`,
+/// `define += value`) untouched (#1081).
+fn opens_make_define(trimmed: &str) -> bool {
+    let mut words = trimmed.split_whitespace();
+    let mut word = words.next();
+    while matches!(word, Some("override" | "export" | "private")) {
+        word = words.next();
+    }
+    if word != Some("define") {
+        return false;
+    }
+    let Some(name) = words.next() else {
+        return false;
+    };
+    !name.starts_with([':', '='])
+        && !name.starts_with("+=")
+        && !name.starts_with("?=")
+        && !name.starts_with("!=")
+}
+
+/// Whether a trimmed line inside a `define ... endef` body opens a nested
+/// `define` block (#1081). Inside a `define` body GNU Make only recognizes a
+/// bare `define` directive (not `export define` / `override define` /
+/// `private define`, which are literal variable text).
+fn opens_nested_make_define(trimmed: &str) -> bool {
+    trimmed == "define"
+        || trimmed
+            .strip_prefix("define")
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+}
+
+/// Whether `line` ends with an odd number of trailing backslashes (a GNU Make
+/// line continuation rather than an escaped literal backslash).
+fn has_odd_trailing_backslashes(line: &str) -> bool {
+    line.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// Whether a trimmed Makefile line closes a `define ... endef` block (#1081).
+fn closes_make_define(trimmed: &str) -> bool {
+    trimmed == "endef"
+        || trimmed
+            .strip_prefix("endef")
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '#']))
+}
+
+/// Whether a justfile attribute line (`[private]`, `[group('ci'), private]`)
+/// carries the `private` attribute outside quoted arguments (#1081).
+fn just_attr_has_private(trimmed: &str) -> bool {
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut start = 0;
+    for (i, ch) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            ',' => {
+                if inner[start..i].trim() == "private" {
+                    return true;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    inner[start..].trim() == "private"
+}
+
 fn makefile_tasks(root: &Path) -> Vec<Task> {
     let Some(text) = read_first(root, &["Makefile", "makefile", "GNUmakefile"]) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for line in text.lines() {
+    let mut define_depth: usize = 0;
+    let mut lines = text.lines();
+    while let Some(raw_line) = lines.next() {
+        // In GNU Make a tab-prefixed line is literal recipe/body text, never
+        // a `define` / `endef` directive (leading spaces are still allowed).
+        if define_depth > 0 {
+            if !raw_line.starts_with('\t') {
+                let trimmed = raw_line.trim_start();
+                if opens_nested_make_define(trimmed) {
+                    define_depth += 1;
+                } else if closes_make_define(trimmed) {
+                    define_depth -= 1;
+                }
+            }
+            // GNU Make reads a `define` body by logical lines too: a physical
+            // line after a backslash continuation is still part of the line
+            // above, never a `define` / `endef` directive of its own.
+            if has_odd_trailing_backslashes(raw_line) {
+                for cont in lines.by_ref() {
+                    if !has_odd_trailing_backslashes(cont) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Join top-level backslash-continued lines into one logical line so a
+        // continued assignment or recipe whose next physical line starts with
+        // `define` is never misread as opening a `define ... endef` block.
+        let logical: std::borrow::Cow<'_, str> = if has_odd_trailing_backslashes(raw_line) {
+            let mut joined = raw_line[..raw_line.len() - 1].to_string();
+            for cont in lines.by_ref() {
+                joined.push(' ');
+                if has_odd_trailing_backslashes(cont) {
+                    joined.push_str(&cont[..cont.len() - 1]);
+                } else {
+                    joined.push_str(cont);
+                    break;
+                }
+            }
+            std::borrow::Cow::Owned(joined)
+        } else {
+            std::borrow::Cow::Borrowed(raw_line)
+        };
+        let line: &str = &logical;
+        let trimmed = (!line.starts_with('\t')).then(|| line.trim_start());
+        if trimmed.is_some_and(opens_make_define) {
+            define_depth = 1;
+            continue;
+        }
         // Recipe lines are tab-indented; rules start at column zero.
         if line.starts_with(['\t', ' ', '#']) {
             continue;
         }
-        // `target: deps` — but not `var := value` / `var = value`, not
-        // pattern rules (`%.o:`), not special targets (`.PHONY:`).
+        // `target: deps` (and double-colon `target:: deps` / grouped `a b &:`)
+        // — skip assignments (`=`, `:=`, `::=`, `:::=`), computed heads
+        // (`$(addprefix ...)`), pattern rules (`%.o:`), special targets
+        // (`.PHONY:`), and multi-token directives (`vpath %.c a:b`, `include`).
         let Some((head, rest)) = line.split_once(':') else {
             continue;
         };
-        if rest.starts_with('=') {
-            continue;
-        }
-        let name = head.trim();
-        if name.is_empty()
-            || name.starts_with('.')
-            || name.contains(['%', '$', '=', ' ', '\t'])
-            || !seen.insert(name.to_string())
+        if rest.starts_with('=')
+            || rest.starts_with(":=")
+            || rest.starts_with("::=")
+            || head.contains(['=', '#', '$', '(', ')'])
         {
             continue;
         }
-        out.push(Task {
-            label: format!("make {name}"),
-            command: format!("make {name}"),
-            source: "Makefile".to_string(),
-            is_build: name == "build" || name == "all",
-            is_default: false,
-            problem_matcher: None,
-            is_background: false,
-            vscode: None,
-        });
+        let head = head.trim_end();
+        let head = head.strip_suffix('&').unwrap_or(head).trim_end();
+        let mut head_words = head.split_whitespace();
+        if matches!(
+            head_words.next(),
+            Some(
+                "ifeq"
+                    | "ifneq"
+                    | "ifdef"
+                    | "ifndef"
+                    | "include"
+                    | "-include"
+                    | "sinclude"
+                    | "vpath"
+                    | "undefine"
+            )
+        ) && head_words.next().is_some()
+        {
+            continue;
+        }
+        for name in head.split_whitespace() {
+            if name.is_empty()
+                || name.starts_with('.')
+                || name.contains(['%', '$', '=', ';', '(', ')', '"', '\''])
+                || !seen.insert(name.to_string())
+            {
+                continue;
+            }
+            out.push(Task {
+                label: format!("make {name}"),
+                command: format!("make {name}"),
+                source: "Makefile".to_string(),
+                is_build: name == "build" || name == "all",
+                is_default: false,
+                problem_matcher: None,
+                is_background: false,
+                vscode: None,
+            });
+        }
     }
     out
 }
@@ -762,20 +982,38 @@ fn justfile_tasks(root: &Path) -> Vec<Task> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut pending_private = false;
     for line in text.lines() {
-        if line.starts_with([' ', '\t', '#', '@']) || line.starts_with("set ") {
+        if line.starts_with([' ', '\t', '#']) {
             continue;
         }
-        // `recipe arg="x":` — the name is the first word; assignments
-        // (`name := value`) carry `:=` and are skipped.
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if just_attr_has_private(trimmed) {
+                pending_private = true;
+            }
+            continue;
+        }
+        let is_private = std::mem::take(&mut pending_private);
+        if line.starts_with("set ") {
+            continue;
+        }
+        // `recipe arg="x":` and quiet `@recipe:` — the name is the first word;
+        // assignments (`name := value`) carry `:=` and are skipped.
         let Some((head, rest)) = line.split_once(':') else {
             continue;
         };
         if rest.starts_with('=') {
             continue;
         }
-        let name = head.split_whitespace().next().unwrap_or("");
-        if name.is_empty()
+        let raw_name = head.split_whitespace().next().unwrap_or("");
+        let name = raw_name.strip_prefix('@').unwrap_or(raw_name);
+        if is_private
+            || name.is_empty()
+            || name.starts_with('_')
             || !name
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_-".contains(c))
@@ -1900,6 +2138,263 @@ mod tests {
         );
     }
 
+    /// #1081: Makefiles skip `::=`/`:::=` assignments and `define ... endef`
+    /// blocks while emitting every target on multi-target and `::` rules;
+    /// justfiles include quiet `@recipe:` rules (including `@build:` as build)
+    /// while hiding `[private]` and `_name` recipes.
+    #[test]
+    fn makefile_and_justfile_parsers_handle_assignments_defines_multi_targets_and_quiet_private() {
+        let mk = tempfile::tempdir().unwrap();
+        std::fs::write(
+            mk.path().join("Makefile"),
+            "\
+SHELL := /bin/bash
+VERSION ::= 1.2.3
+IMMEDIATE :::= 4.5.6
+IMAGE ?= myapp
+PATH = /usr/bin:/bin
+
+define USAGE
+Targets:
+build: compile everything
+endef
+export USAGE
+
+.PHONY: all build test lint fmt deps deploy help
+
+all: build
+
+build test: deps
+\t@echo running $@
+
+deps:
+\t@echo deps
+
+lint fmt:
+\t@echo $@ ok
+
+deploy::
+\t@echo deploying
+
+help:
+\t@echo \"$$USAGE\"
+",
+        )
+        .unwrap();
+        let mk_cmds = commands(mk.path());
+        assert_eq!(
+            mk_cmds,
+            vec![
+                "make all",
+                "make build",
+                "make test",
+                "make deps",
+                "make lint",
+                "make fmt",
+                "make deploy",
+                "make help",
+            ]
+        );
+        let mk_tasks = discover_tasks(mk.path());
+        assert!(
+            mk_tasks
+                .iter()
+                .find(|t| t.command == "make build")
+                .unwrap()
+                .is_build
+        );
+
+        let jf = tempfile::tempdir().unwrap();
+        std::fs::write(
+            jf.path().join("justfile"),
+            "\
+set dotenv-load
+
+version := \"1.2.3\"
+alias b := build
+
+# List recipes
+default:
+    @just --list
+
+# Build quietly
+@build:
+    echo building {{version}}
+
+# Run tests
+test *args: build
+    echo testing {{args}}
+
+[private]
+helper:
+    echo helper
+
+[group('ci'), private]
+@quiet_helper:
+    echo secret
+
+_cleanup:
+    echo cleanup
+
+@_quiet_cleanup:
+    echo secret cleanup
+
+[private]
+alias h := helper
+
+[doc(\"not, private\")]
+[group('ci')]
+@lint:
+    echo linting
+",
+        )
+        .unwrap();
+        let jf_tasks = discover_tasks(jf.path());
+        let jf_cmds: Vec<String> = jf_tasks.iter().map(|t| t.command.clone()).collect();
+        assert_eq!(
+            jf_cmds,
+            vec!["just default", "just build", "just test", "just lint"]
+        );
+        assert!(
+            jf_tasks
+                .iter()
+                .find(|t| t.command == "just build")
+                .unwrap()
+                .is_build,
+            "quiet @build: must still be detected as the build task"
+        );
+    }
+
+    /// #1081 edge cases: ordinary `define = value` / `define += value`
+    /// assignments do not swallow later rules, nested `define` blocks stay
+    /// hidden until the outer `endef` while tab-prefixed `define`/`endef`
+    /// lines in a body or recipe stay literal text, grouped rules (`a b &:`)
+    /// do not emit a bogus `make &` task, computed target heads
+    /// (`$(addprefix ...)`) are skipped whole, and targets literally named
+    /// `include:` / `vpath:` still resolve as tasks while multi-token
+    /// directives (`vpath %.c a:b`) do not.
+    #[test]
+    fn makefile_parser_handles_define_assignments_nesting_grouped_rules_and_directive_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define = value
+define += extra
+define OUTER
+define INNER
+nested_fake:
+endef
+outer_fake:
+endef
+define SCRIPT_TAB_DEFINE
+\tdefine helper
+endef
+define SCRIPT_TAB_ENDEF
+\tendef
+script_fake:
+endef
+define SCRIPT_EXPORT_NESTED
+export define HELPER
+override define HELPER2
+private define HELPER3
+endef
+SCRIPT_CONT = echo hello \\
+define not_a_define_block
+define \\
+CONT_HEADER
+cont_header_fake:
+endef
+recipe_define:
+\tdefine not_a_block
+$(addprefix app-, build fake):
+\t@true
+vpath %.c src:lib
+include:
+\t@true
+vpath:
+\t@true
+foo bar &:
+\t@true
+real_build:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in [
+            "make recipe_define",
+            "make include",
+            "make vpath",
+            "make foo",
+            "make bar",
+            "make real_build",
+        ] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        for bogus in [
+            "make &",
+            "make build",
+            "make fake",
+            "make app-,",
+            "make nested_fake",
+            "make outer_fake",
+            "make script_fake",
+            "make cont_header_fake",
+        ] {
+            assert!(
+                !labels.contains(&bogus.to_string()),
+                "bogus task {bogus} leaked into {labels:?}"
+            );
+        }
+    }
+
+    /// #1081: inside a `define` body a backslash-continued line swallows the
+    /// next physical line, as GNU Make reads the body by logical lines. A
+    /// `define` or `endef` there is variable text, so it neither nests a
+    /// block (hiding every later target) nor closes one early (leaking the
+    /// body's text as targets).
+    #[test]
+    fn makefile_define_body_continuations_hide_no_directives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        std::fs::write(
+            p.join("Makefile"),
+            "\
+define SCRIPT
+echo hello \\
+define helper
+endef
+build:
+\t@echo built
+define CONT_ENDEF
+echo a \\
+more \\
+endef
+inner_fake:
+endef
+after:
+\t@true
+",
+        )
+        .unwrap();
+        let labels: Vec<String> = discover_tasks(p).into_iter().map(|t| t.label).collect();
+        for want in ["make build", "make after"] {
+            assert!(
+                labels.contains(&want.to_string()),
+                "missing {want} in {labels:?}"
+            );
+        }
+        assert!(
+            !labels.contains(&"make inner_fake".to_string()),
+            "a continued `endef` closed the body early: {labels:?}"
+        );
+    }
+
     /// Empty workspaces yield no tasks; Makefile, justfile, package.json (with
     /// lockfile runner), and Cargo.toml each discover their convention tasks.
     #[test]
@@ -2683,6 +3178,80 @@ mod tests {
         assert_eq!(
             cmd("tsc: build - tsconfig.empty.json"),
             Some("tsc -p tsconfig.empty.json")
+        );
+    }
+
+    /// #1065: a task's working directory is what croft can work out of
+    /// `options.cwd`; one that hands the shell a variable croft does not
+    /// expand (`${HOME}`) is unknown rather than a folder under the
+    /// workspace named `${HOME}`.
+    #[test]
+    fn a_task_cwd_the_shell_must_expand_is_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".vscode")).unwrap();
+        std::fs::write(
+            tmp.path().join(".vscode/tasks.json"),
+            r#"{"tasks": [
+                {"label": "sub", "command": "make", "options": {"cwd": "subproj"}},
+                {"label": "ws", "command": "make", "options": {"cwd": "${workspaceFolder}/web"}},
+                {"label": "home", "command": "make", "options": {"cwd": "${HOME}/project"}},
+                {"label": "none", "command": "make"}
+            ]}"#,
+        )
+        .unwrap();
+        let tasks = discover_tasks(tmp.path());
+        let task = |label: &str| tasks.iter().find(|t| t.label == label).unwrap();
+        let ctx = ctx_at(tmp.path());
+        assert_eq!(
+            task("sub").resolved_cwd(&ctx),
+            Some(tmp.path().join("subproj"))
+        );
+        assert_eq!(task("ws").resolved_cwd(&ctx), Some(tmp.path().join("web")));
+        assert_eq!(task("home").resolved_cwd(&ctx), None);
+        assert_eq!(
+            task("none").resolved_cwd(&ctx),
+            Some(tmp.path().to_path_buf())
+        );
+        assert!(
+            task("home")
+                .command_line(&ctx)
+                .unwrap()
+                .starts_with("(cd ${HOME}"),
+            "a folder croft cannot work out is still the shell's to expand"
+        );
+    }
+
+    /// #1065: a relative `options.cwd` runs the task in the folder its
+    /// matcher's `${cwd}` names, even when the shell's CDPATH holds another
+    /// folder of that name, which `cd sub` would otherwise enter.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_task_cwd_runs_where_its_matcher_looks_whatever_cdpath_says() {
+        let (_tmp, root) = tasks_workspace(
+            r#"{ "tasks": [ { "label": "where", "type": "shell", "command": "pwd",
+                              "options": { "cwd": "sub" } } ] }"#,
+        );
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("sub")).unwrap();
+        let tasks = discover_tasks(&root);
+        let task = tasks.iter().find(|t| t.label == "where").unwrap();
+        let ctx = ctx_at(&root);
+        let line = task.command_line(&ctx).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .current_dir(&root)
+            .env("CDPATH", elsewhere.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{}\n", root.join("sub").display()),
+            "{line}"
+        );
+        assert_eq!(
+            task.resolved_cwd(&ctx),
+            Some(root.join("sub")),
+            "the matcher's ${{cwd}} is the same folder"
         );
     }
 }

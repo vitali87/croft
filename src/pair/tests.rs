@@ -2151,14 +2151,29 @@ fn drop_detaches_grace_kill_and_join_teardowns_reaps_child() {
     let exists = |pid| unsafe { libc::kill(pid, 0) } == 0;
     assert!(exists(pid), "the sleeper child must be running");
 
+    // Simulate a worker stuck inside a relay write. A blocking teardown
+    // would wait for the entire timeout before it could release the pilot.
+    let state = host.state_for_tests().unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _guard = state.lock().unwrap();
+        held.send(()).unwrap();
+        let _ = resume.recv_timeout(Duration::from_secs(5));
+    });
+    locked.recv_timeout(Duration::from_secs(5)).unwrap();
     let t = Instant::now();
     drop(host);
+    assert!(crate::pair_host::retiring(&harness.socket));
+    release.send(()).unwrap();
+    writer.join().unwrap();
     assert!(
         t.elapsed() < Duration::from_secs(1),
         "Drop blocked on the grace-kill for {:?}; teardown must be detached",
         t.elapsed()
     );
     crate::pair_host::join_teardowns();
+    assert!(!crate::pair_host::retiring(&harness.socket));
     assert!(
         !exists(pid),
         "after join_teardowns the dropped host's child must be reaped"
@@ -2330,7 +2345,11 @@ fn pair_host_note_lifecycle_fenced_manual_and_across_turns() {
         expected
     );
 
-    host.append_to_note(id_a, "you: tell me more");
+    assert!(host.append_to_note(id_a, "you: tell me more"));
+    assert!(
+        !host.append_to_note(9999, "to a box that is gone"),
+        "a missing note reports the failed write"
+    );
     let expected = vec![
         first.clone(),
         (id_a, 0, "turn summary\nyou: tell me more".to_string()),
@@ -2403,6 +2422,56 @@ fn yield_turn_suppresses_edits() {
     wait_output("suppressed");
     wait_output("[claude] mcp server starting");
     drop(host);
+}
+
+/// #1382: the owner renames the file the navigator is streaming a
+/// replacement into. The rest of the stream lands in it under its new name,
+/// and an abort still puts the original text back, instead of both looking
+/// for the old path, finding no document, and leaving half a replacement.
+#[test]
+fn a_stream_follows_its_file_when_the_owner_renames_it() {
+    let harness = OwnerHarness::start("hello world");
+    let (state, stop, pump) = pumped_state(&harness);
+    let renamed = |h: &OwnerHarness| {
+        h.owner
+            .lock()
+            .unwrap()
+            .doc_text("renamed.txt")
+            .map(str::to_string)
+    };
+
+    apply_fence_event(
+        &state,
+        FenceEvent::EditStart {
+            file: String::from("demo.txt"),
+            start: (0, 6),
+            end: (0, 11),
+        },
+    );
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("stream")));
+    harness.wait_until("the first chunk to land", |h| {
+        h.doc().as_deref() == Some("hello stream")
+    });
+
+    harness
+        .owner
+        .lock()
+        .unwrap()
+        .rename_path("demo.txt", "renamed.txt");
+    harness.wait_until("the navigator to hear of the rename", |_| {
+        state.lock().unwrap().session.is_live("renamed.txt")
+    });
+    apply_fence_event(&state, FenceEvent::EditBody(String::from("ed edit")));
+    harness.wait_until("the rest of the stream to land in the renamed file", |h| {
+        renamed(h).as_deref() == Some("hello streamed edit")
+    });
+
+    apply_fence_event(&state, FenceEvent::EditAbort);
+    harness.wait_until("the abort to restore the original text", |h| {
+        renamed(h).as_deref() == Some("hello world")
+    });
+    stop.store(true, Ordering::Relaxed);
+    pump.join().unwrap();
 }
 
 /// #1965: a reply turn is invited and can edit the buffer, while a following
@@ -2736,6 +2805,10 @@ const MODEL_LIST: &str = r#"{"object":"list","data":[
 #[test]
 fn the_model_list_is_parsed_for_wire_limits_and_flags() {
     use super::models::{Wire, parse};
+    let anthropic =
+        parse(r#"{"data":[{"type":"model","id":"chat-1"},{"type":"embedding","id":"vector-1"}]}"#);
+    assert!(anthropic[0].usable());
+    assert!(!anthropic[1].usable());
     let models = parse(MODEL_LIST);
     assert_eq!(models.len(), 6);
     let ds = &models[0];

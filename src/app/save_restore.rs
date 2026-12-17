@@ -800,7 +800,9 @@ impl App {
         // Write the tab the save was ASKED for. The reply can land long after
         // the user moved on, and `write_current_to_disk` targets whatever is
         // active — which wrote an unrequested file and left this one dirty.
-        if self.editor.path.as_deref() == Some(path.as_path()) {
+        // A diff of the same file (Compare with Saved, #993) carries its
+        // path but no buffer to write, so it is not that tab.
+        if self.editor.path.as_deref() == Some(path.as_path()) && !self.editor.has_non_text_view() {
             self.write_current_to_disk();
         } else {
             self.write_tab_to_disk(&path);
@@ -1080,7 +1082,9 @@ impl App {
         // saved in a background tab or an inactive split.
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
+            self.note_saved_file_for_project_check(path);
             self.invalidate_blame_for(path);
+            self.refresh_dependencies_if_manifest(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
@@ -1185,6 +1189,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1195,8 +1200,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite the changed bytes"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite the changed bytes"
                     );
                 }
                 Ok(_) => unreachable!("hex_save reports Saved or DiskConflict"),
@@ -1229,6 +1235,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     // Formula cells held back (#178): the NEXT Cmd+S is
                     // the explicit consent, same double-press contract
@@ -1245,8 +1252,9 @@ impl App {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default();
+                    let save = Self::save_chord_label();
                     self.status = format!(
-                        "{name} changed on disk since you opened it - press Cmd+S again to overwrite"
+                        "{name} changed on disk since you opened it - press {save} again to overwrite"
                     );
                 }
                 Ok(_) => unreachable!("sheet_save reports Saved or DiskConflict"),
@@ -1300,8 +1308,16 @@ impl App {
         // strands the offline work in RAM for the whole outage. And when
         // the owner left (#1147): there is nobody to save for this guest.
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                self.open_save_as_prompt();
+                self.status = String::from(
+                    "Shared file no longer exists on disk — use Save As to keep your edits",
+                );
+            } else {
+                self.status = String::from(
+                    "Shared file: the session owner saves (your edits are already live)",
+                );
+            }
             return;
         }
         // A save refused for want of permission arms the sudo route for the
@@ -1327,7 +1343,9 @@ impl App {
                         let seats = self.editor.provenance_to_record();
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
+                        self.note_saved_file_for_project_check(&path);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1399,11 +1417,13 @@ impl App {
     /// Used by the deferred format-on-save write when the user has moved on.
     pub(super) fn write_tab_to_disk(&mut self, path: &std::path::Path) {
         use crate::widgets::editor::SaveOutcome;
+        // The editable buffer, not a diff or preview of the same file, which
+        // carries its path but refuses to be saved (#993).
         let found = self
             .editor_layout
             .all_groups_mut(&mut self.editor)
             .flat_map(|g| g.editors.iter_mut())
-            .find(|e| e.path.as_deref() == Some(path));
+            .find(|e| e.path.as_deref() == Some(path) && !e.has_non_text_view());
         let Some(editor) = found else {
             // The tab was closed while the formatter was thinking; there is no
             // buffer left to write and the disk file is untouched.
@@ -1422,11 +1442,15 @@ impl App {
                     lsp.save_doc(path.to_path_buf(), text);
                 }
                 self.reload_config_for_path(path);
+                self.note_saved_file_for_project_check(path);
                 self.invalidate_blame_for(path);
+                self.refresh_dependencies_if_manifest(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{} changed on disk since you opened it - open the tab and press Cmd+S twice to overwrite, or close it to keep the disk version",
+                    "{} changed on disk since you opened it - open the tab and press {save} twice to overwrite, or {compare} to compare with saved",
                     path.display()
                 );
             }
@@ -1452,6 +1476,25 @@ impl App {
         }
     }
 
+    /// Platform-native spelling of the Save shortcut for status messages (#993).
+    pub(super) const fn save_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+S"
+        } else {
+            "Ctrl+S"
+        }
+    }
+
+    /// Platform-native spelling of Compare Active File with Saved for status
+    /// messages (#993).
+    pub(super) const fn compare_saved_chord_label() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "Cmd+K Cmd+D"
+        } else {
+            "Ctrl+K Ctrl+D"
+        }
+    }
+
     pub(super) fn write_current_to_disk(&mut self) {
         use crate::widgets::editor::SaveOutcome;
         self.editor.save_cleanup = self.save_cleanup;
@@ -1462,7 +1505,9 @@ impl App {
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
+                    self.note_saved_file_for_project_check(&path);
                     self.invalidate_blame_for(&path);
+                    self.refresh_dependencies_if_manifest(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();
@@ -1475,8 +1520,10 @@ impl App {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default();
+                let save = Self::save_chord_label();
+                let compare = Self::compare_saved_chord_label();
                 self.status = format!(
-                    "{name} changed on disk since you opened it - press Cmd+S again to overwrite, or close the tab to keep the disk version"
+                    "{name} changed on disk since you opened it - press {save} again to overwrite, or {compare} to compare with saved"
                 );
             }
             Ok(SaveOutcome::EncodingLoss) => self.prompt_encoding_loss(),
@@ -1545,8 +1592,13 @@ impl App {
         // `save`.
         let overwrite = std::mem::take(&mut self.force_save_armed);
         if self.owner_saves_active_file() {
-            self.status =
-                String::from("Shared file: the session owner saves (your edits are already live)");
+            self.status = if self.editor.path.as_ref().is_some_and(|p| !p.exists()) {
+                String::from(
+                    "Shared file no longer exists on disk — use File: Save As to keep your edits",
+                )
+            } else {
+                String::from("Shared file: the session owner saves (your edits are already live)")
+            };
             return;
         }
         if self.editor.has_non_text_view() {
@@ -1576,8 +1628,10 @@ impl App {
             self.editor.disk_conflict = true;
             self.force_save_armed = true;
             self.sudo_save_armed = Some(path.clone());
+            let save = Self::save_chord_label();
+            let compare = Self::compare_saved_chord_label();
             self.status = format!(
-                "{} changed on disk since you opened it - press Cmd+S again to overwrite it with sudo, or close the tab to keep the disk version",
+                "{} changed on disk since you opened it - press {save} again to overwrite it with sudo, or {compare} to compare with saved",
                 self.status_path(&path)
             );
             return;
@@ -1682,6 +1736,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, seats, described, text) in saved {
             self.reload_config_for_path(&path);
+            self.note_saved_file_for_project_check(&path);
             self.approve_saved_edit(&path);
             if let Some(lsp) = self.lsp.manager.as_ref() {
                 lsp.save_doc(path.clone(), text);
@@ -2512,6 +2567,7 @@ impl App {
         // The same follow-ups as every other save path.
         for (path, ..) in &saved {
             self.reload_config_for_path(path);
+            self.note_saved_file_for_project_check(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved.iter().zip(saved_texts) {
@@ -2608,6 +2664,7 @@ impl App {
                 let seats = self.editor.provenance_to_record();
                 let described = self.editor.bytes_for_disk();
                 self.record_history_snapshot_of(path, seats, described);
+                self.note_saved_file_for_project_check(path);
                 self.sync_open_file_poll_mtime();
                 if let Some(idx) = path.parent().and_then(|d| self.tree.index_of_dir(d)) {
                     self.tree.refresh_children(idx);

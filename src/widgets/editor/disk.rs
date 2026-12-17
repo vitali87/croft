@@ -386,9 +386,38 @@ impl Editor {
             {
                 return Ok(());
             }
-            let head_bom_text = encoding_rs::Encoding::for_bom(&head).is_some();
+            let head_bom = encoding_rs::Encoding::for_bom(&head).map(|(enc, _)| enc);
+            let head_bom_text = head_bom.is_some();
             if !head_bom_text && is_binary(&head) {
                 return self.open_hex(path);
+            }
+            // Over-limit plain-text files (#935) open in the windowed read-only
+            // log viewer instead of hitting a "File too large" dead end; an
+            // explicit Reopen as Text (`force_text`) keeps the in-memory cap.
+            // The file is decoded as `load_text` would decode it: its BOM,
+            // else its declared encoding (a remembered choice, `.editorconfig`
+            // or `files_encoding`), else UTF-8. LogView splits lines on `\n`
+            // bytes, so an encoding where that byte is not always a line break
+            // (UTF-16, ISO-2022-JP) keeps an explicit refusal rather than
+            // rendering NULs and broken line splits.
+            if !self.force_text {
+                let enc = head_bom
+                    .or_else(|| {
+                        crate::file_encoding::declared_for(
+                            path,
+                            &crate::editorconfig::for_file(path),
+                        )
+                        .map(|c| c.encoding)
+                    })
+                    .unwrap_or(encoding_rs::UTF_8);
+                if !enc.is_ascii_compatible() {
+                    anyhow::bail!(
+                        "File too large ({} bytes; {} encoding is not supported by the windowed viewer)",
+                        meta.len(),
+                        enc.name()
+                    );
+                }
+                return self.open_large_text_log(path, enc);
             }
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
@@ -774,6 +803,17 @@ impl Editor {
     /// history, which would put the file's text back under the restored
     /// edits, and the authorship map, which described the file's lines.
     pub fn restore_unsaved_text(&mut self, text: &str) {
+        // If the disk file grew past MAX_FILE_BYTES while croft was closed and
+        // reopened in the read-only windowed log/hex viewer (#935), clear the
+        // viewer so the restored unsaved text remains visible and editable.
+        self.log = None;
+        self.hex = None;
+        if self.lang.is_none() {
+            self.lang = self
+                .path
+                .as_deref()
+                .and_then(crate::highlight::lang_for_path);
+        }
         self.lines = text.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -858,6 +898,7 @@ impl Editor {
         // The git-gutter baseline was decoded with the old encoding: drop it
         // so the next sweep refetches HEAD decoded the new way (#1242).
         self.git_baseline_for = None;
+        self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
@@ -1469,9 +1510,28 @@ impl Editor {
         self.final_newline
     }
 
+    /// Update whether the buffer writes an implicit trailing line break on
+    /// disk (synced across collab peers via `CollabEvent::DocMeta`, #1098).
+    /// Like [`Self::apply_peer_span_edit`], every held undo/redo snapshot
+    /// takes the new flag so undoing an earlier local edit does not reinstate
+    /// the pre-sync trailing newline and double it on save.
+    pub fn set_final_newline(&mut self, final_newline: bool) {
+        for snap in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            if snap.final_newline != final_newline {
+                snap.final_newline = final_newline;
+                // No save so far wrote the peer's newline-flag change.
+                snap.dirty = true;
+            }
+        }
+        if self.final_newline != final_newline {
+            self.final_newline = final_newline;
+            self.mark_buffer_changed();
+        }
+    }
+
     /// The text a save writes: the lines joined with the file's EOL, and
     /// the final newline the file had. An emptied buffer writes nothing.
-    pub(super) fn content_for_disk(&self) -> String {
+    pub fn content_for_disk(&self) -> String {
         let mut content = self.lines.join(self.eol.sequence());
         if self.final_newline && !content.is_empty() {
             content.push_str(self.eol.sequence());
@@ -1798,11 +1858,9 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
-/// A file's text decoded the way the editor decodes it on open (a byte-order
-/// mark first, else the remembered, `.editorconfig` or default encoding,
-/// else UTF-8), for a list that only quotes lines of it. `None` for what the
-/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
-pub fn read_text_for_listing(path: &Path) -> Option<String> {
+/// Open nonblocking before checking the descriptor. A replacement FIFO
+/// must never stall the editor, even if the path was a regular file earlier.
+pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -1811,16 +1869,29 @@ pub fn read_text_for_listing(path: &Path) -> Option<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK);
     }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
+        return Err(std::io::Error::other(
+            "expected a regular file within the text size limit",
+        ));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
-        return None;
+        return Err(std::io::Error::other(
+            "expected a regular file within the text size limit",
+        ));
     }
+    Ok(bytes)
+}
+
+/// A file's text decoded the way the editor decodes it on open (a byte-order
+/// mark first, else the remembered, `.editorconfig` or default encoding,
+/// else UTF-8), for a list that only quotes lines of it. `None` for what the
+/// editor would not open as text: over `MAX_FILE_BYTES`, unreadable or binary.
+pub fn read_text_for_listing(path: &Path) -> Option<String> {
+    let bytes = read_regular_text_bytes(path).ok()?;
     let enc = match encoding_rs::Encoding::for_bom(&bytes) {
         Some((enc, _)) => enc,
         None => {

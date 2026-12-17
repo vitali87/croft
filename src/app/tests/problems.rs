@@ -476,6 +476,224 @@ fn problems_panel_aggregates_filters_hints_and_respects_scope() {
     );
 }
 
+/// #1104: hovering a PROBLEMS row returns its full message/source/location as a
+/// tooltip, and right-clicking offers Copy and Copy Message alongside Fix with
+/// Navigator.
+#[test]
+fn problems_row_hover_tooltip_and_copy_context_menu_expose_full_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("src/main.ts");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "const admin = { mail: 'a@b' };\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let msg = "Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'?";
+    let mut by_server = std::collections::HashMap::new();
+    by_server.insert(
+        String::from("tsc"),
+        vec![crate::lsp::manager::Diagnostic {
+            start_line: 0,
+            start_char: 16,
+            end_line: 0,
+            end_char: 20,
+            severity: crate::lsp::manager::DiagnosticSeverity::Error,
+            message: msg.to_string(),
+            tags: Default::default(),
+            code: Some(crate::lsp::manager::DiagnosticCode {
+                value: String::from("TS2561"),
+                source: Some(String::from("tsc")),
+                href: None,
+            }),
+            origin: None,
+        }],
+    );
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.problems.last_area;
+    let diag_row = (area.y..area.y + area.height)
+        .find(|&r| app.problems.diagnostic_at(r).is_some())
+        .expect("a diagnostic row painted in PROBLEMS");
+
+    // Hovering the diagnostic row exposes the full message, source/code, and location.
+    let tip = app
+        .ui_tooltip_text_at(area.x + 2, diag_row)
+        .expect("hovering a PROBLEMS row yields a tooltip");
+    assert!(tip.contains(msg), "full message in tooltip: {tip}");
+    assert!(tip.contains("TS2561"), "code in tooltip: {tip}");
+    assert!(
+        tip.contains("src/main.ts:1:17"),
+        "location in tooltip: {tip}"
+    );
+
+    // Right-click menu offers Copy, Copy Message, and Fix with Navigator.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    let labels: Vec<String> = app
+        .context_menu
+        .as_ref()
+        .expect("menu open")
+        .items
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item { label, .. } => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, vec!["Copy", "Copy Message", "Fix with Navigator"]);
+
+    // Executing Copy copies `file:line:col: severity: message [source]`.
+    let copy_action = app.context_menu.as_ref().unwrap().items[0]
+        .action()
+        .expect("Copy action")
+        .clone();
+    let copy_msg_action = app.context_menu.as_ref().unwrap().items[1]
+        .action()
+        .expect("Copy Message action")
+        .clone();
+    app.dispatch_menu_action(copy_action, tmp.path().to_path_buf());
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(
+            "src/main.ts:1:17: error: Object literal may only specify known properties, but 'mail' does not exist in type 'User'. Did you mean to write 'email'? [tsc(TS2561)]"
+        )
+    );
+    app.dispatch_menu_action(copy_msg_action, tmp.path().to_path_buf());
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(msg));
+}
+
+/// #1104 review: a long Problems tooltip stays open when the pointer enters it
+/// so the wheel can scroll past its height cap, and scrolling or replacing
+/// diagnostics under a resting pointer dismisses the stale tooltip.
+#[test]
+fn problems_tooltip_scrolls_and_revalidates_on_scroll_and_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("src/long.ts");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let long_msg = (1..=30)
+        .map(|i| format!("detail line {i} explaining the exact type mismatch"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let make_diag = |line: u32, message: String| crate::lsp::manager::Diagnostic {
+        start_line: line,
+        start_char: 0,
+        end_line: line,
+        end_char: 5,
+        severity: crate::lsp::manager::DiagnosticSeverity::Error,
+        message,
+        tags: Default::default(),
+        code: None,
+        origin: None,
+    };
+    let mut by_server = std::collections::HashMap::new();
+    let mut diags = vec![make_diag(0, long_msg.clone())];
+    for i in 1..15u32 {
+        diags.push(make_diag(i, format!("other error #{i}")));
+    }
+    by_server.insert(String::from("tsc"), diags);
+    app.lsp.diagnostics.insert(file.clone(), by_server);
+    app.rebuild_problems();
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    let area = app.problems.last_area;
+    let diag_row = (area.y..area.y + area.height)
+        .find(|&r| app.problems.diagnostic_at(r).is_some())
+        .expect("a diagnostic row painted in PROBLEMS");
+
+    // Hover the first diagnostic row and open its tooltip.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.poll_ui_tooltip(); // sync initial problems_hint_view
+    term.draw(|f| app.render(f)).unwrap();
+
+    // Moving onto the tooltip keeps it open and wheel scrolling advances it.
+    let tip_area = app.ui_tooltip.as_ref().unwrap().last_area;
+    assert!(tip_area.width > 0 && tip_area.height > 0);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: tip_area.x + 1,
+        row: tip_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.ui_tooltip.is_some(),
+        "moving onto a long diagnostic tooltip must keep it open"
+    );
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: tip_area.x + 1,
+        row: tip_area.y + 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.ui_tooltip.as_ref().unwrap().scroll > 0,
+        "wheel ScrollDown over the tooltip must scroll its hidden lines"
+    );
+
+    // Move back to the diagnostic row and scroll the Problems list underneath it:
+    // the stale tooltip must be dismissed and label updated to the new row.
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: area.x + 2,
+        row: diag_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.poll_ui_tooltip();
+    app.problems.scroll_down(2);
+    assert!(
+        app.poll_ui_tooltip(),
+        "scrolling Problems under a resting pointer must dismiss the stale tooltip"
+    );
+    assert!(app.ui_tooltip.is_none());
+    assert!(
+        app.ui_tooltip_label
+            .as_deref()
+            .is_some_and(|s| s.contains("other error #")),
+        "resting pointer re-arms on the row now under it: {:?}",
+        app.ui_tooltip_label
+    );
+
+    // Replacing/clearing diagnostics via LSP update also dismisses an open tooltip.
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (area.x + 2, diag_row),
+    ));
+    app.lsp.diagnostics.clear();
+    app.rebuild_problems();
+    assert!(
+        app.poll_ui_tooltip(),
+        "clearing diagnostics must dismiss the stale tooltip"
+    );
+    assert!(app.ui_tooltip.is_none());
+    assert!(app.ui_tooltip_label.is_none());
+}
+
 /// #212, #1523: clicking PROBLEMS / TERMINAL tabs switches views, clicking a
 /// diagnostic row or its related-location row jumps to the file and converted
 /// UTF-16 column, and typing in the focused panel filters with Backspace/Esc
@@ -766,9 +984,21 @@ fn build_scan_builtin_and_custom_matchers_per_pane_lifecycle() {
         "severity_map turns E into an error"
     );
     assert_eq!((g.items[0].line, g.items[0].col), (11, 4));
-    // Non-matching command clears the pane.
-    assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", mylint_out));
-    assert!(app.problems.groups().is_empty(), "non-matching command");
+    // The applies_to glob keeps the matcher off other commands: the same
+    // output under `cargo build` matches nothing in a fresh pane, and leaves
+    // pane 0's `mylint` rows intact until `mylint` itself reruns clean (#948).
+    assert!(!app.apply_build_scan(1, Some(&cwd), "cargo build", mylint_out));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", mylint_out));
+    assert_eq!(
+        app.problems.groups().len(),
+        1,
+        "unrelated command keeps mylint rows"
+    );
+    assert!(app.apply_build_scan(0, Some(&cwd), "mylint src/", "ok\n"));
+    assert!(
+        app.problems.groups().is_empty(),
+        "clean rerun clears mylint rows"
+    );
 
     let missing_go = "gen/missing.go:3:1 error generated file absent\n";
     assert!(app.apply_build_scan(0, Some(tmp.path()), "mygo build", missing_go));
@@ -1152,6 +1382,139 @@ fn the_problems_tab_is_announced_with_its_counts_and_top_entry() {
         app.a11y_snapshot().item.as_deref(),
         Some("app.py line 1: `os` imported but unused (Ruff(F401))")
     );
+}
+
+/// #948: unrelated terminal commands (`ls`, `git status`, `cd`, `cat`) in the
+/// same pane never wipe PROBLEMS produced by an earlier build, traceback, or
+/// custom matcher; rerunning the matching producer clean clears only its own
+/// rows.
+#[test]
+fn unrelated_terminal_commands_preserve_problems_until_producer_reruns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "mylint",
+               "pattern": "^(?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<severity>\\w+) (?P<message>.+)$",
+               "severity_map": { "E": "error" },
+               "applies_to": "python3 mylint.py*" } ]"##,
+    ));
+
+    // 1. Python traceback in pane 0 survives `ls`, `git status`, `cd`, `cat`.
+    let traceback = "Traceback (most recent call last):\n  File \"accounts.py\", line 2, in <module>\n    print(DB)\nNameError: name 'DB' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["ls -la", "git status --short", "cd src", "cat accounts.py"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "some output\n"),
+            "{cmd} must not wipe python traceback problems"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+
+    // 2. Running a custom matcher in the same pane adds its rows alongside
+    //    the python traceback without wiping it, and survives `ls` / `python3`.
+    let lint_out = "src/a.py:3:1 E bad style\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", lint_out));
+    assert_eq!(app.problems.total_count(), 2);
+    assert!(!app.apply_build_scan(0, Some(&cwd), "ls", "accounts.py\n"));
+    assert_eq!(app.problems.total_count(), 2);
+
+    // 3. Rerunning `python3 app.py` clean clears the `python` traceback while
+    //    leaving `mylint`'s row intact (because `applies_to` is `python3 mylint.py*`).
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", "ok\n"));
+    assert_eq!(app.problems.total_count(), 1);
+    assert_eq!(app.problems.groups()[0].items[0].source, "mylint");
+
+    // 4. Rerunning `python3 mylint.py` clean clears `mylint`'s row.
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 mylint.py", "clean\n"));
+    assert!(app.problems.groups().is_empty());
+}
+
+/// #948 review: a user matcher scoped to a command family (`cargo *`) runs
+/// alongside the built-ins, so a clean rerun within that family still clears
+/// the built-in rows (`cargo  build`, `cargo check` after `cargo build`),
+/// while a scoped command leaves another command's rows alone.
+#[test]
+fn a_scoped_user_matcher_does_not_stop_its_family_clearing_builtin_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "cargo-notes",
+               "pattern": "^NOTE (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "cargo *" } ]"##,
+    ));
+    let rustc = "error[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n";
+    for clean in ["cargo  build", "cargo check"] {
+        assert!(app.apply_build_scan(0, Some(&cwd), "cargo build", rustc));
+        assert_eq!(app.problems.total_count(), 1, "{clean}: fixture");
+        assert!(app.apply_build_scan(0, Some(&cwd), clean, "Finished\n"));
+        assert_eq!(app.problems.total_count(), 0, "{clean} clears rustc's rows");
+    }
+    // A command the glob claims is not a rerun of a traceback's script.
+    let traceback = "Traceback (most recent call last):\n  File \"app.py\", line 2, in <module>\nNameError: name 'x' is not defined\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "python3 app.py", traceback));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "cargo build", "Finished\n"));
+    assert_eq!(app.problems.total_count(), 1, "cargo kept python's row");
+}
+
+/// #948 review: a user matcher may share a built-in's name. Rows the
+/// built-in `go` matcher found under `go build` go when `go build` reruns
+/// clean, though a user matcher named `go` is scoped to `mygo*`.
+#[test]
+fn a_user_matcher_sharing_a_builtin_name_does_not_own_its_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(cwd.join("main.go"), "package main\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.matchers = std::sync::Arc::new(crate::problem_matchers::MatcherSet::from_json(
+        r##"[ { "name": "go",
+               "pattern": "^MYGO (?P<file>\\S+):(?P<line>\\d+):(?P<col>\\d+) (?P<message>.+)$",
+               "applies_to": "mygo*" } ]"##,
+    ));
+    assert!(app.apply_build_scan(
+        0,
+        Some(&cwd),
+        "go build ./...",
+        "main.go:3:2: undefined: x\n"
+    ));
+    assert_eq!(app.problems.total_count(), 1);
+    assert!(app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 0, "the clean rerun cleared it");
+    // The user matcher's own rows still go only when its glob claims the
+    // command.
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "MYGO main.go:1:1 bad\n"));
+    assert!(!app.apply_build_scan(0, Some(&cwd), "go build ./...", ""));
+    assert_eq!(app.problems.total_count(), 1, "go build is not mygo");
+    assert!(app.apply_build_scan(0, Some(&cwd), "mygo lint", "ok\n"));
+    assert_eq!(app.problems.total_count(), 0);
+}
+
+/// #948 review: the runner alone is not the producer. After `npm run build`
+/// reports TypeScript errors, `npm --version` and `npm run test` keep them;
+/// `npm run build` clean clears them.
+#[test]
+fn a_runner_asked_for_something_else_keeps_its_scripts_problems() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("proj");
+    std::fs::create_dir(&cwd).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let tsc = "src/a.ts(3,5): error TS2304: Cannot find name 'x'.\n";
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", tsc));
+    assert_eq!(app.problems.total_count(), 1);
+    for cmd in ["npm --version", "npm run test"] {
+        assert!(
+            !app.apply_build_scan(0, Some(&cwd), cmd, "10.9.0\n"),
+            "{cmd}"
+        );
+        assert_eq!(app.problems.total_count(), 1, "after {cmd}");
+    }
+    assert!(app.apply_build_scan(0, Some(&cwd), "npm run build", "done\n"));
+    assert_eq!(app.problems.total_count(), 0);
 }
 
 /// Seed the build-diagnostic store the way a finished build does.
@@ -1565,4 +1928,409 @@ fn a_workspace_switch_stops_the_old_projects_checker() {
         !running(pid),
         "the old project's checker is still compiling"
     );
+}
+
+/// #1105: `is_project_check_trigger_file` accepts TS/JS/JSON files under the
+/// workspace root and ignores unrelated extensions, `node_modules`/`.git`, and
+/// files outside the workspace.
+#[test]
+fn project_check_trigger_file_filters_extensions_root_and_noise_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for yes in [
+        "src/app.ts",
+        "src/App.tsx",
+        "src/mod.mts",
+        "src/mod.cts",
+        "src/util.js",
+        "src/View.jsx",
+        "src/esm.mjs",
+        "src/cjs.cjs",
+        "tsconfig.json",
+        "SRC/UPPER.TS",
+    ] {
+        assert!(
+            App::is_project_check_trigger_file(root, &root.join(yes)),
+            "expected trigger for {yes}"
+        );
+    }
+    for no in [
+        "README.md",
+        "src/lib.rs",
+        "node_modules/pkg/index.ts",
+        ".git/config.json",
+        "Makefile",
+    ] {
+        assert!(
+            !App::is_project_check_trigger_file(root, &root.join(no)),
+            "did not expect trigger for {no}"
+        );
+    }
+    let outside = tempfile::tempdir().unwrap();
+    assert!(!App::is_project_check_trigger_file(
+        root,
+        &outside.path().join("other.ts")
+    ));
+}
+
+/// #1105: the whole-project check runs automatically once after opening a
+/// workspace with `tsconfig.json` and re-runs on a debounce after saving a
+/// TypeScript/JavaScript/JSON file, replacing stale errors in PROBLEMS and
+/// updating the status-bar badge count without clobbering status messages.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_auto_runs_on_startup_and_clears_fixed_errors_after_save() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    let app_ts = root.join("src/app.ts");
+    std::fs::write(&app_ts, "export const x: number = BAD;\n").unwrap();
+    let readme = root.join("README.md");
+    std::fs::write(&readme, "hello\n").unwrap();
+
+    // Fake `tsc` that inspects `src/app.ts` and emits TS2322 while `BAD` is
+    // present, then exits cleanly once the file is fixed.
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         if grep -q BAD src/app.ts; then\n\
+           echo 'src/app.ts(1,14): error TS2322: Type string is not assignable to type number.'\n\
+           exit 2\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(App::startup_project_check_due("").is_none());
+    assert!(App::startup_project_check_due("unknown").is_none());
+    app.problems_project_scope = String::from("auto");
+    app.arm_startup_project_check();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "opening a workspace with tsconfig.json must arm the startup auto-run"
+    );
+
+    // Fire the startup auto-run past its debounce.
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    app.tick_auto_project_check_at(later);
+    assert!(app.project_check.is_some(), "startup auto-run must spawn");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "startup auto project check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(app.problems.total_count(), 1);
+    assert_eq!(app.problems_badge_count, 1);
+
+    // Saving a non-TS/JS/JSON file does not schedule an auto-run.
+    app.editor.open_pinned(&readme).unwrap();
+    app.editor.lines[0] = String::from("updated");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(
+        app.project_check_auto_due.is_none(),
+        "saving README.md must not arm a TypeScript project check"
+    );
+
+    // Fix src/app.ts and save: the debounced auto-run must re-run and clear the
+    // stale tsc diagnostic from PROBLEMS and the badge.
+    app.editor.open_pinned(&app_ts).unwrap();
+    app.editor.lines[0] = String::from("export const x: number = 42;");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "saving src/app.ts must arm a debounced project check"
+    );
+    let saved_status = app.status.clone();
+    assert!(
+        app.tick_auto_project_check_at(
+            std::time::Instant::now() + std::time::Duration::from_secs(2)
+        ) || app.project_check.is_some(),
+        "debounced post-save check must spawn"
+    );
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "post-save auto project check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(
+        app.problems.total_count(),
+        0,
+        "stale TS2322 row must disappear after save auto-run"
+    );
+    assert_eq!(app.problems_badge_count, 0);
+    assert_eq!(
+        app.status, saved_status,
+        "background auto-run must not clobber the save confirmation"
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(calls.lines().count(), 2, "startup + post-save = 2 runs");
+}
+
+/// #1105: saves made while a whole-project check is already in flight coalesce
+/// into one follow-up run instead of being dropped; `off` suppresses auto-runs;
+/// and an over-cap workspace under `auto` declines without spawning `tsc` and
+/// emits the one-time size hint.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_coalesces_saves_and_respects_off_and_cap() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    let app_ts = root.join("src/app.ts");
+    std::fs::write(&app_ts, "export const n = 1;\n").unwrap();
+    std::fs::write(root.join("src/extra.ts"), "export const m = 2;\n").unwrap();
+
+    // Fake `tsc` that blocks on a gate file during its first run so we can save
+    // multiple times while the check is genuinely in flight.
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         if [ ! -f run1.done ]; then\n\
+           touch run1.started\n\
+           while [ ! -f run1.release ]; do sleep 0.01; done\n\
+           touch run1.done\n\
+         fi\n\
+         exit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.problems_project_scope = String::from("on");
+    app.project_check_auto_due = None;
+
+    // 1) Over-cap workspace under `auto` declines without spawning `tsc`, shows
+    // the one-time hint, and does not re-walk on subsequent saves.
+    app.problems_project_scope = String::from("auto");
+    app.project_check_auto_limit = 1; // tsconfig.json + 2 ts files > 1
+    app.note_saved_file_for_project_check(&app_ts);
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "over-cap auto check to decline",
+        || {
+            app.sync_explorer_panels();
+            app.project_check.is_none()
+        },
+    );
+    assert!(
+        !root.join("calls.log").exists(),
+        "over-cap auto run must not invoke tsc"
+    );
+    assert!(app.project_check_auto_too_large);
+    assert!(
+        app.status.contains("too large"),
+        "expected size hint, got {:?}",
+        app.status
+    );
+    app.note_saved_file_for_project_check(&app_ts);
+    assert!(
+        app.project_check_auto_due.is_none(),
+        "subsequent saves in an over-cap auto workspace must not re-arm"
+    );
+
+    // 2) `off` never schedules auto-runs.
+    app.problems_project_scope = String::from("off");
+    app.project_check_auto_too_large = false;
+    app.note_saved_file_for_project_check(&app_ts);
+    assert!(app.project_check_auto_due.is_none());
+
+    // 3) Switching to `on` overrides the cap; multiple saves while run #1 is in
+    // flight coalesce into exactly ONE follow-up run (#2).
+    app.problems_project_scope = String::from("on");
+    app.note_saved_file_for_project_check(&app_ts);
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "run1 to enter fake tsc",
+        || root.join("run1.started").exists(),
+    );
+
+    // Save three times while run #1 is still running.
+    for _ in 0..3 {
+        app.note_saved_file_for_project_check(&app_ts);
+    }
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "saves during an in-flight check must stay armed"
+    );
+    // Ticking while run #1 is still running must keep the deadline armed.
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check_auto_due.is_some());
+
+    // Release run #1 and let it finish; then fire the coalesced follow-up.
+    std::fs::write(root.join("run1.release"), "").unwrap();
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "run1 to settle", || {
+        app.drain_project_check();
+        app.project_check.is_none()
+    });
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(
+        app.project_check.is_some(),
+        "coalesced follow-up run must launch after run #1 finishes"
+    );
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "coalesced follow-up run to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(
+        calls.lines().count(),
+        2,
+        "three overlapping saves must coalesce into one follow-up run"
+    );
+}
+
+/// #1105: "Check Whole Project" asked for while an unasked `auto` run is
+/// still counting an over-cap workspace is not lost. The unasked run
+/// declines as before, then the asked-for check runs, since the cap only
+/// governs unasked runs, and reports its verdict.
+#[cfg(unix)]
+#[test]
+fn a_check_asked_for_during_a_declining_auto_run_still_runs() {
+    use crate::widgets::command_palette::Command;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    std::fs::write(root.join("src/app.ts"), "export const x: number = BAD;\n").unwrap();
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         echo 'src/app.ts(1,26): error TS2304: Cannot find name BAD.'\n\
+         exit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.problems_project_scope = String::from("auto");
+    app.arm_startup_project_check();
+    app.project_check_auto_limit = 1;
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(
+        app.project_check.is_some(),
+        "the unasked startup run is in flight"
+    );
+    app.run_command(Command::ProblemsCheckProject);
+    assert_eq!(app.status, "A whole-project check is already running");
+
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the asked-for check to run after the unasked one declined",
+        || {
+            app.sync_explorer_panels();
+            app.project_check.is_none() && root.join("calls.log").exists()
+        },
+    );
+    let calls = std::fs::read_to_string(root.join("calls.log")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "tsc ran once: the asked-for run");
+    assert!(app.project_check_auto_too_large, "the unasked run declined");
+    assert_eq!(app.problems.total_count(), 1);
+    assert!(
+        app.status.starts_with("Whole-project check: 1 problem"),
+        "the asked-for check reports: {:?}",
+        app.status
+    );
+}
+
+/// #1105: opening a workspace reads nothing for the automatic check: it is
+/// armed whether or not a `tsconfig.json` is there, and its own thread looks
+/// once it is due. Without one it runs no checker and says nothing; one
+/// written after opening is found by that thread.
+#[cfg(unix)]
+#[test]
+fn the_startup_check_looks_for_tsconfig_on_its_own_thread() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+    std::fs::write(root.join("src/app.ts"), "export const x: number = BAD;\n").unwrap();
+    let tsc = root.join("node_modules/.bin/tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\n\
+         echo run >> calls.log\n\
+         echo 'src/app.ts(1,26): error TS2304: Cannot find name BAD.'\n\
+         exit 2\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    assert!(App::startup_project_check_due("").is_none());
+    assert!(App::startup_project_check_due("unknown").is_none());
+    app.problems_project_scope = String::from("auto");
+    app.arm_startup_project_check();
+    assert!(
+        app.project_check_auto_due.is_some(),
+        "armed without looking for a tsconfig.json"
+    );
+    let status = app.status.clone();
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    assert!(app.project_check.is_some(), "the thread does the looking");
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the check with nothing to check to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert!(!root.join("calls.log").exists(), "no tsconfig.json, no tsc");
+    assert_eq!(app.problems.total_count(), 0);
+    assert_eq!(
+        app.status, status,
+        "an unasked check with nothing to do is quiet"
+    );
+
+    // A tsconfig.json written after opening is found when a save re-arms it.
+    std::fs::write(root.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+    app.note_saved_file_for_project_check(&root.join("tsconfig.json"));
+    app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "the check of the new tsconfig.json to settle",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none() && root.join("calls.log").exists()
+        },
+    );
+    assert_eq!(app.problems.total_count(), 1);
 }
