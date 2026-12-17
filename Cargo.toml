@@ -38,6 +38,8 @@ path = "src/main.rs"
 # Unix process control: `setsid` to detach a probe subprocess from croft's
 # controlling terminal so it can never hijack the tty (see lsp/install.rs).
 libc = "0.2"
+# Bounded Unix-socket probes while the relay bind lock is held.
+socket2 = "0.6"
 # Text codec for the status-bar "Reopen / Save with Encoding": decode non-UTF-8
 # files (UTF-16, Windows-1252, Shift-JIS, …) and re-encode on save. Firefox's
 # engine; already in the tree transitively.

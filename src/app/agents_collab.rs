@@ -1666,6 +1666,16 @@ impl App {
             // exactly ONE divergent text per file, and a second divergent
             // pane would be silently replaced by the attach pass.
             let mirrored = self.mirror_offline_siblings();
+            if role == CollabRole::Guest {
+                match crate::collab::solo_relay_ready() {
+                    Ok(true) => {}
+                    Ok(false) => return mirrored,
+                    Err(e) => {
+                        self.status = format!("Could not start the collaboration relay: {e}");
+                        return true;
+                    }
+                }
+            }
             let due = self
                 .collab
                 .last_connect
