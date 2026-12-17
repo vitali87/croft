@@ -4604,7 +4604,10 @@ fn new_navigator_conversation_uses_the_effective_local_address_and_respects_the_
         assert!(local.exists());
         assert!(app.status.contains("hosting"), "{}", app.status);
     }
+    app.pair.thinking = String::from("previous turn");
+    app.show_navigator_thinking();
     app.new_navigator_conversation();
+    assert!(app.thinking_popup.is_none() && app.pair.thinking.is_empty());
     assert!(!local.exists(), "{}", app.status);
     assert!(other.exists());
     std::fs::remove_file(other).unwrap();
@@ -4858,6 +4861,13 @@ fn show_thinking_follows_the_reasoning_as_it_streams_in() {
     }
     app.show_navigator_thinking();
     assert!(app.thinking_popup.is_none(), "the command again closes it");
+    app.begin_navigator_turn("file.rs".into(), 0);
+    assert!(app.pair.thinking.is_empty());
+    app.show_navigator_thinking();
+    assert!(
+        app.thinking_popup.is_some(),
+        "can open while waiting for data"
+    );
 }
 
 /// The editor's caret is hidden while the reasoning popup is open; its `↓ N more lines` note is

@@ -665,7 +665,7 @@ fn stream_turn_with(
                 // reasoning is kept for **Navigator: Show Thinking**.
                 for key in ["reasoning_content", "reasoning"] {
                     if let Some(text) = choice["delta"][key].as_str() {
-                        thinking.push_str(text);
+                        append_thinking(&mut thinking, text);
                         emit_thinking(
                             state,
                             &thinking,
@@ -704,7 +704,7 @@ fn stream_turn_with(
                     if v["delta"]["type"] == "thinking_delta"
                         && let Some(text) = v["delta"]["thinking"].as_str()
                     {
-                        thinking.push_str(text);
+                        append_thinking(&mut thinking, text);
                         emit_thinking(
                             state,
                             &thinking,
@@ -1031,9 +1031,32 @@ pub(crate) fn plan_for_test(
     (p.base_url, wire, p.max_tokens, p.unsupported)
 }
 
-/// Send the reasoning so far as a `Thinking` event: at most every 150 ms while
-/// the stream runs, and once more with `force` when it ends so the view holds
-/// the whole text. The event carries the full text; the receiver replaces.
+/// A sequence of small SSE events can greatly exceed the per-line limit.
+/// Bound the display copy as well, preserving the answer stream separately.
+fn append_thinking(display: &mut String, delta: &str) {
+    const LIMIT: usize = 1024 * 1024;
+    const END: &str = "\n[Display truncated]";
+    let room = LIMIT.saturating_sub(display.len());
+    if delta.len() <= room {
+        display.push_str(delta);
+    } else if display.len() <= LIMIT {
+        display.push_str(&delta[..delta.floor_char_boundary(room)]);
+        display.push_str(END);
+    }
+}
+
+#[test]
+fn thinking_display_bounds_unicode_streams() {
+    let mut text = "a".repeat(1024 * 1024 - 1);
+    append_thinking(&mut text, "界");
+    assert!(text.ends_with("[Display truncated]"));
+    let length = text.len();
+    append_thinking(&mut text, "more");
+    assert_eq!(text.len(), length);
+}
+
+/// Send the displayed portion of the turn while it streams, at most every
+/// 150 ms, and flush any remaining text when the stream ends.
 fn emit_thinking(
     state: &crate::pair::Mutex<PairState>,
     thinking: &str,
@@ -1041,7 +1064,7 @@ fn emit_thinking(
     sent_len: &mut usize,
     force: bool,
 ) {
-    if thinking.len() == *sent_len || thinking.trim().is_empty() {
+    if thinking.len() == *sent_len {
         return;
     }
     if !force && last.elapsed() < std::time::Duration::from_millis(150) {
@@ -1049,6 +1072,9 @@ fn emit_thinking(
     }
     *last = std::time::Instant::now();
     *sent_len = thinking.len();
+    if thinking.trim().is_empty() {
+        return;
+    }
     let sink = state.lock().unwrap().events.clone();
     if let Some(tx) = sink {
         let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));

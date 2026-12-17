@@ -841,7 +841,7 @@ impl App {
                         self.close_input_prompt();
                         self.status = format!("Asked {name} about {file}:{}", range.0 + 1);
                         // Anchor the turn's prose commentary where it was asked.
-                        self.pair.turn_origin = Some((file, range.0));
+                        self.begin_navigator_turn(file, range.0);
                     }
                     Err(e) => self.status = format!("Ask Navigator failed: {e}"),
                 }
