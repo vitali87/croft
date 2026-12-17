@@ -35,6 +35,11 @@ impl HoverDwell {
     pub fn cell(&self) -> Option<(u16, u16)> {
         self.cell
     }
+
+    /// True while a dwell timer is running and has not yet fired.
+    pub fn is_armed(&self) -> bool {
+        self.anchor.is_some() && !self.fired
+    }
 }
 
 #[cfg(test)]

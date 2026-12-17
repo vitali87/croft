@@ -46,6 +46,25 @@ pub(super) fn named_to_ratatui(n: NamedColor, palette: &[(u8, u8, u8); 16]) -> O
     }
 }
 
+/// Width reserved at the right edge of a terminal pane when timestamps are
+/// shown (#953): 1 separator cell plus up to 10 cells for `"⚠ HH:MM:SS"`.
+pub(super) const TIMESTAMP_GUTTER_COLS: u16 = 11;
+
+/// Columns reserved for the right-hand timestamp gutter (#953): `0` when
+/// timestamps are off, an alt-screen app owns the viewport, or the pane is too
+/// narrow to spare the gutter while keeping readable output.
+pub(super) fn timestamp_gutter_width(
+    show_timestamps: bool,
+    alt_screen: bool,
+    inner_width: u16,
+) -> u16 {
+    if show_timestamps && !alt_screen && inner_width > TIMESTAMP_GUTTER_COLS + 4 {
+        TIMESTAMP_GUTTER_COLS
+    } else {
+        0
+    }
+}
+
 impl PtyTerminal {
     /// The ink of a command that went well (a finished command's dot, a
     /// normal OSC 9;4 gauge): VS Code's blue on a boxed theme; on Croft Loch
@@ -115,8 +134,15 @@ impl Widget for &mut PtyTerminal {
         } else if self.focused && self.focus_gradient && self.accent.is_none() {
             crate::gradient::paint_gradient_box_heavy(buf, area);
         }
+        let alt_screen_now = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
+        let ts_gutter = timestamp_gutter_width(self.show_timestamps, alt_screen_now, inner.width);
+        let cols = inner.width.saturating_sub(ts_gutter);
+        let rows = inner.height;
         self.last_area = area;
-        self.last_inner = inner;
+        self.last_inner = Rect {
+            width: cols,
+            ..inner
+        };
         // Re-anchor the selection / copy-cursor to the content they were
         // made on before painting, so the highlight scrolls WITH streaming
         // output instead of sitting at fixed screen rows while text slides
@@ -137,9 +163,14 @@ impl Widget for &mut PtyTerminal {
             }
         });
 
-        let cols = inner.width;
-        let rows = inner.height;
-        self.resize(cols, rows);
+        // The gutter opening or closing re-wraps the rows rather than
+        // clipping them, so no text printed before it hides behind it.
+        if ts_gutter == self.ts_gutter {
+            self.resize(cols, rows);
+        } else {
+            self.ts_gutter = ts_gutter;
+            self.resize_for_gutter(cols, rows);
+        }
 
         // Snapshot before taking the term lock: command_decorations locks
         // the term itself and FairMutex is not reentrant.
@@ -194,11 +225,34 @@ impl Widget for &mut PtyTerminal {
             .map(|(c0, l, c, n)| (l - (self.clock_now(&term) - c0) as i32, c, n));
 
         let reveal_redactions = self.reveal_redactions;
-        let mut redacted_spans = 0usize;
+        let pty_gen = self.pty_output_bytes.load(Ordering::Acquire);
+        let cache_key = (
+            pty_gen,
+            display_offset,
+            alt_screen,
+            reveal_redactions,
+            Arc::as_ptr(&trigger_set) as usize,
+            cols,
+            rows,
+        );
+        let trig_cache_hit = self.render_scratch.cached_key == Some(cache_key);
+        let mut redacted_spans = if trig_cache_hit {
+            self.render_scratch.cached_redacted_spans
+        } else {
+            self.render_scratch.cached_rows.clear();
+            if trigger_set.has_highlights() {
+                self.render_scratch
+                    .cached_rows
+                    .resize_with(rows as usize, || None);
+            }
+            0usize
+        };
         // Croft Loch's inks and fills, looked up once per frame for the find
         // highlight's amber tint rather than once per cell.
         let tones = crate::theme::tones(self.theme);
+        let grid = term.grid();
         for y in 0..rows {
+            let mut sym_buf = String::new();
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
             // (the same text the find bar searched); the colmap translates
@@ -248,22 +302,22 @@ impl Widget for &mut PtyTerminal {
                                 span[col] = 1;
                             }
                         }
-                        for (j, c) in h.label.chars().skip(h.typed).enumerate() {
-                            if let Some(&col) = colmap.get(h.start + j) {
-                                span[col] = 2;
-                                label[col] = c;
+                        if let Some(&start_col) = colmap.get(h.start) {
+                            for (j, c) in h.label.chars().skip(h.typed).enumerate() {
+                                let col = start_col + j;
+                                if col < cols as usize {
+                                    span[col] = 2;
+                                    label[col] = c;
+                                }
                             }
                         }
                     }
                     Some((span, label))
                 });
-            // Trigger highlights on this row: per-cell fg/bg from the first
-            // matching highlight trigger. Painted under the find highlight
-            // and quick-select labels, which both win. Scratch buffers on
-            // `self.render_scratch` are reused across rows and frames, and
-            // `trig_paint` is filled only on rows with an actual match.
-            let mut has_trig_paint = false;
-            if trigger_set.has_highlights() {
+            // Trigger highlights & redactions on this row: cached per viewport
+            // generation in `render_scratch.cached_rows` so redraws driven by
+            // editor keystrokes skip all row text extraction and regexes.
+            if !trig_cache_hit && trigger_set.has_highlights() {
                 let scratch = &mut self.render_scratch;
                 row_text_and_cols_into(
                     &term,
@@ -271,6 +325,7 @@ impl Widget for &mut PtyTerminal {
                     &mut scratch.row_text,
                     &mut scratch.colmap,
                 );
+                let mut has_row_trig = false;
                 crate::triggers::highlight_spans_into(
                     &scratch.row_text,
                     &trigger_set,
@@ -279,7 +334,7 @@ impl Widget for &mut PtyTerminal {
                 if !scratch.hi_spans.is_empty() {
                     scratch.trig_paint.clear();
                     scratch.trig_paint.resize(cols as usize, None);
-                    has_trig_paint = true;
+                    has_row_trig = true;
                     for s in &scratch.hi_spans {
                         let fg = s.fg.map(|(r, g, b)| Color::Rgb(r, g, b));
                         let bg = s.bg.map(|(r, g, b)| Color::Rgb(r, g, b));
@@ -323,10 +378,10 @@ impl Widget for &mut PtyTerminal {
                             if s.start >= offset {
                                 redacted_spans += 1;
                             }
-                            if !has_trig_paint {
+                            if !has_row_trig {
                                 scratch.trig_paint.clear();
                                 scratch.trig_paint.resize(cols as usize, None);
-                                has_trig_paint = true;
+                                has_row_trig = true;
                             }
                             for k in lo - offset..hi - offset {
                                 if let Some(&col) = scratch.colmap.get(k) {
@@ -341,12 +396,21 @@ impl Widget for &mut PtyTerminal {
                         }
                     }
                 }
+                if has_row_trig {
+                    scratch.cached_rows[y as usize] = Some(scratch.trig_paint.clone());
+                }
             }
+            let cached_trig_row = self
+                .render_scratch
+                .cached_rows
+                .get(y as usize)
+                .and_then(Option::as_deref);
+            let line_idx = row_line_idx;
+            let grid_row = &grid[Line(line_idx)];
             for x in 0..cols {
-                let line_idx = (y as i32) - (display_offset as i32);
-                let p = Point::new(Line(line_idx), Column(x as usize));
-                let cell = &term.grid()[p];
+                let cell = &grid_row[Column(x as usize)];
                 let mut display_char = cell_glyph(cell.c);
+                let mut glyph_overridden = false;
                 let mut style = Style::default();
                 if let Some(c) = ansi_to_ratatui(cell.fg, &self.palette) {
                     style = style.fg(c);
@@ -383,12 +447,13 @@ impl Widget for &mut PtyTerminal {
                 if flags.contains(Flags::HIDDEN) {
                     style = style.add_modifier(Modifier::HIDDEN);
                     display_char = ' ';
+                    glyph_overridden = true;
                 }
                 // Trigger highlight: the user's per-trigger colours over the
                 // matched span. Cursor / selection / find / quick-select all
                 // paint after this, so they stay visible on top.
-                if has_trig_paint
-                    && let Some(Some(cell)) = self.render_scratch.trig_paint.get(x as usize)
+                if let Some(trig_row) = cached_trig_row
+                    && let Some(Some(cell)) = trig_row.get(x as usize)
                 {
                     if let Some(c) = cell.fg {
                         style = style.fg(c);
@@ -398,6 +463,7 @@ impl Widget for &mut PtyTerminal {
                     }
                     if cell.mask {
                         display_char = crate::triggers::MASK;
+                        glyph_overridden = true;
                     }
                 }
                 // Annotated spans: amber + underline, under the cursor /
@@ -474,6 +540,7 @@ impl Widget for &mut PtyTerminal {
                                 && lc != '\0'
                             {
                                 display_char = lc;
+                                glyph_overridden = true;
                             }
                             style = Style::default()
                                 .fg(Color::Black)
@@ -497,10 +564,30 @@ impl Widget for &mut PtyTerminal {
                 let target_x = inner.x + x;
                 let target_y = inner.y + y;
                 let target = &mut buf[(target_x, target_y)];
-                let mut tmp = [0u8; 4];
-                target.set_symbol(display_char.encode_utf8(&mut tmp));
+                // Preserve combining marks stored in `cell.zerowidth()` (#1046)
+                // unless the glyph was masked, concealed, or replaced by a hint.
+                if !glyph_overridden
+                    && let Some(marks) = cell.zerowidth()
+                    && !marks.is_empty()
+                {
+                    sym_buf.clear();
+                    sym_buf.push(display_char);
+                    for &m in marks {
+                        if !m.is_control() {
+                            sym_buf.push(m);
+                        }
+                    }
+                    target.set_symbol(&sym_buf);
+                } else {
+                    let mut tmp = [0u8; 4];
+                    target.set_symbol(display_char.encode_utf8(&mut tmp));
+                }
                 target.set_style(style);
             }
+        }
+        if !trig_cache_hit {
+            self.render_scratch.cached_key = Some(cache_key);
+            self.render_scratch.cached_redacted_spans = redacted_spans;
         }
         self.redacted_on_screen = redacted_spans;
         // OSC 9;4 progress gauge along the bottom border (Ghostty/WezTerm
@@ -555,11 +642,25 @@ impl Widget for &mut PtyTerminal {
                 cell.set_style(Style::default().fg(color));
             }
         }
-        // Timestamps gutter: the arrival clock of each stamped row hugs the
-        // right edge (iTerm2's Show Timestamps), amber with a warning mark
-        // when the row landed a long stall after its predecessor. Chrome
-        // over content, painted only while the palette toggle is on.
-        if self.show_timestamps && !alt_screen && inner.width > 14 {
+        // Timestamps gutter (#953): reserve a dedicated right-hand gutter
+        // (`inner.width - cols == ts_gutter`) so the PTY wraps at `cols` and
+        // `HH:MM:SS` / `⚠ HH:MM:SS` never paints over the tail of full-width
+        // output. Blank rows below the live cursor (e.g. after `clear`) skip
+        // stale arrival stamps.
+        if ts_gutter > 0 && !alt_screen {
+            let gutter_x = inner.x + cols;
+            let gutter_base = if surfaces {
+                Style::default().bg(self.theme.editor_bg())
+            } else {
+                Style::default()
+            };
+            for y in 0..rows {
+                for gx in gutter_x..inner.x + inner.width {
+                    let cell = &mut buf[(gx, inner.y + y)];
+                    cell.set_symbol(" ");
+                    cell.set_style(gutter_base);
+                }
+            }
             // Row ids are `clock + grid line` — content-stable through
             // scrollback saturation, matching the reader thread's stamps.
             // Clock before line_times: the shared lock order is
@@ -567,7 +668,15 @@ impl Widget for &mut PtyTerminal {
             let clock_now = self.clock_now(&term);
             let lt = self.line_times.lock().unwrap();
             for y in 0..rows {
-                let abs = clock_now + (y as i32 - display_offset as i32) as i64;
+                let row_line_idx = (y as i32) - (display_offset as i32);
+                let row_blank = (0..cols).all(|col| {
+                    let ch = term.grid()[Point::new(Line(row_line_idx), Column(col as usize))].c;
+                    ch == ' ' || ch == '\0'
+                });
+                if row_blank && row_line_idx > cursor_point.line.0 {
+                    continue;
+                }
+                let abs = clock_now + row_line_idx as i64;
                 let Some(&ms) = lt.get(&abs) else { continue };
                 let prev = lt.range(..abs).next_back().map(|(_, &v)| v);
                 let stalled = prev.is_some_and(|p| ms.saturating_sub(p) >= STALL_GAP_MS);
@@ -576,10 +685,10 @@ impl Widget for &mut PtyTerminal {
                     text = format!("\u{26a0} {text}");
                 }
                 let tw = text.chars().count() as u16;
-                if tw >= inner.width {
+                if tw > ts_gutter {
                     continue;
                 }
-                let x0 = inner.x + inner.width - tw;
+                let x0 = (inner.x + inner.width - tw).max(gutter_x);
                 let fg = if stalled {
                     self.theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b))
                 } else {
@@ -589,7 +698,7 @@ impl Widget for &mut PtyTerminal {
                     let cell = &mut buf[(x0 + j as u16, inner.y + y)];
                     let mut tmpc = [0u8; 4];
                     cell.set_symbol(c.encode_utf8(&mut tmpc));
-                    cell.set_style(Style::default().fg(fg));
+                    cell.set_style(gutter_base.fg(fg));
                 }
             }
         }
@@ -673,17 +782,8 @@ impl Widget for &mut PtyTerminal {
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();
-                let mut xw = inner.x + 1;
-                for ch in label.chars() {
-                    if xw + 1 >= inner.x + inner.width {
-                        break;
-                    }
-                    let cell = &mut buf[(xw, inner.y)];
-                    let mut tmpc = [0u8; 4];
-                    cell.set_symbol(ch.encode_utf8(&mut tmpc));
-                    cell.set_style(command_style);
-                    xw += 1;
-                }
+                let max_w = inner.width.saturating_sub(2) as usize;
+                let (xw, _) = buf.set_stringn(inner.x + 1, inner.y, &label, max_w, command_style);
                 let right = format!(" \u{2191} {display_offset} ");
                 let rw = right.chars().count() as u16;
                 if xw + rw < inner.x + inner.width {

@@ -55,8 +55,8 @@ impl Editor {
         // a caret on every match in the file.
         let mut doomed = vec![false; self.lines.len()];
         for sel in std::iter::once(primary).chain(self.carets.iter().copied()) {
-            let (a, h) = sel.normalised();
-            for slot in &mut doomed[a.0.min(last)..=h.0.min(last)] {
+            let (first, end) = selection_row_range(&sel);
+            for slot in &mut doomed[first.min(last)..=end.min(last)] {
                 *slot = true;
             }
         }
@@ -260,7 +260,7 @@ impl Editor {
         }
         // A caret moves down by every block copied at or above it, its own
         // block's copy included.
-        self.remap_carets(|(r, c)| (r + rows_in_blocks(&blocks, |b| b.0 <= r), c));
+        self.remap_block_carets(|r| r + rows_in_blocks(&blocks, |b| b.0 <= r));
         self.mark_buffer_changed();
         self.recompute_highlights();
         self.ensure_cursor_col_visible();
@@ -279,7 +279,7 @@ impl Editor {
         }
         // Only the blocks wholly above a caret push it down: its own copy
         // goes in above it, onto the row it already has.
-        self.remap_carets(|(r, c)| (r + rows_in_blocks(&blocks, |b| b.1 < r), c));
+        self.remap_block_carets(|r| r + rows_in_blocks(&blocks, |b| b.1 < r));
         self.mark_buffer_changed();
         self.recompute_highlights();
         self.ensure_cursor_col_visible();
@@ -287,10 +287,7 @@ impl Editor {
 
     pub(super) fn selected_or_cursor_row_range(&self) -> (usize, usize) {
         match &self.selection {
-            Some(sel) => {
-                let (start, end) = sel.normalised();
-                (start.0, end.0)
-            }
+            Some(sel) => selection_row_range(sel),
             None => (self.cursor_row, self.cursor_row),
         }
     }
@@ -304,11 +301,55 @@ impl Editor {
             .selections_with_primary()
             .iter()
             .map(|s| {
-                let (a, b) = s.normalised();
-                (a.0.min(last), b.0.min(last))
+                let (first, end) = selection_row_range(s);
+                (first.min(last), end.min(last))
             })
             .collect();
         merge_row_blocks(rows, true)
+    }
+
+    /// Remap every caret and selection after moving or duplicating row blocks,
+    /// keeping a multi-line selection's exclusive column-0 end attached to the
+    /// moved/copied block's final row rather than the untouched line below it
+    /// (#1017).
+    fn remap_block_carets(&mut self, map_row: impl Fn(usize) -> usize) {
+        let last_line = self.lines.len().saturating_sub(1);
+        let clamp = |this: &Self, (r, c): (usize, usize)| {
+            let r = r.min(last_line);
+            (r, c.min(this.line_char_len(r)))
+        };
+        let map_end = |this: &Self, p: (usize, usize), exclusive_col0: bool| {
+            if exclusive_col0 && p.0 > 0 && p.1 == 0 {
+                let new_last = map_row(p.0 - 1);
+                if new_last < last_line {
+                    (new_last + 1, 0)
+                } else {
+                    let r = new_last.min(last_line);
+                    (r, this.line_char_len(r))
+                }
+            } else {
+                clamp(this, (map_row(p.0), p.1))
+            }
+        };
+        let map_sel = |this: &Self, s: EditorSelection| {
+            let (lo, hi) = s.normalised();
+            let exclusive = hi.0 > lo.0 && hi.1 == 0;
+            let anchor_excl = exclusive && s.anchor == hi;
+            let head_excl = exclusive && s.head == hi;
+            EditorSelection {
+                anchor: map_end(this, s.anchor, anchor_excl),
+                head: map_end(this, s.head, head_excl),
+            }
+        };
+        let cursor_excl = self.selection.is_some_and(|s| {
+            let (lo, hi) = s.normalised();
+            hi.0 > lo.0 && hi.1 == 0 && (self.cursor_row, self.cursor_col) == hi
+        });
+        self.selection = self.selection.map(|s| map_sel(self, s));
+        (self.cursor_row, self.cursor_col) =
+            map_end(self, (self.cursor_row, self.cursor_col), cursor_excl);
+        self.carets = self.carets.iter().map(|&s| map_sel(self, s)).collect();
+        self.dedup_carets();
     }
 
     /// [`Self::selected_row_blocks`], with a block that ends on a folded
@@ -402,7 +443,7 @@ impl Editor {
             }
             r
         };
-        self.remap_carets(|(r, c)| (map(r), c));
+        self.remap_block_carets(map);
         self.mark_buffer_changed();
         self.move_folds(folds, map);
         self.recompute_highlights();
@@ -453,7 +494,7 @@ impl Editor {
             }
             r
         };
-        self.remap_carets(|(r, c)| (map(r), c));
+        self.remap_block_carets(map);
         self.mark_buffer_changed();
         self.move_folds(folds, map);
         self.recompute_highlights();
@@ -474,9 +515,9 @@ impl Editor {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let (a, b) = s.normalised();
-                let last = if a.0 == b.0 { a.0 + 1 } else { b.0 };
-                (a.0, last, i == 0, s.head)
+                let (first, end) = selection_row_range(s);
+                let last = if first == end { first + 1 } else { end };
+                (first, last, i == 0, s.head)
             })
             .collect();
         items.sort_unstable();
@@ -532,20 +573,14 @@ impl Editor {
     pub fn sort_lines(&mut self, ascending: bool) {
         let blocks = if self.carets.is_empty() {
             vec![match &self.selection {
-                Some(sel) => {
-                    let (s, e) = sel.normalised();
-                    (s.0, e.0)
-                }
+                Some(sel) => selection_row_range(sel),
                 None => (0, self.lines.len().saturating_sub(1)),
             }]
         } else {
             let rows = self
                 .selections_with_primary()
                 .iter()
-                .map(|s| {
-                    let (a, b) = s.normalised();
-                    (a.0, b.0)
-                })
+                .map(selection_row_range)
                 .collect();
             merge_row_blocks(rows, false)
         };
@@ -785,6 +820,19 @@ impl Editor {
         }
         self.ensure_cursor_col_visible();
     }
+}
+
+/// Inclusive `(first, last)` row range a selection covers for whole-line
+/// commands (#1017): matching VS Code, a multi-line selection ending at column
+/// 0 of its last row has no characters selected on that row, so it is excluded.
+pub(super) fn selection_row_range(sel: &EditorSelection) -> (usize, usize) {
+    let (start, end) = sel.normalised();
+    let last = if end.0 > start.0 && end.1 == 0 {
+        end.0 - 1
+    } else {
+        end.0
+    };
+    (start.0, last)
 }
 
 /// Sort `(first, last)` row blocks and merge the ones that overlap, and
