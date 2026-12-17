@@ -35,6 +35,7 @@ mod go_and_codeql;
 mod handle;
 mod js_args;
 mod main_loop;
+mod node_runs;
 mod pytest;
 mod runners;
 mod runs;
@@ -50,6 +51,7 @@ use discovery::*;
 use go_and_codeql::*;
 use js_args::*;
 use main_loop::*;
+use node_runs::*;
 use pytest::*;
 pub use runners::runner_for;
 pub use runners::runner_for_file;
@@ -69,6 +71,9 @@ pub enum Runner {
     Pytest,
     Vitest,
     Jest,
+    NodeTest,
+    Mocha,
+    NpmScript,
     Go,
     Codeql,
 }
