@@ -273,6 +273,7 @@ impl GitDecoration {
 /// or copy is followed by one more record holding its source. Paths stay
 /// bytes until joined, so a filename that is not UTF-8 or that contains
 /// ` -> ` still keys the exact path the file tree holds.
+#[cfg(test)]
 pub fn parse_decorations(
     root: &Path,
     prefix: &str,
@@ -329,6 +330,7 @@ pub fn parse_decorations(
 /// and an unstaged change of one file are two rows (Staged Changes and
 /// Changes), an untracked or conflicted file one. VS Code's count badge
 /// counts the same (#2629). A rename's or copy's source record is not a row.
+#[cfg(test)]
 pub(super) fn porcelain_z_rows(porcelain: &[u8]) -> usize {
     let mut rows = 0;
     let mut records = porcelain.split(|b| *b == 0);
@@ -378,8 +380,25 @@ pub fn query_changes(root: &Path) -> Vec<ChangeEntry> {
     };
     let raw = String::from_utf8_lossy(&output.stdout);
     let mut entries = parse_porcelain_changes(&raw);
-    let staged = numstat_map(path_str, &["diff", "--cached", "--numstat", "-z"]);
-    let unstaged = numstat_map(path_str, &["diff", "--numstat", "-z"]);
+    if entries.is_empty() {
+        return entries;
+    }
+    let has_staged = entries
+        .iter()
+        .any(|e| matches!(e.kind.section(), ChangeSection::Staged));
+    let has_unstaged = entries
+        .iter()
+        .any(|e| matches!(e.kind.section(), ChangeSection::Changes));
+    let staged = if has_staged {
+        numstat_map(path_str, &["diff", "--cached", "--numstat", "-z"])
+    } else {
+        std::collections::HashMap::new()
+    };
+    let unstaged = if has_unstaged {
+        numstat_map(path_str, &["diff", "--numstat", "-z"])
+    } else {
+        std::collections::HashMap::new()
+    };
     for entry in &mut entries {
         let stats = match entry.kind.section() {
             ChangeSection::Staged => staged.get(&entry.path),

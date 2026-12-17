@@ -1,0 +1,1 @@
+feature: "Navigator: Choose Model" lists the endpoint's models (GET /v1/models) and reseats the navigator on the pick; a turn now takes the model's wire, base URL and output room from that list, and `croft pair --reasoning low|high` sets `reasoning_effort`.

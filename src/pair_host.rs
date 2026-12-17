@@ -86,13 +86,25 @@ impl PairHost {
                 let cmd = claude_command(&cfg)?;
                 Self::spawn_cmd(&cfg.socket, &cfg.name, cfg.task.as_deref(), cmd)
             }
-            Provider::Local { base_url } => {
+            Provider::Local { base_url, context } => {
                 let model = cfg
                     .model
                     .as_deref()
                     .context("a local provider needs --model (there is no CLI default)")?;
                 let (tx, rx) = channel();
-                let pilot = seat_local(&cfg.socket, &cfg.name, base_url, model, Some(tx))?;
+                let pilot = seat_local(
+                    &cfg.socket,
+                    Some(crate::pair::history_path(
+                        &cfg.workspace,
+                        &cfg.name,
+                        base_url,
+                    )),
+                    &cfg.name,
+                    base_url,
+                    *context,
+                    model,
+                    Some(tx),
+                )?;
                 let mut host = Self::seated(pilot, rx, &cfg.name, cfg.task.as_deref())?;
                 host.model_label = Some(model.to_string());
                 Ok(host)
@@ -381,15 +393,18 @@ impl PairHost {
     }
 
     /// Append one line to a note's body (the driver replied in its box).
-    pub fn append_to_note(&self, id: u64, line: &str) {
-        // Bounded lock (see lock_briefly): losing the echo line in the box
-        // when the mutex stays held is cosmetic; the reply itself already
-        // went.
+    ///
+    /// Bounded lock (see lock_briefly). Returns whether the line landed: a
+    /// caller holding text that exists nowhere else (the navigator's answer)
+    /// must show it elsewhere when this is false; for the driver's own echo,
+    /// losing it is cosmetic, the reply itself already went.
+    pub fn append_to_note(&self, id: u64, line: &str) -> bool {
         if let Some(p) = &self.pilot
             && let Some(mut st) = lock_briefly(&p.state)
         {
-            st.append_to_note(id, line);
+            return st.append_to_note(id, line);
         }
+        false
     }
 
     /// Reply turn: the driver answered a note inside its comment box. The
@@ -580,6 +595,7 @@ impl Drop for PairHost {
         // `shutdown_blocking` instead, plus [`join_teardowns`] for drops
         // that happened shortly before exit.
         if let Some(p) = self.pilot.take() {
+            p.retire();
             let handle = std::thread::spawn(move || p.shutdown());
             let done = {
                 let mut reg = TEARDOWNS.lock().unwrap();

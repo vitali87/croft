@@ -1153,18 +1153,29 @@ impl App {
         folder: PathBuf,
     ) -> Option<u64> {
         let pane_name = format!("Task: {}", task.label);
+        let subst_ctx = crate::dap::configs::SubstCtx {
+            workspace_folder: folder.clone(),
+            file: self.editor.path.clone(),
+            inputs: Default::default(),
+            folders: self.workspace_folders(),
+        };
         // The task's problemMatcher (#252), translated up front so both the
         // reuse and fresh-pane paths assign the same thing (or clear a
-        // previous task's leftover).
+        // previous task's leftover). `${cwd}` expands to the task's resolved
+        // working directory rather than always reusing the workspace root
+        // (#1065).
+        let task_cwd = task.resolved_cwd(&subst_ctx);
         let matcher = task
             .problem_matcher
             .as_ref()
-            .and_then(crate::problem_matchers::from_tasks_json)
+            .and_then(|v| {
+                crate::problem_matchers::from_tasks_json_with_cwd(v, &folder, task_cwd.as_deref())
+            })
             .map(std::sync::Arc::new);
         // The line cleared first: the idle shell's line editor may hold a
         // half-typed command that would otherwise concatenate and run
         // (same rule `format_cd_command` pins for the cd seed).
-        let line = match self.task_command_line_in(&task, folder.clone()) {
+        let line = match task.command_line(&subst_ctx) {
             Ok(line) => line,
             Err(e) => {
                 self.status = format!("Task \u{201c}{}\u{201d} not run: {e}", task.label);

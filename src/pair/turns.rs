@@ -10,7 +10,7 @@ use super::*;
 #[derive(Clone)]
 pub(crate) enum TurnSink {
     Claude(Arc<Mutex<Option<ChildStdin>>>),
-    Local(Sender<String>),
+    Local(Sender<(String, crate::session::PairTuning)>),
 }
 
 impl TurnSink {
@@ -29,7 +29,9 @@ impl TurnSink {
             }
             TurnSink::Local(turns) => {
                 anyhow::ensure!(
-                    turns.send(content.to_string()).is_ok(),
+                    turns
+                        .send((content.to_string(), local::turn_tuning()))
+                        .is_ok(),
                     "the local turn worker is gone"
                 );
                 Ok(())

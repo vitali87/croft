@@ -2859,6 +2859,12 @@ commands! {
         title: "Navigator: Activate or Deactivate",
         hint: "",
     }
+    /// Pick the navigator's model from the endpoint's own `/v1/models` list.
+    ChooseNavigatorModel {
+        id: "navigator_choose_model",
+        title: "Navigator: Choose Model",
+        hint: "",
+    }
     /// Drop every navigator comment box.
     ClearNavigatorNotes {
         id: "navigator_clear_notes",
@@ -2884,6 +2890,18 @@ commands! {
         id: "navigator_ignore_comment",
         title: "Navigator: Ignore Comment",
         hint: "Shift+F4",
+    }
+    /// Diff the saved file on disk against the active buffer (#993).
+    CompareActiveFileWithSaved {
+        id: "compare_active_file_with_saved",
+        title: "File: Compare Active File with Saved",
+        hint: "Cmd+K Cmd+D",
+    }
+    /// Diff the current clipboard text against the active buffer (#993).
+    CompareActiveFileWithClipboard {
+        id: "compare_active_file_with_clipboard",
+        title: "File: Compare Active File with Clipboard",
+        hint: "Cmd+K Cmd+C",
     }
 }
 
@@ -3107,7 +3125,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 271 } else { 272 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 272 } else { 273 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command

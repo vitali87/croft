@@ -377,6 +377,12 @@ impl App {
                 }
                 true
             }
+            // Cmd+K Cmd+C: File: Compare Active File with Clipboard (#993).
+            // Must precede the plain Cmd+K C (Compare with Selected) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'c') => {
+                self.compare_active_file_with_clipboard();
+                true
+            }
             // Cmd+K C: diff the active file against the compare anchor.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'c') => {
                 match (self.compare_anchor.clone(), self.editor.path.clone()) {
@@ -584,6 +590,12 @@ impl App {
                 self.restore_all_terminal_panes();
                 true
             }
+            // Cmd+K Cmd+D: File: Compare Active File with Saved (#993). Must
+            // precede the plain Cmd+K D (Terminal: Open Scrollback) arm below.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'d') => {
+                self.compare_active_file_with_saved();
+                true
+            }
             // Cmd+K D: dump the active terminal's scrollback into a scratch
             // editor tab (kitty's show_scrollback, with the editor as the
             // pager: find, vim mode, save, and path:line jumps come free).
@@ -766,7 +778,9 @@ impl App {
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press;
         let before = zen_esc.then(|| self.esc_fingerprint());
+        let vim_command_editor = self.vim_command_editor();
         let result = self.recording_file_switches(|app| app.handle_key_inner(key));
+        self.cancel_vim_command_left_behind(vim_command_editor);
         // A line Enter only indented is cleared once the caret leaves it.
         self.trim_auto_indents();
         if leader_armed {
@@ -955,13 +969,16 @@ impl App {
         // opened too (#863). Esc there closed only that, so at the theme
         // picker a user taking the caption at its word stayed in the tour.
         // A modal the user opens mid-tour is theirs: its Esc just closes it.
+        // The theme picker the palette step opens is a list picker (#1036),
+        // dismissed as its own Esc would, so a theme it previews reverts.
         if key.code == KeyCode::Esc
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
             && self.tour.as_ref().is_some_and(|run| run.step_opened_modal)
             && (self.command_palette.is_some()
                 || self.file_finder.is_some()
-                || self.context_menu.is_some())
+                || self.context_menu.is_some()
+                || self.list_picker.is_some())
         {
             if self.command_palette.is_some() {
                 self.close_command_palette();
@@ -971,6 +988,9 @@ impl App {
             }
             if self.context_menu.take().is_some() {
                 self.overlays.activity.mark_dirty();
+            }
+            if self.list_picker.is_some() {
+                self.dismiss_list_picker();
             }
             self.finish_tour();
             return Ok(());
@@ -1204,7 +1224,7 @@ impl App {
         // The tour (#377): with no picker or palette open, Enter moves on and
         // Esc leaves. Below the modal guards, so a picker a step opened keeps
         // its own Enter and Esc; the context menu is checked here because its
-        // guard comes later, and the theme picker is one.
+        // guard comes later.
         if self.tour.is_some()
             && self.context_menu.is_none()
             && key.kind == KeyEventKind::Press
@@ -1274,6 +1294,17 @@ impl App {
         // A focused comment-box reply field owns the keyboard: typing edits
         // the draft, Enter sends, Esc leaves, F4 hops on. Sits below the
         // real modals (palette, prompts) and above every editor key.
+        // Up/Down/PageUp/PageDown are not reply-field keys: they leave the
+        // box and move the caret, so a box scrolled out of sight (wheel,
+        // scrollbar) cannot keep swallowing the keyboard.
+        if self.editor.comment_focus.is_some()
+            && matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.editor.release_comment_focus();
+        }
         if self.editor.comment_focus.is_some() && self.focus == Pane::Editor {
             self.handle_comment_focus_key(key);
             return Ok(());

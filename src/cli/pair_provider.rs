@@ -12,11 +12,18 @@ pub(super) fn pair_seat_name(
     explicit: Option<String>,
     recorded: Option<&str>,
     provider: Option<&str>,
+    recorded_provider: Option<&str>,
 ) -> String {
     let local = crate::pair::is_local(provider);
     let default = if local { "local" } else { "claude" };
+    // The same kind of backend as before keeps whatever name its record has:
+    // the saved conversation is keyed by it, so renaming a seat that was
+    // recorded as `claude` on a local endpoint would start it empty.
+    let same_kind =
+        recorded_provider.is_some() && crate::pair::is_local(recorded_provider) == local;
     match (explicit, recorded) {
         (Some(name), _) => name,
+        (None, Some(name)) if same_kind => name.into(),
         (None, Some("claude")) | (None, Some("local")) | (None, None) => default.into(),
         (None, Some(name)) => name.into(),
     }

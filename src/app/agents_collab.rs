@@ -113,6 +113,24 @@ impl CollabState {
     }
 }
 
+/// A pair record's seat-defining fields: provider, server address, model and
+/// context window.
+pub(super) type SeatKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<usize>,
+);
+
+fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+    (
+        r.provider.clone(),
+        r.base_url.clone(),
+        r.model.clone(),
+        r.context,
+    )
+}
+
 /// The AI navigator's own state (docs/MULTIPLAYER.md): its seat and the
 /// workspace's pair record, the single-host lock, the turn being streamed
 /// and the notes it left, and the proactive looks.
@@ -121,6 +139,14 @@ pub(super) struct PairState {
     /// host, seated while the workspace's pair record is enabled. Dropping
     /// it tears the seat down (revert, hang up, grace-kill).
     pub(super) host: Option<crate::pair_host::PairHost>,
+    /// What the seated host was built from (provider, server, model, window):
+    /// a record rewritten by ANOTHER window, or by `croft pair --context`,
+    /// changes it, and the window that hosts the navigator then replaces its
+    /// host.
+    pub(super) seated_for: Option<SeatKey>,
+    /// The model list a "Navigator: Choose Model" fetch is bringing back (the
+    /// request runs off the UI thread; the tick opens the picker).
+    pub(super) models_rx: Option<std::sync::mpsc::Receiver<Vec<ServerModels>>>,
     /// Where the workspace's pair activation record lives. A field so tests
     /// point it at a tempdir instead of the real sessions dir.
     pub(super) record_path: PathBuf,
@@ -143,6 +169,9 @@ pub(super) struct PairState {
     /// Where the current turn was invoked: (collab file key, 0-based row).
     /// Anchors the turn's commentary box.
     pub(super) turn_origin: Option<(String, usize)>,
+    /// The comment box a reply turn answers: the navigator's prose is
+    /// appended to it (one thread) rather than opening a second box.
+    pub(super) reply_note: Option<u64>,
     /// Notes the navigator left since its turn started, so the TurnDone
     /// status can surface them instead of overwriting the NoteAdded status.
     pub(super) notes_this_turn: usize,
@@ -207,6 +236,8 @@ impl PairState {
     pub(super) fn new(root: &Path, proactive_navigator_enabled: bool) -> Self {
         Self {
             host: None,
+            seated_for: None,
+            models_rx: None,
             record_path: crate::session::pair_record_path(root),
             socket: crate::session::collab_socket_path(root),
             host_lock_path: crate::session::pair_host_lock_path(root),
@@ -214,6 +245,7 @@ impl PairState {
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
             turn_origin: None,
+            reply_note: None,
             notes_this_turn: 0,
             last_noted_file: None,
             noted_files: std::collections::BTreeSet::new(),
@@ -1110,6 +1142,209 @@ impl App {
         }
     }
 
+    /// Tear down a seated host and what hangs off it: its parked caret, the
+    /// comment boxes, the turn counters.
+    fn drop_navigator_host(&mut self, host: crate::pair_host::PairHost) {
+        // Drop tears the seat down; its parked caret goes with it.
+        let sites = host.caret_sites();
+        self.collab.carets.retain(|s, _| !sites.contains(s));
+        drop(host);
+        self.pair.navigator_notes.clear();
+        self.pair.commentary_buf.clear();
+        self.pair.turn_origin = None;
+        // The turn counters die with the seat: leaking them made
+        // the NEXT seat's first TurnDone report a dead seat's notes.
+        self.pair.notes_this_turn = 0;
+        self.pair.last_noted_file = None;
+        self.pair.noted_files.clear();
+        self.pair.seated_for = None;
+        self.pair.reply_note = None;
+        self.reply_waiting = None;
+        self.editor.comment_focus = None;
+    }
+
+    /// Palette: choose the navigator's model from the model lists of every
+    /// server in `providers.toml` (or, without that file, of the seat's own
+    /// endpoint). The fetches run off the UI thread;
+    /// [`Self::poll_navigator_models`] opens the picker when they land.
+    pub(super) fn choose_navigator_model(&mut self) {
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        let mut servers: Vec<(String, String)> = crate::pair::providers::load()
+            .into_iter()
+            .map(|p| (p.name, p.base_url))
+            .collect();
+        if servers.is_empty() {
+            let base = record
+                .as_ref()
+                .filter(|r| r.provider.as_deref() == Some("local"))
+                .and_then(|r| r.base_url.clone());
+            let Some(base) = base else {
+                self.status = String::from(
+                    "Navigator: choosing a model needs a local endpoint seat \
+                     (croft pair --provider local --base-url <url> --model <name>) \
+                     or a providers.toml",
+                );
+                return;
+            };
+            servers.push((String::new(), base));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let handles: Vec<_> = servers
+                .into_iter()
+                .map(|(name, base)| {
+                    std::thread::spawn(move || {
+                        let models = crate::pair::models::fetch(&base);
+                        // Later turns learn the wire and limits from the same
+                        // list; a list that failed earlier no longer stands.
+                        if let Ok(list) = &models {
+                            crate::pair::models::publish(&base, list);
+                        }
+                        ServerModels { name, base, models }
+                    })
+                })
+                .collect();
+            let all: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+            let _ = tx.send(all);
+        });
+        self.pair.models_rx = Some(rx);
+        self.status = String::from("Navigator: fetching the model list...");
+    }
+
+    /// The model list fetches finished: open the picker (or say why not).
+    pub(super) fn poll_navigator_models(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.pair.models_rx else {
+            return false;
+        };
+        let servers = match rx.try_recv() {
+            Ok(servers) => servers,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.pair.models_rx = None;
+        let failed: Vec<String> = servers
+            .iter()
+            .filter_map(|s| {
+                s.models
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("{}: {e}", s.label()))
+            })
+            .collect();
+        if servers.iter().all(|s| s.models.is_err()) {
+            self.status = match failed.first() {
+                Some(e) if failed.len() == 1 => format!("Navigator: cannot list models: {e}"),
+                Some(_) => format!("Navigator: cannot list models: {}", failed.join("; ")),
+                None => String::from("Navigator: cannot list models: the request failed"),
+            };
+            if !failed.is_empty() {
+                self.show_error_card("Navigator: cannot list models", &failed.join("\n"));
+            }
+            return true;
+        }
+        self.open_navigator_model_picker(&servers);
+        if !failed.is_empty() {
+            self.status = format!("Navigator: not listed - {}", failed.join("; "));
+        }
+        true
+    }
+
+    /// The picker over every server's usable chat models, the seat's
+    /// current one marked and pre-selected. With a list of servers each row
+    /// starts with its server's name.
+    pub(super) fn open_navigator_model_picker(&mut self, servers: &[ServerModels]) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let record = crate::session::read_pair_record(&self.pair.record_path);
+        let current_model = record.as_ref().and_then(|r| r.model.clone());
+        let current_base = record.as_ref().and_then(|r| r.base_url.clone());
+        let listed = crate::pair::providers::load();
+        let same_server = |base: &str| {
+            current_base.as_deref().is_some_and(|c| {
+                crate::pair::providers::for_base(&listed, c)
+                    == crate::pair::providers::for_base(&listed, base)
+                    && (c.trim_end_matches('/') == base.trim_end_matches('/')
+                        || crate::pair::providers::for_base(&listed, c).is_some())
+            })
+        };
+        let mut entries: Vec<(&ServerModels, &crate::pair::models::ModelInfo)> = Vec::new();
+        for s in servers {
+            if let Ok(models) = &s.models {
+                entries.extend(models.iter().filter(|m| m.usable()).map(|m| (s, m)));
+            }
+        }
+        let infos: Vec<&crate::pair::models::ModelInfo> = entries.iter().map(|(_, m)| *m).collect();
+        let labels = crate::pair::models::aligned_labels(&infos);
+        let name_w = servers
+            .iter()
+            .map(|s| s.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut selected = 0;
+        let rows: Vec<ListRow> = entries
+            .iter()
+            .zip(labels)
+            .enumerate()
+            .map(|(i, ((s, m), label))| {
+                let is_current =
+                    current_model.as_deref() == Some(m.id.as_str()) && same_server(&s.base);
+                if is_current {
+                    selected = i;
+                }
+                let server = if name_w > 0 {
+                    format!("{:<name_w$}  ", s.name)
+                } else {
+                    String::new()
+                };
+                ListRow {
+                    id: format!("{}\u{1}{}", s.name, m.id),
+                    label: format!("{}{server}{label}", if is_current { "● " } else { "  " }),
+                }
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::NavigatorModel, "Navigator Model", rows);
+        picker.selected = selected;
+        self.open_list_picker(picker, "Navigator: the servers list no usable chat models");
+    }
+
+    /// Record `model` as the navigator's and reseat it on the new one.
+    pub(super) fn set_navigator_model(&mut self, row_id: &str) {
+        // A picker row is "<server>\u{1}<model>"; the server is empty
+        // without a providers.toml.
+        let (server, model) = row_id.split_once('\u{1}').unwrap_or(("", row_id));
+        let Some(mut record) = crate::session::read_pair_record(&self.pair.record_path) else {
+            self.status = String::from("Navigator: no seat is configured");
+            return;
+        };
+        if !server.is_empty() {
+            let Some(p) = crate::pair::providers::find(server) else {
+                self.status = format!("Navigator: {server} is no longer in providers.toml");
+                return;
+            };
+            // A server switch starts that server fresh: its address, limits
+            // and wire, never the previous one's.
+            record.provider = Some(String::from("local"));
+            record.base_url = Some(p.base_url);
+            record.context = p.context;
+            record.tuning = p.tuning;
+        }
+        record.model = Some(model.to_string());
+        if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
+            self.status = format!("Navigator: cannot save the model: {e}");
+            return;
+        }
+        if let Some(host) = self.pair.host.take() {
+            self.drop_navigator_host(host);
+        }
+        self.pair.navigator_down = false;
+        self.pair.last_check = None; // reseat on the new model this tick
+        self.status = if record.enabled {
+            format!("Navigator model: {model}; reseating")
+        } else {
+            format!("Navigator model: {model} (the navigator is off)")
+        };
+    }
+
     /// The resident navigator's activation check (docs/MULTIPLAYER.md):
     /// stat the workspace's pair record on a 1s cadence, seat or unseat the
     /// pilot on `enabled` transitions, and — on a plain launch with no
@@ -1117,6 +1352,11 @@ impl App {
     /// owner answers the pilot's snapshot requests. Solo guests never host:
     /// the owner's croft does.
     pub(super) fn maybe_seat_navigator(&mut self) -> bool {
+        // Seating reads the conversation history and spawns the CLI: none of
+        // it belongs before the first frame.
+        if crate::startup_gate::first_frame_pending() {
+            return false;
+        }
         let due = self
             .pair
             .last_check
@@ -1131,8 +1371,14 @@ impl App {
         // observable transition. The record's BYTES are the signal (every
         // write stamps them, and mtime misses a same-grain rewrite on a
         // coarse-timestamp filesystem).
-        let raw = std::fs::read(&self.pair.record_path).ok();
-        if self.pair.last_record_raw != raw {
+        // An older croft's record moves over here, before the first read:
+        // only a missing record is worth the extra look.
+        let raw = std::fs::read(&self.pair.record_path).ok().or_else(|| {
+            crate::session::migrate_legacy_pair_record(&self.pair.record_path);
+            std::fs::read(&self.pair.record_path).ok()
+        });
+        let record_changed = self.pair.last_record_raw != raw;
+        if record_changed {
             if self.pair.last_record_raw.is_some() {
                 self.pair.navigator_down = false;
             }
@@ -1142,6 +1388,11 @@ impl App {
         let record: Option<crate::session::PairRecord> = raw
             .as_deref()
             .and_then(|bytes| serde_json::from_slice(bytes).ok());
+        // The wire and reply cap travel with each turn. A different
+        // context window changes the seat itself.
+        if record_changed && let Some(r) = &record {
+            crate::pair::local::configure(&r.tuning);
+        }
         let want = record.as_ref().is_some_and(|r| r.enabled);
         if !want {
             // Deactivation clears the death latch, so `croft pair --off`
@@ -1153,25 +1404,28 @@ impl App {
             // spun the row (and woke the renderer) forever (#374 review).
             self.clear_problem_fix();
             if let Some(host) = self.pair.host.take() {
-                // Drop tears the seat down; its parked caret goes with it.
-                let sites = host.caret_sites();
-                self.collab.carets.retain(|s, _| !sites.contains(s));
-                self.pair.navigator_notes.clear();
-                self.pair.commentary_buf.clear();
-                self.pair.turn_origin = None;
-                // The turn counters die with the seat: leaking them made
-                // the NEXT seat's first TurnDone report a dead seat's notes.
-                self.pair.notes_this_turn = 0;
-                self.pair.last_noted_file = None;
-                self.pair.noted_files.clear();
-                self.editor.comment_focus = None;
+                self.drop_navigator_host(host);
                 self.status = String::from("Navigator unseated");
                 return true;
             }
             return false;
         }
         if self.pair.host.is_some() {
-            return false;
+            // Another window may have chosen a different model or server in
+            // the shared record, or a new context window was saved: this one
+            // hosts the navigator, so it replaces its host (the single-host
+            // lock stays held).
+            let changed = record_changed
+                && record
+                    .as_ref()
+                    .is_some_and(|r| self.pair.seated_for.as_ref() != Some(&seat_key(r)));
+            if !changed {
+                return false;
+            }
+            if let Some(host) = self.pair.host.take() {
+                self.drop_navigator_host(host);
+            }
+            self.pair.navigator_down = false;
         }
         // The pilot died or failed to seat: do not respawn it every second.
         // The user re-activates (off/on) to try again; a fresh croft retries.
@@ -1257,8 +1511,10 @@ impl App {
             provider: crate::pair::Provider::from_record(
                 record.provider.as_deref(),
                 record.base_url.as_deref(),
-            ),
+            )
+            .with_context(record.context),
         };
+        crate::pair::local::configure(&record.tuning);
         #[cfg(test)]
         let spawned = match &self.pair.spawn_override {
             Some(spawn) => spawn(&cfg),
@@ -1273,6 +1529,7 @@ impl App {
                     host.title()
                 );
                 self.pair.host = Some(host);
+                self.pair.seated_for = Some(seat_key(&record));
             }
             Err(e) => {
                 self.status = format!("Navigator failed to seat: {e}");
@@ -1328,6 +1585,8 @@ impl App {
                     let file = self.pair.last_noted_file.take();
                     let prose = std::mem::take(&mut self.pair.commentary_buf);
                     let origin = self.pair.turn_origin.take();
+                    let reply_note = self.pair.reply_note.take();
+                    self.reply_waiting = None;
                     // Whatever the outcome, the fix turn is over: the row's
                     // spinner stops, and the LSP's next publish decides
                     // whether the row itself goes (#374).
@@ -1358,13 +1617,31 @@ impl App {
                                 (f, row)
                             })
                         });
-                        let landed = anchor.as_ref().and_then(|(f, row)| {
-                            self.pair
-                                .host
-                                .as_ref()
-                                .and_then(|h| h.add_note_now(f, *row, prose.trim()))
-                        });
+                        // A reply's answer continues the thread it answers.
+                        // When the append fails (the shared lock stayed busy, or
+                        // the box was ignored meanwhile) the answer is not lost:
+                        // it falls through to OUTPUT below.
+                        let mut appended = false;
+                        let landed_id = match (reply_note, &self.pair.host) {
+                            (Some(id), Some(h)) if h.append_to_note(id, prose.trim()) => {
+                                appended = true;
+                                Some(id)
+                            }
+                            _ => anchor.as_ref().and_then(|(f, row)| {
+                                self.pair
+                                    .host
+                                    .as_ref()
+                                    .and_then(|h| h.add_note_now(f, *row, prose.trim()))
+                            }),
+                        };
+                        // Scroll the answer into view: it lands below the
+                        // caret and sat off screen until the caret moved.
+                        if landed_id.is_some() {
+                            self.reveal_box = landed_id;
+                        }
+                        let landed = landed_id;
                         match (landed, anchor) {
+                            (Some(_), None) if appended => {}
                             (Some(_), Some((f, _))) => {
                                 notes += 1;
                                 files.insert(f);
@@ -1412,6 +1689,8 @@ impl App {
             self.pair.navigator_notes.clear();
             self.pair.commentary_buf.clear();
             self.pair.turn_origin = None;
+            self.pair.reply_note = None;
+            self.reply_waiting = None;
             self.clear_problem_fix();
             // The turn counters die with the seat (see the unseat twin).
             self.pair.notes_this_turn = 0;
@@ -1608,6 +1887,13 @@ impl App {
             // CLI - with a model name claude does not even have.
             provider: current.as_ref().and_then(|r| r.provider.clone()),
             base_url: current.as_ref().and_then(|r| r.base_url.clone()),
+            // The declared window survives too: without it a toggled seat
+            // stops trimming and refusing oversized turns.
+            context: current.as_ref().and_then(|r| r.context),
+            tuning: current
+                .as_ref()
+                .map(|r| r.tuning.clone())
+                .unwrap_or_default(),
         };
         if let Some(dir) = self.pair.record_path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -1719,6 +2005,7 @@ impl App {
         // (guests never write shared files). Diffing it against the doc
         // would broadcast a delete-everything/reinsert-the-old-file op set
         // and revert every peer; the attach pass below seeds it instead.
+        let is_owner = !self.is_collab_guest();
         let mut extract = |editors: &mut [crate::widgets::editor::Editor]| {
             for ed in editors.iter_mut() {
                 if ed.has_non_text_view() {
@@ -1727,11 +2014,14 @@ impl App {
                 let Some(file) = ed.path.as_ref().and_then(|p| collab_file_key(&root, p)) else {
                     continue;
                 };
-                if ed.collab_doc_gen == 0
-                    || ed.edit_seq == ed.collab_synced_seq
-                    || !session.is_live(&file)
-                {
+                if ed.collab_doc_gen == 0 || !session.is_live(&file) {
                     continue;
+                }
+                if ed.edit_seq == ed.collab_synced_seq {
+                    continue;
+                }
+                if is_owner {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
                 }
                 session.local_change(&file, &ed.lines.join("\n"));
                 ed.collab_synced_seq = ed.edit_seq;
@@ -1746,7 +2036,7 @@ impl App {
         // requested file as a background tab when needed, so guest edits
         // land in a real buffer that saves, auto-saves, and reloads through
         // the one code path.
-        let events = session.poll(|file| self.owner_buffer_text(&root, file));
+        let events = session.poll_with_meta(|file| self.owner_buffer_doc(&root, file));
         for event in events {
             changed = true;
             match event {
@@ -1882,6 +2172,32 @@ impl App {
                         session.send_note(&note);
                     }
                 }
+                CollabEvent::DocMeta {
+                    file,
+                    final_newline,
+                } => {
+                    if let Some(path) = crate::collab::contained_path(&root, &file) {
+                        for ed in self
+                            .editor_layout
+                            .all_groups_mut(&mut self.editor)
+                            .flat_map(|g| g.editors.iter_mut())
+                        {
+                            if !ed.has_non_text_view() && ed.path.as_deref() == Some(path.as_path())
+                            {
+                                let was_synced = ed.edit_seq == ed.collab_synced_seq;
+                                ed.set_final_newline(final_newline);
+                                if was_synced {
+                                    // Echo suppression: `set_final_newline` bumps
+                                    // `edit_seq` (and `last_edit_at`) for delayed
+                                    // autosave; keep `collab_synced_seq` aligned
+                                    // when no unextracted local edit was pending.
+                                    ed.collab_synced_seq = ed.edit_seq;
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1907,7 +2223,15 @@ impl App {
                 let Some(doc_gen) = session.doc_gen(&file) else {
                     continue;
                 };
-                if ed.collab_doc_gen == doc_gen
+                if ed.collab_doc_gen == 0
+                    && is_owner
+                    && session.known_doc_final_newline(&file).is_none()
+                {
+                    session.set_doc_final_newline(&file, ed.has_final_newline());
+                }
+                let doc_fnl = session.known_doc_final_newline(&file);
+                let meta_differs = doc_fnl.is_some_and(|fnl| ed.has_final_newline() != fnl);
+                if (ed.collab_doc_gen == doc_gen && !meta_differs)
                     || (ed.collab_doc_gen != 0 && ed.edit_seq != ed.collab_synced_seq)
                 {
                     continue;
@@ -1920,6 +2244,12 @@ impl App {
                 // doc text: attach without a cursor-jolting replace.
                 if ed.lines.join("\n") != text {
                     ed.replace_all_lines(text.split('\n').map(str::to_string).collect());
+                    changed = true;
+                }
+                if let Some(doc_fnl) = doc_fnl
+                    && ed.has_final_newline() != doc_fnl
+                {
+                    ed.set_final_newline(doc_fnl);
                     changed = true;
                 }
                 ed.collab_synced_seq = ed.edit_seq;
@@ -2072,7 +2402,12 @@ impl App {
     /// buffer if any, else open it as a background tab (keeping the owner's
     /// focus where it was) and read that. None declines the request
     /// (missing, unreadable, or not a text buffer).
+    #[cfg(test)]
     pub(super) fn owner_buffer_text(&mut self, root: &Path, file: &str) -> Option<String> {
+        self.owner_buffer_doc(root, file).map(|(text, _)| text)
+    }
+
+    pub(super) fn owner_buffer_doc(&mut self, root: &Path, file: &str) -> Option<(String, bool)> {
         let path = crate::collab::contained_path(root, file)?;
         // First TEXT tab with the path: a diff tab of the same file found
         // first must not make the owner decline a share its real buffer
@@ -2089,7 +2424,7 @@ impl App {
             .flat_map(|g| g.editors.iter())
             .find(is_text)
         {
-            return Some(ed.lines.join("\n"));
+            return Some((ed.lines.join("\n"), ed.has_final_newline()));
         }
         if !path.is_file() {
             return None;
@@ -2099,7 +2434,8 @@ impl App {
         let opened = self.editor.active_index();
         self.editor.select(keep);
         let ed = &self.editor.editors[opened];
-        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none()).then(|| ed.lines.join("\n"))
+        (ed.diff.is_none() && ed.image.is_none() && ed.sheet.is_none())
+            .then(|| (ed.lines.join("\n"), ed.has_final_newline()))
     }
 
     /// Close a remote undo group in every text tab of `file` (#1207).
@@ -3726,5 +4062,23 @@ pub(super) fn participant_row(
     crate::widgets::list_picker::ListRow {
         id: p.id.to_string(),
         label: format!("{}  {}  ({})", p.name, size, role),
+    }
+}
+
+/// One server's model list, as fetched for the picker.
+pub(crate) struct ServerModels {
+    /// The server's name in `providers.toml`; empty for the seat's own endpoint.
+    pub(crate) name: String,
+    pub(crate) base: String,
+    pub(crate) models: Result<Vec<crate::pair::models::ModelInfo>, String>,
+}
+
+impl ServerModels {
+    fn label(&self) -> &str {
+        if self.name.is_empty() {
+            &self.base
+        } else {
+            &self.name
+        }
     }
 }

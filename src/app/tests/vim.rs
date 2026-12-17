@@ -66,8 +66,9 @@ fn vim_normal_motions_and_unmapped_keys() {
     let mut app = editor_app_with_lines(&[long, "abc", long]);
     app.vim.enabled = true;
     app.editor.cursor_col = 20;
+    // Normal mode stops on the last character of the short line (#1041).
     type_char(&mut app, 'j');
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
     type_char(&mut app, 'j');
     assert_eq!(
         (app.editor.cursor_row, app.editor.cursor_col),
@@ -75,7 +76,7 @@ fn vim_normal_motions_and_unmapped_keys() {
         "Vim j must keep the carried column across a short line"
     );
     type_char(&mut app, 'k');
-    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
     type_char(&mut app, 'k');
     assert_eq!(
         (app.editor.cursor_row, app.editor.cursor_col),
@@ -87,7 +88,7 @@ fn vim_normal_motions_and_unmapped_keys() {
     type_char(&mut app, 'j');
     assert_eq!(
         (app.editor.cursor_row, app.editor.cursor_col),
-        (2, 3),
+        (2, 2),
         "horizontal Vim motion must drop the carried column"
     );
 
@@ -98,6 +99,261 @@ fn vim_normal_motions_and_unmapped_keys() {
     type_keys(&mut app, "dd.");
     assert_eq!(app.editor.lines, ["b", "c"]);
     assert_eq!(app.status, "Repeat (.) is not supported in vim mode");
+}
+
+/// #1041: in Normal and Visual mode the cursor never lands past the last
+/// character (`len - 1`, or `0` on an empty line), `$` keeps a sticky
+/// end-of-line goal across `j`/`k`, and operators preserve inclusive `$`
+/// (`d$`/`c$`/`y$`) and exclusive `0`/`^` (`$d0`, `$d^`).
+#[test]
+fn vim_normal_mode_eol_clamp_and_sticky_dollar() {
+    let fixture =
+        "def compute_total(items, tax_rate=0.2):\n    total = sum(items)\n    return total\n";
+
+    // `$` and `50l` land on the last char (`:` at col 38), never col 39.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_char(&mut app, '$');
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+        type_char(&mut app, '0');
+        type_keys(&mut app, "50l");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+    }
+
+    // `$x` deletes `:` and clamps onto `)`; a second `x` deletes `)`.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "$x");
+        assert_eq!(
+            app.editor.lines[0],
+            "def compute_total(items, tax_rate=0.2)"
+        );
+        assert_eq!(app.editor.cursor_col, 37);
+        type_char(&mut app, 'x');
+        assert_eq!(app.editor.lines[0], "def compute_total(items, tax_rate=0.2");
+        assert_eq!(app.editor.cursor_col, 36);
+    }
+
+    // `j$d0` keeps `)`, `j$d^` keeps `    )` (0 and ^ are exclusive).
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$d0");
+        assert_eq!(app.editor.lines[1], ")");
+    }
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$d^");
+        assert_eq!(app.editor.lines[1], "    )");
+    }
+
+    // `j$bdw` deletes `items` and keeps `)` without joining line 3.
+    {
+        let (mut app, _t) = vim_app(fixture);
+        type_keys(&mut app, "j$bdw");
+        assert_eq!(app.editor.lines[1], "    total = sum()");
+        assert_eq!(app.editor.lines[2], "    return total");
+    }
+
+    // `2G$k` and `$` across shorter/empty lines preserve sticky EOL.
+    {
+        let (mut app, _t) = vim_app(
+            "def compute_total(items, tax_rate=0.2):\n    total = sum(items)\n\nshort\na longer bottom line!!",
+        );
+        type_keys(&mut app, "2G$k");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 38));
+        type_keys(&mut app, "jjjj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 21));
+        type_keys(&mut app, "kj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 21));
+        // A horizontal motion clears the sticky EOL goal.
+        type_keys(&mut app, "khj");
+        assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (4, 3));
+    }
+
+    // `d$`, `c$`, `dl` on the last char, and `v$d` stay inclusive/complete.
+    {
+        let (mut app, _t) = vim_app("hello world");
+        type_keys(&mut app, "wd$");
+        assert_eq!(app.editor.lines, vec!["hello "]);
+        assert_eq!(app.editor.cursor_col, 5);
+    }
+    {
+        let (mut app, _t) = vim_app("hello world");
+        type_keys(&mut app, "wc$rust");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines, vec!["hello rust"]);
+        assert_eq!(app.editor.cursor_col, 9);
+    }
+    {
+        let (mut app, _t) = vim_app("abc");
+        type_keys(&mut app, "$dl");
+        assert_eq!(app.editor.lines, vec!["ab"]);
+        assert_eq!(app.editor.cursor_col, 1);
+    }
+    {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "0v$");
+        assert_eq!(app.editor.cursor_col, 4, "cursor lands on 'o', not past it");
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "0v$ highlights the entire line inclusively"
+        );
+        type_char(&mut app, 'd');
+        assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("hello");
+        type_keys(&mut app, "$v0");
+        assert_eq!(app.editor.cursor_col, 0);
+        assert_eq!(
+            app.editor.selection_text(),
+            "hello",
+            "$v0 highlights the entire line inclusively"
+        );
+    }
+    {
+        let (mut app, _t) = vim_app("abc");
+        type_keys(&mut app, "v$d");
+        assert_eq!(app.editor.lines, vec![""]);
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+
+    // Multi-code-point trailing grapheme clusters (`cafe\u{0301}`, emoji with
+    // skin tone) are never split by Normal-mode EOL clamping, `$`, `i`/`a`,
+    // `x`, `d$`, `dl`, or `v$d` (#1041).
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        app.toggle_vim_mode();
+        app.editor.cursor_col = app.editor.lines[0].chars().count();
+        app.toggle_vim_mode();
+        assert_eq!(app.editor.cursor_col, 3);
+        type_keys(&mut app, "iX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafXe\u{0301}");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$aX");
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "$x");
+        assert_eq!(app.editor.lines[0], "caf");
+        assert_eq!(app.editor.cursor_col, 2);
+    }
+    {
+        let (mut app, _t) = vim_app("a\u{1f44d}\u{1f3fd}");
+        type_keys(&mut app, "$");
+        assert_eq!(app.editor.cursor_col, 1);
+        type_keys(&mut app, "d$");
+        assert_eq!(app.editor.lines[0], "a");
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+    {
+        let (mut app, _t) = vim_app("cafe\u{0301}");
+        type_keys(&mut app, "v$d");
+        assert_eq!(app.editor.lines[0], "");
+        assert_eq!(app.editor.cursor_col, 0);
+    }
+}
+
+/// #1041 review: `p` after `$` puts the text after the whole last cluster,
+/// so a trailing `e` + combining accent stays one letter.
+#[test]
+fn vim_put_after_dollar_keeps_a_trailing_cluster_whole() {
+    let (mut app, _t) = vim_app("cafe\u{0301}");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "cafe\u{0301}X");
+
+    let (mut app, _t) = vim_app("abc");
+    app.clipboard_reader = || Some(String::from("X"));
+    type_keys(&mut app, "$p");
+    assert_eq!(app.editor.lines[0], "abcX");
+    type_keys(&mut app, "0p");
+    assert_eq!(app.editor.lines[0], "aXbcX");
+}
+
+/// #1041 review: a count far past what the line or buffer holds ends with
+/// the line or buffer, instead of spinning through the rest of the count
+/// and freezing the editor.
+#[test]
+fn vim_huge_counts_stop_at_the_end_of_the_line_or_buffer() {
+    let (mut app, _t) = vim_app("abc\nnext");
+    app.clipboard_reader = || None;
+    type_keys(&mut app, "999999999999x");
+    assert_eq!(app.editor.lines, vec!["", "next"]);
+    assert_eq!(app.editor.cursor_col, 0);
+    type_keys(&mut app, "jp");
+    assert_eq!(app.editor.lines[1], "nabcext", "x copied what it deleted");
+
+    // Counted `x` steps by cluster: `2x` takes the accented `e` whole.
+    let (mut app, _t) = vim_app("e\u{0301}bc");
+    type_keys(&mut app, "2x");
+    assert_eq!(app.editor.lines[0], "c");
+
+    let (mut app, _t) = vim_app("one line");
+    type_keys(&mut app, "999999999999$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 7));
+
+    // A count within reach still moves down that many lines first.
+    let (mut app, _t) = vim_app("ab\ncdef\ngh");
+    type_keys(&mut app, "2$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 3));
+    type_keys(&mut app, "gg5$");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 1));
+}
+
+/// #1041 review: counted `x` deletes exactly the text it copies, in one
+/// undo step. On `🇦x🇧🇨`, `l2x` takes `x` and the flag `🇧🇨`. Deleting
+/// one cluster at a time paired `🇦` with `🇧` once `x` was gone, so the
+/// second step took only `🇧`, leaving `🇦🇨` while the copy held `x🇧🇨`.
+#[test]
+fn vim_counted_x_deletes_exactly_what_it_copies() {
+    let line = "\u{1f1e6}x\u{1f1e7}\u{1f1e8}";
+    let (mut app, _t) = vim_app(line);
+    type_keys(&mut app, "l2x");
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("x\u{1f1e7}\u{1f1e8}")
+    );
+    assert_eq!(app.editor.lines[0], "\u{1f1e6}");
+    assert_eq!(app.editor.cursor_col, 0);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines[0], line, "one undo step restores it all");
+
+    // Plain text too: `3x` is one undo step, not one per character.
+    let (mut app, _t) = vim_app("abcdef");
+    type_keys(&mut app, "l3xu");
+    assert_eq!(app.editor.lines[0], "abcdef");
+}
+
+/// #1041 review: counted `l` and `h` on a long line of multi-code-point
+/// clusters land on cluster starts and walk the line once, not once per
+/// step.
+#[test]
+fn vim_counted_h_and_l_cross_long_unicode_lines() {
+    let line = "e\u{0301}".repeat(100_000);
+    let (mut app, _t) = vim_app(&line);
+    type_keys(&mut app, "99998l");
+    assert_eq!(app.editor.cursor_col, 2 * 99_998);
+    type_keys(&mut app, "1000000l");
+    assert_eq!(
+        app.editor.cursor_col,
+        2 * 99_999,
+        "stops on the last cluster"
+    );
+    type_keys(&mut app, "3h");
+    assert_eq!(app.editor.cursor_col, 2 * 99_996);
+    type_keys(&mut app, "1000000h");
+    assert_eq!(app.editor.cursor_col, 0);
 }
 
 /// #255: `q<reg>…q` records, `@<reg>`/`@@`/`N@<reg>` replay, and counts
@@ -512,4 +768,278 @@ fn vim_operators_in_a_symbol_tab_stay_inside_its_symbol() {
     app.editor.cursor_col = 0;
     type_keys(&mut app, "5yy");
     assert_eq!(app.status, "Yanked 2 line(s)");
+}
+
+/// #1043: Vim `/` and `?` search as regex patterns (`^`, `$`, `\<...\>`, `\|`,
+/// `\.`), `3n` and `3/pat` jump to the 3rd match without leaking the count to
+/// the following `x`, and a failed `d/missing` leaves both buffer and operator
+/// state untouched.
+#[test]
+fn vim_regex_search_and_counts_match_vim_behavior() {
+    let src = "\
+def compute_total(items):
+    return sum(item.qty * item.price for item in items)
+class Cart:
+    def add(self, item):
+        self.a = item
+        self.b = item
+        self.c = item";
+
+    // `/^class<Enter>dd` deletes `class Cart:`, not line 1.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, "/^class");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 2);
+    assert_eq!(app.editor.cursor_col, 0);
+    assert_eq!(app.editor.active_search_match, Some((2, 0, 5)));
+    type_keys(&mut app, "dd");
+    assert_eq!(app.editor.lines[0], "def compute_total(items):");
+    assert_eq!(app.editor.lines[2], "    def add(self, item):");
+
+    // `/\<item\><Enter>x` lands on whole-word `item` (skipping `items`), and
+    // deletes only `'i'`.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, r"/\<item\>");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 1);
+    assert_eq!(app.editor.cursor_col, 15);
+    type_char(&mut app, 'x');
+    assert!(app.editor.lines[1].contains("sum(tem.qty"));
+
+    // `/qty\|price<Enter>` matches `qty`, then `n` matches `price`.
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, r"/qty\|price");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.active_search_match, Some((1, 20, 3)));
+    type_char(&mut app, 'n');
+    assert_eq!(app.editor.active_search_match, Some((1, 31, 5)));
+
+    // `/item\.qty<Enter>` matches literal `item.qty` (not `itemXqty`).
+    let (mut app, _t) = vim_app("itemXqty item.qty");
+    type_keys(&mut app, r"/item\.qty");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_col, 9);
+
+    // `/item<Enter>3nx` jumps 3 matches ahead and deletes 1 char, not 3.
+    let (mut app, _t) = vim_app("zero item one item two item three item four");
+    type_keys(&mut app, "/item");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_col, 5);
+    type_keys(&mut app, "3nx");
+    assert_eq!(
+        app.editor.lines[0],
+        "zero item one item two item three tem four"
+    );
+
+    // `3/self<Enter>` lands on the 3rd `self` (line 5 `self.b`).
+    let (mut app, _t) = vim_app(src);
+    type_keys(&mut app, "3/self");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.cursor_row, 5);
+    assert_eq!(app.editor.cursor_col, 8);
+
+    // `d/missing<Enter>` fails cleanly and clears the pending operator so a
+    // subsequent `j` only moves down instead of deleting two lines.
+    let (mut app, _t) = vim_app("one\ntwo\nthree");
+    type_keys(&mut app, "d/missing");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, vec!["one", "two", "three"]);
+    assert!(!app.vim.has_pending());
+    type_char(&mut app, 'j');
+    assert_eq!(app.editor.lines, vec!["one", "two", "three"]);
+    assert_eq!(app.editor.cursor_row, 1);
+
+    // `d/bar<Enter>` deletes exclusively up to `bar`.
+    let (mut app, _t) = vim_app("foo bar baz");
+    type_keys(&mut app, "d/bar");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "bar baz");
+}
+
+/// Type `keys`, then Enter: one `/` or `?` search, or an operator over one.
+fn vim_search_keys(app: &mut App, keys: &str) {
+    type_keys(app, keys);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+}
+
+/// #1043: in Visual mode a search is a motion, as in Vim: the selection
+/// reaches the match, so the operator after it covers the span through the
+/// match, in Visual Line mode the lines through it, and `n` extends it on.
+#[test]
+fn vim_visual_search_extends_the_selection_to_the_match() {
+    let (mut app, _t) = vim_app("foo bar");
+    vim_search_keys(&mut app, "v/bar");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["ar"]);
+
+    let (mut app, _t) = vim_app("abcd target");
+    vim_search_keys(&mut app, "vl/target");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["arget"]);
+
+    let (mut app, _t) = vim_app("foo bar bar x");
+    vim_search_keys(&mut app, "v/bar");
+    type_keys(&mut app, "nd");
+    assert_eq!(app.editor.lines, vec!["ar x"]);
+
+    let (mut app, _t) = vim_app("one\ntwo\nbar x\nfour");
+    vim_search_keys(&mut app, "V/bar");
+    type_char(&mut app, 'd');
+    assert_eq!(app.editor.lines, vec!["four"]);
+}
+
+/// #1043: `c/bar<Enter>NEW<Esc>` is one change, as `cw` is: one `u` takes
+/// back both the deletion and the typed text.
+#[test]
+fn vim_change_to_a_search_match_undoes_as_one_step() {
+    let (mut app, _t) = vim_app("foo bar baz");
+    vim_search_keys(&mut app, "c/bar");
+    type_keys(&mut app, "NEW");
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, vec!["NEWbar baz"]);
+    type_char(&mut app, 'u');
+    assert_eq!(app.editor.lines, vec!["foo bar baz"]);
+}
+
+/// #1043: an operator over a search that lands in column 1 of a later line
+/// follows Vim's `:help exclusive-linewise`: started past the first
+/// non-blank it stops at the end of the line before and keeps that line
+/// break; started at or before it, it takes the whole lines.
+#[test]
+fn vim_operator_to_a_match_at_a_line_start_follows_vims_exclusive_rule() {
+    let (mut app, _t) = vim_app("abcdef\nstop rest");
+    vim_search_keys(&mut app, "lld/^stop");
+    assert_eq!(app.editor.lines, vec!["ab", "stop rest"]);
+
+    // An empty line before the match: the span ends at its start, so the
+    // line break before it goes, as in Vim.
+    let (mut app, _t) = vim_app("abcdef\n\nstop rest");
+    vim_search_keys(&mut app, "lld/^stop");
+    assert_eq!(app.editor.lines, vec!["ab", "stop rest"]);
+
+    // Inside the indent: linewise.
+    let (mut app, _t) = vim_app("  abcdef\nstop rest");
+    vim_search_keys(&mut app, "ld/^stop");
+    assert_eq!(app.editor.lines, vec!["stop rest"]);
+
+    // Backward, the caret in column 1 is the span's end.
+    let (mut app, _t) = vim_app("xx foo\nabc\ndef");
+    vim_search_keys(&mut app, "jjd?foo");
+    assert_eq!(app.editor.lines, vec!["xx ", "def"]);
+    let (mut app, _t) = vim_app("foo x\nabc\ndef");
+    vim_search_keys(&mut app, "jjd?foo");
+    assert_eq!(app.editor.lines, vec!["def"]);
+
+    // A match on the same line stays characterwise.
+    let (mut app, _t) = vim_app("foo bar baz");
+    vim_search_keys(&mut app, "d/baz");
+    assert_eq!(app.editor.lines, vec!["baz"]);
+}
+
+/// #1043: `\<` holds only where a word starts and `\>` only where one ends,
+/// and in very magic mode a bare `<` / `>` is that boundary while `\<` is
+/// the character.
+#[test]
+fn vim_search_word_start_and_end_stay_distinct() {
+    let (mut app, _t) = vim_app("keep this");
+    vim_search_keys(&mut app, r"d/\< ");
+    assert_eq!(app.editor.lines, vec!["keep this"]);
+    assert_eq!(app.status, r"Pattern not found: \< ");
+
+    let (mut app, _t) = vim_app("keep item then <item>");
+    vim_search_keys(&mut app, r"d/\v<item>");
+    assert_eq!(app.editor.lines, vec!["item then <item>"]);
+
+    let (mut app, _t) = vim_app("keep item <item");
+    vim_search_keys(&mut app, r"d/\v\<item");
+    assert_eq!(app.editor.lines, vec!["<item"]);
+}
+
+/// Guard (#1043): with Vim's default 'cpoptions' flag `c`, a search goes on
+/// from the end of the match under the caret, so matches never overlap:
+/// `n` after `/ana` in `banana` wraps back to column 1, and `/aa` from
+/// column 0 of `aaa` comes back to column 0, as in Vim.
+#[test]
+fn vim_search_skips_matches_overlapping_the_one_under_the_caret() {
+    let (mut app, _t) = vim_app("banana");
+    vim_search_keys(&mut app, "/ana");
+    assert_eq!(app.editor.active_search_match, Some((0, 1, 3)));
+    type_char(&mut app, 'n');
+    assert_eq!(app.editor.active_search_match, Some((0, 1, 3)));
+
+    let (mut app, _t) = vim_app("aaa");
+    vim_search_keys(&mut app, "/aa");
+    assert_eq!(app.editor.cursor_col, 0);
+    vim_search_keys(&mut app, "$?aa");
+    assert_eq!(app.editor.cursor_col, 0);
+}
+
+/// #1043: a huge count on `n` comes back at once, landing where the count
+/// takes it round the matches.
+#[test]
+fn vim_huge_search_count_returns_at_once() {
+    let (mut app, _t) = vim_app("a needle\nb needle\nc needle");
+    vim_search_keys(&mut app, "/needle");
+    assert_eq!(app.editor.cursor_row, 0);
+    // 999999999999 hops round three matches: 999999999999 % 3 == 0.
+    type_keys(&mut app, "999999999999n");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 2));
+    type_keys(&mut app, "1000000000000n");
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (1, 2));
+}
+
+/// #1043: a half-typed `d/needle` is dropped when the tab it was typed in
+/// closes, so Enter can never run it against the tab that takes over.
+#[test]
+fn vim_search_operator_is_dropped_when_its_tab_closes() {
+    let (mut app, tmp) = vim_app("prefix needle");
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&other, "other needle").unwrap();
+    app.editor.open_pinned(&other).unwrap();
+    type_keys(&mut app, "d/needle");
+    assert_eq!(app.vim.command_line().as_deref(), Some("/needle"));
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(
+        app.editor.path.as_deref(),
+        Some(tmp.path().join("buf.txt").as_path())
+    );
+    assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
+    assert_eq!(app.vim.command_line(), None);
+    assert!(!app.vim.has_half_typed_command());
+    type_char(&mut app, 'l');
+    assert_eq!(app.editor.lines, vec!["prefix needle"]);
+    assert_eq!(app.editor.cursor_col, 1);
+}
+
+/// #1043: a half-typed `d/z` is dropped when focus moves to another split,
+/// and kept while the split it was typed in stays focused.
+#[test]
+fn vim_search_operator_is_dropped_when_focus_moves_to_another_split() {
+    let (mut app, _t) = vim_app("keep z");
+    app.split_editor();
+    let focus_left = key(KeyCode::Left, KeyModifiers::SUPER | KeyModifiers::ALT);
+    app.handle_key(focus_left).unwrap();
+    assert_eq!(app.editor_layout.active_dfs_index(), 0);
+    type_keys(&mut app, "d/z");
+    app.handle_key(key(KeyCode::Right, KeyModifiers::SUPER | KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor_layout.active_dfs_index(), 1);
+    assert_eq!(app.vim.mode(), crate::vim::VimMode::Normal);
+    assert!(!app.vim.has_half_typed_command());
+    assert_eq!(app.editor.lines, vec!["keep z"]);
+
+    // Typed and finished in the same split, it still applies.
+    vim_search_keys(&mut app, "d/z");
+    assert_eq!(app.editor.lines, vec!["z"]);
 }

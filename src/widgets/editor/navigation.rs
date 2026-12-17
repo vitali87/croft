@@ -25,6 +25,7 @@ impl Editor {
     pub(super) fn end_caret_action(&mut self) {
         self.last_edit_kind = None;
         self.vertical_goal = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_up(&mut self) {
@@ -37,6 +38,7 @@ impl Editor {
             self.land_on_goal(goal);
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     pub fn move_down(&mut self) {
@@ -53,6 +55,7 @@ impl Editor {
             }
         }
         self.last_edit_kind = None;
+        self.prune_auto_closers_for_caret();
     }
 
     /// The column a vertical move from the caret should aim for: the one an
@@ -73,6 +76,73 @@ impl Editor {
             .get(self.cursor_row)
             .map_or(0, |line| floor_grapheme_col(line, goal));
         self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
+    }
+
+    /// Record a carried vertical column (`curswant`) at the current cursor
+    /// position, e.g. `usize::MAX` for Vim's `$` motion (#1041).
+    pub fn set_vertical_goal(&mut self, goal: usize) {
+        self.vertical_goal = Some((self.cursor_row, self.cursor_col, goal));
+    }
+
+    /// Clamp `cursor_col` to at most `max_col`, keeping any active
+    /// `vertical_goal` anchored at the clamped column so subsequent
+    /// `move_up`/`move_down` calls preserve the carried `curswant` (#1041).
+    pub fn clamp_cursor_col_keeping_goal(&mut self, max_col: usize) {
+        let before = self.cursor_col;
+        if self.cursor_col > max_col {
+            self.cursor_col = max_col;
+            if let Some((row, col, goal)) = self.vertical_goal
+                && row == self.cursor_row
+                && col == before
+            {
+                self.vertical_goal = Some((row, self.cursor_col, goal));
+            }
+        }
+    }
+
+    /// Char column of the start of the last extended grapheme cluster on
+    /// `row`, or `0` if `row` is empty or out of bounds (#1041).
+    pub fn last_grapheme_col(&self, row: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, line.chars().count()))
+    }
+
+    /// Char column of the extended grapheme cluster boundary before `col` on
+    /// `row` (#1041).
+    pub fn prev_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col(line, col))
+    }
+
+    /// Char column of the extended grapheme cluster boundary after `col` on
+    /// `row`, saturating at the line's end (#1041).
+    pub fn next_grapheme_col_at(&self, row: usize, col: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| next_grapheme_col(line, col))
+    }
+
+    /// [`next_grapheme_col_n`] on `row`: `n` clusters right of `col`, no
+    /// further than `limit`, with the number of clusters stepped (#1041).
+    pub fn next_grapheme_col_n_at(
+        &self,
+        row: usize,
+        col: usize,
+        n: usize,
+        limit: usize,
+    ) -> (usize, usize) {
+        self.lines
+            .get(row)
+            .map_or((col, 0), |line| next_grapheme_col_n(line, col, n, limit))
+    }
+
+    /// [`prev_grapheme_col_n`] on `row`: `n` clusters left of `col` (#1041).
+    pub fn prev_grapheme_col_n_at(&self, row: usize, col: usize, n: usize) -> usize {
+        self.lines
+            .get(row)
+            .map_or(0, |line| prev_grapheme_col_n(line, col, n))
     }
 
     /// The Up arrow: [`Self::move_up`], and on the first line (or wrapped
@@ -712,8 +782,31 @@ impl Editor {
         }
         self.scroll = line.min(self.lines.len().saturating_sub(1));
         self.scroll_sub = row.saturating_sub(acc);
-        let last_visible = (self.scroll + viewport - 1).min(self.lines.len().saturating_sub(1));
-        let floor = self.caret_floor_row().min(last_visible);
+        // Comment boxes eat rows: the last line whose own text row is on
+        // screen comes earlier than `scroll + viewport - 1`, and a top that
+        // sits inside a box has not got its own text row on screen at all.
+        // Clamping the caret by line count alone left it below the fold, and
+        // the render then scrolled the view back down to fetch it, so a box
+        // could never be wheeled into view from below.
+        let last_visible = self.nonwrap_last_visible_line(viewport);
+        let first_visible = if self.scroll_sub > 0 {
+            (self.scroll + 1).min(last_visible)
+        } else {
+            self.scroll
+        };
+        let floor = self.caret_floor_row().max(first_visible).min(last_visible);
+        // A reply field whose box left the screen no longer holds the keys.
+        if let Some(focus) = &self.comment_focus {
+            let anchor = self
+                .comment_boxes
+                .iter()
+                .find(|b| b.id == focus.id)
+                .map(|b| b.line);
+            if anchor.is_none_or(|l| l < self.scroll || l > last_visible) {
+                // The unsent draft stays with its box.
+                self.release_comment_focus();
+            }
+        }
         if self.cursor_row < floor {
             self.cursor_row = floor;
         } else if self.cursor_row > last_visible {
@@ -721,6 +814,94 @@ impl Editor {
         }
         self.cursor_col = self.cursor_col.min(self.line_char_len(self.cursor_row));
         self.end_caret_action();
+    }
+
+    /// The last buffer line whose text row is on screen for the current
+    /// `(scroll, scroll_sub)` top, counting the comment-box rows between
+    /// lines.
+    fn nonwrap_last_visible_line(&self, viewport: usize) -> usize {
+        let bw = self.visible_text_width();
+        let last_line = self.lines.len().saturating_sub(1);
+        // Row of `line`'s text relative to the viewport top; the top line's
+        // own text row is `scroll_sub` rows above it.
+        let mut pos = -(self.scroll_sub as isize);
+        let mut last = self.scroll.min(last_line);
+        let mut line = self.scroll;
+        while line < self.lines.len() {
+            if pos >= viewport as isize {
+                break;
+            }
+            last = line;
+            pos += 1 + self.box_rows_between(line, line + 1, bw) as isize;
+            line += 1;
+        }
+        last
+    }
+
+    /// Scroll the non-wrap view down just enough that comment box `id` is in
+    /// view (its anchor line stays visible, so the caret keeps its row). A
+    /// box that is already fully visible, or an unknown id, changes nothing.
+    /// Used when the navigator's answer lands below the viewport, which
+    /// otherwise stays unseen until the caret happens to move.
+    pub fn reveal_comment_box(&mut self, id: u64) {
+        if self.wrap_enabled() || self.lines.is_empty() {
+            return;
+        }
+        let Some(idx) = self.comment_boxes.iter().position(|b| b.id == id) else {
+            return;
+        };
+        let bw = self.visible_text_width();
+        let viewport = self.text_rows().saturating_sub(
+            self.sticky_lines
+                .len()
+                .min(self.text_rows().saturating_sub(1)),
+        );
+        if viewport == 0 {
+            return;
+        }
+        let line = self.comment_boxes[idx]
+            .line
+            .min(self.lines.len().saturating_sub(1));
+        let line_row = line + self.box_rows_between(0, line, bw);
+        let before: usize = (0..idx)
+            .filter(|&i| self.comment_boxes[i].line == self.comment_boxes[idx].line)
+            .map(|i| self.comment_box_height(i, bw))
+            .sum();
+        let end = line_row + 1 + before + self.comment_box_height(idx, bw);
+        let top = self.nonwrap_top_content_row();
+        if line_row >= top && end <= top + viewport {
+            return;
+        }
+        let new_top = end.saturating_sub(viewport).min(line_row);
+        // An answer lands on its own: it must not drag the caret along. When
+        // the user has since moved off (the caret would fall outside the new
+        // view and be clamped onto another line), leave the view alone.
+        let caret_row = self.cursor_row + self.box_rows_between(0, self.cursor_row, bw);
+        if caret_row < new_top || caret_row >= new_top + viewport {
+            return;
+        }
+        self.nonwrap_set_top(new_top);
+    }
+
+    /// Release the reply field's focus, keeping a non-empty draft for when
+    /// the box is focused again.
+    pub fn release_comment_focus(&mut self) {
+        if let Some(f) = self.comment_focus.take()
+            && !f.reply.is_empty()
+        {
+            self.reply_drafts.insert(f.id, f.reply);
+        }
+    }
+
+    /// A focus on box `id` carrying its saved draft (empty when none), the
+    /// caret after the draft.
+    pub fn focus_for_comment(&mut self, id: u64) -> CommentFocus {
+        let reply = self.reply_drafts.remove(&id).unwrap_or_default();
+        CommentFocus {
+            id,
+            cursor: reply.chars().count(),
+            reply,
+        }
     }
 
     pub(super) fn scroll_view_to(&mut self, top: usize) {
@@ -824,6 +1005,59 @@ pub(super) fn next_grapheme_col(line: &str, col: usize) -> usize {
         }
     }
     end
+}
+
+/// Char column `n` grapheme cluster boundaries after `col` on `line`, never
+/// past `limit`, and how many clusters were actually stepped over. One pass
+/// over the line however large `n` is, so a counted `l` or `x` costs the
+/// line's length, not the count times it (#1041).
+pub(super) fn next_grapheme_col_n(
+    line: &str,
+    col: usize,
+    n: usize,
+    limit: usize,
+) -> (usize, usize) {
+    if line.is_ascii() {
+        let steps = n.min(line.len().min(limit).saturating_sub(col));
+        return (col + steps, steps);
+    }
+    let (mut cur, mut steps, mut pos) = (col, 0, 0);
+    for g in line.graphemes(true) {
+        if steps == n {
+            break;
+        }
+        let end = pos + g.chars().count();
+        if end > cur {
+            if end > limit {
+                break;
+            }
+            cur = end;
+            steps += 1;
+        }
+        pos = end;
+    }
+    (cur, steps)
+}
+
+/// Char column `n` grapheme cluster boundaries before `col` on `line`,
+/// stopping at `0`, in one pass over the line (#1041).
+pub(super) fn prev_grapheme_col_n(line: &str, col: usize, n: usize) -> usize {
+    if n == 0 {
+        return col;
+    }
+    if line.is_ascii() {
+        return col.saturating_sub(n);
+    }
+    let mut starts = Vec::new();
+    let mut start = 0;
+    for g in line.graphemes(true) {
+        if start >= col {
+            break;
+        }
+        starts.push(start);
+        start += g.chars().count();
+    }
+    starts.len().checked_sub(n).map_or(0, |i| starts[i])
 }
 
 /// `col` moved back to the start of the grapheme cluster it falls inside, so

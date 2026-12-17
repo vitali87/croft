@@ -362,6 +362,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_compare_key",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+D / Cmd/Ctrl+K Cmd/Ctrl+C",
+                description: "Compare Active File with Saved / with Clipboard",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+Opt+R",
                 description: "Reveal the selected entry or active file in Finder (macOS)",
                 handler: "is_reveal_in_finder_key",

@@ -1,0 +1,1 @@
+feature: A providers.toml in the config directory lists the model servers once (address, key variable, limits); croft pair --endpoint <name> seats the navigator on one, and Navigator: Choose Model lists every server's models in one picker.

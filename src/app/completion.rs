@@ -1030,6 +1030,26 @@ impl App {
     ) -> Result<crate::inline_complete::Config, String> {
         let local = crate::session::read_pair_record(&self.pair.record_path)
             .filter(|r| r.enabled && crate::pair::is_local(r.provider.as_deref()))
+                // The inline worker only speaks /v1/messages and has no
+                // fallback to /v1/chat/completions. A record that says its
+                // server is OpenAI-wire (`api = "openai"`), or one the
+                // navigator already found to be (its /v1/messages is a 404),
+                // is left out; it would fail every request. An unpinned
+                // record keeps its local server (an ollama record is written
+                // that way), so a local user's code never goes to the cloud
+                // because of a pin they did not make.
+                .filter(|r| {
+                    let pinned_openai = r
+                        .tuning
+                        .api
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("openai"));
+                    let learned_openai = r
+                        .base_url
+                        .as_deref()
+                        .is_some_and(crate::pair::local::learned_openai);
+                    !pinned_openai && !learned_openai
+                })
             .map(|r| {
                 (
                     r.base_url
@@ -1336,6 +1356,20 @@ impl App {
         };
         if worker.is_stopped() {
             return changed;
+        }
+        // The record poll runs only once a second. Recheck the local
+        // destination on the submission path, after the typing debounce,
+        // so a disabled seat cannot receive one last prompt.
+        if matches!(
+            config.backend,
+            crate::inline_complete::Backend::Local { .. }
+        ) && self
+            .resolve_inline_model(|k| std::env::var(k).ok())
+            .as_ref()
+            .ok()
+            != Some(config)
+        {
+            return self.refresh_inline_model(|k| std::env::var(k).ok()) || changed;
         }
         let id = self.inline_next_id;
         self.inline_next_id += 1;
