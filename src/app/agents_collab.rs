@@ -122,7 +122,7 @@ pub(super) type SeatKey = (
     Option<usize>,
 );
 
-fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+pub(super) fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
     (
         r.provider.clone(),
         r.base_url.clone(),
@@ -1350,9 +1350,10 @@ impl App {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
-        if self.pair.models_source.as_ref()
-            != Some(&(self.pair.record_path.clone(), seat_key(&record)))
-        {
+        // The list was fetched for this very seat; with no seat on file the
+        // list had none either (a pick from providers.toml seats a new one).
+        let expected = (!fresh).then(|| (self.pair.record_path.clone(), seat_key(&record)));
+        if self.pair.models_source != expected {
             self.status = String::from("Navigator: the endpoint changed, refresh the model list");
             return;
         }

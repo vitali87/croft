@@ -3597,6 +3597,11 @@ fn a_pick_from_providers_toml_seats_the_navigator_without_croft_pair() {
     assert!(!app.pair.record_path.exists());
     assert!(app.pair.models_rx.is_some());
     app.pair.models_rx = None;
+    // The list landed for a server of providers.toml (there was no seat).
+    app.pair.model_endpoints = vec![(
+        String::from("fastflow"),
+        String::from("http://127.0.0.1:52625/v1"),
+    )];
     // The pick creates and enables the seat.
     app.set_navigator_model("fastflow\u{1}qwen");
     let record = crate::session::read_pair_record(&app.pair.record_path).expect("record");
@@ -3613,6 +3618,11 @@ fn a_pick_from_providers_toml_seats_the_navigator_without_croft_pair() {
     let mut stale = record.clone();
     stale.name = String::from("claude");
     crate::session::write_pair_record(&app.pair.record_path, &stale).unwrap();
+    // The list was fetched for this seat.
+    app.pair.models_source = Some((
+        app.pair.record_path.clone(),
+        super::super::agents_collab::seat_key(&stale),
+    ));
     app.set_navigator_model("fastflow\u{1}qwen");
     let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
     assert_eq!(record.name, "fastflow");
