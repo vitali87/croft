@@ -11,6 +11,7 @@ mod commits;
 mod contents;
 mod diffs;
 mod history;
+mod index_hunks;
 mod messages;
 mod operations;
 mod patches;
@@ -66,6 +67,7 @@ pub use commits::unmerged_paths;
 pub use commits::worktree_fingerprint;
 use commits::*;
 pub use contents::read_bytes_at_head;
+pub use contents::read_bytes_at_index;
 pub use contents::read_file_at_head;
 pub use contents::read_file_at_rev;
 pub use contents::read_file_at_stage;
@@ -95,6 +97,12 @@ pub use history::show_commit;
 pub use history::show_commit_file_diff;
 pub use history::tree_paths;
 use history::*;
+pub use index_hunks::FileLines;
+pub use index_hunks::HunkAction;
+pub use index_hunks::HunkRequest;
+pub use index_hunks::IndexEdit;
+pub use index_hunks::REFUSE_STALE;
+pub use index_hunks::apply_hunk_to_index;
 pub use messages::error_line;
 pub use messages::failure_line;
 pub use messages::headline;
@@ -253,6 +261,25 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+/// Distinguish a new file from a failed blob or filter read. A symbolic
+/// HEAD with no matching branch is an unborn branch, including a new repo.
+pub fn absent_at_head(root: &Path, rel: &str) -> bool {
+    match run_git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel],
+    ) {
+        Ok(rows) => rows.is_empty(),
+        Err(_) => run_git(root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|branch| {
+            branch.starts_with("refs/heads/")
+                && run_git(
+                    root,
+                    &["for-each-ref", "--format=%(refname)", "--", &branch],
+                )
+                .is_ok_and(|rows| rows.is_empty())
+        }),
+    }
 }
 
 fn run_git(path: &Path, args: &[&str]) -> std::io::Result<String> {

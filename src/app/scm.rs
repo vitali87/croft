@@ -7,6 +7,15 @@ use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_ke
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 use crate::widgets::source_control::{CardButton, KeyStop};
 
+/// Both Git baselines for a file opened with a particular encoding.
+pub(super) struct GutterReply {
+    generation: u64,
+    path: PathBuf,
+    encoding: &'static str,
+    head: Option<crate::packed_lines::PackedLines>,
+    index: Option<crate::packed_lines::PackedLines>,
+}
+
 /// The *Git: … Changes* commands that act on one file (#871).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GitFileCommand {
@@ -265,7 +274,8 @@ impl App {
             // news to an open staged / branch / previous-commit diff (#471):
             // those read the index or a ref, which porcelain status does
             // not fully describe.
-            if w.take_status_arrival() {
+            let arrived = w.take_status_arrival();
+            if arrived {
                 status_arrived = true;
             }
             // Its worker crashed again soon after being started again, so
@@ -276,6 +286,43 @@ impl App {
                     "Git status stopped after its worker crashed twice: Source Control: Refresh starts it again",
                 );
                 claim_background_panic(git_worker::THREAD);
+            }
+            // The index may have moved in THIS repo — a stage/unstage in
+            // croft or outside it, a commit, a stash — so the gutter's
+            // staged bars for ITS files are stale. ANY reply arrival
+            // invalidates, not only one that changed the summary: an
+            // external `git add` moves the porcelain from " M" to "M "
+            // while the summary stays equal (one change, a Modified
+            // decoration, both times), and the bar must still flip to its
+            // staged shade. Croft's own staging bypasses the status
+            // debounce, so its bars land a tick after the command.
+            // ponytail: any reply invalidates, not only ones that touch
+            // staged lines — telling those apart means parsing the
+            // porcelain per file, and the refetch is one `git show :0:`
+            // per repo tab on these event ticks. Nothing is requested on
+            // an idle tick, so nothing arrives and the idle sweep still
+            // shells out nothing.
+            if arrived {
+                let ws_root = ws_root.to_path_buf();
+                // Leave other workspaces' requests alone. A stale reply
+                // frees its slot before the next refresh starts.
+                for ((path, _), ticket) in &mut self.git_gutter_in_flight {
+                    if self.roots.owning_root(path).is_some_and(|r| r == ws_root) {
+                        *ticket = None;
+                    }
+                }
+                for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+                    for ed in &mut group.editors {
+                        let owned = ed
+                            .path
+                            .as_deref()
+                            .and_then(|p| self.roots.owning_root(p))
+                            .is_some_and(|r| r == ws_root);
+                        if owned {
+                            ed.git_index_for = None;
+                        }
+                    }
+                }
             }
             if !this_changed {
                 continue;
@@ -315,8 +362,6 @@ impl App {
                 self.blame_fetched = None;
                 self.blame_fetched_seq = None;
                 self.blame_gen = self.blame_gen.wrapping_add(1);
-                self.git_gutter_gen = self.git_gutter_gen.wrapping_add(1);
-                self.git_gutter_in_flight.clear();
             }
         }
         if changed {
@@ -520,204 +565,144 @@ impl App {
         self.git_worker_for_root_mut(&ws).bypass_debounce();
     }
 
-    /// Keep each text tab's git-gutter baseline current. The first time a tab
-    /// is seen (or after it switches files, or after HEAD moves), shell out
-    /// once for the committed version of the file and hand it to the editor;
-    /// the per-line diff is then recomputed in-buffer on every edit with no
-    /// further subprocess. Cheap no-op once every open tab has a baseline:
-    /// just a path compare per tab.
-    ///
-    /// `read_file_at_head` is a `git show` (~tens of ms) but runs at most once
-    /// per (file, HEAD) pair, never on the keystroke path. Baselines are shared
-    /// across groups within a sweep: a split usually holds the SAME file in two
-    /// panes, and a HEAD move invalidates every tab in every group at once, so
-    /// without the cache one tick would shell out once per tab per group.
-    /// ponytail: synchronous fetch on the tick. Move to the git worker thread
-    /// if opening a file in a huge repo ever visibly hitches.
-    pub(super) fn sync_git_gutters(&mut self) -> bool {
+    fn drain_gutter_replies(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((generation, path, enc_name, head)) = self.git_gutter_rx.try_recv() {
-            if generation != self.git_gutter_gen {
+        while let Ok(reply) = self.git_gutter_rx.try_recv() {
+            let key = (reply.path.clone(), reply.encoding);
+            if self.git_gutter_in_flight.remove(&key) != Some(Some(reply.generation)) {
                 continue;
             }
-            self.git_gutter_in_flight
-                .retain(|(p, e)| !(p == &path && *e == enc_name));
-            let groups = self.editor_layout.all_groups_mut(&mut self.editor);
-            for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-                if ed.path.as_deref() == Some(path.as_path()) && ed.encoding.name() == enc_name {
-                    ed.set_git_head_lines(path.clone(), head.clone());
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                if ed.path.as_deref() == Some(&reply.path) && ed.encoding.name() == reply.encoding {
+                    ed.set_git_head_lines(reply.path.clone(), reply.head.clone());
+                    ed.set_git_index_lines(reply.path.clone(), reply.index.clone());
                     changed = true;
                 }
             }
         }
-        // Nothing to fetch on most passes: every tab's baseline is already
-        // for its file. Looked at before anything is built, so an idle pass
-        // allocates nothing here (#2062).
-        let stale = self
+        changed
+    }
+
+    /// Fetch HEAD and index baselines off the UI thread. A split showing the
+    /// same path with the same encoding shares the fetch, including while
+    /// the worker is running. The idle pass allocates nothing.
+    pub(super) fn sync_git_gutters(&mut self) -> bool {
+        use crate::idle_wait::SendToUi as _;
+        let changed = self.drain_gutter_replies();
+        #[cfg(not(test))]
+        if crate::startup_gate::first_frame_pending() {
+            return changed;
+        }
+        let generation = self.git_gutter_gen.wrapping_add(1);
+        let mut pending = Vec::new();
+        for ed in self
             .editor_layout
             .all_groups(&self.editor)
             .flat_map(|g| g.editors.iter())
-            .any(|ed| {
-                let Some(path) = ed.path.as_deref() else {
-                    return false;
-                };
-                if ed.git_baseline_for.as_deref() == Some(path) {
-                    return false;
-                }
-                let enc_name = ed.encoding.name();
-                !self
-                    .git_gutter_in_flight
-                    .iter()
-                    .any(|(p, e)| p.as_path() == path && *e == enc_name)
-            });
-        if !stale {
+        {
+            let Some(path) = ed.path.as_deref() else {
+                continue;
+            };
+            if ed.git_baseline_for.as_deref() == Some(path)
+                && ed.git_index_for.as_deref() == Some(path)
+            {
+                continue;
+            }
+            let enc = ed.encoding;
+            if self
+                .git_gutter_in_flight
+                .keys()
+                .any(|(p, e)| p == path && *e == enc.name())
+            {
+                continue;
+            }
+            self.git_gutter_in_flight
+                .insert((path.to_path_buf(), enc.name()), Some(generation));
+            pending.push((path.to_path_buf(), enc));
+        }
+        if pending.is_empty() {
             return changed;
         }
-        // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
-        // each file resolves against the repo of ITS owning workspace
-        // root (#149). Precompute (workspace root → repo toplevel) so the
-        // editor loop below borrows nothing else off self.
-        // A root in no repo (or with no status reply yet) maps to `None`,
-        // and the file's own repo is asked instead: a workspace opened
-        // above its repo still gets gutters (#1227).
+        let roots: Vec<_> = self
+            .roots
+            .iter()
+            .map(|ws| {
+                let repo = self.git_worker_for_root(ws).status().repo_root.clone();
+                (ws.to_path_buf(), repo)
+            })
+            .collect();
+        self.git_gutter_gen = generation;
+        let tx = self.git_gutter_tx.clone();
+        let fetch = move || {
+            for (path, enc) in pending {
+                let root = roots
+                    .iter()
+                    .filter(|(ws, _)| path.starts_with(ws))
+                    .max_by_key(|(ws, _)| ws.components().count())
+                    .and_then(|(_, repo)| repo.clone())
+                    .or_else(|| path.parent().and_then(crate::git::repo_toplevel));
+                let decode = |bytes: Vec<u8>| {
+                    crate::widgets::editor::decode_blob(&bytes, enc)
+                        .map(|text| text.lines().collect())
+                };
+                let (head, index) = root
+                    .as_ref()
+                    .and_then(|root| {
+                        // Git may report the physical checkout path while a
+                        // tab was opened through a directory symlink (e.g.
+                        // /var vs /private/var on macOS). Keep the final
+                        // component intact, even for a tracked symlink.
+                        let physical;
+                        let rel = if let Ok(relative) = path.strip_prefix(root) {
+                            relative
+                        } else {
+                            physical = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+                            physical.strip_prefix(root).ok()?
+                        }
+                        .to_str()?;
+                        let index = crate::git::read_bytes_at_index(root, rel)
+                            .ok()
+                            .flatten()
+                            .and_then(decode);
+                        let head = match crate::git::read_bytes_at_head(root, rel) {
+                            Ok(bytes) => decode(bytes),
+                            Err(_) if index.is_some() && crate::git::absent_at_head(root, rel) => {
+                                Some(Default::default())
+                            }
+                            Err(_) => None,
+                        };
+                        Some((head, index))
+                    })
+                    .unwrap_or_default();
+                let _ = tx.send_to_ui(GutterReply {
+                    generation,
+                    path,
+                    encoding: enc.name(),
+                    head,
+                    index,
+                });
+            }
+        };
         #[cfg(not(test))]
         {
-            if crate::startup_gate::first_frame_pending() {
-                return changed;
-            }
-            use crate::idle_wait::SendToUi as _;
-            let repo_bases: Vec<(PathBuf, Option<PathBuf>)> = self
-                .roots
-                .iter()
-                .map(Path::to_path_buf)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|ws| {
-                    let repo = self.git_worker_for_root(&ws).status().repo_root.clone();
-                    (ws, repo)
-                })
-                .collect();
-            let mut to_fetch: Vec<(PathBuf, &'static encoding_rs::Encoding)> = Vec::new();
-            for ed in self
-                .editor_layout
-                .all_groups(&self.editor)
-                .flat_map(|g| g.editors.iter())
-            {
-                let Some(path) = ed.path.as_deref() else {
-                    continue;
-                };
-                if ed.git_baseline_for.as_deref() == Some(path) {
-                    continue;
-                }
-                let enc = ed.encoding;
-                let enc_name = enc.name();
-                if self
-                    .git_gutter_in_flight
-                    .iter()
-                    .any(|(p, e)| p.as_path() == path && *e == enc_name)
-                {
-                    continue;
-                }
-                if to_fetch
-                    .iter()
-                    .any(|(p, e)| p.as_path() == path && e.name() == enc_name)
-                {
-                    continue;
-                }
-                to_fetch.push((path.to_path_buf(), enc));
-            }
-            if to_fetch.is_empty() {
-                return changed;
-            }
-            for (path, enc) in &to_fetch {
-                self.git_gutter_in_flight.insert((path.clone(), enc.name()));
-            }
-            let generation = self.git_gutter_gen;
-            let tx = self.git_gutter_tx.clone();
-            let spawn_res = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("croft-git-gutter".into())
-                .spawn(move || {
-                    let repo_for = |path: &Path| -> Option<PathBuf> {
-                        repo_bases
-                            .iter()
-                            .filter(|(ws, _)| path.starts_with(ws))
-                            .max_by_key(|(ws, _)| ws.components().count())
-                            .and_then(|(_, repo)| repo.clone())
-                            .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
-                    };
-                    for (path, enc) in to_fetch {
-                        let head = repo_for(&path)
-                            .and_then(|root| {
-                                path.strip_prefix(&root)
-                                    .ok()
-                                    .and_then(|rel| rel.to_str())
-                                    .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                            })
-                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                            .map(|text| text.lines().collect());
-                        let _ = tx.send_to_ui((generation, path, enc.name(), head));
-                    }
-                });
-            if spawn_res.is_err() {
-                self.git_gutter_in_flight.clear();
+                .spawn(fetch)
+                .is_err()
+            {
+                self.git_gutter_in_flight
+                    .retain(|_, ticket| *ticket != Some(generation));
             }
             changed
         }
         #[cfg(test)]
         {
-            let repo_bases: Vec<(PathBuf, Option<PathBuf>)> = self
-                .roots
-                .iter()
-                .map(Path::to_path_buf)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|ws| {
-                    let repo = self.git_worker_for_root(&ws).status().repo_root.clone();
-                    (ws, repo)
-                })
-                .collect();
-            let repo_for = |path: &Path| -> Option<PathBuf> {
-                repo_bases
-                    .iter()
-                    .filter(|(ws, _)| path.starts_with(ws))
-                    .max_by_key(|(ws, _)| ws.components().count())
-                    .and_then(|(_, repo)| repo.clone())
-                    .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
-            };
-            // Keyed by encoding too: the same file open in two tabs under two
-            // encodings needs HEAD decoded each tab's way (#1242).
-            let mut fetched: std::collections::HashMap<
-                (PathBuf, &str),
-                Option<crate::packed_lines::PackedLines>,
-            > = std::collections::HashMap::new();
-            let groups = self.editor_layout.all_groups_mut(&mut self.editor);
-            for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-                if ed.path.is_none() || ed.git_baseline_for.as_deref() == ed.path.as_deref() {
-                    continue;
-                }
-                let Some(path) = ed.path.clone() else {
-                    continue;
-                };
-                // Untracked files / non-repo dirs yield Err here, so the gutter
-                // simply shows nothing; the baseline-for marker still updates so we
-                // don't re-shell every tick.
-                let enc = ed.encoding;
-                let head = fetched
-                    .entry((path.clone(), enc.name()))
-                    .or_insert_with(|| {
-                        let root = repo_for(&path)?;
-                        path.strip_prefix(&root)
-                            .ok()
-                            .and_then(|rel| rel.to_str())
-                            .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                            .map(|text| text.lines().collect())
-                    })
-                    .clone();
-                ed.set_git_head_lines(path, head);
-                changed = true;
-            }
-            changed
+            fetch();
+            self.drain_gutter_replies() || changed
         }
     }
 
@@ -3720,6 +3705,184 @@ impl App {
     /// against HEAD, the same pair the gutter's bars come from. Refused
     /// with unsaved edits, since the patch is applied to the saved file.
     pub(super) fn editor_hunk_patch_at_caret(&mut self) -> Result<(String, String), &'static str> {
+        let ctx = self.editor_hunk_context_at_caret()?;
+        Ok((ctx.rel.clone(), ctx.diff.hunk_patch(&ctx.rel, ctx.range)))
+    }
+
+    /// `path` relative to the repository top level, where `git apply` runs
+    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
+    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
+    /// a same-named file at the top level.
+    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
+        relative_to_repo(path, &self.scm_root())
+    }
+
+    /// Stage only the hunk under the diff caret, or the selected lines (VS
+    /// Code's Stage Selected Ranges), into whatever the index already holds:
+    /// on a hunk staged in part it stages the rest (#1090).
+    pub fn stage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Stage);
+    }
+
+    /// Take only the hunk under the diff caret, or the selected lines, out of
+    /// the index again, whatever part of them is staged (#1090).
+    pub fn unstage_hunk_at_caret(&mut self) {
+        self.apply_index_hunk_action(crate::git::HunkAction::Unstage);
+    }
+
+    /// Shared body of [`Self::stage_hunk_at_caret`] and
+    /// [`Self::unstage_hunk_at_caret`]: the rows to act on, read off the open
+    /// Source Control diff (checked against the file and HEAD as they are
+    /// now) or the editor tab's change bars, applied to the live index by
+    /// [`crate::git::apply_hunk_to_index`] (#1090).
+    fn apply_index_hunk_action(&mut self, action: crate::git::HunkAction) {
+        use crate::git::{HunkAction, IndexEdit};
+        let target = match self.editor.diff.as_ref() {
+            None => self
+                .editor_hunk_context_at_caret()
+                .map_err(str::to_string)
+                .map(|mut ctx| HunkTarget {
+                    head: crate::git::FileLines::parse(&ctx.head_text),
+                    work: crate::git::FileLines::parse(&ctx.work_text),
+                    rows: std::mem::take(&mut ctx.diff.rows),
+                    picked: ctx.range,
+                    selected: false,
+                    rel: ctx.rel,
+                }),
+            Some(diff) => self.diff_tab_hunk_target(diff),
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(msg) => {
+                if msg == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                }
+                self.status = msg;
+                return;
+            }
+        };
+        let rel = target.rel.as_str();
+        let what = if target.selected {
+            "selected lines"
+        } else {
+            "hunk"
+        };
+        let req = crate::git::HunkRequest {
+            rel,
+            head: &target.head,
+            work: &target.work,
+            rows: &target.rows,
+            picked: target.picked,
+            whole_hunks: !target.selected,
+            action,
+        };
+        match crate::git::apply_hunk_to_index(&self.scm_root(), &req) {
+            Ok(IndexEdit::Patch(_)) => {
+                self.status = match action {
+                    HunkAction::Stage => format!("Staged {what} in {rel}"),
+                    HunkAction::Unstage => format!("Unstaged {what} in {rel}"),
+                };
+                self.refresh_after_hunk_op();
+            }
+            Ok(IndexEdit::Unchanged) => {
+                self.status = match (action, target.selected) {
+                    (HunkAction::Stage, true) => {
+                        format!("Selected lines in {rel} are already staged")
+                    }
+                    (HunkAction::Stage, false) => format!("Hunk in {rel} is already staged"),
+                    (HunkAction::Unstage, true) => {
+                        format!("Selected lines in {rel} have no staged changes")
+                    }
+                    (HunkAction::Unstage, false) => format!("Hunk in {rel} has no staged changes"),
+                };
+            }
+            Err(err) => {
+                let flat = format_git_patch_error(&err);
+                self.status = match action {
+                    HunkAction::Stage => format!("Stage {what} failed: {flat}"),
+                    HunkAction::Unstage => format!("Unstage {what} failed: {flat}"),
+                };
+                if err == crate::git::REFUSE_STALE {
+                    self.redraw_open_head_diff();
+                }
+            }
+        }
+    }
+
+    /// What a hunk action in the open diff `diff` works on: the reader's
+    /// selection when it spans a changed row (VS Code's Stage Selected
+    /// Ranges), else the hunk under the caret, with HEAD's and the file's
+    /// texts read again, which the view must still show (#1090).
+    fn diff_tab_hunk_target(
+        &self,
+        diff: &crate::widgets::diff::DiffData,
+    ) -> Result<HunkTarget, String> {
+        if !diff.left_is_git_head {
+            return Err("Hunk actions need a working-tree diff from Source Control".into());
+        }
+        if diff.right_is_unsaved {
+            return Err("Save the file first: hunk actions apply to the file on disk".into());
+        }
+        // The patch is built from the decoded text, which would put UTF-8
+        // bytes into a blob stored in another encoding (#1242).
+        if diff.text_encoding != encoding_rs::UTF_8 {
+            return Err(format!(
+                "Hunk actions work on UTF-8 files only; this diff is {}: stage the whole file",
+                diff.text_encoding.name()
+            ));
+        }
+        let rel = self
+            .repo_relative_path(&diff.right_path)
+            .ok_or_else(|| String::from("File is outside the repository"))?;
+        let last = diff.rows.len().saturating_sub(1);
+        let sel = diff.selection.filter(|s| s.has_area()).and_then(|s| {
+            let (start, end) = s.normalized();
+            let (lo, hi) = (start.0.min(end.0), start.0.max(end.0).min(last));
+            let has_change = (lo..=hi).any(|i| {
+                !matches!(
+                    diff.rows.get(i),
+                    Some(crate::diff::DiffRow::Equal { .. }) | None
+                )
+            });
+            has_change.then_some((lo, hi))
+        });
+        let picked = sel
+            .or_else(|| diff.hunk_range_at(diff.action_row()))
+            .ok_or_else(|| String::from("No change hunk at the cursor"))?;
+        let (head, work) = current_view_texts(&self.scm_root(), &rel, diff)?;
+        Ok(HunkTarget {
+            rel,
+            head,
+            work,
+            rows: diff.rows.clone(),
+            picked,
+            selected: sel.is_some(),
+        })
+    }
+
+    /// Rebuild the open Source Control diff from the file and HEAD as they
+    /// are now, so a hunk action refused on a stale view leaves the current
+    /// one to pick from (#1090). Forced by the root the view is tagged with,
+    /// as a revert does, since a same-length write can keep its stamp.
+    fn redraw_open_head_diff(&mut self) {
+        let force_root = self
+            .editor
+            .diff
+            .as_ref()
+            .and_then(|d| match &d.source {
+                crate::widgets::diff::DiffSource::HeadVsWorking { root, .. } => Some(root.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.scm_root());
+        self.refresh_open_diff_views(
+            true,
+            std::slice::from_ref(&force_root),
+            &std::collections::BTreeSet::new(),
+        );
+    }
+
+    /// Context for an editor-tab hunk action.
+    fn editor_hunk_context_at_caret(&mut self) -> Result<EditorHunkContext, &'static str> {
         let Some(path) = self.editor.path.clone() else {
             return Err("Hunk actions need a file in a git repository");
         };
@@ -3747,7 +3910,7 @@ impl App {
         // The diff row showing this line; a deletion bar sits on the line
         // after the removed run, so its hunk is the row just above.
         use crate::diff::DiffRow;
-        let at = data
+        let i = data
             .rows
             .iter()
             .position(|r| match *r {
@@ -3756,102 +3919,88 @@ impl App {
                 | DiffRow::Replaced { right, .. } => right == row,
                 DiffRow::Removed { .. } => false,
             })
-            .map(|i| {
-                if mark == crate::widgets::editor::GitMark::Deleted {
-                    i.saturating_sub(1)
-                } else {
-                    i
-                }
-            })
             .ok_or("No change at the cursor")?;
+        let del = matches!(mark, crate::widgets::editor::GitMark::Deleted { .. });
+        let mut at = if del { i.saturating_sub(1) } else { i };
+        // The marks are index-relative now: a bar at the caret can come
+        // from the staged pass, or from a deletion the INDEX made while
+        // HEAD and the disk still agree on the line. A patch of HEAD
+        // against the disk cannot express those, and hunk_range_at would
+        // quietly pick the NEXT change — staging or reverting a hunk the
+        // caret is not on. Refuse instead.
+        let actionable = if del {
+            // The bar sits on the line after the removed run, so the run
+            // is the row just above. Only a pure Removed run counts: a
+            // Replaced row there is a modification, not the caret's
+            // deletion, and acting on it would eat an edit the caret is
+            // not on.
+            if matches!(data.rows[at], DiffRow::Removed { .. }) {
+                true
+            } else if i + 1 < data.rows.len()
+                && data.rows[i + 1..]
+                    .iter()
+                    .all(|r| matches!(r, DiffRow::Removed { .. }))
+            {
+                // A deletion run at end of file: no line sits after it, so
+                // the bar (and the caret) lands on the file's last line and
+                // the run is just below the caret's row — accept when
+                // everything below the caret is that pure-Removed run, of
+                // any length, and anchor on the run itself so the hunk
+                // picked is the one under the bar, not an edit or
+                // replacement sitting in or above it.
+                at = i + 1;
+                true
+            } else {
+                false
+            }
+        } else {
+            !matches!(data.rows[at], DiffRow::Equal { .. })
+        };
+        if !actionable {
+            return Err(
+                "No change against HEAD at the cursor: that bar marks a staged change or a neighbouring hunk",
+            );
+        }
+        if matches!(
+            mark,
+            crate::widgets::editor::GitMark::Deleted { staged: false }
+        ) {
+            // A staged substitution can make two different deletions land at
+            // the same bar. Only apply a HEAD patch that also describes the
+            // index-relative hunk shown by the gutter, including its anchor.
+            let refusal = "The deletion against HEAD no longer matches the gutter";
+            let index = crate::git::read_bytes_at_index(&self.scm_root(), &rel)
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or(refusal)?;
+            if index != head {
+                let expected = data.hunk_range_at(at).ok_or(refusal)?;
+                let shown = crate::widgets::diff::DiffData::build_with_byte_check(
+                    PathBuf::from(&rel),
+                    PathBuf::from(&rel),
+                    index.lines().map(str::to_owned).collect(),
+                    disk.lines().map(str::to_owned).collect(),
+                    Some(&index),
+                    Some(&disk),
+                );
+                if !matches!(shown.rows.get(at), Some(DiffRow::Removed { .. }))
+                    || shown.hunk_range_at(at).is_none_or(|r| {
+                        shown.hunk_patch(&rel, r) != data.hunk_patch(&rel, expected)
+                    })
+                {
+                    return Err(refusal);
+                }
+            }
+        }
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
-    }
-
-    /// The workspace-relative path + patch for the SELECTED lines of the
-    /// open working-tree diff (VS Code's "Stage Selected Ranges"), or
-    /// `None` when there is no selection spanning a changed row, so the
-    /// caller falls back to the whole-hunk action.
-    pub(super) fn diff_selected_lines_patch(&self) -> Option<(String, String)> {
-        let diff = self.editor.diff.as_ref()?;
-        // Not UTF-8: left to the hunk path, which refuses it with a reason.
-        if !diff.left_is_git_head
-            || diff.right_is_unsaved
-            || diff.text_encoding != encoding_rs::UTF_8
-        {
-            return None;
-        }
-        let sel = diff.selection?;
-        if !sel.has_area() {
-            return None;
-        }
-        let rel = self.repo_relative_path(&diff.right_path)?;
-        let (start, end) = sel.normalized();
-        let patch = diff.selected_lines_patch(&rel, (start.0, end.0))?;
-        Some((rel, patch))
-    }
-
-    /// `path` relative to the repository top level, where `git apply` runs
-    /// (#139's convention). Relative to the WORKSPACE, a workspace opened on
-    /// `repo/sub` sent `x` for `sub/x`, and every hunk action failed or hit
-    /// a same-named file at the top level.
-    pub(super) fn repo_relative_path(&self, path: &Path) -> Option<String> {
-        relative_to_repo(path, &self.scm_root())
-    }
-
-    /// Stage only the hunk under the diff caret (`git apply --cached`).
-    pub fn stage_hunk_at_caret(&mut self) {
-        // A selection spanning changed rows narrows the action to those
-        // lines (VS Code's "Stage Selected Ranges"); without one the whole
-        // hunk under the caret is staged, as before.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-                Ok(_) => {
-                    self.status = format!("Staged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Stage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, false) {
-            Ok(_) => {
-                self.status = format!("Staged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Stage hunk failed: {err}"),
-        }
-    }
-
-    /// Remove only the hunk under the diff caret from the index
-    /// (`git apply --cached -R`). Errors surface verbatim, e.g. when the
-    /// hunk was never staged.
-    pub fn unstage_hunk_at_caret(&mut self) {
-        // Same selection-first rule as staging: the reverse patch removes
-        // exactly the selected lines from the index.
-        if let Some((rel, patch)) = self.diff_selected_lines_patch() {
-            match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-                Ok(_) => {
-                    self.status = format!("Unstaged selected lines in {rel}");
-                    self.refresh_after_hunk_op();
-                }
-                Err(err) => self.status = format!("Unstage selected lines failed: {err}"),
-            }
-            return;
-        }
-        let Some((rel, patch)) = self.diff_hunk_patch_at_caret() else {
-            return;
-        };
-        match crate::git::apply_patch(&self.scm_root(), &patch, true, true) {
-            Ok(_) => {
-                self.status = format!("Unstaged hunk in {rel}");
-                self.refresh_after_hunk_op();
-            }
-            Err(err) => self.status = format!("Unstage hunk failed: {err}"),
-        }
+        Ok(EditorHunkContext {
+            rel,
+            head_text: head,
+            work_text: disk,
+            diff: Box::new(data),
+            range,
+        })
     }
 
     /// Arm the revert-hunk confirm popup for the hunk under the caret.
@@ -4869,4 +5018,67 @@ pub(super) fn relative_to_repo(path: &Path, root: &Path) -> Option<String> {
             .collect::<Vec<_>>()
             .join("/"),
     )
+}
+
+/// Flatten multi-line `git apply` errors with `"; "` for single-line status bar
+/// display so lines do not run together (`list.txt:1error:`) (#1090). The full
+/// multi-line error is already logged to `OUTPUT › Git`.
+fn format_git_patch_error(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The hunk under an editor tab's caret (#1352), with the HEAD and on-disk
+/// texts its diff was built from.
+struct EditorHunkContext {
+    rel: String,
+    head_text: String,
+    work_text: String,
+    diff: Box<crate::widgets::diff::DiffData>,
+    range: (usize, usize),
+}
+
+/// What a Stage or Unstage hunk action works on: the HEAD and working-tree
+/// texts, the diff rows between them, and the picked rows (#1090).
+struct HunkTarget {
+    rel: String,
+    head: crate::git::FileLines,
+    work: crate::git::FileLines,
+    rows: Vec<crate::diff::DiffRow>,
+    picked: (usize, usize),
+    /// The rows are the reader's selection rather than a whole hunk.
+    selected: bool,
+}
+
+/// HEAD's and the working tree's texts for `rel` as they are now, provided
+/// the open view `diff` still shows exactly them: a view drawn from older
+/// text would put the reader's rows on other lines (#1090). Each comes back
+/// with its bytes as stored, byte-order mark included.
+fn current_view_texts(
+    root: &Path,
+    rel: &str,
+    diff: &crate::widgets::diff::DiffData,
+) -> Result<(crate::git::FileLines, crate::git::FileLines), String> {
+    let head = crate::git::read_bytes_at_head(root, rel)
+        .map_err(|_| String::from("This file has no version in HEAD"))?;
+    let work =
+        std::fs::read(&diff.right_path).map_err(|_| String::from("Could not read the file"))?;
+    let decode = |b: &[u8]| crate::widgets::editor::decode_blob(b, diff.text_encoding);
+    let shown = match (decode(&head), decode(&work)) {
+        (Some(h), Some(w)) => diff.shows(&h, &w),
+        _ => false,
+    };
+    if !shown {
+        return Err(crate::git::REFUSE_STALE.to_string());
+    }
+    match (String::from_utf8(head), String::from_utf8(work)) {
+        (Ok(h), Ok(w)) => Ok((
+            crate::git::FileLines::parse(&h),
+            crate::git::FileLines::parse(&w),
+        )),
+        _ => Err(crate::git::REFUSE_STALE.to_string()),
+    }
 }
