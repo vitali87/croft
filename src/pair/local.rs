@@ -599,6 +599,9 @@ fn stream_turn_with(
     // read timeout, an SSE error frame, or a token-limit cut all used to be
     // reported as a finished turn while the partial edit had been reverted.
     let mut clean_end = false;
+    let mut thinking = String::new();
+    let mut thinking_sent = std::time::Instant::now();
+    let mut thinking_len = 0;
     let mut truncated = false;
     let mut stream_error: Option<String> = None;
     // Total wall-clock ceiling: the transport's global timeout above bounds
@@ -658,7 +661,20 @@ fn stream_turn_with(
                 }
                 let choice = &v["choices"][0];
                 // Reasoning models stream `reasoning_content` apart from the
-                // answer; only the answer reaches the fence machine.
+                // answer; only the answer reaches the fence machine, the
+                // reasoning is kept for **Navigator: Show Thinking**.
+                for key in ["reasoning_content", "reasoning"] {
+                    if let Some(text) = choice["delta"][key].as_str() {
+                        append_thinking(&mut thinking, text);
+                        emit_thinking(
+                            state,
+                            &thinking,
+                            &mut thinking_sent,
+                            &mut thinking_len,
+                            false,
+                        );
+                    }
+                }
                 if let Some(text) = choice["delta"]["content"].as_str()
                     && !text.is_empty()
                 {
@@ -685,6 +701,18 @@ fn stream_turn_with(
             }
             match v["type"].as_str().unwrap_or("") {
                 "content_block_delta" => {
+                    if v["delta"]["type"] == "thinking_delta"
+                        && let Some(text) = v["delta"]["thinking"].as_str()
+                    {
+                        append_thinking(&mut thinking, text);
+                        emit_thinking(
+                            state,
+                            &thinking,
+                            &mut thinking_sent,
+                            &mut thinking_len,
+                            false,
+                        );
+                    }
                     if v["delta"]["type"] == "text_delta"
                         && let Some(text) = v["delta"]["text"].as_str()
                     {
@@ -713,6 +741,13 @@ fn stream_turn_with(
     for event in fence.finish() {
         apply_fence_event(state, event);
     }
+    emit_thinking(
+        state,
+        &thinking,
+        &mut thinking_sent,
+        &mut thinking_len,
+        true,
+    );
     let failure = if let Some(err) = stream_error {
         Some(err)
     } else if truncated {
@@ -994,6 +1029,56 @@ pub(crate) fn plan_for_test(
         }
     });
     (p.base_url, wire, p.max_tokens, p.unsupported)
+}
+
+/// A sequence of small SSE events can greatly exceed the per-line limit.
+/// Bound the display copy as well, preserving the answer stream separately.
+fn append_thinking(display: &mut String, delta: &str) {
+    const LIMIT: usize = 1024 * 1024;
+    const END: &str = "\n[Display truncated]";
+    let room = LIMIT.saturating_sub(display.len());
+    if delta.len() <= room {
+        display.push_str(delta);
+    } else if display.len() <= LIMIT {
+        display.push_str(&delta[..delta.floor_char_boundary(room)]);
+        display.push_str(END);
+    }
+}
+
+#[test]
+fn thinking_display_bounds_unicode_streams() {
+    let mut text = "a".repeat(1024 * 1024 - 1);
+    append_thinking(&mut text, "界");
+    assert!(text.ends_with("[Display truncated]"));
+    let length = text.len();
+    append_thinking(&mut text, "more");
+    assert_eq!(text.len(), length);
+}
+
+/// Send the displayed portion of the turn while it streams, at most every
+/// 150 ms, and flush any remaining text when the stream ends.
+fn emit_thinking(
+    state: &crate::pair::Mutex<PairState>,
+    thinking: &str,
+    last: &mut std::time::Instant,
+    sent_len: &mut usize,
+    force: bool,
+) {
+    if thinking.len() == *sent_len {
+        return;
+    }
+    if !force && last.elapsed() < std::time::Duration::from_millis(150) {
+        return;
+    }
+    *last = std::time::Instant::now();
+    *sent_len = thinking.len();
+    if thinking.trim().is_empty() {
+        return;
+    }
+    let sink = state.lock().unwrap().events.clone();
+    if let Some(tx) = sink {
+        let _ = tx.send(crate::pair_host::PairEvent::Thinking(thinking.to_string()));
+    }
 }
 
 #[cfg(test)]

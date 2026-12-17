@@ -603,7 +603,10 @@ fn new_navigator_conversation_uses_the_effective_local_address_and_respects_the_
         assert_eq!(std::fs::read(&local).unwrap(), previous);
         assert!(app.status.contains("hosting"), "{}", app.status);
     }
+    app.pair.thinking = String::from("previous turn");
+    app.show_navigator_thinking();
     app.new_navigator_conversation();
+    assert!(app.thinking_popup.is_none() && app.pair.thinking.is_empty());
     assert_eq!(std::fs::read(&local).unwrap(), b"[]", "{}", app.status);
     assert_eq!(std::fs::read(&other).unwrap(), previous);
     std::fs::remove_file(local).unwrap();
@@ -682,6 +685,7 @@ fn a_workspace_switch_leaves_the_navigator_fresh_for_the_new_root() {
         proactive_navigator_enabled,
         proactive_scanned,
         spawn_override,
+        thinking: _,
     } = &app.pair;
     assert!(host.is_none());
     assert!(models_rx.is_none());
@@ -4828,4 +4832,78 @@ fn a_rewritten_record_updates_the_wire_settings_of_a_running_seat() {
     app.maybe_seat_navigator();
     assert_eq!(crate::pair::local::reply_cap("http://h:1", "m"), 4321);
     crate::pair::local::configure(&Default::default());
+}
+
+/// **Navigator: Show Thinking** opens the reasoning in a popup of its own that
+/// stays open, follows the text as it streams in, and closes on Esc or on the
+/// command again; with nothing to show it says so in the status line.
+#[test]
+fn show_thinking_follows_the_reasoning_as_it_streams_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.show_navigator_thinking();
+    assert!(app.thinking_popup.is_none());
+    assert!(app.status.contains("no reasoning"), "{}", app.status);
+    app.pair.thinking = String::from("weigh the options");
+    app.show_navigator_thinking();
+    assert!(app.thinking_popup.is_some());
+    assert!(
+        app.hover.popup.is_none(),
+        "not a hover: it is not dismissed"
+    );
+    let long = (0..80).map(|n| format!("line {n}\n")).collect::<String>();
+    {
+        let popup = app.thinking_popup.as_mut().unwrap();
+        popup.set_text(&long);
+        assert_eq!(popup.scroll, u16::MAX, "following the tail");
+        popup.last_area = popup.area_for(ratatui::layout::Rect::new(0, 0, 120, 40));
+        popup.scroll = 0; // the reader scrolled to the top
+        popup.set_text(&format!("{long}more\n"));
+        assert_eq!(popup.scroll, 0, "a reader who scrolled up is left there");
+    }
+    app.show_navigator_thinking();
+    assert!(app.thinking_popup.is_none(), "the command again closes it");
+    app.begin_navigator_turn("file.rs".into(), 0);
+    assert!(app.pair.thinking.is_empty());
+    app.show_navigator_thinking();
+    assert!(
+        app.thinking_popup.is_some(),
+        "can open while waiting for data"
+    );
+}
+
+/// The editor's caret is hidden while the reasoning popup is open; its `↓ N more lines` note is
+/// a button that jumps to the last line and follows the text again.
+#[test]
+fn the_thinking_popup_hides_the_caret_and_jumps_to_the_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_in_new_tab(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 120, 40);
+    assert!(app.cursor_should_be_visible(), "the caret shows before");
+    app.pair.thinking = (0..80).map(|n| format!("line {n}\n")).collect();
+    app.show_navigator_thinking();
+    draw(&mut app, 120, 40);
+    assert!(!app.cursor_should_be_visible(), "no caret behind the popup");
+    let popup = app.thinking_popup.as_mut().unwrap();
+    popup.scroll = 0;
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    let note = popup.more_note_rect().expect("more lines below");
+    left_click(&mut app, note.x + 2, note.y);
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    assert_eq!(popup.scroll, u16::MAX, "the button jumps to the end");
+    assert!(popup.more_note_rect().is_none());
+    assert!(app.thinking_popup.is_some(), "a click does not close it");
+    // And the `↑ N more lines` note on the top border jumps to the start.
+    let up = popup.earlier_note_rect().expect("lines above");
+    left_click(&mut app, up.x + 2, up.y);
+    draw(&mut app, 120, 40);
+    let popup = app.thinking_popup.as_ref().unwrap();
+    assert_eq!(popup.scroll, 0, "the top button jumps to the first line");
+    assert!(popup.earlier_note_rect().is_none());
 }

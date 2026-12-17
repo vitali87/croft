@@ -2033,6 +2033,35 @@ impl App {
         let in_editor_scrollbar = rect_contains(self.editor.last_scrollbar, m.column, m.row);
         let in_editor_hscrollbar = rect_contains(self.editor.last_hscrollbar, m.column, m.row);
 
+        if let Some(popup) = self.thinking_popup.as_mut()
+            && rect_contains(popup.last_area, m.column, m.row)
+        {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    popup.scroll_by(3);
+                    return;
+                }
+                MouseEventKind::ScrollUp => {
+                    popup.scroll_by(-3);
+                    return;
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if popup
+                        .more_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.follow_tail();
+                    } else if popup
+                        .earlier_note_rect()
+                        .is_some_and(|r| rect_contains(r, m.column, m.row))
+                    {
+                        popup.jump_to_top();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // The wheel over a hover scrolls its text rather than dismissing it
         // (#1254): a long docstring's Returns/Raises sit below the box.
         if let Some(popup) = self.hover.popup.as_mut()

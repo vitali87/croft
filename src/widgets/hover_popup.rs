@@ -79,7 +79,68 @@ impl HoverPopup {
     /// one that puts the last line on the bottom row of `last_area`.
     pub fn scroll_by(&mut self, delta: i32) {
         let max = self.max_scroll(self.last_area);
-        self.scroll = (i32::from(self.scroll) + delta).clamp(0, i32::from(max)) as u16;
+        // A popup following its tail holds `u16::MAX`; count from the row
+        // it really shows.
+        let at = i32::from(self.scroll.min(max));
+        self.scroll = (at + delta).clamp(0, i32::from(max)) as u16;
+    }
+
+    /// Where the `↓ N more lines` note sits on the bottom border, as painted
+    /// last; `None` when the text ends in view. It is a button in a popup
+    /// that follows its tail: clicking it jumps to the last line.
+    pub fn more_note_rect(&self) -> Option<Rect> {
+        let area = self.last_area;
+        let max = self.max_scroll(area);
+        let scroll = self.scroll.min(max);
+        if max <= scroll {
+            return None;
+        }
+        let width = note_label(area, '↓', max - scroll)?.chars().count() as u16;
+        Some(Rect {
+            x: area.right() - 2 - width,
+            y: area.bottom().saturating_sub(1),
+            width,
+            height: 1,
+        })
+    }
+
+    /// Where the `↑ N more lines` note sits on the top border; `None` at the
+    /// first row. A button too: clicking it jumps to the first line.
+    pub fn earlier_note_rect(&self) -> Option<Rect> {
+        let area = self.last_area;
+        let scroll = self.scroll.min(self.max_scroll(area));
+        if scroll == 0 {
+            return None;
+        }
+        let width = note_label(area, '↑', scroll)?.chars().count() as u16;
+        Some(Rect {
+            x: area.right() - 2 - width,
+            y: area.y,
+            width,
+            height: 1,
+        })
+    }
+
+    /// Scroll to the first line (and so stop following the end).
+    pub fn jump_to_top(&mut self) {
+        self.scroll = 0;
+    }
+
+    /// Scroll to the last line and keep following the end of the text.
+    pub fn follow_tail(&mut self) {
+        self.scroll = u16::MAX;
+    }
+
+    /// Replace the text while the popup is open (a streaming reasoning
+    /// view). A popup scrolled to its last row keeps following the end;
+    /// one the reader scrolled up stays where it is.
+    pub fn set_text(&mut self, text: &str) {
+        let following = self.scroll >= self.max_scroll(self.last_area);
+        self.lines = text.lines().map(str::to_string).collect();
+        self.card = OnceCell::new();
+        if following {
+            self.scroll = u16::MAX;
+        }
     }
 
     /// The body, wrapped as it is drawn; `area_for` measures this same
@@ -543,16 +604,20 @@ fn paint_pill(buf: &mut Buffer, area: Rect, label: &str, t: crate::theme::Tones)
 /// Write ` arrow count more lines ` into the border row `y`, right-aligned
 /// inside the corners, falling back to ` arrow count ` on a narrow popup.
 fn paint_border_note(buf: &mut Buffer, area: Rect, y: u16, arrow: char, count: u16, style: Style) {
-    let long = format!(" {arrow} {count} more lines ");
-    let short = format!(" {arrow} {count} ");
-    let Some(label) = [long, short]
-        .into_iter()
-        .find(|l| area.width >= l.chars().count() as u16 + 4)
-    else {
+    let Some(label) = note_label(area, arrow, count) else {
         return;
     };
     let x = area.right() - 2 - label.chars().count() as u16;
     buf.set_string(x, y, label, style);
+}
+
+/// The text of a border note that fits `area`: the long form, else the short.
+fn note_label(area: Rect, arrow: char, count: u16) -> Option<String> {
+    let long = format!(" {arrow} {count} more lines ");
+    let short = format!(" {arrow} {count} ");
+    [long, short]
+        .into_iter()
+        .find(|l| area.width >= l.chars().count() as u16 + 4)
 }
 
 #[cfg(test)]

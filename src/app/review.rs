@@ -344,8 +344,8 @@ impl App {
                 self.reveal_box = Some(focus.id);
                 // The footer says so while the answer is on its way.
                 self.reply_waiting = Some(focus.id);
-                self.pair.turn_origin = Some((file, row));
                 self.status = format!("Replied to {}", host.name());
+                self.begin_navigator_turn(file, row);
                 self.editor.comment_focus = None;
             }
             Err(e) => self.status = format!("Reply failed: {e}"),

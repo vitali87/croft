@@ -176,6 +176,8 @@ pub(super) struct PairState {
     /// one comment box at the turn's origin when the turn ends (boxes are
     /// the navigator's single voice — there is no OUTPUT channel for it).
     pub(super) commentary_buf: String,
+    /// The reasoning of the navigator's last turn (replaced each turn).
+    pub(super) thinking: String,
     /// Where the current turn was invoked: (collab file key, 0-based row).
     /// Anchors the turn's commentary box.
     pub(super) turn_origin: Option<(String, usize)>,
@@ -256,6 +258,7 @@ impl PairState {
             last_check: None,
             navigator_notes: std::collections::HashMap::new(),
             commentary_buf: String::new(),
+            thinking: String::new(),
             turn_origin: None,
             reply_note: None,
             notes_this_turn: 0,
@@ -1370,6 +1373,8 @@ impl App {
         self.pair.navigator_notes.clear();
         self.pair.commentary_buf.clear();
         self.pair.turn_origin = None;
+        self.pair.thinking.clear();
+        self.thinking_popup = None;
         // The turn counters die with the seat: leaking them made
         // the NEXT seat's first TurnDone report a dead seat's notes.
         self.pair.notes_this_turn = 0;
@@ -1856,6 +1861,12 @@ impl App {
                         self.pair.commentary_buf.push_str(text.trim_end());
                     }
                 }
+                crate::pair_host::PairEvent::Thinking(text) => {
+                    if let Some(popup) = self.thinking_popup.as_mut() {
+                        popup.set_text(&text);
+                    }
+                    self.pair.thinking = text;
+                }
                 crate::pair_host::PairEvent::NoteAdded { file, row, body } => {
                     let snippet: String = body.chars().take(60).collect();
                     self.status = format!("{name} commented on {file}:{}: {snippet}", row + 1);
@@ -1869,6 +1880,9 @@ impl App {
                     let file = self.pair.last_noted_file.take();
                     let prose = std::mem::take(&mut self.pair.commentary_buf);
                     let origin = self.pair.turn_origin.take();
+                    if self.pair.thinking.is_empty() {
+                        self.thinking_popup = None;
+                    }
                     let reply_note = self.pair.reply_note.take();
                     self.reply_waiting = None;
                     // Whatever the outcome, the fix turn is over: the row's
@@ -1973,6 +1987,8 @@ impl App {
             self.pair.navigator_notes.clear();
             self.pair.commentary_buf.clear();
             self.pair.turn_origin = None;
+            self.pair.thinking.clear();
+            self.thinking_popup = None;
             self.pair.reply_note = None;
             self.reply_waiting = None;
             self.clear_problem_fix();
@@ -2068,7 +2084,7 @@ impl App {
             Ok(()) => {
                 self.status = format!("Yielded {file} to {} (comment-only turn)", host.name());
                 // Anchor the turn's prose commentary at the caret.
-                self.pair.turn_origin = Some((file, self.editor.cursor_row));
+                self.begin_navigator_turn(file, self.editor.cursor_row);
             }
             Err(e) => self.status = format!("Yield failed: {e}"),
         }
@@ -2128,7 +2144,7 @@ impl App {
         match host.send_yield_turn(&file, &content) {
             Ok(()) => {
                 self.status = format!("{} is taking a look at {file}:{}", host.name(), row + 1);
-                self.pair.turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
                 true
             }
             Err(_) => false,
@@ -2213,6 +2229,38 @@ impl App {
         self.status = String::from("Navigator comments cleared");
     }
 
+    /// An accepted turn replaces the previous display before the first
+    /// event arrives, including when the new model sends no reasoning.
+    pub(super) fn begin_navigator_turn(&mut self, file: String, row: usize) {
+        self.pair.turn_origin = Some((file, row));
+        self.pair.thinking.clear();
+        if let Some(popup) = &mut self.thinking_popup {
+            popup.set_text("Waiting for the model's reasoning...");
+            popup.follow_tail();
+        }
+    }
+
+    /// **Navigator: Show Thinking**: the last turn's reasoning in its own
+    /// popup (not the OUTPUT channel, which truncates long lines).
+    pub(super) fn show_navigator_thinking(&mut self) {
+        if self.thinking_popup.take().is_some() {
+            return;
+        }
+        if self.pair.thinking.trim().is_empty() && self.pair.turn_origin.is_none() {
+            self.status = String::from("Navigator: no reasoning from the last turn");
+            return;
+        }
+        let area = self.editor.last_full_area;
+        let anchor = (area.x + 2, area.y + 1);
+        let mut popup =
+            crate::widgets::hover_popup::HoverPopup::new(self.pair.thinking.clone(), anchor);
+        if self.pair.thinking.trim().is_empty() {
+            popup.set_text("Waiting for the model's reasoning...");
+        }
+        popup.scroll = u16::MAX;
+        self.thinking_popup = Some(popup);
+    }
+
     /// Palette: start the navigator's conversation over. The saved history
     /// goes (the local conversation, the claude session id), so do the
     /// comments, and the seat is replaced: its worker keeps the old
@@ -2277,6 +2325,8 @@ impl App {
         self.pair.seated_for = None;
         self.pair.navigator_down = false;
         self.pair.last_check = None;
+        self.pair.thinking.clear();
+        self.thinking_popup = None;
         self.clear_navigator_notes();
         self.status = String::from("Navigator: new conversation");
     }
@@ -4516,7 +4566,7 @@ impl App {
                     row + 1,
                     if opened { "" } else { " (the active file)" }
                 );
-                self.pair.turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
             }
             Err(e) => self.status = format!("Ask Navigator failed: {e}"),
         }
@@ -4594,7 +4644,7 @@ impl App {
                     "Asked {name} to fix {file}:{}: {what} (Cmd+K X cancels)",
                     row + 1
                 );
-                self.pair.turn_origin = Some((file, row));
+                self.begin_navigator_turn(file, row);
                 self.problems.fixing = Some((path, item.line));
                 self.problems_fix_started = Some(std::time::Instant::now());
             }

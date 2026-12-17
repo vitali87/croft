@@ -383,7 +383,7 @@ impl App {
         }
         // Any other pop-up has the keys: a pane's caret behind it would only
         // point at text it is not about to edit (#2669).
-        if self.popup_open() {
+        if self.popup_open() || self.thinking_popup.is_some() {
             return false;
         }
         let editor_caret = if self.editor.diff.is_some() {
@@ -2442,6 +2442,14 @@ impl App {
                 frame.render_widget(&*popup, area);
             }
         }
+        if let Some(popup) = self.thinking_popup.as_mut() {
+            popup.theme = self.theme;
+            let area = popup.area_for(frame.area());
+            popup.last_area = area;
+            if area.width > 0 && area.height > 0 {
+                frame.render_widget(&*popup, area);
+            }
+        }
         if let Some(popup) = self.hover.popup.as_mut() {
             popup.theme = self.theme;
             let area = popup.area_for(frame.area());
@@ -2511,8 +2519,10 @@ impl App {
         // open: an open one has the keys, and a caret blinking through it
         // would point at text it is not about to edit (#2669). The quick
         // inputs, the New File box and the list picker are pop-ups too.
-        let pane_caret =
-            self.context_menu.is_none() && !self.popup_open() && self.cursor_visible_phase();
+        let pane_caret = self.context_menu.is_none()
+            && !self.popup_open()
+            && self.thinking_popup.is_none()
+            && self.cursor_visible_phase();
 
         // Show the host terminal's hardware caret when the editor is focused.
         // The DECSCUSR style is set to BlinkingBar at startup, so the
@@ -3671,6 +3681,7 @@ impl App {
         // the reader belongs on what the pop-up says (#2673 review).
         if self.focus == Pane::Terminal
             && !self.popup_open()
+            && self.thinking_popup.is_none()
             && self.context_menu.is_none()
             && let Some(pos) = self
                 .terminals

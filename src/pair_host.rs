@@ -37,6 +37,9 @@ pub enum PairEvent {
     },
     /// Model prose outside fences, plus pilot and claude diagnostics.
     Commentary(String),
+    /// The turn's reasoning (`reasoning_content` / thinking blocks), sent
+    /// once when its stream ends; shown by **Navigator: Show Thinking**.
+    Thinking(String),
     /// The claude child hung up: the conversation is gone and the host is
     /// unusable (the App surfaces this and drops the host; no auto-respawn,
     /// matching the LSP precedent).
