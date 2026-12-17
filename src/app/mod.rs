@@ -5564,19 +5564,32 @@ pub fn run(
         app.show_tree = false;
         app.show_terminal = false;
     }
-    // `croft <root> --open-file <path>`: open the handed-off file (used by the
-    // new window that Move / Copy into New Window spawns).
-    if let Some(file) = open_file.as_ref() {
-        // `croft file:line[:col]` (#1606).
-        if app.open_file_at_launch(file)
-            && let Some((row, col)) = open_at
-        {
-            app.without_auto_hide(|app| app.place_caret_at(row, col));
+    // The workbook reader measures the sheet, expands shared formulas
+    // and reads number formats. Let the first frame reach the terminal
+    // before that work. Apply a launch link after the file in either case.
+    let defer_sheet = open_file
+        .as_deref()
+        .and_then(std::path::Path::extension)
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+    let mut launch = Some(|app: &mut App| {
+        // `croft <root> --open-file <path>`: open the handed-off file (used by the
+        // new window that Move / Copy into New Window spawns).
+        if let Some(file) = open_file.as_ref() {
+            // `croft file:line[:col]` (#1606).
+            if app.open_file_at_launch(file)
+                && let Some((row, col)) = open_at
+            {
+                app.without_auto_hide(|app| app.place_caret_at(row, col));
+            }
         }
-    }
-    // A `croft://` link (#359) names what to land on.
-    if let Ok(focus) = std::env::var("CROFT_FOCUS") {
-        app.land_launch_focus(&focus);
+        // A `croft://` link (#359) names what to land on.
+        if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+            app.land_launch_focus(&focus);
+        }
+    });
+    if !defer_sheet && let Some(open) = launch.take() {
+        open(&mut app);
     }
     app.start_update_watch_if_remote();
     app.start_drift_probe_if_local();
@@ -5673,7 +5686,7 @@ pub fn run(
     let mut terminal: CroftTerminal = Terminal::new(backend).context("create terminal")?;
     crate::startup_trace::mark("screen set up");
 
-    let result = main_loop(&mut app, &mut terminal);
+    let result = main_loop(&mut app, &mut terminal, launch);
     // An owner's goodbye goes out now (#1147): the drop-to-local and
     // self-update exits below never drop the App.
     drop(app.collab.session.take());
@@ -5877,7 +5890,11 @@ fn consume_any_image_clear(app: &mut App) -> bool {
     fired.into_iter().any(|f| f)
 }
 
-fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
+fn main_loop(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    mut launch: Option<impl FnOnce(&mut App)>,
+) -> Result<()> {
     use std::os::fd::AsFd;
 
     crate::idle_wait::init();
@@ -6215,6 +6232,10 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 crate::gui_path::refresh_in_background();
             }
             needs_redraw = false;
+            if let Some(open) = launch.take() {
+                open(app);
+                needs_redraw = true;
+            }
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;
         }
