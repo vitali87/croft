@@ -44,6 +44,7 @@ pub(crate) use claude_cli::FAKE_CLAUDE;
 pub(crate) use claude_cli::claude_command;
 use claude_cli::*;
 use fence::*;
+pub(crate) use history::forget_conversation;
 pub(crate) use history::local_path as history_path;
 #[cfg(test)]
 pub(crate) use notes::inject_note;

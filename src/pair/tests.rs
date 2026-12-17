@@ -2928,6 +2928,26 @@ fn history_is_keyed_by_server() {
     );
 }
 
+/// "New Conversation" deletes what the seat would resume: the local
+/// conversation of that server (the claude session id goes with it).
+#[test]
+fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let url = "http://localhost:52625/v1";
+    let local = history::local_path(ws, "navigator", url);
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(&local, r#"[{"role":"user","content":"old"}]"#).unwrap();
+    history::forget_conversation(ws, "navigator", Some(url)).unwrap();
+    assert_eq!(std::fs::read(&local).unwrap(), b"[]");
+    std::fs::remove_file(&local).unwrap();
+    // Nothing to forget is not an error.
+    history::forget_conversation(ws, "navigator", None).unwrap();
+    std::fs::create_dir(&local).unwrap();
+    assert!(history::forget_conversation(ws, "navigator", Some(url)).is_err());
+    std::fs::remove_dir(&local).unwrap();
+}
+
 /// A retired seat's late write never lands over its replacement's, and a write
 /// made before retirement stays.
 #[test]

@@ -2213,6 +2213,74 @@ impl App {
         self.status = String::from("Navigator comments cleared");
     }
 
+    /// Palette: start the navigator's conversation over. The saved history
+    /// goes (the local conversation, the claude session id), so do the
+    /// comments, and the seat is replaced: its worker keeps the old
+    /// conversation in memory until it is.
+    pub(super) fn new_navigator_conversation(&mut self) {
+        let Some(record) = crate::session::read_pair_record(&self.pair.record_path) else {
+            self.status = String::from("Navigator: no seat is configured");
+            return;
+        };
+        if self
+            .collab
+            .config
+            .as_ref()
+            .is_some_and(|(_, role)| *role == crate::collab::CollabRole::Guest)
+        {
+            self.status =
+                String::from("Start a new conversation in the window hosting the navigator");
+            return;
+        }
+        // If a different window owns the worker, deleting its files here
+        // cannot clear its in-memory history. Hold ownership through reset.
+        let _owner = if self.pair.host.is_none() && self.pair.host_lock.is_none() {
+            if let Some(dir) = self.pair.host_lock_path.parent()
+                && let Err(e) = std::fs::create_dir_all(dir)
+            {
+                self.status = format!("Navigator: cannot open the host directory ({e})");
+                return;
+            }
+            match crate::session::try_acquire_pair_host_lock(&self.pair.host_lock_path) {
+                Ok(lock) => Some(lock),
+                Err(crate::session::PairHostLockError::Busy) => {
+                    self.status = String::from(
+                        "Start a new conversation in the window hosting the navigator",
+                    );
+                    return;
+                }
+                Err(crate::session::PairHostLockError::Io(e)) => {
+                    self.status = format!("Navigator: cannot lock the workspace ({e})");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        // Dropping the host signals stop before the worker can commit
+        // another turn. Forgetting also waits out any write already underway.
+        if let Some(host) = self.pair.host.take() {
+            self.drop_navigator_host(host);
+        }
+        let provider = crate::pair::Provider::from_record(
+            record.provider.as_deref(),
+            record.base_url.as_deref(),
+        );
+        let base = match &provider {
+            crate::pair::Provider::Local { base_url, .. } => Some(base_url.as_str()),
+            crate::pair::Provider::Claude => None,
+        };
+        if let Err(e) = crate::pair::forget_conversation(&self.tree.root, &record.name, base) {
+            self.status = format!("Navigator: could not clear the saved conversation ({e})");
+            return;
+        }
+        self.pair.seated_for = None;
+        self.pair.navigator_down = false;
+        self.pair.last_check = None;
+        self.clear_navigator_notes();
+        self.status = String::from("Navigator: new conversation");
+    }
+
     /// Phase D per-tick collab pump (docs/MULTIPLAYER.md): connect lazily,
     /// have guests bootstrap newly opened workspace files, extract local
     /// edits into ops BEFORE applying inbound ones (the echo-storm
