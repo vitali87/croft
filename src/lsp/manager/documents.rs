@@ -4,6 +4,95 @@
 use super::*;
 use crate::idle_wait::SendToUi;
 
+/// Compute the minimal single LSP `TextDocumentSyncKind::INCREMENTAL` UTF-16
+/// range edit transforming `old` into `new`. Returns `None` when `old == new`.
+pub(super) fn compute_incremental_change(
+    old: &str,
+    new: &str,
+) -> Option<(lsp_types::Range, String)> {
+    if old == new {
+        return None;
+    }
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let min_len = ob.len().min(nb.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(ob.len() - suffix) || !new.is_char_boundary(nb.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = ob.len() - suffix;
+    let new_end = nb.len() - suffix;
+    let start = position_at_byte(old, prefix);
+    let end = advance_position(start, &old[prefix..old_end]);
+    Some((
+        lsp_types::Range { start, end },
+        new[prefix..new_end].to_string(),
+    ))
+}
+
+/// Convert UTF-8 boundary byte offset `byte` in `text` to an LSP UTF-16 `Position`.
+fn position_at_byte(text: &str, byte: usize) -> Position {
+    let head = &text.as_bytes()[..byte];
+    let mut line = 0u32;
+    let mut last_nl = None;
+    for pos in memchr::memchr_iter(b'\n', head) {
+        line += 1;
+        last_nl = Some(pos);
+    }
+    let line_start = last_nl.map_or(0, |p| p + 1);
+    let tail = &text[line_start..byte];
+    let col = if tail.is_ascii() {
+        tail.len()
+    } else {
+        tail.encode_utf16().count()
+    } as u32;
+    Position::new(line, col)
+}
+
+/// Advance LSP UTF-16 `Position` `start` across `slice`.
+fn advance_position(start: Position, slice: &str) -> Position {
+    let bytes = slice.as_bytes();
+    let mut nl_count = 0u32;
+    let mut last_nl = None;
+    for pos in memchr::memchr_iter(b'\n', bytes) {
+        nl_count += 1;
+        last_nl = Some(pos);
+    }
+    if nl_count == 0 {
+        let delta_col = if slice.is_ascii() {
+            slice.len()
+        } else {
+            slice.encode_utf16().count()
+        } as u32;
+        Position::new(start.line, start.character + delta_col)
+    } else {
+        let line_start = last_nl.unwrap() + 1;
+        let tail = &slice[line_start..];
+        let col = if tail.is_ascii() {
+            tail.len()
+        } else {
+            tail.encode_utf16().count()
+        } as u32;
+        Position::new(start.line + nl_count, col)
+    }
+}
+
 impl LspManager {
     pub fn open_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
@@ -127,7 +216,7 @@ impl WorkerState {
                 language: lang,
                 project_root,
                 version: 0,
-                text,
+                last_text: text,
             },
         );
     }
@@ -136,25 +225,45 @@ impl WorkerState {
         let Some(doc) = self.docs.get_mut(&path) else {
             return;
         };
+        let incremental = compute_incremental_change(&doc.last_text, &text);
+        if incremental.is_none() {
+            return;
+        }
         doc.version += 1;
-        doc.text = text.clone();
         let version = doc.version;
         let key: ClientKey = (doc.language, doc.project_root.clone());
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
-        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = match self.clients.get(&key) {
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> = match self.clients.get(&key) {
             Some(cs) => cs
                 .iter()
-                .map(|c| (c.name.clone(), c.client.clone()))
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.client.clone(),
+                        c.supports_incremental_sync,
+                    )
+                })
                 .collect(),
-            None => return,
+            None => {
+                doc.last_text = text;
+                return;
+            }
         };
-        for (name, client_arc) in arcs {
+        for (name, client_arc, supports_inc) in arcs {
             let mut client = client_arc.lock().await;
-            if let Err(e) = client.did_change_full(uri.clone(), version, text.clone()) {
+            let res = if supports_inc && let Some((range, ref delta)) = incremental {
+                client.did_change_incremental(uri.clone(), version, range, delta.clone())
+            } else {
+                client.did_change_full(uri.clone(), version, text.clone())
+            };
+            if let Err(e) = res {
                 log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
             }
+        }
+        if let Some(doc) = self.docs.get_mut(&path) {
+            doc.last_text = text;
         }
         let pulls = self
             .clients
@@ -342,5 +451,91 @@ pub(super) fn save_notify_of(sync: &Option<lsp_types::TextDocumentSyncCapability
             SaveNotify::WithoutText
         }
         Some(Sync::Kind(_)) | None => SaveNotify::Never,
+    }
+}
+
+#[cfg(test)]
+mod incremental_change_tests {
+    use super::*;
+
+    fn apply_lsp_edit(old: &str, range: lsp_types::Range, replacement: &str) -> String {
+        let pos_to_byte = |text: &str, pos: Position| -> usize {
+            let mut cur_line = 0u32;
+            let mut line_start = 0usize;
+            for (idx, b) in text.bytes().enumerate() {
+                if cur_line == pos.line {
+                    break;
+                }
+                if b == b'\n' {
+                    cur_line += 1;
+                    line_start = idx + 1;
+                }
+            }
+            let mut utf16 = 0u32;
+            for (off, ch) in text[line_start..].char_indices() {
+                if utf16 == pos.character {
+                    return line_start + off;
+                }
+                utf16 += ch.len_utf16() as u32;
+            }
+            line_start + text[line_start..].len()
+        };
+        let s = pos_to_byte(old, range.start);
+        let e = pos_to_byte(old, range.end);
+        let mut out = String::with_capacity(old.len() - (e - s) + replacement.len());
+        out.push_str(&old[..s]);
+        out.push_str(replacement);
+        out.push_str(&old[e..]);
+        out
+    }
+
+    #[test]
+    fn incremental_noop_returns_none() {
+        assert!(compute_incremental_change("hello\nworld", "hello\nworld").is_none());
+    }
+
+    #[test]
+    fn incremental_single_char_insert_and_delete() {
+        let old = "fn main() {\n    let x = 1;\n}\n";
+        let new = "fn main() {\n    let xy = 1;\n}\n";
+        let (range, text) = compute_incremental_change(old, new).unwrap();
+        assert_eq!(range.start, Position::new(1, 9));
+        assert_eq!(range.end, Position::new(1, 9));
+        assert_eq!(text, "y");
+        assert_eq!(apply_lsp_edit(old, range, &text), new);
+
+        let (del_range, del_text) = compute_incremental_change(new, old).unwrap();
+        assert_eq!(del_range.start, Position::new(1, 9));
+        assert_eq!(del_range.end, Position::new(1, 10));
+        assert_eq!(del_text, "");
+        assert_eq!(apply_lsp_edit(new, del_range, &del_text), old);
+    }
+
+    #[test]
+    fn incremental_multiline_replace() {
+        let old = "line0\nline1\nline2\nline3\n";
+        let new = "line0\nalpha\nbeta\ngamma\nline3\n";
+        let (range, text) = compute_incremental_change(old, new).unwrap();
+        assert_eq!(apply_lsp_edit(old, range, &text), new);
+    }
+
+    #[test]
+    fn incremental_utf16_surrogate_pair_positions() {
+        let old = "let s = \"🦀a\";\nnext\n";
+        let new = "let s = \"🦀b\";\nnext\n";
+        let (range, text) = compute_incremental_change(old, new).unwrap();
+        // `let s = "` is 9 UTF-16 units; `🦀` is 2 UTF-16 units -> col 11.
+        assert_eq!(range.start, Position::new(0, 11));
+        assert_eq!(range.end, Position::new(0, 12));
+        assert_eq!(text, "b");
+        assert_eq!(apply_lsp_edit(old, range, &text), new);
+
+        // Editing the multi-byte emoji itself must align on char boundaries.
+        let new_emoji = "let s = \"🚀a\";\nnext\n";
+        let (erange, etext) = compute_incremental_change(old, new_emoji).unwrap();
+        assert_eq!(erange.start, Position::new(0, 9));
+        assert_eq!(erange.end, Position::new(0, 11));
+        assert_eq!(etext, "🚀");
+        assert_eq!(apply_lsp_edit(old, erange, &etext), new_emoji);
     }
 }

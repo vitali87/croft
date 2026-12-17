@@ -829,7 +829,7 @@ impl WorkerState {
                 .docs
                 .iter()
                 .filter(|(_, d)| d.language == lang && d.project_root == root)
-                .map(|(p, d)| (p.clone(), d.version, d.text.clone()))
+                .map(|(p, d)| (p.clone(), d.version, d.last_text.clone()))
                 .collect();
             for (path, version, text) in &open_docs {
                 let Ok(uri) = Url::from_file_path(path) else {

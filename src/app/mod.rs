@@ -11,7 +11,6 @@ use crossterm::{
 };
 use ratatui::{
     Terminal,
-    backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -953,9 +952,6 @@ enum MenuAction {
     /// Settings gear → "Color Theme": replace the gear menu with the theme
     /// picker (the list of themes with a check on the active one).
     OpenThemePicker,
-    /// Theme picker entry: switch the IDE color theme to `theme`, persist it,
-    /// re-emit the session background, and re-bake the icon images.
-    SetTheme(crate::theme::Theme),
     /// Explorer "Views and More Actions" (⋯) entry: flip the visibility of one
     /// stacked sub-view (Open Editors / Folders / Outline / Timeline / Rust
     /// Dependencies) and persist the choice.
@@ -1711,6 +1707,27 @@ pub struct App {
     /// for (#1556), and where `git log` sends it. Kept once the card shows,
     /// so the card stays while the pointer moves along the annotation.
     blame_hover: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
+    /// Off-thread `git show HEAD:<rel>` baselines for open editor gutters.
+    /// Tagged with [`Self::git_gutter_gen`] so a HEAD move invalidates stale
+    /// in-flight replies and never stalls startup or tab switches on the UI thread.
+    git_gutter_rx: std::sync::mpsc::Receiver<(
+        u64,
+        PathBuf,
+        &'static str,
+        Option<crate::packed_lines::PackedLines>,
+    )>,
+    /// Sender paired with [`Self::git_gutter_rx`].
+    #[cfg_attr(test, allow(dead_code))]
+    git_gutter_tx: std::sync::mpsc::Sender<(
+        u64,
+        PathBuf,
+        &'static str,
+        Option<crate::packed_lines::PackedLines>,
+    )>,
+    /// Monotonic generation bumped when HEAD moves to discard stale gutter replies.
+    git_gutter_gen: u64,
+    /// `(path, encoding_name)` pairs with an in-flight off-thread HEAD fetch.
+    git_gutter_in_flight: std::collections::HashSet<(PathBuf, &'static str)>,
     /// The network git operation in flight (push, pull, fetch, clone...),
     /// named for the status line, the folder whose repository Source
     /// Control showed when it started, and where its finisher arrives. One
@@ -1886,6 +1903,9 @@ pub struct App {
     /// session fill); `Color::Reset` surfaces follow the session bg for free.
     /// Toggled from the activity-bar gear menu; persisted via `crate::prefs`.
     theme: crate::theme::Theme,
+    /// The theme active when the Color Theme picker opened (#1036), so live
+    /// preview can revert to it on Esc, click outside, or losing window focus.
+    theme_preview_origin: Option<crate::theme::Theme>,
     focus: Pane,
     show_tree: bool,
     show_terminal: bool,
@@ -2396,6 +2416,9 @@ pub struct App {
     /// without recomputing layout outside of `render`.
     sidebar_splitter_x: Option<u16>,
     terminal_splitter_y: Option<u16>,
+    /// Last rendered outer rect of the bottom panel (for splitter hit-testing
+    /// when Left/Right/Justify extends the panel under a side bar, #1429).
+    last_panel_area: Option<Rect>,
     /// Every draggable seam between editor groups, as laid out by the most
     /// recent render. Empty when unsplit. Drives both the focus-on-click guard
     /// (a press on a seam must not steal focus) and the seam-drag hit-test, for
@@ -3019,6 +3042,11 @@ pub struct App {
     /// read-modify-write of the session file plus a cwd syscall per pane, so
     /// it is marked here and flushed once per tick instead of inline.
     pub terminal_session_dirty: bool,
+    /// True when startup skipped restoring the terminal session (e.g. `--zen`)
+    /// and the user has not yet revealed, restored, or replaced the terminal
+    /// panel; prevents quit or workspace re-root from pruning the saved record
+    /// with the single deferred placeholder.
+    pub(super) terminal_session_unrestored: bool,
     /// Ctrl+Shift+Y copy mode on the active terminal pane (WezTerm / tmux):
     /// vi keys walk a cursor through the scrollback, v / V / Ctrl+V select,
     /// y copies. None when the mode is off.
@@ -3358,7 +3386,7 @@ pub struct MarkdownImageLayout {
 /// every line's syntax spans) runs only when `sig` changes; scrolling reuses
 /// `rgba` and just re-composites the viewport box on top.
 struct MinimapBase {
-    rgba: Vec<u8>,
+    rgba: std::sync::Arc<Vec<u8>>,
     w: u32,
     h: u32,
     /// (path, edit_seq, canvas_w_px, canvas_h_px, bg, lines drawn,
@@ -3623,8 +3651,19 @@ fn remote_host_label() -> String {
     .clone()
 }
 
+/// Set by [`run`] immediately before [`App::new`] on `--zen` launches so the
+/// hidden startup terminal pane starts deferred without moving socket/pane
+/// initialization out of `App::new`.
+#[cfg(not(test))]
+static DEFER_STARTUP_TERMINAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl App {
     pub fn new(root: PathBuf) -> Result<Self> {
+        #[cfg(not(test))]
+        let zen = DEFER_STARTUP_TERMINAL.swap(false, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(test)]
+        let zen = false;
         // Reap any js-debug adapter tree a previous croft left orphaned (a
         // crash or force-quit skips `DapTransport`'s `Drop`, so the server +
         // its detached watchdog get reparented to init and linger). Runs on a
@@ -3734,6 +3773,7 @@ impl App {
         let (project_hint_tx, project_hint_rx) = std::sync::mpsc::channel();
         let (test_jump_tx, test_jump_rx) = std::sync::mpsc::channel();
         let (blame_tx, blame_rx) = std::sync::mpsc::channel();
+        let (git_gutter_tx, git_gutter_rx) = std::sync::mpsc::channel();
         let editor = EditorTabs::new();
         // Bound before the first pane, so that pane's shell carries the
         // socket like every later one. `spawn_with_preamble` reads
@@ -3752,7 +3792,19 @@ impl App {
         };
         let view_bind_error = VIEW_BIND_ERROR.lock().unwrap().take();
         crate::startup_trace::mark("sockets bound");
-        let term = PtyTerminal::new(&root).context("spawning terminal")?;
+        // Persisted layout preferences (Customize Layout popup). Skipped under
+        // test so the suite never reads/writes the developer's ~/.config,
+        // mirroring the theme load above.
+        let layout_prefs = if cfg!(test) {
+            crate::prefs::LayoutPrefs::default()
+        } else {
+            loaded_prefs.layout
+        };
+        let term = if (zen || layout_prefs.hide_terminal_on_start) && !cfg!(test) {
+            PtyTerminal::deferred(&root)
+        } else {
+            PtyTerminal::new(&root).context("spawning terminal")?
+        };
         crate::startup_trace::mark("terminal shell spawned");
 
         // Background git worker: every `git status` / `git status
@@ -3788,14 +3840,6 @@ impl App {
         .ok();
         let fs_watch = FsWatch::spawn(&root, &tree);
         crate::startup_trace::mark("file watcher started");
-        // Persisted layout preferences (Customize Layout popup). Skipped under
-        // test so the suite never reads/writes the developer's ~/.config,
-        // mirroring the theme load above.
-        let layout_prefs = if cfg!(test) {
-            crate::prefs::LayoutPrefs::default()
-        } else {
-            loaded_prefs.layout
-        };
         let session = HostSession::from_env();
         let persistence_warning = remote_persistence_status(session.is_remote, session.persistent);
         let terminal_restore_respawns = session.is_remote;
@@ -3908,6 +3952,10 @@ impl App {
             blame_fetched: None,
             blame_fetched_seq: None,
             blame_hover: None,
+            git_gutter_rx,
+            git_gutter_tx,
+            git_gutter_gen: 0,
+            git_gutter_in_flight: std::collections::HashSet::new(),
             git_net_job: None,
             git_view_job: None,
             git_file_lookup: None,
@@ -3967,6 +4015,7 @@ impl App {
             } else {
                 built.theme()
             },
+            theme_preview_origin: None,
             focus: Pane::Tree,
             show_tree: true,
             show_terminal: !layout_prefs.hide_terminal_on_start,
@@ -4137,6 +4186,7 @@ impl App {
             editor_layout_area: Rect::default(),
             sidebar_splitter_x: None,
             terminal_splitter_y: None,
+            last_panel_area: None,
             // From the merged settings read above, as a reload takes them
             // (#2920): reading `config.json` again here missed
             // `config.local.json` and cost a second read before the first frame.
@@ -4176,7 +4226,11 @@ impl App {
             last_content_height: 0,
             lsp: language_servers::LspState::new(crate::startup_trace::after(
                 "language server manager built",
-                match crate::lsp::LspManager::new(root.clone()) {
+                match crate::lsp::LspManager::new_with_disabled(
+                    root.clone(),
+                    &loaded_prefs.disabled_extensions,
+                    !cfg!(test),
+                ) {
                     Ok(m) => Some(m),
                     Err(e) => {
                         eprintln!("lsp manager init failed: {e}");
@@ -4291,6 +4345,7 @@ impl App {
             ),
             command_history_popup: None,
             terminal_session_dirty: false,
+            terminal_session_unrestored: false,
             terminal_store_error: None,
             terminal_restore_respawns,
             terminal_session_path: if cfg!(test) {
@@ -4541,7 +4596,18 @@ impl App {
     /// into its OR chain), forgets the emit positions, and skips painting
     /// this frame; the next frame clears, full-redraws, and re-emits a single
     /// clean set at the new cells.
+    #[cfg(test)]
     pub fn flush_activity_image_overlays(&mut self, around: &[u64]) {
+        self.flush_activity_image_overlays_to(around, &mut stdout());
+    }
+
+    /// Like [`Self::flush_activity_image_overlays`], writing into `out` so the
+    /// synchronized frame buffer carries it in a single syscall.
+    pub(super) fn flush_activity_image_overlays_to(
+        &mut self,
+        around: &[u64],
+        out: &mut impl std::io::Write,
+    ) {
         // The keepalive re-emit fights iTerm2's image-cache eviction. Neither
         // the sixel cell buffer nor Kitty's image layer evicts, so there the
         // icons re-emit only when dirty: on Kitty the keepalive cost about
@@ -4619,7 +4685,7 @@ impl App {
                 self.overlay_fits_on_screen(*x, *y, 1, 1)
             })
             .map(|((x, y), seq)| (*x, *y, seq.as_bytes()));
-        write_inline_images(&mut stdout(), on_screen, cursor_on);
+        write_inline_images(out, on_screen, cursor_on);
         self.overlays.activity.mark_emitted();
         self.overlays.activity.store_positions(positions);
         self.overlays.activity.set_neighbourhood(around.to_vec());
@@ -5417,13 +5483,7 @@ impl std::io::Write for CountingWriter {
     }
 }
 
-/// DEC private mode 2026, synchronized output: the terminal shows nothing a
-/// frame draws until the frame ends, then all of it at once, so a repaint
-/// never appears half done. Terminals without it ignore the mode.
-const BEGIN_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026h";
-const END_SYNCHRONIZED_UPDATE: &[u8] = b"\x1b[?2026l";
-
-type CroftTerminal = Terminal<CrosstermBackend<CountingWriter>>;
+type CroftTerminal = Terminal<crate::ansi_backend::CroftAnsiBackend<CountingWriter>>;
 
 /// Queue `sources` for an scp upload to `alias` as a drop on the Remote
 /// Explorer does, then run them as the main loop does, on a screen of a
@@ -5445,7 +5505,10 @@ pub(crate) fn run_scp_uploads_for_record(
     }];
     app.remote.selected = 0;
     app.import_paths_into_remote(sources);
-    let backend = CrosstermBackend::new(CountingWriter::new(stdout(), Default::default()));
+    let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(
+        stdout(),
+        Default::default(),
+    ));
     let mut terminal: CroftTerminal = Terminal::with_options(
         backend,
         ratatui::TerminalOptions {
@@ -5489,7 +5552,11 @@ pub fn run(
     // cache, so the UI thread reads the finished build straight out of it on
     // first open (or builds on demand if the user opens a file before the
     // prewarm finishes).
-    crate::startup_gate::spawn_after_first_frame(crate::highlight::prewarm_configs);
+    let prewarm_root = root.clone();
+    let prewarm_file = open_file.clone();
+    crate::startup_gate::spawn_after_first_frame(move || {
+        crate::highlight::prewarm_configs_for_workspace(&prewarm_root, prewarm_file.as_deref());
+    });
     // Hand the heap a large file's parse passes freed back to the OS
     // (#1707), so croft doesn't stay resident at the parse's peak.
     crate::mem_relief::start();
@@ -5501,13 +5568,19 @@ pub fn run(
     enable_raw_mode().context("enable raw mode")?;
     #[cfg(unix)]
     let host_probe = StartupProbe(Some(crate::iterm2_inline::ask_host()));
+    #[cfg(not(test))]
+    DEFER_STARTUP_TERMINAL.store(zen, std::sync::atomic::Ordering::Release);
     let mut app = App::new(root.clone())?;
     crate::startup_trace::mark("editor built");
     // Resurrect this workspace's terminal panel from the last session
     // (pane layout, cwds, names, focus) before the first frame paints.
-    app.restore_terminal_session();
-    // A hosted default pane (#694) is recorded at once, restored or not.
-    app.save_terminal_session_if_hosted();
+    if zen {
+        app.terminal_session_unrestored = true;
+    } else {
+        app.restore_terminal_session();
+        // A hosted default pane (#694) is recorded at once, restored or not.
+        app.save_terminal_session_if_hosted();
+    }
     // A launch from a .code-workspace file (#163) defines the folder set
     // exactly; otherwise the automatic per-primary store restores.
     if workspace_folders.is_empty() {
@@ -5648,8 +5721,8 @@ pub fn run(
         // sRGB → display path and the welcome image bg matches the
         // surrounding pane bg pixel-for-pixel
         // (https://gitlab.com/gnachman/iterm2/-/issues/12529).
-        let theme = crate::prefs::Prefs::load_or_default().theme();
-        out.write_all(theme_host_colors_seq(theme).as_bytes()).ok();
+        out.write_all(theme_host_colors_seq(app.theme).as_bytes())
+            .ok();
         out.flush().ok();
     }
     // Env-var-only iTerm2 detection: no stdin queries, so this can't
@@ -5669,7 +5742,7 @@ pub fn run(
     // remote CPU. Toggled on screen with F8.
     let perf_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     app.perf.attach_counter(perf_bytes.clone());
-    let backend = CrosstermBackend::new(CountingWriter::new(out, perf_bytes));
+    let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
     let mut terminal: CroftTerminal = Terminal::new(backend).context("create terminal")?;
     crate::startup_trace::mark("screen set up");
 
@@ -5714,7 +5787,8 @@ pub fn run(
     {
         use std::io::Write;
         let backend = terminal.backend_mut();
-        let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
+        backend.abort_frame();
+        let _ = backend.write_all(crate::ansi_backend::END_SYNC_UPDATE);
         let _ = backend.flush();
     }
     if kbd_enhanced {
@@ -5858,6 +5932,49 @@ struct ImageUnderlays {
     minimap: u64,
 }
 
+impl App {
+    /// Compute the maximum time `idle_wait::poll` may sleep before servicing
+    /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
+    /// or non-notifying jobs) this relaxes to 1000 ms (capped by `fs_watch`'s
+    /// next poll deadline); all input, IPC, PTY, FS, git, and LSP events wake
+    /// immediately via the wake pipe.
+    fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
+        let fast = Duration::from_millis(64);
+        #[cfg(not(test))]
+        let lsp_decor_pending = !self.lsp.pending_decorations.is_empty();
+        #[cfg(test)]
+        let lsp_decor_pending = false;
+        if spinner_phase != 0
+            || lsp_decor_pending
+            || self.minimap.edit_pending
+            || self.minimap.glow_deferred
+            || self.hover.dwell.is_armed()
+            || self.tab_hover.is_armed()
+            || self.blame_in_flight.is_some()
+            || self.blame_hover.is_some()
+            || self.git_net_job.is_some()
+            || self.git_view_job.is_some()
+            || self.git_file_lookup.is_some()
+            || self.prettier_job.is_some()
+            || self.format_save_deadline.is_some()
+            || self.timeline_fetch.is_some()
+            || self.file_finder.is_some()
+            || self.install_session.is_some()
+            || self.connect_dialog.is_some()
+            || self.update_watch.is_some()
+            || self.testing.is_busy()
+            || self
+                .editor
+                .last_edit_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return fast;
+        }
+        let fs_due = self.fs_watch.time_until_poll();
+        Duration::from_millis(1000).min(fs_due.max(fast))
+    }
+}
+
 /// Consume every overlay's one-shot image-clear latch; true when any fired.
 /// Shared by the pre-draw and post-draw eviction checks in [`main_loop`].
 fn consume_any_image_clear(app: &mut App) -> bool {
@@ -5921,6 +6038,9 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
     let mut last_pty_redraw = std::time::Instant::now()
         .checked_sub(pty_min_interval)
         .unwrap_or_else(std::time::Instant::now);
+    let mut post_overlay_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut input_driven = false;
+    let mut last_term_input: Option<std::time::Instant> = None;
 
     while !app.quit {
         iters_in_window += 1;
@@ -5948,20 +6068,44 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             run_pending_scp_uploads(app, terminal)?;
             needs_redraw = true;
         }
-        // What the background work finished this tick, collected before
-        // anything is drawn (#2062).
-        let pass = tick_background(app);
-        let pty_pending = pass.pty_pending;
-        let blink_visible = pass.blink_visible;
-        let blink_changed = blink_visible != last_blink_visible;
-        let spinner_phase = pass.spinner_phase;
-        let spinner_changed = spinner_phase != last_spinner_phase;
+        // Latency-first path: when interactive input just arrived, paint the
+        // updated frame immediately and run `tick_background` right after the
+        // bytes hit the wire so 100+ background polls never add keystroke lag.
+        let deferred_tick = std::mem::take(&mut input_driven) && !first_frame;
+        let (mut pty_pending, blink_visible, mut spinner_phase, do_redraw) = if deferred_tick {
+            app.sync_symbol_views();
+            app.sync_markdown_side_previews();
+            app.sync_markdown_scroll();
+            (
+                app.peek_terminals_dirty(),
+                app.cursor_visible_phase(),
+                last_spinner_phase,
+                true,
+            )
+        } else {
+            // What the background work finished this tick, collected before
+            // anything is drawn (#2062).
+            let pass = tick_background(app);
+            let pty_pending = pass.pty_pending;
+            let blink_visible = pass.blink_visible;
+            let blink_changed = blink_visible != last_blink_visible;
+            let spinner_phase = pass.spinner_phase;
+            let spinner_changed = spinner_phase != last_spinner_phase;
 
-        let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
-        let pty_eligible = pty_pending
-            && (app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES
-                || last_pty_redraw.elapsed() >= pty_min_interval);
-        let do_redraw = non_pty_dirty || pty_eligible;
+            let non_pty_dirty = needs_redraw || pass.changed || blink_changed || spinner_changed;
+            let interactive_echo =
+                last_term_input.is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+            let pty_eligible = pty_pending
+                && ((interactive_echo
+                    && app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES)
+                    || last_pty_redraw.elapsed() >= pty_min_interval);
+            (
+                pty_pending,
+                blink_visible,
+                spinner_phase,
+                non_pty_dirty || pty_eligible,
+            )
+        };
         // Consume the PTY dirty flags only when we are actually redrawing.
         // Skipping a frame must leave them set so the next eligible tick
         // emits the deferred output.
@@ -5975,12 +6119,10 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             if pty_changed {
                 last_pty_redraw = std::time::Instant::now();
             }
-            // Everything this frame sends, the diff and the pictures after
-            // it, goes up as one update.
-            {
-                use std::io::Write;
-                let _ = terminal.backend_mut().write_all(BEGIN_SYNCHRONIZED_UPDATE);
-            }
+            // Everything this frame sends — `?2026h`, ratatui's diff, caret
+            // style, inline pictures, tooltips, and `?2026l` — is staged into
+            // the backend's reusable buffer and emitted in one syscall.
+            terminal.backend_mut().begin_frame();
             // If the welcome OSC-1337 image was painted earlier and the
             // user has just opened a file, wipe the screen so iTerm drops
             // its cached image cells AND ratatui repaints every cell on
@@ -6000,7 +6142,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 if resize_repaint || app.image_eviction_needs_screen_wipe() {
                     terminal.clear()?;
                 }
-                app.evict_inline_images_on_clear();
+                app.evict_inline_images_on_clear_to(terminal.backend_mut());
                 // Activity-bar icons live outside ratatui too; re-emit
                 // them on the next post-draw flush. The welcome wordmark
                 // and the source-control hero also live in iTerm's image
@@ -6017,17 +6159,13 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // flushes below rather than copied (#2062).
             let mut drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
             crate::startup_trace::mark("frame drawn");
-            app.sync_caret_style();
             let mut underlays = app.image_underlays(drawn);
-            // Record render+flush time and the bytes ratatui shipped this
-            // frame so the F8 HUD can show where remote latency goes.
-            app.perf.record_draw(draw_start.elapsed().as_micros());
             frames_in_window += 1;
             if consume_any_image_clear(app) {
                 if app.image_eviction_needs_screen_wipe() {
                     terminal.clear()?;
                 }
-                app.evict_inline_images_on_clear();
+                app.evict_inline_images_on_clear_to(terminal.backend_mut());
                 app.overlays.activity.mark_dirty();
                 app.overlays.welcome.mark_dirty();
                 app.overlays.hero.mark_dirty();
@@ -6035,6 +6173,8 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 drawn = terminal.draw(|f| app.render_for_terminal(f))?.buffer;
                 underlays = app.image_underlays(drawn);
             }
+            post_overlay_buf.clear();
+            app.sync_caret_style_to(&mut post_overlay_buf);
             // After ratatui flushes its diff, paint the activity-bar icons
             // directly via OSC-1337 on every redraw. We previously gated
             // this on a `dirty` flag and only re-emitted on resize / view
@@ -6046,7 +6186,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // buffer in image-mode, ratatui's diff produces zero per-cell
             // writes here — re-emitting the pre-encoded OSC bytes every
             // frame is cheap and locks the images in.
-            app.flush_activity_image_overlays(&underlays.activity);
+            app.flush_activity_image_overlays_to(&underlays.activity, &mut post_overlay_buf);
             // Active editor image preview: baked once, and sent after
             // ratatui's diff only when it could be missing from the screen
             // (`ImageOverlay::needs_emit`), never on every frame: a picture
@@ -6066,7 +6206,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                         continue;
                     }
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6090,7 +6230,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.terminal_image.needs_emit(underlays.terminal) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6116,7 +6256,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.markdown_image.needs_emit(underlays.markdown) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6142,7 +6282,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             {
                 if app.overlays.minimap.needs_emit(underlays.minimap) {
                     write_inline_image(
-                        &mut stdout(),
+                        &mut post_overlay_buf,
                         layout.cell_x,
                         layout.cell_y,
                         osc.as_bytes(),
@@ -6162,7 +6302,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // `consume_run_debug_image_clear` gate above already armed
             // `terminal.clear()`, evicting the cached image cells before
             // the next sidebar paints.
-            app.flush_chrome_images(drawn);
+            app.flush_chrome_images_to(drawn, &mut post_overlay_buf);
             // Welcome-screen logo: same OSC-1337 trick, gated by its own
             // dirty flag and only emitted while the editor pane is in its
             // blank initial state.
@@ -6175,7 +6315,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 )
             {
                 write_inline_image(
-                    &mut stdout(),
+                    &mut post_overlay_buf,
                     layout.cell_x,
                     layout.cell_y,
                     img.as_bytes(),
@@ -6186,13 +6326,19 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             // Last of all: re-paint the chrome tooltip on top of any sidebar
             // illustration it overlaps. Must run after every inline-image flush
             // above so the box wins those cells (last writer per cell wins).
-            app.flush_tooltip_over_image();
+            app.flush_tooltip_over_image_to(&mut post_overlay_buf);
             {
                 use std::io::Write;
                 let backend = terminal.backend_mut();
-                let _ = backend.write_all(END_SYNCHRONIZED_UPDATE);
-                let _ = backend.flush();
+                if !post_overlay_buf.is_empty() {
+                    backend.write_all(&post_overlay_buf)?;
+                }
+                backend.end_frame_and_flush()?;
             }
+            // Record complete render+overlay+flush time and true wire bytes
+            // (including inline images and sync framing) so the F8 HUD shows
+            // accurate remote latency and bandwidth.
+            app.perf.record_draw(draw_start.elapsed().as_micros());
             if std::mem::take(&mut first_frame) {
                 crate::startup_trace::mark("first frame on screen");
                 // The work held back for the frame starts now.
@@ -6219,9 +6365,32 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
             last_spinner_phase = spinner_phase;
         }
 
-        // This ceiling services timers and workers that still rely on a
-        // periodic tick. Input, IPC, and notifying workers wake it sooner.
-        let mut wait = Duration::from_millis(64);
+        // On latency-first input frames we painted the keystroke/scroll before
+        // running `tick_background`; run it now so background replies, LSP sync,
+        // and timers stay completely up to date and trigger an immediate
+        // follow-up draw whenever anything landed.
+        if deferred_tick {
+            let post = tick_background(app);
+            pty_pending = post.pty_pending;
+            spinner_phase = post.spinner_phase;
+            let post_pty_eligible = pty_pending
+                && ((last_term_input.is_some_and(|t| t.elapsed() < Duration::from_millis(120))
+                    && app.peek_terminals_pending_bytes() <= PTY_SMALL_UPDATE_BYTES)
+                    || last_pty_redraw.elapsed() >= pty_min_interval);
+            if post.changed
+                || post.blink_visible != last_blink_visible
+                || post.spinner_phase != last_spinner_phase
+                || post_pty_eligible
+            {
+                needs_redraw = true;
+                continue;
+            }
+        }
+
+        // Dynamic idle ceiling: 1000 ms when completely quiescent (input, IPC,
+        // and `SendToUi` workers wake immediately via the wake pipe), or 64 ms
+        // while animations, debounces, or non-notifying jobs are active.
+        let mut wait = app.next_idle_wait(spinner_phase);
         if !do_redraw && pty_pending {
             wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
         }
@@ -6266,11 +6435,19 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                     Event::Key(key) => {
                         if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat {
                             keys_in_window += 1;
+                            if app.focus == Pane::Terminal {
+                                last_term_input = Some(std::time::Instant::now());
+                            }
                         }
                         app.handle_key(key)?;
                     }
                     Event::Mouse(m) => app.handle_mouse(m),
-                    Event::Paste(s) => app.handle_paste(&s),
+                    Event::Paste(s) => {
+                        if app.focus == Pane::Terminal {
+                            last_term_input = Some(std::time::Instant::now());
+                        }
+                        app.handle_paste(&s);
+                    }
                     Event::FocusLost => {
                         app.on_window_focus_lost();
                     }
@@ -6302,6 +6479,7 @@ fn main_loop(app: &mut App, terminal: &mut CroftTerminal) -> Result<()> {
                 }
             }
             needs_redraw = true;
+            input_driven = true;
         }
         poll_max_us = poll_max_us.max(poll_start.elapsed().as_micros());
         // Drive edge auto-scroll for an in-progress terminal drag-selection
