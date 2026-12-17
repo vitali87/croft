@@ -1437,6 +1437,34 @@ impl Editor {
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }
 
+    /// O(1) equivalent of `crate::lsp::manager::document_end(&self.document_text())`,
+    /// avoiding a whole-buffer `\n` scan on large files during LSP sync.
+    pub fn lsp_document_end(&self) -> lsp_types::Position {
+        if self.sends_final_newline() {
+            lsp_types::Position::new(self.lines.len() as u32, 0)
+        } else {
+            let line = self.lines.len().saturating_sub(1) as u32;
+            let col = self.lines.last().map_or(0, |l| {
+                if l.is_ascii() {
+                    l.len()
+                } else {
+                    l.encode_utf16().count()
+                }
+            }) as u32;
+            lsp_types::Position::new(line, col)
+        }
+    }
+
+    /// O(1) equivalent of `crate::lsp::manager::rows_end(&self.document_text(), end_row)`.
+    pub fn lsp_rows_end(&self, end_row: u32) -> lsp_types::Position {
+        let end = self.lsp_document_end();
+        if end_row <= end.line {
+            lsp_types::Position::new(end_row, 0)
+        } else {
+            end
+        }
+    }
+
     /// Whether the buffer's last line ends in a line break on disk.
     pub fn has_final_newline(&self) -> bool {
         self.final_newline

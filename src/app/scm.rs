@@ -7,6 +7,15 @@ use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_ke
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 use crate::widgets::source_control::{CardButton, KeyStop};
 
+/// Both Git baselines for a file opened with a particular encoding.
+pub(super) struct GutterReply {
+    generation: u64,
+    path: PathBuf,
+    encoding: &'static str,
+    head: Option<crate::packed_lines::PackedLines>,
+    index: Option<crate::packed_lines::PackedLines>,
+}
+
 /// The *Git: … Changes* commands that act on one file (#871).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GitFileCommand {
@@ -294,6 +303,8 @@ impl App {
             // an idle tick, so nothing arrives and the idle sweep still
             // shells out nothing.
             if arrived {
+                self.git_gutter_gen = self.git_gutter_gen.wrapping_add(1);
+                self.git_gutter_in_flight.clear();
                 let ws_root = ws_root.to_path_buf();
                 for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                     for ed in &mut group.editors {
@@ -549,119 +560,129 @@ impl App {
         self.git_worker_for_root_mut(&ws).bypass_debounce();
     }
 
-    /// Keep each text tab's git-gutter baseline current. The first time a tab
-    /// is seen (or after it switches files, or after HEAD moves), shell out
-    /// once for the committed version of the file and hand it to the editor;
-    /// the per-line diff is then recomputed in-buffer on every edit with no
-    /// further subprocess. Cheap no-op once every open tab has a baseline:
-    /// just a path compare per tab.
-    ///
-    /// `read_file_at_head` is a `git show` (~tens of ms) but runs at most once
-    /// per (file, HEAD) pair, never on the keystroke path. Baselines are shared
-    /// across groups within a sweep: a split usually holds the SAME file in two
-    /// panes, and a HEAD move invalidates every tab in every group at once, so
-    /// without the cache one tick would shell out once per tab per group.
-    /// ponytail: synchronous fetch on the tick. Move to the git worker thread
-    /// if opening a file in a huge repo ever visibly hitches.
-    pub(super) fn sync_git_gutters(&mut self) {
-        // Nothing to fetch on most passes: every tab's HEAD and index
-        // baselines are already for their file. Looked at before anything
-        // is built, so an idle pass allocates nothing here (#2062). The
-        // index has its own marker because staging moves it without the
-        // file path or HEAD moving; the status poll drops it when a
-        // repo's reply arrives, equal or not.
-        let head_stale = self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-            .any(|ed| ed.path.is_some() && ed.git_baseline_for.as_deref() != ed.path.as_deref());
-        let index_stale = self
-            .editor_layout
-            .all_groups(&self.editor)
-            .flat_map(|g| g.editors.iter())
-            .any(|ed| ed.path.is_some() && ed.git_index_for.as_deref() != ed.path.as_deref());
-        if !(head_stale || index_stale) {
-            return;
+    fn drain_gutter_replies(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(reply) = self.git_gutter_rx.try_recv() {
+            if reply.generation != self.git_gutter_gen {
+                continue;
+            }
+            self.git_gutter_in_flight
+                .remove(&(reply.path.clone(), reply.encoding));
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| g.editors.iter_mut())
+            {
+                if ed.path.as_deref() == Some(&reply.path) && ed.encoding.name() == reply.encoding {
+                    ed.set_git_head_lines(reply.path.clone(), reply.head.clone());
+                    ed.set_git_index_lines(reply.path.clone(), reply.index.clone());
+                    changed = true;
+                }
+            }
         }
-        // `HEAD:<rel>` pathspecs resolve against the toplevel (#139), and
-        // each file resolves against the repo of ITS owning workspace
-        // root (#149). Precompute (workspace root → repo toplevel) so the
-        // editor loop below borrows nothing else off self.
-        // A root in no repo (or with no status reply yet) maps to `None`,
-        // and the file's own repo is asked instead: a workspace opened
-        // above its repo still gets gutters (#1227).
-        let repo_bases: Vec<(PathBuf, Option<PathBuf>)> = self
-            .roots
-            .iter()
-            .map(Path::to_path_buf)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|ws| {
-                let repo = self.git_worker_for_root(&ws).status().repo_root.clone();
-                (ws, repo)
-            })
-            .collect();
-        let repo_for = |path: &Path| -> Option<PathBuf> {
-            repo_bases
-                .iter()
-                .filter(|(ws, _)| path.starts_with(ws))
-                .max_by_key(|(ws, _)| ws.components().count())
-                .and_then(|(_, repo)| repo.clone())
-                .or_else(|| path.parent().and_then(crate::git::repo_toplevel))
-        };
-        // Keyed by encoding too: the same file open in two tabs under two
-        // encodings needs each reading decoded the tab's way (#1242).
-        let mut fetched_head: std::collections::HashMap<
-            (PathBuf, &str),
-            Option<crate::packed_lines::PackedLines>,
-        > = std::collections::HashMap::new();
-        let mut fetched_index: std::collections::HashMap<
-            (PathBuf, &str),
-            Option<crate::packed_lines::PackedLines>,
-        > = std::collections::HashMap::new();
-        let groups = self.editor_layout.all_groups_mut(&mut self.editor);
-        for ed in groups.flat_map(|g| g.editors.iter_mut()) {
-            let Some(path) = ed.path.clone() else {
+        changed
+    }
+
+    /// Fetch HEAD and index baselines off the UI thread. A split showing the
+    /// same path with the same encoding shares the fetch, including while
+    /// the worker is running. The idle pass allocates nothing.
+    pub(super) fn sync_git_gutters(&mut self) -> bool {
+        use crate::idle_wait::SendToUi as _;
+        let changed = self.drain_gutter_replies();
+        #[cfg(not(test))]
+        if crate::startup_gate::first_frame_pending() {
+            return changed;
+        }
+        let mut pending = Vec::new();
+        for ed in self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+        {
+            let Some(path) = ed.path.as_deref() else {
                 continue;
             };
-            // Untracked files / non-repo dirs yield None here, so the
-            // gutter simply shows nothing; BOTH baseline markers still
-            // update so we don't re-shell every tick.
+            if ed.git_baseline_for.as_deref() == Some(path)
+                && ed.git_index_for.as_deref() == Some(path)
+            {
+                continue;
+            }
             let enc = ed.encoding;
-            if ed.git_baseline_for.as_deref() != ed.path.as_deref() {
-                let head = fetched_head
-                    .entry((path.clone(), enc.name()))
-                    .or_insert_with(|| {
-                        let root = repo_for(&path)?;
-                        path.strip_prefix(&root)
-                            .ok()
-                            .and_then(|rel| rel.to_str())
-                            .and_then(|rel| crate::git::read_bytes_at_head(&root, rel).ok())
-                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                            .map(|text| text.lines().collect())
-                    })
-                    .clone();
-                ed.set_git_head_lines(path.clone(), head);
+            if self
+                .git_gutter_in_flight
+                .iter()
+                .any(|(p, e)| p == path && *e == enc.name())
+            {
+                continue;
             }
-            // The staged bars come from the index's version, `git show
-            // :0:`. Files outside a repo and new files not in the index
-            // yield None, and the marker updates just the same — no
-            // re-shell every tick.
-            if ed.git_index_for.as_deref() != ed.path.as_deref() {
-                let index = fetched_index
-                    .entry((path.clone(), enc.name()))
-                    .or_insert_with(|| {
-                        let root = repo_for(&path)?;
-                        let rel = path.strip_prefix(&root).ok().and_then(|r| r.to_str())?;
-                        crate::git::read_bytes_at_index(&root, rel)
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| crate::widgets::editor::decode_blob(&bytes, enc))
-                            .map(|text| text.lines().collect())
+            self.git_gutter_in_flight
+                .insert((path.to_path_buf(), enc.name()));
+            pending.push((path.to_path_buf(), enc));
+        }
+        if pending.is_empty() {
+            return changed;
+        }
+        let roots: Vec<_> = self
+            .roots
+            .iter()
+            .map(|ws| {
+                let repo = self.git_worker_for_root(ws).status().repo_root.clone();
+                (ws.to_path_buf(), repo)
+            })
+            .collect();
+        let generation = self.git_gutter_gen;
+        let tx = self.git_gutter_tx.clone();
+        let fetch = move || {
+            for (path, enc) in pending {
+                let root = roots
+                    .iter()
+                    .filter(|(ws, _)| path.starts_with(ws))
+                    .max_by_key(|(ws, _)| ws.components().count())
+                    .and_then(|(_, repo)| repo.clone())
+                    .or_else(|| path.parent().and_then(crate::git::repo_toplevel));
+                let decode = |bytes: Vec<u8>| {
+                    crate::widgets::editor::decode_blob(&bytes, enc)
+                        .map(|text| text.lines().collect())
+                };
+                let (head, index) = root
+                    .as_ref()
+                    .and_then(|root| {
+                        let rel = path.strip_prefix(root).ok()?.to_str()?;
+                        Some((
+                            crate::git::read_bytes_at_head(root, rel)
+                                .ok()
+                                .and_then(decode),
+                            crate::git::read_bytes_at_index(root, rel)
+                                .ok()
+                                .flatten()
+                                .and_then(decode),
+                        ))
                     })
-                    .clone();
-                ed.set_git_index_lines(path, index);
+                    .unwrap_or_default();
+                let _ = tx.send_to_ui(GutterReply {
+                    generation,
+                    path,
+                    encoding: enc.name(),
+                    head,
+                    index,
+                });
             }
+        };
+        #[cfg(not(test))]
+        {
+            if std::thread::Builder::new()
+                .name("croft-git-gutter".into())
+                .spawn(fetch)
+                .is_err()
+            {
+                self.git_gutter_in_flight.clear();
+            }
+            changed
+        }
+        #[cfg(test)]
+        {
+            fetch();
+            self.drain_gutter_replies() || changed
         }
     }
 
@@ -761,11 +782,12 @@ impl App {
         self.blame_refetch_queued = false;
         let tx = self.blame_tx.clone();
         std::thread::spawn(move || {
+            use crate::idle_wait::SendToUi as _;
             let blame = match contents {
                 Some(bytes) => crate::git::blame_contents(&root, &rel, &bytes),
                 None => crate::git::blame(&root, &rel),
             };
-            let _ = tx.send((generation, path, blame));
+            let _ = tx.send_to_ui((generation, path, blame));
         });
     }
 

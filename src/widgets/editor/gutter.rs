@@ -849,18 +849,49 @@ impl Editor {
         // sits.
         let mut base_to_buffer: Vec<Option<usize>> = Vec::new();
         if let Some(base) = base_src {
-            let base: Vec<&str> = base.iter().collect();
-            let rows = crate::diff::build_diff_rows(&base, &self.lines);
-            base_to_buffer.resize(base.len(), None);
+            let prefix = base
+                .iter()
+                .zip(&self.lines)
+                .take_while(|(a, b)| *a == b.as_str())
+                .count();
+            let suffix = base
+                .iter()
+                .rev()
+                .zip(self.lines.iter().rev())
+                .take(base.len().min(self.lines.len()) - prefix)
+                .take_while(|(a, b)| *a == b.as_str())
+                .count();
+            let left_end = base.len() - suffix;
+            let right_end = self.lines.len() - suffix;
+            if prefix == left_end
+                && prefix == right_end
+                && self
+                    .git_head_lines
+                    .as_ref()
+                    .is_none_or(|h| h.iter().eq(base.iter()))
+            {
+                return;
+            }
+            let rows = if left_end == prefix + 1 && right_end == prefix + 1 {
+                vec![DiffRow::Replaced { left: 0, right: 0 }]
+            } else {
+                let left: Vec<_> = base.lines_in(prefix..left_end).collect();
+                crate::diff::build_diff_rows(&left, &self.lines[prefix..right_end])
+            };
+            base_to_buffer.extend((0..prefix).map(Some));
+            base_to_buffer.resize(left_end, None);
+            base_to_buffer.extend((right_end..self.lines.len()).map(Some));
             let mut pending_delete = false;
             for row in &rows {
                 match *row {
                     DiffRow::Added { right } => {
+                        let right = right + prefix;
                         self.git_marks
                             .insert(right, GitMark::Added { staged: false });
                         pending_delete = false;
                     }
                     DiffRow::Replaced { left, right } => {
+                        let (left, right) = (left + prefix, right + prefix);
                         if let Some(slot) = base_to_buffer.get_mut(left) {
                             *slot = Some(right);
                         }
@@ -870,6 +901,7 @@ impl Editor {
                     }
                     DiffRow::Removed { .. } => pending_delete = true,
                     DiffRow::Equal { left, right } => {
+                        let (left, right) = (left + prefix, right + prefix);
                         if let Some(slot) = base_to_buffer.get_mut(left) {
                             *slot = Some(right);
                         }
@@ -883,7 +915,7 @@ impl Editor {
             }
             if pending_delete && !self.lines.is_empty() {
                 self.git_marks
-                    .entry(self.lines.len() - 1)
+                    .entry(right_end.min(self.lines.len() - 1))
                     .or_insert(GitMark::Deleted { staged: false });
             }
             let mut after = (!self.lines.is_empty()).then(|| self.lines.len() - 1);
@@ -907,11 +939,26 @@ impl Editor {
         else {
             return;
         };
-        let head: Vec<&str> = head.iter().collect();
-        let index: Vec<&str> = index.iter().collect();
+        let prefix = head
+            .iter()
+            .zip(index.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix == head.len() && prefix == index.len() {
+            return;
+        }
+        let suffix = head
+            .iter()
+            .rev()
+            .zip(index.iter().rev())
+            .take(head.len().min(index.len()) - prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let head: Vec<_> = head.lines_in(prefix..head.len() - suffix).collect();
+        let index: Vec<_> = index.lines_in(prefix..index.len() - suffix).collect();
         let rows = crate::diff::build_diff_rows(&head, &index);
         let mut put = |line: usize, mark: GitMark| {
-            if let Some(Some(line)) = base_to_buffer.get(line).copied() {
+            if let Some(Some(line)) = base_to_buffer.get(line + prefix).copied() {
                 self.git_marks.entry(line).or_insert(mark);
             }
         };
@@ -935,7 +982,9 @@ impl Editor {
                 }
             }
         }
-        if pending_delete && !self.lines.is_empty() {
+        if pending_delete && suffix > 0 {
+            put(index.len(), GitMark::Deleted { staged: true });
+        } else if pending_delete && !self.lines.is_empty() {
             self.git_marks
                 .entry(self.lines.len() - 1)
                 .or_insert(GitMark::Deleted { staged: true });
@@ -974,37 +1023,16 @@ impl Editor {
         // mode the text rows come from a cache that only an edit or a width
         // change invalidates; comment-box rows (few) are added per call.
         let n = self.lines.len();
-        let (starts, boxes): (Vec<usize>, Vec<(usize, usize)>) = match wrap_width {
+        let (wrap_slot, boxes): (Option<usize>, Vec<(usize, usize)>) = match wrap_width {
             Some(w) => {
-                let fresh = matches!(
-                    &self.ruler_starts_cache,
-                    Some((seq, cw, _)) if *seq == self.edit_seq && *cw == w
-                );
-                if !fresh {
-                    let mut acc = 0;
-                    let text: Vec<usize> = (0..=n)
-                        .map(|l| {
-                            let at = acc;
-                            if l < n {
-                                acc += self.line_visual_rows(l, w);
-                            }
-                            at
-                        })
-                        .collect();
-                    self.ruler_starts_cache = Some((self.edit_seq, w, text));
-                }
+                let slot = self.ensure_wrap_fenwick(w);
                 let mut boxes: Vec<(usize, usize)> = (0..self.comment_boxes.len())
                     .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
                     .collect();
                 boxes.sort_unstable();
-                let starts = self
-                    .ruler_starts_cache
-                    .as_ref()
-                    .map(|(_, _, t)| t.clone())
-                    .unwrap_or_default();
-                (starts, boxes)
+                (Some(slot), boxes)
             }
-            None => ((0..=n).collect(), Vec::new()),
+            None => (None, Vec::new()),
         };
         // Box rows hang under their line, so they push down every later line.
         let box_rows_before = |line: usize| -> usize {
@@ -1014,11 +1042,21 @@ impl Editor {
                 .map(|(_, h)| h)
                 .sum()
         };
-        let total = (starts[n] + box_rows_before(n)).max(1);
+        let wf_borrow = self.wrap_fenwick.borrow();
+        let start_of = |line: usize| -> usize {
+            match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            }
+        };
+        let total = (start_of(n) + box_rows_before(n)).max(1);
+        drop(wf_borrow);
         let last = n - 1;
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
-        // `split_for_highlight` the same question with the same options.
+        // the same compiled matcher with the same options.
         let search_hits: Vec<usize> = match self.search_highlight.clone().filter(|n| !n.is_empty())
         {
             Some(needle) => {
@@ -1028,19 +1066,16 @@ impl Editor {
                     Some((seq, cn, co, _)) if *seq == self.edit_seq && *cn == needle && *co == opts
                 );
                 if !fresh {
-                    let hits = self
-                        .lines
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, line)| {
-                            crate::search::split_for_highlight(line, &needle, opts)
-                                .iter()
-                                // A zero-width match (`^`, `\b`, `q*`) paints no
-                                // cell in the text, so it gets no tick either.
-                                .any(|(text, is_match)| *is_match && !text.is_empty())
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
+                    let hits = match crate::find::CompiledFind::new(&needle, opts) {
+                        Some(compiled) => self
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                            .map(|(i, _)| i)
+                            .collect(),
+                        None => Vec::new(),
+                    };
                     self.ruler_search_cache = Some((self.edit_seq, needle, opts, hits));
                 }
                 self.ruler_search_cache
@@ -1051,9 +1086,16 @@ impl Editor {
             None => Vec::new(),
         };
         self.refresh_git_marks();
+        let wf_borrow = self.wrap_fenwick.borrow();
         let mut put = |line: usize, mark: OverviewMark| {
             let line = line.min(last);
-            let row = ((starts[line] + box_rows_before(line)) * rows / total).min(rows - 1);
+            let start = match wrap_slot {
+                Some(slot) => wf_borrow[slot]
+                    .as_ref()
+                    .map_or(line, |wf| wf.prefix_sum(line)),
+                None => line,
+            };
+            let row = ((start + box_rows_before(line)) * rows / total).min(rows - 1);
             out[row] = Some(out[row].map_or(mark, |cur: OverviewMark| cur.max(mark)));
         };
 

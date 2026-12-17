@@ -5,6 +5,10 @@
 use super::*;
 
 pub(super) fn install_remote_croft(ssh: &SshControl, source_stamp: &str) -> Result<()> {
+    // The download, the local build and the question below can each leave
+    // the master with no client for longer than it stays open alone, and
+    // what follows them must not have to log in again (#1006).
+    let _hold = ssh.hold();
     // Fast path: cross-compile a static musl binary on the local Mac and
     // rsync it directly into the remote's ~/.cargo/bin. Skips the
     // crates.io index update, the dependency walk, and the release-mode

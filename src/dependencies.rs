@@ -242,61 +242,252 @@ fn parse_go_require_entry(line: &str) -> Option<Dependency> {
     })
 }
 
-// --- Python: pyproject.toml (PEP 621 / poetry) or requirements.txt ----------
+// --- Python: pyproject.toml (PEP 621 / PEP 735 / poetry) & requirements.txt -
 
-fn fetch_python(root: &Path) -> Vec<Dependency> {
-    if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) {
-        let deps = parse_pyproject(&text);
-        if !deps.is_empty() {
-            return deps;
+fn normalize_pep503(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
         }
     }
-    if let Ok(text) = std::fs::read_to_string(root.join("requirements.txt")) {
-        return parse_requirements_txt(&text);
-    }
-    Vec::new()
+    out
 }
 
-/// Parse `pyproject.toml` for direct dependencies. Handles both PEP 621
-/// (`[project].dependencies`, a list of PEP 508 requirement strings) and poetry
-/// (`[tool.poetry.dependencies]`, a name → version-spec table).
+fn push_python_dep(
+    deps: &mut Vec<Dependency>,
+    seen: &mut std::collections::HashMap<String, usize>,
+    dep: Dependency,
+) {
+    if dep.name.is_empty() {
+        return;
+    }
+    // One row per package AND environment marker: `numpy==1.26.4;
+    // python_version < '3.13'` and `numpy==2.1.0; python_version >= '3.13'`
+    // are two requirements, not one written twice.
+    let key = format!(
+        "{};{}",
+        normalize_pep503(&dep.name),
+        pep508_marker(&dep.version)
+    );
+    if let Some(&idx) = seen.get(&key) {
+        let cur = &mut deps[idx];
+        let new_exact = dep.version.starts_with("==");
+        let cur_exact = cur.version.starts_with("==");
+        if (cur.version.is_empty() && !dep.version.is_empty()) || (new_exact && !cur_exact) {
+            cur.version = dep.version;
+        }
+    } else {
+        seen.insert(key, deps.len());
+        deps.push(dep);
+    }
+}
+
+/// The environment marker after a requirement's `;`, with its spaces
+/// dropped and its quotes made single, so one marker spelled two ways
+/// (`python_version < "3.13"`, `python_version<'3.13'`) compares equal.
+/// Empty when there is none.
+fn pep508_marker(version: &str) -> String {
+    version
+        .split_once(';')
+        .map(|(_, marker)| {
+            marker
+                .split_whitespace()
+                .collect::<String>()
+                .replace('"', "'")
+        })
+        .unwrap_or_default()
+}
+
+fn fetch_python(root: &Path) -> Vec<Dependency> {
+    let mut deps = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(root.join("pyproject.toml")) {
+        for dep in parse_pyproject(&text) {
+            push_python_dep(&mut deps, &mut seen, dep);
+        }
+    }
+    let req_path = root.join("requirements.txt");
+    if req_path.is_file() {
+        let mut visited = std::collections::HashSet::new();
+        let mut req_deps = Vec::new();
+        collect_requirements_file(root, &req_path, 0, &mut visited, &mut req_deps);
+        for dep in req_deps {
+            push_python_dep(&mut deps, &mut seen, dep);
+        }
+    }
+    deps
+}
+
+/// Read `path` and recursively follow `-r` / `--requirement` includes within
+/// `root` (bounded depth and cycle-protected) (#974).
+fn collect_requirements_file(
+    root: &Path,
+    path: &Path,
+    depth: usize,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    out: &mut Vec<Dependency>,
+) {
+    const MAX_REQ_INCLUDE_DEPTH: usize = 8;
+    if depth > MAX_REQ_INCLUDE_DEPTH {
+        return;
+    }
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    if !canon.starts_with(&canon_root) || !visited.insert(canon) {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let parent = path.parent().unwrap_or(root);
+    for raw in text.lines() {
+        let line = strip_req_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(inc) = parse_req_include(line) {
+            collect_requirements_file(root, &parent.join(inc), depth + 1, visited, out);
+            continue;
+        }
+        if line.starts_with('-') {
+            continue;
+        }
+        out.push(parse_pep508(line));
+    }
+}
+
+fn strip_req_comment(line: &str) -> &str {
+    if line.trim_start().starts_with('#') {
+        return "";
+    }
+    // pip treats `#` preceded by whitespace as an inline comment.
+    let bytes = line.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace() {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+/// The file a `-r` / `--requirement` line includes, read as pip reads it:
+/// the short form takes the file after a space or attached (`-r base.txt`,
+/// `-rbase.txt`), the long form after a space or `=`
+/// (`--requirement=base.txt`; `--requirementbase.txt` is no include).
+fn parse_req_include(line: &str) -> Option<&str> {
+    let target = if let Some(rest) = line.strip_prefix("--requirement") {
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            after_eq
+        } else if rest.starts_with(char::is_whitespace) {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        let rest = line.strip_prefix("-r")?;
+        rest.strip_prefix('=').unwrap_or(rest)
+    };
+    let target = target.trim();
+    (!target.is_empty()).then_some(target)
+}
+
+/// Parse `pyproject.toml` for direct, optional, and dev/group dependencies
+/// (#974): handles PEP 621 (`[project].dependencies`,
+/// `[project.optional-dependencies]`), PEP 735 (`[dependency-groups]`), and
+/// Poetry (`[tool.poetry.dependencies]`, `[tool.poetry.dev-dependencies]`,
+/// `[tool.poetry.group.*.dependencies]`).
 pub fn parse_pyproject(text: &str) -> Vec<Dependency> {
     let Ok(table) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
     let mut deps = Vec::new();
+    let mut seen = std::collections::HashMap::new();
 
-    if let Some(list) = table
-        .get("project")
-        .and_then(|p| p.get("dependencies"))
-        .and_then(|d| d.as_array())
-    {
-        for item in list {
-            if let Some(spec) = item.as_str() {
-                deps.push(parse_pep508(spec));
+    if let Some(project) = table.get("project").and_then(|p| p.as_table()) {
+        if let Some(list) = project.get("dependencies").and_then(|d| d.as_array()) {
+            for item in list {
+                if let Some(spec) = item.as_str() {
+                    push_python_dep(&mut deps, &mut seen, parse_pep508(spec));
+                }
+            }
+        }
+        if let Some(extras) = project
+            .get("optional-dependencies")
+            .and_then(|d| d.as_table())
+        {
+            for list in extras.values().filter_map(|v| v.as_array()) {
+                for item in list {
+                    if let Some(spec) = item.as_str() {
+                        push_python_dep(&mut deps, &mut seen, parse_pep508(spec));
+                    }
+                }
             }
         }
     }
 
-    if let Some(map) = table
+    // PEP 735 `[dependency-groups]`: each group is an array of PEP 508 strings
+    // or `{ include-group = "..." }` tables (whose target group is also walked).
+    if let Some(groups) = table.get("dependency-groups").and_then(|g| g.as_table()) {
+        for list in groups.values().filter_map(|v| v.as_array()) {
+            for item in list {
+                if let Some(spec) = item.as_str() {
+                    push_python_dep(&mut deps, &mut seen, parse_pep508(spec));
+                }
+            }
+        }
+    }
+
+    if let Some(poetry) = table
         .get("tool")
         .and_then(|t| t.get("poetry"))
-        .and_then(|p| p.get("dependencies"))
-        .and_then(|d| d.as_table())
+        .and_then(|p| p.as_table())
     {
-        for (name, spec) in map {
-            if name == "python" {
-                continue;
+        for key in ["dependencies", "dev-dependencies"] {
+            if let Some(map) = poetry.get(key).and_then(|d| d.as_table()) {
+                collect_poetry_table(map, &mut deps, &mut seen);
             }
-            deps.push(Dependency {
-                name: name.clone(),
-                version: poetry_version_spec(spec),
-                ecosystem: Ecosystem::Python,
-            });
+        }
+        if let Some(groups) = poetry.get("group").and_then(|g| g.as_table()) {
+            for group in groups.values().filter_map(|g| g.as_table()) {
+                if let Some(map) = group.get("dependencies").and_then(|d| d.as_table()) {
+                    collect_poetry_table(map, &mut deps, &mut seen);
+                }
+            }
         }
     }
 
     deps
+}
+
+fn collect_poetry_table(
+    map: &toml::map::Map<String, toml::Value>,
+    deps: &mut Vec<Dependency>,
+    seen: &mut std::collections::HashMap<String, usize>,
+) {
+    for (name, spec) in map {
+        if name == "python" {
+            continue;
+        }
+        push_python_dep(
+            deps,
+            seen,
+            Dependency {
+                name: name.clone(),
+                version: poetry_version_spec(spec),
+                ecosystem: Ecosystem::Python,
+            },
+        );
+    }
 }
 
 /// A poetry dependency value is either a bare version string (`"^2.0"`) or an
@@ -315,10 +506,12 @@ fn poetry_version_spec(value: &toml::Value) -> String {
 
 /// Parse a `requirements.txt`, one requirement per line, skipping blanks,
 /// comments, and option lines (`-r other.txt`, `--hash …`).
+#[cfg(test)]
 pub fn parse_requirements_txt(text: &str) -> Vec<Dependency> {
     text.lines()
+        .map(strip_req_comment)
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('-'))
+        .filter(|l| !l.is_empty() && !l.starts_with('-'))
         .map(parse_pep508)
         .collect()
 }
@@ -475,5 +668,154 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         assert!(detect_ecosystems(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #974: Python dependencies include PEP 621 optional extras, PEP 735
+    /// `[dependency-groups]`, Poetry dev/group tables, and `requirements.txt`
+    /// (with `-r` includes) even when `pyproject.toml` also lists dependencies.
+    #[test]
+    fn python_deps_include_groups_optional_poetry_and_requirements_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            r#"
+[project]
+name = "shop"
+version = "0.1.0"
+dependencies = ["requests[socks]>=2.31,<3", "pydantic ~= 2.7", "Django>=5.0"]
+
+[project.optional-dependencies]
+docs = ["mkdocs>=1.6", "mkdocs-material"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff==0.6.9", {include-group = "lint"}]
+lint = ["mypy"]
+
+[tool.poetry.group.qa.dependencies]
+python = "^3.11"
+hypothesis = "^6.100"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("requirements-base.txt"),
+            "attrs>=23.1  # dataclasses\n-r requirements.txt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("requirements.txt"),
+            "-r requirements-base.txt\nrequests==2.32.3\nflask>=3.0 ; sys_platform != \"win32\"\n",
+        )
+        .unwrap();
+
+        let deps = fetch_python(root);
+        let by_name: std::collections::HashMap<String, String> = deps
+            .iter()
+            .map(|d| (normalize_pep503(&d.name), d.version.clone()))
+            .collect();
+        for expected in [
+            "requests",
+            "pydantic",
+            "django",
+            "mkdocs",
+            "mkdocs-material",
+            "pytest",
+            "ruff",
+            "mypy",
+            "hypothesis",
+            "attrs",
+            "flask",
+        ] {
+            assert!(
+                by_name.contains_key(expected),
+                "missing {expected} in {by_name:?}"
+            );
+        }
+        assert!(
+            !by_name.contains_key("python"),
+            "python interpreter pin must stay excluded"
+        );
+        assert_eq!(
+            by_name.get("requests").map(String::as_str),
+            Some("==2.32.3"),
+            "exact pin in requirements.txt should upgrade range from pyproject.toml"
+        );
+        assert_eq!(
+            by_name.get("attrs").map(String::as_str),
+            Some(">=23.1"),
+            "inline comment in requirements-base.txt must be stripped"
+        );
+    }
+
+    /// #974: requirements that differ only by environment marker stay
+    /// separate rows (the same marker spelled two ways still merges), and a
+    /// `-rbase.txt` include with its file attached is followed as pip does.
+    #[test]
+    fn python_deps_keep_marker_variants_and_follow_attached_includes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("pyproject.toml"),
+            r#"
+[project]
+name = "shop"
+version = "0.1.0"
+dependencies = [
+    "numpy==1.26.4; python_version < '3.13'",
+    "numpy==2.1.0; python_version >= '3.13'",
+    "pandas>=2; python_version < \"3.13\"",
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("base.txt"), "attrs>=23.1\n").unwrap();
+        std::fs::write(
+            root.join("requirements.txt"),
+            "-rbase.txt\npandas==2.2.2 ; python_version<'3.13'\n",
+        )
+        .unwrap();
+
+        let deps = fetch_python(root);
+        let versions = |name: &str| -> Vec<&str> {
+            deps.iter()
+                .filter(|d| d.name == name)
+                .map(|d| d.version.as_str())
+                .collect()
+        };
+        assert_eq!(
+            versions("numpy"),
+            [
+                "==1.26.4; python_version < '3.13'",
+                "==2.1.0; python_version >= '3.13'"
+            ]
+        );
+        assert_eq!(
+            versions("pandas"),
+            ["==2.2.2 ; python_version<'3.13'"],
+            "one marker spelled two ways is one requirement, pinned"
+        );
+        assert_eq!(versions("attrs"), [">=23.1"], "the attached include");
+    }
+
+    #[test]
+    fn requirement_includes_take_the_file_as_pip_does() {
+        assert_eq!(parse_req_include("-rbase.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r base.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r\tbase.txt"), Some("base.txt"));
+        assert_eq!(parse_req_include("-r=base.txt"), Some("base.txt"));
+        assert_eq!(
+            parse_req_include("--requirement base.txt"),
+            Some("base.txt")
+        );
+        assert_eq!(
+            parse_req_include("--requirement=base.txt"),
+            Some("base.txt")
+        );
+        assert_eq!(parse_req_include("--requirementbase.txt"), None);
+        assert_eq!(parse_req_include("-r"), None);
+        assert_eq!(parse_req_include("-r  "), None);
+        assert_eq!(parse_req_include("-c constraints.txt"), None);
+        assert_eq!(parse_req_include("--pre"), None);
     }
 }
