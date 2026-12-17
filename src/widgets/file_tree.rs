@@ -23,9 +23,10 @@ mod new_and_rename;
 mod roots;
 mod selection;
 mod sticky;
+pub(crate) use deletion::TrashReceipt;
 pub use deletion::delete_target_for;
-pub use deletion::move_to_trash;
-pub use deletion::move_to_trash_bulk;
+pub(crate) use deletion::move_to_trash;
+pub(crate) use deletion::move_to_trash_bulk;
 #[cfg(test)]
 use drawing::*;
 pub use filter::subsequence_match;
@@ -35,11 +36,13 @@ use listing::*;
 pub use move_and_copy::copy_into;
 pub use move_and_copy::is_descendant_or_same;
 pub use move_and_copy::is_directly_in;
+pub(crate) use move_and_copy::move_exact;
 pub use move_and_copy::move_into;
 pub use move_and_copy::unique_destination_in;
 pub use new_and_rename::create_file_in;
 pub use new_and_rename::create_folder_in;
 pub use new_and_rename::create_target_dir_for;
+pub(crate) use new_and_rename::is_case_only_respelling;
 pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
 #[cfg(test)]

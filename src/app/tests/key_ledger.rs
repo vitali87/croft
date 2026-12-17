@@ -2163,6 +2163,43 @@ const PROOF_PLACES: &[ProofPlace] = &[
         },
         commands: &[Command::GitInitializeRepository],
     },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after renaming a file",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerUndo],
+    },
+    ProofPlace {
+        context: Context {
+            name: "Explorer after undoing a rename",
+            repo: false,
+            setup: |app| {
+                let root = app.workspace_root().to_path_buf();
+                let old = root.join("scratch.txt");
+                std::fs::write(&old, "hello\n").unwrap();
+                assert!(app.run_file_move(FileMove::Rename {
+                    parent: root,
+                    old,
+                    new_name: String::from("scratch-renamed.txt"),
+                }));
+                app.undo_explorer_op();
+                app.focus_pane(Pane::Tree);
+            },
+        },
+        commands: &[Command::ExplorerRedo],
+    },
 ];
 
 /// What `run` did on an app freshly set up as `ctx`.

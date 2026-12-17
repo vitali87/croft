@@ -2916,6 +2916,19 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Undo the most recent Explorer file operation (rename, move, copy,
+    /// create, or delete) (#984).
+    ExplorerUndo {
+        id: "explorer_undo",
+        title: "Explorer: Undo File Operation",
+        hint: "Cmd+Z in Explorer",
+    }
+    /// Redo the most recently undone Explorer file operation (#984).
+    ExplorerRedo {
+        id: "explorer_redo",
+        title: "Explorer: Redo File Operation",
+        hint: "Cmd+Shift+Z in Explorer",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

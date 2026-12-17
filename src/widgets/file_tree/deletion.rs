@@ -21,44 +21,240 @@ pub fn delete_target_for(node: Option<&Node>, root: &Path) -> Option<PathBuf> {
     Some(n.path.clone())
 }
 
-/// Move `path` to the OS trash (recoverable) rather than unlinking it.
-pub fn move_to_trash(path: &Path) -> std::io::Result<()> {
-    #[cfg(not(target_os = "android"))]
-    {
-        trash::delete(path).map_err(|e| std::io::Error::other(format!("{e}")))
+/// A particular deletion. Never guess a Trash filename or reconstruct a
+/// lost copy from a source that could have changed since it was copied.
+#[derive(Debug)]
+pub(crate) enum TrashReceipt {
+    #[cfg(any(test, target_os = "macos", target_os = "android"))]
+    Path {
+        path: PathBuf,
+        info: Option<PathBuf>,
+        identity: (u64, u64),
+    },
+    #[cfg(any(
+        windows,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        )
+    ))]
+    System(trash::TrashItem),
+    Unavailable,
+}
+
+impl TrashReceipt {
+    #[cfg(any(test, target_os = "macos", target_os = "android"))]
+    fn identity(path: &Path) -> Option<(u64, u64)> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((
+                meta.len(),
+                meta.modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs(),
+            ))
+        }
     }
-    #[cfg(target_os = "android")]
-    {
-        android_trash::trash_one(path)
+
+    #[cfg(any(test, target_os = "macos", target_os = "android"))]
+    pub(crate) fn at(path: PathBuf, info: Option<PathBuf>) -> Self {
+        match Self::identity(&path) {
+            Some(identity) => Self::Path {
+                path,
+                info,
+                identity,
+            },
+            None => Self::Unavailable,
+        }
+    }
+
+    /// Validate a group against one snapshot of the system Trash.
+    pub(crate) fn check_all<'a>(receipts: impl Iterator<Item = &'a Self>) -> std::io::Result<()> {
+        #[cfg(any(
+            windows,
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        let mut snapshot = None;
+        for receipt in receipts {
+            let present = match receipt {
+                #[cfg(any(test, target_os = "macos", target_os = "android"))]
+                Self::Path { path, identity, .. } => Self::identity(path) == Some(*identity),
+                #[cfg(any(
+                    windows,
+                    all(
+                        unix,
+                        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+                    )
+                ))]
+                Self::System(item) => {
+                    if snapshot.is_none() {
+                        let items = trash::os_limited::list()
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        snapshot = Some(
+                            items
+                                .into_iter()
+                                .map(|i| (i.id.clone(), i))
+                                .collect::<HashMap<_, _>>(),
+                        );
+                    }
+                    snapshot
+                        .as_ref()
+                        .and_then(|items| items.get(&item.id))
+                        .is_some_and(|i| {
+                            i.time_deleted == item.time_deleted
+                                && i.original_path() == item.original_path()
+                        })
+                }
+                Self::Unavailable => {
+                    return Err(std::io::Error::other(
+                        "the system did not return a recoverable Trash location",
+                    ));
+                }
+            };
+            if !present {
+                return Err(std::io::Error::other("item no longer in Trash"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore(&self, dest: &Path) -> std::io::Result<()> {
+        use std::io::Error;
+        match self {
+            #[cfg(any(test, target_os = "macos", target_os = "android"))]
+            Self::Path { path, info, .. } => {
+                move_exact(path, dest)?;
+                if let Some(info) = info {
+                    let _ = std::fs::remove_file(info);
+                }
+                Ok(())
+            }
+            #[cfg(any(
+                windows,
+                all(
+                    unix,
+                    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+                )
+            ))]
+            Self::System(item) => {
+                let canonical = dest
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .zip(dest.file_name())
+                    .map(|(p, name)| p.join(name));
+                if item.original_path() != dest
+                    && canonical.as_deref() != Some(item.original_path().as_path())
+                {
+                    return Err(Error::other("Trash destination changed"));
+                }
+                trash::os_limited::restore_all([item.clone()])
+                    .map_err(|e| Error::other(e.to_string()))
+            }
+            Self::Unavailable => Err(Error::other(
+                "the system did not return a recoverable Trash location",
+            )),
+        }
     }
 }
 
-/// Bulk-trash a batch of paths in a single OS call. On macOS this routes
-/// through Finder via one AppleScript so the system trash sound plays once
-/// for the whole batch instead of once per file. On Linux/Windows the
-/// underlying `trash::delete_all` already groups the request. Android has no
-/// OS trash, so each entry is moved into the freedesktop home trash directly.
-pub fn move_to_trash_bulk(paths: &[PathBuf]) -> std::io::Result<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
+/// Move a single entry to Trash and retain its exact restore location.
+pub(crate) fn move_to_trash(path: &Path) -> std::io::Result<TrashReceipt> {
     #[cfg(target_os = "macos")]
     {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        let mut ctx = trash::TrashContext::default();
-        ctx.set_delete_method(DeleteMethod::Finder);
-        ctx.delete_all(paths)
-            .map_err(|e| std::io::Error::other(format!("{e}")))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    {
-        trash::delete_all(paths).map_err(|e| std::io::Error::other(format!("{e}")))
+        // The trash crate's Finder backend discards the resulting URL.
+        // Foundation supplies it without listing the user's entire Trash.
+        use objc2_foundation::{NSFileManager, NSURL};
+        let url =
+            NSURL::from_file_path(path).ok_or_else(|| std::io::Error::other("invalid file URL"))?;
+        let mut result = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut result))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(result
+            .and_then(|url| url.to_file_path())
+            .map_or(TrashReceipt::Unavailable, |path| {
+                TrashReceipt::at(path, None)
+            }))
     }
     #[cfg(target_os = "android")]
     {
-        for p in paths {
-            android_trash::trash_one(p)?;
-        }
-        Ok(())
+        let (path, info) = android_trash::trash_one(path)?;
+        Ok(TrashReceipt::at(path, Some(info)))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        trash::delete(path).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(TrashReceipt::Unavailable)
+    }
+    #[cfg(any(
+        windows,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        )
+    ))]
+    {
+        move_to_trash_bulk(&[path.to_path_buf()])
+            .pop()
+            .expect("one path")
+    }
+}
+
+/// Keep the deletion result for each item, including a partial failure.
+/// Where the OS exposes a Trash listing, take only two snapshots per batch.
+pub(crate) fn move_to_trash_bulk(paths: &[PathBuf]) -> Vec<std::io::Result<TrashReceipt>> {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+    {
+        paths.iter().map(|p| move_to_trash(p)).collect()
+    }
+    #[cfg(any(
+        windows,
+        all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        )
+    ))]
+    {
+        let before = trash::os_limited::list()
+            .map(|items| items.into_iter().map(|i| i.id).collect::<HashSet<_>>());
+        let result = trash::delete_all(paths);
+        let added = before.and_then(|old| {
+            let mut added = HashMap::new();
+            for item in trash::os_limited::list()? {
+                if !old.contains(&item.id) {
+                    // Two new items for one original path are ambiguous.
+                    added
+                        .entry(item.original_path())
+                        .and_modify(|i| *i = None)
+                        .or_insert(Some(item));
+                }
+            }
+            Ok(added)
+        });
+        let mut added = added.unwrap_or_default();
+        paths.iter().map(|path| {
+            if let Err(err) = &result
+                && !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(std::io::Error::other(err.to_string()));
+            }
+            let canonical = path.parent().and_then(|p| p.canonicalize().ok())
+                .zip(path.file_name()).map(|(p, name)| p.join(name));
+            let receipt = added.remove(path)
+                .or_else(|| canonical.and_then(|p| added.remove(&p)))
+                .flatten().map_or(TrashReceipt::Unavailable, TrashReceipt::System);
+            Ok(receipt)
+        }).collect()
     }
 }

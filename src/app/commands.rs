@@ -2425,6 +2425,8 @@ impl App {
             Cmd::IgnoreComment => self.ignore_focused_comment(),
             Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
             Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ExplorerUndo => self.undo_explorer_op(),
+            Cmd::ExplorerRedo => self.redo_explorer_op(),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),

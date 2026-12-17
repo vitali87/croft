@@ -90,6 +90,41 @@ pub fn move_into(dest_dir: &Path, source: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
+/// Undo and redo must return to the recorded name. Only cross-device
+/// moves can fall back to a copy, and only to an unoccupied destination.
+pub(crate) fn move_exact(source: &Path, dest: &Path) -> std::io::Result<()> {
+    // Case-only renames on insensitive volumes refer to the same item.
+    if std::fs::symlink_metadata(dest).is_ok() {
+        if let Some(dir) = dest.parent()
+            && source.parent() == Some(dir)
+            && dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| is_case_only_respelling(dir, source, name))
+        {
+            return std::fs::rename(source, dest);
+        }
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    let result = {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    };
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    let result = std::fs::rename(source, dest);
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(e);
+            }
+            copy_recursive(source, dest)?;
+            remove_recursive(source)
+        }
+        result => result,
+    }
+}
+
 /// Recursively copy `source` to `dest`. `dest` must not already exist.
 pub fn copy_into(dest_dir: &Path, source: &Path) -> std::io::Result<PathBuf> {
     if is_descendant_or_same(dest_dir, source) {

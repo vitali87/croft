@@ -361,7 +361,7 @@ impl App {
         selection: &[PathBuf],
         target_dir: &Path,
     ) -> Vec<(String, MenuAction)> {
-        build_tree_context_menu_items_with(
+        let mut items = build_tree_context_menu_items_with(
             node,
             &self.tree.root,
             selection,
@@ -376,7 +376,14 @@ impl App {
                 )
                 .map(|v| (v.label.clone(), v.key()))
             },
-        )
+        );
+        if let Some(label) = self.explorer_undo.undo_label() {
+            items.push((format!("Undo {label}"), MenuAction::ExplorerUndo));
+        }
+        if let Some(label) = self.explorer_undo.redo_label() {
+            items.push((format!("Redo {label}"), MenuAction::ExplorerRedo));
+        }
+        items
     }
 
     /// What the poll stats for open tabs: each tab's file, and for a SQLite
@@ -1807,6 +1814,7 @@ impl App {
         let dest_dir = self.paste_target_dir();
         let total = paths.len();
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.clone());
@@ -1815,10 +1823,16 @@ impl App {
                 affected.insert(parent.to_path_buf());
             }
             match crate::widgets::file_tree::move_into(&dest_dir, src) {
-                Ok(p) => placed.push(p),
+                Ok(p) => {
+                    if &p != src {
+                        moved_entries.push((src.clone(), p.clone()));
+                    }
+                    placed.push(p);
+                }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
         }
+        self.explorer_undo.record_moves("Move", moved_entries);
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {
                 self.tree.refresh_children(idx);
@@ -2299,6 +2313,7 @@ impl App {
             );
             return;
         }
+        self.explorer_undo.clear();
         self.tree.remove_root(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
@@ -2563,6 +2578,7 @@ impl App {
             crate::file_encoding::set_workspace_default(root, None);
         }
         self.roots.replace_primary(new_root.clone());
+        self.explorer_undo.clear();
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
         // A panel the user never touched — the startup default, one unnamed
@@ -2723,8 +2739,16 @@ impl App {
     /// target node is whichever row the user has highlighted; folder-only
     /// actions (Make root) are no-ops on file selections.
     pub(super) fn handle_explorer_shortcut(&mut self, key: KeyEvent) -> bool {
+        if is_tree_redo_key(key) {
+            self.redo_explorer_op();
+            return true;
+        }
         if is_tree_zoxide_jump_key(key) {
-            self.open_zoxide_jump();
+            if self.explorer_undo.can_undo() {
+                self.undo_explorer_op();
+            } else {
+                self.open_zoxide_jump();
+            }
             return true;
         }
         if is_tree_new_file_key(key) {
@@ -2958,70 +2982,7 @@ impl App {
 
     /// Perform the confirmed trash of `paths` (the popup's Enter path).
     pub(super) fn perform_delete_paths(&mut self, paths: Vec<PathBuf>) {
-        let total = paths.len();
-        if total == 0 {
-            return;
-        }
-        let mut affected_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        for path in &paths {
-            let parent = path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| self.tree.root.clone());
-            affected_dirs.insert(parent);
-        }
-        // One trash call for the whole batch — on macOS this routes through
-        // Finder so the trash sound effect fires once for the operation
-        // instead of once per file. The single-path path keeps the cheaper
-        // NSFileManager backend.
-        let result = if total == 1 {
-            crate::widgets::file_tree::move_to_trash(&paths[0])
-        } else {
-            crate::widgets::file_tree::move_to_trash_bulk(&paths)
-        };
-        match result {
-            Ok(()) => {
-                // Every group's tabs, and files under a deleted folder too.
-                // A tab with unsaved edits is kept open: closing it threw the
-                // edits away while the trash only held the saved copy.
-                let mut kept = 0;
-                for path in &paths {
-                    for group in self.editor_layout.all_groups_mut(&mut self.editor) {
-                        kept += group.close_clean_tabs_under(path);
-                    }
-                }
-                self.sync_open_file_poll_mtime();
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.tree.clear_marks();
-                self.status = if total == 1 {
-                    format!("Moved {} to Trash", paths[0].display())
-                } else {
-                    format!("Moved {total} items to Trash")
-                };
-                if kept > 0 {
-                    self.status.push_str(&format!(
-                        "; {kept} tab{} with unsaved changes kept open",
-                        if kept == 1 { "" } else { "s" }
-                    ));
-                }
-            }
-            Err(e) => {
-                for dir in &affected_dirs {
-                    if let Some(idx) = self.tree.index_of_dir(dir) {
-                        self.tree.refresh_children(idx);
-                    }
-                }
-                self.status = if total == 1 {
-                    format!("Delete failed: {e}")
-                } else {
-                    format!("Bulk delete failed: {e}")
-                };
-            }
-        }
+        self.trash_explorer_entries(paths);
     }
 
     /// Stash the current action paths into the explorer clipboard. The
@@ -3292,6 +3253,10 @@ impl App {
                     .unwrap_or(self.workspace_root());
                 match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
+                        if new_path != old {
+                            self.explorer_undo
+                                .record_moves("Rename", vec![(old.clone(), new_path.clone())]);
+                        }
                         self.status = format!("Renamed to {}", self.status_path(&new_path));
                         if new_path.parent() != Some(&parent)
                             && let Some(idx) = self.tree.index_of_dir(&parent)
@@ -3326,6 +3291,7 @@ impl App {
         let mut affected: BTreeSet<PathBuf> = BTreeSet::new();
         affected.insert(dest_dir.to_path_buf());
         let mut placed: Vec<PathBuf> = Vec::new();
+        let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for src in paths {
             let result = match mode {
@@ -3344,6 +3310,9 @@ impl App {
                     // Every tab, not just the active one: a background tab of
                     // a moved file kept the old path and recreated it on save.
                     if matches!(mode, ExplorerClipMode::Cut) {
+                        if &p != src {
+                            moved_entries.push((src.clone(), p.clone()));
+                        }
                         self.rename_open_path_everywhere(src, &p);
                         self.rename_review_boxes_path(src, &p);
                         crate::history::move_path(&self.history_root, src, &p);
@@ -3352,6 +3321,10 @@ impl App {
                 }
                 Err(e) => errors.push(format!("{}: {e}", src.display())),
             }
+        }
+        match mode {
+            ExplorerClipMode::Cut => self.explorer_undo.record_moves("Move", moved_entries),
+            ExplorerClipMode::Copy => self.explorer_undo.record_created("Copy", &placed),
         }
         for dir in &affected {
             if let Some(idx) = self.tree.index_of_dir(dir) {

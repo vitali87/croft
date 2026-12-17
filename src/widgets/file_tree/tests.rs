@@ -1217,10 +1217,24 @@ fn create_file_folder_and_move_to_trash_lifecycle() {
     );
     fs::write(dir.join("inner.txt"), "x").unwrap();
 
-    move_to_trash(&file).unwrap();
+    let a = move_to_trash(&file).unwrap();
     assert!(!file.exists(), "trashed file must be gone");
-    move_to_trash(&dir).unwrap();
+    let b = move_to_trash(&dir).unwrap();
     assert!(!dir.exists(), "trashed folder must be gone");
+
+    // Where the OS grants Trash access, exercise the real restore API
+    // and let the temporary directory clean up the restored fixtures.
+    for (item, path) in [(&a, &file), (&b, &dir)] {
+        if !matches!(item, TrashReceipt::Unavailable) {
+            TrashReceipt::check_all(std::iter::once(item)).unwrap();
+            item.restore(path).unwrap();
+            assert!(path.exists());
+            assert!(TrashReceipt::check_all(std::iter::once(item)).is_err());
+        }
+    }
+    if dir.exists() {
+        assert_eq!(fs::read_to_string(dir.join("inner.txt")).unwrap(), "x");
+    }
 }
 
 /// #969: parent directories are created only after validation and LSP
@@ -1343,6 +1357,25 @@ fn rename_in_handles_files_folders_noop_clashes_and_invalid_names() {
         assert!(rename_in(tmp.path(), &new_file, bad).is_err(), "{bad:?}");
     }
     assert!(new_file.exists());
+}
+
+#[test]
+fn move_exact_refuses_an_occupied_path_or_dangling_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dest = dir.path().join("dest");
+    std::fs::write(&src, "one").unwrap();
+    std::fs::write(&dest, "two").unwrap();
+    assert!(move_exact(&src, &dest).is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "two");
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink("missing", &dest).unwrap();
+        assert!(move_exact(&src, &dest).is_err());
+        assert!(dest.is_symlink() && src.exists());
+    }
 }
 
 /// #1174: `unique_destination_in` and `move_into` handle clean moves, collision
