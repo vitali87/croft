@@ -1955,7 +1955,7 @@ impl Editor {
     /// serialised with the delimiter the file was read with. Same
     /// disk-conflict contract as text saves; never the text choke point
     /// (#185).
-    pub fn sheet_save(&mut self, force: bool, overwrite_formulas: bool) -> Result<SaveOutcome> {
+    pub fn sheet_save(&mut self, force: bool, direct_save: bool) -> Result<SaveOutcome> {
         let Some(path) = self.path.clone() else {
             anyhow::bail!("No file open");
         };
@@ -1997,15 +1997,30 @@ impl Editor {
                 self.status = format!("Saved {}", path.display());
             }
             None => {
-                // xlsx (#178): apply exactly the edited cells through
-                // umya. `force` doubles as formula-overwrite consent, the
-                // same double-press contract as disk conflicts; skipped
-                // formula cells stay pending so the tab stays dirty.
-                let edits = view.cell_edits.clone();
-                let report =
-                    crate::sheet::save_xlsx_edits(&path, &view.sheets, &edits, overwrite_formulas)
-                        .map_err(|e| anyhow::anyhow!("Workbook save failed: {e}"))?;
-                if report.formula_skipped.is_empty() {
+                // Save All and Save and Close never grant consent. Direct
+                // saves can acknowledge only warnings in this workbook.
+                let overwrite_formulas = direct_save && view.confirm_formulas;
+                let allow_manual = direct_save && view.confirm_manual;
+                let report = match crate::sheet::save_xlsx_edits(
+                    &path,
+                    &view.sheets,
+                    &view.cell_edits,
+                    overwrite_formulas,
+                    allow_manual,
+                ) {
+                    Ok(report) => report,
+                    Err(e) if e == crate::sheet::CONFIRM_MANUAL_RECALC => {
+                        view.confirm_manual = direct_save;
+                        if direct_save {
+                            anyhow::bail!("{e} Save again to confirm.");
+                        }
+                        anyhow::bail!("{e} Save this workbook separately to confirm.");
+                    }
+                    Err(e) => anyhow::bail!("Workbook save failed: {e}"),
+                };
+                view.confirm_manual = false;
+                view.confirm_formulas = direct_save && !report.formula_skipped.is_empty();
+                if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
                     view.dirty = false;
                     self.status = format!(
@@ -2019,12 +2034,14 @@ impl Editor {
                     let names = &view.sheets;
                     view.cell_edits.retain(|&(si, r, c)| {
                         names.get(si).is_some_and(|d| {
-                            report.formula_skipped.contains(&format!(
+                            let address = format!(
                                 "{}!{}{}",
                                 d.name,
                                 crate::sheet::column_letters_pub(d.origin.1 + c as u32 + 1),
                                 d.origin.0 + r as u32 + 2
-                            ))
+                            );
+                            report.formula_skipped.contains(&address)
+                                || report.array_blocked.contains(&address)
                         })
                     });
                     view.dirty = true;
@@ -2040,6 +2057,19 @@ impl Editor {
                         },
                         report.formula_skipped.join(", ")
                     );
+                }
+                if !report.array_blocked.is_empty() {
+                    self.status = format!(
+                        "Saved {} cells. Array formula edits remain unsaved ({})",
+                        report.written,
+                        report.array_blocked.join(", ")
+                    );
+                    if !report.formula_skipped.is_empty() {
+                        self.status.push_str(&format!(
+                            ". Save again to replace formulas in {}",
+                            report.formula_skipped.join(", ")
+                        ));
+                    }
                 }
                 if report.manual_recalculation {
                     self.status.push_str(" · Cached results cleared. Recalculate this manual workbook in your spreadsheet app.");
