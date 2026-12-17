@@ -6106,6 +6106,15 @@ while True:
     app.debug_stop();
 }
 
+/// The fixture only needs a small executable. macOS keeps true in /usr/bin.
+fn lldb_fixture_executable() -> &'static str {
+    if Path::new("/usr/bin/true").is_file() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
 /// #998: F5 on an lldb config for a Rust program never waits on `rustc` in
 /// the key press: the launch parks while a job asks the program's folder
 /// for its toolchain's LLDB formatters, and starts once the job answers. A
@@ -6121,10 +6130,10 @@ fn a_rust_lldb_launch_waits_for_its_formatters_off_the_ui_thread() {
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
     let program = root.join("target/debug/app");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    std::fs::copy("/bin/true", &program).unwrap();
+    std::fs::copy(lldb_fixture_executable(), &program).unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
     let c_program = elsewhere.path().join("c_app");
-    std::fs::copy("/bin/true", &c_program).unwrap();
+    std::fs::copy(lldb_fixture_executable(), &c_program).unwrap();
     std::fs::create_dir_all(root.join(".vscode")).unwrap();
     std::fs::write(
         root.join(".vscode/launch.json"),
@@ -6193,7 +6202,7 @@ fn a_rust_lldb_launch_keeps_its_folder_while_it_waits_for_formatters() {
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
     let program = root.join("target/debug/app");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    std::fs::copy("/bin/true", &program).unwrap();
+    std::fs::copy(lldb_fixture_executable(), &program).unwrap();
     std::fs::create_dir_all(root.join(".vscode")).unwrap();
     std::fs::write(
         root.join(".vscode/launch.json"),

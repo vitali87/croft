@@ -4556,6 +4556,107 @@ fn terminal_session_persists_and_restores_transcript_above_prompt() {
     );
 }
 
+/// #961: an asciicast recording pins the terminal pane it started on (so
+/// focusing or running commands in another terminal pane never splices that
+/// pane into the cast), writes the starting screen immediately at `t = 0.0`,
+/// labels the pane number on the `● CAST` badge when multiple panes exist, and
+/// stops cleanly if the recorded pane closes.
+#[test]
+fn recording_pins_starting_terminal_and_captures_initial_screen_at_t0() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let quiet = || {
+        crate::widgets::terminal::PtyTerminal::new_running(
+            "/bin/sh",
+            &[String::from("-c"), String::from("exec sleep 600")],
+            tmp.path(),
+        )
+        .unwrap()
+    };
+    app.terminals[0] = quiet();
+    app.terminals[0].last_inner = ratatui::layout::Rect::new(1, 1, 50, 10);
+    app.terminals[0].resize(50, 10);
+    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_INITIAL\r\n");
+
+    let mut second = quiet();
+    second.last_inner = ratatui::layout::Rect::new(52, 1, 50, 10);
+    second.resize(50, 10);
+    second.feed_bytes_for_test(b"TERM_TWO_SECRET\r\n");
+    app.terminals.push(second);
+    app.active_terminal = 0;
+
+    // Start recording on terminal 0: initial screen must land immediately at t=0.
+    app.toggle_session_recording();
+    assert!(app.recording.is_some(), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+    app.status.clear();
+    term.draw(|f| app.render(f)).unwrap();
+    let row = status_row(&term);
+    assert!(
+        row.contains("● CAST #1 "),
+        "multi-pane cast badge must name the recorded pane: {row}"
+    );
+
+    // Switch focus to terminal 1 and emit dirty output there: must NOT enter the cast.
+    app.active_terminal = 1;
+    app.terminals[1].feed_bytes_for_test(b"TERM_TWO_NEW_OUTPUT\r\n");
+    app.drain_terminals_dirty();
+    // Even a direct screen snapshot while terminal 1 is focused targets terminal 0.
+    app.record_active_screen();
+
+    // Output on pinned terminal 0 while terminal 1 is still focused IS recorded.
+    app.terminals[0].feed_bytes_for_test(b"TERM_ONE_AFTER\r\n");
+    app.record_active_screen();
+    app.toggle_session_recording();
+
+    let path = std::fs::read_dir(app.workspace_root())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "cast"))
+        .expect("a .cast file was written");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    assert!(!events.is_empty(), "initial frame must be recorded at t=0");
+    assert_eq!(
+        events[0][0].as_f64(),
+        Some(0.0),
+        "first event must be stamped at t=0.0: {:?}",
+        events[0]
+    );
+    assert!(
+        events[0][2]
+            .as_str()
+            .is_some_and(|s| s.contains("TERM_ONE_INITIAL")),
+        "t=0 frame must contain terminal 1's starting screen: {:?}",
+        events[0]
+    );
+    let all_output: String = events
+        .iter()
+        .filter(|e| e[1] == "o")
+        .filter_map(|e| e[2].as_str())
+        .collect();
+    assert!(
+        all_output.contains("TERM_ONE_AFTER"),
+        "later output on pinned terminal 1 must be recorded"
+    );
+    assert!(
+        !all_output.contains("TERM_TWO_SECRET") && !all_output.contains("TERM_TWO_NEW_OUTPUT"),
+        "output from unfocused/other terminal 2 must never splice into the cast: {all_output:?}"
+    );
+
+    // Closing the recorded pane stops the recording cleanly.
+    app.active_terminal = 1;
+    app.toggle_session_recording();
+    assert!(app.recording.is_some());
+    assert!(app.close_terminal_at(1));
+    assert!(app.recording.is_none());
+    assert!(app.status.contains("terminal closed"), "{}", app.status);
+}
+
 /// #356 & #397: a recorded frame carries only the visible screen (never
 /// scrollback), matches the header geometry in both dimensions, and wraps long
 /// rows at the exact column width its header declares.
@@ -4725,6 +4826,7 @@ fn recorded_resize_precedes_wider_frame_and_fold_announces_nothing() {
         text
     };
 
+    // Recording captures the initial frame at t=0 (#961).
     // Phase 1: widening 40x20 -> 80x10 announces "80x10" once before the wider frame.
     app.terminals[0].last_inner = ratatui::layout::Rect {
         x: 1,
@@ -4734,7 +4836,6 @@ fn recorded_resize_precedes_wider_frame_and_fold_announces_nothing() {
     };
     app.terminals[0].resize(40, 20);
     app.run_command(crate::widgets::command_palette::Command::ToggleSessionRecording);
-    app.record_active_screen();
     app.terminals[0].last_inner.width = 80;
     app.terminals[0].last_inner.height = 10;
     app.terminals[0].resize(80, 10);
@@ -4790,7 +4891,6 @@ fn recorded_resize_precedes_wider_frame_and_fold_announces_nothing() {
     app.terminals[0].resize(40, 20);
     app.terminals[0].feed_bytes_for_test(b"\x1b[2J\x1b[Hbefore the fold\r\n");
     app.run_command(crate::widgets::command_palette::Command::ToggleSessionRecording);
-    app.record_active_screen();
     app.terminals[0].last_inner.width = 0;
     app.terminals[0].resize(0, 20);
     app.record_active_screen();
@@ -6446,5 +6546,43 @@ fn unauthenticated_osc133_blocks_history_and_requires_rerun_confirmation() {
     assert_eq!(
         std::fs::read_to_string(&marker).unwrap(),
         "echo SAFE_PREVIEW"
+    );
+}
+
+/// #1046: a row's text carries each cell's combining marks, and a mark is
+/// part of its base char's word. A decomposed accent inside a word
+/// (`a` + U+0301) must not split it for `w` and `b`, and `b` from the
+/// accented first cell still wraps to the row above.
+#[test]
+fn copy_mode_word_motions_keep_a_combining_mark_inside_its_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Terminal);
+    app.terminals[0].feed_bytes_for_test("\r\nxy\r\na\u{301}bc def".as_bytes());
+    app.open_terminal_copy_mode();
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('0'), KeyModifiers::NONE));
+    let accent_row = app.terminal_copy_mode.as_ref().unwrap().line;
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('w'), KeyModifiers::NONE));
+    let st = app.terminal_copy_mode.as_ref().unwrap();
+    assert_eq!(
+        (st.line, st.col),
+        (accent_row, 4),
+        "w from the accented word lands on 'def', not inside the word"
+    );
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert_eq!(app.terminal_copy_mode.as_ref().unwrap().col, 2, "on 'c'");
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(
+        app.terminal_copy_mode.as_ref().unwrap().col,
+        0,
+        "b from 'c' goes back to the accented 'a', the word's start"
+    );
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    let st = app.terminal_copy_mode.as_ref().unwrap();
+    assert_eq!(
+        (st.line, st.col),
+        (accent_row - 1, 1),
+        "b from the accented first cell wraps to the end of the row above"
     );
 }

@@ -1797,6 +1797,188 @@ fn explorer_dependencies_lookup_crash_and_stale_drop() {
     assert!(!text.contains("serde"), "got:\n{text}");
 }
 
+/// #1074: saving a manifest in croft (e.g. pyproject.toml) immediately
+/// invalidates the Dependencies section so newly added packages appear on the
+/// next sync, while unrelated files leave it untouched. External manifest
+/// changes also refresh once their debounce elapses.
+#[test]
+fn dependencies_view_refreshes_on_manifest_save_and_debounced_external_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let manifest = root.join("pyproject.toml");
+    let unrelated = root.join("main.py");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\"]\n",
+    )
+    .unwrap();
+    std::fs::write(&unrelated, "x = 1\n").unwrap();
+
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "initial dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("requests")
+        },
+    );
+    assert!(!dependencies_text(&mut app).contains("rich"));
+
+    // Saving an unrelated file does not invalidate `deps_fetched`.
+    app.editor.open_pinned(&unrelated).unwrap();
+    app.editor.insert_char('#');
+    app.save();
+    assert_eq!(app.deps_fetched.as_deref(), Some(root));
+
+    // Editing and saving pyproject.toml invalidates and refreshes immediately.
+    app.editor.open_pinned(&manifest).unwrap();
+    app.editor.lines[3] = String::from("dependencies = [\"requests>=2.31\", \"rich>=13.7\"]");
+    app.editor.mark_dirty();
+    app.save();
+    assert!(app.deps_fetched.is_none());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "post-save dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("rich")
+        },
+    );
+
+    // External update (e.g. `uv add httpx`) scheduled via debounced refresh
+    // updates once the debounce window passes.
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\", \"rich>=13.7\", \"httpx>=0.27\"]\n",
+    )
+    .unwrap();
+    app.schedule_dependencies_refresh();
+    app.deps_refresh_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "debounced external dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("httpx")
+        },
+    );
+
+    // If a manifest save arrives while a lookup is still in flight for the
+    // same root, it queues one follow-up refresh instead of dropping the
+    // running job and stacking another concurrent process.
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    app.deps_fetch = Some(
+        crate::jobs::Job::spawn("test-deps-hold", crate::jobs::Start::Now, move || {
+            let _ = gate_rx.recv();
+            vec![crate::dependencies::Dependency {
+                name: String::from("stale"),
+                version: String::from("0.1.0"),
+                ecosystem: crate::dependencies::Ecosystem::Python,
+            }]
+        })
+        .unwrap(),
+    );
+    app.editor.open_pinned(&manifest).unwrap();
+    // Sync the tab's mtime with the external write above so save isn't held
+    // by the external-modification conflict guard.
+    app.editor.revert_to_disk().unwrap();
+    app.editor.lines[3] = String::from(
+        "dependencies = [\"requests>=2.31\", \"rich>=13.7\", \"httpx>=0.27\", \"pydantic>=2.0\"]",
+    );
+    app.editor.mark_dirty();
+    app.save();
+    assert_eq!(
+        app.deps_fetched.as_deref(),
+        Some(root),
+        "in-flight lookup must not be replaced mid-run"
+    );
+    assert!(
+        app.deps_refetch_queued,
+        "refresh must be queued behind the in-flight lookup"
+    );
+    assert!(app.deps_fetch.is_some());
+
+    // Releasing the in-flight job settles it and automatically triggers the
+    // queued refresh for the updated manifest.
+    let _ = gate_tx.send(());
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "queued follow-up dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("pydantic")
+        },
+    );
+}
+
+/// #1074: on macOS a repo root holding `.git`, `target/` or `node_modules/`
+/// gets no watch at all, so an in-place write to a root manifest (which does
+/// not move the root's mtime) reaches croft only through the poll. The poll
+/// stamps the root manifests and feeds a change into the same debounced
+/// Dependencies refresh as a watcher event.
+#[test]
+fn the_poll_refreshes_dependencies_when_a_root_manifest_changes_unwatched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let manifest = root.join("pyproject.toml");
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\"]\n",
+    )
+    .unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    // No watcher, as for a macOS boundary root: only the poll can see it.
+    app.fs_watch.disable();
+    if !app.explorer_views.is_visible(ExplorerView::Dependencies) {
+        app.explorer_views.toggle(ExplorerView::Dependencies);
+    }
+    app.dependencies.collapsed = false;
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "initial dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("requests")
+        },
+    );
+    // An idle poll reports nothing and schedules nothing.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
+
+    std::fs::write(
+        &manifest,
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\ndependencies = [\"requests>=2.31\", \"rich>=13.7\"]\n",
+    )
+    .unwrap();
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(
+        app.deps_refresh_at.is_some(),
+        "the poll must schedule a Dependencies refresh for a root manifest write"
+    );
+    app.deps_refresh_at =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(10));
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(1),
+        "polled dependencies",
+        || {
+            app.sync_explorer_panels();
+            dependencies_text(&mut app).contains("rich")
+        },
+    );
+    // The refresh restamped the manifests, so the change is not seen twice.
+    app.fs_watch.force_poll_due();
+    app.poll_filesystem_changes();
+    assert!(app.deps_refresh_at.is_none());
+}
+
 /// An app on a repo whose committed `seed.txt` is open, with the TIMELINE
 /// section shown and open.
 fn seed_timeline_app() -> (tempfile::TempDir, App, PathBuf) {

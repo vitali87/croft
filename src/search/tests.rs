@@ -1636,3 +1636,40 @@ fn the_scan_prefilter_never_hides_a_real_match() {
     assert!(line_may_match("ERROR here", "error", ci), "case folds");
     assert!(!line_may_match("ERROR here", "warning", ci));
 }
+
+/// Long repetitive case-insensitive ASCII needles use KMP in highlight
+/// splitting and preserve original line casing in returned slices.
+#[test]
+fn split_for_highlight_long_repetitive_ascii_ci_preserves_original_case() {
+    let needle = format!("{}b", "a".repeat(64));
+    let mut line = "A".repeat(200);
+    line.push('B');
+    line.push_str("tail");
+    let opts = SearchOpts {
+        case_sensitive: false,
+        ..SearchOpts::default()
+    };
+    let parts = split_for_highlight(&line, &needle, opts);
+    assert_eq!(
+        parts,
+        vec![
+            ("A".repeat(136), false),
+            (format!("{}B", "A".repeat(64)), true),
+            ("tail".to_string(), false),
+        ]
+    );
+}
+
+/// Zero-width fancy regex lookaheads over multibyte UTF-8 characters advance
+/// by full codepoints so occurrence counts match replace counts.
+#[test]
+fn zero_width_fancy_regex_counts_unicode_positions() {
+    let opts = SearchOpts {
+        use_regex: true,
+        ..SearchOpts::default()
+    };
+    let mut hits = Vec::new();
+    collect_matches_in_text(Path::new("u.txt"), "éa\n", "(?=.)", opts, &mut hits);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].matches, 2);
+}
