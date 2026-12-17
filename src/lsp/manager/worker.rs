@@ -49,6 +49,7 @@ pub(super) async fn worker_loop(
             Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
+            Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,
             Cmd::SetExtraRoots { roots } => {
                 for root in &roots {
