@@ -1,1 +1,0 @@
-fix: Enable Whole-Project Check Auto-Run in a trusted workspace to check TypeScript on open and after saves. The checker can run a project-supplied compiler, so it stays off until you choose `auto` (with a file-count limit) or `on` in your user settings. Manual checks remain available.
