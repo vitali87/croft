@@ -1226,11 +1226,7 @@ impl App {
         if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
             use crate::widgets::editor::SaveOutcome;
             let force = std::mem::take(&mut self.force_save_armed);
-            // Distinct consents (#194 review): overwriting an external
-            // disk change and replacing a FORMULA are different
-            // decisions, each armed by its own refusal message.
-            let overwrite_formulas = std::mem::take(&mut self.formula_overwrite_armed);
-            match self.editor.sheet_save(force, overwrite_formulas) {
+            match self.editor.sheet_save(force, true) {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
                     if let Some(path) = self.editor.path.clone() {
@@ -1239,12 +1235,6 @@ impl App {
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
                         self.refresh_dependencies_if_manifest(&path);
-                    }
-                    // Formula cells held back (#178): the NEXT Cmd+S is
-                    // the explicit consent, same double-press contract
-                    // as disk conflicts.
-                    if self.editor.sheet.as_ref().is_some_and(|v| v.dirty) {
-                        self.formula_overwrite_armed = true;
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {

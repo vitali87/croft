@@ -98,6 +98,9 @@ pub struct SheetView {
     /// calamine's formatted strings. CSV saves ignore it (whole-file
     /// serialisation).
     pub cell_edits: Vec<(usize, usize, usize)>,
+    /// One-shot confirmations belong to the workbook and its current edit set.
+    pub confirm_formulas: bool,
+    pub confirm_manual: bool,
     /// Frame-truth layout for mouse hit-testing, written by the render.
     pub grid: SheetGridLayout,
     /// SQLite paging state (#182/#201): per-sheet (table name, page).
@@ -116,6 +119,8 @@ impl SheetView {
         let data = self.sheets.get_mut(current)?;
         let edit = self.editing.take()?;
         let (r, c) = (data.cur_row, data.cur_col);
+        self.confirm_formulas = false;
+        self.confirm_manual = false;
         data.set_cell(r, c, edit.value);
         if !self.cell_edits.contains(&(current, r, c)) {
             self.cell_edits.push((current, r, c));
@@ -236,6 +241,8 @@ pub fn view_from_sheets(
         dirty: false,
         editing: None,
         cell_edits: Vec::new(),
+        confirm_formulas: false,
+        confirm_manual: false,
         grid: SheetGridLayout::default(),
         sqlite_pages: Vec::new(),
     }
@@ -295,6 +302,8 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 dirty: false,
                 editing: None,
                 cell_edits: Vec::new(),
+                confirm_formulas: false,
+                confirm_manual: false,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
             })
@@ -332,6 +341,8 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 dirty: false,
                 editing: None,
                 cell_edits: Vec::new(),
+                confirm_formulas: false,
+                confirm_manual: false,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
             })
@@ -798,6 +809,8 @@ pub struct XlsxSaveReport {
     pub written: usize,
     /// In manual mode a recalculation request on load is insufficient.
     pub manual_recalculation: bool,
+    /// Pending edits inside an intact array formula, excluding its anchor.
+    pub array_blocked: Vec<String>,
     /// A1-style coordinates of formula cells left untouched because the
     /// caller did not consent to overwriting formulas.
     pub formula_skipped: Vec<String>,
@@ -826,6 +839,7 @@ pub fn save_xlsx_edits(
     sheets: &[SheetData],
     edits: &[(usize, usize, usize)],
     overwrite_formulas: bool,
+    allow_manual_recalculation: bool,
 ) -> Result<XlsxSaveReport, String> {
     use std::collections::{BTreeMap, HashMap};
     use std::io::{Read, Write};
@@ -863,12 +877,22 @@ pub fn save_xlsx_edits(
     let mut any_formula_overwritten = false;
     let mut patched_xml: HashMap<String, Vec<u8>> = HashMap::new();
 
-    for (entry_path, (sheet_name, row_edits)) in edits_by_entry {
+    let mut array_blocked = Vec::new();
+    for (entry_path, (sheet_name, mut row_edits)) in edits_by_entry {
         let mut xml_bytes = Vec::new();
         {
             let mut file = archive.by_name(&entry_path).map_err(|e| e.to_string())?;
             file.read_to_end(&mut xml_bytes)
                 .map_err(|e| e.to_string())?;
+        }
+        array_blocked.extend(hold_array_followers(
+            &xml_bytes,
+            &sheet_name,
+            &mut row_edits,
+            overwrite_formulas,
+        )?);
+        if row_edits.is_empty() {
+            continue;
         }
         let patch = patch_worksheet_xml(&xml_bytes, &sheet_name, row_edits, overwrite_formulas)?;
         written += patch.written;
@@ -910,6 +934,11 @@ pub fn save_xlsx_edits(
                 patched_xml.insert(entry_path.clone(), xml);
                 cleared_formulas.extend(cells);
             }
+        }
+        // No file has been replaced yet. Batch saves must leave unsaved
+        // edits pending until a direct save acknowledges the consequence.
+        if manual_recalculation && !cleared_formulas.is_empty() && !allow_manual_recalculation {
+            return Err(CONFIRM_MANUAL_RECALC.into());
         }
         patched_xml.insert(wb_entry, ensure_workbook_full_calc_on_load(&wb_xml)?);
     }
@@ -970,13 +999,88 @@ pub fn save_xlsx_edits(
         writer.finish().map_err(|e| e.to_string())?;
     }
 
-    write_file_atomically(path, &out_buf.into_inner())?;
+    if written > 0 {
+        write_file_atomically(path, &out_buf.into_inner())?;
+    }
     Ok(XlsxSaveReport {
+        array_blocked,
         written,
         formula_skipped,
         manual_recalculation: manual_recalculation && !cleared_formulas.is_empty(),
         cleared_formulas,
     })
+}
+
+pub const CONFIRM_MANUAL_RECALC: &str = "Manual calculation is enabled. Saving clears cached results. Recalculate in your spreadsheet app.";
+
+/// An array formula belongs to its entire rectangle, even where the XML
+/// has no cell element. Visit only the pending edits inside each rectangle.
+/// Overwriting the anchor with explicit consent releases its followers.
+fn hold_array_followers(
+    xml: &[u8],
+    sheet: &str,
+    edits: &mut std::collections::BTreeMap<u32, std::collections::BTreeMap<u32, String>>,
+    overwrite_formulas: bool,
+) -> Result<Vec<String>, String> {
+    use quick_xml::events::Event;
+    let mut held = Vec::new();
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            Event::Start(f) | Event::Empty(f) if f.local_name().as_ref() == b"f" => {
+                let mut array = false;
+                let mut range = None;
+                for attr in f.attributes() {
+                    let attr = attr.map_err(|e| e.to_string())?;
+                    match attr.key.as_ref() {
+                        b"t" => {
+                            array = attr
+                                .normalized_value(NORMALIZE_XML_VERSION)
+                                .map_err(|e| e.to_string())?
+                                .as_ref()
+                                == "array"
+                        }
+                        b"ref" => {
+                            range = Some(
+                                attr.normalized_value(NORMALIZE_XML_VERSION)
+                                    .map_err(|e| e.to_string())?
+                                    .replace('$', ""),
+                            )
+                        }
+                        _ => {}
+                    }
+                }
+                if !array {
+                    continue;
+                }
+                let Some((first, last)) = range.as_deref().and_then(|r| r.split_once(':')) else {
+                    continue;
+                };
+                let (left, top) = parse_cell_ref(first).ok_or("Invalid array formula anchor")?;
+                let (right, bottom) = parse_cell_ref(last)
+                    .filter(|&(c, r)| c >= left && r >= top)
+                    .ok_or("Invalid array formula range")?;
+                if overwrite_formulas && edits.get(&top).is_some_and(|row| row.contains_key(&left))
+                {
+                    continue;
+                }
+                for (&r, cells) in edits.range_mut(top..=bottom) {
+                    cells.retain(|&c, _| {
+                        if (left..=right).contains(&c) && (c, r) != (left, top) {
+                            held.push(format!("{sheet}!{}{r}", column_letters_pub(c)));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    edits.retain(|_, row| !row.is_empty());
+    Ok(held)
 }
 
 /// Preserve the workbook's calculation preference. Manual workbooks need
@@ -3865,7 +3969,7 @@ pub(crate) mod tests {
         data.set_cell(0, 1, String::from("99"));
         data.set_cell(1, 1, String::from("7"));
         let edits = vec![(0usize, 0usize, 1usize), (0, 1, 1)];
-        let report = save_xlsx_edits(&p, &view.sheets, &edits, false).unwrap();
+        let report = save_xlsx_edits(&p, &view.sheets, &edits, false, false).unwrap();
         assert_eq!(report.written, 1, "the formula cell is skipped");
         assert_eq!(
             report.formula_skipped,
@@ -3882,14 +3986,14 @@ pub(crate) mod tests {
         assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
 
         // Explicit consent overwrites the formula with the literal.
-        let report = save_xlsx_edits(&p, &view.sheets, &edits, true).unwrap();
+        let report = save_xlsx_edits(&p, &view.sheets, &edits, true, false).unwrap();
         assert_eq!(report.written, 2);
         // Booleans round-trip TYPED, not as strings (#194 review).
         let data = &mut view.sheets[0];
         data.set_cell(0, 1, String::from("true"));
         data.set_cell(1, 1, String::from("FALSE"));
         let bool_edits = vec![(0usize, 0usize, 1usize), (0, 1, 1)];
-        save_xlsx_edits(&p, &view.sheets, &bool_edits, true).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &bool_edits, true, false).unwrap();
         let again = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(
             again.sheets[0].cell(0, 1),
@@ -3930,7 +4034,7 @@ pub(crate) mod tests {
         let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
         assert_eq!(view.sheets[0].cell(2, 1), "6050.5");
         view.sheets[0].set_cell(0, 1, String::from("4500"));
-        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], false).unwrap();
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], false, false).unwrap();
         assert_eq!(report.written, 1);
         assert_eq!(report.cleared_formulas.len(), 1);
         assert_eq!(report.cleared_formulas[0].0, "Budget");
@@ -3996,7 +4100,7 @@ pub(crate) mod tests {
         let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
         assert_eq!(view.sheets[0].headers, ["n", "3", ""]);
         view.sheets[0].set_cell(0, 0, String::from("5"));
-        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        let report = super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false, false).unwrap();
         assert_eq!(report.written, 1);
         let cleared: Vec<_> = report
             .cleared_formulas
@@ -4322,7 +4426,7 @@ pub(crate) mod tests {
         // 1. Editing only plain cell A2 keeps xl/calcChain.xml intact.
         let mut view = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         view.sheets[0].set_cell(0, 0, String::from("7"));
-        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 0)], false, false).unwrap();
         {
             let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
             assert!(
@@ -4334,7 +4438,7 @@ pub(crate) mod tests {
         // 2. Overwriting formula cell B2 drops xl/calcChain.xml and cleans its
         //    [Content_Types].xml override and workbook.xml.rels relationship.
         view.sheets[0].set_cell(0, 1, String::from("14"));
-        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true).unwrap();
+        save_xlsx_edits(&p, &view.sheets, &[(0, 0, 1)], true, false).unwrap();
         {
             let mut z = zip::ZipArchive::new(std::fs::File::open(&p).unwrap()).unwrap();
             assert!(
@@ -4688,6 +4792,22 @@ pub(crate) mod tests {
         date_serial: &str,
         grid: Option<&str>,
     ) -> std::path::PathBuf {
+        formatted_report_with_calc(dir, name, date1904, date_serial, grid, false)
+    }
+
+    pub(crate) fn formatted_report_with_calc(
+        dir: &Path,
+        name: &str,
+        date1904: bool,
+        date_serial: &str,
+        grid: Option<&str>,
+        manual: bool,
+    ) -> std::path::PathBuf {
+        let calc = if manual {
+            r#"<calcPr calcMode="manual"/>"#
+        } else {
+            ""
+        };
         let p = dir.join(name);
         let mut z = zip::ZipWriter::new(std::fs::File::create(&p).unwrap());
         let o = zip::write::SimpleFileOptions::default();
@@ -4722,7 +4842,7 @@ pub(crate) mod tests {
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   {wb_pr}
-  <sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>
+  <sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>{calc}
 </workbook>"#
                 )
                 .as_bytes(),
@@ -4915,7 +5035,7 @@ pub(crate) mod tests {
             view.sheets[0].rows[0], shown,
             "the cells still show their formats"
         );
-        super::save_xlsx_edits(&p, &view.sheets, &view.cell_edits, false).unwrap();
+        super::save_xlsx_edits(&p, &view.sheets, &view.cell_edits, false, false).unwrap();
         let again = open_sheet(&p).unwrap();
         assert_eq!(
             again.sheets[0].rows[0], shown,
@@ -4928,7 +5048,7 @@ pub(crate) mod tests {
         view.sheets[0].set_cell(0, 5, String::from("0.3"));
         assert_eq!(view.sheets[0].cell(0, 5), "0.3");
         assert_eq!(view.sheets[0].cell_value(0, 5), "0.3");
-        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 5)], false).unwrap();
+        super::save_xlsx_edits(&p, &view.sheets, &[(0, 0, 5)], false, false).unwrap();
         assert_eq!(open_sheet(&p).unwrap().sheets[0].rows[0][5], "30%");
     }
 
@@ -5038,7 +5158,7 @@ pub(crate) mod tests {
             vec![vec!["42".to_string()]],
         );
         data.origin = (0, 0);
-        let report = save_xlsx_edits(&path, &[data], &[(0, 0, 0)], false).unwrap();
+        let report = save_xlsx_edits(&path, &[data], &[(0, 0, 0)], false, false).unwrap();
         assert_eq!(report.written, 1);
 
         let saved = std::fs::read(&path).unwrap();

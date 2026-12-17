@@ -2138,10 +2138,6 @@ pub struct App {
     /// Keyed by document: switching to another PDF starts fresh - a reader's
     /// first gesture there is not a repeat.
     last_pdf_wheel: Option<(std::time::Instant, i32, Option<PathBuf>)>,
-    /// One-shot consent to overwrite FORMULA cells on the next xlsx
-    /// save (#178/#194): armed by the save that held them back, distinct
-    /// from `force_save_armed` (the disk-conflict consent).
-    formula_overwrite_armed: bool,
     /// The activity-bar count badges, indexed by [`ActivityIcon`] (VS Code's
     /// `activityBarBadge`): unsaved files on the Explorer, Source Control
     /// changes, forwarded ports on Remote and failed tests on Testing (see
@@ -4151,7 +4147,6 @@ impl App {
             chrome_bake_next: None,
             welcome_bake: None,
             last_pdf_wheel: None,
-            formula_overwrite_armed: false,
             activity_badges: Default::default(),
             problems_badge_count: 0,
             problems_badge_cell: None,
