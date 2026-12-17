@@ -3,25 +3,11 @@
 git -C <repo>/dir rev-parse --show-toplevel
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## status::query
-git -C <repo> rev-parse --show-toplevel
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> symbolic-ref --short HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> status --porcelain -z --untracked-files=all
+git -C <repo> rev-parse --show-toplevel --show-prefix --git-dir --git-path MERGE_MSG --git-path SQUASH_MSG --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
-git -C <repo> rev-parse --show-prefix
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --symbolic-full-name @{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-list --left-right --count HEAD...@{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path MERGE_MSG --git-path SQUASH_MSG
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> status --porcelain=v2 --branch -z --untracked-files=all
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 git -C <repo> config --path commit.template
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
@@ -29,10 +15,6 @@ git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
 git -C <repo> rev-parse --show-toplevel
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> status --porcelain --untracked-files=all
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -c diff.autoRefreshIndex=false -C <repo> diff --cached --numstat -z
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -c diff.autoRefreshIndex=false -C <repo> diff --numstat -z
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## is_ignored
 git -C <repo> check-ignore -z --stdin
@@ -128,25 +110,11 @@ git -C <repo> config --get-regexp '^filter\.unspecified\.(clean|smudge|process)$
 git -C <repo> show :2:a.txt
     in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
 ## status::query with changes
-git -C <repo> rev-parse --show-toplevel
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> symbolic-ref --short HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> status --porcelain -z --untracked-files=all
+git -C <repo> rev-parse --show-toplevel --show-prefix --git-dir --git-path MERGE_MSG --git-path SQUASH_MSG --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
-git -C <repo> rev-parse --show-prefix
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --symbolic-full-name @{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-list --left-right --count HEAD...@{u}
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse HEAD
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path MERGE_MSG --git-path SQUASH_MSG
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
+git -C <repo> status --porcelain=v2 --branch -z --untracked-files=all
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session
 git -C <repo> config --path commit.template
-    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> rev-parse --git-path rebase-merge --git-path rebase-apply --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD --git-path BISECT_LOG
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> ls-files -z --others --ignored --directory --exclude-standard
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr nowhere | croft's session

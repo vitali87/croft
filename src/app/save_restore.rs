@@ -845,12 +845,22 @@ impl App {
     #[inline(never)]
     pub fn on_window_focus_lost(&mut self) -> bool {
         let left_chord = self.cmd_k_leader.take().is_some();
+        let reverted_theme = if self
+            .list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == crate::widgets::list_picker::ListPurpose::ColorTheme)
+        {
+            self.dismiss_list_picker();
+            true
+        } else {
+            false
+        };
         if !self.auto_save_on_focus_change {
-            return left_chord;
+            return left_chord || reverted_theme;
         }
         // An auto save: the caret lines keep their trailing whitespace,
         // since the user may be mid-word when they alt-tab away (#1455).
-        self.sweep_dirty_buffers(false, false, true) || left_chord
+        self.sweep_dirty_buffers(false, false, true) || left_chord || reverted_theme
     }
 
     /// Sample the current focus (pane, active tab, active path) and report
@@ -1072,6 +1082,7 @@ impl App {
             self.reload_config_for_path(path);
             self.note_saved_file_for_project_check(path);
             self.invalidate_blame_for(path);
+            self.refresh_dependencies_if_manifest(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
@@ -1176,6 +1187,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1220,6 +1232,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     // Formula cells held back (#178): the NEXT Cmd+S is
                     // the explicit consent, same double-press contract
@@ -1320,6 +1333,7 @@ impl App {
                         self.record_history_snapshot_of(&path, seats, described);
                         self.note_saved_file_for_project_check(&path);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1416,6 +1430,7 @@ impl App {
                 self.reload_config_for_path(path);
                 self.note_saved_file_for_project_check(path);
                 self.invalidate_blame_for(path);
+                self.refresh_dependencies_if_manifest(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
                 self.status = format!(
@@ -1457,6 +1472,7 @@ impl App {
                     self.record_history_snapshot_of(&path, seats, described);
                     self.note_saved_file_for_project_check(&path);
                     self.invalidate_blame_for(&path);
+                    self.refresh_dependencies_if_manifest(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();

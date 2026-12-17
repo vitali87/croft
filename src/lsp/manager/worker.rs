@@ -132,9 +132,14 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
-            Cmd::RequestInlayHints { path, end, seq } => {
+            Cmd::RequestInlayHints {
+                path,
+                start_line,
+                end,
+                seq,
+            } => {
                 state
-                    .request_inlay_hints(path, end, seq, &tx.inlay_hints)
+                    .request_inlay_hints_range(path, start_line, end, seq, &tx.inlay_hints)
                     .await
             }
             Cmd::RequestCodeLens { path, seq } => {

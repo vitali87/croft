@@ -71,7 +71,9 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::AskNavigatorAt { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorSelection { .. } => Some("⌘K Q"),
         MenuAction::AskNavigatorAboutCapture => Some("n"),
-        MenuAction::FixProblemWithNavigator { .. } => None,
+        MenuAction::CopyProblem { .. }
+        | MenuAction::CopyProblemMessage(_)
+        | MenuAction::FixProblemWithNavigator { .. } => None,
         MenuAction::CopyDebugValue { .. }
         | MenuAction::CopyDebugExpression(_)
         | MenuAction::AddDebugWatch(_)
@@ -137,7 +139,6 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         | MenuAction::OpenCrumbFile(_)
         | MenuAction::BrowseCrumbFolder { .. }
         | MenuAction::GoToLocation { .. }
-        | MenuAction::SetTheme(_)
         | MenuAction::RunCodeLens(_)
         | MenuAction::NewTerminalWithProfile(_)
         | MenuAction::CommitAction { .. }
@@ -1480,6 +1481,14 @@ impl App {
                 self.refresh_debug_panel();
             }
             MenuAction::CopyCallStack => self.copy_call_stack(),
+            MenuAction::CopyProblem { path, item } => {
+                let rel = self.status_path(&path);
+                let text = crate::widgets::problems::format_problem_copy(&rel, &item);
+                self.status = self.copy_where_pasted(&text).status("problem");
+            }
+            MenuAction::CopyProblemMessage(msg) => {
+                self.status = self.copy_where_pasted(&msg).status("message");
+            }
             MenuAction::FixProblemWithNavigator { path, item } => {
                 self.fix_problem_with_navigator(path, item, Vec::new());
             }
@@ -1506,7 +1515,6 @@ impl App {
                 self.request_call_hierarchy_at_cursor(incoming);
             }
             MenuAction::OpenThemePicker => self.open_theme_picker(),
-            MenuAction::SetTheme(theme) => self.apply_theme(theme),
             MenuAction::ToggleExplorerView(view) => self.toggle_explorer_view(view),
             MenuAction::OpenCustomizeLayout => self.open_customize_layout_menu(),
             MenuAction::ToggleActivityBar => {

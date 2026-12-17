@@ -802,12 +802,8 @@ impl App {
 
     /// Whether the sweep may run WITHOUT the user asking, for `mode` (#256).
     ///
-    /// `on` and `off` are answers, not hints: a cap that only ever declined
-    /// would make `on` useless on the monorepos that most want it, and a cap
-    /// that could not be turned off would surprise someone who knows their
-    /// tree. `auto` asks the size question. Anything else reads as `auto`
-    /// rather than as `on`, so a typo cannot start a compile on a 100k-file
-    /// root - the failure the cap exists to prevent.
+    /// Only an explicit setting may start a workspace's compiler in
+    /// the background. The file-count cap applies in `auto` mode.
     pub(crate) fn project_check_auto_enabled(root: &Path, mode: &str, limit: usize) -> bool {
         match Self::project_scope_mode(mode) {
             "on" => true,
@@ -818,17 +814,13 @@ impl App {
 
     /// Normalise a `problems_project_scope` value (#256).
     ///
-    /// Mirrors `ProblemScope::from_config`: a hand-edited config saying
-    /// `"Off"` or `" off "` means off, and reading it as `auto` would give
-    /// the user a size-dependent maybe when they asked for never. Anything
-    /// unrecognised still becomes `auto`, so a typo cannot turn the sweep
-    /// ON. Returns a `&'static str` so the cycle and the predicate agree by
-    /// construction rather than by both remembering to normalise.
+    /// The compiler may be supplied by the workspace. Missing or
+    /// unrecognised settings leave automatic execution disabled.
     pub(crate) fn project_scope_mode(raw: &str) -> &'static str {
         match raw.trim().to_ascii_lowercase().as_str() {
             "on" | "always" => "on",
-            "off" | "never" => "off",
-            _ => "auto",
+            "auto" => "auto",
+            _ => "off",
         }
     }
 
@@ -1004,18 +996,85 @@ impl App {
         // A task-declared problemMatcher is exclusive for its pane
         // (VS Code's model); otherwise user matchers claiming the command
         // run alongside the built-in table.
-        let diags = match self.task_matcher_by_pane.get(&pane) {
-            Some(m) => m.scan_batch(output),
-            None => self.matchers.scan_batch(output, cmd),
+        let batch = match self.task_matcher_by_pane.get(&pane) {
+            Some(m) => m.scan(output),
+            None => crate::problem_matchers::ScannedBatch::resolved(
+                self.matchers.scan_batch(output, cmd),
+            ),
         };
         let tabstop = crate::build_matchers::tabstop_from_command(cmd);
-        self.install_build_diags(pane, cwd, diags, tabstop)
+        self.install_scanned_diags(pane, cwd, batch, tabstop)
+    }
+
+    /// Install a scanned batch as pane `pane`'s PROBLEMS contribution, as
+    /// [`Self::install_build_diags`] does. A batch whose task `fileLocation`
+    /// reads the disk to resolve its paths (a `search`, a probing
+    /// `autoDetect`, a `..` to work out; #1065) resolves on a worker
+    /// instead, never on the UI loop, and is installed by
+    /// [`Self::drain_resolved_problems`] when it comes back, unless the pane
+    /// installed something newer meanwhile.
+    /// Returns whether PROBLEMS changed now.
+    pub(super) fn install_scanned_diags(
+        &mut self,
+        pane: u64,
+        cwd: Option<&Path>,
+        batch: crate::problem_matchers::ScannedBatch,
+        tabstop: usize,
+    ) -> bool {
+        if !batch.reads_disk() {
+            return self.install_build_diags(pane, cwd, batch.resolve(), tabstop);
+        }
+        self.problem_paths_ticket += 1;
+        let job = ProblemPathsJob {
+            pane,
+            ticket: self.problem_paths_ticket,
+            cwd: cwd.map(Path::to_path_buf),
+            batch,
+            tabstop,
+        };
+        let jobs = match &self.problem_paths_jobs {
+            Some(jobs) => jobs.clone(),
+            None => {
+                let (jobs, queue) = std::sync::mpsc::channel();
+                let done = self.problem_paths.0.clone();
+                if let Err(e) = std::thread::Builder::new()
+                    .name(String::from("problem-paths"))
+                    .spawn(move || resolve_problem_paths(&queue, &done))
+                {
+                    self.status = format!("Problem paths not resolved: {e}");
+                    return false;
+                }
+                self.problem_paths_jobs = Some(jobs.clone());
+                jobs
+            }
+        };
+        self.problem_paths_pending.insert(pane, job.ticket);
+        if jobs.send(job).is_err() {
+            self.problem_paths_jobs = None;
+            self.problem_paths_pending.remove(&pane);
+        }
+        false
+    }
+
+    /// Install the batches the problem-paths worker has resolved (#1065),
+    /// each only while it is still its pane's newest. Returns whether
+    /// PROBLEMS changed.
+    pub(super) fn drain_resolved_problems(&mut self) -> bool {
+        let done: Vec<ResolvedProblems> = self.problem_paths.1.try_iter().collect();
+        let mut changed = false;
+        for r in done {
+            if self.problem_paths_pending.get(&r.pane) == Some(&r.ticket) {
+                changed |= self.install_build_diags(r.pane, r.cwd.as_deref(), r.diags, r.tabstop);
+            }
+        }
+        changed
     }
 
     /// Install `diags` as pane `pane`'s PROBLEMS contribution (#119/#252).
     /// The gcc/clang columns are converted here (`build_column_unit`, with
     /// `tabstop` for a tab), so a watch task's batches get the same
     /// conversion as a finished command's scan, and each row gets it once.
+    /// A batch for the pane still resolving its paths is stale from here on.
     pub(super) fn install_build_diags(
         &mut self,
         pane: u64,
@@ -1023,6 +1082,7 @@ impl App {
         mut diags: Vec<crate::build_matchers::BuildDiag>,
         tabstop: usize,
     ) -> bool {
+        self.problem_paths_pending.remove(&pane);
         crate::build_matchers::convert_columns(
             &mut diags,
             cwd.unwrap_or(self.workspace_root()),
@@ -1143,6 +1203,7 @@ impl App {
     pub(super) fn forget_build_problems(&mut self) {
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.problem_paths_pending.clear();
         self.project_check = None;
         self.project_check_announce = false;
         self.project_check_auto_due = None;
@@ -1158,6 +1219,7 @@ impl App {
         let n: usize = self.build_diagnostics.values().map(Vec::len).sum();
         self.build_diagnostics.clear();
         self.build_diag_files_by_pane.clear();
+        self.problem_paths_pending.clear();
         self.rebuild_problems();
         self.status = format!(
             "Cleared {n} build diagnostic{}",
@@ -2177,6 +2239,54 @@ impl App {
         } else {
             self.ports.remove_target(port, remote_ipv6);
             self.status = format!("Dismissed port {port} from the list (the server keeps running)");
+        }
+    }
+}
+
+/// A scanned batch for the problem-paths worker to resolve (#1065).
+pub(super) struct ProblemPathsJob {
+    pane: u64,
+    ticket: u64,
+    cwd: Option<PathBuf>,
+    batch: crate::problem_matchers::ScannedBatch,
+    tabstop: usize,
+}
+
+/// A batch the problem-paths worker resolved, for
+/// [`App::drain_resolved_problems`].
+pub(super) struct ResolvedProblems {
+    pane: u64,
+    ticket: u64,
+    cwd: Option<PathBuf>,
+    diags: Vec<crate::build_matchers::BuildDiag>,
+    tabstop: usize,
+}
+
+/// The problem-paths worker: resolves each batch's `fileLocation` paths,
+/// which may walk folders or wait on a slow mount, away from the UI loop and
+/// the panes' readers (#1065). Of the batches queued meanwhile it resolves
+/// only each pane's newest; the app would discard an older one anyway.
+fn resolve_problem_paths(
+    jobs: &std::sync::mpsc::Receiver<ProblemPathsJob>,
+    done: &std::sync::mpsc::Sender<ResolvedProblems>,
+) {
+    while let Ok(first) = jobs.recv() {
+        let mut newest: Vec<ProblemPathsJob> = Vec::new();
+        for job in std::iter::once(first).chain(jobs.try_iter()) {
+            newest.retain(|j| j.pane != job.pane);
+            newest.push(job);
+        }
+        for job in newest {
+            let resolved = ResolvedProblems {
+                pane: job.pane,
+                ticket: job.ticket,
+                cwd: job.cwd,
+                diags: job.batch.resolve(),
+                tabstop: job.tabstop,
+            };
+            if done.send(resolved).is_err() {
+                return;
+            }
         }
     }
 }
