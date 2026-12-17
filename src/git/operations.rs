@@ -64,7 +64,15 @@ pub fn repo_operation(root: &Path) -> Option<RepoOp> {
     }
     let out = run_git(root, &args).ok()?;
     let paths: Vec<PathBuf> = out.lines().map(|l| root.join(l.trim())).collect();
-    if paths.len() != NAMES.len() {
+    repo_operation_from_paths(&paths)
+}
+
+/// Pure filesystem half of [`repo_operation`], taking the 6 resolved git paths
+/// `[rebase-merge, rebase-apply, MERGE_HEAD, CHERRY_PICK_HEAD, REVERT_HEAD,
+/// BISECT_LOG]` so callers that already ran a batched `rev-parse` pay zero
+/// extra subprocess forks.
+pub(super) fn repo_operation_from_paths(paths: &[PathBuf]) -> Option<RepoOp> {
+    if paths.len() != 6 {
         return None;
     }
     let counter = |dir: &Path, name: &str| -> usize {

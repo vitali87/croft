@@ -87,13 +87,6 @@ pub(super) fn replace_in_line(
     (out, count)
 }
 
-/// How many matches ONE line holds, by exactly the rule `replace_in_line`
-/// replaces them with, so the Search header's result count and the Replace
-/// All confirmation always agree (#860).
-pub(super) fn count_in_line(line: &str, matcher: &SearchMatcher) -> usize {
-    replace_in_line(line, matcher, None, "", SearchOpts::default()).1
-}
-
 /// The leading context a result row keeps before its first match when that
 /// match, and `need` cells with it (the match plus any replace preview), would
 /// not fit in `avail` cells after `lead`; `None` when it fits, so a row whose
@@ -479,7 +472,7 @@ pub fn replace_in_file(
     Some(count)
 }
 
-pub(super) fn is_whole_word_match(haystack: &str, start: usize, end: usize) -> bool {
+pub(crate) fn is_whole_word_match(haystack: &str, start: usize, end: usize) -> bool {
     let prev_ok = start == 0
         || haystack[..start]
             .chars()

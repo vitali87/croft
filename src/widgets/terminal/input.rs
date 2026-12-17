@@ -42,6 +42,9 @@ impl PtyTerminal {
     }
 
     pub fn write_input(&mut self, data: &[u8]) {
+        if self.is_deferred() {
+            let _ = self.ensure_started();
+        }
         self.reset_scrollback();
         self.input_seen = true;
         self.last_input_ms = now_ms();
