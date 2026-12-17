@@ -8,6 +8,9 @@ pub type SheetCellEdit = (String, usize, usize, String);
 
 pub(crate) const CSV_BYTES_CAP: u64 = 25 * 1024 * 1024;
 
+const CONTENT_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_1;
+const NORMALIZE_XML_VERSION: quick_xml::XmlVersion = quick_xml::XmlVersion::Explicit1_0;
+
 /// A sheet refused at a deliberate size cap (the file's bytes, or the cells
 /// its grid would hold), not one that failed to parse: the open reports it
 /// instead of falling through to the text editor, which would get around the
@@ -775,9 +778,9 @@ pub fn save_xlsx_edits(
         let Some(data) = sheets.get(si) else {
             continue;
         };
-        let Some(entry_path) = sheet_paths.get(&data.name) else {
-            continue;
-        };
+        let entry_path = sheet_paths
+            .get(&data.name)
+            .ok_or_else(|| format!("Cannot locate worksheet {:?} for saving", data.name))?;
         let col = data.origin.1 + c as u32 + 1;
         let row = data.origin.0 + r as u32 + 2;
         let value = data.cell(r, c).to_string();
@@ -981,12 +984,15 @@ fn strip_calc_chain_rels(xml: &[u8]) -> Result<Vec<u8>, String> {
     strip_xml_elements(xml, b"Relationship", |e| {
         e.attributes().flatten().any(|a| match a.key.as_ref() {
             b"Type" => a
-                .unescape_value()
+                .normalized_value(NORMALIZE_XML_VERSION)
                 .ok()
                 .is_some_and(|v| v.ends_with("/calcChain")),
-            b"Target" => a.unescape_value().ok().is_some_and(|v| {
-                normalize_xlsx_rel_target(&v).eq_ignore_ascii_case("xl/calcChain.xml")
-            }),
+            b"Target" => a
+                .normalized_value(NORMALIZE_XML_VERSION)
+                .ok()
+                .is_some_and(|v| {
+                    normalize_xlsx_rel_target(&v).eq_ignore_ascii_case("xl/calcChain.xml")
+                }),
             _ => false,
         })
     })
@@ -998,10 +1004,12 @@ fn strip_calc_chain_content_type(xml: &[u8]) -> Result<Vec<u8>, String> {
     strip_xml_elements(xml, b"Override", |e| {
         e.attributes().flatten().any(|a| {
             a.key.as_ref() == b"PartName"
-                && a.unescape_value().ok().is_some_and(|v| {
-                    v.trim_start_matches('/')
-                        .eq_ignore_ascii_case("xl/calcChain.xml")
-                })
+                && a.normalized_value(NORMALIZE_XML_VERSION)
+                    .ok()
+                    .is_some_and(|v| {
+                        v.trim_start_matches('/')
+                            .eq_ignore_ascii_case("xl/calcChain.xml")
+                    })
         })
     })
 }
@@ -1085,8 +1093,18 @@ fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
                 let mut target = None;
                 for attr in e.attributes().flatten() {
                     match attr.key.as_ref() {
-                        b"Id" => id = attr.unescape_value().ok().map(|s| s.into_owned()),
-                        b"Target" => target = attr.unescape_value().ok().map(|s| s.into_owned()),
+                        b"Id" => {
+                            id = attr
+                                .normalized_value(NORMALIZE_XML_VERSION)
+                                .ok()
+                                .map(|s| s.into_owned())
+                        }
+                        b"Target" => {
+                            target = attr
+                                .normalized_value(NORMALIZE_XML_VERSION)
+                                .ok()
+                                .map(|s| s.into_owned())
+                        }
                         _ => {}
                     }
                 }
@@ -1113,11 +1131,20 @@ fn resolve_xlsx_sheet_paths<R: std::io::Read + std::io::Seek>(
                 let mut rid = None;
                 for attr in e.attributes().flatten() {
                     if attr.key.as_ref() == b"name" {
-                        name = attr.unescape_value().ok().map(|s| s.into_owned());
+                        // Calamine unescapes the raw name without XML
+                        // whitespace normalization. Changing a tab to a space
+                        // here would make a save miss the sheet it opened.
+                        name = std::str::from_utf8(attr.value.as_ref())
+                            .ok()
+                            .and_then(|raw| quick_xml::escape::unescape(raw).ok())
+                            .map(|name| name.into_owned());
                     } else if attr.key.as_ref() == b"r:id"
                         || attr.key.local_name().as_ref() == b"id"
                     {
-                        rid = attr.unescape_value().ok().map(|s| s.into_owned());
+                        rid = attr
+                            .normalized_value(NORMALIZE_XML_VERSION)
+                            .ok()
+                            .map(|s| s.into_owned());
                     }
                 }
                 if let (Some(name), Some(rid)) = (name, rid)
@@ -1303,7 +1330,7 @@ fn append_xml_ref(out: &mut String, r: &quick_xml::events::BytesRef<'_>) {
         out.push(ch);
         return;
     }
-    if let Ok(name) = r.xml_content() {
+    if let Ok(name) = r.xml_content(CONTENT_XML_VERSION) {
         match name.as_ref() {
             "lt" => out.push('<'),
             "gt" => out.push('>'),
@@ -1462,7 +1489,7 @@ fn collect_replaced_shared_masters(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
                 next_col = 1;
@@ -1472,7 +1499,7 @@ fn collect_replaced_shared_masters(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                     .unwrap_or((next_col, current_row_num));
                 next_col = coords.0 + 1;
@@ -1483,7 +1510,7 @@ fn collect_replaced_shared_masters(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                     .unwrap_or((next_col, current_row_num));
                 next_col = coords.0 + 1;
@@ -1505,11 +1532,17 @@ fn collect_replaced_shared_masters(
                     for attr in e.attributes().flatten() {
                         match attr.key.as_ref() {
                             b"t" => {
-                                is_shared =
-                                    attr.unescape_value().is_ok_and(|v| v.as_ref() == "shared");
+                                is_shared = attr
+                                    .normalized_value(NORMALIZE_XML_VERSION)
+                                    .is_ok_and(|v| v.as_ref() == "shared");
                             }
                             b"ref" => has_ref = true,
-                            b"si" => si = attr.unescape_value().ok().map(|v| v.into_owned()),
+                            b"si" => {
+                                si = attr
+                                    .normalized_value(NORMALIZE_XML_VERSION)
+                                    .ok()
+                                    .map(|v| v.into_owned())
+                            }
                             _ => {}
                         }
                     }
@@ -1522,12 +1555,12 @@ fn collect_replaced_shared_masters(
                 }
             }
             Event::Text(ref t) if active_master.is_some() => {
-                if let Ok(s) = t.xml_content() {
+                if let Ok(s) = t.xml_content(CONTENT_XML_VERSION) {
                     active_master.as_mut().unwrap().3.push_str(&s);
                 }
             }
             Event::CData(ref c) if active_master.is_some() => {
-                if let Ok(s) = c.xml_content() {
+                if let Ok(s) = c.xml_content(CONTENT_XML_VERSION) {
                     active_master.as_mut().unwrap().3.push_str(&s);
                 }
             }
@@ -1594,10 +1627,17 @@ fn materialize_orphaned_shared_formulas(
         for attr in tag.attributes().flatten() {
             match attr.key.as_ref() {
                 b"t" => {
-                    is_shared = attr.unescape_value().is_ok_and(|v| v.as_ref() == "shared");
+                    is_shared = attr
+                        .normalized_value(NORMALIZE_XML_VERSION)
+                        .is_ok_and(|v| v.as_ref() == "shared");
                 }
                 b"ref" => has_ref = true,
-                b"si" => si = attr.unescape_value().ok().map(|v| v.into_owned()),
+                b"si" => {
+                    si = attr
+                        .normalized_value(NORMALIZE_XML_VERSION)
+                        .ok()
+                        .map(|v| v.into_owned())
+                }
                 _ => {}
             }
         }
@@ -1625,7 +1665,7 @@ fn materialize_orphaned_shared_formulas(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
                 next_col = 1;
@@ -1636,7 +1676,7 @@ fn materialize_orphaned_shared_formulas(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                     .unwrap_or((next_col, current_row_num));
                 next_col = coords.0 + 1;
@@ -1648,7 +1688,7 @@ fn materialize_orphaned_shared_formulas(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                     .unwrap_or((next_col, current_row_num));
                 next_col = coords.0 + 1;
@@ -1693,12 +1733,12 @@ fn materialize_orphaned_shared_formulas(
                             Event::Start(_) => depth += 1,
                             Event::End(_) => depth -= 1,
                             Event::Text(ref t) if depth == 1 => {
-                                if let Ok(s) = t.xml_content() {
+                                if let Ok(s) = t.xml_content(CONTENT_XML_VERSION) {
                                     inner_text.push_str(&s);
                                 }
                             }
                             Event::CData(ref c) if depth == 1 => {
-                                if let Ok(s) = c.xml_content() {
+                                if let Ok(s) = c.xml_content(CONTENT_XML_VERSION) {
                                     inner_text.push_str(&s);
                                 }
                             }
@@ -1809,7 +1849,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
                 current_row_num = row_num;
@@ -1833,7 +1873,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
                 current_row_num = row_num;
@@ -1881,7 +1921,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                 {
                     Some((col, row)) => {
@@ -1897,7 +1937,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"s")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .map(|s| s.into_owned());
                 let row_map = current_row_edits.as_mut().unwrap();
                 let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
@@ -1970,7 +2010,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"r")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| parse_cell_ref(&s))
                 {
                     Some((col, row)) => {
@@ -1986,7 +2026,7 @@ fn patch_worksheet_xml(
                     .attributes()
                     .flatten()
                     .find(|a| a.key.as_ref() == b"s")
-                    .and_then(|a| a.unescape_value().ok())
+                    .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .map(|s| s.into_owned());
                 let row_map = current_row_edits.as_mut().unwrap();
                 let earlier_cols: Vec<u32> = row_map.range(..c_col).map(|(&k, _)| k).collect();
@@ -2454,6 +2494,23 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::io::{Read as _, Write as _};
     use std::path::Path;
+
+    #[test]
+    fn worksheet_lookup_preserves_tabs_and_decodes_escapes_like_calamine() {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            b"<workbook><sheets><sheet name='A\tB &amp; C' r:id='r1'/></sheets></workbook>",
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(b"<Relationships><Relationship Id='r1' Target='worksheets/sheet1.xml'/></Relationships>").unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let mut archive = zip::ZipArchive::new(zip.finish().unwrap()).unwrap();
+        let paths = resolve_xlsx_sheet_paths(&mut archive).unwrap();
+        assert_eq!(paths["A\tB & C"], "xl/worksheets/sheet1.xml");
+    }
 
     /// A damaged zip (#2709): 16 bytes of junk in front shift every offset
     /// the archive records, and its one entry claims, through its zip64
