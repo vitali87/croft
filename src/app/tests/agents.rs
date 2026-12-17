@@ -1723,7 +1723,7 @@ fn a_first_change_croft_has_no_record_of_refuses_instead_of_guessing() {
     git_ok(&repo, &["commit", "-q", "-m", "agent", "--", "both.txt"]);
     attribute_agent_writes(&mut app, &[&notes, &plain, &both, &staged], &[]);
 
-    for path in [&notes, &plain, &both] {
+    for path in [&notes, &plain, &both, &staged] {
         assert_eq!(lane_changes(&mut app, path), None, "{}", path.display());
         app.diff_agent_lane_row("claude", path);
         assert!(
@@ -1734,10 +1734,8 @@ fn a_first_change_croft_has_no_record_of_refuses_instead_of_guessing() {
             app.status
         );
     }
-    // Only staged, so HEAD is still from before the agent.
-    assert_eq!(lane_changes(&mut app, &staged), Some((1, 1)));
-    app.diff_agent_lane_row("claude", &staged);
-    assert_eq!(open_diff_sides(&app).1, vec!["staged"]);
+    // Once staging changed, HEAD cannot prove what was in the index
+    // before this write. The staged case above must also refuse a diff.
 }
 
 /// #1051: an open file's text from before the agent is kept at the sweep

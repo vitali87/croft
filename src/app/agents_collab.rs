@@ -453,7 +453,7 @@ pub(super) fn read_pre_agent_baseline(
             Ok(None)
                 if read.created
                     && read.before_hash.is_none()
-                    && crate::git::read_bytes_at_head(&repo, &rel).is_err() =>
+                    && crate::git::absent_at_head(&repo, &rel) =>
             {
                 return PreAgentBaseline::Empty;
             }

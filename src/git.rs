@@ -256,6 +256,16 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A successful empty listing proves absence. A failed blob read alone
+/// can also mean a broken filter or an inaccessible object.
+pub fn absent_at_head(root: &Path, rel: &str) -> bool {
+    run_git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel],
+    )
+    .is_ok_and(|rows| rows.is_empty())
+}
+
 /// Resolve the index through Git so linked worktrees use their own file.
 pub fn index_path(root: &Path) -> Option<PathBuf> {
     let path = run_git(root, &["rev-parse", "--git-path", "index"]).ok()?;
