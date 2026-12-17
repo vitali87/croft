@@ -647,7 +647,18 @@ impl App {
                 let (head, index) = root
                     .as_ref()
                     .and_then(|root| {
-                        let rel = path.strip_prefix(root).ok()?.to_str()?;
+                        // Git may report the physical checkout path while a
+                        // tab was opened through a directory symlink (e.g.
+                        // /var vs /private/var on macOS). Keep the final
+                        // component intact, even for a tracked symlink.
+                        let physical;
+                        let rel = if let Ok(relative) = path.strip_prefix(root) {
+                            relative
+                        } else {
+                            physical = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+                            physical.strip_prefix(root).ok()?
+                        }
+                        .to_str()?;
                         Some((
                             crate::git::read_bytes_at_head(root, rel)
                                 .ok()
