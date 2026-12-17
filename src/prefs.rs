@@ -274,8 +274,8 @@ pub struct Prefs {
     #[serde(default)]
     pub problems_scope: String,
     /// Whether the whole-project check may run without being asked (#256):
-    /// `auto` (under a file-count cap), `on`, or `off`. Unrecognised values
-    /// read as `auto`, so a typo cannot start a compile on a huge root.
+    /// `auto` (under a file-count cap), `on`, or `off`. Defaults to `off`
+    /// because a project may supply its own compiler executable.
     #[serde(default)]
     pub problems_project_scope: String,
     /// What a gcc/clang-shaped build message counts its column in:
