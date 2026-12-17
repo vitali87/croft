@@ -443,6 +443,49 @@ fn flatten_nested_table(rows: &[Vec<String>]) -> String {
     flat_rows.join("; ")
 }
 
+/// Positions of field openings without a matching end. A broken field
+/// must not suppress the rest of the story. Documents without complex
+/// fields skip the extra XML walk.
+fn unmatched_fields(xml: &str) -> Vec<u64> {
+    let mut stack = Vec::new();
+    if !xml.contains("fldChar") {
+        return stack;
+    }
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut deleted = 0usize;
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Eof => break,
+            Event::Start(ref e) if matches!(e.local_name().as_ref(), b"del" | b"moveFrom") => {
+                deleted += 1
+            }
+            Event::End(ref e) if matches!(e.local_name().as_ref(), b"del" | b"moveFrom") => {
+                deleted = deleted.saturating_sub(1)
+            }
+            Event::Start(e) | Event::Empty(e)
+                if deleted == 0 && e.local_name().as_ref() == b"fldChar" =>
+            {
+                for a in e.attributes().flatten() {
+                    if a.key.local_name().as_ref() == b"fldCharType"
+                        && let Ok(v) =
+                            a.decoded_and_normalized_value(NORMALIZE_XML_VERSION, reader.decoder())
+                    {
+                        match v.as_ref() {
+                            "begin" => stack.push(reader.buffer_position()),
+                            "end" => {
+                                stack.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    stack
+}
+
 fn docx_to_md(
     xml: &str,
     rels: &str,
@@ -455,6 +498,11 @@ fn docx_to_md(
     let mut r = quick_xml::Reader::from_str(xml);
     let dec = r.decoder();
     let mut para_stack: Vec<DocxPara> = Vec::new();
+    // Flatten deeper text boxes into the innermost tracked paragraph,
+    // bounding the number of times any run can be copied on the way out.
+    const MAX_PARAGRAPH_DEPTH: usize = 16;
+    let mut extra_paragraphs = 0usize;
+    let mut unmatched = unmatched_fields(xml).into_iter().peekable();
     let mut bold = false;
     let mut italic = false;
     let mut in_rpr = false;
@@ -488,8 +536,14 @@ fn docx_to_md(
                         {
                             match v.as_ref() {
                                 "begin" => {
-                                    field_stack.push(false);
-                                    instr_fields += 1;
+                                    if unmatched.next_if_eq(&r.buffer_position()).is_some() {
+                                        // Keep a stack entry so a separator cannot
+                                        // switch an enclosing field to its result.
+                                        field_stack.push(true);
+                                    } else {
+                                        field_stack.push(false);
+                                        instr_fields += 1;
+                                    }
                                 }
                                 "separate" => {
                                     if let Some(top) = field_stack.last_mut()
@@ -509,6 +563,15 @@ fn docx_to_md(
                                 _ => {}
                             }
                         }
+                    }
+                }
+                b"p" if is_start && para_stack.len() == MAX_PARAGRAPH_DEPTH => {
+                    extra_paragraphs += 1;
+                    if let Some(p) = para_stack.last_mut()
+                        && !p.text.is_empty()
+                        && !p.text.ends_with(' ')
+                    {
+                        p.text.push(' ');
                     }
                 }
                 b"p" if is_start => para_stack.push(DocxPara {
@@ -589,6 +652,7 @@ fn docx_to_md(
                     bold = false;
                     italic = false;
                 }
+                b"p" if extra_paragraphs > 0 => extra_paragraphs -= 1,
                 b"p" => {
                     let Some(finished) = para_stack.pop() else {
                         continue;
@@ -1166,6 +1230,34 @@ mod tests {
         z.write_all(b"x").unwrap();
         z.finish().unwrap();
         assert!(to_markdown(&p, tmp.path()).is_none());
+    }
+
+    #[test]
+    fn malformed_fields_and_deep_text_boxes_keep_visible_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nested.docx");
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        z.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        let xml = format!(
+            r#"<w:document xmlns:w="urn:w"><w:body>
+            <w:p><w:fldChar w:fldCharType="begin"/><w:instrText>hidden</w:instrText><w:t>Before</w:t></w:p>
+            <w:p><w:fldChar w:fldCharType="begin"/><w:t>code</w:t><w:fldChar w:fldCharType="separate"/><w:t>Result</w:t><w:fldChar w:fldCharType="end"/></w:p>
+            {}<w:r><w:t>Inside</w:t></w:r>{}
+            <w:p><w:t>After</w:t></w:p></w:body></w:document>"#,
+            "<w:p>".repeat(256),
+            "</w:p>".repeat(256)
+        );
+        z.write_all(xml.as_bytes()).unwrap();
+        z.finish().unwrap();
+        let text = to_markdown(&path, tmp.path()).expect("recognised");
+        for word in ["Before", "Result", "Inside", "After"] {
+            assert_eq!(text.matches(word).count(), 1, "{text}");
+        }
+        assert!(!text.contains("hidden") && !text.contains("code"));
     }
 
     /// #1145: `.docx` preview omits tracked deletions (`<w:del>` /
