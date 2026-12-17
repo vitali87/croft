@@ -86,12 +86,19 @@ impl Pilot {
         }
     }
 
-    /// Block any further history commits before handing teardown to a
-    /// background thread. A replacement may start immediately.
+    /// Invalidate queued turns and future commits immediately, without
+    /// waiting for a relay write or a history flush on the UI thread.
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            state.cancelled = true;
+        }
+    }
+
+    /// Drain any in-flight history commit and roll back before a replacement
+    /// can take the seat. Both operations can block and belong on the worker.
     pub(crate) fn retire(&self) {
         history::retire(&self.stop);
-        // A replacement may start immediately. No old delta can enter
-        // between cancelling the old stream and reverting its open edit.
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.cancelled = true;
         revert_region(&mut st);
@@ -107,6 +114,10 @@ impl Pilot {
     /// — the armed `cancelled` flag guarantees it applies nothing more.
     pub(crate) fn shutdown(self) {
         self.retire();
+        self.shutdown_retired();
+    }
+
+    pub(crate) fn shutdown_retired(self) {
         let Pilot {
             state: _,
             sink,
