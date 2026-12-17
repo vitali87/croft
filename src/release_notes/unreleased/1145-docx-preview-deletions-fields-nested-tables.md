@@ -1,0 +1,1 @@
+- `.docx` preview now omits tracked deletions (`<w:del>` / `<w:delText>`), hides Word field instruction codes (`<w:instrText>`) while showing field results, and preserves all outer table cells when a table contains a nested table.
