@@ -1,1 +1,0 @@
-- `tasks.json` `problemMatcher` definitions now honor VS Code's `fileLocation` (`"relative"`, `"autoDetect"`, `"absolute"`, and `"search"`, with `${workspaceFolder}` expansion) so PROBLEMS entries emitted relative to a subfolder resolve and open properly (#1065).
