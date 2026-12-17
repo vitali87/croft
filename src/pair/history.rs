@@ -118,11 +118,25 @@ fn session_path(workspace: &Path, name: &str) -> PathBuf {
 
 /// Start the seat's conversation over: delete the saved local conversation
 /// (when the seat talks to `base_url`) and the claude CLI's session id.
-pub(crate) fn forget_conversation(workspace: &Path, name: &str, base_url: Option<&str>) {
-    if let Some(url) = base_url {
-        let _ = std::fs::remove_file(local_path(workspace, name, url));
+pub(crate) fn forget_conversation(
+    workspace: &Path,
+    name: &str,
+    base_url: Option<&str>,
+) -> std::io::Result<()> {
+    fn remove(path: PathBuf) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
     }
-    let _ = std::fs::remove_file(session_path(workspace, name));
+
+    // The old seat has been stopped by the caller. Serialize with a turn
+    // that had already passed the stop check before deleting its output.
+    let _held = COMMIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(url) = base_url {
+        remove(local_path(workspace, name, url))?;
+    }
+    remove(session_path(workspace, name))
 }
 
 /// Keep the last `KEEP_MESSAGES`, starting on a user message (an API refuses

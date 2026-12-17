@@ -4574,6 +4574,42 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
     assert_eq!(saved.model.as_deref(), Some("new"));
 }
 
+#[test]
+fn new_navigator_conversation_uses_the_effective_local_address_and_respects_the_owner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("test.pair.json");
+    app.pair.host_lock_path = tmp.path().join("host.lock");
+    let record = crate::session::PairRecord {
+        name: "reset".into(),
+        provider: Some("ollama".into()),
+        base_url: None,
+        enabled: true,
+        model: Some("test".into()),
+        task: None,
+        context: None,
+        tuning: Default::default(),
+    };
+    crate::session::write_pair_record(&app.pair.record_path, &record).unwrap();
+    let local = crate::pair::history_path(&app.tree.root, &record.name, "http://localhost:11434");
+    let other = crate::pair::history_path(&app.tree.root, &record.name, "http://localhost:11435");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    for path in [&local, &other] {
+        std::fs::write(path, "[]").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let _owner = crate::session::try_acquire_pair_host_lock(&app.pair.host_lock_path).unwrap();
+        app.new_navigator_conversation();
+        assert!(local.exists());
+        assert!(app.status.contains("hosting"), "{}", app.status);
+    }
+    app.new_navigator_conversation();
+    assert!(!local.exists(), "{}", app.status);
+    assert!(other.exists());
+    std::fs::remove_file(other).unwrap();
+}
+
 /// With a providers.toml and no seat yet, choosing a model in the picker seats
 /// the navigator on that server (no `croft pair` first), and the Toggle command
 /// opens the same picker instead of seating the cloud claude CLI.

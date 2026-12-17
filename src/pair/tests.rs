@@ -2938,10 +2938,13 @@ fn forgetting_the_conversation_deletes_what_the_seat_resumes() {
     let local = history::local_path(ws, "navigator", url);
     std::fs::create_dir_all(local.parent().unwrap()).unwrap();
     std::fs::write(&local, "[]").unwrap();
-    history::forget_conversation(ws, "navigator", Some(url));
+    history::forget_conversation(ws, "navigator", Some(url)).unwrap();
     assert!(!local.exists());
     // Nothing to forget is not an error.
-    history::forget_conversation(ws, "navigator", None);
+    history::forget_conversation(ws, "navigator", None).unwrap();
+    std::fs::create_dir(&local).unwrap();
+    assert!(history::forget_conversation(ws, "navigator", Some(url)).is_err());
+    std::fs::remove_dir(&local).unwrap();
 }
 
 /// A retired seat's late write never lands over its replacement's, and a write
