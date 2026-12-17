@@ -1294,7 +1294,10 @@ fn clear_formula_caches(
     // Only the anchor of an array or data table carries an <f>. Its ref covers
     // cached results in the following cells. Keep ranges, never materialize
     // every coordinate in an untrusted workbook.
-    let mut arrays: Vec<(u32, u32, u32)> = Vec::new();
+    // Result rectangles cannot overlap. Find the only candidate from
+    // its left column and expire ranges in bottom-row order.
+    let mut ranges = std::collections::BTreeMap::<u32, u32>::new();
+    let mut expiry = std::collections::BinaryHeap::<std::cmp::Reverse<(u32, u32)>>::new();
     let mut in_sheet_data = false;
     let mut current_row_num = 0u32;
     let mut next_col = 1u32;
@@ -1329,7 +1332,13 @@ fn clear_formula_caches(
                     .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
-                arrays.retain(|&(_, _, bottom)| bottom >= current_row_num);
+                while let Some(&std::cmp::Reverse((bottom, left))) = expiry.peek() {
+                    if bottom >= current_row_num {
+                        break;
+                    }
+                    expiry.pop();
+                    ranges.remove(&left);
+                }
                 next_col = 1;
             }
             Event::Empty(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
@@ -1375,7 +1384,15 @@ fn clear_formula_caches(
                                 if (left, top) != (col, row) {
                                     return Err("Invalid formula result anchor".into());
                                 }
-                                arrays.push((col, right, bottom));
+                                if ranges
+                                    .range(..=right)
+                                    .next_back()
+                                    .is_some_and(|(_, &end)| end >= left)
+                                {
+                                    return Err("Overlapping formula result ranges".into());
+                                }
+                                ranges.insert(left, right);
+                                expiry.push(std::cmp::Reverse((bottom, left)));
                             }
                             formula = Some((String::new(), shared.filter(|_| is_shared), has_ref));
                             if matches!(inner, Event::Start(_)) {
@@ -1419,9 +1436,10 @@ fn clear_formula_caches(
                 cell_buf.clear();
                 let tag = String::from_utf8_lossy(start.name().as_ref()).into_owned();
                 if formula.is_none()
-                    && arrays.iter().any(|&(left, right, bottom)| {
-                        (left..=right).contains(&col) && row <= bottom
-                    })
+                    && ranges
+                        .range(..=col)
+                        .next_back()
+                        .is_some_and(|(_, &right)| col <= right)
                 {
                     formula = Some((String::new(), None, false));
                 }
@@ -2849,6 +2867,22 @@ fn check_sheet_extent(name: &str, rows: u64, cols: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Expanded xlsx grids stay live together. Account for blank cells and
+/// formula followers before calamine or Croft allocates the dense grid.
+fn reserve_xlsx_grid(remaining: &mut u64, name: &str, extent: (u64, u64)) -> std::io::Result<()> {
+    let (rows, cols) = extent;
+    check_sheet_extent(name, rows, cols)?;
+    *remaining = remaining
+        .checked_sub(rows.saturating_mul(cols))
+        .ok_or_else(|| {
+            past_sheet_cap(format!(
+                "Workbook too large: {name} would exceed the {}M cell limit across worksheets",
+                MAX_SHEET_CELLS / 1_000_000
+            ))
+        })?;
+    Ok(())
+}
+
 /// Each table's `(name, rows, columns)` as calamine will expand it: the
 /// rectangle from the first to the last row and column holding a value,
 /// with `number-rows-repeated` / `number-columns-repeated` counted inside
@@ -3080,6 +3114,7 @@ fn read_calamine_workbook(
     // index. Only sheets with supported formats need the sparse style reader.
     let mut number_formats: Option<Vec<Option<XlsxNumFmt>>> = None;
     let sheet_names = workbook.sheet_names();
+    let mut remaining_cells = MAX_SHEET_CELLS;
     let mut out: Vec<SheetData> = Vec::with_capacity(sheet_names.len());
     for name in sheet_names {
         let result_bounds = result_bounds.get(&name).copied();
@@ -3135,13 +3170,14 @@ fn read_calamine_workbook(
                     Ok(extent) => extent,
                     Err(None) => continue,
                     Err(Some(msg)) => {
-                        return Err(WorkbookError::TooLarge(std::io::Error::other(msg)));
+                        return Err(WorkbookError::TooLarge(past_sheet_cap(msg)));
                     }
                 };
                 drop(r);
                 // Calamine exposes formula metadata and style IDs through
                 // separate readers. Only scan styles for a bounded range.
-                check_sheet_extent(&name, extent.0, extent.1).map_err(WorkbookError::TooLarge)?;
+                reserve_xlsx_grid(&mut remaining_cells, &name, extent)
+                    .map_err(WorkbookError::TooLarge)?;
                 if any_format && let Ok(mut styles) = x.worksheet_cells_reader(&name) {
                     while let Ok(Some((row, col, style))) = styles.next_style_id() {
                         if formats.get(style).is_some_and(Option::is_some)
@@ -5103,6 +5139,39 @@ pub(crate) mod tests {
         for n in [41, 42, 12] {
             assert!(xml.contains(&format!("<v>{n}</v>")));
         }
+    }
+
+    #[test]
+    fn xlsx_grid_budget_counts_formula_ranges_across_sheets() {
+        let mut remaining = MAX_SHEET_CELLS;
+        let extent = streamed_extent(Some([0, 0, 999, 5999]), || Ok::<_, ()>(None)).unwrap();
+        assert_eq!(extent, (1000, 6000));
+        reserve_xlsx_grid(&mut remaining, "A", extent).unwrap();
+        assert!(is_size_refusal(
+            &reserve_xlsx_grid(&mut remaining, "B", extent).unwrap_err()
+        ));
+        assert_eq!(remaining, 4_000_000);
+        reserve_xlsx_grid(&mut remaining, "C", (1000, 4000)).unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn xlsx_disjoint_ranges_expire_and_leave_gaps_untouched() {
+        let xml = br#"<worksheet><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:B2">1</f><v>1</v></c><c r="D1"><f t="dataTable" ref="D1:D3"/><v>2</v></c></row>
+        <row r="2"><c r="B2"><v>3</v></c><c r="C2"><v>4</v></c><c r="D2"><v>5</v></c></row>
+        <row r="3"><c r="A3"><v>6</v></c><c r="B3"><v>7</v></c><c r="D3"><v>8</v></c></row>
+        <row r="4"><c r="D4"><v>9</v></c></row></sheetData></worksheet>"#;
+        let (_, cleared) = clear_formula_caches(xml, "Report", &mut FormulaBudget::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cleared
+                .iter()
+                .map(|(_, r, c, _)| (*r, *c))
+                .collect::<Vec<_>>(),
+            [(1, 1), (1, 4), (2, 2), (2, 4), (3, 4)]
+        );
     }
 
     #[test]

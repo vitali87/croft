@@ -6163,6 +6163,13 @@ fn consume_any_image_clear(app: &mut App) -> bool {
     fired.into_iter().any(|f| f)
 }
 
+/// The first frame sampled a placeholder pane. Opening files and restoring
+/// dirty tabs is still startup, so the next tick establishes a new baseline.
+fn finish_deferred_launch(app: &mut App, open: impl FnOnce(&mut App)) {
+    open(app);
+    app.last_focus_signature = None;
+}
+
 fn main_loop(
     app: &mut App,
     terminal: &mut CroftTerminal,
@@ -6535,7 +6542,7 @@ fn main_loop(
             }
             needs_redraw = false;
             if let Some(open) = launch.take() {
-                open(app);
+                finish_deferred_launch(app, open);
                 needs_redraw = true;
                 // Paint the restored editor before polling or dispatching
                 // queued keys against a screen the user has not seen.
