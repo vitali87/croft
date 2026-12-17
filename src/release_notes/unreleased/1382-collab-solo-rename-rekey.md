@@ -1,0 +1,1 @@
+- Shared sessions (`--solo`): renaming or moving a shared file or folder now broadcasts the move to guests, retargets open guest tabs and preserves in-flight edits instead of silently dropping them, and guest Save offers Save As if a shared file no longer exists on disk (#1382).
