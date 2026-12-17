@@ -55,7 +55,22 @@ impl PtyTerminal {
     }
 
     pub fn set_agent(&mut self, lane: Option<crate::agents::AgentLane>) {
+        let working = lane
+            .as_ref()
+            .filter(|a| a.status == crate::agents::AgentStatus::Working);
+        if working.is_none() {
+            self.agent_started = None;
+        } else if self.agent_started.is_none()
+            || self.agent.as_ref().map(|a| &a.name) != working.map(|a| &a.name)
+        {
+            self.agent_started = Some(crate::agent_lane::baseline_clock());
+        }
         self.agent = lane;
+    }
+
+    /// The beginning of this uninterrupted working interval.
+    pub fn agent_started(&self) -> Option<std::time::SystemTime> {
+        self.agent_started
     }
 
     /// The status the pane's agent reported itself over OSC 7501, `None`

@@ -33,11 +33,14 @@ impl PairState {
 
     /// Append one line to a note's body (the driver replied in its box, so
     /// the box keeps the running conversation).
-    pub(crate) fn append_to_note(&mut self, id: u64, line: &str) {
-        if let Some(n) = self.notes.iter_mut().find(|n| n.id == id) {
-            n.body.push('\n');
-            n.body.push_str(line);
-        }
+    /// False when no such note exists (it was ignored meanwhile).
+    pub(crate) fn append_to_note(&mut self, id: u64, line: &str) -> bool {
+        let Some(n) = self.notes.iter_mut().find(|n| n.id == id) else {
+            return false;
+        };
+        n.body.push('\n');
+        n.body.push_str(line);
+        true
     }
 
     /// The next note id (monotonic within the seat).

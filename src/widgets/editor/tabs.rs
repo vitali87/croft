@@ -189,9 +189,19 @@ impl EditorTabs {
     /// `skip` exempts paths from the sweep: a collab guest never reloads
     /// shared files from disk — its replica is authoritative, and the
     /// owner's own reload reaches it as ops (docs/MULTIPLAYER.md, Phase D).
+    #[cfg(test)]
     pub fn reload_externally_changed_tabs(
         &mut self,
         skip: &dyn Fn(&Path) -> bool,
+    ) -> ExternalReloadReport {
+        self.reload_externally_changed_tabs_with(skip, &mut |_| {})
+    }
+
+    /// Observe changed tabs at the point of reload, including inactive groups.
+    pub fn reload_externally_changed_tabs_with(
+        &mut self,
+        skip: &dyn Fn(&Path) -> bool,
+        observe: &mut dyn FnMut(&Editor),
     ) -> ExternalReloadReport {
         let mut report = ExternalReloadReport::default();
         for ed in &mut self.editors {
@@ -204,7 +214,7 @@ impl EditorTabs {
                 continue;
             }
             let path = ed.path.clone();
-            match ed.reload_or_flag_conflict() {
+            match ed.reload_or_flag_conflict_with(observe) {
                 ExternalChange::Reloaded => {
                     if let Some(p) = path {
                         report.reloaded.push(p);

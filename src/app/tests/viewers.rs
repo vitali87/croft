@@ -859,6 +859,46 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
 /// holding formula overwrites until a second confirming Cmd+S, and clicking
 /// another cell commits the active edit.
 #[test]
+fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_calc(
+        dir.path(),
+        "manual.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f>A2*2</f><v>6</v></c></row>
+        </sheetData></worksheet>"#,
+        ),
+        true,
+    );
+    let original = std::fs::read(&path).unwrap();
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.handle_sheet_key(key(KeyCode::Char('4'), KeyModifiers::NONE));
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.editor.dirty);
+    for _ in 0..2 {
+        app.save_all();
+        assert!(app.editor.dirty);
+        assert!(!app.editor.sheet.as_ref().unwrap().confirm_manual);
+        assert!(app.status.contains("Manual calculation"), "{}", app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    app.save();
+    assert!(app.editor.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        crate::sheet::open_sheet(&path).unwrap().sheets[0].cell(0, 0),
+        "4"
+    );
+}
+
+#[test]
 fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("book.xlsx");

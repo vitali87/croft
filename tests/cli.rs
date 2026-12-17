@@ -461,12 +461,13 @@ fn pair_persists_backend_and_name_across_off_and_reactivation() {
             .arg("--workspace")
             .arg(ws)
             .env("HOME", home)
+            .env_remove("XDG_STATE_HOME")
             .assert()
             .success();
         String::from_utf8(out.get_output().stdout.clone()).unwrap()
     };
     let read_record = |home: &std::path::Path| {
-        let dir = home.join(".cache/croft/sessions");
+        let dir = home.join(".local/state/croft/pair");
         let path = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -2017,4 +2018,66 @@ fn setup_ghostty_refuses_off_macos_and_writes_nothing() {
         std::fs::read_to_string(&config).unwrap(),
         "font-size = 14\n"
     );
+}
+
+/// The pair record lives in the state directory, and one an older croft left
+/// in the cache's sessions folder moves over on the next `croft pair`.
+#[test]
+fn pair_record_moves_from_the_cache_to_the_state_directory() {
+    // A SHORT home, as above: the relay socket lives under it.
+    let home = tempfile::Builder::new()
+        .prefix("h")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::cargo_bin("croft")
+            .unwrap()
+            .args(args)
+            .arg("--workspace")
+            .arg(ws.path())
+            .env("HOME", home.path())
+            .env_remove("XDG_STATE_HOME")
+            .assert()
+            .success();
+    };
+    run(&[
+        "pair",
+        "--provider",
+        "local",
+        "--model",
+        "m",
+        "--base-url",
+        "http://localhost:9999",
+        "--api",
+        "openai",
+        "--max-tokens",
+        "16000",
+    ]);
+    let state = home.path().join(".local/state/croft/pair");
+    let file = std::fs::read_dir(&state)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().ends_with(".pair.json"))
+        .expect("the record is in the state directory");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("\"api\":\"openai\"") && text.contains("16000"),
+        "{text}"
+    );
+    // Park it where an older croft kept it, then re-run: it comes back.
+    let legacy_dir = home.path().join(".cache/croft/sessions");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy = legacy_dir.join(file.file_name().unwrap());
+    std::fs::rename(&file, &legacy).unwrap();
+    run(&["pair", "--off"]);
+    assert!(
+        file.exists(),
+        "the record moved back to the state directory"
+    );
+    assert!(!legacy.exists(), "the cache copy is gone");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("http://localhost:9999") && text.contains("\"api\":\"openai\""));
+    reap_pair_relays(home.path());
 }

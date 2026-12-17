@@ -1550,9 +1550,27 @@ pub struct App {
     pub timeline: TimelinePanel,
     /// The Explorer's AGENT LANE section (#345).
     pub agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel,
-    /// Per lane file, the `+n −m` its row shows and what it was counted
-    /// from: (reviewed snapshot, last agent write, disk mtime).
-    lane_change_counts: std::collections::HashMap<PathBuf, (LaneCountKey, Option<(usize, usize)>)>,
+    /// Per `(agent, path)` lane file, the `+n −m` its row shows and the
+    /// baseline/disk state it was counted from.
+    lane_change_counts: std::collections::HashMap<(String, PathBuf), LaneChangeEntry>,
+    lane_count_job: Option<LaneCountJob>,
+    /// The AGENT LANE was drawn without its counts while a launch was still
+    /// drawing its first frame; `sync_explorer_panels` asks for the frame
+    /// that adds them.
+    lane_counts_deferred: bool,
+    /// An open tab's last-saved text, kept by the sweep just before it
+    /// reloaded an external write, until the write's event is attributed
+    /// (#1051): for an agent's first write it is the exact record of what
+    /// the file held before. Keyed by [`pre_agent_key`].
+    pre_agent_buffers: std::collections::HashMap<PathBuf, Vec<u8>>,
+    pre_agent_dirs: Option<AgentDirectories>,
+    /// Implicit-baseline reads on jobs (#1051), settled by
+    /// `poll_pre_agent_reads`.
+    pre_agent_jobs: Vec<PreAgentJob>,
+    pending_ledgers: std::collections::HashMap<String, crate::agent_lane::AgentLedger>,
+    /// Names each implicit-baseline read, so its result lands only on the
+    /// row it was started for.
+    pre_agent_token: u64,
     /// The Explorer's DEPENDENCIES section: the workspace's packages, resolved
     /// off-thread per detected ecosystem. See [`DependenciesPanel`].
     pub dependencies: DependenciesPanel,
@@ -1679,9 +1697,25 @@ pub struct App {
     /// Latch set while a save is waiting on a format reply. `drain_lsp_format`
     /// consumes it to write the (now formatted) buffer to disk.
     save_after_format: Option<PathBuf>,
-    /// The project's Prettier formatting the active file (#1255), whose
+    /// Specific tab instance (`Editor::buffer_id`) that `save_after_format`
+    /// targets, so formatting a dirty inactive split never reads or writes a
+    /// clean copy of the same file in another split (#1089). `None` falls back
+    /// to path lookup.
+    save_after_format_buffer: Option<u64>,
+    /// True when `save_after_format` was armed by focus-change auto-save rather
+    /// than an explicit Cmd+S, so completing it uses auto-save semantics
+    /// (#1089, #1455).
+    save_after_format_auto: bool,
+    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
+    /// by focus-change auto-save when multiple eligible tabs lose focus
+    /// together (#1089).
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
+    /// Specific tab instance (`Editor::buffer_id`) that `prettier_job` was
+    /// started for (#1089).
+    prettier_job_buffer: Option<u64>,
 
     /// When a format-on-save stops waiting on its formatter and writes the
     /// file unformatted (#1491). Set with `save_after_format`.
@@ -2648,6 +2682,9 @@ pub struct App {
     /// `inline_job`: a server that offers them answers for its files.
     inline_lsp: Option<(u64, PathBuf, u64, usize, usize)>,
     inline_asked: Option<(PathBuf, u64, usize, usize)>,
+    /// Pause model requests until this instant after a connection-refused
+    /// failure, cleared on the next toggle or successful answer (#1045).
+    inline_backoff_until: Option<std::time::Instant>,
     inline_next_id: u64,
     /// Where recorded shortcuts are written: the user's keybindings.json,
     /// or under test a scratch file, so a test run never edits the real one.
@@ -2804,6 +2841,14 @@ pub struct App {
     /// The `edit_seq` of the tab the in-flight format request was computed
     /// against (#1127): a reply for a buffer typed into since is dropped.
     format_request_seq: Option<u64>,
+    /// Specific tab instance (`Editor::buffer_id`) that the in-flight LSP
+    /// format request targets (#1089).
+    format_request_buffer: Option<u64>,
+    /// File whose LSP text was temporarily overridden by a non-primary split's
+    /// in-flight formatting request (#1089); held back from `sync_lsp` until
+    /// that request settles so the primary split cannot overwrite the server
+    /// mid-format.
+    format_request_held_path: Option<PathBuf>,
     /// VS Code's `editor.formatOnType` (#254): typing a server trigger
     /// character runs onTypeFormatting at the spot. Off by default.
     format_on_type: bool,
@@ -3317,6 +3362,12 @@ pub struct App {
     /// The AI navigator's seat, pair record, host lock, turn and notes
     /// (see [`agents_collab::PairState`]).
     pair: agents_collab::PairState,
+    /// A comment box to scroll into view on the next frame, once the
+    /// snapshot that holds its new text has been merged.
+    reveal_box: Option<u64>,
+    /// The box whose reply the navigator is answering right now; its footer
+    /// shows a waiting hint until the turn ends.
+    reply_waiting: Option<u64>,
     /// Test seam: the kernel bridge Select Kernel starts, by kernel name
     /// (the real one runs Python).
     #[cfg(test)]
@@ -3962,7 +4013,11 @@ impl App {
             auto_save_on_focus_change: built.auto_save_on_focus_change,
             last_focus_signature: None,
             save_after_format: None,
+            save_after_format_buffer: None,
+            save_after_format_auto: false,
+            auto_format_save_queue: std::collections::VecDeque::new(),
             prettier_job: None,
+            prettier_job_buffer: None,
 
             format_save_deadline: None,
             outline,
@@ -3970,6 +4025,13 @@ impl App {
             timeline,
             agent_lane_panel: crate::widgets::agent_lane::AgentLanePanel::new(),
             lane_change_counts: std::collections::HashMap::new(),
+            lane_count_job: None,
+            lane_counts_deferred: false,
+            pre_agent_buffers: std::collections::HashMap::new(),
+            pre_agent_dirs: None,
+            pre_agent_jobs: Vec::new(),
+            pending_ledgers: std::collections::HashMap::new(),
+            pre_agent_token: 0,
             dependencies,
             dep_ecosystems,
             explorer_views,
@@ -4323,6 +4385,7 @@ impl App {
             inline_job: None,
             inline_lsp: None,
             inline_asked: None,
+            inline_backoff_until: None,
             inline_next_id: 0,
             keybindings_file: if cfg!(test) {
                 std::env::temp_dir().join(format!(
@@ -4500,6 +4563,8 @@ impl App {
             session_meta_written: None,
             collab: agents_collab::CollabState::new(),
             pair: agents_collab::PairState::new(&root, !built.disable_proactive_navigator),
+            reveal_box: None,
+            reply_waiting: None,
             #[cfg(test)]
             kernel_start_override: None,
             git_output_log: Vec::new(),
@@ -4529,6 +4594,8 @@ impl App {
             prepare_rename_request: None,
             format_request_id: None,
             format_request_seq: None,
+            format_request_buffer: None,
+            format_request_held_path: None,
             format_request_selection: false,
             format_on_type: built.format_on_type,
             column_select_mode: built.column_select_mode,
@@ -5691,23 +5758,17 @@ pub fn run(
         }
     }
     crate::startup_trace::mark("session restored");
-    // The workbook reader measures the sheet, expands shared formulas
-    // and reads number formats. Let the first frame reach the terminal
-    // before that work. Apply a launch link after the file in either case.
-    let defer_sheet = open_file
-        .as_deref()
-        .and_then(std::path::Path::extension)
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+    // A ZIP signature can identify a workbook under any extension. Do
+    // not add a pre-frame read to decide which files need deferral. Apply
+    // the file, link and tour in order after restoring the launch workspace.
+    let launch_focus = std::env::var("CROFT_FOCUS").ok();
+    let defer_file =
+        app.editor.csv_viewer_enabled && (open_file.is_some() || launch_focus.is_some());
     let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
-        state.tabs.iter().any(|tab| {
-            !tab.sheet_cells.is_empty()
-                || tab
-                    .path
-                    .as_deref()
-                    .and_then(std::path::Path::extension)
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
-        })
+        state
+            .tabs
+            .iter()
+            .any(|tab| tab.path.is_some() || !tab.sheet_cells.is_empty())
     });
     let mut launch = Some(|app: &mut App| {
         if let Some((session_path, state)) = handoff {
@@ -5747,7 +5808,7 @@ pub fn run(
             }
         }
         // A `croft://` link (#359) names what to land on.
-        if let Ok(focus) = std::env::var("CROFT_FOCUS") {
+        if let Some(focus) = launch_focus {
             app.land_launch_focus(&focus);
         }
         // A tour switches to its scratch workspace. Finish recovery in
@@ -5756,7 +5817,7 @@ pub fn run(
             app.start_demo();
         }
     });
-    if !defer_sheet
+    if !defer_file
         && !defer_handoff
         && !defer_recovery
         && let Some(open) = launch.take()
