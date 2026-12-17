@@ -33,10 +33,12 @@ impl<'a> Sink for HitSink<'a> {
         // match that begins in it (a query starting with whitespace) would
         // otherwise lose its highlight in the preview.
         let indent = stripped.len() - stripped.trim_start().len();
-        let start = grep_matcher::Matcher::find(self.matcher, stripped.as_bytes())
-            .ok()
-            .flatten()
-            .map_or(indent, |m| m.start().min(indent));
+        let (first_start, count) = match_first_and_count(stripped, self.matcher);
+        let start = if indent == 0 {
+            0
+        } else {
+            first_start.map_or(indent, |s| s.min(indent))
+        };
         let trimmed = stripped.get(start..).unwrap_or(stripped.trim_start());
         let cut = if trimmed.chars().count() > MAX_LINE_LEN {
             // Cut plainly, no trailing ellipsis marker (no ellipsis anywhere).
@@ -50,10 +52,47 @@ impl<'a> Sink for HitSink<'a> {
             line_text: cut,
             // A listed line is at least one result, even one whose bytes
             // are not UTF-8 and so cannot be counted.
-            matches: count_in_line(stripped, self.matcher).max(1),
+            matches: count.max(1),
         });
         Ok(true)
     }
+}
+
+/// Find the byte start of the first match and the total number of matches on
+/// `line` in one pass, avoiding double-matching every hit line while sharing
+/// the UTF-8 advancement and adjacent-empty-match rules of `replace_in_line`.
+fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize) {
+    let bytes = line.as_bytes();
+    let mut first: Option<usize> = None;
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    let mut prev_end: Option<usize> = None;
+    while pos <= bytes.len() {
+        let Ok(Some(m)) = matcher.find_at(bytes, pos) else {
+            break;
+        };
+        let (start, end) = (m.start(), m.end());
+        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+            break;
+        }
+        let adjacent_empty = start == end && prev_end == Some(start);
+        if !adjacent_empty {
+            if first.is_none() {
+                first = Some(start);
+            }
+            count += 1;
+            prev_end = Some(end);
+        }
+        pos = if start == end {
+            match line[end..].chars().next() {
+                Some(c) => end + c.len_utf8(),
+                None => break,
+            }
+        } else {
+            end
+        };
+    }
+    (first, count)
 }
 
 /// The query as the user typed it (#1175): spaces and tabs are part of
@@ -139,13 +178,22 @@ pub fn search_workspace_streaming_filtered<F>(
         .filter_entry(|entry| entry.depth() == 0 || !is_vcs_store(entry.file_name()))
         .build_parallel();
     let root = root.to_path_buf();
+    let skip_names: Arc<HashSet<std::ffi::OsString>> = Arc::new(
+        skip.iter()
+            .filter_map(|p| p.file_name().map(std::ffi::OsStr::to_os_string))
+            .collect(),
+    );
     walker.run(|| {
         let matcher = matcher.clone();
         let cancel = cancel.clone();
         let skip = skip.clone();
+        let skip_names = skip_names.clone();
         let filter = filter.clone();
         let root = root.clone();
         let mut on_batch = on_batch.clone();
+        // Reuse one 64 KiB searcher buffer per worker thread instead of
+        // allocating a fresh Searcher for every walked file.
+        let mut searcher = build_searcher();
         Box::new(move |entry| {
             if cancel.load(Ordering::Relaxed) {
                 return WalkState::Quit;
@@ -164,8 +212,12 @@ pub fn search_workspace_streaming_filtered<F>(
             }
             // Dirty files are searched from their in-memory buffer elsewhere;
             // skip the stale disk copy. Only pay the canonicalize syscall when
-            // there is actually something to skip.
-            if !skip.is_empty() && path.canonicalize().is_ok_and(|canon| skip.contains(&canon)) {
+            // the file shares a basename with a dirty buffer.
+            if !skip.is_empty()
+                && (skip.contains(path)
+                    || (path.file_name().is_some_and(|n| skip_names.contains(n))
+                        && path.canonicalize().is_ok_and(|canon| skip.contains(&canon))))
+            {
                 return WalkState::Continue;
             }
             let mut batch: Vec<SearchHit> = Vec::new();
@@ -176,7 +228,6 @@ pub fn search_workspace_streaming_filtered<F>(
                     batch: &mut batch,
                     cancel: Some(cancel.clone()),
                 };
-                let mut searcher = build_searcher();
                 let _ = searcher.search_path(&matcher, path, &mut sink);
             }
             if !batch.is_empty() {
