@@ -1,0 +1,2 @@
+fix: Agents: Review a Changed File and the AGENT LANE now show a file's first agent change: it diffs against what the file held before the agent wrote, labelled `(before <agent>)`, with its `+n −m` count (#1051).
+fix: That baseline is fixed when the agent's write lands (the open tab's text, else Local History, else the git index or `HEAD`, else empty for a file the agent created), so staging or committing the change later does not hide it, and a file croft has no record of says so instead of showing a guessed diff (#1051).
