@@ -1057,6 +1057,123 @@ fn a_go_work_workspace_lists_and_runs_every_module() {
 // Cargo workspace args, binary probing, and harness selection
 // ---------------------------------------------------------------------------
 
+/// Discovery, the tree, single-case and suite runs must all agree on
+/// the same ids even when both the library and integration test names
+/// occur in each member. Exercise Cargo's actual artifact and banner
+/// formats, including a package whose directory is named differently.
+#[test]
+fn cargo_workspace_targets_keep_results_and_reruns_separate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=[\"alpha\",\"b\"]\nresolver=\"2\"\n",
+    )
+    .unwrap();
+    for (dir, name, ok) in [("alpha", "alpha", true), ("b", "user-beta", false)] {
+        let member = root.join(dir);
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::create_dir_all(member.join("tests")).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            format!("[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"),
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"),format!("#[cfg(test)] mod tests {{ #[test] fn adds() {{ assert!({ok}, \"wrong sum\"); }} }}\n")).unwrap();
+        std::fs::write(member.join("tests/api.rs"), "#[test] fn adds() {}\n").unwrap();
+    }
+    let names = [
+        "alpha/lib::tests::adds",
+        "alpha/tests/api::adds",
+        "user-beta/lib::tests::adds",
+        "user-beta/tests/api::adds",
+    ];
+    let (mut listed, ok) = discovery_of(root);
+    assert_eq!(ok, Some(Some(true)));
+    listed.sort();
+    assert_eq!(listed, names);
+    let mut panel = TestingPanel::new();
+    for response in run_raw(root, None, run_all) {
+        match response {
+            TestResponse::CargoTarget(target, source) => panel.record_cargo_target(target, source),
+            TestResponse::Case(case) => panel.apply_case(case),
+            TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+            _ => {}
+        }
+    }
+    assert_eq!(panel.counts(), (3, 1, 0));
+    assert!(panel.failure(names[0]).is_none());
+    assert!(
+        panel
+            .failure_reason(names[2])
+            .unwrap()
+            .contains("wrong sum")
+    );
+    for name in names {
+        let file = panel.cargo_source(name).unwrap();
+        assert_eq!(
+            panel.case_at_file("adds", Some(file)).as_deref(),
+            Some(name)
+        );
+    }
+    let (one, _) = collect_responses(root, None, |r, t| {
+        assert!(run_one_case_seen(r, t, Runner::Cargo, names[0]));
+    });
+    assert_eq!(one, [(names[0].to_owned(), TestStatus::Passed)]);
+    for (suite, i, status) in [
+        ("user-beta/lib::tests", 2, TestStatus::Failed),
+        ("alpha/tests/api", 1, TestStatus::Passed),
+    ] {
+        let (ran, _) = collect_responses(root, None, |r, t| run_filter_in(r, t, suite, true, None));
+        assert_eq!(ran, [(names[i].to_owned(), status)]);
+    }
+    panel.reset();
+    assert_eq!(panel.cargo_source(names[0]), None);
+}
+
+/// Explicit Cargo scopes never fan out to the full workspace (#1364).
+#[test]
+fn cargo_scoped_reruns_select_one_package_and_target() {
+    let workspace = package_and_workspace();
+    let name = "my-crate/bin/tool::module::adds";
+    let args = cargo_one_args(name);
+    assert_eq!(
+        workspace_args(workspace.path(), &args),
+        [
+            "test",
+            "--color=never",
+            "-p",
+            "my-crate",
+            "--bin",
+            "tool",
+            "--",
+            "module::adds",
+            "--exact"
+        ]
+    );
+    let scope = CoverageScope {
+        name: name.into(),
+        exact: true,
+        suite: false,
+        file: None,
+    };
+    assert_eq!(
+        coverage_scope_args(Runner::Cargo, &scope),
+        [
+            "-p",
+            "my-crate",
+            "--bin",
+            "tool",
+            "--",
+            "module::adds",
+            "--exact"
+        ]
+    );
+    assert!(cargo_selection("src/lib.rs - foo (line 4)").is_none());
+    assert!(cargo_selection("abc/tests/--all::adds").is_none());
+    assert!(cargo_selection("tests::adds").is_none());
+}
+
 /// #1508: workspace roots (mixed package+workspace and virtual) inject
 /// `--workspace` into test/build/llvm-cov commands, while solo packages,
 /// `--version` probes, malformed manifests, and missing manifests do not.
@@ -1256,6 +1373,25 @@ fn source_file_picks_matching_lib_integration_and_renamed_harness() {
     )
     .unwrap();
 
+    let (mut listed, _) = discovery_of(tmp.path());
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "dup/lib::tests::same_name",
+            "dup/tests/integ::same_name",
+            "dup/tests/renamed_harness::same_name"
+        ]
+    );
+    let picked =
+        build_test_binary(tmp.path(), "dup/tests/renamed_harness::same_name", None).unwrap();
+    assert!(
+        picked
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("renamed_harness")
+    );
     for (rel, prefix) in [
         ("tests/integ.rs", "integ"),
         ("src/lib.rs", "dup"),

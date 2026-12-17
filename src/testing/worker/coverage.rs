@@ -80,6 +80,25 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
                     filter.to_string(),
                 ];
             }
+            if let Some(target) = cargo_selection(name) {
+                let mut args = target
+                    .flags
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !target.filter.is_empty() {
+                    args.push(String::from("--"));
+                    args.push(if scope.suite {
+                        crate::testing::suite_pattern(target.filter)
+                    } else {
+                        target.filter.to_owned()
+                    });
+                    if scope.exact {
+                        args.push(String::from("--exact"));
+                    }
+                }
+                return args;
+            }
             let name = if scope.suite {
                 crate::testing::suite_pattern(name)
             } else {
@@ -303,7 +322,18 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             run_vitest(tx, root, &args)
         }
         Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
-        Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
+        Runner::Cargo => {
+            let target = scope.and_then(|s| cargo_selection(&s.name));
+            run_streaming(tx, cargo_cmd(root, &args), |line| {
+                let Some(mut case) = parse_test_line(line) else {
+                    return Vec::new();
+                };
+                if let Some(selection) = &target {
+                    case.name = format!("{}::{}", selection.target, case.name);
+                }
+                vec![case]
+            })
+        }
         Runner::Go => run_go(tx, root, &args),
         Runner::Codeql => None,
     }
