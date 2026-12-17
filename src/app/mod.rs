@@ -1799,6 +1799,8 @@ pub struct App {
     indent_guides_enabled: bool,
     /// Home walks back one wrapped row per press (`home_walks_wrapped_rows`).
     home_walks_rows: bool,
+    /// Global soft-wrap default, before language and tab overrides.
+    word_wrap: crate::prefs::WordWrap,
     /// Bracket-pair colorization (#131): on by default, copied to every
     /// open tab by `apply_view_prefs` like the indent guides.
     bracket_colors_enabled: bool,
@@ -4088,6 +4090,7 @@ impl App {
             provenance_overlay: false,
             indent_guides_enabled: !built.disable_indent_guides,
             home_walks_rows: built.home_walks_wrapped_rows,
+            word_wrap: built.word_wrap,
             bracket_colors_enabled: !built.disable_bracket_colors,
             whitespace_mode: crate::widgets::editor::WhitespaceMode::from_pref(
                 &built.render_whitespace,
@@ -5083,7 +5086,14 @@ impl App {
             for ed in &mut group.editors {
                 ed.show_indent_guides = self.indent_guides_enabled;
                 ed.show_bracket_colors = self.bracket_colors_enabled;
-                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, editor_scope_id(ed));
+                let scope = editor_scope_id(ed);
+                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, scope);
+                ed.set_wrap_default(
+                    langs
+                        .get(scope)
+                        .and_then(|p| p.word_wrap)
+                        .unwrap_or(self.word_wrap),
+                );
                 ed.home_walks_rows = self.home_walks_rows;
                 ed.rulers.clone_from(&self.rulers);
                 ed.line_numbers = self.line_numbers;

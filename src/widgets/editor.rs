@@ -939,9 +939,11 @@ pub struct Editor {
     /// trailers and line coverage, set by the app when a run lands. Each
     /// line paints only while it still matches the text that ran.
     pub live_run: Option<crate::live_run::View>,
+    /// User or language default, kept separate from a tab's Alt+Z override.
+    wrap_default: crate::prefs::WordWrap,
     /// Per-tab override for soft-wrap (VS Code "View: Toggle Word Wrap",
     /// Alt+Z). `None` means follow the language default (`wrap_enabled`
-    /// wraps Markdown only); `Some(true)`/`Some(false)` force it on/off for
+    /// wraps Markdown only in auto mode); `Some(true)`/`Some(false)` force it on/off for
     /// this buffer. Reset to `None` on every `open` so each file starts at
     /// its language default.
     wrap_override: Option<bool>,
@@ -1392,6 +1394,7 @@ impl Editor {
             diff_ws_default: crate::widgets::diff::DiffWhitespace::default(),
             inline_values: std::collections::BTreeMap::new(),
             live_run: None,
+            wrap_default: crate::prefs::WordWrap::Auto,
             wrap_override: None,
             highlights: Vec::new(),
             log_spans: std::collections::HashMap::new(),

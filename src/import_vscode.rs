@@ -363,6 +363,19 @@ const SETTINGS: &[SettingMap] = &[
         convert: as_bool,
     },
     SettingMap {
+        vscode: "editor.wordWrap",
+        croft: "word_wrap",
+        convert: |v| match v.as_str()? {
+            "on" | "off" => Some(v.clone()),
+            _ => None,
+        },
+    },
+    SettingMap {
+        vscode: "editor.minimap.enabled",
+        croft: "layout",
+        convert: |v| Some(serde_json::json!({"minimap": v.as_bool()?})),
+    },
+    SettingMap {
         vscode: "editor.renderWhitespace",
         croft: "render_whitespace",
         convert: as_whitespace_mode,
@@ -1577,6 +1590,24 @@ pub fn apply_into_dirs(
             };
             let mut changed = false;
             for (key, value) in &report.settings {
+                // The minimap is one member of layout, not a request to
+                // replace the user's other Customize Layout settings.
+                if key == "layout"
+                    && let (Some(Value::Object(current)), Some(incoming)) =
+                        (existing.get_mut(key), value.get("minimap"))
+                {
+                    match current.get("minimap") {
+                        Some(kept) if kept != incoming => report.conflicts.push(format!(
+                            "config.json layout.minimap: kept {kept}, VS Code had {incoming}"
+                        )),
+                        Some(_) => {}
+                        None => {
+                            current.insert("minimap".into(), incoming.clone());
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 if key == "languages"
                     && let (Some(Value::Object(current)), Value::Object(imported)) =
                         (existing.get_mut(key), value)
@@ -1833,6 +1864,48 @@ mod tests {
             .collect();
         mapped.insert("files.autoSave");
         assert_eq!(documented, mapped);
+    }
+
+    /// #946: import the simple wrap modes and merge the minimap flag
+    /// without overwriting existing layout settings or an explicit choice.
+    #[test]
+    fn imports_wrap_and_minimap_into_an_existing_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"layout":{"status_bar":false}}"#).unwrap();
+        let mut report = Report::default();
+        convert_settings(
+            &json!({
+                "editor.wordWrap":"on",
+                "[markdown]":{"editor.wordWrap":"off"},
+                "editor.minimap.enabled":false,
+            }),
+            &mut report,
+        );
+        assert!(report.unmapped_settings.is_empty());
+        apply_into(dir.path(), &mut report).unwrap();
+        let prefs = crate::prefs::Prefs::load(&path).unwrap();
+        assert_eq!(prefs.word_wrap, crate::prefs::WordWrap::On);
+        assert_eq!(
+            prefs.languages["markdown"].word_wrap,
+            Some(crate::prefs::WordWrap::Off)
+        );
+        assert!(!prefs.layout.minimap && !prefs.layout.status_bar);
+
+        let mut other = Report::default();
+        convert_settings(
+            &json!({"editor.minimap.enabled":true,"editor.wordWrap":"bounded"}),
+            &mut other,
+        );
+        assert!(
+            other
+                .unmapped_settings
+                .iter()
+                .any(|s| s.contains("bounded"))
+        );
+        apply_into(dir.path(), &mut other).unwrap();
+        assert!(other.conflicts.iter().any(|s| s.contains("layout.minimap")));
+        assert!(!crate::prefs::Prefs::load(&path).unwrap().layout.minimap);
     }
 
     /// #1010, #1400, #1432, #1524: scalar/negated/list setting conversions
