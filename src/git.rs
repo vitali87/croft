@@ -256,6 +256,25 @@ pub fn repo_toplevel(dir: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Distinguish a new file from a failed blob or filter read. A symbolic
+/// HEAD with no matching branch is an unborn branch, including a new repo.
+pub fn absent_at_head(root: &Path, rel: &str) -> bool {
+    match run_git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", rel],
+    ) {
+        Ok(rows) => rows.is_empty(),
+        Err(_) => run_git(root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|branch| {
+            branch.starts_with("refs/heads/")
+                && run_git(
+                    root,
+                    &["for-each-ref", "--format=%(refname)", "--", &branch],
+                )
+                .is_ok_and(|rows| rows.is_empty())
+        }),
+    }
+}
+
 fn run_git(path: &Path, args: &[&str]) -> std::io::Result<String> {
     let path_str = path
         .to_str()

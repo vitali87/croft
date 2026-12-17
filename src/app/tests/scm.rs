@@ -1371,6 +1371,50 @@ fn revert_hunk_anchors_on_a_trailing_deletion_not_the_edit_above_it() {
 }
 
 #[test]
+fn a_new_staged_file_has_addition_bars_before_the_first_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git_ok(root, &["init", "-q"]);
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    for row in 0..2 {
+        assert!(matches!(
+            app.editor.current_git_mark_at(row),
+            Some(crate::widgets::editor::GitMark::Added { staged: true })
+        ));
+    }
+}
+
+#[test]
+fn unstaged_deletion_refuses_a_different_head_line_at_the_same_bar() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\nD\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    std::fs::write(&f, "A\nZ\nC\nD\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    std::fs::write(&f, "A\nC\nD\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    app.editor.cursor_row = 1;
+    assert!(matches!(
+        app.editor.current_git_mark_at(1),
+        Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+    ));
+    assert!(app.editor_hunk_patch_at_caret().is_err());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "A\nC\nD\n");
+}
+
+#[test]
 fn unstaged_deletion_above_the_caret_does_not_revert_a_staged_tail() {
     let tmp = make_committed_repo();
     let root = tmp.path();

@@ -664,15 +664,18 @@ impl App {
                             physical.strip_prefix(root).ok()?
                         }
                         .to_str()?;
-                        Some((
-                            crate::git::read_bytes_at_head(root, rel)
-                                .ok()
-                                .and_then(decode),
-                            crate::git::read_bytes_at_index(root, rel)
-                                .ok()
-                                .flatten()
-                                .and_then(decode),
-                        ))
+                        let index = crate::git::read_bytes_at_index(root, rel)
+                            .ok()
+                            .flatten()
+                            .and_then(decode);
+                        let head = match crate::git::read_bytes_at_head(root, rel) {
+                            Ok(bytes) => decode(bytes),
+                            Err(_) if index.is_some() && crate::git::absent_at_head(root, rel) => {
+                                Some(Default::default())
+                            }
+                            Err(_) => None,
+                        };
+                        Some((head, index))
                     })
                     .unwrap_or_default();
                 let _ = tx.send_to_ui(GutterReply {
@@ -3767,32 +3770,6 @@ impl App {
                 // any length, and anchor on the run itself so the hunk
                 // picked is the one under the bar, not an edit or
                 // replacement sitting in or above it.
-                if matches!(
-                    mark,
-                    crate::widgets::editor::GitMark::Deleted { staged: false }
-                ) {
-                    // An unstaged deletion ABOVE the caret may hide a
-                    // staged EOF deletion. In that case reverting the
-                    // trailing HEAD run would restore a different line.
-                    let count = data.rows.len() - i - 1;
-                    let same_tail = crate::git::read_bytes_at_index(&self.scm_root(), &rel)
-                        .ok()
-                        .flatten()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                        .is_some_and(|index| {
-                            index.lines().rev().take(count).eq(data
-                                .left_lines
-                                .iter()
-                                .rev()
-                                .take(count)
-                                .map(String::as_str))
-                        });
-                    if !same_tail {
-                        return Err(
-                            "The trailing deletion is staged or no longer matches the gutter",
-                        );
-                    }
-                }
                 at = i + 1;
                 true
             } else {
@@ -3807,7 +3784,39 @@ impl App {
             );
         }
         let range = data.hunk_range_at(at).ok_or("No change at the cursor")?;
-        Ok((rel.clone(), data.hunk_patch(&rel, range)))
+        let patch = data.hunk_patch(&rel, range);
+        if matches!(
+            mark,
+            crate::widgets::editor::GitMark::Deleted { staged: false }
+        ) {
+            // A staged substitution can make two different deletions land at
+            // the same bar. Only apply a HEAD patch that also describes the
+            // index-relative hunk shown by the gutter, including its anchor.
+            let refusal = "The deletion against HEAD no longer matches the gutter";
+            let index = crate::git::read_bytes_at_index(&self.scm_root(), &rel)
+                .ok()
+                .flatten()
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or(refusal)?;
+            if index != head {
+                let shown = crate::widgets::diff::DiffData::build_with_byte_check(
+                    PathBuf::from(&rel),
+                    PathBuf::from(&rel),
+                    index.lines().map(str::to_owned).collect(),
+                    disk.lines().map(str::to_owned).collect(),
+                    Some(&index),
+                    Some(&disk),
+                );
+                if !matches!(shown.rows.get(at), Some(DiffRow::Removed { .. }))
+                    || shown
+                        .hunk_range_at(at)
+                        .is_none_or(|r| shown.hunk_patch(&rel, r) != patch)
+                {
+                    return Err(refusal);
+                }
+            }
+        }
+        Ok((rel, patch))
     }
 
     /// The workspace-relative path + patch for the SELECTED lines of the
