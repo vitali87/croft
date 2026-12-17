@@ -1076,23 +1076,18 @@ impl App {
                 self.editor.reveal_comment_box(id);
             }
             self.editor.comment_waiting = self.reply_waiting;
-            // Drafts of boxes that no longer exist go with them.
-            {
-                let ids: Vec<u64> = self.editor.comment_boxes.iter().map(|b| b.id).collect();
-                self.editor.reply_drafts.retain(|id, _| ids.contains(id));
-            }
-            // A focused box that vanished (ignored elsewhere, cleared, or
-            // re-anchored away) releases the keyboard back to the buffer.
+            // Review boxes are loaded one file at a time. Losing sight of
+            // a thread must not discard a reply while its file is hidden.
             if let Some(focus) = &self.editor.comment_focus
                 && !self.editor.comment_boxes.iter().any(|b| b.id == focus.id)
             {
-                self.editor.comment_focus = None;
+                self.editor.release_comment_focus();
             }
             for group in self.editor_layout.inactive_groups_mut() {
                 for ed in &mut group.editors {
                     ed.stream_stop_line = None;
                     ed.comment_boxes.clear();
-                    ed.comment_focus = None;
+                    ed.release_comment_focus();
                 }
             }
             // Render the editor group layout tree. The active group is hoisted

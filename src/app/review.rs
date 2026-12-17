@@ -810,6 +810,7 @@ impl App {
     /// from the local snapshot (the next poll would resurrect it otherwise
     /// only if the pilot still had it).
     pub(super) fn ignore_comment_box(&mut self, id: u64) {
+        self.editor.reply_drafts.remove(&id);
         // A note's ✕ resolves it (and a resolved note's reopens it): notes
         // are shared, so dismissing one is a decision for everyone.
         if self.change_note_box(id, |n| n.resolved = !n.resolved) {

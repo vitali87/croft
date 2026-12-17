@@ -90,6 +90,11 @@ impl Pilot {
     /// background thread. A replacement may start immediately.
     pub(crate) fn retire(&self) {
         history::retire(&self.stop);
+        // A replacement may start immediately. No old delta can enter
+        // between cancelling the old stream and reverting its open edit.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        revert_region(&mut st);
     }
 
     /// Tear the seat down: leave no stream badge behind, hang up, then reap.
@@ -101,18 +106,14 @@ impl Pilot {
     /// detached, not joined, because a mid-stream HTTP read can take minutes
     /// — the armed `cancelled` flag guarantees it applies nothing more.
     pub(crate) fn shutdown(self) {
+        self.retire();
         let Pilot {
-            state,
+            state: _,
             sink,
             turn_rx: _,
-            stop,
+            stop: _,
             transport,
         } = self;
-        {
-            let mut st = state.lock().unwrap();
-            revert_region(&mut st);
-        }
-        history::retire(&stop);
         match transport {
             Transport::Claude {
                 mut guard,
@@ -139,8 +140,6 @@ impl Pilot {
                 let _ = reader.join();
             }
             Transport::Local { pump } => {
-                // Nothing from a still-draining stream may land after this.
-                state.lock().unwrap().cancelled = true;
                 drop(sink); // closes the turn queue; the worker exits after its stream
                 let _ = pump.join();
             }
