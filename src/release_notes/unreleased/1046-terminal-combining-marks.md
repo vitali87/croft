@@ -1,0 +1,1 @@
+fix: Integrated terminal panes now preserve Unicode combining marks (`cell.zerowidth()`) when rendering cells, drawing sticky command headers, and exporting text/scrollback (`grid_lines_ansi`, Open Scrollback in Editor, Find), fixing Devanagari/Indic/Thai/Arabic scripts and decomposed (NFD) accents such as macOS filenames (`café`, `Tiếng Việt`) (#1046).

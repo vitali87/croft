@@ -1922,15 +1922,33 @@ impl App {
     }
 
     /// The char index in `text` whose grid column covers `col` (the last
-    /// char whose start column is <= col), for word motions over the
-    /// spacer-skipped row text.
+    /// cell whose start column is <= col), for word motions over the
+    /// spacer-skipped row text. A cell's combining marks share its column
+    /// (#1046), so this is the cell's base char, never one of its marks.
     pub(super) fn char_idx_at_col(colmap: &[usize], col: u16) -> usize {
         let col = col as usize;
-        match colmap.binary_search(&col) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
+        let covering = colmap.partition_point(|&c| c <= col);
+        let Some(&cell) = colmap[..covering].last().or(colmap.first()) else {
+            return 0;
+        };
+        colmap.partition_point(|&c| c < cell)
+    }
+
+    /// Whether each char of a row's text is part of a word for the
+    /// copy-mode motions. A combining mark shares its base char's cell
+    /// (#1046) and takes its base's class, so a decomposed accent inside
+    /// a word (`a\u{301}bc`) does not split it.
+    fn copy_mode_word_chars(text: &str, colmap: &[usize]) -> Vec<bool> {
+        let mut words: Vec<bool> = Vec::with_capacity(colmap.len());
+        for (i, ch) in text.chars().enumerate() {
+            let is_mark = i > 0 && colmap.get(i) == colmap.get(i - 1);
+            let word = match words.last() {
+                Some(&base) if is_mark => base,
+                _ => crate::widgets::terminal::is_terminal_word_char(ch),
+            };
+            words.push(word);
         }
+        words
     }
 
     pub(super) fn handle_terminal_copy_mode_key(&mut self, key: KeyEvent) {
@@ -1969,7 +1987,6 @@ impl App {
         let half = (rows as i32 / 2).max(1);
         let page = (rows as i32 - 1).max(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let word = crate::widgets::terminal::is_terminal_word_char;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.terminal_copy_mode = Some(st);
@@ -2038,12 +2055,12 @@ impl App {
             KeyCode::PageDown => st.line = (st.line + page).min(bottom),
             KeyCode::Char('w') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
-                while i < chars.len() && word(chars[i]) {
+                while i < word.len() && word[i] {
                     i += 1;
                 }
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Trailing blanks reach the row's end: wrap to the next row
@@ -2057,7 +2074,7 @@ impl App {
             }
             KeyCode::Char('b') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 if i == 0 {
                     if st.line > top {
@@ -2072,10 +2089,10 @@ impl App {
                     }
                 } else {
                     i -= 1;
-                    while i > 0 && !word(chars[i]) {
+                    while i > 0 && !word[i] {
                         i -= 1;
                     }
-                    while i > 0 && word(chars[i - 1]) {
+                    while i > 0 && word[i - 1] {
                         i -= 1;
                     }
                     st.col = colmap.get(i).map_or(0, |&c| c as u16);
@@ -2083,11 +2100,11 @@ impl App {
             }
             KeyCode::Char('e') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let content = text.trim_end().chars().count();
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 i += 1;
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Past the last word on this row (the scan ran into the
@@ -2103,13 +2120,13 @@ impl App {
                     let mut line = st.line + 1;
                     while line <= bottom {
                         let (ntext, ncolmap) = self.terminal().row_text(line);
-                        let nchars: Vec<char> = ntext.chars().collect();
+                        let nword = Self::copy_mode_word_chars(&ntext, &ncolmap);
                         let mut j = 0;
-                        while j < nchars.len() && !word(nchars[j]) {
+                        while j < nword.len() && !nword[j] {
                             j += 1;
                         }
-                        if j < nchars.len() && word(nchars[j]) {
-                            while j + 1 < nchars.len() && word(nchars[j + 1]) {
+                        if j < nword.len() && nword[j] {
+                            while j + 1 < nword.len() && nword[j + 1] {
                                 j += 1;
                             }
                             landed = Some((line, ncolmap.get(j).map_or(0, |&c| c as u16)));
@@ -2119,10 +2136,10 @@ impl App {
                     }
                     (st.line, st.col) = landed.unwrap_or((st.line + 1, 0));
                 } else {
-                    while i + 1 < chars.len() && word(chars[i + 1]) {
+                    while i + 1 < word.len() && word[i + 1] {
                         i += 1;
                     }
-                    if i < chars.len() {
+                    if i < word.len() {
                         st.col = colmap.get(i).map_or(last_col, |&c| c as u16);
                     }
                 }

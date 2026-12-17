@@ -252,6 +252,7 @@ impl Widget for &mut PtyTerminal {
         let tones = crate::theme::tones(self.theme);
         let grid = term.grid();
         for y in 0..rows {
+            let mut sym_buf = String::new();
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
             // (the same text the find bar searched); the colmap translates
@@ -301,10 +302,13 @@ impl Widget for &mut PtyTerminal {
                                 span[col] = 1;
                             }
                         }
-                        for (j, c) in h.label.chars().skip(h.typed).enumerate() {
-                            if let Some(&col) = colmap.get(h.start + j) {
-                                span[col] = 2;
-                                label[col] = c;
+                        if let Some(&start_col) = colmap.get(h.start) {
+                            for (j, c) in h.label.chars().skip(h.typed).enumerate() {
+                                let col = start_col + j;
+                                if col < cols as usize {
+                                    span[col] = 2;
+                                    label[col] = c;
+                                }
                             }
                         }
                     }
@@ -406,6 +410,7 @@ impl Widget for &mut PtyTerminal {
             for x in 0..cols {
                 let cell = &grid_row[Column(x as usize)];
                 let mut display_char = cell_glyph(cell.c);
+                let mut glyph_overridden = false;
                 let mut style = Style::default();
                 if let Some(c) = ansi_to_ratatui(cell.fg, &self.palette) {
                     style = style.fg(c);
@@ -442,6 +447,7 @@ impl Widget for &mut PtyTerminal {
                 if flags.contains(Flags::HIDDEN) {
                     style = style.add_modifier(Modifier::HIDDEN);
                     display_char = ' ';
+                    glyph_overridden = true;
                 }
                 // Trigger highlight: the user's per-trigger colours over the
                 // matched span. Cursor / selection / find / quick-select all
@@ -457,6 +463,7 @@ impl Widget for &mut PtyTerminal {
                     }
                     if cell.mask {
                         display_char = crate::triggers::MASK;
+                        glyph_overridden = true;
                     }
                 }
                 // Annotated spans: amber + underline, under the cursor /
@@ -533,6 +540,7 @@ impl Widget for &mut PtyTerminal {
                                 && lc != '\0'
                             {
                                 display_char = lc;
+                                glyph_overridden = true;
                             }
                             style = Style::default()
                                 .fg(Color::Black)
@@ -556,8 +564,24 @@ impl Widget for &mut PtyTerminal {
                 let target_x = inner.x + x;
                 let target_y = inner.y + y;
                 let target = &mut buf[(target_x, target_y)];
-                let mut tmp = [0u8; 4];
-                target.set_symbol(display_char.encode_utf8(&mut tmp));
+                // Preserve combining marks stored in `cell.zerowidth()` (#1046)
+                // unless the glyph was masked, concealed, or replaced by a hint.
+                if !glyph_overridden
+                    && let Some(marks) = cell.zerowidth()
+                    && !marks.is_empty()
+                {
+                    sym_buf.clear();
+                    sym_buf.push(display_char);
+                    for &m in marks {
+                        if !m.is_control() {
+                            sym_buf.push(m);
+                        }
+                    }
+                    target.set_symbol(&sym_buf);
+                } else {
+                    let mut tmp = [0u8; 4];
+                    target.set_symbol(display_char.encode_utf8(&mut tmp));
+                }
                 target.set_style(style);
             }
         }
@@ -758,17 +782,8 @@ impl Widget for &mut PtyTerminal {
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();
-                let mut xw = inner.x + 1;
-                for ch in label.chars() {
-                    if xw + 1 >= inner.x + inner.width {
-                        break;
-                    }
-                    let cell = &mut buf[(xw, inner.y)];
-                    let mut tmpc = [0u8; 4];
-                    cell.set_symbol(ch.encode_utf8(&mut tmpc));
-                    cell.set_style(command_style);
-                    xw += 1;
-                }
+                let max_w = inner.width.saturating_sub(2) as usize;
+                let (xw, _) = buf.set_stringn(inner.x + 1, inner.y, &label, max_w, command_style);
                 let right = format!(" \u{2191} {display_offset} ");
                 let rw = right.chars().count() as u16;
                 if xw + rw < inner.x + inner.width {

@@ -6448,3 +6448,41 @@ fn unauthenticated_osc133_blocks_history_and_requires_rerun_confirmation() {
         "echo SAFE_PREVIEW"
     );
 }
+
+/// #1046: a row's text carries each cell's combining marks, and a mark is
+/// part of its base char's word. A decomposed accent inside a word
+/// (`a` + U+0301) must not split it for `w` and `b`, and `b` from the
+/// accented first cell still wraps to the row above.
+#[test]
+fn copy_mode_word_motions_keep_a_combining_mark_inside_its_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Terminal);
+    app.terminals[0].feed_bytes_for_test("\r\nxy\r\na\u{301}bc def".as_bytes());
+    app.open_terminal_copy_mode();
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('0'), KeyModifiers::NONE));
+    let accent_row = app.terminal_copy_mode.as_ref().unwrap().line;
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('w'), KeyModifiers::NONE));
+    let st = app.terminal_copy_mode.as_ref().unwrap();
+    assert_eq!(
+        (st.line, st.col),
+        (accent_row, 4),
+        "w from the accented word lands on 'def', not inside the word"
+    );
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('h'), KeyModifiers::NONE));
+    assert_eq!(app.terminal_copy_mode.as_ref().unwrap().col, 2, "on 'c'");
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(
+        app.terminal_copy_mode.as_ref().unwrap().col,
+        0,
+        "b from 'c' goes back to the accented 'a', the word's start"
+    );
+    app.handle_terminal_copy_mode_key(key(KeyCode::Char('b'), KeyModifiers::NONE));
+    let st = app.terminal_copy_mode.as_ref().unwrap();
+    assert_eq!(
+        (st.line, st.col),
+        (accent_row - 1, 1),
+        "b from the accented first cell wraps to the end of the row above"
+    );
+}
