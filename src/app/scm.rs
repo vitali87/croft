@@ -303,9 +303,14 @@ impl App {
             // an idle tick, so nothing arrives and the idle sweep still
             // shells out nothing.
             if arrived {
-                self.git_gutter_gen = self.git_gutter_gen.wrapping_add(1);
-                self.git_gutter_in_flight.clear();
                 let ws_root = ws_root.to_path_buf();
+                // Leave other workspaces' requests alone. A stale reply
+                // frees its slot before the next refresh starts.
+                for ((path, _), ticket) in &mut self.git_gutter_in_flight {
+                    if self.roots.owning_root(path).is_some_and(|r| r == ws_root) {
+                        *ticket = None;
+                    }
+                }
                 for group in self.editor_layout.all_groups_mut(&mut self.editor) {
                     for ed in &mut group.editors {
                         let owned = ed
@@ -563,11 +568,10 @@ impl App {
     fn drain_gutter_replies(&mut self) -> bool {
         let mut changed = false;
         while let Ok(reply) = self.git_gutter_rx.try_recv() {
-            if reply.generation != self.git_gutter_gen {
+            let key = (reply.path.clone(), reply.encoding);
+            if self.git_gutter_in_flight.remove(&key) != Some(Some(reply.generation)) {
                 continue;
             }
-            self.git_gutter_in_flight
-                .remove(&(reply.path.clone(), reply.encoding));
             for ed in self
                 .editor_layout
                 .all_groups_mut(&mut self.editor)
@@ -593,6 +597,7 @@ impl App {
         if crate::startup_gate::first_frame_pending() {
             return changed;
         }
+        let generation = self.git_gutter_gen.wrapping_add(1);
         let mut pending = Vec::new();
         for ed in self
             .editor_layout
@@ -610,13 +615,13 @@ impl App {
             let enc = ed.encoding;
             if self
                 .git_gutter_in_flight
-                .iter()
+                .keys()
                 .any(|(p, e)| p == path && *e == enc.name())
             {
                 continue;
             }
             self.git_gutter_in_flight
-                .insert((path.to_path_buf(), enc.name()));
+                .insert((path.to_path_buf(), enc.name()), Some(generation));
             pending.push((path.to_path_buf(), enc));
         }
         if pending.is_empty() {
@@ -630,7 +635,7 @@ impl App {
                 (ws.to_path_buf(), repo)
             })
             .collect();
-        let generation = self.git_gutter_gen;
+        self.git_gutter_gen = generation;
         let tx = self.git_gutter_tx.clone();
         let fetch = move || {
             for (path, enc) in pending {
@@ -686,7 +691,8 @@ impl App {
                 .spawn(fetch)
                 .is_err()
             {
-                self.git_gutter_in_flight.clear();
+                self.git_gutter_in_flight
+                    .retain(|_, ticket| *ticket != Some(generation));
             }
             changed
         }
@@ -3761,6 +3767,32 @@ impl App {
                 // any length, and anchor on the run itself so the hunk
                 // picked is the one under the bar, not an edit or
                 // replacement sitting in or above it.
+                if matches!(
+                    mark,
+                    crate::widgets::editor::GitMark::Deleted { staged: false }
+                ) {
+                    // An unstaged deletion ABOVE the caret may hide a
+                    // staged EOF deletion. In that case reverting the
+                    // trailing HEAD run would restore a different line.
+                    let count = data.rows.len() - i - 1;
+                    let same_tail = crate::git::read_bytes_at_index(&self.scm_root(), &rel)
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .is_some_and(|index| {
+                            index.lines().rev().take(count).eq(data
+                                .left_lines
+                                .iter()
+                                .rev()
+                                .take(count)
+                                .map(String::as_str))
+                        });
+                    if !same_tail {
+                        return Err(
+                            "The trailing deletion is staged or no longer matches the gutter",
+                        );
+                    }
+                }
                 at = i + 1;
                 true
             } else {

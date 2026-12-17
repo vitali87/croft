@@ -78,9 +78,10 @@ impl Editor {
         };
         self.cursor_row = target_line;
         self.cursor_col = floor_grapheme_col(&self.lines[target_line], target_col);
-        self.end_caret_action();
-        // A click is a deliberate reposition; any multi-cursor session ends.
+        // A click is a deliberate reposition; any multi-cursor session ends
+        // before pruning tracked auto-closers against the surviving caret.
         self.carets.clear();
+        self.end_caret_action();
     }
 
     pub fn buffer_pos_at(&self, col: u16, row: u16) -> Option<(usize, usize)> {

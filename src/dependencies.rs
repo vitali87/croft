@@ -54,6 +54,70 @@ pub fn detect_ecosystems(root: &Path) -> Vec<Ecosystem> {
     found
 }
 
+/// The manifests and lockfiles at the workspace root whose save or on-disk
+/// change refreshes the Explorer's Dependencies view (#1074). A `Cargo.toml`
+/// below the root counts too (a workspace member), see
+/// [`is_manifest_or_lockfile`].
+pub const ROOT_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "pyproject.toml",
+    "requirements.txt",
+    "uv.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "go.mod",
+    "go.sum",
+];
+
+/// [`ROOT_MANIFESTS`] as paths under `root`, present or not: the filesystem
+/// poll stamps them so a manifest written where no watch reaches still
+/// refreshes the Dependencies view (#1074).
+pub fn root_manifest_paths(root: &Path) -> Vec<PathBuf> {
+    ROOT_MANIFESTS.iter().map(|name| root.join(name)).collect()
+}
+
+/// Whether `path` is a dependency manifest or lockfile under `root` whose save
+/// or on-disk change should refresh the Explorer's Dependencies view (#1074).
+pub fn is_manifest_or_lockfile(root: &Path, path: &Path) -> bool {
+    let rel_buf;
+    let rel = match path.strip_prefix(root) {
+        Ok(r) => r,
+        Err(_) => {
+            let Ok(c_root) = root.canonicalize() else {
+                return false;
+            };
+            let c_path = path.canonicalize().ok().or_else(|| {
+                let parent = path.parent()?.canonicalize().ok()?;
+                Some(parent.join(path.file_name()?))
+            });
+            let Some(c_path) = c_path else {
+                return false;
+            };
+            let Ok(stripped) = c_path.strip_prefix(&c_root) else {
+                return false;
+            };
+            rel_buf = stripped.to_path_buf();
+            rel_buf.as_path()
+        }
+    };
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let at_root = rel.parent().is_none_or(|p| p.as_os_str().is_empty());
+    if name == "Cargo.toml" {
+        // Workspace member Cargo.toml files also affect `cargo metadata`.
+        return true;
+    }
+    at_root && ROOT_MANIFESTS.contains(&name)
+}
+
 /// Resolve the workspace's dependency set off the render thread, across every
 /// detected ecosystem. Each ecosystem contributes a sorted, de-duplicated block
 /// and the blocks concatenate in [`Ecosystem`] order. An empty vec means the

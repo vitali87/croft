@@ -1370,6 +1370,30 @@ fn revert_hunk_anchors_on_a_trailing_deletion_not_the_edit_above_it() {
     );
 }
 
+#[test]
+fn unstaged_deletion_above_the_caret_does_not_revert_a_staged_tail() {
+    let tmp = make_committed_repo();
+    let root = tmp.path();
+    let f = root.join("letters.txt");
+    std::fs::write(&f, "A\nB\nC\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "letters"]);
+    std::fs::write(&f, "A\nZ\nB\n").unwrap();
+    git_ok(root, &["add", "letters.txt"]);
+    std::fs::write(&f, "A\nB\n").unwrap();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.sync_git_gutters();
+    app.editor.cursor_row = 1;
+    assert!(matches!(
+        app.editor.current_git_mark_at(1),
+        Some(crate::widgets::editor::GitMark::Deleted { staged: false })
+    ));
+    assert!(app.editor_hunk_patch_at_caret().is_err());
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "A\nB\n");
+}
+
 /// Round 6: the trailing run must be a pure deletion — a Replaced row at
 /// EOF is not the caret's deletion. HEAD A B C, index A Z B C (Z staged),
 /// disk A B X (X replaces C unstaged): the bar on B marks the deletion of

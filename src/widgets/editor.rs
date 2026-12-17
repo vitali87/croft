@@ -19,6 +19,17 @@ pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
 
+/// An auto-inserted closing bracket or quote eligible for type-over (#986).
+/// Tracked while edits stay inside `(open_col, close_col]` on `row` and
+/// `auto_closers_seq == edit_seq` (VS Code `editor.autoClosingOvertype: "auto"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoCloser {
+    row: usize,
+    open_col: usize,
+    close_col: usize,
+    ch: char,
+}
+
 mod align;
 mod brackets;
 mod comments;
@@ -296,6 +307,10 @@ impl Drop for Editor {
 }
 
 pub struct Editor {
+    /// A number no other tab of this run shares, so the tab strip can
+    /// remember which tab was active before the current one even as tabs
+    /// move and close (see `EditorTabs::recent`).
+    pub(crate) tab_id: u64,
     pub path: Option<PathBuf>,
     pub lines: Vec<String>,
     /// Which seat wrote each line (#349), for the gutter overlay and the
@@ -445,6 +460,13 @@ pub struct Editor {
     /// there with no edits since — a pre-existing `()` in the file must
     /// never lose both sides to one backspace (#122 review).
     auto_pair_at: Option<(usize, usize, u64)>,
+    /// Auto-inserted closing brackets/quotes still eligible for type-over
+    /// (#986): pre-existing or manually typed closers are never typed over.
+    auto_closers: Vec<AutoCloser>,
+    /// `edit_seq` at which `auto_closers` was last synchronized; any untracked
+    /// edit (undo, paste, newline, reload, formatting) bumps `edit_seq` and
+    /// immediately invalidates the list.
+    auto_closers_seq: u64,
     /// The `edit_seq` and caret places after the last multi-cursor
     /// keystroke that inserted pairs (#1597): while nothing has edited or
     /// moved since, a multi-cursor Backspace inside an empty pair takes both
@@ -1175,7 +1197,9 @@ pub struct Editor {
 
 impl Editor {
     pub fn new() -> Self {
+        static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
+            tab_id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             path: None,
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
@@ -1211,6 +1235,8 @@ impl Editor {
             save_cleanup: SaveCleanup::default(),
             auto_close_tags: true,
             auto_pair_at: None,
+            auto_closers: Vec::new(),
+            auto_closers_seq: 0,
             multi_auto_pair: None,
             multi_typing: None,
             conflicts: Vec::new(),

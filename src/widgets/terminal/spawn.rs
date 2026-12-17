@@ -103,7 +103,7 @@ impl PtyTerminal {
         let (_trigger_tx, trigger_rx) = std::sync::mpsc::channel::<crate::triggers::TriggerHit>();
         let (_watch_tx, watch_rx) = std::sync::mpsc::channel::<(
             Option<std::path::PathBuf>,
-            Vec<crate::build_matchers::BuildDiag>,
+            crate::problem_matchers::ScannedBatch,
         )>();
         let size_shared = Arc::new(std::sync::Mutex::new((cols, rows)));
         let bell = Arc::new(AtomicBool::new(false));
@@ -515,7 +515,7 @@ impl PtyTerminal {
         let pane_watch_for_thread = pane_watch.clone();
         let (watch_tx, watch_rx) = std::sync::mpsc::channel::<(
             Option<std::path::PathBuf>,
-            Vec<crate::build_matchers::BuildDiag>,
+            crate::problem_matchers::ScannedBatch,
         )>();
 
         let reader_thread = std::thread::spawn(move || {
