@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn trash_one(path: &Path) -> io::Result<()> {
+pub fn trash_one(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let trash = trash_dir()?;
     let files = trash.join("files");
     let info = trash.join("info");
@@ -38,7 +38,7 @@ pub fn trash_one(path: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&info_path);
         return Err(e);
     }
-    Ok(())
+    Ok((dest, info_path))
 }
 
 fn trash_dir() -> io::Result<PathBuf> {

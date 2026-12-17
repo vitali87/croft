@@ -254,6 +254,12 @@ pub enum InputPurpose {
     TreeDelete {
         paths: Vec<PathBuf>,
     },
+    /// Confirm undoing a multi-item Explorer file operation or restoring
+    /// deleted files from Trash (#984). Submitting (Enter / Y) applies the
+    /// undo on top of `App::explorer_undo`; Esc / N leaves the stack intact.
+    ExplorerUndoConfirm {
+        revision: u64,
+    },
     /// A dirty buffer collided with an external write. Submitting (Enter)
     /// reloads `paths` from disk, discarding local edits; Esc keeps the edits.
     /// The value is a sentinel.

@@ -3658,6 +3658,329 @@ fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
     );
 }
 
+#[test]
+fn explorer_undo_and_redo_rename_via_ctrl_z_and_keeps_dirty_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("renamed.toml");
+    let new_path = tmp.path().join("settings.toml");
+    std::fs::write(&old, "k = 1\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(tmp.path().join(".test-trash"));
+    app.editor.open_pinned(&old).unwrap();
+    app.editor.lines[0] = String::from("k = 2");
+    app.editor.dirty = true;
+    app.focus_pane(Pane::Tree);
+
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: tmp.path().to_path_buf(),
+        old: old.clone(),
+        new_name: String::from("settings.toml"),
+    }));
+    assert!(!old.exists() && new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(new_path.as_path()));
+    assert!(app.editor.dirty);
+
+    // Context menu now offers Undo Rename.
+    let menu = app.tree_context_menu_items(app.tree.nodes.get(app.tree.selected), &[], tmp.path());
+    assert!(
+        menu.iter()
+            .any(|(label, a)| label == "Undo Rename" && *a == MenuAction::ExplorerUndo),
+        "context menu must include Undo Rename: {menu:?}"
+    );
+
+    // Ctrl+Z with Explorer focused undoes the rename instead of opening zoxide.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app.zoxide_jump.is_none());
+    assert!(old.exists() && !new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(old.as_path()));
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "k = 2");
+
+    // Ctrl+Shift+Z redoes the rename.
+    assert!(is_tree_redo_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    )));
+    assert!(is_tree_redo_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    )));
+    assert!(!is_tree_redo_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL,
+    )));
+    app.handle_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(!old.exists() && new_path.exists());
+    assert_eq!(app.editor.path.as_deref(), Some(new_path.as_path()));
+    assert!(app.editor.dirty);
+
+    // Undo again so stack is empty, then Ctrl+Z falls back to zoxide jump.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(old.exists());
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.zoxide_jump.is_some(),
+        "Ctrl+Z falls back to zoxide jump once the Explorer undo stack is empty"
+    );
+}
+
+#[test]
+fn explorer_undo_refuses_when_disk_changed_since_rename() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("a.txt");
+    let new_path = tmp.path().join("b.txt");
+    std::fs::write(&old, "original\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.focus_pane(Pane::Tree);
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: tmp.path().to_path_buf(),
+        old: old.clone(),
+        new_name: String::from("b.txt"),
+    }));
+
+    // Create a conflicting file at the original path.
+    std::fs::write(&old, "replacement\n").unwrap();
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.status.contains("already exists"),
+        "status: {}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "replacement\n");
+    assert_eq!(std::fs::read_to_string(&new_path).unwrap(), "original\n");
+
+    // Removing the renamed file also refuses cleanly.
+    std::fs::remove_file(&old).unwrap();
+    std::fs::remove_file(&new_path).unwrap();
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(
+        app.status.contains("no longer exists"),
+        "status: {}",
+        app.status
+    );
+}
+
+#[test]
+fn explorer_undo_redo_move_copy_and_create_and_confirm_multi_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash_dir = tmp.path().join(".test-trash");
+    let sub = tmp.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let f1 = tmp.path().join("one.txt");
+    let f2 = tmp.path().join("two.txt");
+    std::fs::write(&f1, "1\n").unwrap();
+    std::fs::write(&f2, "2\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(trash_dir);
+    app.focus_pane(Pane::Tree);
+
+    // 1. Multi-item move asks confirmation before undoing.
+    assert!(app.apply_paste_or_drop(&sub, &[f1.clone(), f2.clone()], ExplorerClipMode::Cut));
+    assert!(sub.join("one.txt").exists() && sub.join("two.txt").exists());
+    assert!(!f1.exists() && !f2.exists());
+
+    app.undo_explorer_op();
+    let confirm = app
+        .input_prompt
+        .as_ref()
+        .expect("multi-item move undo must open confirmation");
+    assert_eq!(confirm.title, "Undo move of 2 items?");
+    // Declining keeps files moved and keeps op on stack.
+    app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(sub.join("one.txt").exists());
+
+    // Confirming restores both files to root.
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(f1.exists() && f2.exists());
+    assert!(!sub.join("one.txt").exists() && !sub.join("two.txt").exists());
+
+    // Redo moves them back into sub.
+    app.redo_explorer_op();
+    assert!(sub.join("one.txt").exists() && sub.join("two.txt").exists());
+
+    // 2. Single copy undo moves copy to Trash and redo restores it.
+    assert!(app.apply_paste_or_drop(tmp.path(), &[sub.join("one.txt")], ExplorerClipMode::Copy));
+    let copied = tmp.path().join("one.txt");
+    assert!(copied.exists());
+    app.undo_explorer_op();
+    assert!(
+        app.input_prompt.is_none(),
+        "single copy undo runs immediately"
+    );
+    assert!(!copied.exists());
+    app.redo_explorer_op();
+    assert!(copied.exists());
+    assert_eq!(std::fs::read_to_string(&copied).unwrap(), "1\n");
+
+    // 3. New File prompt creates a file; undo moves it to Trash; redo restores it.
+    new_file_prompt(&mut app, tmp.path());
+    type_into_prompt(&mut app, "brand_new.rs");
+    app.commit_prompt();
+    let created = tmp.path().join("brand_new.rs");
+    assert!(created.exists());
+    // Palette command works even after Create focused the Editor!
+    assert!(app.focus == Pane::Editor);
+    app.run_command(crate::widgets::command_palette::Command::ExplorerUndo);
+    assert!(!created.exists());
+    app.run_command(crate::widgets::command_palette::Command::ExplorerRedo);
+    assert!(created.exists());
+}
+
+#[test]
+fn explorer_undo_delete_confirms_and_restores_from_trash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trash_dir = tmp.path().join(".test-trash");
+    let f1 = tmp.path().join("alpha.txt");
+    let f2 = tmp.path().join("beta.txt");
+    std::fs::write(&f1, "alpha body\n").unwrap();
+    std::fs::write(&f2, "beta body\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.explorer_trash_dir = Some(trash_dir);
+    app.focus_pane(Pane::Tree);
+
+    app.perform_delete_paths(vec![f1.clone(), f2.clone()]);
+    assert!(!f1.exists() && !f2.exists());
+
+    // Undoing delete ALWAYS asks confirmation.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    let confirm = app
+        .input_prompt
+        .as_ref()
+        .expect("delete undo must ask confirmation");
+    assert_eq!(confirm.title, "Restore 2 items from Trash?");
+
+    // Cancel keeps them in Trash.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!f1.exists() && !f2.exists());
+
+    // Accept restores both files with original contents.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&f1).unwrap(), "alpha body\n");
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "beta body\n");
+
+    // Redo trashes them again cleanly.
+    app.handle_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert!(!f1.exists() && !f2.exists());
+}
+
+#[test]
+fn explorer_undo_protects_changed_descendants_and_invalidates_redo_on_new_operation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let source = root.join("folder");
+    let dir = root.join("out");
+    std::fs::create_dir_all(source.join(".nested")).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(source.join(".nested/file"), "first").unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    app.explorer_trash_dir = Some(root.join(".test-trash"));
+    assert!(app.apply_paste_or_drop(&dir, &[source], ExplorerClipMode::Copy));
+    app.undo_explorer_op();
+    assert!(!dir.join("folder").exists());
+    app.redo_explorer_op();
+    let file = dir.join("folder/.nested/file");
+    std::fs::write(&file, "edited after copy").unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.contains("changed since"), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "edited after copy");
+
+    for new_name in ["a.txt", "b.txt"] {
+        new_file_prompt(&mut app, &root);
+        type_into_prompt(&mut app, new_name);
+        app.commit_prompt();
+        if new_name == "a.txt" {
+            app.undo_explorer_op();
+            assert!(app.explorer_undo.redo_label().is_some());
+        }
+    }
+    app.redo_explorer_op();
+    assert_eq!(app.status, "Nothing to redo");
+    assert!(!root.join("a.txt").exists() && root.join("b.txt").exists());
+}
+
+#[test]
+fn explorer_undo_rechecks_whole_batch_after_confirmation_and_rejects_stale_prompts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    app.explorer_trash_dir = Some(root.join(".test-trash"));
+    let a = root.join("a");
+    let b = root.join("b");
+    std::fs::write(&a, "original a").unwrap();
+    std::fs::write(&b, "original b").unwrap();
+    app.perform_delete_paths(vec![a.clone(), b.clone()]);
+    app.undo_explorer_op();
+    std::fs::write(&b, "new b").unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("already exists"), "{}", app.status);
+    assert!(!a.exists());
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "new b");
+
+    std::fs::remove_file(&b).unwrap();
+    app.undo_explorer_op();
+    app.explorer_undo.clear();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("history changed"), "{}", app.status);
+    assert!(!a.exists() && !b.exists());
+}
+
+#[test]
+fn explorer_undo_keeps_successes_and_failures_separate_after_partial_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    let a = root.join("a");
+    let b = root.join("b");
+    let old = root.join("old");
+    std::fs::write(&a, "from a").unwrap();
+    std::fs::write(&b, "from b").unwrap();
+    // Both destinations are free at preflight, but the first move
+    // occupies the second's destination before it can be applied.
+    app.explorer_undo.record_moves(
+        "Move",
+        vec![(old.clone(), a.clone()), (old.clone(), b.clone())],
+    );
+    app.undo_explorer_op();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("failed after 1"), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "from a");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "from b");
+    assert_eq!(app.explorer_undo.undo_label().as_deref(), Some("Move"));
+    assert_eq!(app.explorer_undo.redo_label().as_deref(), Some("Move"));
+    app.redo_explorer_op();
+    assert_eq!(std::fs::read_to_string(a).unwrap(), "from a");
+    assert!(!old.exists());
+}
+
 /// Renaming files and moving folders preserves local history entries and
 /// updates every open background/active editor tab path along with them.
 #[test]
