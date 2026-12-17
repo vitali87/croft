@@ -1563,7 +1563,7 @@ impl App {
         let mut build_scans: Vec<(u64, Option<PathBuf>, String, String)> = Vec::new();
         // Watch-matcher batches published mid-run (#252): (pane uid, cwd,
         // the cycle's diagnostics — empty clears the pane's entries).
-        let mut watch_installs: Vec<(u64, Option<PathBuf>, Vec<crate::build_matchers::BuildDiag>)> =
+        let mut watch_installs: Vec<(u64, Option<PathBuf>, crate::problem_matchers::ScannedBatch)> =
             Vec::new();
         // A preLaunchTask completing settles the parked debug launch (#250);
         // recorded here and acted on after the sweep (launching mutates self).
@@ -1591,8 +1591,10 @@ impl App {
                     && p.watch
                     && p.pane == t.uid()
                 {
+                    // Counted before the paths resolve: where the files
+                    // are does not change how many errors the build had.
                     let errors = batch
-                        .iter()
+                        .diags()
                         .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
                         .count();
                     settled_watch = Some(errors);
@@ -1789,12 +1791,12 @@ impl App {
         // FinishedCommand rescan cannot resurrect stale cycles.
         // A batch has no command line to read `-ftabstop=` from, so its
         // tabs count at the default stop.
-        for (pane, cwd, diags) in watch_installs {
+        for (pane, cwd, batch) in watch_installs {
             self.watch_published_panes.insert(pane);
-            build_changed |= self.install_build_diags(
+            build_changed |= self.install_scanned_diags(
                 pane,
                 cwd.as_deref(),
-                diags,
+                batch,
                 crate::build_matchers::DEFAULT_TABSTOP,
             );
         }
@@ -1811,6 +1813,9 @@ impl App {
             }
             build_changed |= self.apply_build_scan(pane, cwd.as_deref(), &cmd, &output);
         }
+        // Batches whose paths resolved off the UI loop (#1065), installed
+        // after this tick's own so a newer one retires them first.
+        build_changed |= self.drain_resolved_problems();
         // Captures collect silently (iTerm2's model: the panel is the
         // surface, not the status bar), but still trigger a redraw.
         let had_captures = !captured.is_empty()

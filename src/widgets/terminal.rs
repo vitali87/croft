@@ -453,12 +453,13 @@ pub struct PtyTerminal {
     watch_set: Arc<std::sync::Mutex<std::sync::Arc<crate::problem_matchers::WatchSet>>>,
     pane_watch:
         Arc<std::sync::Mutex<Option<std::sync::Arc<crate::problem_matchers::CompiledMatcher>>>>,
-    /// Published watch batches (cwd at publish time + diagnostics),
-    /// awaiting the app's drain into PROBLEMS.
+    /// Published watch batches (cwd at publish time + diagnostics, their
+    /// `fileLocation` paths not yet resolved, #1065), awaiting the app's
+    /// drain into PROBLEMS.
     #[allow(clippy::type_complexity)]
     watch_rx: std::sync::mpsc::Receiver<(
         Option<std::path::PathBuf>,
-        Vec<crate::build_matchers::BuildDiag>,
+        crate::problem_matchers::ScannedBatch,
     )>,
     /// The theme's 16 ANSI colors; Named and Indexed 0-15 cell colors render
     /// through it so panes look the same on every host terminal (VS Code
