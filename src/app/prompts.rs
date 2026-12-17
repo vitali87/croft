@@ -1254,6 +1254,7 @@ impl App {
                 }
             }
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
+            ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {
                 if self.editor.select(index) {
                     self.sync_open_file_poll_mtime();
@@ -1387,6 +1388,30 @@ impl App {
             }
             return;
         }
+        // Cmd+V / Ctrl+V arriving as a key (no bracketed paste from the
+        // terminal): read the clipboard ourselves, as the finder does.
+        if super::key_input::is_clipboard_paste_key(key) {
+            if let Some(text) = self.clipboard_text()
+                && let Some(prompt) = self.input_prompt.as_mut()
+            {
+                let flat: String = text
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '\n' | '\r' | '\t') {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
+                    .filter(|c| !c.is_control())
+                    .collect();
+                prompt.push_str(&flat);
+            }
+            return;
+        }
+        let Some(prompt) = self.input_prompt.as_mut() else {
+            return;
+        };
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => self.close_input_prompt(),
             (KeyCode::Enter, _) => self.submit_input_prompt(),

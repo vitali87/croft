@@ -429,9 +429,31 @@ impl App {
         let guest = self.is_collab_guest();
         let root = self.tree.root.clone();
         let skip = |p: &Path| guest && collab_file_key(&root, p).is_some();
-        let mut report = self.editor.reload_externally_changed_tabs(&skip);
+        let started = self.agent_work_started();
+        if started.is_none() {
+            self.pre_agent_dirs = None;
+            self.pre_agent_buffers.clear();
+        }
+        let buffers = &mut self.pre_agent_buffers;
+        let mut observe = |ed: &crate::widgets::editor::Editor| {
+            if let Some(started) = started
+                && let Some((stamp, size)) = ed.disk_stamp()
+                && stamp < started
+                && size <= crate::agent_lane::MAX_HASH_BYTES
+                && let Some(path) = &ed.path
+                && let std::collections::hash_map::Entry::Vacant(slot) =
+                    buffers.entry(pre_agent_key(path))
+                && let Some(bytes) = ed.bytes_before_external_change()
+                && bytes.len() as u64 <= crate::agent_lane::MAX_HASH_BYTES
+            {
+                slot.insert(bytes);
+            }
+        };
+        let mut report = self
+            .editor
+            .reload_externally_changed_tabs_with(&skip, &mut observe);
         for group in self.editor_layout.inactive_groups_mut() {
-            let extra = group.reload_externally_changed_tabs(&skip);
+            let extra = group.reload_externally_changed_tabs_with(&skip, &mut observe);
             report.reloaded.extend(extra.reloaded);
             report.conflicts.extend(extra.conflicts);
             report.failed.extend(extra.failed);
@@ -940,6 +962,13 @@ impl App {
             }
         }
 
+        // --- AGENT LANE: the first frame drew its rows without their
+        // counts (#1051); one more frame, once that frame is up, adds them.
+        if self.lane_counts_deferred && !crate::startup_gate::first_frame_pending() {
+            self.lane_counts_deferred = false;
+            changed = true;
+        }
+
         changed
     }
 
@@ -1169,8 +1198,13 @@ impl App {
 
     /// The AGENT LANE rows (#345): each agent that changed files, then those
     /// files as the ledger orders them (unreviewed first), labelled relative
-    /// to their workspace root.
-    pub(super) fn agent_lane_panel_rows(&mut self) -> Vec<crate::widgets::agent_lane::LaneRow> {
+    /// to their workspace root. `with_counts` asks for each file's `+n −m`,
+    /// which reads the file and its baseline on a cache miss: only for rows
+    /// someone will see.
+    pub(super) fn agent_lane_panel_rows(
+        &mut self,
+        with_counts: bool,
+    ) -> Vec<crate::widgets::agent_lane::LaneRow> {
         use crate::widgets::agent_lane::LaneRow;
         let mut rows = Vec::new();
         let agents: Vec<String> = self
@@ -1188,18 +1222,16 @@ impl App {
                 .agent_ledger
                 .lane(&agent)
                 .into_iter()
-                .map(|f| {
-                    (
-                        f.path.clone(),
-                        f.reviewed_millis,
-                        f.current_hash,
-                        f.unreviewed(),
-                    )
-                })
+                .cloned()
                 .collect();
-            for (path, reviewed_millis, current_hash, unreviewed) in files {
-                let changes = reviewed_millis
-                    .and_then(|millis| self.lane_changes(&path, millis, current_hash));
+            for row in files {
+                let changes = if with_counts {
+                    self.lane_changes_for_row(&agent, &row)
+                } else {
+                    None
+                };
+                let unreviewed = row.unreviewed();
+                let path = row.path;
                 let label = self
                     .roots
                     .owning_root(&path)
@@ -1219,47 +1251,84 @@ impl App {
         rows
     }
 
-    /// Lines added and removed in `path` since the snapshot it was reviewed
-    /// against (#345), for its lane row. Rows render every frame, so the
-    /// count is kept until the snapshot, the agent's last write or the file
-    /// on disk changes. `None` when the snapshot or the file can't be read.
-    pub(super) fn lane_changes(
+    /// Lines added and removed in `row.path` since its reviewed snapshot (#345)
+    /// or implicit pre-agent baseline (#1051), for its lane row and picker:
+    /// the same two texts the row's diff shows, compared line by line as the
+    /// diff compares them. Rows render every frame, so the count is kept
+    /// until the baseline, the agent's last write, the encoding or the file
+    /// on disk changes. `None` when there is no baseline yet, or either side
+    /// cannot be read or decoded.
+    pub(super) fn lane_changes_for_row(
         &mut self,
-        path: &Path,
-        millis: u64,
-        current_hash: u64,
+        agent: &str,
+        row: &crate::agent_lane::LaneFile,
     ) -> Option<(usize, usize)> {
+        let path = &row.path;
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        let key = (millis, current_hash, mtime);
-        if let Some((k, counts)) = self.lane_change_counts.get(path)
+        let key = LaneCountKey {
+            reviewed_millis: row.reviewed_millis,
+            reviewed_hash: row.reviewed_hash,
+            pre_agent: row.pre_agent,
+            current_hash: row.current_hash,
+            encoding: self.lane_tab_encoding(path),
+            mtime,
+        };
+        let cache_key = (agent.to_string(), path.clone());
+        if let Some((k, counts)) = self.lane_change_counts.get(&cache_key)
             && *k == key
         {
             return *counts;
         }
-        let counts = (|| {
-            let snap = crate::history::snapshot_file_in(&self.history_root, path, millis)?;
-            let decode = |bytes: Vec<u8>| {
-                let enc = encoding_rs::Encoding::for_bom(&bytes)
-                    .map(|(e, _)| e)
-                    .unwrap_or(encoding_rs::UTF_8);
-                enc.decode(&bytes).0.into_owned()
-            };
-            let before = decode(std::fs::read(snap).ok()?);
-            let after = decode(std::fs::read(path).ok()?);
-            let diff = similar::TextDiff::from_lines(&before, &after);
-            let (mut added, mut removed) = (0, 0);
-            for change in diff.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => added += 1,
-                    similar::ChangeTag::Delete => removed += 1,
-                    similar::ChangeTag::Equal => {}
-                }
-            }
-            Some((added, removed))
-        })();
-        self.lane_change_counts
-            .insert(path.to_path_buf(), (key, counts));
-        counts
+        if self.lane_count_job.is_some() {
+            return None;
+        }
+        let history_root = self.history_root.clone();
+        let row = row.clone();
+        let name = agent.to_owned();
+        let job = crate::jobs::Job::spawn("agent diff count", crate::jobs::Start::Now, move || {
+            Self::read_lane_texts(&history_root, key.encoding, &name, &row)
+                .ok()
+                .and_then(|texts| {
+                    let before: Vec<&str> = texts.before.lines().collect();
+                    let after: Vec<&str> = texts.after.lines().collect();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(100);
+                    let diff = similar::TextDiff::configure()
+                        .deadline(deadline)
+                        .diff_slices(&before, &after);
+                    let (mut added, mut removed) = (0, 0);
+                    for change in diff.iter_all_changes() {
+                        match change.tag() {
+                            similar::ChangeTag::Insert => added += 1,
+                            similar::ChangeTag::Delete => removed += 1,
+                            similar::ChangeTag::Equal => {}
+                        }
+                    }
+                    (std::time::Instant::now() < deadline).then_some((added, removed))
+                })
+        })
+        .ok()?;
+        self.lane_count_job = Some(LaneCountJob {
+            row: cache_key,
+            key,
+            job,
+        });
+        None
+    }
+
+    pub(super) fn poll_lane_count(&mut self) -> bool {
+        let Some(pending) = &self.lane_count_job else {
+            return false;
+        };
+        let counts = match pending.job.poll() {
+            crate::jobs::Poll::Pending => return false,
+            crate::jobs::Poll::Done(result) => result,
+            crate::jobs::Poll::Died => None,
+        };
+        if let Some(done) = self.lane_count_job.take() {
+            self.lane_change_counts.insert(done.row, (done.key, counts));
+        }
+        true
     }
 
     /// Cmd+K V (#345): make the AGENT LANE section visible and open, on the
@@ -1291,7 +1360,13 @@ impl App {
         self.timeline.last_area = Rect::default();
         self.dependencies.last_area = Rect::default();
         self.agent_lane_panel.last_area = Rect::default();
-        let lane_rows = self.agent_lane_panel_rows();
+        // Counted only for a section on screen and open, and not while a
+        // launch is still drawing its first frame: each count reads the file
+        // and its baseline, and the restored rows are counted a frame later.
+        let lane_shown = self.explorer_views.is_visible(ExplorerView::AgentLane)
+            && !self.agent_lane_panel.collapsed;
+        self.lane_counts_deferred = lane_shown && crate::startup_gate::first_frame_pending();
+        let lane_rows = self.agent_lane_panel_rows(lane_shown && !self.lane_counts_deferred);
         self.agent_lane_panel.set_rows(lane_rows);
 
         // The sections share the Explorer's focus, as VS Code dims them
@@ -1436,6 +1511,23 @@ impl App {
             drain.vanished.extend(d.vanished);
             drain.rescan_dropped_events |= d.rescan_dropped_events;
         }
+        if drain.rescan_dropped_events {
+            self.pre_agent_dirs = None;
+        } else if let Some(known) = self.pre_agent_dirs.as_deref().and_then(|dirs| dirs.get()) {
+            // Quick Open omits ignored files and can be stale. Only a
+            // complete pre-work directory listing can prove absence.
+            for path in &drain.moved_in {
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                    && let Ok(parent) = parent.canonicalize()
+                    && known
+                        .get(&parent)
+                        .is_some_and(|names| !names.contains(name))
+                    && !drain.vanished.contains(path)
+                {
+                    drain.created_files.insert(path.clone());
+                }
+            }
+        }
         self.forward_disk_changes_to_lsp(&drain);
         if drain.dirs_changed {
             self.refresh_git_status_debounced();
@@ -1470,7 +1562,8 @@ impl App {
         // landed (#345). Done after the reload so an agent's write to the
         // ACTIVE tab is hashed from the content the user is about to see.
         if !drain.changed_files.is_empty()
-            && self.attribute_writes_to_working_agents(&drain.changed_files)
+            && self
+                .attribute_writes_to_working_agents_with(&drain.changed_files, &drain.created_files)
         {
             // Only when the ledger actually moved: the Explorer's dots must
             // match it, and a decoration that lags is worse than none.
@@ -1484,6 +1577,9 @@ impl App {
         // dropped writes may have landed a moment ago, while the pane's
         // sampled status has since flipped to idle.
         if drain.rescan_dropped_events {
+            // The events that would have spent the kept tab texts may be
+            // among those dropped.
+            self.pre_agent_buffers.clear();
             self.agent_ledger.note_dropped_events();
             if !self.working_agents().is_empty() {
                 self.status = String::from(
@@ -1493,7 +1589,12 @@ impl App {
             self.schedule_dependencies_refresh();
         }
         let polled = self.poll_filesystem_changes();
-        drain.got_any || init_changed || polled
+        let baselines_landed = self.poll_pre_agent_reads();
+        let counts_landed = self.poll_lane_count();
+        if counts_landed || baselines_landed {
+            self.refresh_lane_picker();
+        }
+        counts_landed || drain.got_any || init_changed || polled || baselines_landed
     }
 
     /// Schedule a debounced refresh of the Explorer's Dependencies section
@@ -2388,6 +2489,19 @@ impl App {
     }
 
     fn change_workspace_root_inner(&mut self, new_root: PathBuf, sync_terminals: bool) {
+        let leaving = agent_ledger_key(self.workspace_root());
+        if self
+            .pre_agent_jobs
+            .iter()
+            .any(|(owner, _, _)| *owner == leaving)
+        {
+            self.pending_ledgers
+                .insert(leaving, self.agent_ledger.clone());
+        }
+        self.pre_agent_buffers.clear();
+        self.pre_agent_dirs = None;
+        self.lane_change_counts.clear();
+        self.lane_count_job = None;
         // The review queue being left is saved under its own root first.
         self.persist_agent_ledger(true);
         // A jump or Add Folder popup open over the workspace being left
@@ -2493,7 +2607,18 @@ impl App {
         // clears the ledger it is drawn from, so the two cannot come back
         // apart the moment an agent writes under the new root. The new
         // root's own saved queue comes back in its place.
-        self.agent_ledger = self.load_agent_ledger(&new_root);
+        let parked = self.pending_ledgers.remove(&agent_ledger_key(&new_root));
+        let retry = parked.is_some();
+        self.agent_ledger = parked.unwrap_or_else(|| self.load_agent_ledger(&new_root));
+        let generation = self.agent_ledger.generation();
+        self.agent_ledger_saved = (
+            if retry {
+                generation.wrapping_sub(1)
+            } else {
+                generation
+            },
+            std::time::Instant::now(),
+        );
         self.fs_watch.rebind(&new_root, &self.tree);
         // A re-root collapses the workspace to one folder: the secondary
         // watchers go with their roots (#147).

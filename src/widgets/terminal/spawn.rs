@@ -121,6 +121,7 @@ impl PtyTerminal {
             pty_output_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_output_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             agent: None,
+            agent_started: None,
             program_status: Arc::new(std::sync::Mutex::new(
                 crate::program_status::Records::default(),
             )),
@@ -1003,6 +1004,7 @@ impl PtyTerminal {
             pty_output_bytes,
             last_output_ms,
             agent: None,
+            agent_started: None,
             program_status,
             status_mark: 0,
             status_seated: 0,

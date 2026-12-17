@@ -691,6 +691,7 @@ fn navigator_seat_skips_solo_guest_and_drives_stream_badge_and_cancel() {
                 provider: None,
                 base_url: None,
                 context: None,
+                tuning: Default::default(),
             },
         )
         .unwrap();

@@ -163,6 +163,15 @@ fn relocate_marks(
 /// backup) carry unsaved text, and a crash mid-write must not leave half.
 /// Creates `path`'s directory as needed.
 pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, true)
+}
+
+/// Publish a complete private file only if nothing else won the name.
+pub(crate) fn create_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_private(path, bytes, false)
+}
+
+fn publish_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
@@ -184,7 +193,15 @@ pub(crate) fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> 
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        if replace {
+            std::fs::rename(&tmp, path)
+        } else {
+            // A hard link to our sibling temporary cannot replace the
+            // destination. No cross-device link to the legacy file is needed.
+            std::fs::hard_link(&tmp, path)?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
     };
     write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

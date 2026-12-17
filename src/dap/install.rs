@@ -239,6 +239,10 @@ pub(crate) trait DebugTooling: Send + Sync {
     fn ready(&self, tooling: Tooling) -> Option<Ready>;
     /// Make `tooling` ready; or what to tell the user when it cannot be.
     fn prepare(&self, tooling: Tooling) -> std::result::Result<(), String>;
+    /// The LLDB `initCommands` that load the Rust formatters of the
+    /// toolchain a launch in `cwd` uses (#998); none when there are none.
+    /// It asks `rustc`, so it runs on a job.
+    fn rust_formatters(&self, cwd: &Path) -> Vec<String>;
 }
 
 /// This machine's debugger tooling.
@@ -271,6 +275,10 @@ impl DebugTooling for MachineTooling {
                     .map_err(|e| format!("Debugger setup failed: {e}"))
             }
         }
+    }
+
+    fn rust_formatters(&self, cwd: &Path) -> Vec<String> {
+        crate::dap::session::rust_lldb_init_commands(Some(cwd))
     }
 }
 

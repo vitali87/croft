@@ -239,6 +239,7 @@ pub struct PtyTerminal {
     /// The coding agent seated in this pane, when the foreground process is
     /// one (#344), carried between samples so a transition can be told.
     agent: Option<crate::agents::AgentLane>,
+    agent_started: Option<std::time::SystemTime>,
     /// What programs in the pane said about themselves over OSC 7501,
     /// updated by the reader thread in stream order.
     program_status: Arc<std::sync::Mutex<crate::program_status::Records>>,
