@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.271"
+version = "0.2.272"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -696,6 +696,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "similar",
+ "socket2",
  "streaming-iterator",
  "sysinfo",
  "tailspin",

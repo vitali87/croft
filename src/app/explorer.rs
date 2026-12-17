@@ -557,9 +557,11 @@ impl App {
             InputPrompt::new(
                 InputPurpose::ReloadConflict { paths },
                 title,
-                "type reload to discard your unsaved edits",
+                "type reload to discard edits, or compare to diff",
             )
-            .with_hint("reload + Enter discards your edits · anything else keeps them"),
+            .with_hint(
+                "reload + Enter discards your edits \u{b7} compare + Enter diffs disk vs buffer \u{b7} anything else keeps them",
+            ),
         );
     }
 
@@ -770,6 +772,7 @@ impl App {
             // Here, not at the spawn: only a hint that was actually WARRANTED
             // spends the one-shot.
             self.project_check_hinted = true;
+            self.project_check_auto_too_large = true;
         }
         // A whole-project check finished: its rows and its verdict land
         // together, so the status cannot describe a different run's result.
@@ -777,11 +780,23 @@ impl App {
             changed = true;
         }
         if hinted_now {
-            // Appended, so the outcome the user asked for still leads.
-            self.status.push_str(
-                " - too large for the whole-project check to run on its own; \
-                 set it to always in Problems: Whole-Project Check Auto-Run",
-            );
+            if self.status.is_empty() {
+                self.status = String::from(
+                    "Whole-project check: workspace too large to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            } else {
+                // Appended, so the outcome the user asked for still leads.
+                self.status.push_str(
+                    " - too large for the whole-project check to run on its own; \
+                     set it to always in Problems: Whole-Project Check Auto-Run",
+                );
+            }
+            changed = true;
+        }
+        // Start a debounced startup or post-save whole-project check once due
+        // and any in-flight check has settled (#1105).
+        if self.tick_auto_project_check() {
             changed = true;
         }
         // A CodeQL database's folder size landed; drop one for a database
@@ -2470,6 +2485,7 @@ impl App {
             let _ = out.flush();
         }
         self.tree.set_root(new_root.clone());
+        self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
         // The agent review queue belongs to the workspace that was left
@@ -2780,10 +2796,26 @@ impl App {
 
     /// Re-point the tabs of a renamed or moved path in every editor group,
     /// not just the focused one: a tab in the other split kept the old path,
-    /// raised a disk conflict, and a save brought the old file back.
+    /// raised a disk conflict, and a save brought the old file back. When
+    /// running as the collab session owner (#1382), also re-keys shared docs
+    /// and broadcasts the rename so guests retarget their tabs instead of
+    /// dropping subsequent edits.
     pub(super) fn rename_open_path_everywhere(&mut self, old: &Path, new: &Path) {
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             group.rename_open_path(old, new);
+        }
+        let root = self.tree.root.clone();
+        if let (Some(from), Some(to)) = (collab_file_key(&root, old), collab_file_key(&root, new))
+            && self
+                .collab
+                .session
+                .as_ref()
+                .is_some_and(|s| s.role == crate::collab::CollabRole::Owner)
+        {
+            if let Some(session) = self.collab.session.as_mut() {
+                session.rename_path(&from, &to);
+            }
+            self.rekey_collab_ui_state(&from, &to);
         }
     }
 
