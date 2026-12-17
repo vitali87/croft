@@ -59,14 +59,12 @@ pub(super) fn launch_root(path: &Path, cwd: &Path) -> Option<PathBuf> {
             .into_iter()
             .next();
     }
-    path.is_file()
-        .then(|| {
-            path.canonicalize()
-                .ok()
-                .and_then(|canon| canon.parent().map(Path::to_path_buf))
-                .map(|parent| file_workspace_root(&parent, cwd))
-        })
-        .flatten()
+    // This preliminary lookup only splits a relative --open-file
+    // location. Resolve the actual workspace path once, below.
+    if !path.is_file() {
+        return None;
+    }
+    path.parent().map(|parent| file_workspace_root(parent, cwd))
 }
 
 /// True when `dir` is too broad to adopt automatically as a workspace root
@@ -81,7 +79,7 @@ fn is_broad_dir(dir: &Path) -> bool {
         || (cfg!(unix) && dir == Path::new("/tmp"))
 }
 
-/// Choose the workspace root for a file whose canonical parent is `parent`
+/// Choose the workspace root for a file whose parent is `parent`
 /// when croft was launched from `cwd` (#943): `cwd` when it contains the
 /// file and is not a broad directory like `/` or `$HOME`, as Vim, Neovim and
 /// Helix root `vim src/main.rs`; otherwise `parent`, as for a stray document
