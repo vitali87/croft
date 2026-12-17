@@ -922,6 +922,13 @@ enum MenuAction {
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
     CopyCallStack,
+    /// PROBLEMS row: copy `file:line:col: severity: message [source]` (#1104).
+    CopyProblem {
+        path: PathBuf,
+        item: crate::widgets::problems::ProblemItem,
+    },
+    /// PROBLEMS row: copy the diagnostic's full message text (#1104).
+    CopyProblemMessage(String),
     /// PROBLEMS row: have the navigator fix this diagnostic as a streamed,
     /// cancellable edit (#374).
     FixProblemWithNavigator {
@@ -1453,6 +1460,16 @@ pub struct ClosedTab {
     pub scroll: usize,
 }
 
+/// An active asciicast v2 terminal recording (#356, #961), pinned to the
+/// terminal pane (`pane_uid`) that started it so focusing or opening another
+/// terminal never splices unrelated output into the cast.
+pub(super) struct SessionRecording {
+    pub(super) rec: crate::asciicast::Recorder,
+    pub(super) file: std::fs::File,
+    pub(super) started: std::time::Instant,
+    pub(super) pane_uid: u64,
+}
+
 /// A terminal pane parked by close for the undo-close grace window: the
 /// live pane, the slot it occupied (so restore puts it back where it was),
 /// and when it was closed (for expiry).
@@ -1871,8 +1888,16 @@ pub struct App {
     /// never land in the new folder's list (#2573).
     deps_fetch: Option<crate::jobs::Job<Vec<Dependency>>>,
     /// The workspace root DEPENDENCIES was detected/fetched for, so detection
-    /// and the fetch fire once per root (re-fired by Make Root / re-root).
+    /// and the fetch fire once per root (re-fired by Make Root / re-root or
+    /// manifest changes, #1074).
     deps_fetched: Option<PathBuf>,
+    /// Debounced deadline to refresh DEPENDENCIES after external manifest or
+    /// lockfile writes on disk (#1074).
+    deps_refresh_at: Option<std::time::Instant>,
+    /// True when a manifest/lockfile refresh arrived while `deps_fetch` was
+    /// already running for the current root, so one fresh lookup runs after
+    /// the in-flight process finishes instead of stacking concurrent jobs (#1074).
+    deps_refetch_queued: bool,
     /// Push-to-talk voice input (Termux OSK mic): the live session, whose
     /// result `drain_voice` reads and which a second mic tap cancels.
     voice_handle: Option<crate::voice::VoiceHandle>,
@@ -2700,6 +2725,9 @@ pub struct App {
     /// The Search list's `(scroll, hits, shown)` when the hint was last read
     /// against it: [`Self::reread_ui_tooltip`] reads it again on a change.
     search_hint_view: (usize, usize, bool),
+    /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
+    /// by [`Self::reread_ui_tooltip`] (#1104).
+    problems_hint_view: ((u64, usize, usize, u16, u16), bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -2830,13 +2858,9 @@ pub struct App {
     notes_path: Option<PathBuf>,
     note_box_ids: std::collections::HashMap<u64, String>,
     notes_shown_gen: u64,
-    /// An open asciicast recording (#356): the writer, the file it appends
-    /// to, and when it started. `None` when nothing is being recorded.
-    recording: Option<(
-        crate::asciicast::Recorder,
-        std::fs::File,
-        std::time::Instant,
-    )>,
+    /// An open asciicast recording (#356, #961), pinned to the pane that
+    /// started it. `None` when nothing is being recorded.
+    recording: Option<SessionRecording>,
     /// The terminal size the open recording last wrote (#356). A resize is
     /// an `r` event, and a player that never receives one keeps rendering
     /// the header's size — so a session resized mid-recording plays back
@@ -3101,6 +3125,20 @@ pub struct App {
     /// that one scan is skipped (the flag clears with it — the pane's next
     /// ordinary command scans normally).
     watch_published_panes: std::collections::HashSet<u64>,
+    /// Problem batches whose `fileLocation` paths a worker is resolving
+    /// (#1065), as they come back. See [`App::install_scanned_diags`].
+    problem_paths: (
+        std::sync::mpsc::Sender<bottom_panel::ResolvedProblems>,
+        std::sync::mpsc::Receiver<bottom_panel::ResolvedProblems>,
+    ),
+    /// Each pane whose latest batch is still resolving, with that batch's
+    /// ticket. Any install for the pane retires it, so a result that comes
+    /// back late never replaces newer problems.
+    problem_paths_pending: std::collections::HashMap<u64, u64>,
+    /// The last ticket handed out.
+    problem_paths_ticket: u64,
+    /// The problem-paths worker's queue, started with its first batch.
+    problem_paths_jobs: Option<std::sync::mpsc::Sender<bottom_panel::ProblemPathsJob>>,
     /// Broadcast input (Cmd+K I, iTerm2's Cmd+Opt+I): while on, shell-bound
     /// keystrokes and pastes in the terminal go to every pane instead of
     /// just the focused one. Session-scoped; never persisted.
@@ -4019,6 +4057,8 @@ impl App {
             history_restore: None,
             deps_fetch: None,
             deps_fetched: None,
+            deps_refresh_at: None,
+            deps_refetch_queued: false,
             voice_handle: None,
             voice_canceling: false,
             voice_ready: None,
@@ -4406,6 +4446,10 @@ impl App {
             watch_set,
             task_matcher_by_pane: std::collections::HashMap::new(),
             watch_published_panes: std::collections::HashSet::new(),
+            problem_paths: std::sync::mpsc::channel(),
+            problem_paths_pending: std::collections::HashMap::new(),
+            problem_paths_ticket: 0,
+            problem_paths_jobs: None,
             broadcast_input: false,
             pending_broadcast_enable: false,
             pending_terminal_paste: None,
@@ -4551,6 +4595,7 @@ impl App {
             ui_tooltip: None,
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
+            problems_hint_view: ((0, 0, 0, 0, 0), false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,

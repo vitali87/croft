@@ -1274,6 +1274,7 @@ impl App {
         for (path, ..) in &saved_paths {
             self.reload_config_for_path(path);
             self.invalidate_blame_for(path);
+            self.refresh_dependencies_if_manifest(path);
         }
         if let Some(lsp) = self.lsp.manager.as_ref() {
             for ((path, ..), text) in saved_paths.iter().zip(saved_texts) {
@@ -1378,6 +1379,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                 }
                 Ok(SaveOutcome::DiskConflict) => {
@@ -1423,6 +1425,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     // Formula cells held back (#178): the NEXT Cmd+S is
                     // the explicit consent, same double-press contract
@@ -1523,6 +1526,7 @@ impl App {
                         let described = self.editor.bytes_for_disk();
                         self.record_history_snapshot_of(&path, seats, described);
                         self.invalidate_blame_for(&path);
+                        self.refresh_dependencies_if_manifest(&path);
                     }
                     self.lsp_notify_saved();
                     self.reload_config_if_needed();
@@ -1649,6 +1653,7 @@ impl App {
                 }
                 self.reload_config_for_path(path);
                 self.invalidate_blame_for(path);
+                self.refresh_dependencies_if_manifest(path);
             }
             Ok(SaveOutcome::DiskConflict) => {
                 let save = Self::save_chord_label();
@@ -1713,6 +1718,7 @@ impl App {
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
                     self.invalidate_blame_for(&path);
+                    self.refresh_dependencies_if_manifest(&path);
                 }
                 self.lsp_notify_saved();
                 self.reload_config_if_needed();
