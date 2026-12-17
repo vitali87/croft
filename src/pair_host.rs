@@ -47,6 +47,7 @@ pub enum PairEvent {
 /// event stream out of it. Dropping the host tears the seat down (revert,
 /// hang up, grace-kill).
 pub struct PairHost {
+    socket: std::path::PathBuf,
     pilot: Option<Pilot>,
     events: Receiver<PairEvent>,
     name: String,
@@ -105,7 +106,8 @@ impl PairHost {
                     model,
                     Some(tx),
                 )?;
-                let mut host = Self::seated(pilot, rx, &cfg.name, cfg.task.as_deref())?;
+                let mut host =
+                    Self::seated(pilot, rx, &cfg.socket, &cfg.name, cfg.task.as_deref())?;
                 host.model_label = Some(model.to_string());
                 Ok(host)
             }
@@ -117,18 +119,20 @@ impl PairHost {
     pub fn spawn_cmd(socket: &Path, name: &str, task: Option<&str>, cmd: Command) -> Result<Self> {
         let (tx, rx) = channel();
         let pilot = seat_pilot(socket, name, cmd, Some(tx))?;
-        Self::seated(pilot, rx, name, task)
+        Self::seated(pilot, rx, socket, name, task)
     }
 
     /// Wrap a seated pilot and send its start task, if any.
     fn seated(
         pilot: Pilot,
         events: Receiver<PairEvent>,
+        socket: &Path,
         name: &str,
         task: Option<&str>,
     ) -> Result<Self> {
         let host = Self {
             pilot: Some(pilot),
+            socket: socket.to_owned(),
             events,
             name: name.to_string(),
             model_label: None,
@@ -585,6 +589,18 @@ fn sweep_finished(reg: &mut Vec<std::thread::JoinHandle<()>>) -> Vec<std::thread
     done
 }
 
+/// An unseat may still be rolling back an edit on this relay. Never
+/// hold this registry lock during history, pilot, or transport work.
+static RETIRING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn retiring(socket: &Path) -> bool {
+    RETIRING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|s| s == socket)
+}
+
 impl Drop for PairHost {
     fn drop(&mut self) {
         // Detach the teardown: the grace-kill blocks up to 2s (claude lingers
@@ -595,8 +611,24 @@ impl Drop for PairHost {
         // `shutdown_blocking` instead, plus [`join_teardowns`] for drops
         // that happened shortly before exit.
         if let Some(p) = self.pilot.take() {
-            p.retire();
-            let handle = std::thread::spawn(move || p.shutdown());
+            p.request_stop();
+            let socket = std::mem::take(&mut self.socket);
+            RETIRING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(socket.clone());
+            let handle = std::thread::spawn(move || {
+                p.retire();
+                {
+                    let mut pending = RETIRING.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(i) = pending.iter().position(|s| *s == socket) {
+                        pending.swap_remove(i);
+                    }
+                }
+                // Waiting for the old child to exit no longer affects the seat.
+                crate::idle_wait::notify();
+                p.shutdown_retired();
+            });
             let done = {
                 let mut reg = TEARDOWNS.lock().unwrap();
                 let done = sweep_finished(&mut reg);

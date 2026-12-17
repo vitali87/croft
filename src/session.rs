@@ -145,45 +145,33 @@ pub(crate) fn migrate_legacy_pair_record(path: &Path) {
     if legacy == path || path.exists() || !legacy.is_file() {
         return;
     }
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    publish_legacy_pair_record(&legacy, path);
+}
+
+fn publish_legacy_pair_record(legacy: &Path, path: &Path) {
+    // Another window may save a new record (including --off) after the
+    // initial existence check. Publish without replacement on every volume.
+    if let Ok(bytes) = std::fs::read(legacy)
+        && crate::session_state::create_private_atomically(path, &bytes).is_ok()
+    {
+        let _ = std::fs::remove_file(legacy);
     }
-    // Publish create-if-absent: a record saved by another croft after the
-    // check above wins, and the legacy file only retires once the new one is
-    // in place. The private copy is complete before it appears under `path`.
-    let Ok(bytes) = std::fs::read(&legacy) else {
-        return;
-    };
-    let tmp = path.with_extension(format!("json.migrate.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let wrote = || -> std::io::Result<()> {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()
-    };
-    if wrote().is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return;
-    }
-    // A hard link fails when the destination exists, which `rename` would
-    // silently replace. Where links are unsupported, fall back to the
-    // renaming publish (its window is the check above).
-    let published = match std::fs::hard_link(&tmp, path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
-        Err(_) => !path.exists() && std::fs::rename(&tmp, path).is_ok(),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    if published {
-        let _ = std::fs::remove_file(&legacy);
-    }
+}
+
+#[test]
+fn a_new_pair_record_wins_even_after_migration_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("old.json");
+    let path = dir.path().join("state").join("pair.json");
+    std::fs::write(&legacy, b"enabled").unwrap();
+    publish_legacy_pair_record(&legacy, &path);
+    assert_eq!(std::fs::read(&path).unwrap(), b"enabled");
+    assert!(!legacy.exists());
+    std::fs::write(&legacy, b"enabled").unwrap();
+    crate::session_state::write_private_atomically(&path, b"disabled").unwrap();
+    publish_legacy_pair_record(&legacy, &path);
+    assert_eq!(std::fs::read(&path).unwrap(), b"disabled");
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"enabled");
 }
 
 /// Where the pair records live: `~/.local/state/croft/pair`, or the cache's
@@ -345,7 +333,7 @@ pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> 
         (u64::from(std::process::id()) << 32)
             | (WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xffff_ffff),
     );
-    std::fs::write(path, v.to_string()).with_context(|| format!("writing {}", path.display()))
+    crate::session_state::write_private_atomically(path, v.to_string().as_bytes())
 }
 
 pub(crate) fn read_pair_record(path: &Path) -> Option<PairRecord> {
