@@ -1682,6 +1682,7 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         scroll_col: 0,
         dirty: true,
         unsaved_text,
+        workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
     })
 }

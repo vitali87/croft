@@ -2041,6 +2041,9 @@ impl Editor {
                         report.formula_skipped.join(", ")
                     );
                 }
+                if report.manual_recalculation {
+                    self.status.push_str(" · Cached results cleared. Recalculate this manual workbook in your spreadsheet app.");
+                }
                 // The save dropped every formula's cached result (#1125):
                 // the grid shows those cells' formulas instead of totals
                 // that may no longer hold, header row included. A formula
@@ -2133,13 +2136,23 @@ impl Editor {
                     .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
                     .filter_map(|&(s, r, c)| {
                         let data = view.sheets.get(s)?;
-                        Some((data.name.clone(), r, c, data.cell_value(r, c).to_string()))
+                        Some((
+                            data.name.clone(),
+                            r + data.origin.0 as usize,
+                            c + data.origin.1 as usize,
+                            data.cell_value(r, c).to_string(),
+                        ))
                     })
                     .collect();
                 if let Some((s, r, c, value)) = pending
                     && let Some(data) = view.sheets.get(s)
                 {
-                    cells.push((data.name.clone(), r, c, value.to_string()));
+                    cells.push((
+                        data.name.clone(),
+                        r + data.origin.0 as usize,
+                        c + data.origin.1 as usize,
+                        value.to_string(),
+                    ));
                 }
                 (!cells.is_empty()).then_some((None, cells))
             }
@@ -2157,6 +2170,7 @@ impl Editor {
         &mut self,
         text: Option<&str>,
         cells: &[SheetCellEdit],
+        workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
             return cells.to_vec();
@@ -2179,17 +2193,29 @@ impl Editor {
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
                     let (name, r, c, value) = cell;
-                    let Some(s) = view
-                        .sheets
-                        .iter()
-                        .position(|d| d.name == *name && *r < d.rows.len())
-                    else {
+                    let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
+                        if data.name != *name {
+                            return None;
+                        }
+                        let old = if workbook_coordinates {
+                            (0, 0)
+                        } else {
+                            data.value_origin?
+                        };
+                        let r = r
+                            .checked_add(old.0 as usize)?
+                            .checked_sub(data.origin.0 as usize)?;
+                        let c = c
+                            .checked_add(old.1 as usize)?
+                            .checked_sub(data.origin.1 as usize)?;
+                        (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
+                    }) else {
                         unapplied.push(cell.clone());
                         continue;
                     };
-                    view.sheets[s].set_cell(*r, *c, value.clone());
-                    if !view.cell_edits.contains(&(s, *r, *c)) {
-                        view.cell_edits.push((s, *r, *c));
+                    view.sheets[s].set_cell(r, c, value.clone());
+                    if !view.cell_edits.contains(&(s, r, c)) {
+                        view.cell_edits.push((s, r, c));
                     }
                 }
                 if unapplied.len() == cells.len() {

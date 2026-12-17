@@ -165,6 +165,9 @@ pub struct SheetData {
     /// SOURCE sheet (#178): calamine's grid starts at the used range, not
     /// A1, so writing an edit back needs this offset. (0, 0) for CSV.
     pub origin: (u32, u32),
+    /// Origin of the legacy value-only grid, before uncached formulas
+    /// expanded the range. Older recovery records use that coordinate space.
+    pub value_origin: Option<(u32, u32)>,
     /// Rows of the source above this batch (#1222): a SQLite page holds
     /// rows `row_base + 1 ..` of its table, and is numbered so. 0 elsewhere.
     pub row_base: usize,
@@ -211,6 +214,7 @@ pub fn sheet_data_from_parts(
         cur_row: 0,
         cur_col: 0,
         origin: (0, 0),
+        value_origin: None,
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
@@ -385,6 +389,7 @@ pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<Shee
         cur_row: 0,
         cur_col: 0,
         origin: (0, 0),
+        value_origin: None,
         row_base: 0,
         revision: 0,
         null_cells: Default::default(),
@@ -791,6 +796,8 @@ fn quoted_fields(raw: &[u8], delim: u8) -> Vec<bool> {
 /// Outcome of an xlsx edit save (#178, #1125).
 pub struct XlsxSaveReport {
     pub written: usize,
+    /// In manual mode a recalculation request on load is insufficient.
+    pub manual_recalculation: bool,
     /// A1-style coordinates of formula cells left untouched because the
     /// caller did not consent to overwriting formulas.
     pub formula_skipped: Vec<String>,
@@ -874,7 +881,17 @@ pub fn save_xlsx_edits(
     // computes (#1125): drop every cached result and have the workbook
     // recalculated when it is next opened.
     let mut cleared_formulas = Vec::new();
+    let mut manual_recalculation = false;
     if written > 0 {
+        let wb_entry = resolve_zip_entry_name(&archive, "xl/workbook.xml")
+            .ok_or_else(|| "missing xl/workbook.xml in xlsx archive".to_string())?;
+        let mut wb_xml = Vec::new();
+        archive
+            .by_name(&wb_entry)
+            .map_err(|e| e.to_string())?
+            .read_to_end(&mut wb_xml)
+            .map_err(|e| e.to_string())?;
+        manual_recalculation = workbook_manual_calculation(&wb_xml)?;
         let mut worksheets: Vec<(&String, &String)> = sheet_paths.iter().collect();
         worksheets.sort();
         for (sheet_name, entry_path) in worksheets {
@@ -894,14 +911,6 @@ pub fn save_xlsx_edits(
                 cleared_formulas.extend(cells);
             }
         }
-        let wb_entry = resolve_zip_entry_name(&archive, "xl/workbook.xml")
-            .ok_or_else(|| "missing xl/workbook.xml in xlsx archive".to_string())?;
-        let mut wb_xml = Vec::new();
-        archive
-            .by_name(&wb_entry)
-            .map_err(|e| e.to_string())?
-            .read_to_end(&mut wb_xml)
-            .map_err(|e| e.to_string())?;
         patched_xml.insert(wb_entry, ensure_workbook_full_calc_on_load(&wb_xml)?);
     }
 
@@ -965,8 +974,29 @@ pub fn save_xlsx_edits(
     Ok(XlsxSaveReport {
         written,
         formula_skipped,
+        manual_recalculation: manual_recalculation && !cleared_formulas.is_empty(),
         cleared_formulas,
     })
+}
+
+/// Preserve the workbook's calculation preference. Manual workbooks need
+/// an explicit warning since the host may ignore fullCalcOnLoad.
+fn workbook_manual_calculation(xml: &[u8]) -> Result<bool, String> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    loop {
+        match reader.read_event().map_err(|e| e.to_string())? {
+            Event::Start(t) | Event::Empty(t) if t.local_name().as_ref() == b"calcPr" => {
+                return Ok(t.attributes().flatten().any(|a| {
+                    a.key.as_ref() == b"calcMode"
+                        && a.normalized_value(NORMALIZE_XML_VERSION)
+                            .is_ok_and(|v| v.eq_ignore_ascii_case("manual"))
+                }));
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+    }
 }
 
 /// Set `fullCalcOnLoad="1"` on `<calcPr>` in `xl/workbook.xml` (#1125), so
@@ -1079,6 +1109,10 @@ fn clear_formula_caches(
     let mut cleared = Vec::new();
     // Shared-formula anchors by `si`, for the cells that only point at one.
     let mut masters: HashMap<String, SharedFormulaMaster> = HashMap::new();
+    // Only the top-left cell of an array carries an <f>. Its ref covers
+    // cached results in the following cells. Keep ranges, never materialize
+    // every coordinate in an untrusted workbook.
+    let mut arrays: Vec<(u32, u32, u32)> = Vec::new();
     let mut in_sheet_data = false;
     let mut current_row_num = 0u32;
     let mut next_col = 1u32;
@@ -1113,6 +1147,7 @@ fn clear_formula_caches(
                     .and_then(|a| a.normalized_value(NORMALIZE_XML_VERSION).ok())
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(current_row_num + 1);
+                arrays.retain(|&(_, _, bottom)| bottom >= current_row_num);
                 next_col = 1;
             }
             Event::Empty(ref e) if in_sheet_data && e.local_name().as_ref() == b"c" => {
@@ -1138,21 +1173,37 @@ fn clear_formula_caches(
                             let mut shared = None;
                             let mut has_ref = false;
                             let mut is_shared = false;
+                            let mut is_array = false;
+                            let mut range = None;
                             for attr in t.attributes().flatten() {
+                                let value = attr
+                                    .normalized_value(NORMALIZE_XML_VERSION)
+                                    .map_err(|e| e.to_string())?;
                                 match attr.key.as_ref() {
                                     b"t" => {
-                                        is_shared = attr
-                                            .normalized_value(NORMALIZE_XML_VERSION)
-                                            .is_ok_and(|v| v.as_ref() == "shared")
+                                        is_shared = value.as_ref() == "shared";
+                                        is_array = value.as_ref() == "array";
                                     }
-                                    b"si" => {
-                                        shared = attr
-                                            .normalized_value(NORMALIZE_XML_VERSION)
-                                            .ok()
-                                            .map(|v| v.into_owned())
+                                    b"si" => shared = Some(value.into_owned()),
+                                    b"ref" => {
+                                        has_ref = true;
+                                        range = Some(value.into_owned());
                                     }
-                                    b"ref" => has_ref = true,
                                     _ => {}
+                                }
+                            }
+                            if is_array && let Some(range) = range {
+                                let range = range.replace('$', "");
+                                if let Some((first, last)) = range.split_once(':') {
+                                    let Some((right, bottom)) = parse_cell_ref(last)
+                                        .filter(|&(right, bottom)| right >= col && bottom >= row)
+                                    else {
+                                        return Err("Invalid array formula range".into());
+                                    };
+                                    if parse_cell_ref(first) != Some((col, row)) {
+                                        return Err("Invalid array formula anchor".into());
+                                    }
+                                    arrays.push((col, right, bottom));
                                 }
                             }
                             formula = Some((String::new(), shared.filter(|_| is_shared), has_ref));
@@ -1196,6 +1247,13 @@ fn clear_formula_caches(
                 }
                 cell_buf.clear();
                 let tag = String::from_utf8_lossy(start.name().as_ref()).into_owned();
+                if formula.is_none()
+                    && arrays.iter().any(|&(left, right, bottom)| {
+                        (left..=right).contains(&col) && row <= bottom
+                    })
+                {
+                    formula = Some((String::new(), None, false));
+                }
                 let Some((text, shared, has_ref)) = formula else {
                     writer
                         .write_event(Event::Start(start))
@@ -2870,7 +2928,8 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             Ok(r) => r,
             Err(_) => continue,
         };
-        let mut origin = range.start().unwrap_or((0, 0));
+        let value_origin = range.start();
+        let mut origin = value_origin.unwrap_or((0, 0));
         // Only an xlsx grid takes edits, so only it keeps the numbers
         // behind what it shows.
         let keep_raw = kind == SheetKind::Xlsx;
@@ -2928,6 +2987,7 @@ fn read_calamine_workbook(path: &Path, kind: SheetKind) -> Result<Vec<SheetData>
             cur_row: 0,
             cur_col: 0,
             origin,
+            value_origin,
             row_base: 0,
             revision: 0,
             null_cells: Default::default(),
@@ -4743,6 +4803,69 @@ pub(crate) mod tests {
         }
         z.finish().unwrap();
         p
+    }
+
+    #[test]
+    fn xlsx_manual_calculation_is_detected_and_preserved() {
+        let xml = br#"<workbook><calcPr calcMode="manual"/></workbook>"#;
+        assert!(workbook_manual_calculation(xml).unwrap());
+        let patched = ensure_workbook_full_calc_on_load(xml).unwrap();
+        assert!(workbook_manual_calculation(&patched).unwrap());
+        assert!(
+            !workbook_manual_calculation(br#"<workbook><calcPr calcMode="auto"/></workbook>"#)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn xlsx_array_followers_lose_cached_results_but_not_neighboring_values() {
+        let xml = br#"<worksheet><sheetData><row r="2"><c r="C2"><f t="array" ref="C2:D3">A2:B3*2</f><v>4</v></c><c r="D2"><v>6</v></c></row><row r="3"><c r="B3"><v>42</v></c><c r="C3"><v>8</v></c><c r="D3"><v>10</v></c></row><row r="4"><c r="C4"><v>12</v></c></row></sheetData></worksheet>"#;
+        let (saved, cleared) = clear_formula_caches(xml, "Report").unwrap().unwrap();
+        assert_eq!(
+            cleared
+                .iter()
+                .map(|(_, r, c, _)| (*r, *c))
+                .collect::<Vec<_>>(),
+            [(2, 3), (2, 4), (3, 3), (3, 4)]
+        );
+        let saved = String::from_utf8(saved).unwrap();
+        assert!(saved.contains("A2:B3*2"));
+        assert!(saved.contains("<v>42</v>"));
+        assert!(saved.contains("<v>12</v>"));
+        assert_eq!(saved.matches("<v>").count(), 2);
+    }
+
+    #[test]
+    fn xlsx_backups_keep_workbook_addresses_across_grid_origin_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = formatted_report_with_grid(
+            dir.path(),
+            "restore.xlsx",
+            false,
+            "",
+            Some(
+                r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                <row r="1"><c r="A1"><f>B3+1</f></c></row>
+                <row r="2"><c r="B2"><v>11</v></c></row>
+                <row r="3"><c r="B3"><v>22</v></c></row>
+            </sheetData></worksheet>"#,
+            ),
+        );
+        let mut ed = crate::widgets::editor::Editor::new();
+        ed.sheet = Some(open_sheet(&file).unwrap());
+        let data = &ed.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(data.origin, (0, 0));
+        assert_eq!(data.value_origin, Some((1, 1)));
+        let name = data.name.clone();
+        let legacy = [(name.clone(), 0, 0, String::from("55"))];
+        assert!(ed.restore_sheet_edits(None, &legacy, false).is_empty());
+        assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(1, 1), "55");
+        let (_, cells) = ed.sheet_backup().unwrap();
+        assert_eq!(cells, [(name, 1, 1, String::from("55"))]);
+        let data = &mut ed.sheet.as_mut().unwrap().sheets[0];
+        data.origin = (1, 1);
+        assert!(ed.restore_sheet_edits(None, &cells, true).is_empty());
+        assert_eq!(ed.sheet.as_ref().unwrap().sheets[0].cell(0, 0), "55");
     }
 
     #[test]

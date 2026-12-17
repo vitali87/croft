@@ -22,6 +22,10 @@ pub struct OpenTabState {
     /// its edits as `unsaved_text` instead, the text its save would write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_cells: Vec<crate::sheet::SheetCellEdit>,
+    /// Cell offsets include the worksheet origin (row zero is Excel row 2
+    /// since row 1 is the header). Old saves were relative to the value range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workbook_coordinates: bool,
 }
 
 /// The slice of running-croft state worth carrying across a self-re-exec.
@@ -316,6 +320,7 @@ mod tests {
                     dirty: false,
                     unsaved_text: None,
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 },
                 OpenTabState {
                     path: Some(PathBuf::from("/work/repo/README.md")),
@@ -326,6 +331,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("edited\nbody")),
                     sheet_cells: Vec::new(),
+                    workbook_coordinates: false,
                 },
             ],
             active_tab: 1,

@@ -5653,6 +5653,7 @@ pub fn run(
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
+    let mut defer_recovery = false;
     if let Some(session_path) = restore_session.as_ref() {
         match crate::session_state::SessionState::load(session_path) {
             Ok(state) => {
@@ -5684,8 +5685,15 @@ pub fn run(
         // the last clean exit saved brings back its tabs when hot exit had
         // none, and its bookmarks either way; it is read once the first
         // frame is up, off this thread.
-        let restored = app.restore_hot_exit();
-        app.read_saved_session(!restored);
+        // An orphan can contain a workbook. Do not parse its worksheet
+        // styles or consume the backup until the first frame is visible.
+        defer_recovery = app
+            .hot_exit_dir
+            .as_deref()
+            .is_some_and(|dir| !crate::hot_exit::orphaned(dir, app.workspace_root()).is_empty());
+        if !defer_recovery {
+            app.read_saved_session(true);
+        }
     }
     crate::startup_trace::mark("session restored");
     // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
@@ -5704,6 +5712,10 @@ pub fn run(
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
     let mut launch = Some(|app: &mut App| {
+        if defer_recovery {
+            let restored = app.restore_hot_exit();
+            app.read_saved_session(!restored);
+        }
         // `croft <root> --open-file <path>`: open the handed-off file (used by the
         // new window that Move / Copy into New Window spawns).
         if let Some(file) = open_file.as_ref() {
@@ -5719,7 +5731,10 @@ pub fn run(
             app.land_launch_focus(&focus);
         }
     });
-    if !defer_sheet && let Some(open) = launch.take() {
+    if !defer_sheet
+        && !defer_recovery
+        && let Some(open) = launch.take()
+    {
         open(&mut app);
     }
     app.start_update_watch_if_remote();
@@ -6439,6 +6454,9 @@ fn main_loop(
             if let Some(open) = launch.take() {
                 open(app);
                 needs_redraw = true;
+                // Paint the restored editor before polling or dispatching
+                // queued keys against a screen the user has not seen.
+                continue;
             }
             last_blink_visible = blink_visible;
             last_spinner_phase = spinner_phase;
