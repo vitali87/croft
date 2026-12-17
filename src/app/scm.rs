@@ -3893,6 +3893,7 @@ impl App {
             return Err("Save the file first: hunk actions apply to the file on disk");
         }
         let row = self.editor.cursor_row;
+        self.editor.prepare_git_change()?;
         let Some(mark) = self.editor.current_git_mark_at(row) else {
             return Err("No change at the cursor");
         };

@@ -525,6 +525,7 @@ struct RenderScratch {
     /// cells directly into ratatui's buffer with zero allocations and without
     /// walking alacritty's grid or command decorations.
     pane_cache_key: Option<PaneCacheKey>,
+    pane_painted: bool,
     pane_cache_badge: Option<String>,
     pane_cache_cells: Vec<ratatui::buffer::Cell>,
     pane_cache_inner: Rect,

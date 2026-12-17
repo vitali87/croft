@@ -92,47 +92,57 @@ impl Widget for &mut PtyTerminal {
         self.render_scratch.pending_scroll_hint = None;
         let prev_scroll_frame = self.render_scratch.last_scroll_frame.take();
         let surfaces = self.theme.surfaces().is_some() && self.accent.is_none();
-        let progress_now = *self.progress.lock().unwrap();
-        let pty_gen_fast = self.pty_output_bytes.load(Ordering::Acquire);
-        let trigger_ptr_fast = Arc::as_ptr(&self.triggers.lock().unwrap()) as usize;
-        let marks_len_fast = self.marks.lock().unwrap().len();
-        let line_times_len_fast = if self.show_timestamps {
-            self.line_times.lock().unwrap().len()
-        } else {
-            0
-        };
-        let can_cache_pane = area.width > 0
-            && area.height > 0
-            && self.selection.is_none()
-            && self.copy_cursor.is_none()
-            && self.search_needle.is_none()
-            && self.current_match.is_none()
-            && self.annotations.is_empty()
-            && self.hints.is_none()
-            && !matches!(progress_now, Some((3, _)))
-            && self.theme.ambient_glow().is_none();
-        // A cold pane needs only the full draw's sample. Fill grid fields
-        // below while testing a cache hit, or after rendering on a miss.
-        let pane_key_opt = can_cache_pane.then_some(PaneCacheKey {
-            area,
-            pty_gen: pty_gen_fast,
-            display_offset: 0,
-            alt_screen: false,
-            cursor_visible: false,
-            cursor_line: 0,
-            cursor_col: 0,
-            focused: self.focused,
-            focus_gradient: self.focus_gradient,
-            theme: self.theme,
-            accent: self.accent,
-            show_timestamps: self.show_timestamps,
-            reveal_redactions: self.reveal_redactions,
-            trigger_ptr: trigger_ptr_fast,
-            progress: progress_now,
-            marks_len: marks_len_fast,
-            line_times_len: line_times_len_fast,
-            palette: self.palette,
-        });
+        // The first frame cannot hit the cache. On later draws a busy
+        // reader also means a miss, never an extra wait just to sample a key.
+        let pane_key_opt = (|| {
+            if !self.render_scratch.pane_painted {
+                return None;
+            }
+            let progress_now = *self.progress.try_lock().ok()?;
+            let pty_gen_fast = self.pty_output_bytes.load(Ordering::Acquire);
+            let trigger_ptr_fast = {
+                let triggers = self.triggers.try_lock().ok()?;
+                Arc::as_ptr(&triggers) as usize
+            };
+            let marks_len_fast = self.marks.try_lock().ok()?.len();
+            let line_times_len_fast = if self.show_timestamps {
+                self.line_times.try_lock().ok()?.len()
+            } else {
+                0
+            };
+            let can_cache_pane = area.width > 0
+                && area.height > 0
+                && self.selection.is_none()
+                && self.copy_cursor.is_none()
+                && self.search_needle.is_none()
+                && self.current_match.is_none()
+                && self.annotations.is_empty()
+                && self.hints.is_none()
+                && !matches!(progress_now, Some((3, _)))
+                && self.theme.ambient_glow().is_none();
+            // A cold pane needs only the full draw's sample. Fill grid fields
+            // below while testing a cache hit, or after rendering on a miss.
+            can_cache_pane.then_some(PaneCacheKey {
+                area,
+                pty_gen: pty_gen_fast,
+                display_offset: 0,
+                alt_screen: false,
+                cursor_visible: false,
+                cursor_line: 0,
+                cursor_col: 0,
+                focused: self.focused,
+                focus_gradient: self.focus_gradient,
+                theme: self.theme,
+                accent: self.accent,
+                show_timestamps: self.show_timestamps,
+                reveal_redactions: self.reveal_redactions,
+                trigger_ptr: trigger_ptr_fast,
+                progress: progress_now,
+                marks_len: marks_len_fast,
+                line_times_len: line_times_len_fast,
+                palette: self.palette,
+            })
+        })();
         if let Some(mut key) = pane_key_opt
             && self.render_scratch.pane_cache_key.is_some()
         {
@@ -939,7 +949,10 @@ impl Widget for &mut PtyTerminal {
         }
         // Snapshot the rendered pane cells into the retained pane cache if this
         // render was cache-eligible and no newer PTY bytes arrived mid-render.
-        if let Some(mut key) = pane_key_opt {
+        self.render_scratch.pane_painted = true;
+        if let Some(mut key) = pane_key_opt
+            && alt_screen_now == alt_screen
+        {
             // Re-stamp with the post-lock values (e.g. if `resize` ran above).
             key.pty_gen = pty_gen;
             key.display_offset = display_offset;

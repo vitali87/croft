@@ -5664,23 +5664,12 @@ pub fn run(
     }
     // Restore the tabs / layout carried across a self-update re-exec, then
     // delete the handoff file so a later normal launch starts clean.
+    let mut handoff = None;
     let mut defer_recovery = false;
     if let Some(session_path) = restore_session.as_ref() {
         match crate::session_state::SessionState::load(session_path) {
             Ok(state) => {
-                let left = app.apply_session_state(&state);
-                if app.hold_unrestored_tabs(left) {
-                    let _ = std::fs::remove_file(session_path);
-                } else {
-                    // Kept: it holds the only copy of cells not put back.
-                    app.status = format!(
-                        "Some unsaved xlsx cells could not be restored; the session is kept at {}",
-                        session_path.display()
-                    );
-                }
-                // The hot-exit backup follows what the relaunch brought
-                // back (#862), at once rather than after the first edit.
-                let _ = app.write_hot_exit();
+                handoff = Some((session_path, state));
             }
             // Kept: it may hold the only copy of unsaved text.
             Err(e) => {
@@ -5707,13 +5696,6 @@ pub fn run(
         }
     }
     crate::startup_trace::mark("session restored");
-    // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
-    // window. "Move/Copy into New Window" launches the new window this way so it
-    // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
-    if zen {
-        app.show_tree = false;
-        app.show_terminal = false;
-    }
     // The workbook reader measures the sheet, expands shared formulas
     // and reads number formats. Let the first frame reach the terminal
     // before that work. Apply a launch link after the file in either case.
@@ -5722,10 +5704,42 @@ pub fn run(
         .and_then(std::path::Path::extension)
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"));
+    let defer_handoff = handoff.as_ref().is_some_and(|(_, state)| {
+        state.tabs.iter().any(|tab| {
+            !tab.sheet_cells.is_empty()
+                || tab
+                    .path
+                    .as_deref()
+                    .and_then(std::path::Path::extension)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+        })
+    });
     let mut launch = Some(|app: &mut App| {
+        if let Some((session_path, state)) = handoff {
+            let left = app.apply_session_state(&state);
+            if app.hold_unrestored_tabs(left) {
+                let _ = std::fs::remove_file(session_path);
+            } else {
+                // Kept: it holds the only copy of cells not put back.
+                app.status = format!(
+                    "Some unsaved xlsx cells could not be restored; the session is kept at {}",
+                    session_path.display()
+                );
+            }
+            // The hot-exit backup follows what the relaunch brought
+            // back (#862), at once rather than after the first edit.
+            let _ = app.write_hot_exit();
+        }
         if defer_recovery {
             let restored = app.restore_hot_exit();
             app.read_saved_session(!restored);
+        }
+        // `--zen`: hide the Explorer sidebar and terminal so the editor fills the
+        // window. "Move/Copy into New Window" launches the new window this way so it
+        // opens focused on just the handed-off file. Toggle back with Cmd+B / Cmd+J.
+        if zen {
+            app.show_tree = false;
+            app.show_terminal = false;
         }
         // `croft <root> --open-file <path>`: open the handed-off file (used by the
         // new window that Move / Copy into New Window spawns).
@@ -5741,8 +5755,14 @@ pub fn run(
         if let Ok(focus) = std::env::var("CROFT_FOCUS") {
             app.land_launch_focus(&focus);
         }
+        // A tour switches to its scratch workspace. Finish recovery in
+        // the launch workspace first, including deferred workbook edits.
+        if crate::tour::take_startup_demo() {
+            app.start_demo();
+        }
     });
     if !defer_sheet
+        && !defer_handoff
         && !defer_recovery
         && let Some(open) = launch.take()
     {
@@ -5755,11 +5775,6 @@ pub fn run(
     if let Some(selector) = crate::pr_review::take_startup_pr() {
         app.start_pr_review(selector);
     }
-    // `croft demo` (#377): start the tour once the app is up.
-    if crate::tour::take_startup_demo() {
-        app.start_demo();
-    }
-
     // Sixel has no env var, and whether the terminal speaks the kitty
     // keyboard protocol or DECLRMM mode 69 has none either, so probe the host:
     // kitty query, DECRQM ?69$p, then DA1. Overlap the round trip with
@@ -5841,7 +5856,14 @@ pub fn run(
     app.perf.attach_counter(perf_bytes.clone());
     let backend = crate::ansi_backend::CroftAnsiBackend::new(CountingWriter::new(out, perf_bytes));
     let mut terminal: CroftTerminal = CroftTerminal::new(backend).context("create terminal")?;
-    terminal.set_declrmm(host_declrmm);
+    // A persistent session sends one byte stream to all attached
+    // clients. The original client's horizontal margins are not a
+    // capability guarantee for a future attach.
+    terminal.set_declrmm(
+        host_declrmm
+            && app.session_channel.is_none()
+            && std::env::var_os("CROFT_SESSION_SOCKET").is_none(),
+    );
     crate::startup_trace::mark("screen set up");
 
     let result = main_loop(&mut app, &mut terminal, launch);

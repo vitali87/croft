@@ -3062,6 +3062,11 @@ fn rendering_terminal_rows_reuses_scratch_buffers_without_per_frame_allocations(
     let area = Rect::new(0, 0, 80, 12);
     let mut buf = ratatui::buffer::Buffer::empty(area);
     (&mut pane).render(area, &mut buf);
+    assert!(pane.render_scratch.pane_painted);
+    assert!(
+        pane.render_scratch.pane_cache_key.is_none(),
+        "the cold frame skips cache sampling"
+    );
     pane.feed_bytes_for_test(
         b"\x1b[2J\x1b[H\
           ERROR first row\r\n\

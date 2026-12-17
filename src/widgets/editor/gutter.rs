@@ -874,7 +874,9 @@ impl Editor {
         else {
             return;
         };
-        let work = GitBand::between(base, || self.lines.iter().map(String::as_str));
+        let (prefix, suffix) = GitBand::bounds(base, || self.lines.iter().map(String::as_str));
+        let removed = base.len() - prefix - suffix;
+        let added = self.lines.len() - prefix - suffix;
         if self.staged_diff.is_none()
             && let Some((head, index)) = self
                 .git_head_lines
@@ -889,24 +891,32 @@ impl Editor {
         }
         let staged = self.staged_diff.as_ref().filter(|s| !s.is_clean());
         if staged.is_none() {
-            if work.size() == 0 {
+            if removed == 0 && added == 0 {
                 return;
             }
-            if work.before.len() == 1 && work.after.len() == 1 {
+            if removed == 1 && added == 1 {
                 self.git_marks
-                    .insert(work.prefix, GitMark::Modified { staged: false });
+                    .insert(prefix, GitMark::Modified { staged: false });
                 return;
             }
         }
         let buffer_len = self.lines.len();
-        if background && work.size() + staged.map_or(0, |s| s.cost()) > GIT_MARKS_BG_THRESHOLD {
+        if background && removed + added + staged.map_or(0, |s| s.cost()) > GIT_MARKS_BG_THRESHOLD {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
             let task = GitMarksTask {
                 seq: self.edit_seq,
-                work: work.snapshot(),
+                // Reuse the highlighter's packed text whenever it matches.
+                // An edit ahead of the highlighter needs one contiguous
+                // snapshot, never a String allocation per line or a copy
+                // of the index. The worker builds both slices.
+                baseline: base.clone(),
+                lines: if *self.highlight_base == self.lines[..] {
+                    self.highlight_base.clone()
+                } else {
+                    std::sync::Arc::new(PackedLines::from(&self.lines[..]))
+                },
                 staged: staged.cloned(),
-                buffer_len,
                 cancel: std::sync::Arc::clone(&cancel),
                 tx,
             };
@@ -915,6 +925,8 @@ impl Editor {
                 return;
             }
         }
+        let work =
+            GitBand::from_bounds(base, self.lines.iter().map(String::as_str), prefix, suffix);
         self.git_marks = compute_git_marks(&work, staged.map(|s| s.changes()), buffer_len);
     }
 
@@ -1101,6 +1113,17 @@ impl Editor {
     /// last computed marks (call after a render, or after `refresh_git_marks`).
     pub fn git_mark_at(&self, line: usize) -> Option<GitMark> {
         self.git_marks.get(&line).copied()
+    }
+
+    /// Commands must consume a finished result before deciding whether a
+    /// change exists. A pending diff is distinct from a clean file.
+    pub fn prepare_git_change(&mut self) -> Result<(), &'static str> {
+        self.refresh_git_marks();
+        self.poll_git_marks();
+        if self.git_marks_job.is_some() || self.git_marks_seq != self.edit_seq {
+            return Err("Computing Git changes. Try again in a moment.");
+        }
+        Ok(())
     }
 
     /// `git_mark_at` after bringing the marks up to date with the buffer,
@@ -1388,6 +1411,24 @@ impl Drop for GitMarksJob {
     }
 }
 
+#[test]
+fn git_commands_distinguish_pending_marks_from_an_empty_diff() {
+    let mut e = Editor::new();
+    e.git_marks_seq = e.edit_seq;
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.git_marks_job = Some(GitMarksJob {
+        cancel: Default::default(),
+        rx,
+    });
+    assert!(e.prepare_git_change().is_err());
+    let mark = GitMark::Modified { staged: false };
+    tx.send((e.edit_seq, [(0, mark)].into_iter().collect()))
+        .unwrap();
+    e.prepare_git_change().unwrap();
+    assert_eq!(e.current_git_mark_at(0), Some(mark));
+    assert_eq!(e.git_change_from(0, true), Some(0));
+}
+
 /// A staged change is anchored to an index row. A deletion after the
 /// last index row is special: it always falls on the final buffer line.
 #[derive(Default)]
@@ -1453,9 +1494,9 @@ impl StagedDiff {
 
 struct GitMarksTask {
     seq: u64,
-    work: GitBand<String>,
+    baseline: std::sync::Arc<PackedLines>,
+    lines: std::sync::Arc<PackedLines>,
     staged: Option<std::sync::Arc<StagedDiff>>,
-    buffer_len: usize,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<(u64, std::collections::HashMap<usize, GitMark>)>,
 }
@@ -1492,7 +1533,8 @@ fn enqueue_git_marks_task(task: GitMarksTask) -> bool {
                     if item.cancel.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let marks = compute_git_marks(&item.work, staged, item.buffer_len);
+                    let work = GitBand::between(&item.baseline, || item.lines.iter());
+                    let marks = compute_git_marks(&work, staged, item.lines.len());
                     if !item.cancel.load(Ordering::Relaxed)
                         && item.tx.send((item.seq, marks)).is_ok()
                     {
@@ -1512,8 +1554,7 @@ fn enqueue_git_marks_task(task: GitMarksTask) -> bool {
     true
 }
 
-/// The part left after trimming the unchanged prefix and suffix. Only the
-/// worker needs owned strings, and it never copies the unchanged lines.
+/// The changed band borrows both inputs after trimming their shared ends.
 struct GitBand<T> {
     prefix: usize,
     before: Vec<T>,
@@ -1522,6 +1563,14 @@ struct GitBand<T> {
 
 impl<'a> GitBand<&'a str> {
     fn between<I>(base: &'a PackedLines, lines: impl Fn() -> I) -> Self
+    where
+        I: DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
+    {
+        let (prefix, suffix) = Self::bounds(base, &lines);
+        Self::from_bounds(base, lines(), prefix, suffix)
+    }
+
+    fn bounds<I>(base: &'a PackedLines, lines: impl Fn() -> I) -> (usize, usize)
     where
         I: DoubleEndedIterator<Item = &'a str> + ExactSizeIterator,
     {
@@ -1534,25 +1583,21 @@ impl<'a> GitBand<&'a str> {
             .take(base.len().min(len) - prefix)
             .take_while(|(a, b)| a == b)
             .count();
+        (prefix, suffix)
+    }
+
+    fn from_bounds(
+        base: &'a PackedLines,
+        lines: impl ExactSizeIterator<Item = &'a str>,
+        prefix: usize,
+        suffix: usize,
+    ) -> Self {
+        let len = lines.len();
         Self {
             prefix,
             before: base.lines_in(prefix..base.len() - suffix).collect(),
-            after: lines().skip(prefix).take(len - prefix - suffix).collect(),
+            after: lines.skip(prefix).take(len - prefix - suffix).collect(),
         }
-    }
-
-    fn snapshot(&self) -> GitBand<String> {
-        GitBand {
-            prefix: self.prefix,
-            before: self.before.iter().map(|s| s.to_string()).collect(),
-            after: self.after.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-}
-
-impl<T> GitBand<T> {
-    fn size(&self) -> usize {
-        self.before.len() + self.after.len()
     }
 }
 
