@@ -44,14 +44,18 @@ impl WipeSniffer {
         use crate::triggers::CsiAction;
 
         let mut wipes = Vec::new();
-        for (i, &b) in chunk.iter().enumerate() {
+        let mut i = 0usize;
+        while i < chunk.len() {
             match self.state {
                 WipeScanState::Ground => {
-                    if b == 0x1b {
-                        self.state = WipeScanState::Esc;
-                    }
+                    let Some(rel) = memchr::memchr(0x1b, &chunk[i..]) else {
+                        break;
+                    };
+                    i += rel + 1;
+                    self.state = WipeScanState::Esc;
+                    continue;
                 }
-                WipeScanState::Esc => match b {
+                WipeScanState::Esc => match chunk[i] {
                     // RIS: full reset — everything is gone, back on primary.
                     b'c' => {
                         wipes.push(Wipe {
@@ -70,6 +74,7 @@ impl WipeSniffer {
                     _ => self.state = WipeScanState::Ground,
                 },
                 WipeScanState::Csi => {
+                    let b = chunk[i];
                     if (0x40..=0x7e).contains(&b) {
                         match self.csi.finish(b) {
                             Some(CsiAction::AltScreen(enter)) => alt = enter,
@@ -99,6 +104,7 @@ impl WipeSniffer {
                     }
                 }
             }
+            i += 1;
         }
         wipes
     }
