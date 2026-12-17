@@ -2094,6 +2094,7 @@ fn a_check_asked_for_during_a_declining_auto_run_still_runs() {
 
     let mut app = App::new(root.to_path_buf()).unwrap();
     app.problems_project_scope = String::from("auto");
+    app.arm_startup_project_check();
     app.project_check_auto_limit = 1;
     app.tick_auto_project_check_at(std::time::Instant::now() + std::time::Duration::from_secs(2));
     assert!(
