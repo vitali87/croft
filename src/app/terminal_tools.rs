@@ -1276,6 +1276,12 @@ impl App {
         t.line_text_at(col, row).is_some_and(|(text, c)| {
             crate::port_detect::url_at(&text, c).is_some()
                 || crate::file_ref::file_ref_at(&text, c).is_some()
+                || crate::file_ref::bare_path_candidates_at(&text, c)
+                    .into_iter()
+                    .any(|cand| {
+                        self.resolve_pane_path(idx, &cand)
+                            .is_some_and(|p| p.is_file())
+                    })
         })
     }
 
@@ -1310,13 +1316,31 @@ impl App {
         let Some((text, c)) = self.terminal().line_text_at(col, row) else {
             return false;
         };
-        let Some(fr) = crate::file_ref::file_ref_at(&text, c) else {
-            return false;
-        };
-        let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path) else {
-            return false;
-        };
-        self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        if let Some(node) = crate::file_ref::pytest_node_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &node.path)
+            && abs.is_file()
+        {
+            let line = find_python_def_line(&abs, &node.classes, &node.test).unwrap_or(1);
+            if self.open_resolved_file_ref(&abs, line, None, None) {
+                return true;
+            }
+        }
+        if let Some(fr) = crate::file_ref::file_ref_at(&text, c)
+            && let Some(abs) = self.resolve_pane_path(self.active_terminal, &fr.path)
+            && self.open_resolved_file_ref(&abs, fr.line, fr.column, fr.end_line)
+        {
+            return true;
+        }
+        // Bare file path fallback (`git status`, `ls`, `find`, quoted paths):
+        // validate against the pane's cwd / workspace before opening (#991).
+        for cand in crate::file_ref::bare_path_candidates_at(&text, c) {
+            if let Some(abs) = self.resolve_pane_path(self.active_terminal, &cand)
+                && self.open_resolved_file_ref(&abs, 1, None, None)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// A path printed in pane `idx`, made absolute: `~` against $HOME, a
@@ -1338,11 +1362,20 @@ impl App {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.workspace_root().to_path_buf());
         let joined = cwd.join(&path);
-        Some(if joined.is_file() {
-            joined
-        } else {
-            self.workspace_root().join(&path)
-        })
+        if joined.is_file() {
+            return Some(joined);
+        }
+        let primary = self.workspace_root().join(&path);
+        if primary.is_file() {
+            return Some(primary);
+        }
+        for root in self.roots.iter() {
+            let cand = root.join(&path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        Some(primary)
     }
 
     /// Jump the editor to an absolute `path:line[:col]`, recording where the
@@ -1922,15 +1955,33 @@ impl App {
     }
 
     /// The char index in `text` whose grid column covers `col` (the last
-    /// char whose start column is <= col), for word motions over the
-    /// spacer-skipped row text.
+    /// cell whose start column is <= col), for word motions over the
+    /// spacer-skipped row text. A cell's combining marks share its column
+    /// (#1046), so this is the cell's base char, never one of its marks.
     pub(super) fn char_idx_at_col(colmap: &[usize], col: u16) -> usize {
         let col = col as usize;
-        match colmap.binary_search(&col) {
-            Ok(i) => i,
-            Err(0) => 0,
-            Err(i) => i - 1,
+        let covering = colmap.partition_point(|&c| c <= col);
+        let Some(&cell) = colmap[..covering].last().or(colmap.first()) else {
+            return 0;
+        };
+        colmap.partition_point(|&c| c < cell)
+    }
+
+    /// Whether each char of a row's text is part of a word for the
+    /// copy-mode motions. A combining mark shares its base char's cell
+    /// (#1046) and takes its base's class, so a decomposed accent inside
+    /// a word (`a\u{301}bc`) does not split it.
+    fn copy_mode_word_chars(text: &str, colmap: &[usize]) -> Vec<bool> {
+        let mut words: Vec<bool> = Vec::with_capacity(colmap.len());
+        for (i, ch) in text.chars().enumerate() {
+            let is_mark = i > 0 && colmap.get(i) == colmap.get(i - 1);
+            let word = match words.last() {
+                Some(&base) if is_mark => base,
+                _ => crate::widgets::terminal::is_terminal_word_char(ch),
+            };
+            words.push(word);
         }
+        words
     }
 
     pub(super) fn handle_terminal_copy_mode_key(&mut self, key: KeyEvent) {
@@ -1969,7 +2020,6 @@ impl App {
         let half = (rows as i32 / 2).max(1);
         let page = (rows as i32 - 1).max(1);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let word = crate::widgets::terminal::is_terminal_word_char;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.terminal_copy_mode = Some(st);
@@ -2038,12 +2088,12 @@ impl App {
             KeyCode::PageDown => st.line = (st.line + page).min(bottom),
             KeyCode::Char('w') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
-                while i < chars.len() && word(chars[i]) {
+                while i < word.len() && word[i] {
                     i += 1;
                 }
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Trailing blanks reach the row's end: wrap to the next row
@@ -2057,7 +2107,7 @@ impl App {
             }
             KeyCode::Char('b') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 if i == 0 {
                     if st.line > top {
@@ -2072,10 +2122,10 @@ impl App {
                     }
                 } else {
                     i -= 1;
-                    while i > 0 && !word(chars[i]) {
+                    while i > 0 && !word[i] {
                         i -= 1;
                     }
-                    while i > 0 && word(chars[i - 1]) {
+                    while i > 0 && word[i - 1] {
                         i -= 1;
                     }
                     st.col = colmap.get(i).map_or(0, |&c| c as u16);
@@ -2083,11 +2133,11 @@ impl App {
             }
             KeyCode::Char('e') => {
                 let (text, colmap) = self.terminal().row_text(st.line);
-                let chars: Vec<char> = text.chars().collect();
+                let word = Self::copy_mode_word_chars(&text, &colmap);
                 let content = text.trim_end().chars().count();
                 let mut i = Self::char_idx_at_col(&colmap, st.col);
                 i += 1;
-                while i < chars.len() && !word(chars[i]) {
+                while i < word.len() && !word[i] {
                     i += 1;
                 }
                 // Past the last word on this row (the scan ran into the
@@ -2103,13 +2153,13 @@ impl App {
                     let mut line = st.line + 1;
                     while line <= bottom {
                         let (ntext, ncolmap) = self.terminal().row_text(line);
-                        let nchars: Vec<char> = ntext.chars().collect();
+                        let nword = Self::copy_mode_word_chars(&ntext, &ncolmap);
                         let mut j = 0;
-                        while j < nchars.len() && !word(nchars[j]) {
+                        while j < nword.len() && !nword[j] {
                             j += 1;
                         }
-                        if j < nchars.len() && word(nchars[j]) {
-                            while j + 1 < nchars.len() && word(nchars[j + 1]) {
+                        if j < nword.len() && nword[j] {
+                            while j + 1 < nword.len() && nword[j + 1] {
                                 j += 1;
                             }
                             landed = Some((line, ncolmap.get(j).map_or(0, |&c| c as u16)));
@@ -2119,10 +2169,10 @@ impl App {
                     }
                     (st.line, st.col) = landed.unwrap_or((st.line + 1, 0));
                 } else {
-                    while i + 1 < chars.len() && word(chars[i + 1]) {
+                    while i + 1 < word.len() && word[i + 1] {
                         i += 1;
                     }
-                    if i < chars.len() {
+                    if i < word.len() {
                         st.col = colmap.get(i).map_or(last_col, |&c| c as u16);
                     }
                 }
@@ -2384,4 +2434,21 @@ pub(super) fn key_to_bytes(key: KeyEvent, app_cursor: bool) -> Vec<u8> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The 1-based line of the test a pytest node names in a Python file
+/// (bounded to 1 MiB): `def <fn_name>(` or `async def <fn_name>(` inside
+/// its `classes` ([`crate::file_ref::python_def_line`]), so Ctrl+click on a
+/// pytest node ID lands straight on the test function (#991).
+fn find_python_def_line(path: &std::path::Path, classes: &[String], fn_name: &str) -> Option<u32> {
+    if fn_name.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = crate::file_ref::python_def_line(&text, classes, fn_name)?;
+    u32::try_from(line + 1).ok()
 }
