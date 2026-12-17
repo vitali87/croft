@@ -111,8 +111,31 @@ impl Widget for &mut PtyTerminal {
             && self.hints.is_none()
             && !matches!(progress_now, Some((3, _)))
             && self.theme.ambient_glow().is_none();
-        let mut pane_key_opt: Option<PaneCacheKey> = None;
-        if can_cache_pane {
+        // A cold pane needs only the full draw's sample. Fill grid fields
+        // below while testing a cache hit, or after rendering on a miss.
+        let pane_key_opt = can_cache_pane.then_some(PaneCacheKey {
+            area,
+            pty_gen: pty_gen_fast,
+            display_offset: 0,
+            alt_screen: false,
+            cursor_visible: false,
+            cursor_line: 0,
+            cursor_col: 0,
+            focused: self.focused,
+            focus_gradient: self.focus_gradient,
+            theme: self.theme,
+            accent: self.accent,
+            show_timestamps: self.show_timestamps,
+            reveal_redactions: self.reveal_redactions,
+            trigger_ptr: trigger_ptr_fast,
+            progress: progress_now,
+            marks_len: marks_len_fast,
+            line_times_len: line_times_len_fast,
+            palette: self.palette,
+        });
+        if let Some(mut key) = pane_key_opt
+            && self.render_scratch.pane_cache_key.is_some()
+        {
             let (alt_now, disp_now, cur_vis_now, cur_pt_now, scroll_anchor_now) = {
                 let term = self.term.lock();
                 let alt = term.mode().contains(TermMode::ALT_SCREEN);
@@ -126,26 +149,11 @@ impl Widget for &mut PtyTerminal {
                 };
                 (alt, disp, cur_vis, cur_pt, anchor)
             };
-            let key = PaneCacheKey {
-                area,
-                pty_gen: pty_gen_fast,
-                display_offset: disp_now,
-                alt_screen: alt_now,
-                cursor_visible: cur_vis_now,
-                cursor_line: cur_pt_now.line.0,
-                cursor_col: cur_pt_now.column.0,
-                focused: self.focused,
-                focus_gradient: self.focus_gradient,
-                theme: self.theme,
-                accent: self.accent,
-                show_timestamps: self.show_timestamps,
-                reveal_redactions: self.reveal_redactions,
-                trigger_ptr: trigger_ptr_fast,
-                progress: progress_now,
-                marks_len: marks_len_fast,
-                line_times_len: line_times_len_fast,
-                palette: self.palette,
-            };
+            key.display_offset = disp_now;
+            key.alt_screen = alt_now;
+            key.cursor_visible = cur_vis_now;
+            key.cursor_line = cur_pt_now.line.0;
+            key.cursor_col = cur_pt_now.column.0;
             let expected_cells = usize::from(area.width) * usize::from(area.height);
             if self.render_scratch.pane_cache_key == Some(key)
                 && self.render_scratch.pane_cache_badge.as_deref() == self.accent_badge.as_deref()
@@ -178,7 +186,6 @@ impl Widget for &mut PtyTerminal {
                     return;
                 }
             }
-            pane_key_opt = Some(key);
         }
 
         // A host-accent rule outranks the focus color: a production pane

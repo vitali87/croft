@@ -80,7 +80,7 @@ pub struct FsDrain {
 /// Background fallback stat-poller active once the kernel watcher is installed
 /// (`#[cfg(not(test))]`). Runs the 2-second fallback `stat()` checks off the UI
 /// thread and wakes the UI via [`crate::idle_wait::notify`] only when a stamp
-/// actually changes, keeping quiescent UI wakeups at ~0 Hz.
+/// actually changes. Git metadata and the target list have separate deadlines.
 struct BgPollState {
     open_files: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
     manifests: BTreeMap<PathBuf, Option<(SystemTime, u64)>>,
@@ -588,26 +588,26 @@ impl FsWatch {
     /// caller checks this before collecting the open-tab paths — otherwise the
     /// frame pays a Vec of PathBuf clones just to have `poll` drop it.
     pub fn poll_due(&self) -> bool {
-        if let Some(bg) = self.bg_poll.as_ref() {
-            return bg.is_dirty();
-        }
-        self.poll_last_check.elapsed() >= self.poll_interval
+        self.time_until_poll().is_zero()
     }
 
-    /// Time remaining until the next adaptive fallback poll is due.
-    /// When the off-thread fallback poller is active, the UI never needs a
-    /// periodic timer wakeup — the poller calls `idle_wait::notify()` directly
-    /// whenever a stamp moves.
+    /// Git metadata changes and changes to the target set (such as expanding
+    /// a folder) need a deadline even when every monitored stamp is unchanged.
     pub fn time_until_poll(&self) -> Duration {
-        if let Some(bg) = self.bg_poll.as_ref() {
-            return if bg.is_dirty() {
-                Duration::ZERO
-            } else {
-                Duration::from_secs(60)
-            };
+        if self.bg_poll.as_ref().is_some_and(BgPoll::is_dirty) {
+            return Duration::ZERO;
         }
         self.poll_interval
             .saturating_sub(self.poll_last_check.elapsed())
+    }
+
+    fn same_targets(&self, tree: &FileTree, open_paths: &[PathBuf]) -> bool {
+        let files: std::collections::BTreeSet<_> = open_paths.iter().collect();
+        files.into_iter().eq(self.poll_open_files.keys())
+            && Self::expanded_dirs(tree)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .eq(self.poll_dir_mtimes.keys().map(PathBuf::as_path))
     }
 
     pub fn poll(&mut self, tree: &mut FileTree, open_paths: &[PathBuf]) -> FsPoll {
@@ -615,11 +615,14 @@ impl FsWatch {
         if !self.poll_due() {
             return out;
         }
-        if let Some(bg) = self.bg_poll.as_ref() {
-            bg.clear_dirty();
-        }
         let poll_start = Instant::now();
         self.poll_last_check = poll_start;
+        if let Some(bg) = self.bg_poll.as_ref() {
+            if !bg.is_dirty() && self.same_targets(tree, open_paths) {
+                return out;
+            }
+            bg.clear_dirty();
+        }
         out.open_file_changed = self.poll_open_file_change(open_paths);
         out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
@@ -680,13 +683,17 @@ impl FsWatch {
             .clamp(floor, Duration::from_secs(10))
     }
 
-    fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {
+    fn expanded_dirs(tree: &FileTree) -> impl Iterator<Item = &Path> {
         // A compact row (#1486) also stamps the folders it folds in, open or
         // not: an entry added to one of them splits the row.
         tree.nodes
             .iter()
             .filter(|n| n.is_dir && (n.expanded || n.folded > 0))
             .flat_map(|n| n.shown_paths())
+    }
+
+    fn snapshot_expanded_dir_mtimes(tree: &FileTree) -> BTreeMap<PathBuf, Option<SystemTime>> {
+        Self::expanded_dirs(tree)
             .map(|p| (p.to_path_buf(), Self::dir_modified(p)))
             .collect()
     }
@@ -898,6 +905,26 @@ impl FsWatch {
     pub fn clear_dir_mtimes(&mut self) {
         self.poll_dir_mtimes.clear();
     }
+}
+
+#[test]
+fn clean_background_poller_still_checks_git_deadlines_and_new_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let mut tree = FileTree::new(root.clone());
+    let mut watch = FsWatch::spawn(&root, &tree);
+    watch.disable();
+    watch.bg_poll = BgPoll::spawn(Default::default(), Default::default(), Default::default());
+    assert!(!watch.bg_poll.as_ref().unwrap().is_dirty());
+    watch.poll_dir_mtimes.clear();
+    watch.force_poll_due();
+    assert!(watch.poll_due());
+    assert!(watch.time_until_poll().is_zero());
+    let open = vec![root.join("diff-right")];
+    watch.poll(&mut tree, &open);
+    let targets = watch.bg_poll.as_ref().unwrap().state.0.lock().unwrap();
+    assert!(targets.open_files.contains_key(&open[0]));
+    assert!(targets.dirs.contains_key(&root));
 }
 
 /// True for a directory croft must never watch: a protected macOS dir

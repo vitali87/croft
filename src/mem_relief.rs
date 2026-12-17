@@ -196,10 +196,10 @@ pub fn start() {
     // first tick comes later, after a file opened at launch (a restored
     // tab) has been parsed: taken as the mark, that parse's peak was kept
     // for as long as croft ran.
-    let mut policy = Policy::starting_at(measure());
     let _ = std::thread::Builder::new()
         .name("croft-mem-relief".into())
         .spawn(move || {
+            let mut policy = Policy::starting_at(measure());
             loop {
                 std::thread::sleep(INTERVAL);
                 let before = measure();

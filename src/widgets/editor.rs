@@ -419,10 +419,11 @@ pub struct Editor {
     /// HEAD baseline for the git gutter: the committed version's lines. Set by
     /// the app (read off the workspace git root once per file / HEAD change).
     /// `None` when the file is untracked, outside a repo, or not yet fetched.
-    pub git_head_lines: Option<PackedLines>,
+    pub git_head_lines: Option<std::sync::Arc<PackedLines>>,
     /// Index (staged) baseline for the git gutter: the index version's lines.
     /// `None` when the file is untracked, outside a repo, or not in the index.
-    pub git_index_lines: Option<PackedLines>,
+    pub git_index_lines: Option<std::sync::Arc<PackedLines>>,
+    staged_diff: Option<std::sync::Arc<gutter::StagedDiff>>,
     /// The path `git_head_lines` was fetched for. The app refetches when this
     /// stops matching `path` (the tab switched files) so the gutter can never
     /// show another file's diff.
@@ -1248,6 +1249,7 @@ impl Editor {
             collab_doc_gen: 0,
             git_head_lines: None,
             git_index_lines: None,
+            staged_diff: None,
             git_baseline_for: None,
             git_index_for: None,
             git_marks: std::collections::HashMap::new(),
@@ -1571,6 +1573,7 @@ impl Editor {
 /// What a background syntax pass computed, and for which text.
 struct HighlightPass {
     kind: LangKind,
+    styles_only: bool,
     /// The text highlighted, line for line: the base the result is carried
     /// from when edits landed while it ran.
     lines: std::sync::Arc<PackedLines>,

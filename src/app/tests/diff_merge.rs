@@ -929,6 +929,8 @@ fn snapshot_two_file_and_background_split_diffs_refresh_and_preserve_find() {
     // Two real files: left side moving rebuilds and keeps left_is_real_file.
     app.editor.close_all();
     app.editor.open_diff(&a, &b).unwrap();
+    let targets = app.polled_open_file_paths();
+    assert!(targets.contains(&a) && targets.contains(&b));
     rewrite_later(&a, "x\nw\n");
     assert!(app.refresh_open_diff_views(false, &[], &no_paths()));
     let dd = app.editor.diff.as_ref().unwrap();

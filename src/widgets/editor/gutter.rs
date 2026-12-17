@@ -696,7 +696,8 @@ impl Editor {
     /// the per-line marks to recompute on the next render.
     pub fn set_git_head_lines(&mut self, path: PathBuf, head: Option<PackedLines>) {
         self.git_baseline_for = Some(path);
-        self.git_head_lines = head;
+        self.git_head_lines = head.map(std::sync::Arc::new);
+        self.staged_diff = None;
         self.git_marks_seq = u64::MAX;
         self.git_marks_job = None;
     }
@@ -707,7 +708,8 @@ impl Editor {
     /// to recompute on the next render.
     pub fn set_git_index_lines(&mut self, path: PathBuf, index: Option<PackedLines>) {
         self.git_index_for = Some(path);
-        self.git_index_lines = index;
+        self.git_index_lines = index.map(std::sync::Arc::new);
+        self.staged_diff = None;
         self.git_marks_job = None;
         self.git_marks_seq = u64::MAX;
     }
@@ -847,6 +849,10 @@ impl Editor {
     /// then project staged changes through that diff. Queue both passes
     /// together so the two layers always describe the same snapshot.
     pub(super) fn refresh_git_marks(&mut self) {
+        self.refresh_git_marks_with(true);
+    }
+
+    pub(super) fn refresh_git_marks_with(&mut self, background: bool) {
         if self.git_marks_seq == self.edit_seq {
             return;
         }
@@ -862,12 +868,19 @@ impl Editor {
             return;
         };
         let work = GitBand::between(base, || self.lines.iter().map(String::as_str));
-        let staged = self
-            .git_head_lines
-            .as_ref()
-            .zip(self.git_index_lines.as_ref())
-            .filter(|(head, index)| head != index)
-            .map(|(head, index)| GitBand::between(head, || index.iter()));
+        if self.staged_diff.is_none()
+            && let Some((head, index)) = self
+                .git_head_lines
+                .as_ref()
+                .zip(self.git_index_lines.as_ref())
+        {
+            self.staged_diff = Some(std::sync::Arc::new(StagedDiff {
+                head: head.clone(),
+                index: index.clone(),
+                changes: Default::default(),
+            }));
+        }
+        let staged = self.staged_diff.as_ref().filter(|s| !s.is_clean());
         if staged.is_none() {
             if work.size() == 0 {
                 return;
@@ -879,13 +892,13 @@ impl Editor {
             }
         }
         let buffer_len = self.lines.len();
-        if work.size() + staged.as_ref().map_or(0, GitBand::size) > GIT_MARKS_BG_THRESHOLD {
+        if background && work.size() + staged.map_or(0, |s| s.cost()) > GIT_MARKS_BG_THRESHOLD {
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel();
             let task = GitMarksTask {
                 seq: self.edit_seq,
                 work: work.snapshot(),
-                staged: staged.as_ref().map(GitBand::snapshot),
+                staged: staged.cloned(),
                 buffer_len,
                 cancel: std::sync::Arc::clone(&cancel),
                 tx,
@@ -895,7 +908,7 @@ impl Editor {
                 return;
             }
         }
-        self.git_marks = compute_git_marks(&work, staged.as_ref(), buffer_len);
+        self.git_marks = compute_git_marks(&work, staged.map(|s| s.changes()), buffer_len);
     }
 
     /// The overview ruler's ticks for a track `track_rows` cells tall: one
@@ -1368,10 +1381,73 @@ impl Drop for GitMarksJob {
     }
 }
 
+/// A staged change is anchored to an index row. A deletion after the
+/// last index row is special: it always falls on the final buffer line.
+#[derive(Default)]
+struct StagedChanges {
+    marks: Vec<(usize, GitMark)>,
+    deleted_tail: bool,
+}
+
+/// HEAD and the index outlive individual keystrokes. Compute their diff
+/// once and project its changed rows through each successive working diff.
+pub(super) struct StagedDiff {
+    head: std::sync::Arc<PackedLines>,
+    index: std::sync::Arc<PackedLines>,
+    changes: std::sync::OnceLock<StagedChanges>,
+}
+
+impl StagedDiff {
+    fn cost(&self) -> usize {
+        self.changes.get().map_or_else(
+            || self.head.len() + self.index.len(),
+            |changes| changes.marks.len() + usize::from(changes.deleted_tail),
+        )
+    }
+
+    fn is_clean(&self) -> bool {
+        self.cost() == 0
+    }
+
+    fn changes(&self) -> &StagedChanges {
+        use crate::diff::DiffRow;
+        self.changes.get_or_init(|| {
+            let band = GitBand::between(&self.head, || self.index.iter());
+            let mut changes = StagedChanges::default();
+            let mut removed = false;
+            for row in crate::diff::build_diff_rows(&band.before, &band.after) {
+                let (right, mark) = match row {
+                    DiffRow::Removed { .. } => {
+                        removed = true;
+                        continue;
+                    }
+                    DiffRow::Added { right } => (right, GitMark::Added { staged: true }),
+                    DiffRow::Replaced { right, .. } => (right, GitMark::Modified { staged: true }),
+                    DiffRow::Equal { right, .. } if removed => {
+                        (right, GitMark::Deleted { staged: true })
+                    }
+                    DiffRow::Equal { .. } => continue,
+                };
+                removed = false;
+                changes.marks.push((band.prefix + right, mark));
+            }
+            if removed {
+                let row = band.prefix + band.after.len();
+                if row < self.index.len() {
+                    changes.marks.push((row, GitMark::Deleted { staged: true }));
+                } else {
+                    changes.deleted_tail = true;
+                }
+            }
+            changes
+        })
+    }
+}
+
 struct GitMarksTask {
     seq: u64,
     work: GitBand<String>,
-    staged: Option<GitBand<String>>,
+    staged: Option<std::sync::Arc<StagedDiff>>,
     buffer_len: usize,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: std::sync::mpsc::Sender<(u64, std::collections::HashMap<usize, GitMark>)>,
@@ -1381,40 +1457,52 @@ struct GitMarksTask {
 /// `false` if the worker thread could not be spawned (caller falls back inline).
 fn enqueue_git_marks_task(task: GitMarksTask) -> bool {
     use std::sync::atomic::Ordering;
-    use std::sync::{OnceLock, mpsc};
-
-    static WORKER: OnceLock<Option<mpsc::Sender<GitMarksTask>>> = OnceLock::new();
-    let tx = WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<GitMarksTask>();
-        let spawned = std::thread::Builder::new()
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    #[derive(Default)]
+    struct Worker {
+        pending: Mutex<std::collections::VecDeque<GitMarksTask>>,
+        ready: Condvar,
+    }
+    static WORKER: OnceLock<Option<Arc<Worker>>> = OnceLock::new();
+    let Some(worker) = WORKER.get_or_init(|| {
+        let worker = Arc::new(Worker::default());
+        let run = Arc::clone(&worker);
+        std::thread::Builder::new()
             .name("croft-git-gutter".into())
             .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    // Drain queued requests so superseded edits (whose job
-                    // was dropped and marked cancelled) are skipped without
-                    // running Myers diff on obsolete snapshots.
-                    let mut batch = vec![first];
-                    while let Ok(next) = rx.try_recv() {
-                        batch.push(next);
+                loop {
+                    let item = {
+                        let mut pending = run.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        while pending.is_empty() {
+                            pending = run.ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        pending.pop_front().unwrap()
+                    };
+                    if item.cancel.load(Ordering::Relaxed) {
+                        continue;
                     }
-                    for item in batch {
-                        if item.cancel.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        let marks =
-                            compute_git_marks(&item.work, item.staged.as_ref(), item.buffer_len);
-                        if item.cancel.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if item.tx.send((item.seq, marks)).is_ok() {
-                            crate::idle_wait::notify();
-                        }
+                    let staged = item.staged.as_ref().map(|s| s.changes());
+                    if item.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let marks = compute_git_marks(&item.work, staged, item.buffer_len);
+                    if !item.cancel.load(Ordering::Relaxed)
+                        && item.tx.send((item.seq, marks)).is_ok()
+                    {
+                        crate::idle_wait::notify();
                     }
                 }
-            });
-        spawned.ok().map(|_| tx)
-    });
-    tx.as_ref().is_some_and(|s| s.send(task).is_ok())
+            })
+            .ok()
+            .map(|_| worker)
+    }) else {
+        return false;
+    };
+    let mut pending = worker.pending.lock().unwrap_or_else(|e| e.into_inner());
+    pending.retain(|old| !old.cancel.load(Ordering::Relaxed));
+    pending.push_back(task);
+    worker.ready.notify_one();
+    true
 }
 
 /// The part left after trimming the unchanged prefix and suffix. Only the
@@ -1465,7 +1553,7 @@ impl<T> GitBand<T> {
 /// that band the prefix is unchanged and the suffix shifts by a constant.
 fn compute_git_marks<T: AsRef<str>>(
     work: &GitBand<T>,
-    staged: Option<&GitBand<T>>,
+    staged: Option<&StagedChanges>,
     buffer_len: usize,
 ) -> std::collections::HashMap<usize, GitMark> {
     use crate::diff::DiffRow;
@@ -1517,8 +1605,7 @@ fn compute_git_marks<T: AsRef<str>>(
             *slot = next;
         }
     }
-    let mut put = |right: usize, mark| {
-        let index_line = staged.prefix + right;
+    for &(index_line, mark) in &staged.marks {
         let line = if index_line < work.prefix {
             Some(index_line)
         } else if let Some(&dest) = mapped.get(index_line - work.prefix) {
@@ -1530,28 +1617,8 @@ fn compute_git_marks<T: AsRef<str>>(
         if let Some(line) = line {
             marks.entry(line).or_insert(mark);
         }
-    };
-    pending_delete = false;
-    for row in crate::diff::build_diff_rows(&staged.before, &staged.after) {
-        match row {
-            DiffRow::Removed { .. } => {
-                pending_delete = true;
-                continue;
-            }
-            DiffRow::Added { right } => put(right, GitMark::Added { staged: true }),
-            DiffRow::Replaced { right, .. } => put(right, GitMark::Modified { staged: true }),
-            DiffRow::Equal { right, .. } => {
-                if pending_delete {
-                    put(right, GitMark::Deleted { staged: true });
-                }
-            }
-        }
-        pending_delete = false;
     }
-    let index_len = buffer_len - work.after.len() + work.before.len();
-    if pending_delete && staged.prefix + staged.after.len() < index_len {
-        put(staged.after.len(), GitMark::Deleted { staged: true });
-    } else if pending_delete && buffer_len > 0 {
+    if staged.deleted_tail && buffer_len > 0 {
         marks
             .entry(buffer_len - 1)
             .or_insert(GitMark::Deleted { staged: true });

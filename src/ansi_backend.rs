@@ -118,6 +118,19 @@ impl<W: Write> CroftAnsiBackend<W> {
         self.buf.extend_from_slice(BEGIN_SYNC_UPDATE);
     }
 
+    /// Inline graphics may hide or move the hardware cursor. Replay the
+    /// frame's tracking cursor last, inside the same synchronized update.
+    pub fn write_overlays(&mut self, bytes: &[u8], cursor: Option<Position>) -> io::Result<()> {
+        if !bytes.is_empty() {
+            self.write_all(bytes)?;
+            if let Some(pos) = cursor {
+                self.set_cursor_position(pos)?;
+                self.show_cursor()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Close the synchronized frame with `\x1b[?2026l`, emit the entire
     /// buffered frame in one `write_all` call, and flush the underlying sink.
     pub fn end_frame_and_flush(&mut self) -> io::Result<()> {
@@ -1087,6 +1100,21 @@ impl<W: Write> CroftScreen<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_graphics_restore_the_tracking_cursor_before_flush() {
+        let mut backend = CroftAnsiBackend::with_rep(Vec::new(), true);
+        backend.begin_frame();
+        backend
+            .write_overlays(b"\x1b[?25l", Some(Position { x: 3, y: 5 }))
+            .unwrap();
+        backend.end_frame_and_flush().unwrap();
+        assert!(
+            backend
+                .writer
+                .ends_with(b"\x1b[?25l\x1b[6;4H\x1b[?25h\x1b[?2026l")
+        );
+    }
 
     fn cell(sym: &str, fg: Color, bg: Color, modifier: Modifier) -> Cell {
         let mut c = Cell::default();

@@ -1987,6 +1987,39 @@ fn git_gutter_background_marks_track_staged_lines_and_drop_stale_jobs() {
 }
 
 #[test]
+fn history_gutter_is_ready_when_a_large_view_is_published() {
+    let count = super::gutter::GIT_MARKS_BG_THRESHOLD + 1;
+    let text = vec!["added"; count].join("\n");
+    let e = Editor::historical(std::path::Path::new("first.txt"), &text, vec![]);
+    assert!(e.git_marks_job.is_none());
+    assert_eq!(
+        e.git_mark_at(count - 1),
+        Some(GitMark::Added { staged: false })
+    );
+}
+
+#[test]
+fn git_gutter_reuses_the_staged_diff_until_a_baseline_changes() {
+    let mut e = editor_with("A\nb\nC");
+    let path = PathBuf::from("f.rs");
+    e.set_git_head_lines(path.clone(), head(&["a", "b", "c"]));
+    e.set_git_index_lines(path.clone(), head(&["A", "b", "C"]));
+    e.refresh_git_marks();
+    let cached = e.staged_diff.clone().unwrap();
+    e.lines[1].push('!');
+    e.edit_seq += 1;
+    e.refresh_git_marks();
+    assert!(std::sync::Arc::ptr_eq(
+        &cached,
+        e.staged_diff.as_ref().unwrap()
+    ));
+    assert_eq!(e.git_mark_at(1), Some(GitMark::Modified { staged: false }));
+    assert_eq!(e.git_mark_at(2), Some(GitMark::Modified { staged: true }));
+    e.set_git_index_lines(path, head(&["a", "b", "c"]));
+    assert!(e.staged_diff.is_none());
+}
+
+#[test]
 fn git_gutter_no_baseline_means_no_marks() {
     let mut e = editor_with("a\nb\nc");
     e.refresh_git_marks();
@@ -4390,7 +4423,7 @@ fn git_marks_reach_the_ruler_in_their_own_three_colours() {
     // A HEAD baseline that differs from the buffer on known lines.
     let mut head: Vec<String> = (1..=100).map(|i| format!("line {i}")).collect();
     head[10] = String::from("line 11 as committed");
-    e.git_head_lines = Some(PackedLines::from(head));
+    e.git_head_lines = Some(std::sync::Arc::new(PackedLines::from(head)));
     e.git_baseline_for = e.path.clone();
     let rows = e.overview_ruler_rows(100);
     assert_eq!(
@@ -16049,8 +16082,14 @@ fn windowed_brackets_keep_offscreen_protection_and_nesting_on_scroll() {
     assert_eq!(e.bracket_match_pair(), pair);
     e.scroll = last - 10;
     e.ensure_highlight_window(10);
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_window, Some((0, 20)));
+    e.await_highlight_pass(None);
     assert!(e.highlight_window.unwrap().0 > 601);
+    e.highlight_budget = Some(std::time::Duration::ZERO);
     e.rehighlight_for_theme();
+    assert!(e.highlight_pending());
+    e.await_highlight_pass(None);
     assert_eq!(e.bracket_colors[last], vec![(0, 0)]);
     assert_eq!(e.bracket_colors[last - 1], vec![(12, 1), (13, 1)]);
     (e.cursor_row, e.cursor_col) = (last, 0);

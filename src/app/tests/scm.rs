@@ -7159,8 +7159,8 @@ fn git_gutter_baseline_resolves_nested_repo_and_ignores_outside_files() {
     app.editor.open_pinned(&f).unwrap();
     app.sync_git_gutters();
     assert_eq!(
-        app.editor.git_head_lines,
-        Some(crate::packed_lines::PackedLines::from(&["one", "two"][..])),
+        app.editor.git_head_lines.as_deref(),
+        Some(&crate::packed_lines::PackedLines::from(&["one", "two"][..])),
         "the committed text of sub/plain.txt is the gutter baseline"
     );
 

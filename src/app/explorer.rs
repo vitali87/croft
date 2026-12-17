@@ -400,6 +400,18 @@ impl App {
                     .and_then(crate::widgets::editor::sqlite_wal_path)
             });
         paths.extend(wal);
+        // Only the left path lives in Editor.path for a two-file diff.
+        paths.extend(
+            self.editor_layout
+                .all_groups(&self.editor)
+                .flat_map(|g| g.editors.iter())
+                .filter_map(|e| e.diff.as_ref())
+                .map(|diff| &diff.right_path)
+                .filter(|p| {
+                    !p.as_os_str().is_empty() && p.as_path() != std::path::Path::new("/dev/null")
+                })
+                .cloned(),
+        );
         paths
     }
 

@@ -6011,9 +6011,8 @@ impl App {
 
     /// Compute the maximum time `idle_wait::poll` may sleep before servicing
     /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
-    /// or non-notifying jobs) this relaxes to 60 s (1 s when the F8 perf HUD is
-    /// visible, capped by `fs_watch`'s next poll deadline); all input, IPC, PTY,
-    /// FS, git, and LSP events wake immediately via the wake pipe.
+    /// or non-notifying jobs) keep a one-second ceiling. SIGWINCH can be
+    /// queued by crossterm without making stdin or the wake pipe readable.
     fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
         let now = std::time::Instant::now();
         let mut deadline = self.redaction_reveal_until;
@@ -6060,12 +6059,7 @@ impl App {
         {
             return fast.min(remaining);
         }
-        let ceiling = if self.perf.status_span().is_some() || (self.auto_save && self.editor.dirty)
-        {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_secs(60)
-        };
+        let ceiling = Duration::from_secs(1);
         let fs_due = self.fs_watch.time_until_poll();
         ceiling.min(fs_due.max(fast)).min(remaining)
     }
@@ -6440,11 +6434,9 @@ fn main_loop(
             // above so the box wins those cells (last writer per cell wins).
             app.flush_tooltip_over_image_to(&mut post_overlay_buf);
             {
-                use std::io::Write;
                 let backend = terminal.backend_mut();
-                if !post_overlay_buf.is_empty() {
-                    backend.write_all(&post_overlay_buf)?;
-                }
+                let tracking_cursor = app.last_frame_cursor.filter(|_| app.screen_reader);
+                backend.write_overlays(&post_overlay_buf, tracking_cursor)?;
                 backend.end_frame_and_flush()?;
             }
             // Record complete render+overlay+flush time and true wire bytes
@@ -6503,9 +6495,7 @@ fn main_loop(
             }
         }
 
-        // Dynamic idle ceiling: up to 60 s when completely quiescent (input, IPC,
-        // and `SendToUi` workers wake immediately via the wake pipe), or 64 ms
-        // while animations, debounces, or non-notifying jobs are active.
+        // Wake for periodic work and resizes even when all workers are quiet.
         let mut wait = app.next_idle_wait(spinner_phase);
         if !do_redraw && pty_pending {
             wait = wait.min(pty_min_interval.saturating_sub(last_pty_redraw.elapsed()));
