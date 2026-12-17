@@ -1176,6 +1176,19 @@ fn a_merge_editor_in_another_group_is_not_backed_up_either() {
 fn compare_active_file_with_saved_clipboard_and_disk_conflict_prompt() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        let pipe = tmp.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(crate::widgets::editor::read_regular_text_bytes(&pipe).is_err());
+        std::fs::remove_file(pipe).unwrap();
+    }
     let (mut app, file) = app_with_a_disk_conflict(tmp.path());
 
     // 1. Typing `compare` in the disk-conflict prompt keeps the dirty buffer

@@ -131,10 +131,13 @@ pub(crate) fn trusted_wire_base(configured: &str, wire_base: &str) -> bool {
     let (Some(c), Some(w)) = (origin(configured), origin(wire_base)) else {
         return false;
     };
+    // A listed route carries the prompt and buffer even without a key.
+    if c.0 == "https" && w.0 != "https" {
+        return false;
+    }
     // A destination that has its own providers.toml entry is one the user
     // configured (and its key is its own).
-    c == w
-        || c.0 == "https"
+    c == w || c.0 == "https"
         || super::providers::for_base(&super::providers::load(), wire_base).is_some()
 }
 
@@ -995,6 +998,22 @@ pub(crate) fn plan_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_route_must_not_downgrade_the_prompt_to_http() {
+        assert!(!trusted_wire_base(
+            "https://gateway.example",
+            "http://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "https://gateway.example",
+            "https://gateway.example/v1"
+        ));
+        assert!(trusted_wire_base(
+            "http://localhost:11434",
+            "http://localhost:11434/v1"
+        ));
+    }
 
     /// Only the GLOBAL timeout is the turn ceiling. The 5 second connect
     /// timeout also surfaces as `Error::Timeout`; reporting it as "exceeded

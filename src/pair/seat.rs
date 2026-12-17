@@ -90,6 +90,11 @@ impl Pilot {
     /// background thread. A replacement may start immediately.
     pub(crate) fn retire(&self) {
         history::retire(&self.stop);
+        // A replacement may start immediately. No old delta can enter
+        // between cancelling the old stream and reverting its open edit.
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.cancelled = true;
+        revert_region(&mut st);
     }
 
     /// Tear the seat down: leave no stream badge behind, hang up, then reap.
@@ -101,18 +106,14 @@ impl Pilot {
     /// detached, not joined, because a mid-stream HTTP read can take minutes
     /// — the armed `cancelled` flag guarantees it applies nothing more.
     pub(crate) fn shutdown(self) {
+        self.retire();
         let Pilot {
-            state,
+            state: _,
             sink,
             turn_rx: _,
-            stop,
+            stop: _,
             transport,
         } = self;
-        {
-            let mut st = state.lock().unwrap();
-            revert_region(&mut st);
-        }
-        history::retire(&stop);
         match transport {
             Transport::Claude {
                 mut guard,
@@ -139,8 +140,6 @@ impl Pilot {
                 let _ = reader.join();
             }
             Transport::Local { pump } => {
-                // Nothing from a still-draining stream may land after this.
-                state.lock().unwrap().cancelled = true;
                 drop(sink); // closes the turn queue; the worker exits after its stream
                 let _ = pump.join();
             }
@@ -309,6 +308,14 @@ pub(crate) fn seat_local(
                 messages.push(json!({ "role": "user", "content": body }));
                 // One reserve per turn, read once: the fit and the reply
                 // ceiling must agree even if the tuning is rewritten between.
+                // Keep an explicit seat limit. Otherwise use the selected
+                // model's advertised window, including after a restart.
+                let context = context.or_else(|| {
+                    super::models::lookup(&base_url, &model)
+                        .and_then(|info| info.context)
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                });
                 let reserve =
                     context.map(|l| context::reserve(l, local::reply_cap(&base_url, &model)));
                 if let Some(limit) = context {
