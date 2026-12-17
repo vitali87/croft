@@ -2436,3 +2436,21 @@ fn discarded_edits_leave_no_history_behind() {
     assert_eq!(tabs.lines[0], "value = 1");
     assert!(!tabs.undo(), "nothing to undo in the file as it is on disk");
 }
+
+#[test]
+fn idle_sleep_respects_secret_reveal_and_hot_exit_deadlines() {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = app_with_open_file(tmp.path(), "a.txt", "alpha\n");
+    let mut app = with_hot_exit(app, cache.path());
+    app.auto_save = false;
+    type_keys(&mut app, "x");
+    app.editor.last_edit_at =
+        Some(Instant::now() - App::HOT_EXIT_DELAY + Duration::from_millis(30));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(30));
+    app.redaction_reveal_until = Some(Instant::now() + Duration::from_millis(5));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(5));
+    app.redaction_reveal_until = Some(Instant::now());
+    assert_eq!(app.next_idle_wait(1), Duration::ZERO);
+}

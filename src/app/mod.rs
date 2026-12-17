@@ -6019,6 +6019,20 @@ impl App {
     /// visible, capped by `fs_watch`'s next poll deadline); all input, IPC, PTY,
     /// FS, git, and LSP events wake immediately via the wake pipe.
     fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
+        let now = std::time::Instant::now();
+        let mut deadline = self.redaction_reveal_until;
+        if self.hot_exit_dir.is_some()
+            && (self.unsaved_stamp() != self.hot_exit_written || !self.hot_exit_consumed.is_empty())
+        {
+            // The backup waits for both the newest edit and any retry delay.
+            let backup = self
+                .newest_unsaved_edit()
+                .map(|edit| edit + Self::HOT_EXIT_DELAY)
+                .max(self.hot_exit_retry_at)
+                .unwrap_or(now);
+            deadline = Some(deadline.map_or(backup, |at| at.min(backup)));
+        }
+        let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
         let fast = Duration::from_millis(64);
         #[cfg(not(test))]
         let lsp_decor_pending = !self.lsp.pending_decorations.is_empty();
@@ -6048,7 +6062,7 @@ impl App {
                 .last_edit_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
-            return fast;
+            return fast.min(remaining);
         }
         let ceiling = if self.perf.status_span().is_some() || (self.auto_save && self.editor.dirty)
         {
@@ -6057,7 +6071,7 @@ impl App {
             Duration::from_secs(60)
         };
         let fs_due = self.fs_watch.time_until_poll();
-        ceiling.min(fs_due.max(fast))
+        ceiling.min(fs_due.max(fast)).min(remaining)
     }
 }
 
@@ -6514,7 +6528,7 @@ fn main_loop(
             }
         }
 
-        // Dynamic idle ceiling: 1000 ms when completely quiescent (input, IPC,
+        // Dynamic idle ceiling: up to 60 s when completely quiescent (input, IPC,
         // and `SendToUi` workers wake immediately via the wake pipe), or 64 ms
         // while animations, debounces, or non-notifying jobs are active.
         let mut wait = app.next_idle_wait(spinner_phase);
