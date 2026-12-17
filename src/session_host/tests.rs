@@ -147,7 +147,7 @@ fn roster(frames: &[Frame]) -> Option<Vec<Participant>> {
 }
 
 fn spawn_test_server(socket: PathBuf) -> std::thread::JoinHandle<i32> {
-    spawn_test_server_with(socket, vec![String::from("cat")])
+    spawn_test_server_with(socket, vec![String::from("/bin/cat")])
 }
 
 fn spawn_test_server_with(socket: PathBuf, inner: Vec<String>) -> std::thread::JoinHandle<i32> {
@@ -1569,7 +1569,7 @@ fn a_resumed_host_serves_the_inherited_session() {
         .unwrap();
     let child = pair
         .slave
-        .spawn_command(CommandBuilder::new("cat"))
+        .spawn_command(CommandBuilder::new("/bin/cat"))
         .unwrap();
     drop(pair.slave);
     let master_fd = pair.master.as_raw_fd().expect("master fd");
@@ -1912,7 +1912,7 @@ fn silent_observer_receives_bytes_without_entering_presence() {
 fn owner_claim_grants_control_to_observer_and_rejects_wrong_token() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("s.mux.sock");
-    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
+    let server = spawn_test_server(socket.clone());
     wait_alive(&socket);
 
     let mut desktop = TestClient::connect(&socket, "desktop", 120, 40);
@@ -1970,7 +1970,7 @@ fn pty_size_tracks_reflow_mobile_override_and_detached_fit() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ptysize.mux.sock");
     // Use /bin/cat instead of `/bin/sh` (`dash` on Linux exits `read` on SIGWINCH).
-    let server = spawn_test_server_with(socket.clone(), vec![String::from("/bin/cat")]);
+    let server = spawn_test_server(socket.clone());
     wait_alive(&socket);
 
     let mut desktop = TestClient::connect(&socket, "desktop", 160, 45);
