@@ -855,9 +855,6 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
-/// #178 / #1141: XLSX grid editing writes plain cells on first Cmd+S while
-/// holding formula overwrites until a second confirming Cmd+S, and clicking
-/// another cell commits the active edit.
 #[test]
 fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
     let dir = tempfile::tempdir().unwrap();
@@ -898,6 +895,9 @@ fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
     );
 }
 
+/// #178 / #1141: XLSX grid editing writes plain cells on first Cmd+S while
+/// holding formula overwrites until a second confirming Cmd+S, and clicking
+/// another cell commits the active edit.
 #[test]
 fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let tmp = tempfile::tempdir().unwrap();
