@@ -109,7 +109,7 @@ pub(super) struct DebugState {
     pub(super) rust_formatters: Option<(PathBuf, Vec<String>)>,
     /// What prepares a debugger on this machine; a test puts a stand-in here.
     pub(super) tooling: std::sync::Arc<dyn crate::dap::install::DebugTooling>,
-    /// F5's C/C++ build running off the UI thread (#1359): the source it
+    /// F5's C/C++ or Rust build running off the UI thread (#1359, #997): the source it
     /// debugs and where the build's result arrives. `poll_debug_build`
     /// launches lldb-dap on the program once it is built.
     pub(super) build: Option<(
