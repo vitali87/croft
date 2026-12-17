@@ -946,11 +946,7 @@ mod tests {
     /// write a byte to the `<prefix>.png` it is asked for and exit 0.
     #[cfg(unix)]
     fn fake_pdftoppm(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let script = dir.join(name);
-        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
+        crate::proc::stand_in_script(dir, name, body)
     }
 
     /// #2827: the renderer tells the UI-turn check before it waits, so a

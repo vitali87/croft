@@ -805,7 +805,7 @@ mod tests {
         {
             let socket = socket.clone();
             std::thread::spawn(move || {
-                crate::session_host::serve_with_token(&socket, None, &[String::from("cat")], "t")
+                crate::session_host::serve_with_token(&socket, None, &["/bin/cat".into()], "t")
             });
         }
         let end = Instant::now() + Duration::from_secs(5);
