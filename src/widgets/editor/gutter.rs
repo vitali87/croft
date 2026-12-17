@@ -3,17 +3,25 @@
 
 use super::*;
 
-/// How a buffer line differs from its committed (HEAD) version, for the git
-/// gutter. The colour carries the meaning, exactly like VS Code's gutter:
+/// How a buffer line differs from HEAD or the index, for the git gutter.
+/// The colour carries the meaning, exactly like VS Code's gutter:
 /// green added, blue modified, red where lines were deleted.
+/// The `staged` flag distinguishes index-vs-HEAD marks (dimmer colours)
+/// from working-tree-vs-index marks (vivid colours).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GitMark {
-    Added,
-    Modified,
+    Added {
+        staged: bool,
+    },
+    Modified {
+        staged: bool,
+    },
     /// One or more lines were removed just above this surviving line (or at
     /// end of file, on the last line). VS Code paints a triangle here; the
     /// gutter shows a red bar on the boundary line.
-    Deleted,
+    Deleted {
+        staged: bool,
+    },
 }
 
 /// What the inline blame says of the cursor's line (#1556).
@@ -226,8 +234,15 @@ impl Editor {
     /// name — the app runs it. Same geometry as the fold chevron, one cell
     /// left (`inner.x`, the sign margin the breakpoint dot shares).
     pub fn test_glyph_at(&self, col: u16, row: u16) -> Option<String> {
-        match self.sign_glyph(self.sign_line_at(col, row)?) {
-            Some(SignGlyph::TestPlay(name)) => Some(name.to_owned()),
+        self.test_glyph_with_line_at(col, row).map(|(name, _)| name)
+    }
+
+    /// Like [`Self::test_glyph_at`], also returning the 0-based buffer line
+    /// index of the clicked test definition (#1071).
+    pub fn test_glyph_with_line_at(&self, col: u16, row: u16) -> Option<(String, usize)> {
+        let line = self.sign_line_at(col, row)?;
+        match self.sign_glyph(line) {
+            Some(SignGlyph::TestPlay(name)) => Some((name.to_owned(), line)),
             _ => None,
         }
     }
@@ -692,6 +707,16 @@ impl Editor {
         self.git_marks_seq = u64::MAX;
     }
 
+    /// Install (or clear) the git-gutter index (staged) baseline for `path`.
+    /// The app calls this once per file with the index version's lines;
+    /// `None` means untracked / not in the index. Forces the per-line marks
+    /// to recompute on the next render.
+    pub fn set_git_index_lines(&mut self, path: PathBuf, index: Option<PackedLines>) {
+        self.git_index_for = Some(path);
+        self.git_index_lines = index;
+        self.git_marks_seq = u64::MAX;
+    }
+
     /// Install (or clear) per-line git blame for `path`. The app fetches this
     /// off-thread once per file and after HEAD moves.
     pub fn set_blame(&mut self, path: PathBuf, blame: Option<crate::git::Blame>) {
@@ -765,7 +790,7 @@ impl Editor {
         // edit while `blame` is only refetched per file / HEAD change).
         if matches!(
             self.git_mark_at(self.cursor_row),
-            Some(GitMark::Added | GitMark::Modified)
+            Some(GitMark::Added { staged: _ } | GitMark::Modified { staged: _ })
         ) {
             return Some(LineBlame::Uncommitted);
         }
@@ -797,9 +822,15 @@ impl Editor {
             .map(|(_, _, hash)| hash.as_str())
     }
 
-    /// Recompute the per-line git marks from the cached HEAD baseline if the
-    /// buffer has changed since they were last built. Cheap no-op when the
-    /// `edit_seq` is unchanged, so the render loop can call it every frame.
+    /// Recompute the per-line git marks from the cached HEAD and index baselines
+    /// if the buffer has changed since they were last built. Runs a two-level
+    /// diff: working tree vs index (unstaged marks, vivid colours) then index
+    /// vs HEAD (staged marks, dimmer colours), matching VS Code's gutter. The
+    /// staged pass reports the index's line numbers, so its marks are carried
+    /// onto the buffer lines through the first pass's mapping — the two agree
+    /// only when nothing was inserted or removed between them.
+    /// Cheap no-op when the `edit_seq` is unchanged, so the render loop can
+    /// call it every frame.
     pub(super) fn refresh_git_marks(&mut self) {
         use crate::diff::DiffRow;
         if self.git_marks_seq == self.edit_seq {
@@ -807,64 +838,163 @@ impl Editor {
         }
         self.git_marks_seq = self.edit_seq;
         self.git_marks.clear();
-        let Some(head) = self.git_head_lines.as_ref() else {
+
+        // Without an index read yet there is nothing to stage against, and the
+        // index's content is HEAD's until one lands: diffing the buffer
+        // against HEAD keeps the bars rather than blanking the gutter.
+        let base_src = self
+            .git_index_lines
+            .as_ref()
+            .or(self.git_head_lines.as_ref());
+
+        // 1. Index vs working tree: vivid (unstaged) marks.
+        //
+        // `base_to_buffer` records which buffer line each base line became.
+        // The staged pass works in the index's own line numbers, and this is
+        // how its marks find the lines they belong to. A base line the buffer
+        // dropped takes the line that followed it, where its `Deleted` bar
+        // sits.
+        let mut base_to_buffer: Vec<Option<usize>> = Vec::new();
+        if let Some(base) = base_src {
+            let prefix = base
+                .iter()
+                .zip(&self.lines)
+                .take_while(|(a, b)| *a == b.as_str())
+                .count();
+            let suffix = base
+                .iter()
+                .rev()
+                .zip(self.lines.iter().rev())
+                .take(base.len().min(self.lines.len()) - prefix)
+                .take_while(|(a, b)| *a == b.as_str())
+                .count();
+            let left_end = base.len() - suffix;
+            let right_end = self.lines.len() - suffix;
+            if prefix == left_end
+                && prefix == right_end
+                && self
+                    .git_head_lines
+                    .as_ref()
+                    .is_none_or(|h| h.iter().eq(base.iter()))
+            {
+                return;
+            }
+            let rows = if left_end == prefix + 1 && right_end == prefix + 1 {
+                vec![DiffRow::Replaced { left: 0, right: 0 }]
+            } else {
+                let left: Vec<_> = base.lines_in(prefix..left_end).collect();
+                crate::diff::build_diff_rows(&left, &self.lines[prefix..right_end])
+            };
+            base_to_buffer.extend((0..prefix).map(Some));
+            base_to_buffer.resize(left_end, None);
+            base_to_buffer.extend((right_end..self.lines.len()).map(Some));
+            let mut pending_delete = false;
+            for row in &rows {
+                match *row {
+                    DiffRow::Added { right } => {
+                        let right = right + prefix;
+                        self.git_marks
+                            .insert(right, GitMark::Added { staged: false });
+                        pending_delete = false;
+                    }
+                    DiffRow::Replaced { left, right } => {
+                        let (left, right) = (left + prefix, right + prefix);
+                        if let Some(slot) = base_to_buffer.get_mut(left) {
+                            *slot = Some(right);
+                        }
+                        self.git_marks
+                            .insert(right, GitMark::Modified { staged: false });
+                        pending_delete = false;
+                    }
+                    DiffRow::Removed { .. } => pending_delete = true,
+                    DiffRow::Equal { left, right } => {
+                        let (left, right) = (left + prefix, right + prefix);
+                        if let Some(slot) = base_to_buffer.get_mut(left) {
+                            *slot = Some(right);
+                        }
+                        if pending_delete {
+                            self.git_marks
+                                .insert(right, GitMark::Deleted { staged: false });
+                            pending_delete = false;
+                        }
+                    }
+                }
+            }
+            if pending_delete && !self.lines.is_empty() {
+                self.git_marks
+                    .entry(right_end.min(self.lines.len() - 1))
+                    .or_insert(GitMark::Deleted { staged: false });
+            }
+            let mut after = (!self.lines.is_empty()).then(|| self.lines.len() - 1);
+            for slot in base_to_buffer.iter_mut().rev() {
+                match slot {
+                    Some(_) => after = *slot,
+                    None => *slot = after,
+                }
+            }
+        }
+
+        // 2. HEAD vs the index: dimmer (staged) marks. Only inserted where the
+        //    line carries no vivid one, so a staged change the user then
+        //    edited reads as unstaged. The marks are moved through
+        //    `base_to_buffer` rather than used raw: staging one of two changes
+        //    leaves the other one moving every index line below it, and raw
+        //    indices put a staged bar a line off — beside a line that never
+        //    changed at all.
+        let (Some(head), Some(index)) =
+            (self.git_head_lines.as_ref(), self.git_index_lines.as_ref())
+        else {
             return;
         };
-        let hl = head.len();
-        let ll = self.lines.len();
-        // Fast path: strip identical leading and trailing lines directly
-        // against `PackedLines` without allocating `Vec<&str>` or `Vec<DiffRow>`.
         let prefix = head
             .iter()
-            .zip(self.lines.iter())
-            .take_while(|(a, b)| *a == b.as_str())
+            .zip(index.iter())
+            .take_while(|(a, b)| a == b)
             .count();
-        if prefix == hl && prefix == ll {
+        if prefix == head.len() && prefix == index.len() {
             return;
         }
-        let max_suffix = hl.min(ll) - prefix;
         let suffix = head
             .iter()
             .rev()
-            .zip(self.lines.iter().rev())
-            .take(max_suffix)
-            .take_while(|(a, b)| *a == b.as_str())
+            .zip(index.iter().rev())
+            .take(head.len().min(index.len()) - prefix)
+            .take_while(|(a, b)| a == b)
             .count();
-        let h_end = hl - suffix;
-        let l_end = ll - suffix;
-        // Common single-line in-place edit: mark directly with zero diff work.
-        if h_end == prefix + 1 && l_end == prefix + 1 {
-            self.git_marks.insert(prefix, GitMark::Modified);
-            return;
-        }
-        // Only diff the trimmed changed band, shifting `right` indices by `+ prefix`.
-        let head_mid: Vec<&str> = head.lines_in(prefix..h_end).collect();
-        let rows = crate::diff::build_diff_rows(&head_mid, &self.lines[prefix..l_end]);
+        let head: Vec<_> = head.lines_in(prefix..head.len() - suffix).collect();
+        let index: Vec<_> = index.lines_in(prefix..index.len() - suffix).collect();
+        let rows = crate::diff::build_diff_rows(&head, &index);
+        let mut put = |line: usize, mark: GitMark| {
+            if let Some(Some(line)) = base_to_buffer.get(line + prefix).copied() {
+                self.git_marks.entry(line).or_insert(mark);
+            }
+        };
         let mut pending_delete = false;
         for row in &rows {
             match *row {
                 DiffRow::Added { right } => {
-                    self.git_marks.insert(prefix + right, GitMark::Added);
+                    put(right, GitMark::Added { staged: true });
                     pending_delete = false;
                 }
                 DiffRow::Replaced { right, .. } => {
-                    self.git_marks.insert(prefix + right, GitMark::Modified);
+                    put(right, GitMark::Modified { staged: true });
                     pending_delete = false;
                 }
                 DiffRow::Removed { .. } => pending_delete = true,
                 DiffRow::Equal { right, .. } => {
                     if pending_delete {
-                        self.git_marks.insert(prefix + right, GitMark::Deleted);
+                        put(right, GitMark::Deleted { staged: true });
                         pending_delete = false;
                     }
                 }
             }
         }
-        // A deletion at the end of the changed band attaches to the first
-        // surviving line of the common suffix (or the last line at EOF).
-        if pending_delete && !self.lines.is_empty() {
-            let target = if l_end < ll { l_end } else { ll - 1 };
-            self.git_marks.entry(target).or_insert(GitMark::Deleted);
+        if pending_delete && suffix > 0 {
+            put(index.len(), GitMark::Deleted { staged: true });
+        } else if pending_delete && !self.lines.is_empty() {
+            self.git_marks
+                .entry(self.lines.len() - 1)
+                .or_insert(GitMark::Deleted { staged: true });
         }
     }
 
@@ -980,9 +1110,9 @@ impl Editor {
             put(
                 line,
                 match mark {
-                    GitMark::Added => OverviewMark::GitAdded,
-                    GitMark::Modified => OverviewMark::GitModified,
-                    GitMark::Deleted => OverviewMark::GitDeleted,
+                    GitMark::Added { .. } => OverviewMark::GitAdded,
+                    GitMark::Modified { .. } => OverviewMark::GitModified,
+                    GitMark::Deleted { .. } => OverviewMark::GitDeleted,
                 },
             );
         }

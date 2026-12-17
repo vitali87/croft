@@ -58,6 +58,7 @@ pub use completion::CompletionResult;
 pub use completion::CompletionTrigger;
 pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
+pub use completion::ListedItem;
 pub use completion::SignatureInfo;
 use completion::*;
 pub use decorations::ColorItem;
@@ -183,6 +184,13 @@ enum Cmd {
     ReplaceRegistry {
         registry: ServerRegistry,
     },
+    /// A managed server for `lang` just finished installing in the background
+    /// (#1119): probe and spawn any registered servers that are not already
+    /// running on the live roots of `lang` and of every other language that
+    /// server serves, without touching existing clients.
+    ProbeInstalledServers {
+        lang: Language,
+    },
     /// Spawn the servers for every language whose project-root marker sits
     /// in the workspace root, before any file of theirs is opened (#27):
     /// rust-analyzer's cold indexing then overlaps with the user browsing
@@ -260,7 +268,7 @@ enum Cmd {
     ResolveCompletion {
         request_id: u64,
         path: PathBuf,
-        item: Arc<lsp_types::CompletionItem>,
+        item: Arc<ListedItem>,
     },
     RequestSignatureHelp {
         request_id: u64,
@@ -984,7 +992,7 @@ struct DocState {
     project_root: PathBuf,
     version: i32,
     /// Last full text transmitted to servers for this document, used to compute
-    /// minimal UTF-16 incremental ranges on subsequent edits.
+    /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
 }
 
