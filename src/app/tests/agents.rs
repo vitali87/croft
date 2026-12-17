@@ -4573,6 +4573,59 @@ fn choosing_a_navigator_model_records_it_in_the_pair_record() {
     assert_eq!(saved.model.as_deref(), Some("new"));
 }
 
+/// With a providers.toml and no seat yet, choosing a model in the picker seats
+/// the navigator on that server (no `croft pair` first), and the Toggle command
+/// opens the same picker instead of seating the cloud claude CLI.
+#[test]
+fn a_pick_from_providers_toml_seats_the_navigator_without_croft_pair() {
+    let _file = crate::pair::providers::FILE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.pair.record_path = tmp.path().join("state").join("x.pair.json");
+    std::fs::write(
+        crate::pair::providers::path(),
+        "[fastflow]\nbase_url = \"http://127.0.0.1:52625/v1\"\ntimeout = 3600\n",
+    )
+    .unwrap();
+    // Toggle with no record: no claude record is written; the list is fetched.
+    app.toggle_navigator();
+    assert!(!app.pair.record_path.exists());
+    assert!(app.pair.models_rx.is_some());
+    app.pair.models_rx = None;
+    // The list landed for a server of providers.toml (there was no seat).
+    app.pair.model_endpoints = vec![(
+        String::from("fastflow"),
+        String::from("http://127.0.0.1:52625/v1"),
+    )];
+    // The pick creates and enables the seat.
+    app.set_navigator_model("fastflow\u{1}qwen");
+    let record = crate::session::read_pair_record(&app.pair.record_path).expect("record");
+    assert!(record.enabled);
+    assert_eq!(record.name, "fastflow");
+    assert_eq!(record.provider.as_deref(), Some("local"));
+    assert_eq!(
+        record.base_url.as_deref(),
+        Some("http://127.0.0.1:52625/v1")
+    );
+    assert_eq!(record.model.as_deref(), Some("qwen"));
+    assert_eq!(record.tuning.timeout, Some(3600));
+    // A seat that wore the default `claude` name takes the picked server's name.
+    let mut stale = record.clone();
+    stale.name = String::from("claude");
+    crate::session::write_pair_record(&app.pair.record_path, &stale).unwrap();
+    // The list was fetched for this seat.
+    app.pair.models_source = Some((
+        app.pair.record_path.clone(),
+        super::super::agents_collab::seat_key(&stale),
+    ));
+    app.set_navigator_model("fastflow\u{1}qwen");
+    let record = crate::session::read_pair_record(&app.pair.record_path).unwrap();
+    assert_eq!(record.name, "fastflow");
+    let _ = std::fs::remove_file(crate::pair::providers::path());
+}
+
 /// With a providers.toml the picker lists every server's models under its
 /// name, and choosing one switches the seat to that server's address and limits.
 #[test]

@@ -129,7 +129,7 @@ pub(super) type SeatKey = (
     Option<usize>,
 );
 
-fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
+pub(super) fn seat_key(r: &crate::session::PairRecord) -> SeatKey {
     (
         r.provider.clone(),
         r.base_url.clone(),
@@ -1548,13 +1548,30 @@ impl App {
         // A picker row is "<server>\u{1}<model>"; the server is empty
         // without a providers.toml.
         let (server, model) = row_id.split_once('\u{1}').unwrap_or(("", row_id));
-        let Some(mut record) = crate::session::read_pair_record(&self.pair.record_path) else {
+        let existing = crate::session::read_pair_record(&self.pair.record_path);
+        let fresh = existing.is_none();
+        let Some(mut record) = existing.or_else(|| {
+            // No seat yet, but a server was chosen from providers.toml: the
+            // choice itself seats the navigator there, so `croft pair` is not
+            // needed first.
+            (!server.is_empty()).then(|| crate::session::PairRecord {
+                model: None,
+                name: server.to_string(),
+                enabled: true,
+                task: None,
+                provider: Some(String::from("local")),
+                base_url: None,
+                context: None,
+                tuning: Default::default(),
+            })
+        }) else {
             self.status = String::from("Navigator: no seat is configured");
             return;
         };
-        if self.pair.models_source.as_ref()
-            != Some(&(self.pair.record_path.clone(), seat_key(&record)))
-        {
+        // The list was fetched for this very seat; with no seat on file the
+        // list had none either (a pick from providers.toml seats a new one).
+        let expected = (!fresh).then(|| (self.pair.record_path.clone(), seat_key(&record)));
+        if self.pair.models_source != expected {
             self.status = String::from("Navigator: the endpoint changed, refresh the model list");
             return;
         }
@@ -1575,12 +1592,22 @@ impl App {
             }
             // A server switch starts that server fresh: its address, limits
             // and wire, never the previous one's.
+            // The caret wears the server's name, unless the user picked a
+            // name of their own (anything but a default or another server's).
+            let stock = matches!(record.name.as_str(), "" | "claude" | "local")
+                || crate::pair::providers::find(&record.name).is_some();
+            if stock {
+                record.name = server.to_string();
+            }
             record.provider = Some(String::from("local"));
             record.base_url = Some(p.base_url);
             record.context = p.context;
             record.tuning = p.tuning;
         }
         record.model = Some(model.to_string());
+        if fresh && let Some(dir) = self.pair.record_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         if let Err(e) = crate::session::write_pair_record(&self.pair.record_path, &record) {
             self.status = format!("Navigator: cannot save the model: {e}");
             return;
@@ -2130,6 +2157,12 @@ impl App {
     /// activation check seat or unseat the pilot (within a second).
     pub(super) fn toggle_navigator(&mut self) {
         let current = crate::session::read_pair_record(&self.pair.record_path);
+        // With servers in providers.toml and no seat yet, "on" means choosing
+        // where: the picker seats the navigator on the pick.
+        if current.is_none() && !crate::pair::providers::load().is_empty() {
+            self.choose_navigator_model();
+            return;
+        }
         let enabled = !current.as_ref().is_some_and(|r| r.enabled);
         let record = crate::session::PairRecord {
             model: current.as_ref().and_then(|r| r.model.clone()),

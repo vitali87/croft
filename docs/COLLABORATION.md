@@ -304,7 +304,8 @@ max_tokens = 16384
 Each entry may also set `api` (`openai` or `anthropic`), `reasoning`, `timeout` and `context`. `croft pair --endpoint
 opencode --model glm-5.3-flash` seats the navigator on that server with its settings; flags given alongside win.
 **Navigator: Choose Model** then lists every server's models in one picker, each row led by its server's name, and
-choosing one moves the seat to that server's address and limits. A server's `key_env` key goes only to that server (by
+choosing one moves the seat to that server's address and limits. With the file present, `croft pair` is not needed first: the pick creates and enables the seat, and **Navigator: Toggle**
+opens the picker instead of seating the claude CLI. A server's `key_env` key goes only to that server (by
 scheme, host and port); a server without one falls back to `ANTHROPIC_AUTH_TOKEN`. Without the file nothing changes.
 
 **Timeouts.** A turn has one total ceiling, ten minutes by default, plus a fixed five-second connect timeout (the model
