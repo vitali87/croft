@@ -249,7 +249,10 @@ impl App {
     pub(super) fn say_why_test_runs_ended(&mut self) -> bool {
         let mut changed = false;
         if self.testing.take_refusal() {
-            self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+            self.status = crate::testing::registry::no_runner_status_for(
+                &self.extensions_dir(),
+                &self.active_test_root,
+            );
             changed = true;
         }
         if self.testing.take_cancelled() {
@@ -300,7 +303,10 @@ impl App {
         {
             return true;
         }
-        self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+        self.status = crate::testing::registry::no_runner_status_for(
+            &self.extensions_dir(),
+            &self.active_test_root,
+        );
         false
     }
 
@@ -2971,7 +2977,9 @@ pub(super) fn file_test_suite(
                 _ => Some(module.replace('/', "::")),
             }
         }
-        Runner::Vitest | Runner::Jest => None,
+        Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            None
+        }
     }
 }
 

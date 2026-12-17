@@ -1,0 +1,24 @@
+# Built-in Mocha test runner.
+# Detection matches `mocha` in package.json (dev)dependencies or a `.mocharc.*`
+# config file. Disabling this extension stops the Testing view from detecting
+# mocha projects.
+id = "test-mocha"
+name = "Mocha Test Runner"
+description = "Discover and run JavaScript/TypeScript tests with Mocha in the Testing view."
+builtin = true
+api_version = 1
+
+[[test_runners]]
+id = "test-mocha"
+label = "mocha"
+kind = "mocha"
+markers = [
+    ".mocharc.json",
+    ".mocharc.jsonc",
+    ".mocharc.js",
+    ".mocharc.cjs",
+    ".mocharc.mjs",
+    ".mocharc.yaml",
+    ".mocharc.yml",
+]
+package_deps = ["mocha"]

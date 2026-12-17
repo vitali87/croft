@@ -96,6 +96,19 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
                 }
             })
         }
+        // Neither Node nor Mocha offers side-effect-free discovery.
+        // Read declarations without evaluating the project or its hooks.
+        Runner::NodeTest | Runner::Mocha => {
+            for id in crate::testing::nodetest::discover_js_tests(root, runner==Runner::Mocha) {
+                tx.send(TestResponse::Case(not_run(id)));
+            }
+            Some(true)
+        }
+        // Fallback when package.json defines a custom `scripts.test` (#999).
+        Runner::NpmScript => {
+            tx.send(TestResponse::Case(not_run(String::from("npm test"))));
+            Some(true)
+        }
         Runner::Cargo => run_cargo(root, tx, &["test","--color=never","--","--list"], true, None),
         // `go test -list` compiles each package's tests but runs none.
         Runner::Go => {

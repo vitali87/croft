@@ -1411,6 +1411,180 @@ fn source_file_picks_matching_lib_integration_and_renamed_harness() {
 // JS arg builders, coverage args/lookup, and runner selection
 // ---------------------------------------------------------------------------
 
+/// Discovering test declarations must not evaluate a test module, its
+/// imports, pretest hooks or the project's npm test script.
+#[test]
+fn node_discovery_reads_literals_without_running_the_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("test/cart.test.ts"),
+        r#"
+        import { describe, test } from 'node:test';
+        // test("comment", () => {})
+        describe('cart',()=>{ test("adds tax",()=>{}); test.skip(
+            'later', () => {}); test(dynamic,()=>{}); });
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        runner_for(Path::new(NO_EXTENSIONS), root),
+        Some(Runner::NodeTest)
+    );
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"pretest":"touch ran","test":"node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let (ids, ok) = discovery_of(root);
+    assert_eq!(ok, Some(Some(true)));
+    assert_eq!(
+        ids,
+        [
+            "test/cart.test.ts::cart::adds tax",
+            "test/cart.test.ts::cart::later"
+        ]
+    );
+    assert!(!root.join("ran").exists());
+    let fallback = tempfile::tempdir().unwrap();
+    std::fs::write(
+        fallback.path().join("package.json"),
+        r#"{"scripts":{"test":"touch ran"}}"#,
+    )
+    .unwrap();
+    assert_eq!(discovery_of(fallback.path()).0, ["npm test"]);
+    assert!(!fallback.path().join("ran").exists());
+}
+
+/// Project glob, nested suite with a space, literal punctuation, failure
+/// cause and skip. No npm packages or network access needed.
+#[cfg(unix)]
+#[test]
+fn node_npm_script_reports_leaves_and_scopes_a_rerun_before_the_glob() {
+    if crate::proc::find::on_path("npm").is_none()
+        || Command::new("node")
+            .arg("-v")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|v| {
+                v.trim_start_matches('v')
+                    .split('.')
+                    .next()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_none_or(|major| major < 20)
+    {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("dist/test")).unwrap();
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"type":"module","scripts":{"test":"node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let code = r#"import { describe, it } from 'node:test';
+describe("shopping cart",()=>{
+    it("total [tax]",()=>{});
+    it("broken",()=>{ throw new Error("wrong sum"); });
+    it.skip("skips",()=>{});
+});
+"#;
+    for file in ["dist/test/cart.test.js", "test/cart.test.ts"] {
+        std::fs::write(root.join(file), code).unwrap();
+    }
+    let listed = discovery_of(&root).0;
+    assert_eq!(listed.len(), 3);
+    let mut panel = TestingPanel::new();
+    for response in run_raw(&root, None, run_all) {
+        match response {
+            TestResponse::Case(case) => panel.apply_case(case),
+            TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+            _ => {}
+        }
+    }
+    assert_eq!(panel.counts(), (1, 1, 1), "{:?}", panel.cases_for_test());
+    assert!(
+        panel
+            .failure_reason(&listed[1])
+            .unwrap()
+            .contains("wrong sum")
+    );
+    assert_eq!(
+        panel.failure(&listed[1]).unwrap().site,
+        Some((root.join("dist/test/cart.test.js"), 4))
+    );
+    // A second file contains the very same full title. A row click
+    // narrows a plain Node script to its emitting file as well.
+    std::fs::write(root.join("dist/test/other.test.js"), code).unwrap();
+    let (one, ok) = collect_responses(&root, None, |r, t| run_one(r, t, &listed[0]));
+    assert_eq!(ok, Some(Some(true)), "{one:?}");
+    assert_eq!(one, [(listed[0].clone(), TestStatus::Passed)]);
+
+    std::fs::remove_file(root.join("dist/test/other.test.js")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"type":"module","scripts":{"test":"NODE_ENV=test node --test dist/test/*.js"}}"#,
+    )
+    .unwrap();
+    let (via_npm, ok) = collect_responses(&root, None, |r, t| run_one(r, t, &listed[0]));
+    assert_eq!(ok, Some(Some(true)));
+    assert_eq!(via_npm, one);
+    for (code, expected) in [(0, TestStatus::Passed), (1, TestStatus::Failed)] {
+        let script =
+            serde_json::json!({"scripts":{"test":format!("node -e \"process.exit({code})\"")}});
+        std::fs::write(root.join("package.json"), script.to_string()).unwrap();
+        std::fs::remove_dir_all(root.join("test")).ok();
+        assert_eq!(run_all_of(&root), [(String::from("npm test"), expected)]);
+    }
+}
+
+/// A real Mocha report can be preceded by console output. Pending tests
+/// are skipped, and each failure carries its own JavaScript stack.
+#[cfg(unix)]
+#[test]
+fn mocha_report_keeps_file_suite_title_and_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("test")).unwrap();
+    std::fs::write(
+        root.join("test/cart.js"),
+        "describe('cart',()=>{ it('broken',()=>{}); it.skip('later',()=>{}); })",
+    )
+    .unwrap();
+    fake_js_runner(
+        &root,
+        "mocha",
+        r#"echo 'setup'
+printf '%s\n' '{"failures":[{"file":"test/cart.js","title":"broken","fullTitle":"cart broken","err":{"stack":"Error: wrong sum\n    at Context.<anonymous> (test/cart.js:1:4)"}}],"pending":[{"file":"test/cart.js","fullTitle":"cart later","title":"later"}]}'
+exit 1"#,
+    );
+    let ids = discovery_of(&root).0;
+    assert_eq!(
+        ids,
+        ["test/cart.js::cart::broken", "test/cart.js::cart::later"]
+    );
+    let results = run_raw(&root, None, run_all);
+    assert!(
+        results
+            .iter()
+            .any(|event| matches!(event, TestResponse::Case(case)
+            if case.name == ids[1] && case.status == TestStatus::Skipped))
+    );
+    assert!(
+        results
+            .iter()
+            .any(|event| matches!(event, TestResponse::Failure(name, failure)
+            if name == &ids[0] && failure.reason.contains("wrong sum")
+                && failure.site == Some((root.join("test/cart.js"),1))))
+    );
+}
+
 /// Vitest and Jest arg builders (#1506): regex-escape titles, anchor exact
 /// single-test describe chains (including titles containing `::`), anchor
 /// describe-suite clicks, keep bare titles unanchored, and scope Jest files

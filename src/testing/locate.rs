@@ -642,7 +642,7 @@ fn has_template_substitution(raw: &str) -> bool {
 /// title the runner sees, so `"handles \"quotes\""` is `handles "quotes"`.
 /// Unknown escapes stand for the character itself, as in JS; borrowed when
 /// there is nothing to decode.
-fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn decode_js_string(raw: &str) -> std::borrow::Cow<'_, str> {
     if !raw.contains('\\') {
         return std::borrow::Cow::Borrowed(raw);
     }
