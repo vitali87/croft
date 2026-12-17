@@ -855,6 +855,52 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn xlsx_write_protection_requires_direct_consent_for_the_current_edits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, path, mut app) = prices_xlsx_app();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "15");
+    app.save();
+    assert!(app.status.contains("write-protected"), "{}", app.status);
+    assert!(app.status.contains(App::save_chord_label()));
+    assert!(app.editor.write_protected && app.editor.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // Save All cannot grant or use consent, even on the active tab.
+    for _ in 0..2 {
+        app.save_all();
+        assert!(app.status.contains("write-protected"), "{}", app.status);
+        assert!(!app.editor.overwrite_protected_armed);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    app.save();
+    assert!(app.editor.overwrite_protected_armed);
+    type_into_sheet(&mut app, "18");
+    app.save();
+    assert!(app.status.contains("write-protected"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    app.save();
+    assert!(!app.editor.dirty && !app.editor.overwrite_protected_armed);
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    type_into_sheet(&mut app, "21");
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+}
+
 #[test]
 fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
     let dir = tempfile::tempdir().unwrap();
