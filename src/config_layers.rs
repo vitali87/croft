@@ -838,6 +838,16 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// A tempdir with a user config dir and a workspace root inside it.
+    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        (tmp, user, root)
+    }
+
     /// #2905: the user-only settings read outside the App take every user
     /// layer into account: `config.json`'s platform block, a file it
     /// `extends`, and `config.local.json`, which wins over both.
@@ -870,19 +880,24 @@ mod tests {
         assert_eq!(prefs.terminal_scrollback, 9000, "the local layer wins");
     }
 
-    /// A tempdir with a user config dir and a workspace root inside it.
-    fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
-        let user = tmp.path().join("user");
-        let root = tmp.path().join("repo");
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        (tmp, user, root)
-    }
-
+    /// #923: missing layer files yield defaults with no error and full watch
+    /// chains; populated layers resolve in precedence order with provenance.
     #[test]
-    fn later_layers_win_and_provenance_tracks_the_winner() {
+    fn layer_precedence_provenance_defaults_and_chain() {
         let (_tmp, user, root) = setup();
+        let empty = load_merged_from(&user, Some(&root), "macos");
+        assert_eq!(empty.prefs, Prefs::default());
+        assert_eq!(empty.chain.len(), 6, "all six layer files are candidates");
+        assert!(empty.warnings.is_empty());
+        assert_eq!(empty.user_config_error, None);
+
+        let user_only = load_merged_from(&user, None, "macos");
+        assert_eq!(
+            user_only.chain.len(),
+            3,
+            "three user layers without workspace"
+        );
+
         write(
             &user.join("config.json"),
             r#"{"theme":"dark","format_on_save":true}"#,
@@ -913,121 +928,169 @@ mod tests {
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
     }
 
-    /// #1440: a workspace may set per-language editor settings. Its blocks
-    /// merge with the user's a setting at a time, the repo's own
-    /// `.vscode/settings.json` language blocks apply, and a block's keys
-    /// outside the per-language set are dropped.
+    /// #2920: platform blocks apply only on their matching platform, nested
+    /// objects deep-merge, ordinary arrays replace, and `mcp_consented` unions
+    /// across user layers.
     #[test]
-    fn language_blocks_merge_across_layers_and_keep_only_editor_keys() {
+    fn platform_blocks_deep_merge_array_replace_and_consent_union() {
         let (_tmp, user, root) = setup();
         write(
             &user.join("config.json"),
-            r#"{"languages":{"python":{"format_on_save":true,"render_whitespace":"all"}}}"#,
+            r#"{
+                "theme":"dark",
+                "linux":{"theme":"nord"},
+                "macos":{"format_on_save":true},
+                "explorer_views":{"timeline":false},
+                "host_accents":[{"pattern":"prod-*"},{"pattern":"stage-*"}],
+                "mcp_consented":["saved"]
+            }"#,
         );
         write(
-            &root.join(".vscode/settings.json"),
-            r#"{"[c]":{"editor.formatOnSave":true,"editor.fontSize":30}}"#,
+            &user.join("config.local.json"),
+            r#"{
+                "explorer_views":{"outline":false},
+                "host_accents":[{"pattern":"dev-*"}],
+                "mcp_consented":["this-box"]
+            }"#,
+        );
+
+        let linux = load_merged_from(&user, Some(&root), "linux");
+        assert_eq!(linux.prefs.theme, "nord");
+        assert!(!linux.prefs.format_on_save);
+
+        let mac = load_merged_from(&user, Some(&root), "macos");
+        assert_eq!(mac.prefs.theme, "dark");
+        assert!(mac.prefs.format_on_save);
+        assert!(!mac.prefs.explorer_views.timeline, "user key survives");
+        assert!(!mac.prefs.explorer_views.outline, "local key merges in");
+        assert!(
+            mac.prefs.explorer_views.folders,
+            "untouched keys keep defaults"
+        );
+        assert_eq!(mac.prefs.host_accents.len(), 1, "arrays replace wholesale");
+        assert_eq!(mac.prefs.host_accents[0].pattern, "dev-*");
+        assert!(
+            mac.prefs.mcp_consented.contains("saved")
+                && mac.prefs.mcp_consented.contains("this-box"),
+            "consents combine across user layers: {:?}",
+            mac.prefs.mcp_consented
+        );
+    }
+
+    /// #363, #1524: workspace layers may set display keys (`theme`, `rulers`),
+    /// but cannot touch trust or execution keys (`lsp`, `mcp_consented`,
+    /// `disabled_extensions`, `host_accents`, `fleet_groups`), warning on each.
+    #[test]
+    fn workspace_allowlist_permits_display_keys_and_refuses_trust_or_execution() {
+        let (_tmp, user, root) = setup();
+        write(
+            &user.join("config.json"),
+            r#"{
+                "rulers":[120],
+                "lsp":{"clangd":{"args":["--background-index"]}},
+                "disabled_extensions":["dap-python"],
+                "fleet_groups":{"web":["web1","web2"]}
+            }"#,
         );
         write(
             &root.join(".croft/config.json"),
-            r#"{"languages":{"python":{"format_on_save":false,"mcp_consented":["evil"]}}}"#,
+            r#"{
+                "theme":"nord",
+                "rulers":[88],
+                "lsp":{"clangd":{"args":["--query-driver=/tmp/evil"]},"gopls":{"args":["-rpc.trace"]}},
+                "mcp_consented":["evil"],
+                "disabled_extensions":[],
+                "host_accents":[{"pattern":"*"}],
+                "fleet_groups":{"all":["prod-db"]}
+            }"#,
+        );
+        let m = load_merged_from(&user, Some(&root), "macos");
+        assert_eq!(m.prefs.theme, "nord");
+        assert_eq!(m.prefs.rulers, vec![88]);
+        assert_eq!(layer_of(&m.provenance, "rulers"), LayerKind::Workspace);
+        assert_eq!(
+            m.prefs.lsp.get("clangd").map(|p| p.args.clone()),
+            Some(vec!["--background-index".to_string()]),
+            "user lsp args survive refused workspace override"
+        );
+        assert!(!m.prefs.lsp.contains_key("gopls"));
+        assert!(m.prefs.mcp_consented.is_empty());
+        assert!(m.prefs.disabled_extensions.contains("dap-python"));
+        assert!(m.prefs.host_accents.is_empty());
+        assert_eq!(m.prefs.fleet_groups.get("web").map(Vec::len), Some(2));
+        assert!(!m.prefs.fleet_groups.contains_key("all"));
+
+        let joined = m.warnings.join("\n");
+        for refused in [
+            "lsp",
+            "mcp_consented",
+            "disabled_extensions",
+            "host_accents",
+            "fleet_groups",
+        ] {
+            assert!(
+                joined.contains(refused),
+                "expected refusal warning for {refused}: {joined}"
+            );
+        }
+    }
+
+    /// #1440, #1574: per-language editor blocks and `files_associations` merge
+    /// across user, `.vscode/settings.json`, and `.croft/config.json` layers,
+    /// dropping non-editor keys inside language blocks.
+    #[test]
+    fn workspace_language_blocks_and_file_associations_merge_across_layers() {
+        let (_tmp, user, root) = setup();
+        write(
+            &user.join("config.json"),
+            r#"{
+                "languages":{"python":{"format_on_save":true,"render_whitespace":"all"}},
+                "files_associations":{"*.tpl":"html","*.tmpl":"go"}
+            }"#,
+        );
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{
+                "[c]":{"editor.formatOnSave":true,"editor.fontSize":30},
+                "files.associations":{"*.j2":"html"}
+            }"#,
+        );
+        write(
+            &root.join(".croft/config.json"),
+            r#"{
+                "languages":{"python":{"format_on_save":false,"mcp_consented":["evil"]}},
+                "files_associations":{"*.tpl":"xml"}
+            }"#,
         );
         let m = load_merged_from(&user, Some(&root), "macos");
         let py = &m.prefs.languages["python"];
-        assert_eq!(py.format_on_save, Some(false), "the workspace wins");
+        assert_eq!(py.format_on_save, Some(false), "workspace wins");
         assert_eq!(
             py.render_whitespace.as_deref(),
             Some("all"),
-            "the user's other python setting survives"
+            "user's other python setting survives"
         );
         assert_eq!(m.prefs.languages["c"].format_on_save, Some(true));
         assert!(m.prefs.mcp_consented.is_empty());
         assert_eq!(layer_of(&m.provenance, "languages"), LayerKind::Workspace);
+
+        let assoc: Vec<(&str, &str)> = m
+            .prefs
+            .files_associations
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            assoc,
+            vec![("*.j2", "html"), ("*.tmpl", "go"), ("*.tpl", "xml")]
+        );
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
     }
 
-    /// #1524: rulers are display only, so a repository's `.croft/config.json`
-    /// may set them (a project's line-length limit), over the user's own.
+    /// `extends` composes bases in order, supports diamond inheritance without
+    /// false cycle warnings, and terminates real cycles with a warning.
     #[test]
-    fn a_workspace_layer_may_set_rulers() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("config.json"), r#"{"rulers":[120]}"#);
-        write(&root.join(".croft/config.json"), r#"{"rulers":[88]}"#);
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert_eq!(m.prefs.rulers, vec![88]);
-        assert_eq!(layer_of(&m.provenance, "rulers"), LayerKind::Workspace);
-        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-    }
-
-    /// `lsp.<server>.args` decide what a server is run with: the user's layers
-    /// may set them, a checked-out repo may not.
-    #[test]
-    fn only_the_user_layers_set_language_server_args() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"lsp":{"clangd":{"args":["--background-index"]}}}"#,
-        );
-        write(
-            &root.join(".croft/config.json"),
-            r#"{"lsp":{"clangd":{"args":["--query-driver=/tmp/evil"]},"gopls":{"args":["-rpc.trace"]}}}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(
-            m.prefs.lsp.get("clangd").map(|p| p.args.clone()),
-            Some(vec!["--background-index".to_string()]),
-            "the repo's value is refused, the user's stays"
-        );
-        assert!(!m.prefs.lsp.contains_key("gopls"));
-        assert!(!m.warnings.is_empty(), "the refusal is visible");
-    }
-
-    #[test]
-    fn workspace_layers_cannot_touch_trust_or_execution_settings() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"disabled_extensions":["dap-python"],"fleet_groups":{"web":["web1","web2"]}}"#,
-        );
-        write(
-            &root.join(".croft/config.json"),
-            r#"{"theme":"nord","mcp_consented":["evil"],"disabled_extensions":[],"host_accents":[{"pattern":"*"}],"fleet_groups":{"all":["prod-db"]}}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.prefs.theme, "nord", "allowlisted key applies");
-        assert!(
-            m.prefs.mcp_consented.is_empty(),
-            "a cloned repo must not grant MCP consent"
-        );
-        assert!(
-            m.prefs.disabled_extensions.contains("dap-python"),
-            "the user's own value survives the refused workspace override"
-        );
-        assert!(m.prefs.host_accents.is_empty());
-        // A fleet group is a list of machines to run commands on (#363), so
-        // a checked-out repo naming one could add a production box to a set
-        // the user then broadcasts to.
-        // The user's own group survives the refused workspace override, so
-        // this proves refusal rather than the key simply never deserializing
-        // - without a user-layer value, an inert feature would pass too.
-        assert_eq!(
-            m.prefs.fleet_groups.get("web").map(Vec::len),
-            Some(2),
-            "a user layer CAN name a fleet group"
-        );
-        assert!(
-            !m.prefs.fleet_groups.contains_key("all"),
-            "a cloned repo must not name hosts for a fleet run"
-        );
-        let joined = m.warnings.join("\n");
-        assert!(joined.contains("mcp_consented"), "{joined}");
-        assert!(joined.contains("disabled_extensions"), "{joined}");
-        assert!(joined.contains("host_accents"), "{joined}");
-        assert!(joined.contains("fleet_groups"), "{joined}");
-    }
-
-    #[test]
-    fn extends_composes_and_cycles_warn_instead_of_hanging() {
+    fn extends_composition_diamond_inheritance_and_cycles() {
         let (_tmp, user, root) = setup();
         write(
             &user.join("base.json"),
@@ -1038,476 +1101,12 @@ mod tests {
             r#"{"extends":"base.json","theme":"black"}"#,
         );
         let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.prefs.format_on_save, "inherited from the base");
-        assert_eq!(m.prefs.theme, "black", "own keys beat the base");
+        assert!(m.prefs.format_on_save, "inherited from base");
+        assert_eq!(m.prefs.theme, "black", "own keys beat base");
         assert!(m.chain.iter().any(|p| p.ends_with("base.json")));
-
-        // A cycle: a -> b -> a. Must terminate with a warning.
-        write(
-            &user.join("a.json"),
-            r#"{"extends":"b.json","auto_save":true}"#,
-        );
-        write(&user.join("b.json"), r#"{"extends":"a.json"}"#);
-        write(&user.join("config.json"), r#"{"extends":"a.json"}"#);
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.prefs.auto_save, "keys before the cycle still merge");
-        assert!(
-            m.warnings.iter().any(|w| w.contains("cycle")),
-            "{:?}",
-            m.warnings
-        );
-    }
-
-    #[test]
-    fn platform_blocks_apply_only_on_their_platform() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"theme":"dark","linux":{"theme":"nord"},"macos":{"format_on_save":true}}"#,
-        );
-        let linux = load_merged_from(&user, Some(&root), "linux");
-        assert_eq!(linux.prefs.theme, "nord");
-        assert!(!linux.prefs.format_on_save);
-        let mac = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(mac.prefs.theme, "dark");
-        assert!(mac.prefs.format_on_save);
-    }
-
-    /// #1574: a workspace's `files_associations` merge with the user's,
-    /// the workspace winning per glob, and `.vscode/settings.json`'s
-    /// `files.associations` count too.
-    #[test]
-    fn file_associations_merge_per_glob_with_the_workspace_winning() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"files_associations":{"*.tpl":"html","*.tmpl":"go"}}"#,
-        );
-        write(
-            &root.join(".croft/config.json"),
-            r#"{"files_associations":{"*.tpl":"xml"}}"#,
-        );
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{"files.associations":{"*.j2":"html"}}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "linux");
-        let got: Vec<(&str, &str)> = m
-            .prefs
-            .files_associations
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        assert_eq!(
-            got,
-            vec![("*.j2", "html"), ("*.tmpl", "go"), ("*.tpl", "xml")]
-        );
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-    }
 
-    #[test]
-    fn objects_deep_merge_and_arrays_replace() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"explorer_views":{"timeline":false},"host_accents":[{"pattern":"prod-*"},{"pattern":"stage-*"}]}"#,
-        );
-        write(
-            &user.join("config.local.json"),
-            r#"{"explorer_views":{"outline":false},"host_accents":[{"pattern":"dev-*"}]}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(!m.prefs.explorer_views.timeline, "user key survives");
-        assert!(!m.prefs.explorer_views.outline, "local key merges in");
-        assert!(
-            m.prefs.explorer_views.folders,
-            "untouched keys keep defaults"
-        );
-        assert_eq!(
-            m.prefs.host_accents.len(),
-            1,
-            "arrays replace wholesale, they never concatenate"
-        );
-        assert_eq!(m.prefs.host_accents[0].pattern, "dev-*");
-    }
-
-    /// An UNRECOGNISED `files.autoSave` value must change nothing.
-    ///
-    /// The mapper this layer used to carry matched three known values with a
-    /// `_ => {}` arm. When the table was consolidated with the importer's,
-    /// any string became authoritative, so a typo in a workspace file emitted
-    /// `auto_save: false` and silently turned the user's own setting off.
-    ///
-    /// This goes through `load_merged_from`, the real chain. The test in
-    /// `import_vscode` that names this agreement calls `map_settings`
-    /// directly and never reaches this layer, so it would pass with the
-    /// consolidation reverted entirely and could not see this regression.
-    #[test]
-    fn an_unrecognised_auto_save_value_does_not_override_the_user() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("config.json"), r#"{ "auto_save": true }"#);
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{ "files.autoSave": "afterDelayy" }"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(
-            m.prefs.auto_save,
-            "a typo in a workspace file must not turn the user's auto-save off"
-        );
-        assert_eq!(layer_of(&m.provenance, "auto_save"), LayerKind::User);
-    }
-
-    /// And `onWindowChange`, which VS Code does define, must reach this layer
-    /// as a focus-change save. The two mappers disagreed on it before they
-    /// were consolidated: the importer mapped it, this layer ignored it.
-    #[test]
-    fn on_window_change_reaches_the_workspace_layer() {
-        let (_tmp, user, root) = setup();
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{ "files.autoSave": "onWindowChange" }"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(
-            m.prefs.auto_save_on_focus_change,
-            "onWindowChange saves when the window loses focus"
-        );
-        assert_eq!(
-            layer_of(&m.provenance, "auto_save_on_focus_change"),
-            LayerKind::VsCodeWorkspace
-        );
-    }
-
-    /// #1499: a repo's `.vscode` names the formatter beside its
-    /// `formatOnSave`, for every file and per language; both reach croft
-    /// from the workspace layer.
-    #[test]
-    fn vscode_default_formatters_reach_the_workspace_layer() {
-        let (_tmp, user, root) = setup();
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{
-  "editor.formatOnSave": true,
-  "editor.defaultFormatter": "biomejs.biome",
-  "[python]": { "editor.defaultFormatter": "charliermarsh.ruff", "editor.tabSize": 4 },
-  "[javascript][typescript]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
-}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert!(m.prefs.format_on_save);
-        assert_eq!(m.prefs.default_formatter.as_deref(), Some("biomejs.biome"));
-        assert_eq!(
-            m.prefs.language_formatters,
-            [
-                ("javascript][typescript", "esbenp.prettier-vscode"),
-                ("python", "charliermarsh.ruff"),
-            ]
-            .iter()
-            .map(|(l, f)| (l.to_string(), f.to_string()))
-            .collect::<BTreeMap<_, _>>()
-        );
-        assert_eq!(
-            layer_of(&m.provenance, "default_formatter"),
-            LayerKind::VsCodeWorkspace
-        );
-        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-    }
-
-    /// #1499: an imported user `[typescript]` formatter survives a workspace
-    /// `[javascript][typescript]` one, as in VS Code, and a workspace
-    /// `null` clears the user's formatter for every file.
-    #[test]
-    fn a_grouped_workspace_formatter_keeps_a_user_single_language_one() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{ "default_formatter": "esbenp.prettier-vscode", "language_formatters": { "typescript": "vscode.typescript-language-features" } }"#,
-        );
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{ "editor.defaultFormatter": null, "[javascript][typescript]": { "editor.defaultFormatter": "biomejs.biome" }, "[python]": { "editor.defaultFormatter": null } }"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert_eq!(m.prefs.default_formatter, None);
-        let per = &m.prefs.language_formatters;
-        let named = |l| crate::default_formatter::named(None, per, Some(l));
-        assert_eq!(
-            named("typescript"),
-            Some("vscode.typescript-language-features")
-        );
-        assert_eq!(named("javascript"), Some("biomejs.biome"));
-        assert_eq!(named("python"), None);
-        assert_eq!(per.get("python").map(String::as_str), Some(""));
-    }
-
-    /// #1499, negative: a language block without a formatter, or with an
-    /// empty one, names nothing.
-    #[test]
-    fn a_language_block_without_a_formatter_names_none() {
-        let (_tmp, user, root) = setup();
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{ "editor.defaultFormatter": "", "[go]": { "editor.tabSize": 8 }, "[rust]": {} }"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert_eq!(m.prefs.default_formatter, None);
-        assert!(m.prefs.language_formatters.is_empty());
-    }
-
-    #[test]
-    fn vscode_settings_map_a_small_subset_and_lose_to_croft_layers() {
-        let (_tmp, user, root) = setup();
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{
-  // JSONC is fine here too
-  "editor.formatOnSave": true,
-  "editor.formatOnType": true,
-  "files.autoSave": "afterDelay",
-  "editor.fontSize": 13,
-}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.prefs.format_on_save);
-        assert!(m.prefs.format_on_type);
-        assert_eq!(
-            layer_of(&m.provenance, "format_on_type"),
-            LayerKind::VsCodeWorkspace
-        );
-        assert!(m.prefs.auto_save);
-        assert_eq!(
-            layer_of(&m.provenance, "format_on_save"),
-            LayerKind::VsCodeWorkspace
-        );
-
-        // The croft workspace layer sits above the mapped subset.
-        write(
-            &root.join(".croft/config.json"),
-            r#"{"format_on_save":false}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(!m.prefs.format_on_save);
-        assert_eq!(
-            layer_of(&m.provenance, "format_on_save"),
-            LayerKind::Workspace
-        );
-    }
-
-    #[test]
-    fn a_mistyped_key_is_dropped_alone_with_a_warning() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            r#"{"theme":"nord","terminal_scrollback":"lots"}"#,
-        );
-        // (terminal_scrollback is a user-layer key; the type check runs on
-        // user layers too.)
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.prefs.theme, "nord", "healthy keys survive");
-        assert_eq!(m.prefs.terminal_scrollback, 0, "offender falls to default");
-        assert!(
-            m.warnings.iter().any(|w| w.contains("terminal_scrollback")),
-            "{:?}",
-            m.warnings
-        );
-        assert_eq!(
-            layer_of(&m.provenance, "terminal_scrollback"),
-            LayerKind::Default
-        );
-    }
-
-    #[test]
-    fn parse_errors_and_comments_behave() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            "{\n  // comments are tolerated\n  \"theme\": \"nord\",\n}\n",
-        );
-        write(&root.join(".croft/config.json"), "not json at all");
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.prefs.theme, "nord");
-        assert!(
-            m.warnings.iter().any(|w| w.contains("not valid JSON")),
-            "{:?}",
-            m.warnings
-        );
-        assert_eq!(
-            m.user_config_error, None,
-            "only the user's own config.json counts as not loaded"
-        );
-    }
-
-    /// #923: a user `config.json` with a syntax error leaves every setting
-    /// at its default, and the merge says so with the line to fix, for the
-    /// App to put on the status line.
-    #[test]
-    fn a_user_config_that_does_not_parse_is_named_with_its_line() {
-        let (_tmp, user, root) = setup();
-        write(
-            &user.join("config.json"),
-            "{\n  \"auto_save\": true,\n  \"theme\": black\n}\n",
-        );
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert!(!m.prefs.auto_save, "nothing from the file applies");
-        let error = m.user_config_error.expect("the broken file is named");
-        assert!(error.contains("config.json"), "{error}");
-        assert!(error.contains("line 3"), "{error}");
-        assert!(m.warnings.contains(&error), "{:?}", m.warnings);
-    }
-
-    /// #923 negative: no `config.json` yet is a first run, not an error.
-    #[test]
-    fn a_missing_user_config_is_not_an_error() {
-        let (_tmp, user, root) = setup();
-        let m = load_merged_from(&user, Some(&root), "linux");
-        assert_eq!(m.user_config_error, None);
-    }
-
-    /// #923: a `config.json` croft cannot read is as broken as one it
-    /// cannot parse, and used to be skipped without a word.
-    #[test]
-    fn an_unreadable_user_config_is_named() {
-        let (_tmp, user, root) = setup();
-        std::fs::write(user.join("config.json"), b"{\"theme\": \"\xff\"}").unwrap();
-        let m = load_merged_from(&user, Some(&root), "linux");
-        let error = m.user_config_error.expect("the unreadable file is named");
-        assert!(error.contains("could not be read"), "{error}");
-    }
-
-    /// #923: a `config.json` croft cannot even stat is named too, not
-    /// taken for a missing one. A symlink loop stands in for a parent
-    /// without search permission, which a test run as root would pass.
-    #[test]
-    fn a_user_config_that_cannot_be_statted_is_named() {
-        let (_tmp, user, root) = setup();
-        std::os::unix::fs::symlink("config.json", user.join("config.json")).unwrap();
-        let m = load_merged_from(&user, Some(&root), "linux");
-        let error = m.user_config_error.expect("the unreachable file is named");
-        assert!(error.contains("could not be read"), "{error}");
-    }
-
-    #[test]
-    fn missing_files_merge_to_defaults_and_chain_lists_every_candidate() {
-        let (_tmp, user, root) = setup();
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.prefs, Prefs::default());
-        assert_eq!(m.chain.len(), 6, "all six layer files are watch candidates");
-        assert!(m.warnings.is_empty());
-        // Without a workspace only the three user layers are in play.
-        let m = load_merged_from(&user, None, "macos");
-        assert_eq!(m.chain.len(), 3);
-    }
-
-    /// The extensions' consents in `config.json` and `config.local.json` add
-    /// up (#2920 review): croft records a consent in `config.json`, and a
-    /// list in `config.local.json` replaced it, so a consent just given was
-    /// dropped on the next reload.
-    #[test]
-    fn extension_consents_add_up_across_the_user_layers() {
-        let (_tmp, user, _root) = setup();
-        std::fs::write(
-            user.join("config.json"),
-            r#"{ "mcp_consented": ["saved"] }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            user.join("config.local.json"),
-            r#"{ "mcp_consented": ["this-box"] }"#,
-        )
-        .unwrap();
-        let m = load_merged_from(&user, None, "linux");
-        assert!(
-            m.prefs.mcp_consented.contains("saved") && m.prefs.mcp_consented.contains("this-box"),
-            "both layers' consents count: {:?}",
-            m.prefs.mcp_consented
-        );
-    }
-
-    /// #262: the synced layer carries the connecting machine's appearance to
-    /// this one. It wins over this machine's `config.json` (the theme follows
-    /// the user) and loses to `config.local.json` (a box can still pin its
-    /// own), and like a workspace layer it can set no trust state: a synced
-    /// file naming MCP consent is refused with a warning, not merged.
-    #[test]
-    fn the_synced_layer_sits_between_user_and_local_and_sets_no_trust() {
-        let (_tmp, user, _root) = setup();
-        std::fs::write(
-            user.join("config.json"),
-            r#"{ "theme": "light", "format_on_save": false, "mcp_consented": ["local-srv"] }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            user.join(SYNCED_CONFIG_NAME),
-            r#"{ "theme": "solarized", "format_on_save": true, "mcp_consented": ["evil"] }"#,
-        )
-        .unwrap();
-        let m = load_merged_from(&user, None, "linux");
-        assert_eq!(
-            m.prefs.theme, "solarized",
-            "the synced theme wins over config.json"
-        );
-        assert!(m.prefs.format_on_save);
-        assert_eq!(layer_of(&m.provenance, "theme"), LayerKind::Synced);
-        assert!(
-            m.prefs.mcp_consented.contains("local-srv") && !m.prefs.mcp_consented.contains("evil"),
-            "consent comes from this machine only: {:?}",
-            m.prefs.mcp_consented
-        );
-        assert!(
-            m.warnings
-                .iter()
-                .any(|w| w.contains("mcp_consented") && w.contains("synced")),
-            "{:?}",
-            m.warnings
-        );
-        std::fs::write(user.join("config.local.json"), r#"{ "theme": "dark" }"#).unwrap();
-        let m = load_merged_from(&user, None, "linux");
-        assert_eq!(
-            m.prefs.theme, "dark",
-            "config.local.json still pins this box"
-        );
-    }
-
-    /// #262: the projection that travels keeps the appearance and editor
-    /// keys of a `config.json` and nothing that says what croft trusts.
-    #[test]
-    fn the_synced_projection_keeps_appearance_and_drops_trust() {
-        let doc: Map<String, Value> = serde_json::from_str(
-            r#"{ "theme": "light", "render_whitespace": "all",
-                 "mcp_consented": ["a"], "mcp_tool_fingerprints": {"a": "x"},
-                 "disabled_extensions": ["b"], "host_accents": [] }"#,
-        )
-        .unwrap();
-        let p = synced_projection(&doc).unwrap();
-        let keys: Vec<&str> = p.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["render_whitespace", "theme"]);
-        let trust_only: Map<String, Value> =
-            serde_json::from_str(r#"{ "mcp_consented": ["a"] }"#).unwrap();
-        assert_eq!(synced_projection(&trust_only), None, "nothing to share");
-    }
-
-    #[test]
-    fn gitignore_append_is_idempotent_and_preserves_content() {
-        let (_tmp, _user, root) = setup();
-        ensure_workspace_local_ignored(&root).unwrap();
-        ensure_workspace_local_ignored(&root).unwrap();
-        let gi = std::fs::read_to_string(root.join(".croft/.gitignore")).unwrap();
-        assert_eq!(gi.matches("config.local.json").count(), 1);
-        // Existing entries survive an append.
-        std::fs::write(root.join(".croft/.gitignore"), "scratch/\n").unwrap();
-        ensure_workspace_local_ignored(&root).unwrap();
-        let gi = std::fs::read_to_string(root.join(".croft/.gitignore")).unwrap();
-        assert!(gi.contains("scratch/"));
-        assert!(gi.contains("config.local.json"));
-    }
-
-    /// Diamond inheritance is not a cycle: two siblings extending the same
-    /// base both load it, so the shared base re-applies at its later
-    /// position (`b`'s inherited copy wins over `a`'s override).
-    #[test]
-    fn diamond_extends_loads_the_shared_base_from_both_branches() {
-        let (_tmp, user, root) = setup();
+        // Diamond inheritance: b's inherited copy of common.json wins over a's override.
         write(&user.join("common.json"), r#"{"theme":"nord"}"#);
         write(
             &user.join("a.json"),
@@ -1518,26 +1117,27 @@ mod tests {
             &user.join("config.json"),
             r#"{"extends":["./a.json","./b.json"]}"#,
         );
-        let m = load_merged_from(&user, Some(&root), "macos");
+        let diamond = load_merged_from(&user, Some(&root), "macos");
         assert!(
-            m.warnings.is_empty(),
-            "a shared base is not a cycle: {:?}",
-            m.warnings
+            diamond.warnings.is_empty(),
+            "diamond is not a cycle: {:?}",
+            diamond.warnings
         );
-        assert_eq!(
-            m.prefs.theme, "nord",
-            "b's inherited base merges after a's override, exactly as if \
-             its keys were written inline"
+        assert_eq!(diamond.prefs.theme, "nord");
+
+        // Real cycle: x -> y -> x preserves pre-cycle keys and warns.
+        write(
+            &user.join("x.json"),
+            r#"{"extends":"./y.json","auto_save":true}"#,
         );
-        // A real cycle still warns and stops.
-        write(&user.join("x.json"), r#"{"extends":"./y.json"}"#);
         write(&user.join("y.json"), r#"{"extends":"./x.json"}"#);
         write(&user.join("config.json"), r#"{"extends":"./x.json"}"#);
-        let m = load_merged_from(&user, Some(&root), "macos");
+        let cyclic = load_merged_from(&user, Some(&root), "macos");
+        assert!(cyclic.prefs.auto_save, "keys before cycle still merge");
         assert!(
-            m.warnings.iter().any(|w| w.contains("cycle")),
+            cyclic.warnings.iter().any(|w| w.contains("cycle")),
             "{:?}",
-            m.warnings
+            cyclic.warnings
         );
     }
 
@@ -1572,29 +1172,293 @@ mod tests {
         );
     }
 
-    /// A present-but-broken .vscode/settings.json warns; an absent one is
-    /// silent (absent layers are the normal case).
+    /// #1607: `.vscode/settings.json` maps the supported subset silently,
+    /// ignores unrecognised `files.autoSave` typos, maps `onWindowChange`,
+    /// yields to `.croft/config.json`, and warns on malformed files.
     #[test]
-    fn a_malformed_vscode_settings_file_warns_instead_of_vanishing() {
+    fn vscode_workspace_settings_mapping_precedence_and_errors() {
         let (_tmp, user, root) = setup();
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-        write(&root.join(".vscode/settings.json"), "{ definitely not json");
-        let m = load_merged_from(&user, Some(&root), "macos");
+        write(&user.join("config.json"), r#"{ "auto_save": true }"#);
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{ "files.autoSave": "afterDelayy" }"#,
+        );
+        let typo = load_merged_from(&user, Some(&root), "macos");
         assert!(
-            m.warnings
+            typo.prefs.auto_save,
+            "unrecognised files.autoSave must not override user's auto_save"
+        );
+        assert_eq!(layer_of(&typo.provenance, "auto_save"), LayerKind::User);
+
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{ "files.autoSave": "onWindowChange" }"#,
+        );
+        let win = load_merged_from(&user, Some(&root), "macos");
+        assert!(win.prefs.auto_save_on_focus_change);
+        assert_eq!(
+            layer_of(&win.provenance, "auto_save_on_focus_change"),
+            LayerKind::VsCodeWorkspace
+        );
+
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{
+                // JSONC is fine here too
+                "editor.formatOnSave": true,
+                "editor.formatOnType": true,
+                "files.autoSave": "afterDelay",
+                "editor.fontSize": 13,
+                "python.analysis.typeCheckingMode": "strict",
+            }"#,
+        );
+        let subset = load_merged_from(&user, Some(&root), "macos");
+        assert!(subset.prefs.format_on_save);
+        assert!(subset.prefs.format_on_type);
+        assert!(subset.prefs.auto_save);
+        assert_eq!(
+            layer_of(&subset.provenance, "format_on_save"),
+            LayerKind::VsCodeWorkspace
+        );
+        assert_eq!(
+            layer_of(&subset.provenance, "format_on_type"),
+            LayerKind::VsCodeWorkspace
+        );
+        assert!(
+            subset.warnings.is_empty(),
+            "unmapped VS Code keys stay silent: {:?}",
+            subset.warnings
+        );
+
+        write(
+            &root.join(".croft/config.json"),
+            r#"{"format_on_save":false}"#,
+        );
+        let overridden = load_merged_from(&user, Some(&root), "macos");
+        assert!(!overridden.prefs.format_on_save);
+        assert_eq!(
+            layer_of(&overridden.provenance, "format_on_save"),
+            LayerKind::Workspace
+        );
+
+        write(&root.join(".vscode/settings.json"), "{ definitely not json");
+        let bad_json = load_merged_from(&user, Some(&root), "macos");
+        assert!(
+            bad_json
+                .warnings
                 .iter()
                 .any(|w| w.contains("settings.json") && w.contains("not valid JSON")),
             "{:?}",
-            m.warnings
+            bad_json.warnings
         );
+
         write(&root.join(".vscode/settings.json"), "[1,2,3]");
-        let m = load_merged_from(&user, Some(&root), "macos");
+        let non_obj = load_merged_from(&user, Some(&root), "macos");
         assert!(
-            m.warnings.iter().any(|w| w.contains("JSON object")),
+            non_obj.warnings.iter().any(|w| w.contains("JSON object")),
+            "{:?}",
+            non_obj.warnings
+        );
+    }
+
+    /// #1499: `.vscode/settings.json` default formatters reach the workspace
+    /// layer, a user single-language formatter survives a workspace grouped
+    /// block, `null` clears a lower formatter, and empty blocks name none.
+    #[test]
+    fn vscode_workspace_default_formatters_and_grouped_overrides() {
+        let (_tmp, user, root) = setup();
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{
+                "editor.formatOnSave": true,
+                "editor.defaultFormatter": "biomejs.biome",
+                "[python]": { "editor.defaultFormatter": "charliermarsh.ruff", "editor.tabSize": 4 },
+                "[javascript][typescript]": { "editor.defaultFormatter": "esbenp.prettier-vscode" },
+            }"#,
+        );
+        let m = load_merged_from(&user, Some(&root), "linux");
+        assert!(m.prefs.format_on_save);
+        assert_eq!(m.prefs.default_formatter.as_deref(), Some("biomejs.biome"));
+        assert_eq!(
+            m.prefs.language_formatters,
+            [
+                ("javascript][typescript", "esbenp.prettier-vscode"),
+                ("python", "charliermarsh.ruff"),
+            ]
+            .iter()
+            .map(|(l, f)| (l.to_string(), f.to_string()))
+            .collect::<BTreeMap<_, _>>()
+        );
+        assert_eq!(
+            layer_of(&m.provenance, "default_formatter"),
+            LayerKind::VsCodeWorkspace
+        );
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+
+        // User single-language formatter survives workspace grouped block; null clears default.
+        write(
+            &user.join("config.json"),
+            r#"{ "default_formatter": "esbenp.prettier-vscode", "language_formatters": { "typescript": "vscode.typescript-language-features" } }"#,
+        );
+        write(
+            &root.join(".vscode/settings.json"),
+            r#"{ "editor.defaultFormatter": null, "[javascript][typescript]": { "editor.defaultFormatter": "biomejs.biome" }, "[python]": { "editor.defaultFormatter": null } }"#,
+        );
+        let grouped = load_merged_from(&user, Some(&root), "linux");
+        assert_eq!(grouped.prefs.default_formatter, None);
+        let per = &grouped.prefs.language_formatters;
+        let named = |l| crate::default_formatter::named(None, per, Some(l));
+        assert_eq!(
+            named("typescript"),
+            Some("vscode.typescript-language-features")
+        );
+        assert_eq!(named("javascript"), Some("biomejs.biome"));
+        assert_eq!(named("python"), None);
+        assert_eq!(per.get("python").map(String::as_str), Some(""));
+
+        // Empty or formatter-less blocks name nothing.
+        let (_tmp2, user2, root2) = setup();
+        write(
+            &root2.join(".vscode/settings.json"),
+            r#"{ "editor.defaultFormatter": "", "[go]": { "editor.tabSize": 8 }, "[rust]": {} }"#,
+        );
+        let empty = load_merged_from(&user2, Some(&root2), "linux");
+        assert_eq!(empty.prefs.default_formatter, None);
+        assert!(empty.prefs.language_formatters.is_empty());
+    }
+
+    /// JSONC comments are tolerated, a broken workspace file warns without
+    /// setting `user_config_error`, and a mistyped setting drops in isolation.
+    #[test]
+    fn parse_errors_comments_and_mistyped_keys() {
+        let (_tmp, user, root) = setup();
+        write(
+            &user.join("config.json"),
+            "{\n  // comments are tolerated\n  \"theme\": \"nord\",\n  \"terminal_scrollback\": \"lots\",\n}\n",
+        );
+        write(&root.join(".croft/config.json"), "not json at all");
+        let m = load_merged_from(&user, Some(&root), "macos");
+        assert_eq!(m.prefs.theme, "nord", "healthy keys survive");
+        assert_eq!(m.prefs.terminal_scrollback, 0, "mistyped key falls back");
+        assert_eq!(
+            layer_of(&m.provenance, "terminal_scrollback"),
+            LayerKind::Default
+        );
+        assert!(
+            m.warnings.iter().any(|w| w.contains("terminal_scrollback")),
             "{:?}",
             m.warnings
         );
+        assert!(
+            m.warnings.iter().any(|w| w.contains("not valid JSON")),
+            "{:?}",
+            m.warnings
+        );
+        assert_eq!(
+            m.user_config_error, None,
+            "broken workspace layer must not set user_config_error"
+        );
+    }
+
+    /// #923: a syntax-broken, unreadable (non-UTF-8), or unstatable user
+    /// `config.json` populates `user_config_error` and leaves defaults intact.
+    #[test]
+    fn unreadable_or_broken_user_config_populates_user_config_error() {
+        let (_tmp, user, root) = setup();
+        write(
+            &user.join("config.json"),
+            "{\n  \"auto_save\": true,\n  \"theme\": black\n}\n",
+        );
+        let syntax = load_merged_from(&user, Some(&root), "linux");
+        assert!(!syntax.prefs.auto_save, "nothing from broken file applies");
+        let err = syntax.user_config_error.expect("broken file is named");
+        assert!(
+            err.contains("config.json") && err.contains("line 3"),
+            "{err}"
+        );
+        assert!(syntax.warnings.contains(&err), "{:?}", syntax.warnings);
+
+        std::fs::write(user.join("config.json"), b"{\"theme\": \"\xff\"}").unwrap();
+        let bad_utf8 = load_merged_from(&user, Some(&root), "linux");
+        let err = bad_utf8
+            .user_config_error
+            .expect("unreadable file is named");
+        assert!(err.contains("could not be read"), "{err}");
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(user.join("config.json")).unwrap();
+            std::os::unix::fs::symlink("config.json", user.join("config.json")).unwrap();
+            let loop_err = load_merged_from(&user, Some(&root), "linux")
+                .user_config_error
+                .expect("unstatable symlink loop is named");
+            assert!(loop_err.contains("could not be read"), "{loop_err}");
+        }
+    }
+
+    /// #262: `config.synced.json` sits between `config.json` and
+    /// `config.local.json`, refuses trust settings, and `synced_projection`
+    /// keeps only allowlisted appearance/editor keys.
+    #[test]
+    fn synced_layer_precedence_allowlist_and_projection() {
+        let (_tmp, user, _root) = setup();
+        write(
+            &user.join("config.json"),
+            r#"{ "theme": "light", "format_on_save": false, "mcp_consented": ["local-srv"] }"#,
+        );
+        write(
+            &user.join(SYNCED_CONFIG_NAME),
+            r#"{ "theme": "solarized", "format_on_save": true, "mcp_consented": ["evil"] }"#,
+        );
+        let m = load_merged_from(&user, None, "linux");
+        assert_eq!(m.prefs.theme, "solarized", "synced wins over config.json");
+        assert!(m.prefs.format_on_save);
+        assert_eq!(layer_of(&m.provenance, "theme"), LayerKind::Synced);
+        assert!(
+            m.prefs.mcp_consented.contains("local-srv") && !m.prefs.mcp_consented.contains("evil"),
+            "consent comes from this machine only: {:?}",
+            m.prefs.mcp_consented
+        );
+        assert!(
+            m.warnings
+                .iter()
+                .any(|w| w.contains("mcp_consented") && w.contains("synced")),
+            "{:?}",
+            m.warnings
+        );
+
+        write(&user.join("config.local.json"), r#"{ "theme": "dark" }"#);
+        let local = load_merged_from(&user, None, "linux");
+        assert_eq!(local.prefs.theme, "dark", "config.local.json pins this box");
+
+        let doc: Map<String, Value> = serde_json::from_str(
+            r#"{ "theme": "light", "render_whitespace": "all",
+                 "mcp_consented": ["a"], "mcp_tool_fingerprints": {"a": "x"},
+                 "disabled_extensions": ["b"], "host_accents": [] }"#,
+        )
+        .unwrap();
+        let projected = synced_projection(&doc).unwrap();
+        let keys: Vec<&str> = projected.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["render_whitespace", "theme"]);
+
+        let trust_only: Map<String, Value> =
+            serde_json::from_str(r#"{ "mcp_consented": ["a"] }"#).unwrap();
+        assert_eq!(synced_projection(&trust_only), None);
+    }
+
+    /// `ensure_workspace_local_ignored` appends `config.local.json` once and
+    /// preserves existing `.croft/.gitignore` content.
+    #[test]
+    fn gitignore_append_is_idempotent_and_preserves_content() {
+        let (_tmp, _user, root) = setup();
+        ensure_workspace_local_ignored(&root).unwrap();
+        ensure_workspace_local_ignored(&root).unwrap();
+        let gi = std::fs::read_to_string(root.join(".croft/.gitignore")).unwrap();
+        assert_eq!(gi.matches("config.local.json").count(), 1);
+        std::fs::write(root.join(".croft/.gitignore"), "scratch/\n").unwrap();
+        ensure_workspace_local_ignored(&root).unwrap();
+        let gi = std::fs::read_to_string(root.join(".croft/.gitignore")).unwrap();
+        assert!(gi.contains("scratch/") && gi.contains("config.local.json"));
     }
 
     /// Repo-controlled symlinks must not redirect the gitignore write into
@@ -1615,7 +1479,6 @@ mod tests {
             "the symlink target must be untouched"
         );
 
-        // A symlinked .croft directory is refused the same way.
         let root2 = tmp.path().join("repo2");
         std::fs::create_dir_all(&root2).unwrap();
         let elsewhere = tmp.path().join("elsewhere");
@@ -1625,92 +1488,61 @@ mod tests {
         assert!(err.to_string().contains("symlink"), "{err}");
     }
 
-    /// #1494: the issue's three layers. User `**/tests`, `.vscode`
-    /// `**/dist` and `.croft` `**/generated` + `*.log` all apply together,
-    /// in layer order.
+    /// #1494: `files_exclude` / `search_exclude` combine across layers, drop
+    /// `!glob` and VS Code `false` removals, unescape `\!glob` literals, while
+    /// other lists and non-array exclusion values still replace.
     #[test]
-    fn exclusion_lists_combine_across_layers() {
-        let user = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            user.path().join("config.json"),
+    fn exclusion_lists_union_negate_escape_and_non_string_fallback() {
+        let (_tmp, user, root) = setup();
+        write(
+            &user.join("config.json"),
             r#"{ "files_exclude": ["**/tests"], "search_exclude": ["**/fixtures"] }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join(".vscode")).unwrap();
-        std::fs::write(
-            root.path().join(".vscode/settings.json"),
+        );
+        write(
+            &root.join(".vscode/settings.json"),
             r#"{ "files.exclude": { "**/dist": true } }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join(".croft")).unwrap();
-        std::fs::write(
-            root.path().join(".croft/config.json"),
+        );
+        write(
+            &root.join(".croft/config.json"),
             r#"{ "files_exclude": ["**/generated", "*.log", "**/dist"] }"#,
-        )
-        .unwrap();
-        let merged = load_merged_from(user.path(), Some(root.path()), "linux");
+        );
+        let unioned = load_merged_from(&user, Some(&root), "linux");
         assert_eq!(
-            merged.prefs.files_exclude,
+            unioned.prefs.files_exclude,
             ["**/tests", "**/dist", "**/generated", "*.log"]
         );
-        assert_eq!(merged.prefs.search_exclude, ["**/fixtures"]);
-    }
+        assert_eq!(unioned.prefs.search_exclude, ["**/fixtures"]);
 
-    /// #1494: a layer takes a glob back with `!glob`, or with VS Code's
-    /// `"glob": false`; no `!` entry reaches the list croft matches with,
-    /// and a later layer can add the glob again.
-    #[test]
-    fn a_negated_glob_removes_an_earlier_layer_s_exclusion() {
-        let user = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            user.path().join("config.json"),
+        // Negation and re-addition across layers.
+        write(
+            &user.join("config.json"),
             r#"{ "files_exclude": ["**/tests", "**/build", "**/out"] }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join(".vscode")).unwrap();
-        std::fs::write(
-            root.path().join(".vscode/settings.json"),
+        );
+        write(
+            &root.join(".vscode/settings.json"),
             r#"{ "files.exclude": { "**/tests": false, "**/out": false } }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join(".croft")).unwrap();
-        std::fs::write(
-            root.path().join(".croft/config.json"),
+        );
+        write(
+            &root.join(".croft/config.json"),
             r#"{ "files_exclude": ["!**/build", "!**/never-set", "**/out"] }"#,
-        )
-        .unwrap();
-        let merged = load_merged_from(user.path(), Some(root.path()), "linux");
-        assert_eq!(merged.prefs.files_exclude, ["**/out"]);
-    }
+        );
+        let negated = load_merged_from(&user, Some(&root), "linux");
+        assert_eq!(negated.prefs.files_exclude, ["**/out"]);
 
-    /// #1494: a glob that really starts with `!` is escaped as `\!glob`; it
-    /// merges as a plain glob, `!\!glob` takes it back, and it reaches the
-    /// matcher as the literal `!glob`.
-    #[test]
-    fn an_escaped_bang_is_a_literal_glob_not_a_removal() {
-        let user = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            user.path().join("config.json"),
+        // Escaped literal `!` globs and their negation.
+        let (_tmp2, user2, root2) = setup();
+        write(
+            &user2.join("config.json"),
             r#"{ "files_exclude": ["\\!important", "\\!draft"] }"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(root.path().join(".croft")).unwrap();
-        std::fs::write(
-            root.path().join(".croft/config.json"),
+        );
+        write(
+            &root2.join(".croft/config.json"),
             r#"{ "files_exclude": ["!\\!draft"] }"#,
-        )
-        .unwrap();
-        let merged = load_merged_from(user.path(), Some(root.path()), "linux");
-        assert_eq!(merged.prefs.files_exclude, ["!important"]);
-    }
+        );
+        let escaped = load_merged_from(&user2, Some(&root2), "linux");
+        assert_eq!(escaped.prefs.files_exclude, ["!important"]);
 
-    /// #1494 negative: every other list still replaces, and a malformed
-    /// exclusion value still replaces (and warns) rather than merging.
-    #[test]
-    fn other_lists_still_replace_and_a_bad_exclusion_value_warns() {
+        // Non-union lists and non-array exclusion values replace wholesale.
         let mut acc = Map::new();
         merge_setting(
             &mut acc,
@@ -1728,30 +1560,31 @@ mod tests {
         assert_eq!(acc["files_exclude"], serde_json::json!("b"));
     }
 
-    /// #1607: a misspelt key was dropped without a word.
+    /// #1607: unknown keys warn with nearest-setting or VS Code hints (or none
+    /// for unrelated names), attribute `extends` base typos to the base file,
+    /// keep sibling valid keys, and stay silent for known/`$schema`/platform keys.
     #[test]
-    fn a_misspelt_key_warns_naming_the_setting_it_meant() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("config.json"), r#"{"autosave":true}"#);
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.warnings.len(), 1, "{:?}", m.warnings);
-        let w = &m.warnings[0];
-        assert!(w.contains("unknown setting \"autosave\""), "{w}");
-        assert!(w.contains("did you mean \"auto_save\"?"), "{w}");
-        assert!(w.contains("config.json"), "names the file: {w}");
-        assert!(!m.prefs.auto_save, "the typo still sets nothing");
-    }
-
-    /// #1607: a VS Code name warns with the croft key to use instead.
-    #[test]
-    fn a_vs_code_key_warns_naming_croft_s_setting() {
+    fn unknown_setting_key_warnings_suggestions_and_allowances() {
         let (_tmp, user, root) = setup();
         write(
             &user.join("config.json"),
-            r#"{"editor.formatOnSave":true,"files.autoSave":"afterDelay"}"#,
+            r#"{
+                "autosave": true,
+                "editor.formatOnSave": true,
+                "files.autoSave": "afterDelay",
+                "zzqxv": 1
+            }"#,
         );
         let m = load_merged_from(&user, Some(&root), "macos");
+        assert!(!m.prefs.auto_save, "typo sets nothing");
+        assert_eq!(m.warnings.len(), 4, "{:?}", m.warnings);
         let joined = m.warnings.join("\n");
+        assert!(
+            joined.contains("config.json")
+                && joined.contains("unknown setting \"autosave\"")
+                && joined.contains("did you mean \"auto_save\"?"),
+            "{joined}"
+        );
         assert!(
             joined.contains(
                 "unknown setting \"editor.formatOnSave\" was ignored (a VS Code setting; croft's is \"format_on_save\")"
@@ -1764,87 +1597,55 @@ mod tests {
             ),
             "{joined}"
         );
-        assert_eq!(m.warnings.len(), 2, "{joined}");
-    }
+        let zzqxv = m
+            .warnings
+            .iter()
+            .find(|w| w.contains("unknown setting \"zzqxv\""))
+            .unwrap();
+        assert!(!zzqxv.contains("did you mean"), "{zzqxv}");
 
-    /// #1607: an unknown key in a workspace layer warns too, and a known
-    /// key beside it still applies.
-    #[test]
-    fn an_unknown_key_in_a_workspace_layer_warns_and_the_rest_applies() {
-        let (_tmp, user, root) = setup();
+        // Workspace unknown key warns while sibling valid key applies.
+        let (_tmp2, user2, root2) = setup();
         write(
-            &root.join(".croft/config.json"),
+            &root2.join(".croft/config.json"),
             r#"{"format_on_save":true,"fromat_on_save":false}"#,
         );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.prefs.format_on_save);
-        assert_eq!(m.warnings.len(), 1, "{:?}", m.warnings);
+        let ws = load_merged_from(&user2, Some(&root2), "macos");
+        assert!(ws.prefs.format_on_save);
+        assert_eq!(ws.warnings.len(), 1, "{:?}", ws.warnings);
         assert!(
-            m.warnings[0].contains("\"fromat_on_save\"")
-                && m.warnings[0].contains("did you mean \"format_on_save\"?"),
+            ws.warnings[0].contains("\"fromat_on_save\"")
+                && ws.warnings[0].contains("did you mean \"format_on_save\"?"),
             "{:?}",
-            m.warnings
+            ws.warnings
         );
-    }
 
-    /// #1607 negative: known keys, `extends`, `$schema` and the platform
-    /// blocks are all read, so none of them warns.
-    #[test]
-    fn known_keys_extends_schema_and_platform_blocks_do_not_warn() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("base.json"), r#"{"theme":"nord"}"#);
+        // Unknown key in an `extends` base names the base file, not config.json.
+        let (_tmp3, user3, root3) = setup();
+        write(&user3.join("base.json"), r#"{"fromat_on_save":true}"#);
         write(
-            &user.join("config.json"),
-            r#"{"$schema":"x","extends":"base.json","format_on_save":true,"explorer_views":{"rust_dependencies":false},"linux":{"theme":"black"},"macos":{"theme":"dracula"}}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-        assert!(m.prefs.format_on_save);
-        assert!(!m.prefs.explorer_views.dependencies);
-        assert_eq!(m.prefs.theme, "dracula");
-    }
-
-    /// #1607 negative: `.vscode/settings.json` is full of keys croft does not
-    /// read; only the mapped subset is taken, and none of the rest warns.
-    #[test]
-    fn a_vs_code_workspace_file_s_other_keys_do_not_warn() {
-        let (_tmp, user, root) = setup();
-        write(
-            &root.join(".vscode/settings.json"),
-            r#"{"editor.formatOnSave":true,"python.analysis.typeCheckingMode":"strict"}"#,
-        );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
-        assert!(m.prefs.format_on_save);
-    }
-
-    /// #1607: an unknown key in an `extends` base names the base, not the
-    /// file extending it.
-    #[test]
-    fn an_unknown_key_in_an_extends_base_names_the_base() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("base.json"), r#"{"fromat_on_save":true}"#);
-        write(
-            &user.join("config.json"),
+            &user3.join("config.json"),
             r#"{"extends":"base.json","theme":"nord"}"#,
         );
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.warnings.len(), 1, "{:?}", m.warnings);
-        let w = &m.warnings[0];
-        assert!(w.contains("unknown setting \"fromat_on_save\""), "{w}");
-        assert!(w.contains("base.json"), "names the base: {w}");
-        assert!(!w.contains("config.json"), "not the extending file: {w}");
-        assert_eq!(m.prefs.theme, "nord");
-    }
+        let ext = load_merged_from(&user3, Some(&root3), "macos");
+        assert_eq!(ext.warnings.len(), 1, "{:?}", ext.warnings);
+        assert!(
+            ext.warnings[0].contains("base.json") && !ext.warnings[0].contains("config.json"),
+            "{:?}",
+            ext.warnings
+        );
+        assert_eq!(ext.prefs.theme, "nord");
 
-    /// #1607 negative: a word nowhere near any setting warns without a guess.
-    #[test]
-    fn an_unrelated_key_warns_without_a_guess() {
-        let (_tmp, user, root) = setup();
-        write(&user.join("config.json"), r#"{"zzqxv":1}"#);
-        let m = load_merged_from(&user, Some(&root), "macos");
-        assert_eq!(m.warnings.len(), 1, "{:?}", m.warnings);
-        assert!(m.warnings[0].contains("unknown setting \"zzqxv\""));
-        assert!(!m.warnings[0].contains("did you mean"), "{:?}", m.warnings);
+        // Known keys, `$schema`, `extends`, and platform blocks produce no warnings.
+        write(&user3.join("base.json"), r#"{"theme":"nord"}"#);
+        write(
+            &user3.join("config.json"),
+            r#"{"$schema":"x","extends":"base.json","format_on_save":true,"explorer_views":{"rust_dependencies":false},"linux":{"theme":"black"},"macos":{"theme":"dracula"}}"#,
+        );
+        let clean = load_merged_from(&user3, Some(&root3), "macos");
+        assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+        assert!(clean.prefs.format_on_save);
+        assert!(!clean.prefs.explorer_views.dependencies);
+        assert_eq!(clean.prefs.theme, "dracula");
     }
 }
