@@ -881,14 +881,21 @@ mod tests {
             e.status
         );
 
-        // Unrelated file: a 60 MB text-headed `.zip` arms the note then fails
+        // Unrelated file: a 60 MB UTF-16 `.zip` arms the note then fails
         // before reaching any viewer; a later `open_hex` on another file must
         // not inherit that note.
         let armed = dir.path().join("armed.zip");
         {
             let mut f = std::fs::File::create(&armed).unwrap();
-            f.write_all(&b"plain text head, not binary\n".repeat(200))
-                .unwrap();
+            // The byte-order mark declares the head text, so neither the
+            // NULs of UTF-16 nor the sparse tail route it to hex instead
+            // of bailing. Sparse beyond the head, so the fixture still
+            // costs nothing.
+            let mut head = vec![0xFF, 0xFE];
+            for unit in "plain text head, not binary\n".encode_utf16() {
+                head.extend_from_slice(&unit.to_le_bytes());
+            }
+            f.write_all(&head).unwrap();
             f.set_len(60 * 1024 * 1024).unwrap();
         }
         let mut e = crate::widgets::editor::Editor::new();
