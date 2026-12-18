@@ -1315,7 +1315,7 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
         vec![crate::lsp::manager::CodeActionItem {
             title: String::from("Remove unused import"),
             server: String::from("rust-analyzer"),
-            edits: Vec::new(),
+            edits: Ok(Vec::new()),
             command: None,
             needs_resolve: false,
             resolve_action: None,

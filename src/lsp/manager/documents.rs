@@ -94,6 +94,16 @@ fn advance_position(start: Position, slice: &str) -> Position {
 }
 
 impl LspManager {
+    /// Version actually sent over the wire, for a versioned workspace edit.
+    pub fn document_version(&self, path: &Path) -> Option<i32> {
+        self.capability_support
+            .lock()
+            .ok()?
+            .document_versions
+            .get(path)
+            .copied()
+    }
+
     pub fn open_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
@@ -207,6 +217,7 @@ impl WorkerState {
         if let Ok(mut support) = self.capability_support.lock() {
             support.document_servers.insert(path.clone(), reporting);
             support.document_clients.insert(path.clone(), open_on);
+            support.document_versions.insert(path.clone(), 0);
             support
                 .document_roots
                 .insert(path.clone(), project_root.clone());
@@ -233,6 +244,9 @@ impl WorkerState {
         }
         doc.version += 1;
         let version = doc.version;
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.document_versions.insert(path.clone(), version);
+        }
         let key: ClientKey = doc.client_key();
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
@@ -328,6 +342,7 @@ impl WorkerState {
             support.document_servers.remove(&path);
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
+            support.document_versions.remove(&path);
         }
         let Ok(uri) = Url::from_file_path(&path) else {
             return;

@@ -2010,27 +2010,43 @@ fn code_action_items_normalise_edits_filter_disabled_and_flag_resolve() {
             ..Default::default()
         }),
     ];
-    let items = code_action_items(&resp, "ruff");
+    let items = code_action_items(&resp, "ruff", true);
     assert_eq!(items.len(), 3, "the disabled action must be filtered out");
     assert_eq!(items[0].title, "Run fix");
     assert_eq!(items[0].server, "ruff");
-    assert!(items[0].edits.is_empty());
+    assert!(items[0].edits.as_ref().unwrap().is_empty());
     assert_eq!(items[0].command.as_ref().unwrap().command, "fix.run");
     assert!(!items[0].needs_resolve);
 
     assert_eq!(items[1].title, "Add import 'os'");
     assert!(items[1].is_preferred);
-    assert_eq!(items[1].edits.len(), 1);
-    assert_eq!(items[1].edits[0].1[0].new_text, "import os\n");
+    assert!(matches!(items[1].edits.as_deref().unwrap(),
+        [WorkspaceEditOp::TextEdits { edits, .. }] if edits[0].new_text == "import os\n"));
     assert!(!items[1].needs_resolve);
 
     assert_eq!(items[2].title, "Import symbol");
-    assert!(items[2].edits.is_empty());
+    assert!(items[2].edits.as_ref().unwrap().is_empty());
     assert!(items[2].command.is_none());
     assert!(
         items[2].needs_resolve,
         "an action with data but no edit/command must be marked for resolve"
     );
+}
+
+#[test]
+fn a_refactor_with_data_and_a_command_resolves_first_only_on_a_resolving_server() {
+    let resp: CodeActionResponse = serde_json::from_value(serde_json::json!([{
+        "title": "Move to a new file", "kind": "refactor.move",
+        "data": {"cacheId": 2},
+        "command": {"title": "Done", "command": "_typescript.didApplyRefactoring"}
+    }]))
+    .unwrap();
+    let item = code_action_items(&resp, "vtsls", true).pop().unwrap();
+    assert!(item.needs_resolve);
+    let raw = item.resolve_action.unwrap();
+    assert_eq!(raw["data"]["cacheId"], 2);
+    assert_eq!(raw["command"]["command"], "_typescript.didApplyRefactoring");
+    assert!(!code_action_items(&resp, "other", false)[0].needs_resolve);
 }
 
 /// #533: `DiagnosticResultIds` drops files when a report omits `result_id` and
@@ -5613,4 +5629,64 @@ CAPABILITIES = {"completionProvider": {"triggerCharacters": ["."]}, "referencesP
     assert!(state.clients.contains_key(&(Language::TYPESCRIPT, other)));
     assert_eq!(logged_pids(&root, "vtsls", 3).len(), 3);
     handle.block_on(state.shutdown_all());
+}
+
+#[test]
+fn client_capabilities_declare_apply_edit_and_resource_operations() {
+    let caps = build_client_capabilities();
+    let ws = caps.workspace.expect("workspace capabilities");
+    assert_eq!(ws.apply_edit, Some(true));
+    let we = ws.workspace_edit.expect("workspace_edit capabilities");
+    assert_eq!(we.document_changes, Some(true));
+    let ops = we.resource_operations.expect("resource_operations");
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Create));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Rename));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Delete));
+}
+
+#[test]
+fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new_file = tmp.path().join("extracted.ts");
+    let new_uri = Url::from_file_path(&new_file).unwrap();
+    let edit = WorkspaceEdit {
+        changes: Some(std::collections::HashMap::from([(
+            new_uri.clone(),
+            vec![TextEdit {
+                range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: String::from("should be ignored when document_changes is present"),
+            }],
+        )])),
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(lsp_types::CreateFile {
+                uri: new_uri.clone(),
+                options: Some(lsp_types::CreateFileOptions {
+                    overwrite: Some(true),
+                    ignore_if_exists: None,
+                }),
+                annotation_id: None,
+            })),
+            DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: new_uri,
+                    version: None,
+                },
+                edits: vec![OneOf::Left(TextEdit {
+                    range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    new_text: String::from("export const x = 1;\n"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+    let ops = parse_workspace_edit_ops(&edit).expect("parse ops");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(
+        &ops[0],
+        WorkspaceEditOp::CreateFile { path, overwrite: true, .. } if path == &new_file
+    ));
+    assert!(matches!(
+        &ops[1],
+        WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
+    ));
 }

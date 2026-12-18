@@ -902,7 +902,13 @@ impl App {
                     && let Some(action) = q.actions.get(index).cloned()
                 {
                     self.status = format!("{}: {}", q.server, action.title);
-                    let _ = q.reply.send(Some(action));
+                    match q.reply {
+                        LspAnswer::Message(reply) => {
+                            let _ = reply.send(Some(action));
+                        }
+                        LspAnswer::Edit(edit) if index == 1 => self.commit_server_edit(*edit),
+                        LspAnswer::Edit(_) => {}
+                    }
                 }
             }
             ListPurpose::AgentLaneFile => {

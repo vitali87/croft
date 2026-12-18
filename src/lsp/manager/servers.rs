@@ -398,6 +398,7 @@ impl WorkerState {
                     if doc.client_key() == key {
                         support.document_servers.remove(path);
                         support.document_clients.remove(path);
+                        support.document_versions.remove(path);
                     }
                 }
             }
@@ -501,6 +502,7 @@ impl WorkerState {
                 if doc.client_key() == *key {
                     support.document_servers.remove(path);
                     support.document_clients.remove(path);
+                    support.document_versions.remove(path);
                 }
             }
             support.completion_triggers.remove(key);
@@ -1024,7 +1026,7 @@ impl WorkerState {
     pub(super) async fn pick_server(
         &mut self,
         path: &Path,
-        supports: fn(&ManagedClient) -> bool,
+        supports: impl Fn(&ManagedClient) -> bool,
     ) -> Result<(String, Arc<TokioMutex<LspClient>>), NoServer> {
         let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
         let key = doc.client_key();
