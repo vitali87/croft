@@ -365,9 +365,11 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
         z.write_all(
             br#"<w:document xmlns:w="x"><w:body>
 <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Memo Title</w:t></w:r></w:p>
-<w:p><w:r><w:t>memo body</w:t></w:r></w:p></w:body></w:document>"#,
+<w:p><w:hyperlink r:id="docs"><w:r><w:t>memo body</w:t></w:r></w:hyperlink></w:p></w:body></w:document>"#,
         )
         .unwrap();
+        z.start_file("word/_rels/document.xml.rels", o).unwrap();
+        z.write_all(br#"<Relationships><Relationship Id="docs" Type="word/hyperlink" Target="https://example.org/memo" TargetMode="External"/></Relationships>"#).unwrap();
         z.finish().unwrap();
     }
     app.editor.open(&docx).unwrap();
@@ -383,6 +385,10 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
     assert!(
         all.contains("Memo Title") && all.contains("memo body"),
         "{all}"
+    );
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().links.links[0].dest,
+        "https://example.org/memo"
     );
     let before = std::fs::read(&docx).unwrap();
     assert!(app.editor.save_to_disk().is_err(), "docx save refuses");
