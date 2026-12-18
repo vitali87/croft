@@ -851,7 +851,10 @@ fn a_russian_layout_reaches_the_shortcuts_of_the_us_keys() {
     );
     assert_eq!(
         code('Л', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
-        key(KeyCode::Char('K'), KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        key(
+            KeyCode::Char('K'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )
     );
     assert_eq!(
         code('х', KeyModifiers::ALT),
