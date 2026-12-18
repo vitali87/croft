@@ -2884,13 +2884,360 @@ fn file_move_validation_and_lsp_import_edit_relocation() {
     );
 }
 
+/// #1001: `workspace/applyEdit` applies file creations + text edits in order
+/// across open tabs (in-memory undoable edit) and closed files (on disk),
+/// powering TypeScript rename-import updates and "Move to a new file".
+#[test]
+fn workspace_apply_edit_updates_open_and_closed_files_and_creates_new_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let index_ts = root.join("src/index.ts");
+    let test_ts = root.join("test/cart.test.ts");
+    let moved_ts = root.join("src/helper.ts");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    std::fs::write(&index_ts, "import { total } from './cart.js';\n").unwrap();
+    std::fs::write(&test_ts, "import { total } from '../src/cart.js';\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&index_ts).unwrap();
+
+    let edit = lsp_types::WorkspaceEdit {
+        changes: None,
+        document_changes: Some(lsp_types::DocumentChanges::Operations(vec![
+            lsp_types::DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(
+                lsp_types::CreateFile {
+                    uri: lsp_types::Url::from_file_path(&moved_ts).unwrap(),
+                    options: None,
+                    annotation_id: None,
+                },
+            )),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&moved_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 0),
+                        lsp_types::Position::new(0, 0),
+                    ),
+                    new_text: String::from("export const helper = () => 42;\n"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&index_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 25),
+                        lsp_types::Position::new(0, 29),
+                    ),
+                    new_text: String::from("basket"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&test_ts).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 30),
+                        lsp_types::Position::new(0, 34),
+                    ),
+                    new_text: String::from("basket"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+
+    let (reply, mut applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: Some(String::from("Move to a new file")),
+            edit,
+            reply,
+        },
+    ));
+    assert_eq!(applied.try_recv(), Ok(Ok(())), "edit should succeed");
+    assert_eq!(
+        std::fs::read_to_string(&moved_ts).unwrap(),
+        "export const helper = () => 42;\n"
+    );
+    assert_eq!(app.editor.lines[0], "import { total } from './basket.js';");
+    assert!(app.editor.dirty, "open tab edit stays undoable and dirty");
+    assert_eq!(
+        std::fs::read_to_string(&test_ts).unwrap(),
+        "import { total } from '../src/basket.js';\n"
+    );
+    assert!(app.editor.undo(), "open tab edit is one undo step");
+    assert_eq!(app.editor.lines[0], "import { total } from './cart.js';");
+}
+
+/// #1001: server-initiated `workspace/applyEdit` must refuse paths outside the
+/// workspace without creating, deleting, or modifying any files.
+#[test]
+fn workspace_apply_edit_rejects_paths_outside_workspace() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ws_root = ws.path().canonicalize().unwrap();
+    let out_root = outside.path().canonicalize().unwrap();
+    let inside_file = ws_root.join("ok.ts");
+    let escape_file = out_root.join("pwn.ts");
+    std::fs::write(&inside_file, "const a = 1;\n").unwrap();
+
+    let mut app = App::new(ws_root).unwrap();
+    let edit = lsp_types::WorkspaceEdit {
+        changes: None,
+        document_changes: Some(lsp_types::DocumentChanges::Operations(vec![
+            lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: lsp_types::Url::from_file_path(&inside_file).unwrap(),
+                    version: None,
+                },
+                edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(0, 6),
+                        lsp_types::Position::new(0, 7),
+                    ),
+                    new_text: String::from("b"),
+                })],
+            }),
+            lsp_types::DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(
+                lsp_types::CreateFile {
+                    uri: lsp_types::Url::from_file_path(&escape_file).unwrap(),
+                    options: None,
+                    annotation_id: None,
+                },
+            )),
+        ])),
+        change_annotations: None,
+    };
+    let (reply, mut applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: None,
+            edit,
+            reply,
+        },
+    ));
+    let res = applied.try_recv().expect("replied");
+    assert!(res.is_err(), "outside-workspace edit must be refused");
+    assert!(!escape_file.exists(), "outside file must not be created");
+    assert_eq!(
+        std::fs::read_to_string(&inside_file).unwrap(),
+        "const a = 1;\n",
+        "pre-flight rejection must leave earlier workspace files untouched"
+    );
+}
+
+fn server_file_changes(
+    app: &mut App,
+    changes: serde_json::Value,
+) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+    let (reply, applied) = tokio::sync::oneshot::channel();
+    app.apply_server_update(server_update(
+        "vtsls",
+        crate::lsp::manager::ServerEvent::ApplyEdit {
+            label: None,
+            edit: serde_json::from_value(serde_json::json!({"documentChanges": changes})).unwrap(),
+            reply,
+        },
+    ));
+    applied
+}
+
+/// vtsls inserts a replacement import at the same position as the
+/// deletion and issues an ignorable create even for the open source.
+#[test]
+fn vtsls_move_preserves_the_open_source_and_creates_the_destination() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(
+        &root,
+        "cart.ts",
+        "export const total = 1;\n\nexport const n = total;\n",
+    );
+    let src = lsp_types::Url::from_file_path(root.join("cart.ts")).unwrap();
+    let dst = lsp_types::Url::from_file_path(root.join("total.ts")).unwrap();
+    let at = |line| json!({"line":line, "character":0});
+    let insert = |value| json!({"range":{"start":at(0),"end":at(0)},"newText":value});
+    let mut answer = server_file_changes(
+        &mut app,
+        json!([
+            {"kind":"create","uri":src,"options":{"ignoreIfExists":true}},
+            {"kind":"create","uri":dst,"options":{"ignoreIfExists":true}},
+            {"textDocument":{"uri":src, "version":null},"edits":[
+                insert("import { total } from './total';\n\n"),
+                {"range":{"start":at(0),"end":at(2)}, "newText":""}
+            ]},
+            {"textDocument":{"uri":dst, "version":null},"edits":[insert("export const total = 1;\n")]}
+        ]),
+    );
+    assert_eq!(answer.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.lines[0], "import { total } from './total';");
+    assert_eq!(app.editor.lines[2], "export const n = total;");
+    assert!(app.editor.dirty);
+    assert_eq!(
+        std::fs::read_to_string(root.join("total.ts")).unwrap(),
+        "export const total = 1;\n"
+    );
+}
+
+#[test]
+fn workspace_file_operations_require_confirmation_and_recheck_before_writing() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    let a = root.join("old.ts");
+    let b = root.join("new.ts");
+    let c = root.join("unused.ts");
+    let uri = |p: &Path| lsp_types::Url::from_file_path(p).unwrap();
+    std::fs::write(&a, "first").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(&c, "unused").unwrap();
+    let changes = json!([
+        {"kind": "rename", "oldUri": uri(&a), "newUri": uri(&b)},
+        {"textDocument": {"uri": uri(&b), "version": null}, "edits": [{
+            "range": {"start": {"line":0, "character": 0}, "end": {"line":0,"character":5}},
+            "newText":"renamed"
+        }]},
+        {"kind": "delete", "uri": uri(&c)}
+    ]);
+    let mut cancelled = server_file_changes(&mut app, changes.clone());
+    assert!(
+        app.list_picker
+            .as_ref()
+            .unwrap()
+            .title
+            .contains("delete unused.ts")
+    );
+    app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+    assert!(a.is_file() && c.is_file() && !b.exists());
+
+    let approve = |app: &mut App| {
+        app.handle_list_picker_key(key(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_list_picker_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    let mut stale = server_file_changes(&mut app, changes.clone());
+    std::fs::write(&c, "late edit").unwrap();
+    approve(&mut app);
+    assert!(stale.try_recv().unwrap().is_err());
+    assert_eq!(std::fs::read_to_string(&c).unwrap(), "late edit");
+    assert!(a.is_file() && !b.exists());
+
+    let mut accepted = server_file_changes(&mut app, changes);
+    approve(&mut app);
+    assert_eq!(accepted.try_recv(), Ok(Ok(())));
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "renamed");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(b.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    assert!(!c.exists() && !a.exists());
+}
+
+#[test]
+fn malformed_ranges_stale_versions_and_open_file_deletes_leave_the_whole_batch_untouched() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(&root, "cart.ts", "let total = 1;");
+    let file = lsp_types::Url::from_file_path(root.join("cart.ts")).unwrap();
+    let create = root.join("unused.ts");
+    let text = |version, end| {
+        json!({
+            "textDocument": {"uri": file, "version": version},
+            "edits": [{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":end}},
+                "newText":"const"}]
+        })
+    };
+    for invalid in [
+        text(Some(394), 3),
+        text(None, 999),
+        json!({"kind":"delete", "uri": file}),
+        json!({"kind":"create", "uri":"untitled:demo"}),
+        json!({"kind":"delete","uri":lsp_types::Url::from_file_path(&root).unwrap(), "options":{"recursive":true}}),
+    ] {
+        let mut reply = server_file_changes(
+            &mut app,
+            json!([
+                {"kind":"create","uri":lsp_types::Url::from_file_path(&create).unwrap()}, invalid
+            ]),
+        );
+        assert!(reply.try_recv().unwrap().is_err());
+        assert!(!create.exists() && !app.editor.dirty);
+        assert_eq!(app.editor.lines[0], "let total = 1;");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_operations_refuse_symlinks_dangling_links_and_outside_hard_links() {
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+    let ws = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let outside = other.path().join("keep.ts");
+    std::fs::write(&outside, "keep").unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    symlink(other.path(), root.join("escape")).unwrap();
+    symlink(other.path().join("missing"), root.join("dangling")).unwrap();
+    std::fs::hard_link(&outside, root.join("alias")).unwrap();
+    for leaf in [
+        "escape/keep.ts",
+        "escape/new/sub.ts",
+        "dangling",
+        "alias",
+        ".git/config",
+    ] {
+        let mut result = server_file_changes(
+            &mut app,
+            json!([{
+                "kind": "create", "uri": lsp_types::Url::from_file_path(root.join(leaf)).unwrap(), "options":{"overwrite":true}
+            }]),
+        );
+        assert!(result.try_recv().unwrap().is_err(), "{leaf}");
+    }
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "keep");
+    assert!(!other.path().join("new").exists());
+    assert!(!other.path().join("missing").exists());
+}
+
 // ---- Code actions & quick fix ------------------------------------------------
 
 fn quick_fix_renaming_total(file: &Path) -> crate::lsp::manager::CodeActionItem {
     crate::lsp::manager::CodeActionItem {
         title: String::from("Rename to sum"),
         server: String::from("slowrename"),
-        edits: rename_total_to_sum(file),
+        edits: Ok(rename_total_to_sum(file)
+            .into_iter()
+            .map(
+                |(path, edits)| crate::lsp::manager::WorkspaceEditOp::TextEdits {
+                    path,
+                    edits,
+                    version: None,
+                },
+            )
+            .collect()),
         command: None,
         needs_resolve: false,
         resolve_action: None,
@@ -3038,7 +3385,7 @@ fn apply_code_action_guards_baseline_and_reports_edits_or_commands() {
     app.apply_code_action(crate::lsp::manager::CodeActionItem {
         title: String::from("Browse gopls feature documentation"),
         server: String::from("gopls"),
-        edits: Vec::new(),
+        edits: Ok(Vec::new()),
         command: Some(crate::lsp::manager::CodeActionCommand {
             command: String::from("gopls.doc.features"),
             arguments: Vec::new(),

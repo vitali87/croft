@@ -291,6 +291,19 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
         // but declaring support is correct and future-proofs the path for
         // servers that do.
         workspace: Some(WorkspaceClientCapabilities {
+            // Server-initiated workspace edits (`workspace/applyEdit`, #1001):
+            // vtsls updates imports after file renames and performs command-based
+            // refactors ("Move to a new file") through this request.
+            apply_edit: Some(true),
+            workspace_edit: Some(lsp_types::WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                resource_operations: Some(vec![
+                    lsp_types::ResourceOperationKind::Create,
+                    lsp_types::ResourceOperationKind::Rename,
+                    lsp_types::ResourceOperationKind::Delete,
+                ]),
+                ..Default::default()
+            }),
             // Same re-pull contract for hints: rust-analyzer sends
             // `workspace/inlayHint/refresh` after a config change or when its
             // analysis upgrades, and croft re-requests for the visible editors.

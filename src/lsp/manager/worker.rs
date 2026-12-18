@@ -504,9 +504,14 @@ pub(super) async fn worker_loop(
             }
             Cmd::ExecuteCommand {
                 path,
+                server,
                 command,
                 arguments,
-            } => state.execute_command(path, command, arguments).await,
+            } => {
+                state
+                    .execute_command(path, server, command, arguments)
+                    .await
+            }
         }
     }
 }
