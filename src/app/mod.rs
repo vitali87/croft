@@ -29,6 +29,7 @@ mod commands;
 mod completion;
 mod cursor_blink;
 mod debugger;
+mod diff_edit;
 mod diff_merge;
 mod editor_input;
 mod editor_layout;

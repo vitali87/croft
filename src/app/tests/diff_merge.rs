@@ -174,9 +174,9 @@ fn diff_tab_open_enter_go_back_and_close() {
         .as_mut()
         .unwrap()
         .start_selection(crate::widgets::diff::DiffSide::Right, 2, 0);
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::SUPER))
         .unwrap();
-    assert!(app.editor.diff.is_none(), "Enter leaves the diff");
+    assert!(app.editor.diff.is_none(), "Cmd+Enter leaves the diff");
     assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
     assert_eq!(app.editor.cursor_row, 2, "lands on the 'charlie' line");
 
@@ -191,6 +191,389 @@ fn diff_tab_open_enter_go_back_and_close() {
         app.editor.diff.is_none(),
         "Cmd+W on a diff view must close the tab"
     );
+}
+
+/// #1604: clicking on the right side of a working-tree diff and typing
+/// edits the file in place (including letters like `r` in `return` that
+/// previously triggered revert-hunk), recomputes the diff live, and Cmd+S
+/// saves the change to disk.
+#[test]
+fn typing_on_right_side_of_working_tree_diff_edits_and_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("m.py");
+    let head = "def f(x):\n    y = x + 1\n    return y\n";
+    let work = "def f(x):\n    y = x + 2\n    return y\n";
+    std::fs::write(&f, work).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor
+        .open_head_diff_with_text(PathBuf::from("m.py (HEAD)"), head, &f, true)
+        .unwrap();
+    app.tag_open_diff(crate::widgets::diff::DiffSource::HeadVsWorking {
+        root: tmp.path().to_path_buf(),
+        rel: String::from("m.py"),
+    });
+    app.focus_pane(Pane::Editor);
+    // Place caret on line 2 (`    y = x + 2`) at end of line on the right side.
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Right, 1, 13);
+
+    // Type text beginning with 'r' (must insert, not open revert confirm!).
+    type_keys(&mut app, " # return fix");
+    assert!(
+        app.pending_revert_hunk.is_none(),
+        "typing 'r' on the editable right side must not trigger revert confirm"
+    );
+    assert!(
+        app.editor
+            .editors
+            .iter()
+            .any(|tab| tab.diff.is_none() && tab.dirty)
+    );
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert!(diff.right_is_unsaved);
+    assert_eq!(diff.right_lines[1], "    y = x + 2 # return fix");
+
+    // Save via Cmd+S: writes to m.py and clears dirty.
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    assert!(!app.editor.diff.as_ref().unwrap().right_is_unsaved);
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "def f(x):\n    y = x + 2 # return fix\n    return y\n"
+    );
+}
+
+/// #1604: editing the right side of a two-file compare saves ONLY to the
+/// right file, never touching the read-only left file.
+#[test]
+fn editing_right_side_of_two_file_diff_writes_only_right_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let left = tmp.path().join("left.txt");
+    let right = tmp.path().join("right.txt");
+    std::fs::write(&left, "alpha\nbravo\n").unwrap();
+    std::fs::write(&right, "alpha\nBRAVO\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_diff(&left, &right).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Right, 1, 5);
+
+    type_keys(&mut app, "!");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "charlie");
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        vec!["alpha", "BRAVO!", "charlie"]
+    );
+
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&left).unwrap(), "alpha\nbravo\n");
+    assert_eq!(
+        std::fs::read_to_string(&right).unwrap(),
+        "alpha\nBRAVO!\ncharlie\n"
+    );
+}
+
+/// #1604: in-place right-side diff edits mirror into an already-open tab of
+/// the same file, and saving from the diff settles the open tab clean too.
+#[test]
+fn editing_diff_right_side_mirrors_into_open_file_tab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("shared.rs");
+    std::fs::write(&f, "fn main() {}\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.run_command(crate::widgets::command_palette::Command::SplitEditor);
+    app.editor
+        .open_head_diff_with_text(
+            PathBuf::from("shared.rs (HEAD)"),
+            "fn main() {}\n",
+            &f,
+            true,
+        )
+        .unwrap();
+    app.tag_open_diff(crate::widgets::diff::DiffSource::FixedLeft {
+        left_text: String::from("fn main() {}\n"),
+    });
+    app.focus_pane(Pane::Editor);
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Right, 0, 12);
+
+    type_keys(&mut app, " // ok");
+    let plain = app
+        .editor_layout
+        .inactive_groups()
+        .flat_map(|g| g.editors.iter())
+        .find(|e| e.diff.is_none() && e.path.as_deref() == Some(f.as_path()))
+        .expect("plain text tab must stay open in the other group");
+    assert_eq!(plain.lines, vec!["fn main() {} // ok"]);
+    assert!(plain.dirty);
+
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    let plain = app
+        .editor_layout
+        .inactive_groups()
+        .flat_map(|g| g.editors.iter())
+        .find(|e| e.diff.is_none() && e.path.as_deref() == Some(f.as_path()))
+        .expect("plain text tab still open");
+    assert!(!plain.dirty);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn main() {} // ok\n");
+
+    let id = plain.tab_id;
+    type_keys(&mut app, "!");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(app.editor.tab_id, id);
+    assert_eq!(app.editor.lines, ["fn main() {} // ok!"]);
+    assert!(app.editor.dirty);
+}
+
+/// #1604: undo, redo, backspace, delete, and bracketed paste work on the
+/// editable right side, and undoing back to the clean state clears dirty.
+#[test]
+fn diff_right_side_supports_undo_redo_backspace_delete_and_paste() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "hello\n").unwrap();
+    std::fs::write(&b, "hello\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_diff(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Right, 0, 5);
+
+    app.handle_paste(" world");
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        vec!["hello world"]
+    );
+    assert!(app.editor.diff.as_ref().unwrap().right_is_unsaved);
+
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        vec!["hello worl"]
+    );
+
+    // Undo backspace -> "hello world", undo paste -> "hello" (clean again).
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        vec!["hello world"]
+    );
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::SUPER))
+        .unwrap();
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, vec!["hello"]);
+    assert!(
+        !app.editor.diff.as_ref().unwrap().right_is_unsaved,
+        "undoing back to open state must clear dirty"
+    );
+
+    // Redo restores paste.
+    app.handle_key(key(
+        KeyCode::Char('z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        vec!["hello world"]
+    );
+    assert!(app.editor.diff.as_ref().unwrap().right_is_unsaved);
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        ["ello world"]
+    );
+    app.handle_key(key(KeyCode::F(7), KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.diff.as_ref().unwrap().is_editing_right());
+}
+
+/// #1604: left side and read-only git-command diffs stay read-only and show a
+/// status hint instead of silently swallowing typed keys.
+#[test]
+fn typing_on_left_side_or_readonly_diff_shows_hint_and_keeps_text_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "new\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_diff(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    // Caret on Left side: read-only hint, left_lines untouched.
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Left, 0, 0);
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.diff.as_ref().unwrap().left_lines, vec!["old"]);
+    assert!(
+        app.status.contains("read-only"),
+        "expected read-only hint, got: {:?}",
+        app.status
+    );
+
+    // Read-only GitCommand diff: right side refuses typing with a hint.
+    app.editor.diff.as_mut().unwrap().source = crate::widgets::diff::DiffSource::GitCommand {
+        root: tmp.path().to_path_buf(),
+        kind: crate::widgets::diff::GitDiffKind::Staged,
+    };
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(crate::widgets::diff::DiffSide::Right, 0, 0);
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, vec!["new"]);
+    assert!(
+        app.status.contains("read-only"),
+        "expected read-only hint, got: {:?}",
+        app.status
+    );
+}
+
+/// Unsaved data stays in the normal editor through a watcher event,
+/// an explicit Save conflict and closing the comparison itself.
+#[test]
+fn diff_edit_refuses_external_overwrite_and_preserves_open_buffer() {
+    use crate::widgets::diff::DiffSide;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("old.txt");
+    let b = tmp.path().join("current.txt");
+    std::fs::write(&a, "old\n").unwrap();
+    std::fs::write(&b, "current\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&b).unwrap();
+    app.editor.insert_char('!');
+    app.open_diff_across_groups(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+    let comparison = app.editor.active_index();
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(DiffSide::Right, 0, 8);
+    type_keys(&mut app, " edit");
+    assert_eq!(app.unsaved_count(), 1);
+    assert_eq!(app.editor.editors[0].lines, ["!current edit"]);
+    std::fs::write(&b, "external rewrite\n").unwrap();
+    app.refresh_open_diff_views(false, &[], &[b.clone()].into_iter().collect());
+    assert_eq!(
+        app.editor.diff.as_ref().unwrap().right_lines,
+        ["!current edit"]
+    );
+    app.save();
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "external rewrite\n");
+    assert!(
+        app.editor.diff.is_none() && app.editor.dirty,
+        "{}",
+        app.status
+    );
+    assert!(app.force_save_armed, "{}", app.status);
+    app.request_close_tab(comparison);
+    assert_eq!(app.editor.tab_count(), 1);
+    assert_eq!(app.editor.lines, ["!current edit"]);
+    assert!(app.editor.dirty);
+}
+
+/// A dragged selection maps through the aligned rows. Drop a line on
+/// Enter with auto indentation, then check the normal save path keeps CRLF.
+#[test]
+fn diff_edit_selection_auto_indent_and_crlf_round_trip() {
+    use crate::widgets::diff::{DiffSide, DiffWhitespace};
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("old.py");
+    let b = tmp.path().join("current.py");
+    std::fs::write(&a, "if ok:\n    ping()\n").unwrap();
+    std::fs::write(&b, "if valid:\r\n    ping()\r\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_diff(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+    let diff = app.editor.diff.as_mut().unwrap();
+    diff.set_whitespace_mode(DiffWhitespace::All);
+    diff.start_selection(DiffSide::Right, 0, 3);
+    diff.extend_selection_to(0, 8);
+    type_keys(&mut app, "ready");
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "pass");
+    let diff = app.editor.diff.as_ref().unwrap();
+    assert_eq!(diff.ws_mode, DiffWhitespace::All);
+    assert_eq!(diff.right_lines, ["if ready:", "    pass", "    ping()"]);
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "if ready:\r\n    pass\r\n    ping()\r\n"
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.diff.as_ref().unwrap().is_editing_right());
+}
+
+/// A file can change between opening a comparison and the first edit.
+/// Never apply an offset from stale text to the newly loaded file.
+#[test]
+fn diff_edit_stale_click_refreshes_without_applying_the_keystroke() {
+    use crate::widgets::diff::DiffSide;
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_diff(&a, &b).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor
+        .diff
+        .as_mut()
+        .unwrap()
+        .start_selection(DiffSide::Right, 0, 0);
+    std::fs::write(&b, "replaced").unwrap();
+    type_keys(&mut app, "x");
+    assert!(app.status.contains("changed"), "{}", app.status);
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, ["replaced"]);
+    assert_eq!(app.unsaved_count(), 0);
+    let comparison = app.editor.active_index();
+    app.editor.select(1);
+    app.editor.insert_char('!');
+    app.editor.select(comparison);
+    assert!(app.sync_active_diff_buffer());
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, ["!replaced"]);
+    assert!(!app.sync_active_diff_buffer());
+    app.editor.close_tab(1);
+    assert!(app.sync_active_diff_buffer());
+    assert_eq!(app.editor.diff.as_ref().unwrap().right_lines, ["replaced"]);
 }
 
 /// Diff keyboard (Up/Down/PageUp/PageDown/Home/End/Left/Right) and mouse wheel
