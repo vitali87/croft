@@ -880,14 +880,19 @@ fn a_russian_layout_reaches_the_shortcuts_of_the_us_keys() {
     );
 }
 
-/// `Ctrl+К` leads and `т` answers it as `n` does (a sticky note on the
+/// `Ctrl+л` (`Cmd+л` on macOS) leads and `т` answers it as `n` does (a sticky note on the
 /// line); typing Russian without a modifier still types it.
 #[test]
 fn a_russian_layout_runs_the_cmd_k_chords() {
+    // Cmd leads on macOS; elsewhere Ctrl does.
+    let lead = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
     let mut app = editor_app_with_lines(&["one"]);
-    app.handle_key(key(KeyCode::Char('л'), KeyModifiers::CONTROL))
-        .unwrap();
-    assert!(app.cmd_k_leader.is_some(), "Ctrl+л arms the leader");
+    app.handle_key(key(KeyCode::Char('л'), lead)).unwrap();
+    assert!(app.cmd_k_leader.is_some(), "Cmd/Ctrl+л arms the leader");
     app.handle_key(key(KeyCode::Char('т'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.cmd_k_leader.is_none());
