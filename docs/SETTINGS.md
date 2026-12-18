@@ -127,7 +127,7 @@ which croft runs only when it has it), `insert_final_newline`, `trim_trailing_wh
 per-language editor keys; see below), `files_encoding`.
 
 Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
@@ -236,6 +236,19 @@ All). All are off by default, as in VS Code, and need no `.editorconfig`:
   wins over the setting for its files, whether it turns the clean-up on or
   off.
 - All three appear in **Preferences: Open Settings (UI)**.
+
+## HTTP requests
+
+`http_request_timeout_secs` sets a deadline in whole seconds for a `.http` or
+`.rest` request. The default is 30. Use `0` to disable the deadline. Positive
+values are capped at 86,400 seconds (one day). This setting applies to the
+next request and belongs in your user settings.
+
+Put `# @timeout 120` above the request line in a `###` block for a two-minute
+deadline on that request alone. The last valid directive in the block wins.
+To stop waiting, press `Esc` in the editor, click **Sending** in the status bar
+or run **HTTP: Cancel Request**. Cancelling disconnects the client. The
+server may already have acted on the request.
 
 ## Column Select chords
 
