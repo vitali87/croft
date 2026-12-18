@@ -188,8 +188,12 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Open to the Side",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Select for Compare",
             "Delete",
@@ -201,26 +205,26 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         MenuAction::Create(CreateKind::Folder)
     ));
     assert!(
-        matches!(&items[2].1, MenuAction::Cut(ps) if ps.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[4].1, MenuAction::Cut(ps) if ps.as_slice() == std::slice::from_ref(&f))
     );
     assert!(
-        matches!(&items[3].1, MenuAction::Copy(ps) if ps.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[5].1, MenuAction::Copy(ps) if ps.as_slice() == std::slice::from_ref(&f))
     );
-    assert!(matches!(&items[4].1, MenuAction::Rename(p) if p == &f));
-    assert!(matches!(&items[5].1, MenuAction::SelectForCompare(p) if p == &f));
+    assert!(matches!(&items[8].1, MenuAction::Rename(p) if p == &f));
+    assert!(matches!(&items[9].1, MenuAction::SelectForCompare(p) if p == &f));
     assert!(
-        matches!(&items[6].1, MenuAction::Delete { paths } if paths.as_slice() == std::slice::from_ref(&f))
+        matches!(&items[10].1, MenuAction::Delete { paths } if paths.as_slice() == std::slice::from_ref(&f))
     );
 
     // Remote SSH omits Reveal in Finder; local macOS inserts it right after New Folder.
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), false);
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), false, true, false);
     assert!(
         !items
             .iter()
             .any(|(_, a)| matches!(a, MenuAction::RevealInFinder(_))),
         "remote session must omit Reveal in Finder"
     );
-    maybe_add_reveal_in_finder(&mut items, Some(f.as_path()), true);
+    maybe_add_reveal_in_file_manager(&mut items, Some(f.as_path()), true, true, false);
     assert_eq!(items[2].0, "Reveal in Finder");
     assert!(matches!(&items[2].1, MenuAction::RevealInFinder(p) if p == &f));
     assert_eq!(
@@ -243,8 +247,12 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Make root",
             "Delete",
@@ -273,9 +281,13 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         [
             "New File",
             "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
             "Cut",
             "Copy",
             "Paste",
+            "Copy Path",
+            "Copy Relative Path",
             "Rename",
             "Make root",
             "Delete",
@@ -313,7 +325,7 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
         empty_items[1].1,
         MenuAction::Create(CreateKind::Folder)
     ));
-    maybe_add_reveal_in_finder(&mut empty_items, None, true);
+    maybe_add_reveal_in_file_manager(&mut empty_items, None, true, true, false);
     assert!(
         !empty_items
             .iter()
@@ -332,7 +344,224 @@ fn tree_context_menu_targets_clipboard_and_reveal() {
     let root_node = dir_node(tmp.path());
     let root_items =
         build_tree_context_menu_items(Some(&root_node), tmp.path(), &[], tmp.path(), None, None);
-    assert_eq!(labels_of(&root_items), ["New File", "New Folder"]);
+    assert_eq!(
+        labels_of(&root_items),
+        [
+            "New File",
+            "New Folder",
+            "Find in Folder…",
+            "Open in Integrated Terminal",
+            "Copy Path",
+            "Copy Relative Path"
+        ]
+    );
+}
+
+/// #1028: Explorer context menu and actions cover Copy Path / Copy Relative
+/// Path (single + multi-selection), Find in Folder…, Open in Integrated
+/// Terminal, Open to the Side, and local Linux Open Containing Folder.
+#[test]
+fn explorer_context_menu_and_actions_cover_copy_find_terminal_side_and_linux_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    let other_src = root.join("other/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&other_src).unwrap();
+    let a = src.join("a.rs");
+    let b = src.join("b.rs");
+    std::fs::write(&a, "fn a() {}\n").unwrap();
+    std::fs::write(&b, "fn b() {}\n").unwrap();
+    std::fs::write(other_src.join("c.rs"), "fn c() {}\n").unwrap();
+
+    // 1) Local Linux offers "Open Containing Folder"; remote withholds it.
+    let n = file_node(&a);
+    let mut linux_items =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut linux_items, Some(a.as_path()), true, false, true);
+    assert_eq!(linux_items[2].0, "Open Containing Folder");
+    assert!(matches!(&linux_items[2].1, MenuAction::RevealInFinder(p) if p == &a));
+    let mut remote_linux =
+        build_tree_context_menu_items(Some(&n), &root, std::slice::from_ref(&a), &src, None, None);
+    maybe_add_reveal_in_file_manager(&mut remote_linux, Some(a.as_path()), false, false, true);
+    assert!(
+        !remote_linux
+            .iter()
+            .any(|(_, act)| matches!(act, MenuAction::RevealInFinder(_)))
+    );
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&a).unwrap();
+
+    // 2) Open to the Side creates a split when unsplit and opens the file in
+    //    the side group without replacing the first file.
+    assert!(!app.editor_layout.is_split());
+    app.dispatch_menu_action(MenuAction::OpenToSide(b.clone()), src.clone());
+    assert!(app.editor_layout.is_split(), "Open to the Side must split");
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert!(app.focus == Pane::Editor);
+
+    // Reuse the neighbour and keep focus on the originating editor when
+    // opening a stale menu target fails.
+    app.open_file_to_side(root.join("gone.txt"));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert_eq!(app.editor_layout.leaf_count(), 2);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+
+    // 3) Find in Folder scopes Search's "files to include" to `./src`, which
+    //    matches files under `src/` and rejects `other/src/`.
+    app.dispatch_menu_action(MenuAction::FindInFolder(src.clone()), src.clone());
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert!(app.search.details_open);
+    assert_eq!(app.search.include, "./src");
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(filter.allows(&root, &a));
+    assert!(!filter.allows(&root, &other_src.join("c.rs")));
+
+    // 4) Open in Integrated Terminal spawns a new terminal pane and focuses it.
+    let panes_before = app.terminals.len();
+    app.open_in_integrated_terminal(root.join("gone"));
+    assert_eq!(app.terminals.len(), panes_before);
+    app.bottom_panel_tab = BottomPanelTab::Problems;
+    app.dispatch_menu_action(MenuAction::OpenInTerminal(src.clone()), src.clone());
+    assert_eq!(app.terminals.len(), panes_before + 1);
+    assert!(app.bottom_panel_tab == BottomPanelTab::Terminal);
+    assert!(app.show_terminal);
+    assert!(app.focus == Pane::Terminal);
+    assert!(app.status.contains("Opened terminal in"));
+
+    // 5) Multi-selection Copy Path & Copy Relative Path join paths with `\n`.
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: false,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", a.display(), b.display()).as_str())
+    );
+    app.dispatch_menu_action(
+        MenuAction::CopyExplorerPaths {
+            paths: vec![a.clone(), b.clone()],
+            relative: true,
+        },
+        src.clone(),
+    );
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("src/a.rs\nsrc/b.rs")
+    );
+}
+
+/// #1028: Explorer keyboard chords copy absolute/relative paths (single and
+/// multi-selection) and open Find in Folder.
+#[test]
+fn explorer_shortcuts_copy_paths_and_find_in_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let f1 = root.join("alpha.txt");
+    let f2 = root.join("beta.txt");
+    std::fs::write(&f1, "a\n").unwrap();
+    std::fs::write(&f2, "b\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.set_sidebar_view(SidebarView::Explorer);
+    app.focus_pane(Pane::Tree);
+
+    // Select `alpha.txt` and press Ctrl+Alt+C (Copy Path) and Shift+Alt+C.
+    let idx1 = app.tree.nodes.iter().position(|n| n.path == f1).unwrap();
+    app.tree.select_replace(idx1);
+    app.handle_key(key(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(f1.display().to_string().as_str())
+    );
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(f1.as_path()));
+    assert!(app.editor_layout.is_split());
+    assert!(!app.editor.preview);
+    app.focus_pane(Pane::Tree);
+
+    // Multi-select `alpha.txt` + `beta.txt`: Shift+Alt+C copies both paths,
+    // Ctrl+K Ctrl+Shift+C copies both relative paths.
+    app.tree.marked.insert(f1.clone());
+    app.tree.marked.insert(f2.clone());
+    app.handle_key(key(
+        KeyCode::Char('C'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some(format!("{}\n{}", f1.display(), f2.display()).as_str())
+    );
+    let primary = if cfg!(target_os = "macos") {
+        KeyModifiers::SUPER
+    } else {
+        KeyModifiers::CONTROL
+    };
+    app.handle_key(key(KeyCode::Char('k'), primary)).unwrap();
+    app.handle_key(key(KeyCode::Char('C'), primary | KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(
+        crate::clipboard::last_copy().as_deref(),
+        Some("alpha.txt\nbeta.txt")
+    );
+
+    // Select `src` folder and press Shift+Alt+F -> Find in Folder.
+    let src_idx = app.tree.nodes.iter().position(|n| n.path == src).unwrap();
+    app.tree.select_replace(src_idx);
+    app.handle_key(key(
+        KeyCode::Char('F'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(app.sidebar_view, SidebarView::Search);
+    assert_eq!(app.search.include, "./src");
+    assert!(app.search.details_open);
+}
+
+/// Find in Folder must not widen a search (or Replace All) into a sibling
+/// with a glob-looking name or into a different workspace root (#1028).
+#[test]
+fn explorer_folder_scope_handles_literal_names_and_workspace_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let first = base.join("one");
+    let second = base.join("two");
+    let special = first.join("a,b[1] *");
+    for path in [&special, &first.join("src"), &second.join("src")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut app = App::new(first.clone()).unwrap();
+    app.search.exclude = "*.txt".into();
+    app.find_in_folder(special.clone());
+    let filter = crate::search::PathFilter::new(&app.search.include, &app.search.exclude);
+    assert!(filter.allows(&first, &special.join("example.rs")));
+    assert!(!filter.allows(&first, &special.join("example.txt")));
+    assert!(!filter.allows(&first, &first.join("a/example.rs")));
+    assert!(!filter.allows(&first, &first.join("b1 other/example.rs")));
+
+    assert!(app.roots.add(second.clone()));
+    app.find_in_folder(second.join("src"));
+    let filter = crate::search::PathFilter::new(&app.search.include, "");
+    assert!(!filter.is_empty());
+    assert!(filter.allows(&second, &second.join("src/main.rs")));
+    assert!(!filter.allows(&first, &first.join("src/main.rs")));
+    assert!(!filter.allows(&second, &second.join("src2/main.rs")));
+    app.copy_paths_to_clipboard(vec![first, second.join("src")], true);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some(".\nsrc"));
 }
 
 /// Tree context menu compare entries (anchor vs self, two-file selection, folder
@@ -408,6 +637,8 @@ fn tree_context_menu_compare_viewer_and_multi_selection() {
             "New Folder",
             "Cut",
             "Copy",
+            "Copy Path",
+            "Copy Relative Path",
             "Compare Selected",
             "Delete 2 items",
         ],

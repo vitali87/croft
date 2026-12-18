@@ -151,7 +151,7 @@ src/
 ├── search/               the search engine's parts, beside search.rs; each file's `//!` doc says what it holds
 │   ├── highlight.rs      splitting a hit's line around its matches, for highlighting
 │   ├── matcher.rs        the query's matcher and its toggles, the pattern the Find bar shares, an invalid query's error
-│   ├── path_filter.rs    the files to include / exclude globs, and the test a path must pass
+│   ├── path_filter.rs    the files to include / exclude globs, exact folder scopes and the test a path must pass
 │   ├── replace.rs        replacement text with $1, ${name} and Preserve Case; replacing in a line, a text or a file
 │   ├── tests.rs          the search engine's own tests
 │   ├── walk.rs           walking the workspace and streaming each file's hits; searching an unsaved buffer
@@ -281,7 +281,7 @@ src/
 │   ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
 │   ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
 │   ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, symbol tabs, and moving or copying an editor into a new window
-│   ├── explorer.rs      the file tree (keys, type-to-jump, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
+│   ├── explorer.rs      the file tree (keys, type-to-jump, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
 │   ├── frame.rs         drawing each frame (`render`), the status-bar text, caret visibility and the screen-reader descriptions
 │   ├── fs_watch.rs      filesystem watch + poll fallback feeding tree / editor / terminal refresh. The poll stats the file behind EVERY open tab, not just the focused one: a boundary dir carries no watch at all (see the storm rules — never root a stream at or above `target/`, `node_modules/`, `.git/`) and an in-place write does not move its parent dir's mtime, so for a file sitting directly in one this stat is the only thing that can notice a change; cost is one stat per open tab per (adaptively backed-off) tick
 │   ├── git_worker.rs    off-thread git status / changes worker

@@ -101,6 +101,21 @@ impl App {
                 self.open_sticky_note_prompt();
                 true
             }
+            // Ctrl+K Ctrl+Shift+C / Cmd+K Cmd+Shift+C in the Explorer (#1028):
+            // VS Code's Copy Relative Path chord (supports multi-selection).
+            // Requires Cmd/Ctrl held on the second key so `Cmd+K Shift+C` stays
+            // Git: Show Commit Actions below.
+            KeyCode::Char(c)
+                if plain
+                    && shifted
+                    && cmd_held
+                    && c.eq_ignore_ascii_case(&'c')
+                    && self.is_explorer_focused() =>
+            {
+                let paths = self.tree.action_paths();
+                self.copy_paths_to_clipboard(paths, true);
+                true
+            }
             // Cmd+K Shift+C anywhere but the terminal's shell: Git: Show
             // Commit Actions (#871), the Commit button's dropdown with the
             // keyboard on it. Only the Terminal tab has a shell: on Output,

@@ -607,10 +607,12 @@ impl App {
         let selection = self.tree.action_paths();
         let mut items = self.tree_context_menu_items(node, &selection, &target_dir);
         let clicked = node.map(|n| n.path.clone());
-        maybe_add_reveal_in_finder(
+        maybe_add_reveal_in_file_manager(
             &mut items,
             clicked.as_deref(),
-            !self.session.is_remote && cfg!(target_os = "macos"),
+            !self.session.is_remote,
+            cfg!(target_os = "macos"),
+            cfg!(target_os = "linux"),
         );
         self.context_menu = Some(ContextMenu::flat(at, items, target_dir));
     }

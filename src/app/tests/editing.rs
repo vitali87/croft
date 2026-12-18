@@ -2389,7 +2389,7 @@ fn workspace_path_helpers_relativize_and_sanitize() {
     );
     assert_eq!(
         relative_clipboard_text(Path::new("/ws"), Path::new("/ws")),
-        ""
+        "."
     );
 }
 
