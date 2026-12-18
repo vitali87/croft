@@ -845,10 +845,17 @@ pub struct Editor {
     /// status-bar override always wins over this.
     detected_indent: Option<IndentStyle>,
     /// Properties from the `.editorconfig` files covering this buffer's
-    /// path, resolved on open. They outrank `detected_indent` (a project
-    /// that states its style must beat a guess at it) but not the manual
-    /// status-bar `indent_override`, which is the user overruling both.
+    /// path, resolved on open and refreshed on activation, save, and
+    /// `.editorconfig` changes (#992). They outrank `detected_indent` (a
+    /// project that states its style must beat a guess at it) but not the
+    /// manual status-bar `indent_override`, which is the user overruling both.
     editorconfig: crate::editorconfig::Props,
+    /// Line ending sniffed from the file's content when loaded, so removing
+    /// `end_of_line` from `.editorconfig` restores the file's own style (#992).
+    detected_eol: LineEnding,
+    /// Explicit line-ending choice made from the status bar, which outranks
+    /// `.editorconfig` the same way `indent_override` does (#992).
+    eol_override: Option<LineEnding>,
     /// Line-ending style, detected on open and applied on save. Surfaced in the
     /// status bar; the user can switch it there.
     pub eol: LineEnding,
@@ -1370,6 +1377,8 @@ impl Editor {
             indent_override: None,
             detected_indent: None,
             editorconfig: crate::editorconfig::Props::default(),
+            detected_eol: LineEnding::Lf,
+            eol_override: None,
             eol: LineEnding::Lf,
             encoding: encoding_rs::UTF_8,
             bom: false,

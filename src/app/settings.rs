@@ -1529,6 +1529,9 @@ impl App {
     pub(super) fn reload_config_for_path(&mut self, path: &std::path::Path) {
         // Applied now, so the config watch does not reload it a second time.
         self.config_watch.note(path);
+        if path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")) {
+            self.refresh_open_tabs_editorconfig();
+        }
         if path == crate::keymap::keybindings_path() {
             // The non-reporting loader: this path needs the warnings itself
             // for the status summary below, and `load` would print each one to

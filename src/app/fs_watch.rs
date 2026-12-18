@@ -40,6 +40,7 @@ type FsWatcherInit = (
 #[derive(Default)]
 pub struct FsPoll {
     pub open_file_changed: bool,
+    pub editorconfig_changed: bool,
     pub dirs_changed: bool,
     pub finder_relevant: bool,
     /// A dependency manifest or lockfile registered with
@@ -623,7 +624,7 @@ impl FsWatch {
             }
             bg.clear_dirty();
         }
-        out.open_file_changed = self.poll_open_file_change(open_paths);
+        self.poll_file_stamps(open_paths, &mut out);
         out.manifest_changed = self.poll_manifest_change();
         let current = Self::snapshot_expanded_dir_mtimes(tree);
         let changed_dirs: Vec<PathBuf> = current
@@ -655,17 +656,26 @@ impl FsWatch {
         out
     }
 
-    /// True when any file backing an open tab has a different stamp than the
-    /// last poll saw. A path we have no previous stamp for (a tab just opened)
-    /// is only baselined — it is not a change — and a path that has gone away
-    /// with its tab simply drops out.
+    /// Observe whether any previously baselined open path changed its stamp.
+    #[cfg(test)]
     pub(super) fn poll_open_file_change(&mut self, open_paths: &[PathBuf]) -> bool {
+        let mut out = FsPoll::default();
+        self.poll_file_stamps(open_paths, &mut out);
+        out.open_file_changed
+    }
+
+    /// Baseline new paths without treating them as edits. A missing
+    /// .editorconfig has a stamp too, so creation and deletion both count.
+    fn poll_file_stamps(&mut self, open_paths: &[PathBuf], out: &mut FsPoll) {
         let current = Self::stamp_all(open_paths);
-        let changed = current.iter().any(
-            |(path, stamp)| matches!(self.poll_open_files.get(path), Some(old) if old != stamp),
-        );
+        for (path, stamp) in &current {
+            if matches!(self.poll_open_files.get(path), Some(old) if old != stamp) {
+                out.open_file_changed = true;
+                out.editorconfig_changed |=
+                    path.file_name() == Some(std::ffi::OsStr::new(".editorconfig"));
+            }
+        }
         self.poll_open_files = current;
-        changed
     }
 
     /// Adaptive poll interval floor: 2 seconds once the kernel watcher
