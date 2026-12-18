@@ -154,6 +154,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (progress_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        eslint: Default::default(),
         settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
@@ -179,6 +180,7 @@ async fn spawn_stub_client(config: &ServerConfig, root: &Path) -> LspClient {
         config,
         root,
         build_client_capabilities(),
+        None,
         None,
         &[],
         Arc::new(AtomicBool::new(false)),
@@ -4861,6 +4863,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        eslint: Default::default(),
         settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
@@ -4972,6 +4975,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        eslint: Default::default(),
         settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
@@ -5260,6 +5264,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        eslint: Default::default(),
         settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
@@ -5421,6 +5426,7 @@ while True:
             &root,
             build_client_capabilities(),
             None,
+            None,
             &[],
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -5563,6 +5569,115 @@ fn semantic_tokens_delta_support_and_edit_splicing() {
             ]
         ),
         None
+    );
+}
+
+/// #1281: exercise a real project-local ESLint without ever installing a
+/// tool as a test side effect. Set CROFT_TEST_ESLINT_NODE_MODULES to a
+/// node_modules folder with ESLint 9+ and put its language server on PATH.
+#[cfg(unix)]
+#[test]
+fn eslint_checks_the_current_document_only_after_the_project_is_allowed() {
+    let Some(modules) = std::env::var_os("CROFT_TEST_ESLINT_NODE_MODULES") else {
+        eprintln!("SKIPPED: no ESLint fixture");
+        return;
+    };
+    let server = "vscode-eslint-language-server";
+    let command = crate::proc::find::on_path(server).expect("ESLint server on PATH");
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(
+        std::fs::canonicalize(modules).unwrap(),
+        root.join("node_modules"),
+    )
+    .unwrap();
+    std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.join("eslint.config.js"),r#"
+import {writeFileSync} from 'node:fs';
+writeFileSync(new URL('./executed',import.meta.url),'yes');
+export default [{rules:{eqeqeq:'error','no-debugger':'error','no-unused-vars':'error',semi:'error'}}];
+"#).unwrap();
+    let path = root.join("a.js");
+    std::fs::write(&path, "// clean disk\n").unwrap();
+    // Keep this fixture independent of vtsls and its installation status.
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::JAVASCRIPT,
+        ServerConfig {
+            name: server,
+            command: command.display().to_string(),
+            args: vec!["--stdio".into()],
+            language: Language::JAVASCRIPT,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+    let mut manager = LspManager::new(root.clone()).unwrap();
+    manager
+        .cmd_tx
+        .send(Cmd::ReplaceRegistry { registry })
+        .unwrap();
+    let text = "const unused = 42\ndebugger;\nif (1 == 0) {}\n";
+    manager.open_doc(path.clone(), text.into());
+    let (actions, reply) = drain_blocking(
+        || {
+            if let ServerEvent::Question { actions, reply, .. } =
+                manager.drain_server_update()?.event
+            {
+                Some((actions, reply))
+            } else {
+                None
+            }
+        },
+        Duration::from_secs(8),
+    )
+    .expect("consent prompt");
+    assert!(!root.join("executed").exists());
+    assert_eq!(actions[0].title, "Keep ESLint off");
+    // Replacing the default registry can also set this flag.
+    let _ = manager.take_servers_restarted();
+    reply.send(Some(actions[1].clone())).unwrap();
+    // With no type server, a newly available client marks its previously
+    // empty list as restarted. The app then resends all open documents.
+    drain_blocking(
+        || manager.take_servers_restarted().then_some(()),
+        Duration::from_secs(10),
+    )
+    .expect("refresh");
+    manager.open_doc(path.clone(), text.into());
+    let update = drain_blocking(
+        || {
+            manager
+                .drain_diagnostics()
+                .filter(|u| u.server == server && !u.diagnostics.is_empty())
+        },
+        Duration::from_secs(15),
+    )
+    .expect("ESLint report");
+    assert_eq!(update.path, path);
+    let rules: Vec<&str> = update
+        .diagnostics
+        .iter()
+        .filter_map(|d| d.code.as_ref().map(|c| c.value.as_str()))
+        .collect();
+    for expected in ["eqeqeq", "no-debugger", "no-unused-vars", "semi"] {
+        assert!(rules.contains(&expected), "{rules:?}");
+    }
+    manager.request_code_action(
+        path,
+        (0, 0),
+        (3, 0),
+        update.diagnostics,
+        Some("source.fixAll.eslint".into()),
+    );
+    let actions = drain_blocking(|| manager.drain_code_action(), Duration::from_secs(8))
+        .unwrap()
+        .items
+        .unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.server == server && a.edits.as_ref().is_ok_and(|edits| !edits.is_empty()))
     );
 }
 
