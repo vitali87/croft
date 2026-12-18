@@ -1143,6 +1143,7 @@ impl App {
         let mut lossy: Vec<String> = Vec::new();
         let mut lossy_paths: Vec<PathBuf> = Vec::new();
         let cleanup = self.save_cleanup;
+        let langs = &self.language_prefs;
         let mut sweep = |editors: &mut [crate::widgets::editor::Editor], skip: Option<usize>| {
             for (i, e) in editors
                 .iter_mut()
@@ -1164,7 +1165,7 @@ impl App {
                 // `save_to_disk` re-checks the disk and flags (never
                 // overwrites) an external change; auto save must not
                 // arm the force-overwrite path an explicit Cmd+S offers.
-                e.save_cleanup = cleanup;
+                e.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(e));
                 let saved = if automatic {
                     e.auto_save_to_disk()
                 } else {
@@ -1520,7 +1521,9 @@ impl App {
         // lingers past the press it was meant for.
         if std::mem::take(&mut self.force_save_armed) {
             use crate::widgets::editor::SaveOutcome;
-            self.editor.save_cleanup = self.save_cleanup;
+            let scope = editor_scope_id(&self.editor);
+            self.editor.save_cleanup =
+                save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
             match self.editor.save_to_disk_force() {
                 Ok(SaveOutcome::Saved) => {
                     self.status = self.editor.status.clone();
@@ -1639,7 +1642,8 @@ impl App {
             self.status = String::from("Save skipped: the tab was closed");
             return;
         };
-        editor.save_cleanup = self.save_cleanup;
+        let scope = editor_scope_id(editor);
+        editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         let outcome = if automatic {
             editor.auto_save_to_disk()
         } else {
@@ -1711,7 +1715,8 @@ impl App {
 
     pub(super) fn write_current_to_disk(&mut self) {
         use crate::widgets::editor::SaveOutcome;
-        self.editor.save_cleanup = self.save_cleanup;
+        let scope = editor_scope_id(&self.editor);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_to_disk() {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();
@@ -2647,6 +2652,7 @@ impl App {
     /// line per file still unsaved; empty means everything is on disk.
     pub(super) fn save_tabs_for_exit(&mut self, only: Option<usize>) -> Vec<String> {
         let cleanup = self.save_cleanup;
+        let langs = &self.language_prefs;
         use crate::widgets::editor::SaveOutcome;
         // The tabs of a file with a symbol tab mirror one text (#369): the
         // first write saves them all, and writing a second would read the
@@ -2745,7 +2751,7 @@ impl App {
             } else if ed.sheet.is_some() {
                 ed.sheet_save(false, false)
             } else {
-                ed.save_cleanup = cleanup;
+                ed.save_cleanup = save_cleanup_in(langs, cleanup, editor_scope_id(ed));
                 ed.save_to_disk()
             };
             let why = match outcome {
@@ -2874,7 +2880,8 @@ impl App {
     /// error says why not, with the tab left as it was.
     pub(super) fn save_as(&mut self, path: &Path) -> Result<(), String> {
         use crate::widgets::editor::SaveOutcome;
-        self.editor.save_cleanup = self.save_cleanup;
+        let scope = path_scope_id(path);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         match self.editor.save_as(path) {
             Ok(SaveOutcome::Saved) => {
                 self.status = self.editor.status.clone();

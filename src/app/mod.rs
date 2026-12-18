@@ -1831,8 +1831,13 @@ pub struct App {
     /// `disable_paste_reindent` is set.
     paste_reindent: bool,
     /// The global on-save clean-ups (#1657), handed to each editor as it
-    /// saves. A `.editorconfig` property still wins for its file.
+    /// saves. A per-language override or `.editorconfig` property still wins
+    /// for its file.
     save_cleanup: crate::widgets::editor::SaveCleanup,
+    /// Global indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), copied onto editors (with each tab's
+    /// language override) by `apply_view_prefs`.
+    indent_prefs: crate::widgets::editor::IndentPrefs,
     /// LSP inlay hints (inline type / parameter annotations), on by default
     /// like VS Code's `editor.inlayHints.enabled`; toggled from the palette
     /// and persisted as `disable_inlay_hints` in config.json.
@@ -4103,6 +4108,7 @@ impl App {
             auto_close_pairs: !built.disable_auto_close_pairs,
             paste_reindent: !built.disable_paste_reindent,
             save_cleanup: crate::widgets::editor::SaveCleanup::from_prefs(&built),
+            indent_prefs: built.indentation,
             inlay_hints_enabled: !built.disable_inlay_hints,
             // Keep the suite off the user's real ~/.config/croft/history: a
             // per-process temp root in test builds, the real dir otherwise.
@@ -4843,6 +4849,9 @@ impl App {
     fn sync_open_file_poll_mtime(&mut self) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        let scope = editor_scope_id(&self.editor);
+        self.editor.indent_prefs = indent_prefs_in(&self.language_prefs, self.indent_prefs, scope);
+        self.editor.save_cleanup = save_cleanup_in(&self.language_prefs, self.save_cleanup, scope);
         self.sync_run_debug_if_file_changed();
     }
 
@@ -5078,12 +5087,20 @@ impl App {
     /// through here: one that set only the active tab left the rest, and
     /// every tab of another group, on the old look (#2075).
     pub(super) fn apply_view_prefs(&mut self) {
-        let (langs, ws_global) = (&self.language_prefs, self.whitespace_mode);
+        let (langs, ws_global, indent_global, cleanup_global) = (
+            &self.language_prefs,
+            self.whitespace_mode,
+            self.indent_prefs,
+            self.save_cleanup,
+        );
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             for ed in &mut group.editors {
+                let scope = editor_scope_id(ed);
                 ed.show_indent_guides = self.indent_guides_enabled;
                 ed.show_bracket_colors = self.bracket_colors_enabled;
-                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, editor_scope_id(ed));
+                ed.whitespace_mode = whitespace_mode_in(langs, ws_global, scope);
+                ed.indent_prefs = indent_prefs_in(langs, indent_global, scope);
+                ed.save_cleanup = save_cleanup_in(langs, cleanup_global, scope);
                 ed.home_walks_rows = self.home_walks_rows;
                 ed.rulers.clone_from(&self.rulers);
                 ed.line_numbers = self.line_numbers;
@@ -5402,6 +5419,48 @@ fn whitespace_mode_in(
         .get(scope)
         .and_then(|l| l.render_whitespace.as_deref())
         .map_or(global, crate::widgets::editor::WhitespaceMode::from_pref)
+}
+
+/// Indentation defaults for a file in language `scope` (#1553): its language
+/// block's `tab_size` / `insert_spaces` / `detect_indentation`, else `global`.
+fn indent_prefs_in(
+    langs: &std::collections::BTreeMap<String, crate::prefs::LanguagePrefs>,
+    global: crate::widgets::editor::IndentPrefs,
+    scope: &str,
+) -> crate::widgets::editor::IndentPrefs {
+    let Some(l) = langs.get(scope) else {
+        return global;
+    };
+    crate::widgets::editor::IndentPrefs {
+        tab_size: l
+            .tab_size
+            .filter(|&w| (1..=16).contains(&w))
+            .or(global.tab_size),
+        insert_spaces: l.insert_spaces.unwrap_or(global.insert_spaces),
+        detect_indentation: l.detect_indentation.unwrap_or(global.detect_indentation),
+    }
+}
+
+/// On-save clean-ups for a file in language `scope` (#1553): its language
+/// block's `insert_final_newline` / `trim_trailing_whitespace` /
+/// `trim_final_newlines`, else `global`.
+fn save_cleanup_in(
+    langs: &std::collections::BTreeMap<String, crate::prefs::LanguagePrefs>,
+    global: crate::widgets::editor::SaveCleanup,
+    scope: &str,
+) -> crate::widgets::editor::SaveCleanup {
+    let Some(l) = langs.get(scope) else {
+        return global;
+    };
+    crate::widgets::editor::SaveCleanup {
+        insert_final_newline: l
+            .insert_final_newline
+            .unwrap_or(global.insert_final_newline),
+        trim_trailing_whitespace: l
+            .trim_trailing_whitespace
+            .unwrap_or(global.trim_trailing_whitespace),
+        trim_final_newlines: l.trim_final_newlines.unwrap_or(global.trim_final_newlines),
+    }
 }
 
 /// The VS Code language id of the file at `path`, as its tab would have

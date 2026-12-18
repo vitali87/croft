@@ -1895,6 +1895,7 @@ impl App {
         self.paste_reindent = !p.disable_paste_reindent;
 
         self.save_cleanup = crate::widgets::editor::SaveCleanup::from_prefs(p);
+        self.indent_prefs = p.indentation;
         self.follow_vim_mode_pref(p.vim_mode);
         if !p.disable_inline_blame && !self.inline_blame_enabled {
             // Re-enabling refetches, like toggle_inline_blame.
