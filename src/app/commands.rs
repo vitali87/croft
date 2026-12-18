@@ -1403,6 +1403,7 @@ impl App {
             Cmd::DebugClearWatch => {
                 let n = self.watch_exprs.len();
                 self.watch_exprs.clear();
+                self.schedule_marks_save();
                 self.watch_vals.clear();
                 self.watch_prev.clear();
                 self.status = format!(

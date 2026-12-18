@@ -1423,6 +1423,105 @@ impl App {
         all
     }
 
+    /// The tab that owns `path`'s breakpoints: the focused group's active tab
+    /// showing `path` first, else any tab showing `path`, else any tab still
+    /// holding breakpoints for it (#1049).
+    pub(super) fn breakpoint_source(&self, path: &Path) -> Option<&Editor> {
+        self.editors_in_bookmark_order()
+            .find(|e| e.path.as_deref() == Some(path) && e.breakpoints.contains_key(path))
+            .or_else(|| {
+                self.editors_in_bookmark_order()
+                    .find(|e| e.breakpoints.contains_key(path))
+            })
+    }
+
+    /// Every file's line breakpoints across every tab of every editor group
+    /// plus closed files, in deterministic line order (#1049).
+    pub(super) fn all_breakpoints(
+        &self,
+    ) -> std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>> {
+        let mut all = std::collections::HashMap::new();
+        for ed in self.editors_in_bookmark_order() {
+            for path in ed.breakpoints.keys() {
+                if !all.contains_key(path)
+                    && let Some(source) = self.breakpoint_source(path)
+                {
+                    let bps = source.breakpoints_for_file(path);
+                    if !bps.is_empty() {
+                        all.insert(path.clone(), bps);
+                    }
+                }
+            }
+        }
+        for (path, bps) in &self.closed_breakpoints {
+            if !bps.is_empty() {
+                all.entry(path.clone()).or_insert_with(|| bps.clone());
+            }
+        }
+        all
+    }
+
+    /// Give the focused tab its file's breakpoints from another tab or closed
+    /// storage when it holds none yet (#1049).
+    pub(super) fn adopt_shared_breakpoints(&mut self) {
+        self.settle_bookmarks();
+        let Some(path) = self.editor.path.clone() else {
+            return;
+        };
+        if self.editor.breakpoints.contains_key(&path) {
+            return;
+        }
+        let Some(source) = self.breakpoint_source(&path) else {
+            return;
+        };
+        let bps = source.breakpoints_for_file(&path);
+        let carried = if source.path.as_deref() == Some(path.as_path()) {
+            crate::widgets::editor::carry_breakpoints(&bps, &source.lines, &self.editor.lines)
+        } else {
+            bps
+        };
+        self.editor.adopt_breakpoints(&path, &carried);
+    }
+
+    /// Hand `path`'s breakpoints, as the focused tab now holds them, to every
+    /// other tab of every group that shows `path` or holds breakpoints for it,
+    /// and schedule a debounced workspace persistence write (#1049).
+    pub(super) fn share_breakpoints(&mut self, path: &Path, line: usize) {
+        // A failure breakpoint edited by the user is now theirs.
+        if self
+            .debug
+            .temp_breakpoint
+            .as_ref()
+            .is_some_and(|(file, at)| file == path && *at == line)
+        {
+            self.debug.temp_breakpoint = None;
+        }
+        self.closed_breakpoints.remove(path);
+        let active = self.editor.active_index();
+        let (before, rest) = self.editor.editors.split_at_mut(active);
+        let Some((source, after)) = rest.split_first_mut() else {
+            return;
+        };
+        let source: &Editor = source;
+        let bps = source.breakpoints_for_file(path);
+        let in_splits = self
+            .editor_layout
+            .inactive_groups_mut()
+            .flat_map(|g| g.editors.iter_mut());
+        for ed in before.iter_mut().chain(after.iter_mut()).chain(in_splits) {
+            if ed.path.as_deref() == Some(path) && source.path.as_deref() == Some(path) {
+                let carried =
+                    crate::widgets::editor::carry_breakpoints(&bps, &source.lines, &ed.lines);
+                ed.adopt_breakpoints(path, &carried);
+            } else if ed.path.as_deref() == Some(path) || ed.breakpoints.contains_key(path) {
+                ed.adopt_breakpoints(path, &bps);
+            }
+        }
+        self.schedule_marks_save();
+        // A breakpoint set mid-run must bind in every session (#310).
+        self.resend_breakpoints(path);
+    }
+
     /// Keep the marks the tabs closed since the last call left, for each
     /// file no open tab holds marks for, and hand a file's kept marks back
     /// to the tabs that show it again. Run every tick, before anything
@@ -1443,27 +1542,85 @@ impl App {
                 }
             }
         }
-        if self.closed_bookmarks.is_empty() {
-            return false;
-        }
-        let mut taken = Vec::new();
-        let groups = self.editor_layout.all_groups_mut(&mut self.editor);
-        for group in groups {
-            // A diff, image or sheet tab's rows are not the file's lines.
-            for ed in group.editors.iter_mut().filter(|e| !e.has_non_text_view()) {
-                if let Some(path) = ed.path.clone()
-                    && !ed.bookmarks.contains_key(&path)
-                    && let Some(set) = self.closed_bookmarks.get(&path)
+        let released_bps: Vec<_> = self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.take_released_breakpoints())
+            .collect();
+        for bps_map in released_bps {
+            for (path, bps) in bps_map {
+                if !self
+                    .editors_in_bookmark_order()
+                    .any(|e| e.breakpoints.contains_key(&path))
                 {
-                    ed.adopt_bookmarks(&path, Some(set));
-                    taken.push(path);
+                    self.closed_breakpoints.insert(path, bps);
                 }
             }
         }
-        for path in &taken {
-            self.closed_bookmarks.remove(path);
+        // Usually no tab needs anything. Avoid rebuilding the full DAP
+        // breakpoint set on every frame, particularly for large workspaces.
+        let mut claimed = std::collections::HashMap::new();
+        if !self.closed_breakpoints.is_empty()
+            || self
+                .editors_in_bookmark_order()
+                .any(|e| !e.breakpoints.is_empty())
+        {
+            for ed in self.editors_in_bookmark_order() {
+                let Some(path) = ed.path.as_ref().filter(|p| {
+                    !ed.has_non_text_view()
+                        && !ed.breakpoints.contains_key(*p)
+                        && !claimed.contains_key(*p)
+                }) else {
+                    continue;
+                };
+                if let Some(set) = self.closed_breakpoints.get(path) {
+                    claimed.insert(path.clone(), set.clone());
+                } else if let Some(source) = self.breakpoint_source(path) {
+                    claimed.insert(path.clone(), source.breakpoints_for_file(path));
+                }
+            }
         }
-        !taken.is_empty()
+        let mut adopted = false;
+        if !claimed.is_empty() {
+            for path in claimed.keys() {
+                self.closed_breakpoints.remove(path);
+            }
+            for ed in self
+                .editor_layout
+                .all_groups_mut(&mut self.editor)
+                .flat_map(|g| &mut g.editors)
+            {
+                if !ed.has_non_text_view()
+                    && let Some(path) = ed.path.as_ref()
+                    && !ed.breakpoints.contains_key(path)
+                    && let Some(set) = claimed.get(path)
+                {
+                    let path = path.clone();
+                    ed.adopt_breakpoints(&path, set);
+                    adopted |= ed.breakpoints.contains_key(&path);
+                }
+            }
+        }
+        let mut taken = Vec::new();
+        if !self.closed_bookmarks.is_empty() {
+            let groups = self.editor_layout.all_groups_mut(&mut self.editor);
+            for group in groups {
+                // A diff, image or sheet tab's rows are not the file's lines.
+                for ed in group.editors.iter_mut().filter(|e| !e.has_non_text_view()) {
+                    if let Some(path) = ed.path.clone()
+                        && !ed.bookmarks.contains_key(&path)
+                        && let Some(set) = self.closed_bookmarks.get(&path)
+                    {
+                        ed.adopt_bookmarks(&path, Some(set));
+                        taken.push(path);
+                    }
+                }
+            }
+            for path in &taken {
+                self.closed_bookmarks.remove(path);
+            }
+        }
+        !taken.is_empty() || adopted
     }
 
     /// Hand saved bookmarks to every tab of every group, each taking its
@@ -1509,6 +1666,7 @@ impl App {
         };
         if let Some(path) = self.editor.path.clone() {
             self.share_bookmarks(&path);
+            self.schedule_marks_save();
         }
     }
 
@@ -1747,6 +1905,9 @@ impl App {
         // the marks back with the next session.
         if let Some(path) = self.editor.path.clone() {
             self.share_bookmarks(&path);
+            if gone > 0 {
+                self.schedule_marks_save();
+            }
         }
         self.status = if gone == 0 {
             String::from("No bookmarks in this file")

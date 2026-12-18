@@ -81,6 +81,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_saved_session",
     "app.poll_pdf_previews",
     "app.settle_bookmarks",
+    "app.flush_due_marks_save",
     "crate::startup_trace::mark",
     "app.tick_live_run",
     "app.sync_markdown_side_previews",

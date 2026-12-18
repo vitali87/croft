@@ -2614,8 +2614,305 @@ fn idle_sleep_respects_secret_reveal_and_hot_exit_deadlines() {
     app.editor.last_edit_at =
         Some(Instant::now() - App::HOT_EXIT_DELAY + Duration::from_millis(30));
     assert!(app.next_idle_wait(0) <= Duration::from_millis(30));
+    app.marks_save_due = Some(Instant::now() + Duration::from_millis(10));
+    assert!(app.next_idle_wait(0) <= Duration::from_millis(10));
     app.redaction_reveal_until = Some(Instant::now() + Duration::from_millis(5));
     assert!(app.next_idle_wait(0) <= Duration::from_millis(5));
     app.redaction_reveal_until = Some(Instant::now());
     assert_eq!(app.next_idle_wait(1), Duration::ZERO);
+}
+
+/// #1049: let a pending checkpoint complete without sleeping for its debounce.
+fn flush_marks(app: &mut App) {
+    assert!(app.marks_save_due.is_some());
+    app.marks_save_due = Some(std::time::Instant::now());
+    app.settle_bookmarks();
+    app.flush_due_marks_save();
+    assert!(app.marks_save_due.is_none());
+    app.marks_writer.take().unwrap().wait().unwrap().unwrap();
+}
+
+#[test]
+fn saved_marks_preserve_clean_tabs_and_order_watch_removals_before_quit() {
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let file = root.path().join("main.py");
+    let second = root.path().join("other.py");
+    std::fs::write(&file, "x = 1\nprint(x)\n").unwrap();
+    std::fs::write(&second, "other\n").unwrap();
+    let mut app = App::new(root.path().to_owned()).unwrap();
+    app.session_dir = Some(store.path().to_owned());
+    app.editor.open_pinned(&file).unwrap();
+    app.save_session_for_next_launch().unwrap();
+    app.editor.insert_str("unsaved line\n");
+    app.commit_breakpoint_condition(file.clone(), 3, "x == 1");
+    app.editor.open_in_new_tab(&second).unwrap();
+    app.add_watch_expression(String::from("one"));
+    app.add_watch_expression(String::from("two"));
+    flush_marks(&mut app);
+    let saved = app.saved_session_path().unwrap();
+    let read = || crate::session_state::SessionState::load(&saved).unwrap();
+    let state = read();
+    assert_eq!(state.watch_expressions, ["one", "two"]);
+    assert_eq!(state.tabs.len(), 1);
+    assert_eq!(state.tabs[0].path.as_ref(), Some(&file));
+    assert_eq!(state.breakpoints[&file][0].line, 2);
+    assert_eq!(
+        state.breakpoints[&file][0].line_text.as_deref(),
+        Some("print(x)")
+    );
+    assert!(
+        !std::fs::read_to_string(&saved)
+            .unwrap()
+            .contains("unsaved line")
+    );
+
+    app.remove_watch_expression(0);
+    flush_marks(&mut app);
+    assert_eq!(read().watch_expressions, ["two"]);
+    app.run_command(crate::widgets::command_palette::Command::DebugClearWatch);
+    flush_marks(&mut app);
+    assert!(read().watch_expressions.is_empty());
+
+    app.add_watch_expression(String::from("before"));
+    app.marks_save_due = Some(std::time::Instant::now());
+    app.flush_due_marks_save();
+    assert!(app.marks_writer.is_some());
+    app.add_watch_expression(String::from("after"));
+    app.save_session_for_next_launch().unwrap();
+    assert_eq!(read().watch_expressions, ["before", "after"]);
+    assert!(app.marks_writer.is_none());
+}
+
+#[test]
+fn saved_marks_bind_closed_files_before_f5_and_drop_unmatched_expressions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let script = root.path().join("a.py");
+    let other = root.path().join("b.py");
+    std::fs::write(&script, "x = 1\nprint(x)\nreturn_value = x\n").unwrap();
+    std::fs::write(&other, "run()\n").unwrap();
+    let make_app = || {
+        let mut app = App::new(root.path().to_owned()).unwrap();
+        app.session_dir = Some(store.path().to_owned());
+        app
+    };
+    let mut app = make_app();
+    app.editor.open_pinned(&script).unwrap();
+    app.commit_breakpoint_condition(script.clone(), 2, "x > 0");
+    app.commit_hit_condition(script.clone(), 2, "2");
+    app.commit_logpoint(script.clone(), 3, "return {x}");
+    app.toggle_bookmark_at(2);
+    app.editor.close_tab(0);
+    app.settle_bookmarks();
+    app.editor.open_pinned(&other).unwrap();
+    app.debug_toggle_breakpoint();
+    app.debug.temp_breakpoint = Some((other.clone(), 1));
+    assert!(app.collect_editor_breakpoints().contains_key(&other));
+    assert!(!app.capture_session_state().breakpoints.contains_key(&other));
+    app.save_session_for_next_launch().unwrap();
+
+    std::fs::write(&script, "# comment\nx = 1\nprint(x)\nother_call()\n").unwrap();
+    let mut restored = make_app();
+    restored.editor.open_pinned(&other).unwrap();
+    restored.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut restored));
+    let specs = restored.collect_editor_breakpoints();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[&script].len(), 1);
+    let bp = &specs[&script][0];
+    assert_eq!(bp.line, 3);
+    assert_eq!(bp.condition.as_deref(), Some("x > 0"));
+    assert_eq!(bp.hit_condition.as_deref(), Some("2"));
+    assert!(bp.log_message.is_none());
+    assert_eq!(restored.run_debug.breakpoints.len(), 1);
+    assert_eq!(
+        restored.all_bookmarks()[&script],
+        std::collections::BTreeSet::from([3])
+    );
+    restored.editor.open_in_new_tab(&script).unwrap();
+    restored.settle_bookmarks();
+    assert!(restored.editor.breakpoints[&script].contains(&3));
+    restored.editor.close_tab(1);
+    restored.settle_bookmarks();
+    restored.remove_breakpoint_at(&script, 3);
+    flush_marks(&mut restored);
+    assert!(restored.collect_editor_breakpoints().is_empty());
+    let saved =
+        crate::session_state::SessionState::load(&restored.saved_session_path().unwrap()).unwrap();
+    assert!(saved.breakpoints.is_empty());
+}
+
+#[test]
+fn saved_marks_do_not_evaluate_another_workspaces_watch_after_a_root_switch() {
+    let parent = tempfile::tempdir().unwrap();
+    let old = parent.path().join("old");
+    let next = parent.path().join("next");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&next).unwrap();
+    let saved = parent.path().join("sessions");
+    let mut next_app = App::new(next.clone()).unwrap();
+    next_app.session_dir = Some(saved.clone());
+    next_app.add_watch_expression("next_only".into());
+    next_app.save_session_for_next_launch().unwrap();
+    let file = old.join("a.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    let mut app = App::new(old.clone()).unwrap();
+    app.session_dir = Some(saved.clone());
+    app.editor.open_pinned(&file).unwrap();
+    app.add_watch_expression("old_only".into());
+    app.debug_toggle_breakpoint();
+    app.toggle_bookmark();
+    app.commit_function_breakpoint(String::from("work"));
+    app.change_workspace_root(next.clone());
+    app.settle_workspace_load();
+    assert!(poll_saved_session_until_done(&mut app));
+    assert_eq!(app.watch_exprs, ["next_only"]);
+    assert!(app.all_breakpoints().is_empty());
+    assert!(app.all_bookmarks().is_empty());
+    assert!(app.function_breakpoints.is_empty());
+    app.save_session_for_next_launch().unwrap();
+    let original =
+        crate::session_state::SessionState::load(&crate::session_state::saved_path(&saved, &old))
+            .unwrap();
+    assert_eq!(original.watch_expressions, ["old_only"]);
+    assert_eq!(original.function_breakpoints, ["work"]);
+    assert!(original.breakpoints.contains_key(&file));
+    assert!(original.bookmarks.contains_key(&file));
+}
+
+/// #1049: breakpoints (plain, conditional, hit-count, logpoint, and function)
+/// and bookmarks persist per workspace across restart, survive external edits
+/// by re-anchoring on line text, flush on debounced change even without Ctrl+Q,
+/// and carry across a self-update re-exec handoff.
+#[test]
+fn breakpoints_and_bookmarks_persist_relocate_and_survive_reexec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let a = ws.join("big.py");
+    std::fs::write(
+        &a,
+        "def work(x):\n    y = x + 1\n    z = y * 2\n    return z\n",
+    )
+    .unwrap();
+    let sessions = tmp.path().join("sessions");
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.session_dir = Some(sessions.clone());
+    app.editor.open_pinned(&a).unwrap();
+
+    // Line 2: conditional + hit-count breakpoint; line 3: logpoint; line 4: bookmark.
+    app.commit_breakpoint_condition(a.clone(), 2, "x > 5");
+    app.commit_hit_condition(a.clone(), 2, "3");
+    app.commit_logpoint(a.clone(), 3, "y={y}");
+    app.commit_function_breakpoint(String::from("work"));
+    app.add_watch_expression(String::from("x + y"));
+    app.watch_vals.insert(
+        String::from("x + y"),
+        (String::from("private result"), true),
+    );
+    app.editor.cursor_row = 3;
+    app.toggle_bookmark();
+
+    // Debounced save flushes to disk without requiring Ctrl+Q.
+    flush_marks(&mut app);
+    let saved_path = crate::session_state::saved_path(&sessions, &ws);
+    assert!(saved_path.exists(), "debounced save wrote session file");
+
+    // 1. Self-update re-exec handoff carries all breakpoints & bookmarks in SessionState.
+    let handoff = app.capture_session_state();
+    let mut updated = App::new(ws.clone()).unwrap();
+    let _ = updated.apply_session_state(&handoff);
+    assert_eq!(updated.function_breakpoints, vec!["work"]);
+    assert_eq!(updated.watch_exprs, ["x + y"]);
+    assert!(updated.watch_vals.is_empty());
+    assert_eq!(
+        updated.editor.breakpoints.get(&a),
+        Some(&std::collections::BTreeSet::from([2, 3]))
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_conditions
+            .get(&a)
+            .and_then(|m| m.get(&2))
+            .map(String::as_str),
+        Some("x > 5")
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_hit_conditions
+            .get(&a)
+            .and_then(|m| m.get(&2))
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        updated
+            .editor
+            .breakpoint_logs
+            .get(&a)
+            .and_then(|m| m.get(&3))
+            .map(String::as_str),
+        Some("y={y}")
+    );
+    assert_eq!(updated.editor.bookmarked_lines(), vec![4]);
+    assert_eq!(updated.run_debug.breakpoints.len(), 2);
+
+    // 2. External edit inserts two header lines before reopening: breakpoints
+    // and bookmarks re-anchor by their saved line text to lines 4, 5, and 6.
+    std::fs::write(
+        &a,
+        "# header 1\n# header 2\ndef work(x):\n    y = x + 1\n    z = y * 2\n    return z\n",
+    )
+    .unwrap();
+    let mut reopened = App::new(ws.clone()).unwrap();
+    reopened.session_dir = Some(sessions.clone());
+    reopened.editor.open_pinned(&a).unwrap();
+    reopened.read_saved_session(false);
+    assert!(poll_saved_session_until_done(&mut reopened));
+    assert_eq!(
+        reopened.editor.breakpoints.get(&a),
+        Some(&std::collections::BTreeSet::from([4, 5])),
+        "breakpoints relocated +2 lines with external edit"
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_conditions
+            .get(&a)
+            .and_then(|m| m.get(&4))
+            .map(String::as_str),
+        Some("x > 5")
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_hit_conditions
+            .get(&a)
+            .and_then(|m| m.get(&4))
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        reopened
+            .editor
+            .breakpoint_logs
+            .get(&a)
+            .and_then(|m| m.get(&5))
+            .map(String::as_str),
+        Some("y={y}")
+    );
+    assert_eq!(reopened.editor.bookmarked_lines(), vec![6]);
+    assert_eq!(reopened.function_breakpoints, vec!["work"]);
+    assert_eq!(reopened.watch_exprs, ["x + y"]);
+    assert!(reopened.watch_vals.is_empty());
+    assert!(
+        !std::fs::read_to_string(&saved_path)
+            .unwrap()
+            .contains("private result")
+    );
+    assert_eq!(reopened.run_debug.breakpoints.len(), 2);
 }

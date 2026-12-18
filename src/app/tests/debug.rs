@@ -1824,6 +1824,7 @@ fn debugging_a_test_breaks_at_its_last_failure_and_cleans_up_after() {
         Some(true),
         "the assertion's line carries a breakpoint the user never set"
     );
+    assert!(app.capture_session_state().breakpoints.is_empty());
     // The note rides on whichever launch message the user actually sees:
     // setting it as the status here would be overwritten moments later.
     assert!(
@@ -3481,7 +3482,10 @@ fn breakpoints_list_orders_jumps_removes_and_handles_burst_clicks() {
         app.editor.breakpoints[&a].contains(&1),
         "only that one goes"
     );
-    assert!(!app.editor.breakpoint_conditions[&a].contains_key(&3));
+    assert!(
+        !app.editor.breakpoint_conditions.contains_key(&a),
+        "removing the last condition also removes its empty map"
+    );
     assert_eq!(app.run_debug.breakpoints.len(), 2, "the list follows");
 
     // Two `✕` clicks in one burst remove the two drawn rows, not a shifted row.
@@ -4455,8 +4459,9 @@ fn f5_names_a_project_python_older_than_3_14() {
 /// #864 against a real debugpy: Debug Test at Cursor runs pytest under
 /// the venv nearest the test file, as F5 and Live Run pick it, not only a
 /// workspace-root `.venv`. The only venv here is `svc/venv`, holding a
-/// stand-in `pytest` module that records `sys.prefix`; the root-only lookup
-/// ran a `python3` without it.
+/// stand-in `pytest` module that runs a project helper recording `sys.prefix`.
+/// Its breakpoint is restored from a closed tab (#1049). The root-only
+/// lookup ran a `python3` without the module.
 /// Needs `~/.croft/debug-venv` and a `python3` with `venv`.
 #[test]
 #[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
@@ -4471,17 +4476,29 @@ fn debug_test_at_cursor_runs_pytest_under_the_nearest_venv() {
     std::fs::create_dir_all(&pytest).unwrap();
     std::fs::write(pytest.join("__init__.py"), "").unwrap();
     let main = pytest.join("__main__.py");
-    std::fs::write(&main, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
+    // justMyCode skips the venv's site-packages. Stop in the user's
+    // project, exactly where a real test or one of its helpers lives.
+    std::fs::write(
+        &main,
+        "import runpy\nrunpy.run_path('svc/check_prefix.py')\n",
+    )
+    .unwrap();
+    let helper = svc.join("check_prefix.py");
+    std::fs::write(&helper, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
     let test = svc.join("test_app.py");
     std::fs::write(&test, "def test_prefix():\n    assert True\n").unwrap();
+    let mut initial = App::new(root.clone()).unwrap();
+    initial.editor.open_pinned(&helper).unwrap();
+    initial.debug_toggle_breakpoint_line(3);
+    initial.editor.close_tab(0);
+    initial.settle_bookmarks();
+    let state = initial.capture_session_state();
+    drop(initial);
     let mut app = App::new(root.clone()).unwrap();
+    let _ = app.apply_session_state(&state);
     app.editor.open(&test).unwrap();
     app.editor.cursor_row = 1;
-    app.editor
-        .breakpoints
-        .entry(main.clone())
-        .or_default()
-        .insert(3);
+    assert!(!app.editor.breakpoints.contains_key(&helper));
     app.debug_test_at_cursor();
     let prefix = debug_until_local(&mut app, "prefix", 90);
     let status = app.status.clone();

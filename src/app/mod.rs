@@ -56,6 +56,7 @@ mod review;
 mod right_click;
 mod runners;
 mod save_restore;
+mod saved_marks;
 mod scm;
 mod screencast;
 mod search;
@@ -2435,6 +2436,13 @@ pub struct App {
     /// saved lines: what the last tab holding them left when it closed
     /// (see [`Self::settle_bookmarks`]).
     closed_bookmarks: std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>,
+    /// The breakpoints of files no tab holds breakpoints for any more, on
+    /// their saved lines (#1049).
+    closed_breakpoints:
+        std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>>,
+    /// Coalesce rapid edits into one private workspace state write (#1049).
+    marks_save_due: Option<std::time::Instant>,
+    marks_writer: Option<crate::jobs::Job<anyhow::Result<()>>>,
     /// The tasks backing the open Run Task picker; the picker row `id`
     /// indexes into this list.
     run_tasks: Vec<crate::tasks::Task>,
@@ -4313,6 +4321,9 @@ impl App {
             saved_folders: None,
             saved_session: None,
             closed_bookmarks: std::collections::HashMap::new(),
+            closed_breakpoints: std::collections::HashMap::new(),
+            marks_save_due: None,
+            marks_writer: None,
             run_tasks: Vec::new(),
             last_task: None,
             pending_terminal_warning: false,
@@ -6178,6 +6189,12 @@ impl App {
     fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
         let now = std::time::Instant::now();
         let mut deadline = self.redaction_reveal_until;
+        if self.saved_session.is_none()
+            && self.marks_writer.is_none()
+            && let Some(due) = self.marks_save_due
+        {
+            deadline = Some(deadline.map_or(due, |at| at.min(due)));
+        }
         if self.hot_exit_dir.is_some()
             && (self.unsaved_stamp() != self.hot_exit_written || !self.hot_exit_consumed.is_empty())
         {

@@ -1,0 +1,1 @@
+fix: Croft remembers breakpoints, conditions, hit counts, logpoints, function breakpoints and watch expressions per workspace across restarts and updates. Breakpoints and bookmarks follow their lines through external edits (#1049).
