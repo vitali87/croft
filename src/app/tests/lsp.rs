@@ -4941,6 +4941,11 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let file = a.path().join("a.rs");
     app.lsp.last_seen.insert(file.clone(), 3);
     app.sync_lsp();
+    // The old root's settings are replaced by the new configuration.
+    app.lsp.settings = std::sync::Arc::new(std::collections::BTreeMap::from([(
+        "old".into(),
+        serde_json::json!({}),
+    )]));
     assert!(app.lsp.synced.is_some());
     app.lsp.last_seen.insert(file.clone(), 3);
     app.lsp.semantic_generation_seen.insert(file.clone(), 500);
@@ -4968,6 +4973,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
     let crate::app::language_servers::LspState {
         manager,
+        settings,
         last_seen,
         synced,
         semantic_generation_seen,
@@ -4977,6 +4983,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         question,
         paused_for_build,
     } = &app.lsp;
+    assert!(!settings.contains_key("old"));
     assert_eq!(
         manager.as_ref().map(|m| m.workspace_root().to_path_buf()),
         Some(b.path().to_path_buf()),

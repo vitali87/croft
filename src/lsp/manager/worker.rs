@@ -21,6 +21,7 @@ pub(super) async fn worker_loop(
     servers_restarted: Arc<AtomicBool>,
 ) {
     let mut state = WorkerState {
+        settings: Default::default(),
         workspace_root,
         extra_roots: Vec::new(),
         registry,
@@ -52,6 +53,22 @@ pub(super) async fn worker_loop(
             }
             Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
+            Cmd::Configure(settings) => {
+                if settings != state.settings {
+                    state.settings = settings;
+                    for client in state.clients.values().flatten() {
+                        let next = state.settings.get(client.name.as_str());
+                        if let Err(e) = client.client.lock().await.configure(next) {
+                            log_file::log(&format!(
+                                "lsp[{}] configuration failed: {e}",
+                                client.name
+                            ));
+                        }
+                    }
+                    // Pull-only diagnostics also depend on schema associations.
+                    state.diagnostic_refresh.store(true, Ordering::Relaxed);
+                }
+            }
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
             Cmd::PrewarmWorkspace => state.prewarm_workspace().await,

@@ -172,6 +172,7 @@ pub fn message_is_shown(level: lsp_types::MessageType, text: &str) -> bool {
 }
 
 enum Cmd {
+    Configure(crate::lsp::settings::Settings),
     /// Gracefully shut every server down (LSP `shutdown`+`exit`, then await the
     /// child) and acknowledge on `done`. Sent by `LspManager`'s Drop so servers
     /// exit cleanly instead of being SIGKILLed by `kill_on_drop`.
@@ -971,6 +972,7 @@ enum NoServer {
 }
 
 struct WorkerState {
+    settings: crate::lsp::settings::Settings,
     workspace_root: PathBuf,
     /// Secondary workspace roots (multi-root, #147). Servers stay one
     /// instance per (language, project root); these only widen the bound
