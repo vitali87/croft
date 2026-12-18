@@ -19,6 +19,12 @@ pub(super) fn registered_servers_of(
 }
 
 impl LspManager {
+    /// Send the merged preferences through the worker queue so a server
+    /// started after the reload receives the same snapshot as a live one.
+    pub fn configure(&self, settings: &crate::lsp::settings::Settings) {
+        let _ = self.cmd_tx.send(Cmd::Configure(settings.clone()));
+    }
+
     /// Pre-warm the workspace's evident language servers (VS Code's
     /// `workspaceContains` activation). Inert under test: the suite builds
     /// hundreds of Apps in marker-bearing tempdirs and must never spawn a
@@ -593,6 +599,7 @@ impl WorkerState {
                         &config,
                         root,
                         caps,
+                        self.settings.get(config.name),
                         &extra_path,
                         refresh,
                         inlay_refresh,

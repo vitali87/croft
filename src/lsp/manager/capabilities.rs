@@ -343,6 +343,12 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                 dynamic_registration: Some(true),
                 relative_pattern_support: Some(true),
             }),
+            // Servers pull per-section settings (`workspace/configuration`) and
+            // accept live pushes (`workspace/didChangeConfiguration`) (#1026).
+            configuration: Some(true),
+            did_change_configuration: Some(lsp_types::DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(true),
+            }),
             ..Default::default()
         }),
         // Declare `window.workDoneProgress` so servers stream `$/progress`

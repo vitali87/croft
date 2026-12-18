@@ -161,6 +161,8 @@ pub static SETTINGS: &[Setting] = &[
     // `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
     workspace("languages"),
     user("lsp"),
+    workspace("json_schemas"),
+    workspace("yaml_schemas"),
     workspace("files_encoding"),
     workspace("disable_log_highlight"),
     user("disable_secret_redaction"),
