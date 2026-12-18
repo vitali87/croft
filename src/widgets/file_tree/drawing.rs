@@ -371,8 +371,13 @@ impl FileTree {
 
             let name = node.label_cow();
             // Git-ignored and changed rows colour the *name* only — icons
-            // keep their color, matching VS Code's git decorations.
-            let name_fg = self.name_fg(cx, &node.path);
+            // keep their color, matching VS Code's git decorations. Dangling
+            // symlinks render dimmed (#985).
+            let name_fg = if node.symlink == Some(LinkState::Broken) {
+                mark_fg
+            } else {
+                self.name_fg(cx, &node.path)
+            };
 
             if node.is_dir {
                 let chev = crate::widgets::surface::chevron(cx.theme, node.expanded);
@@ -396,6 +401,9 @@ impl FileTree {
                     Style::default().fg(name_fg).add_modifier(Modifier::BOLD)
                 };
                 painter.put(&name, base);
+                if node.symlink.is_some() {
+                    painter.put(" \u{21aa}", Style::default().fg(mark_fg));
+                }
                 // A collapsed folder hiding an unreviewed agent write shows a
                 // dimmer copy of the file dot (#345), so the lane's changes
                 // stay findable without expanding every folder. Only while
@@ -425,6 +433,9 @@ impl FileTree {
                 painter.put_char(icon.glyph, icon_style);
                 painter.put(" ", icon_style);
                 painter.put(&name, Style::default().fg(name_fg));
+                if node.symlink.is_some() {
+                    painter.put(" \u{21aa}", Style::default().fg(mark_fg));
+                }
                 // The agent-lane dot (#345), AFTER the name rather than
                 // before it: a leading marker would shift every name in the
                 // tree by a column as writes land, so the eye loses the

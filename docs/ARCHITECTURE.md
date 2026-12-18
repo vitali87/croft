@@ -154,7 +154,7 @@ src/
 │   ├── path_filter.rs    the files to include / exclude globs, and the test a path must pass
 │   ├── replace.rs        replacement text with $1, ${name} and Preserve Case; replacing in a line, a text or a file
 │   ├── tests.rs          the search engine's own tests
-│   ├── walk.rs           walking the workspace and streaming each file's hits; searching an unsaved buffer
+│   ├── walk.rs           following workspace links with cycle checks, skipping VCS stores, and searching unsaved buffers before disk aliases
 │   ├── worker.rs         the background search worker, its requests and events, and the typing pause; each search run is numbered and its events carry the number, so the view keeps only the run it shows, and a run stopped part-way ends `Cancelled`, never `Done` (#2608); each scan is a `search-scan` job the worker watches while it waits, so a run whose scan crashed ends `Crashed` (#2611)
 ├── session.rs            the files behind local persistent sessions: per-workspace socket paths (mux, legacy dtach, collab relay, hook, pair records), the start-time sidecar, the liveness probe (a probe that fails because the machine is out of file descriptors or memory counts as alive, so nothing respawns over a live server) and the owner-only socket bind; shared by the session host, collab relay, web view and agent hooks, so it sits below all of them
 ├── session_cli.rs        local session persistence: `croft attach` / `croft ls` run croft under the session host so terminals/LSP/DAP survive closing the window; legacy dtach sessions keep reattaching, and `ls` lists only session sockets, never the relay, hook or pane-host sockets beside them
@@ -521,7 +521,7 @@ src/
     │   ├── fields.rs        the input fields: caret, selection, typing, focus, the Replace and details rows
     │   ├── hit_test.rs      what a click or the pointer lands on: toggles, buttons, fields, result rows
     │   ├── render.rs        drawing the panel and each input field
-    │   ├── replace.rs       Replace All on disk, over the files the hits came from
+    │   ├── replace.rs       Replace All counts and writes each resolved target once, skipping dirty files and paths outside the workspace roots
     │   ├── results.rs       the results list: hits in order, counts, selection, scrolling, the mode toggles
     │   ├── tests.rs         the Search view's own tests
     ├── shortcuts.rs     F1 shortcuts modal: every binding grouped by pane, scrollable
@@ -1227,6 +1227,8 @@ VS Code colour theme import: converts a theme `.json` (JSONC, plus `include` cha
 ### file_tree.rs
 
 An `ignore::WalkBuilder`-backed tree with lazy children, fs-watcher refresh, multi-select, drag-drop, bulk trash, and reveal-path on `Cmd+P` open. `file_tree.rs` keeps the tree itself: `FileTree`, whose private fields every part reads, its constructor, and `Node`, the row it lists. Each feature lives in a file of its own in `file_tree/`.
+
+**Symbolic links (#985).** Listings record whether a row is a link and whether its target exists. Linked directories expand under the alias and compact chains stop at the link. The file index and workspace search keep aliases in results while filtering resolved destinations at link boundaries. Replace All resolves the paths again at confirmation and refreshes clean tabs open through any alias.
 
 **Multi-root ready.** `add_root` appends further workspace roots as depth-0 section rows (`root_paths` enumerates them; `self.root` stays the primary). Every root-special behavior keys on the row's *depth*, not index 0: Collapse All spares all root rows, the delete guard refuses them, and `reveal_path` plus the ignored-set ancestor walk resolve through the owning root (longest prefix, so nested roots pick the deeper one). Sticky ancestors were depth-based already.
 

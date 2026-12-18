@@ -47,6 +47,13 @@ pub use new_and_rename::validate_new_name;
 use new_and_rename::*;
 use sticky::*;
 
+/// Link state captured while listing a folder, so redraw has no disk I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkState {
+    Linked,
+    Broken,
+}
+
 pub struct Node {
     pub path: PathBuf,
     pub depth: usize,
@@ -59,6 +66,7 @@ pub struct Node {
     /// `src/main/java/com/acme` folds 4, and its `path` is the deepest
     /// folder, `acme`, so New File, paste and drop land there.
     pub folded: usize,
+    pub symlink: Option<LinkState>,
 }
 
 impl Node {
@@ -222,6 +230,7 @@ impl FileTree {
                 expanded: true,
                 loaded: false,
                 folded: 0,
+                symlink: None,
             }],
             canon_roots: std::cell::RefCell::new(HashMap::new()),
             selected: 0,

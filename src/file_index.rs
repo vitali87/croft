@@ -241,7 +241,7 @@ pub fn is_path_under_noise_dir(path: &Path) -> bool {
 ///      log files DO get opened (the user's lsp.log lives at
 ///      `~/.croft/lsp.log` but `~/Library/Logs/*` is a reasonable
 ///      Cmd+P target too).
-fn macos_blocked_paths() -> Vec<PathBuf> {
+pub(crate) fn macos_blocked_paths() -> Vec<PathBuf> {
     match std::env::var_os("HOME") {
         Some(home) => macos_blocked_paths_for(&PathBuf::from(home)),
         None => Vec::new(),
@@ -334,6 +334,23 @@ impl Drop for ThreadCollector {
     }
 }
 
+/// Check a followed link at its boundary. Never let an alias of a protected
+/// directory, or a link to a workspace ancestor such as `/`, turn one repo's
+/// index or search into a walk of the user's entire machine. The walker
+/// handles loops inside a linked directory.
+pub(crate) fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Option<PathBuf> {
+    let target = path.canonicalize().ok()?;
+    if target.parent().is_none()
+        || root.starts_with(&target)
+        || blocked
+            .iter()
+            .any(|b| target.starts_with(b) || b.starts_with(&target))
+    {
+        return None;
+    }
+    Some(target)
+}
+
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
 /// the macOS exclusion rules against a fake home without mutating `$HOME`.
 fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
@@ -344,12 +361,16 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
     // (either `b` descends from `root` or `root` already lies inside `b`).
     // Cuts 22 `Path::starts_with` checks per walked entry to 0 for normal repos.
     let active_blocked: Vec<PathBuf> = blocked
-        .into_iter()
+        .iter()
         .filter(|b| b.starts_with(root) || root.starts_with(b))
+        .cloned()
         .collect();
+    let link_root = root.to_path_buf();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
+        // Preserve workspace-relative aliases. `ignore` skips cycles (#985).
+        .follow_links(true)
         // .hidden(false) so user dot-dirs (.croft, .cursor, .config,
         // .continue, .databridge) ARE walked - the user explicitly
         // wants to Cmd+P into them. NOISE_DIR_NAMES below prunes the
@@ -369,6 +390,16 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                 .any(|r| has_component_run(entry.path(), r, root_depth))
             {
                 return false;
+            }
+            if entry.path_is_symlink() {
+                // The fast path's active subset only covers lexical children.
+                // A link can land anywhere, including a normally pruned tree.
+                let Some(target) = linked_target(entry.path(), &link_root, &blocked) else {
+                    return false;
+                };
+                if is_noise_path_under_root(&target, &link_root) {
+                    return false;
+                }
             }
             // Hard-skip macOS app-data containers so readdir does not
             // trip a TCC consent prompt on every launch. starts_with
@@ -392,7 +423,10 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                 Ok(e) => e,
                 Err(_) => return WalkState::Continue,
             };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+            if !entry
+                .file_type()
+                .is_some_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()))
+            {
                 return WalkState::Continue;
             }
             let path = entry.path().to_path_buf();
@@ -771,5 +805,54 @@ mod tests {
             assert!(!has_noise_path_run(Path::new(p), proj), "{p}");
             assert!(!is_path_under_noise_dir(Path::new(p)), "{p}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_file_index_follows_symlinks_skips_blocked_targets_and_survives_cycles() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("ws");
+        let shared = outer.path().join("shared_lib");
+        let blocked = outer.path().join("blocked_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        std::fs::write(shared.join("helpers.py"), "SHARED_MARKER = 1\n").unwrap();
+        std::fs::write(blocked.join("secret.txt"), "secret\n").unwrap();
+        std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+
+        symlink(&shared, root.join("shared")).unwrap();
+        symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+        symlink(
+            outer.path().join("does-not-exist"),
+            root.join("dangling.txt"),
+        )
+        .unwrap();
+        symlink(&root, root.join("self_loop")).unwrap();
+        symlink(outer.path(), root.join("parent_loop")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/secret"), "hidden").unwrap();
+        symlink(root.join(".git"), root.join("repo-data")).unwrap();
+        symlink(&blocked, root.join("to_blocked")).unwrap();
+
+        let blocked_canon = std::fs::canonicalize(&blocked).unwrap();
+        let idx = build_file_index_with_blocked(&root, vec![blocked_canon]);
+        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
+        assert!(rels.contains(&"shared/helpers.py"), "{rels:?}");
+        assert!(rels.contains(&"link.txt"), "{rels:?}");
+        assert!(rels.contains(&"target.txt"), "{rels:?}");
+        assert!(!rels.contains(&"dangling.txt"), "{rels:?}");
+        assert!(
+            !rels
+                .iter()
+                .any(|r| r.contains("secret") || r.starts_with("parent_loop/")),
+            "{rels:?}"
+        );
+        assert!(
+            !rels.iter().any(|r| r.contains("to_blocked")),
+            "symlink pointing to blocked dir must be skipped: {rels:?}"
+        );
     }
 }

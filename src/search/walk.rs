@@ -172,10 +172,21 @@ pub fn search_workspace_streaming_filtered<F>(
     // lists them. `hidden(true)` skipped every dot-entry, whole `.github`
     // tree included. A repository's own store stays out, as VS Code's
     // default `files.exclude` keeps it out.
+    let blocked = crate::file_index::macos_blocked_paths();
+    let link_root = root.to_path_buf();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
+        // Keep the alias in results and let `ignore` break cycles (#985).
+        .follow_links(true)
         .hidden(false)
-        .filter_entry(|entry| entry.depth() == 0 || !is_vcs_store(entry.file_name()))
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 { return true; }
+            if is_vcs_store(entry.file_name()) { return false; }
+            if !entry.path_is_symlink() { return true; }
+            crate::file_index::linked_target(entry.path(), &link_root, &blocked).is_some_and(|target| {
+                !target.components().any(|p| is_vcs_store(p.as_os_str()))
+            })
+        })
         .build_parallel();
     let root = root.to_path_buf();
     let skip_names: Arc<HashSet<std::ffi::OsString>> = Arc::new(
@@ -202,7 +213,10 @@ pub fn search_workspace_streaming_filtered<F>(
                 Ok(e) => e,
                 Err(_) => return WalkState::Continue,
             };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+            if !entry
+                .file_type()
+                .is_some_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()))
+            {
                 return WalkState::Continue;
             }
             let path = entry.path();
@@ -212,10 +226,11 @@ pub fn search_workspace_streaming_filtered<F>(
             }
             // Dirty files are searched from their in-memory buffer elsewhere;
             // skip the stale disk copy. Only pay the canonicalize syscall when
-            // the file shares a basename with a dirty buffer.
+            // a file shares a basename with a dirty buffer or is itself a link.
             if !skip.is_empty()
                 && (skip.contains(path)
-                    || (path.file_name().is_some_and(|n| skip_names.contains(n))
+                    || ((entry.path_is_symlink()
+                        || path.file_name().is_some_and(|n| skip_names.contains(n)))
                         && path.canonicalize().is_ok_and(|canon| skip.contains(&canon))))
             {
                 return WalkState::Continue;

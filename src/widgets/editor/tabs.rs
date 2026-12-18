@@ -259,7 +259,14 @@ impl EditorTabs {
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            if !paths.contains(path.as_path()) || skip(&path) {
+            // Replace All writes each resolved target once, while a tab
+            // may be open under any of its workspace aliases (#985).
+            if skip(&path)
+                || !(paths.contains(path.as_path())
+                    || path
+                        .canonicalize()
+                        .is_ok_and(|p| paths.contains(p.as_path())))
+            {
                 continue;
             }
             if ed.reload_from_disk().is_ok() {
