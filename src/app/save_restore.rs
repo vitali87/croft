@@ -2273,6 +2273,57 @@ impl App {
             .max()
     }
 
+    /// Earliest instant at which `afterDelay` auto-save becomes due for any
+    /// eligible dirty buffer across every split, or `None` when none is armed.
+    pub(super) fn next_auto_save_deadline(&self) -> Option<std::time::Instant> {
+        if !self.auto_save {
+            return None;
+        }
+        let guest = self.is_collab_guest();
+        let root = &self.tree.root;
+        self.editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .filter(|e| {
+                e.dirty
+                    && e.path.is_some()
+                    && !e.scratch
+                    && !e.has_non_text_view()
+                    && !e.disk_conflict
+                    && !e.deleted_on_disk()
+                    && !e.encoding_loss
+                    && !e.write_protected
+                    && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
+                    && !(guest
+                        && e.path
+                            .as_ref()
+                            .is_some_and(|p| collab_file_key(root, p).is_some()))
+            })
+            .filter_map(|e| e.last_edit_at.map(|t| t + Self::AUTO_SAVE_DELAY))
+            .min()
+    }
+
+    /// Instant at which [`Self::tick_hot_exit`] next needs to run to write,
+    /// retry, or clean up a crash-recovery backup, or `None` when backups are
+    /// disabled or already up to date.
+    pub(super) fn next_hot_exit_deadline(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.hot_exit_dir.as_ref()?;
+        let stamp = self.unsaved_stamp();
+        if stamp == self.hot_exit_written && self.hot_exit_consumed.is_empty() {
+            return None;
+        }
+        // The backup waits for both the newest edit and any retry delay.
+        Some(
+            self.newest_unsaved_edit()
+                .map(|edit| edit + Self::HOT_EXIT_DELAY)
+                .max(self.hot_exit_retry_at)
+                .unwrap_or(now),
+        )
+    }
+
     /// This croft's hot-exit backup file for its workspace, when it keeps
     /// backups at all.
     pub(super) fn hot_exit_path(&self) -> Option<PathBuf> {

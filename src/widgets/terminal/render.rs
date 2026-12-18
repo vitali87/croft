@@ -156,56 +156,73 @@ impl Widget for &mut PtyTerminal {
             })
         })();
         if let Some(mut key) = pane_key_opt
-            && self.render_scratch.pane_cache_key.is_some()
+            && let Some(cached) = self.render_scratch.pane_cache_key
         {
-            let (alt_now, disp_now, cur_vis_now, cur_pt_now, scroll_anchor_now) = {
-                let term = self.term.lock();
-                let alt = term.mode().contains(TermMode::ALT_SCREEN);
-                let disp = term.grid().display_offset();
-                let cur_vis = term.mode().contains(TermMode::SHOW_CURSOR) && self.focused;
-                let cur_pt = term.grid().cursor.point;
-                let anchor = if alt {
-                    0
-                } else {
-                    self.clock_now(&term) - disp as i64
-                };
-                (alt, disp, cur_vis, cur_pt, anchor)
-            };
-            key.display_offset = disp_now;
-            key.alt_screen = alt_now;
-            key.cursor_visible = cur_vis_now;
-            key.cursor_line = cur_pt_now.line.0;
-            key.cursor_col = cur_pt_now.column.0;
             let expected_cells = usize::from(area.width) * usize::from(area.height);
-            if self.render_scratch.pane_cache_key == Some(key)
+            // Compare every non-`term` field BEFORE locking `self.term` so
+            // streaming PTY frames (`pty_gen` changed) or focus/area/theme
+            // changes never acquire `FairMutex` just to discover a cache miss.
+            let non_term_matches = cached.area == key.area
+                && cached.pty_gen == key.pty_gen
+                && cached.focused == key.focused
+                && cached.focus_gradient == key.focus_gradient
+                && cached.theme == key.theme
+                && cached.accent == key.accent
+                && cached.show_timestamps == key.show_timestamps
+                && cached.reveal_redactions == key.reveal_redactions
+                && cached.trigger_ptr == key.trigger_ptr
+                && cached.progress == key.progress
+                && cached.marks_len == key.marks_len
+                && cached.line_times_len == key.line_times_len
+                && cached.palette == key.palette
                 && self.render_scratch.pane_cache_badge.as_deref() == self.accent_badge.as_deref()
-                && self.render_scratch.pane_cache_cells.len() == expected_cells
-            {
-                let w = usize::from(area.width);
-                let buf_area = buf.area;
-                let buf_w = usize::from(buf_area.width);
-                if area.x >= buf_area.x
-                    && area.y >= buf_area.y
-                    && area.right() <= buf_area.right()
-                    && area.bottom() <= buf_area.bottom()
-                {
-                    for row in 0..usize::from(area.height) {
-                        let dst_start = usize::from(area.y - buf_area.y) * buf_w
-                            + row * buf_w
-                            + usize::from(area.x - buf_area.x);
-                        let src_start = row * w;
-                        buf.content[dst_start..dst_start + w].clone_from_slice(
-                            &self.render_scratch.pane_cache_cells[src_start..src_start + w],
-                        );
+                && self.render_scratch.pane_cache_cells.len() == expected_cells;
+            if non_term_matches {
+                let (alt_now, disp_now, cur_vis_now, cur_pt_now, scroll_anchor_now) = {
+                    let term = self.term.lock();
+                    let alt = term.mode().contains(TermMode::ALT_SCREEN);
+                    let disp = term.grid().display_offset();
+                    let cur_vis = term.mode().contains(TermMode::SHOW_CURSOR) && self.focused;
+                    let cur_pt = term.grid().cursor.point;
+                    let anchor = if alt {
+                        0
+                    } else {
+                        self.clock_now(&term) - disp as i64
+                    };
+                    (alt, disp, cur_vis, cur_pt, anchor)
+                };
+                key.display_offset = disp_now;
+                key.alt_screen = alt_now;
+                key.cursor_visible = cur_vis_now;
+                key.cursor_line = cur_pt_now.line.0;
+                key.cursor_col = cur_pt_now.column.0;
+                if cached == key {
+                    let w = usize::from(area.width);
+                    let buf_area = buf.area;
+                    let buf_w = usize::from(buf_area.width);
+                    if area.x >= buf_area.x
+                        && area.y >= buf_area.y
+                        && area.right() <= buf_area.right()
+                        && area.bottom() <= buf_area.bottom()
+                    {
+                        for row in 0..usize::from(area.height) {
+                            let dst_start = usize::from(area.y - buf_area.y) * buf_w
+                                + row * buf_w
+                                + usize::from(area.x - buf_area.x);
+                            let src_start = row * w;
+                            buf.content[dst_start..dst_start + w].clone_from_slice(
+                                &self.render_scratch.pane_cache_cells[src_start..src_start + w],
+                            );
+                        }
+                        self.last_area = area;
+                        self.last_inner = self.render_scratch.pane_cache_inner;
+                        self.redacted_on_screen = self.render_scratch.pane_cache_redacted;
+                        if !alt_now && self.last_inner.height >= 4 {
+                            self.render_scratch.last_scroll_frame =
+                                Some((self.last_inner, scroll_anchor_now));
+                        }
+                        return;
                     }
-                    self.last_area = area;
-                    self.last_inner = self.render_scratch.pane_cache_inner;
-                    self.redacted_on_screen = self.render_scratch.pane_cache_redacted;
-                    if !alt_now && self.last_inner.height >= 4 {
-                        self.render_scratch.last_scroll_frame =
-                            Some((self.last_inner, scroll_anchor_now));
-                    }
-                    return;
                 }
             }
         }
@@ -261,8 +278,18 @@ impl Widget for &mut PtyTerminal {
         } else if self.focused && self.focus_gradient && self.accent.is_none() {
             crate::gradient::paint_gradient_box_heavy(buf, area);
         }
-        let alt_screen_now = self.term.lock().mode().contains(TermMode::ALT_SCREEN);
-        let ts_gutter = timestamp_gutter_width(self.show_timestamps, alt_screen_now, inner.width);
+        // Only lock `self.term` for the pre-resize alt-screen check when the
+        // timestamps gutter is enabled; otherwise `ts_gutter` is always 0.
+        let alt_screen_now = if self.show_timestamps {
+            Some(self.term.lock().mode().contains(TermMode::ALT_SCREEN))
+        } else {
+            None
+        };
+        let ts_gutter = timestamp_gutter_width(
+            self.show_timestamps,
+            alt_screen_now.unwrap_or(false),
+            inner.width,
+        );
         let cols = inner.width.saturating_sub(ts_gutter);
         let rows = inner.height;
         self.last_area = area;
@@ -299,30 +326,34 @@ impl Widget for &mut PtyTerminal {
             self.resize_for_gutter(cols, rows);
         }
 
-        // Snapshot before taking the term lock: command_decorations locks
-        // the term itself and FairMutex is not reentrant.
-        let decorations = self.command_decorations();
         // Trigger set snapshot for the highlight pass (cheap Arc clone).
         let trigger_set = self.triggers.lock().unwrap().clone();
 
-        let term = self.term.lock();
+        let mut term = self.term.lock();
+        let decorations = self.command_decorations_locked(&mut term);
         // Annotation spans at their current grid lines, translated by the
         // scroll clock (same anchor as selections — history growth
         // saturates and froze these in long-lived panes). None while an
         // alt-screen app owns the viewport: the spans name primary-screen
         // rows, and painting them over vim/htop content is chart junk.
-        let ann_spans: Vec<(i32, u16, u16)> = if term.mode().contains(TermMode::ALT_SCREEN) {
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        let clock_now = self.clock_now(&term);
+        let ann_spans: Vec<(i32, u16, u16)> = if alt_screen {
             Vec::new()
         } else {
-            let ann_now = self.clock_now(&term);
             self.annotations
                 .iter()
-                .map(|a| (a.line_rec - (ann_now - a.clock_rec) as i32, a.start, a.len))
+                .map(|a| {
+                    (
+                        a.line_rec - (clock_now - a.clock_rec) as i32,
+                        a.start,
+                        a.len,
+                    )
+                })
                 .collect()
         };
         let display_offset = term.grid().display_offset();
         let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR) && self.focused;
-        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
         let cursor_point = term.grid().cursor.point;
         // The cursor is in absolute grid coords (Line is 0..rows in alt
         // screen, can wander into negative scrollback in normal screen).
@@ -342,14 +373,14 @@ impl Widget for &mut PtyTerminal {
         let hint_drift: i32 = self
             .hints
             .as_ref()
-            .map_or(0, |(c0, _)| (self.clock_now(&term) - c0) as i32);
+            .map_or(0, |(c0, _)| (clock_now - c0) as i32);
 
         // The active find match, re-based to the current clock the same way
         // (its stored line drifts by exactly the rows scrolled since it was
         // anchored, so the bright cell stays glued to its text).
         let active_match: Option<(i32, usize, usize)> = self
             .current_match
-            .map(|(c0, l, c, n)| (l - (self.clock_now(&term) - c0) as i32, c, n));
+            .map(|(c0, l, c, n)| (l - (clock_now - c0) as i32, c, n));
 
         let reveal_redactions = self.reveal_redactions;
         let pty_gen = self.pty_output_bytes.load(Ordering::Acquire);
@@ -378,8 +409,8 @@ impl Widget for &mut PtyTerminal {
         // highlight's amber tint rather than once per cell.
         let tones = crate::theme::tones(self.theme);
         let grid = term.grid();
+        let mut sym_buf = String::new();
         for y in 0..rows {
-            let mut sym_buf = String::new();
             // Find matches on this row once, then paint them per cell below.
             // Match positions are char indices in the spacer-skipped row text
             // (the same text the find bar searched); the colmap translates
@@ -712,6 +743,65 @@ impl Widget for &mut PtyTerminal {
                 target.set_style(style);
             }
         }
+        // Snapshot the minimal grid-dependent state needed by timestamps and
+        // sticky command headers, then drop `term` immediately so progress
+        // painting, `localtime_r`, decoration painting, and the pane-cache
+        // cell copy do not hold the PTY reader's `FairMutex`.
+        let skip_ts_rows: Vec<bool> = if ts_gutter > 0 && !alt_screen {
+            let mut skip = vec![false; rows as usize];
+            for (y, flag) in skip.iter_mut().enumerate() {
+                let row_line_idx = (y as i32) - (display_offset as i32);
+                if row_line_idx > cursor_point.line.0 {
+                    *flag = (0..cols).all(|col| {
+                        let ch =
+                            term.grid()[Point::new(Line(row_line_idx), Column(col as usize))].c;
+                        ch == ' ' || ch == '\0'
+                    });
+                }
+            }
+            skip
+        } else {
+            Vec::new()
+        };
+        let sticky_header_text: Option<String> = if display_offset > 0
+            && !alt_screen
+            && rows > 0
+            && inner.width > 4
+        {
+            let top_row = -(display_offset as i32);
+            let cols_last = term.columns().saturating_sub(1);
+            decorations
+                .iter()
+                .find(|d| d.line < top_row && d.output_start <= top_row && top_row < d.output_end)
+                .and_then(|d| {
+                    let (l, c) = d.input?;
+                    (d.output_start > l).then(|| {
+                        extract_visible_selection_text(&term, l, c, d.output_start - 1, cols_last)
+                    })
+                })
+                .or_else(|| {
+                    let ms = self.marks.lock().unwrap();
+                    let running = ms.last().is_some_and(|m| {
+                        matches!(m.kind, crate::shell_integration::OscEvent::CommandStart)
+                    });
+                    if !running {
+                        return None;
+                    }
+                    let last = ms.last().unwrap();
+                    let c_line = last.line_rec - (clock_now - last.clock_rec) as i32;
+                    (c_line < top_row).then(|| last_command_input_text(&term, &ms, clock_now).0)
+                })
+                .filter(|t| !t.trim().is_empty())
+        } else {
+            None
+        };
+        let scroll_anchor = if !alt_screen {
+            clock_now - display_offset as i64
+        } else {
+            0
+        };
+        drop(term);
+
         if !trig_cache_hit {
             self.render_scratch.cached_key = Some(cache_key);
             self.render_scratch.cached_redacted_spans = redacted_spans;
@@ -788,30 +878,19 @@ impl Widget for &mut PtyTerminal {
                     cell.set_style(gutter_base);
                 }
             }
-            // Row ids are `clock + grid line` — content-stable through
-            // scrollback saturation, matching the reader thread's stamps.
-            // Clock before line_times: the shared lock order is
-            // term → clock → line_times (see [`ScrollClock`]).
-            let clock_now = self.clock_now(&term);
+            // Snapshot timestamps under `line_times` only, then format via
+            // stack-allocated `hhmmss_bytes` with zero heap allocations.
             let lt = self.line_times.lock().unwrap();
             for y in 0..rows {
-                let row_line_idx = (y as i32) - (display_offset as i32);
-                let row_blank = (0..cols).all(|col| {
-                    let ch = term.grid()[Point::new(Line(row_line_idx), Column(col as usize))].c;
-                    ch == ' ' || ch == '\0'
-                });
-                if row_blank && row_line_idx > cursor_point.line.0 {
+                if skip_ts_rows[y as usize] {
                     continue;
                 }
+                let row_line_idx = (y as i32) - (display_offset as i32);
                 let abs = clock_now + row_line_idx as i64;
                 let Some(&ms) = lt.get(&abs) else { continue };
                 let prev = lt.range(..abs).next_back().map(|(_, &v)| v);
                 let stalled = prev.is_some_and(|p| ms.saturating_sub(p) >= STALL_GAP_MS);
-                let mut text = hhmmss(ms);
-                if stalled {
-                    text = format!("\u{26a0} {text}");
-                }
-                let tw = text.chars().count() as u16;
+                let tw: u16 = if stalled { 10 } else { 8 };
                 if tw > ts_gutter {
                     continue;
                 }
@@ -821,11 +900,23 @@ impl Widget for &mut PtyTerminal {
                 } else {
                     self.theme.ui(Color::Rgb(0x5b, 0x64, 0x72))
                 };
-                for (j, c) in text.chars().enumerate() {
-                    let cell = &mut buf[(x0 + j as u16, inner.y + y)];
-                    let mut tmpc = [0u8; 4];
-                    cell.set_symbol(c.encode_utf8(&mut tmpc));
-                    cell.set_style(gutter_base.fg(fg));
+                let style = gutter_base.fg(fg);
+                let mut col = x0;
+                if stalled {
+                    buf[(col, inner.y + y)]
+                        .set_symbol("\u{26a0}")
+                        .set_style(style);
+                    buf[(col + 1, inner.y + y)].set_symbol(" ").set_style(style);
+                    col += 2;
+                }
+                let bytes = hhmmss_bytes(ms);
+                for (j, &b) in bytes.iter().enumerate() {
+                    let s = [b];
+                    // SAFETY: `hhmmss_bytes` emits only ASCII digits, `:` or `-`.
+                    let sym = unsafe { std::str::from_utf8_unchecked(&s) };
+                    buf[(col + j as u16, inner.y + y)]
+                        .set_symbol(sym)
+                        .set_style(style);
                 }
             }
         }
@@ -856,71 +947,43 @@ impl Widget for &mut PtyTerminal {
         // top row with the scroll depth. Finished commands resolve through
         // the decoration spans; the still-running one through the newest
         // CommandStart mark. Unpins the instant the top row leaves the span.
-        if display_offset > 0 && !alt_screen && rows > 0 && inner.width > 4 {
-            let top_row = -(display_offset as i32);
-            let cols_last = term.columns().saturating_sub(1);
-            let header = decorations
-                .iter()
-                .find(|d| d.line < top_row && d.output_start <= top_row && top_row < d.output_end)
-                .and_then(|d| {
-                    let (l, c) = d.input?;
-                    (d.output_start > l).then(|| {
-                        extract_visible_selection_text(&term, l, c, d.output_start - 1, cols_last)
-                    })
-                })
-                .or_else(|| {
-                    let ms = self.marks.lock().unwrap();
-                    let running = ms.last().is_some_and(|m| {
-                        matches!(m.kind, crate::shell_integration::OscEvent::CommandStart)
-                    });
-                    if !running {
-                        return None;
-                    }
-                    let now = self.clock_now(&term);
-                    let last = ms.last().unwrap();
-                    let c_line = last.line_rec - (now - last.clock_rec) as i32;
-                    (c_line < top_row).then(|| last_command_input_text(&term, &ms, now).0)
-                })
-                .filter(|t| !t.trim().is_empty());
-            if let Some(text) = header {
-                // Croft Loch pins the command on the raised surface in body
-                // text, the scroll depth muted: a quiet card, not a banner.
-                let tones = crate::theme::tones(self.theme);
-                let bg = tones.map_or(self.theme.ui(Color::Rgb(0x25, 0x2b, 0x36)), |t| t.raised());
-                let command_style = match tones {
-                    Some(t) => Style::default().fg(t.text()).bg(bg),
-                    None => Style::default()
-                        .fg(self.theme.ui(Color::Rgb(0xec, 0xf0, 0xf4)))
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                };
-                let depth_fg =
-                    tones.map_or(self.theme.ui(Color::Rgb(0x8b, 0x93, 0xa1)), |t| t.muted());
-                for x in 0..inner.width {
-                    let cell = &mut buf[(inner.x + x, inner.y)];
-                    cell.set_symbol(" ");
-                    cell.set_style(Style::default().bg(bg));
-                }
-                // A multi-row command (soft-wrapped or a quoted/heredoc
-                // newline) arrives with its rows joined by '\n'; a cell must
-                // never hold ANY control char, so the whole class maps to
-                // spaces, not just the row join.
-                let label: String = format!("\u{25b6} {}", text.trim())
-                    .chars()
-                    .map(|c| if c.is_control() { ' ' } else { c })
-                    .collect();
-                let max_w = inner.width.saturating_sub(2) as usize;
-                let (xw, _) = buf.set_stringn(inner.x + 1, inner.y, &label, max_w, command_style);
-                let right = format!(" \u{2191} {display_offset} ");
-                let rw = right.chars().count() as u16;
-                if xw + rw < inner.x + inner.width {
-                    let x0 = inner.x + inner.width - rw;
-                    for (j, ch) in right.chars().enumerate() {
-                        let cell = &mut buf[(x0 + j as u16, inner.y)];
-                        let mut tmpc = [0u8; 4];
-                        cell.set_symbol(ch.encode_utf8(&mut tmpc));
-                        cell.set_style(Style::default().fg(depth_fg).bg(bg));
-                    }
+        if let Some(text) = sticky_header_text {
+            // Croft Loch pins the command on the raised surface in body
+            // text, the scroll depth muted: a quiet card, not a banner.
+            let tones = crate::theme::tones(self.theme);
+            let bg = tones.map_or(self.theme.ui(Color::Rgb(0x25, 0x2b, 0x36)), |t| t.raised());
+            let command_style = match tones {
+                Some(t) => Style::default().fg(t.text()).bg(bg),
+                None => Style::default()
+                    .fg(self.theme.ui(Color::Rgb(0xec, 0xf0, 0xf4)))
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            };
+            let depth_fg = tones.map_or(self.theme.ui(Color::Rgb(0x8b, 0x93, 0xa1)), |t| t.muted());
+            for x in 0..inner.width {
+                let cell = &mut buf[(inner.x + x, inner.y)];
+                cell.set_symbol(" ");
+                cell.set_style(Style::default().bg(bg));
+            }
+            // A multi-row command (soft-wrapped or a quoted/heredoc
+            // newline) arrives with its rows joined by '\n'; a cell must
+            // never hold ANY control char, so the whole class maps to
+            // spaces, not just the row join.
+            let label: String = format!("\u{25b6} {}", text.trim())
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let max_w = inner.width.saturating_sub(2) as usize;
+            let (xw, _) = buf.set_stringn(inner.x + 1, inner.y, &label, max_w, command_style);
+            let right = format!(" \u{2191} {display_offset} ");
+            let rw = right.chars().count() as u16;
+            if xw + rw < inner.x + inner.width {
+                let x0 = inner.x + inner.width - rw;
+                for (j, ch) in right.chars().enumerate() {
+                    let cell = &mut buf[(x0 + j as u16, inner.y)];
+                    let mut tmpc = [0u8; 4];
+                    cell.set_symbol(ch.encode_utf8(&mut tmpc));
+                    cell.set_style(Style::default().fg(depth_fg).bg(bg));
                 }
             }
         }
@@ -943,26 +1006,27 @@ impl Widget for &mut PtyTerminal {
                 }
             }
             if self.last_inner.height >= 4 && self.theme.ambient_glow().is_none() {
-                let anchor = self.clock_now(&term) - display_offset as i64;
                 if let Some((prev_rect, prev_anchor)) = prev_scroll_frame
                     && prev_rect == self.last_inner
-                    && prev_anchor != anchor
+                    && prev_anchor != scroll_anchor
                 {
-                    let delta =
-                        (anchor - prev_anchor).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    let delta = (scroll_anchor - prev_anchor)
+                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32;
                     self.render_scratch.pending_scroll_hint =
                         Some(crate::ansi_backend::ScrollHint {
                             rect: self.last_inner,
                             delta,
                         });
                 }
-                self.render_scratch.last_scroll_frame = Some((self.last_inner, anchor));
+                self.render_scratch.last_scroll_frame = Some((self.last_inner, scroll_anchor));
             }
         }
         // Snapshot the rendered pane cells into the retained pane cache if this
         // render was cache-eligible and no newer PTY bytes arrived mid-render.
+        let alt_screen_matches = alt_screen_now.is_none_or(|a| a == alt_screen);
         if let Some(mut key) = pane_key_opt
-            && alt_screen_now == alt_screen
+            && alt_screen_matches
         {
             // Re-stamp with the post-lock values (e.g. if `resize` ran above).
             key.pty_gen = pty_gen;
