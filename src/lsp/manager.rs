@@ -60,6 +60,7 @@ pub use completion::InlineCompletionResult;
 pub use completion::InlineItem;
 pub use completion::ListedItem;
 pub use completion::SignatureInfo;
+pub use completion::SignatureSource;
 use completion::*;
 pub use decorations::ColorItem;
 pub use decorations::DocumentLinkItem;
@@ -276,6 +277,7 @@ enum Cmd {
         path: PathBuf,
         line: u32,
         character: u32,
+        previous: Option<(SignatureSource, usize)>,
     },
     RequestHover {
         request_id: u64,
