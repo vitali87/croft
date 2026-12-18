@@ -56,6 +56,8 @@ pub struct CompletionPopup {
     pub items: Vec<CompletionItem>,
     pub prefix: String,
     pub selected: usize,
+    /// Compute ranking only when a list arrives or the typed word changes.
+    visible: Vec<usize>,
     pub anchor: (u16, u16),
     pub path: PathBuf,
     pub request_id: u64,
@@ -73,39 +75,68 @@ impl CompletionPopup {
         path: PathBuf,
         request_id: u64,
     ) -> Self {
-        Self {
+        let mut popup = Self {
             items,
             prefix,
+            visible: Vec::new(),
             selected: 0,
             anchor,
             path,
             request_id,
             theme: crate::theme::Theme::default(),
             docs: Default::default(),
-        }
+        };
+        popup.refilter();
+        popup
     }
 
     pub fn set_prefix(&mut self, prefix: String) {
         self.prefix = prefix;
-        self.selected = 0;
+        self.refilter();
     }
 
-    pub fn visible_indices(&self) -> Vec<usize> {
-        if self.prefix.is_empty() {
-            return (0..self.items.len()).collect();
-        }
-        let needle = self.prefix.to_ascii_lowercase();
-        (0..self.items.len())
-            .filter(|&i| matches_typed(&self.items[i], &needle))
-            .collect()
+    fn refilter(&mut self) {
+        let mut matches: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, item)| {
+                let text = filter_haystack(item, &self.prefix);
+                let score = match_score(text, &self.prefix, |_| {})?;
+                // rust-analyzer gives trim() and trim_matches(…) the same
+                // sortText in varying order. On a tie prefer less to type.
+                let sort = item.sort_text.as_deref().map(|key| {
+                    (
+                        key,
+                        if self.prefix.is_empty() {
+                            0
+                        } else {
+                            text.chars().count()
+                        },
+                    )
+                });
+                Some((item.deprecated, score, sort.is_none(), sort, i))
+            })
+            .collect();
+        // Original index is the last tie-break, including for local words
+        // which already arrive in proximity order.
+        matches.sort_unstable();
+        self.visible.clear();
+        self.visible
+            .extend(matches.into_iter().map(|(_, _, _, _, i)| i));
+        self.selected = self
+            .visible
+            .iter()
+            .position(|&i| self.items[i].preselect && !self.items[i].deprecated)
+            .unwrap_or(0);
+    }
+
+    pub fn visible_indices(&self) -> &[usize] {
+        &self.visible
     }
 
     pub fn visible_is_empty(&self) -> bool {
-        if self.prefix.is_empty() {
-            return self.items.is_empty();
-        }
-        let needle = self.prefix.to_ascii_lowercase();
-        !self.items.iter().any(|item| matches_typed(item, &needle))
+        self.visible.is_empty()
     }
 
     pub fn move_up(&mut self) {
@@ -419,41 +450,56 @@ fn kind_ink(kind: Option<lsp_types::CompletionItemKind>, theme: crate::theme::Th
     crate::gradient::rgb_color(rgb)
 }
 
-/// `label` as a `surfaces` row draws it: the part the typed `prefix`
-/// matched (case-insensitively, from the start) in the accent, the rest in
-/// `ink`. A label the prefix does not open (a match on its filter text)
-/// stays one span.
+/// Emphasise matching letters at their actual positions. A match on a
+/// distinct filter text may have no corresponding letters in the label.
 fn label_spans(
     label: &str,
     prefix: &str,
     ink: Color,
     t: crate::theme::Tones,
 ) -> Vec<Span<'static>> {
-    let n = prefix.chars().count();
-    let head: String = label.chars().take(n).collect();
-    if n == 0 || head.chars().count() < n || !head.eq_ignore_ascii_case(prefix) {
-        return vec![Span::styled(label.to_string(), Style::default().fg(ink))];
+    let mut matched = Vec::new();
+    let normal = Style::default().fg(ink);
+    if prefix.is_empty() || match_score(label, prefix, |at| matched.push(at)).is_none() {
+        return vec![Span::styled(label.to_string(), normal)];
     }
-    let tail: String = label.chars().skip(n).collect();
-    vec![
-        Span::styled(
-            head,
-            Style::default().fg(t.accent()).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(tail, Style::default().fg(ink)),
-    ]
+    let accent = Style::default().fg(t.accent()).add_modifier(Modifier::BOLD);
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    for at in matched {
+        if at > end {
+            if start < end {
+                spans.push(Span::styled(label[start..end].to_string(), accent));
+            }
+            spans.push(Span::styled(label[end..at].to_string(), normal));
+            start = at;
+        }
+        end = at + label[at..].chars().next().unwrap().len_utf8();
+    }
+    spans.push(Span::styled(label[start..end].to_string(), accent));
+    if end < label.len() {
+        spans.push(Span::styled(label[end..].to_string(), normal));
+    }
+    spans
 }
 
 impl Widget for &CompletionPopup {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let visible = self.visible_indices();
         let tones = crate::theme::tones(self.theme);
+        // A server can return thousands of rows. Materialise the slice
+        // the list actually shows, keeping the chosen item in view.
+        let shown = usize::from(area.height.saturating_sub(2));
+        let start = self.selected.saturating_add(1).saturating_sub(shown);
         // Inside the borders, after the kind glyph: what a row has for its
         // label and detail.
         let row_room = area.width.saturating_sub(2 + 3);
         let items: Vec<ListItem> = visible
             .iter()
             .enumerate()
+            .skip(start)
+            .take(shown)
             .map(|(row, &i)| {
                 let item = &self.items[i];
                 let kind_glyph = kind_glyph(item.kind);
@@ -479,6 +525,11 @@ impl Widget for &CompletionPopup {
                         Span::raw(item.label.clone()),
                     ],
                 };
+                if item.deprecated {
+                    for span in spans.iter_mut().skip(1) {
+                        span.style = span.style.add_modifier(Modifier::CROSSED_OUT);
+                    }
+                }
                 // A detail too long for the row ends in `…` rather than at
                 // the border (#1527); the details pane has it whole.
                 let room = row_room.saturating_sub(cells(&item.label) + 2);
@@ -529,7 +580,7 @@ impl Widget for &CompletionPopup {
 
         Widget::render(Clear, area, buf);
         let mut state = ListState::default();
-        state.select(Some(self.selected));
+        state.select(Some(self.selected.saturating_sub(start)));
         StatefulWidget::render(list, area, buf, &mut state);
         if tones.is_some() {
             // The list never takes the caret from the editor (typing goes
@@ -544,8 +595,7 @@ impl Widget for &CompletionPopup {
             surface::paint_overlay_frame(buf, area, self.theme);
         }
         if let Some(t) = tones {
-            let shown = usize::from(area.height.saturating_sub(2));
-            let row = self.selected.checked_sub(state.offset());
+            let row = self.selected.checked_sub(start + state.offset());
             if let Some(row) = row.filter(|&r| r < shown && self.selected < visible.len()) {
                 let rect = Rect {
                     x: area.x,
@@ -559,29 +609,66 @@ impl Widget for &CompletionPopup {
     }
 }
 
-/// Whether `item` survives the typed word `needle` (lower-cased): its
-/// filter text starts with it, or does once the punctuation it opens with
-/// is skipped. The typed word never holds that punctuation: vtsls's member
-/// of a possibly-undefined object filters on `.?.name` (its edit turns the
-/// `.` into `?.`), a quoted key on `.content-type`, and matching those on
-/// the bare word hid every one of them (#1472). Only an item with its own
-/// edit gets the skip: that edit is what accounts for the punctuation. A
-/// user snippet has none, so `!html` still needs its `!` typed, as
-/// `Snippets::matching` requires.
-fn matches_typed(item: &CompletionItem, needle: &str) -> bool {
-    let haystack = filter_haystack(item).to_ascii_lowercase();
-    haystack.starts_with(needle)
-        || (item.text_edit.is_some()
-            && haystack
-                .trim_start_matches(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .starts_with(needle))
+/// Only an item carrying the edit for its punctuation may skip it
+/// (#1472). A snippet like `!html` still needs the leading `!`.
+fn filter_haystack<'a>(item: &'a CompletionItem, prefix: &str) -> &'a str {
+    let text = item.filter_text.as_deref().unwrap_or(&item.label);
+    if item.text_edit.is_some() && prefix.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        text.trim_start_matches(|c: char| !(c.is_alphanumeric() || c == '_'))
+    } else {
+        text
+    }
 }
 
-fn filter_haystack(item: &CompletionItem) -> &str {
-    item.filter_text
-        .as_deref()
-        .or(item.insert_text.as_deref())
-        .unwrap_or(item.label.as_str())
+/// Match at a word boundary, then in order. Lower scores are better:
+/// exact and prefix, a contiguous word, then a subsequence with few gaps.
+/// `mark` takes byte offsets so only the painted rows need to keep them.
+fn match_score(text: &str, prefix: &str, mut mark: impl FnMut(usize)) -> Option<(u8, usize)> {
+    let mut needle = prefix.chars();
+    let Some(mut wanted) = needle.next() else {
+        return Some((0, 0));
+    };
+    let same = |a: char, b: char| {
+        a.eq_ignore_ascii_case(&b)
+            || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase().eq(b.to_lowercase())
+    };
+    let mut previous: Option<char> = None;
+    let mut chars = text.char_indices().peekable();
+    let mut first = None;
+    let mut gaps = 0;
+    while let Some((i, c)) = chars.next() {
+        let boundary = previous.is_none_or(|p| {
+            !p.is_alphanumeric()
+                || (c.is_uppercase()
+                    && (!p.is_uppercase()
+                        || chars.peek().is_some_and(|(_, next)| next.is_lowercase())))
+                || (c.is_numeric() != p.is_numeric())
+        });
+        previous = Some(c);
+        let equal = same(c, wanted);
+        if i == 0 && !c.is_alphanumeric() && c != '_' && !equal {
+            return None;
+        }
+        if !equal || (first.is_none() && !boundary) {
+            gaps += usize::from(first.is_some());
+            continue;
+        }
+        let start = *first.get_or_insert(i);
+        mark(i);
+        let Some(next) = needle.next() else {
+            return Some(if gaps > 0 {
+                (3, gaps)
+            } else if start > 0 {
+                (2, 0)
+            } else if chars.peek().is_some() {
+                (1, 0)
+            } else {
+                (0, 0)
+            });
+        };
+        wanted = next;
+    }
+    None
 }
 
 fn kind_glyph(kind: Option<lsp_types::CompletionItemKind>) -> char {
@@ -711,8 +798,8 @@ mod tests {
     }
 
     /// #1472: leading punctuation in `filter_text` (optional chaining, quoted
-    /// keys) is skipped only for items carrying a `text_edit`, only at the start
-    /// of the word, and non-matching prefixes remain hidden.
+    /// keys) is skipped only for items carrying a `text_edit`. Subwords
+    /// like the name in x_name now count as word starts (#1528).
     #[test]
     fn punctuated_filter_text_requires_text_edit_and_matches_word_start() {
         // Optional-chaining member (`.?.name`) matches typed word after punctuation.
@@ -748,6 +835,8 @@ mod tests {
         assert!(p.visible_indices().is_empty());
 
         let p = popup(vec![punctuated("x_name", ".x_name")], "na");
+        assert_eq!(p.visible_indices(), [0]);
+        let p = popup(vec![punctuated("xname", ".xname")], "na");
         assert!(p.visible_is_empty());
 
         // Without a `text_edit` (e.g. user snippet `!html`), punctuation is NOT skipped.
@@ -760,6 +849,96 @@ mod tests {
         let p = popup(vec![snippet], "h");
         assert!(p.visible_is_empty());
         assert!(p.visible_indices().is_empty());
+    }
+
+    /// #1528: rust-analyzer's input order can have an obsolete API first.
+    /// Prefer live methods, use sortText to break ties and keep the right
+    /// insertion and detail associated across re-filtering.
+    #[test]
+    fn ranking_respects_deprecation_server_order_preselection_and_word_boundaries() {
+        let ranked = |label: &str, key: &str| CompletionItem {
+            sort_text: Some(key.into()),
+            ..item(label)
+        };
+        let equal = popup(
+            vec![
+                ranked("trim_start_matches", "7ffffffa"),
+                ranked("trim_matches", "7ffffffa"),
+                ranked("trim_end", "7ffffffa"),
+                ranked("trim_start", "7ffffffa"),
+                ranked("trim", "7ffffffa"),
+            ],
+            "tri",
+        );
+        assert_eq!(equal.visible_indices(), [4, 2, 3, 1, 0]);
+        let local = popup(vec![item("long_nearby"), item("loft")], "lo");
+        assert_eq!(local.visible_indices(), [0, 1], "local proximity order");
+        let mut old = ranked("trim_right", "0000");
+        old.deprecated = true;
+        old.preselect = true;
+        let mut p = popup(
+            vec![
+                old,
+                ranked("trim_start", "1001"),
+                ranked("trim", "1000"),
+                ranked("starts_with", "9000"),
+                ranked("trim_ascii_start", "1001"),
+                ranked("getStartTime", "1002"),
+                ranked("try_into", "0001"),
+            ],
+            "tri",
+        );
+        assert_eq!(p.visible_indices(), [2, 1, 4, 6, 0]);
+        assert_eq!(p.selected_label().as_deref(), Some("trim"));
+        for theme in [
+            crate::theme::Theme::BLACK,
+            crate::theme::Theme::from_id("loch"),
+        ] {
+            p.theme = theme;
+            let list = p.area_for(VIEW);
+            let mut buf = Buffer::empty(VIEW);
+            p.render(list, &mut buf);
+            assert!(
+                buf[(list.x + 4, list.y + 5)]
+                    .modifier
+                    .contains(Modifier::CROSSED_OUT)
+            );
+            assert!(
+                !buf[(list.x + 4, list.y + 1)]
+                    .modifier
+                    .contains(Modifier::CROSSED_OUT)
+            );
+        }
+        p.set_prefix("sta".into());
+        assert_eq!(p.visible_indices(), [3, 1, 4, 5]);
+        p.move_down();
+        assert_eq!(p.selected_label().as_deref(), Some("trim_start"));
+        p.set_prefix("gst".into());
+        assert_eq!(p.visible_indices(), [5]);
+        let mut specific = ranked("load_one", "b");
+        specific.preselect = true;
+        let mut p = popup(vec![specific, ranked("load_two", "a")], "lo");
+        assert_eq!(p.selected, 1);
+        assert_eq!(p.selected_label().as_deref(), Some("load_one"));
+        p.set_prefix("load_t".into());
+        assert_eq!(p.selected_label().as_deref(), Some("load_two"));
+    }
+
+    /// #1528: decoration uses UTF-8 boundaries, and a high preselection is
+    /// visible without rendering every suggestion.
+    #[test]
+    fn subword_accents_and_offscreen_preselection_follow_the_matching_row() {
+        let t = crate::theme::tones(crate::theme::Theme::from_id("loch")).unwrap();
+        let spans = label_spans("read_Étage", "ét", t.text(), t);
+        assert_eq!(spans[1].content, "Ét");
+        assert_eq!(spans[1].style.fg, Some(t.accent()));
+        assert!(match_score("getHTTPResponse", "res", |_| {}).is_some());
+        let mut many: Vec<_> = (0..120).map(|i| item(&format!("value_{i}"))).collect();
+        many[113].preselect = true;
+        let p = popup(many, "value");
+        let (_, _, text) = screen(&p, VIEW);
+        assert!(text.contains("value_113"));
+        assert!(!text.contains("value_0"));
     }
 
     /// Selection wraps over filtered visible items only, `set_prefix` resets
