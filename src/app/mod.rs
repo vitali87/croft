@@ -243,6 +243,8 @@ struct StatusHitAreas {
     diagnostics: Rect,
     /// The running CodeQL query's chip; a click cancels it (#578).
     codeql: Rect,
+    /// The in-flight `.http` request's chip; a click cancels it (#1086).
+    http: Rect,
     /// The croft update pills ("Update ready", the drift rebuild hint); a
     /// click does what the updater chord does (#865).
     update: Rect,
@@ -2958,10 +2960,13 @@ pub struct App {
     /// its PROBLEMS-row spinner runs on, and the flag that keeps the main
     /// loop repainting while it runs. `None` when no fix is streaming.
     problems_fix_started: Option<std::time::Instant>,
-    /// The in-flight `.http` request's channel (#370). One at a time: the
-    /// worker owns the socket, the drain owns the tab, and a second send
+    /// The in-flight `.http` request's handle (#370, #1086). One at a time:
+    /// the worker owns the socket, the drain owns the tab, and a second send
     /// while one runs is refused rather than queued.
-    http_run: Option<std::sync::mpsc::Receiver<HttpRunOutcome>>,
+    http_run: Option<HttpRun>,
+    /// Default timeout in seconds for `.http`/`.rest` requests (#1086):
+    /// `None` uses the 30 s built-in default, `Some(0)` disables the timeout.
+    http_request_timeout_secs: Option<u64>,
     /// The `.http` env files' named environment whose values requests use
     /// (#924), picked with HTTP: Switch Environment; `None` uses only
     /// `$shared` and flat values, as REST Client's "No Environment" does.
@@ -4672,6 +4677,7 @@ impl App {
             pending_bookmarks: Vec::new(),
             problems_fix_started: None,
             http_run: None,
+            http_request_timeout_secs: built.http_request_timeout_secs,
             http_environment: None,
             pending_color_presentations: Vec::new(),
             pending_color_context: None,
@@ -5530,6 +5536,20 @@ pub struct RunSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+}
+
+/// Handle for an in-flight `.http`/`.rest` request (#370, #1086).
+struct HttpRun {
+    rx: std::sync::mpsc::Receiver<HttpRunOutcome>,
+    raw_line: String,
+    started: std::time::Instant,
+    cancel: crate::net::RequestCancel,
+}
+
+impl Drop for HttpRun {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 
 /// What the `.http` worker hands back (#370): the file it ran from, the

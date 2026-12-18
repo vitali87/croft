@@ -1105,6 +1105,10 @@ impl App {
             self.editor.clear_selection();
             return;
         }
+        if matches!(key.code, KeyCode::Esc) && key.modifiers.is_empty() && self.http_run.is_some() {
+            self.cancel_http_request();
+            return;
+        }
 
         // Shift+<motion> extends selection in the motion's direction.
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
