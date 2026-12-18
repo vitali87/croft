@@ -543,6 +543,11 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        // One-shot Undo Replace All (#983) only while a Replace All batch can
+        // be taken back.
+        if self.search.last_replace_all.is_none() {
+            hidden.push(crate::widgets::command_palette::Command::SearchUndoReplaceAll);
+        }
         palette.set_hidden(hidden);
         palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
@@ -1627,6 +1632,7 @@ impl App {
                 self.set_sidebar_view(SidebarView::Search);
                 self.search.toggle_details();
             }
+            Cmd::SearchUndoReplaceAll => self.undo_last_replace_all(),
             Cmd::ShowSourceControl => self.set_sidebar_view(SidebarView::SourceControl),
             Cmd::AddWorkspaceFolder => self.open_add_folder_picker(),
             Cmd::SaveWorkspaceAs => {

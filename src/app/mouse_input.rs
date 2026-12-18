@@ -2791,6 +2791,11 @@ impl App {
                         self.paste_clipboard_into_search(text.as_deref());
                         return;
                     }
+                    // Header "Undo Replace All" restores the most recent Replace All batch (#983).
+                    if self.search.undo_replace_all_at(m.column, m.row) {
+                        self.undo_last_replace_all();
+                        return;
+                    }
                     // Header "Refresh" re-runs the current query.
                     if self.search.refresh_at(m.column, m.row) {
                         self.submit_search_query();

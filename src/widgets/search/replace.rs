@@ -2,17 +2,59 @@
 
 use super::*;
 
-/// Result of [`SearchPanel::replace_all_skipping`].
+use sha2::{Digest, Sha256};
+
+/// The local-history snapshot and digests of both versions. Verify the
+/// snapshot too, in case it was pruned, damaged or replaced in the meantime.
+#[derive(Clone, Debug)]
+pub struct ReplacedFileUndo {
+    pub path: PathBuf,
+    snapshot: u64,
+    before_hash: [u8; 32],
+    after_len: u64,
+    after_hash: [u8; 32],
+}
+
+impl ReplacedFileUndo {
+    pub fn original_bytes(&self, history_root: &Path) -> Option<Vec<u8>> {
+        let path = crate::history::snapshot_file_in(history_root, &self.path, self.snapshot)?;
+        let bytes = std::fs::read(path).ok()?;
+        (digest(&bytes) == self.before_hash).then_some(bytes)
+    }
+
+    pub fn still_matches(&self) -> bool {
+        self.path.canonicalize().is_ok_and(|p| p == self.path)
+            && std::fs::metadata(&self.path).is_ok_and(|m| m.is_file() && m.len() == self.after_len)
+            && std::fs::read(&self.path).is_ok_and(|now| digest(&now) == self.after_hash)
+    }
+}
+
+fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+/// Record of the most recent Search Replace All batch that rewrote at least
+/// one file, for one-shot Undo Replace All (#983).
+#[derive(Clone, Debug)]
+pub struct LastReplaceAll {
+    pub files: Vec<ReplacedFileUndo>,
+}
+
+/// Result of [`SearchPanel::replace_all_skipping_with_snapshot`].
 #[derive(Debug, Default)]
 pub struct ReplaceAllReport {
     /// Total occurrences replaced across all rewritten files.
     pub replaced: usize,
     /// Files actually rewritten on disk (`n > 0` replacements).
     pub rewritten: Vec<PathBuf>,
+    /// Undo metadata for rewritten files (#983).
+    pub undo_files: Vec<ReplacedFileUndo>,
     /// Hit files skipped because they were in `skip` (open with unsaved edits).
     pub skipped: Vec<PathBuf>,
     /// Links a search can read whose targets are outside every workspace root.
     pub outside: Vec<PathBuf>,
+    /// Checkpoint creation failed, so the file stayed untouched.
+    pub no_snapshot: Vec<PathBuf>,
     /// Hit files that could not be rewritten (non-UTF-8 or unwritable).
     pub failed: Vec<PathBuf>,
 }
@@ -69,6 +111,13 @@ impl SearchPanel {
         self.replace_all_skipping(&HashSet::new()).replaced
     }
 
+    /// Exercise the same target selection and write as the application
+    /// without a persistent history store in panel-only tests.
+    #[cfg(test)]
+    pub fn replace_all_skipping(&self, skip: &HashSet<PathBuf>) -> ReplaceAllReport {
+        self.replace_all_skipping_with_snapshot(skip, |_, _| Some(0))
+    }
+
     /// Preview the number of occurrences and distinct files without writing.
     #[cfg(test)]
     pub fn count_replacements(&self, skip: &HashSet<PathBuf>) -> (usize, usize) {
@@ -97,24 +146,60 @@ impl SearchPanel {
 
     /// Replace All, skipping `skip` (files open with unsaved edits — a disk
     /// write under a dirty buffer forces the tab into conflict divergence).
-    /// Reports replaced count, files actually rewritten on disk, skipped hit
-    /// files, and files that could not be rewritten (non-UTF-8 or unwritable).
-    pub fn replace_all_skipping(&self, skip: &HashSet<PathBuf>) -> ReplaceAllReport {
+    /// Before writing each matched file, invokes `snapshot_before_write` with
+    /// `(path, original_bytes)` so the caller can persist a kept local-history
+    /// snapshot (#983). Reports replaced count, files actually rewritten on
+    /// disk, undo entries, skipped hit files, and files that could not be
+    /// rewritten (non-UTF-8 or unwritable).
+    pub fn replace_all_skipping_with_snapshot<F>(
+        &self,
+        skip: &HashSet<PathBuf>,
+        mut snapshot_before_write: F,
+    ) -> ReplaceAllReport
+    where
+        F: FnMut(&Path, &[u8]) -> Option<u64>,
+    {
         let needle = as_typed(&self.query);
         if needle.is_empty() {
             return ReplaceAllReport::default();
         }
         let mut report = ReplaceAllReport::default();
         for path in self.replacement_targets(skip, &mut report) {
-            match replace_in_file(&path, needle, &self.replace, self.opts) {
-                Some(n) => {
-                    report.replaced += n;
-                    if n > 0 {
-                        report.rewritten.push(path);
-                    }
-                }
-                None => report.failed.push(path),
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                report.failed.push(path);
+                continue;
+            };
+            let Some((replacement, n)) =
+                replace_in_text(&content, needle, &self.replace, self.opts)
+            else {
+                report.failed.push(path);
+                continue;
+            };
+            if n == 0 {
+                continue;
             }
+            let Some(snapshot) = snapshot_before_write(&path, content.as_bytes()) else {
+                report.no_snapshot.push(path);
+                continue;
+            };
+            // History can take time. Check again before committing so an
+            // external save or a newly redirected link wins the race.
+            if !path.canonicalize().is_ok_and(|p| p == path)
+                || !std::fs::read(&path).is_ok_and(|now| now == content.as_bytes())
+                || crate::prefs::replace_file_contents(&path, replacement.as_bytes()).is_err()
+            {
+                report.failed.push(path);
+                continue;
+            }
+            report.replaced += n;
+            report.rewritten.push(path.clone());
+            report.undo_files.push(ReplacedFileUndo {
+                path,
+                snapshot,
+                before_hash: digest(content.as_bytes()),
+                after_len: replacement.len() as u64,
+                after_hash: digest(replacement.as_bytes()),
+            });
         }
         report
     }

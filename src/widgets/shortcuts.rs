@@ -1392,6 +1392,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd/Ctrl+K Cmd/Ctrl+Z",
+                description: "Undo the most recent Search Replace All",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Up / Down + Enter",
                 description: "Open the file at the matched line",
                 handler: "",
