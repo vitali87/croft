@@ -41,7 +41,7 @@ impl EditorTabs {
             search_highlight_term: None,
             search_highlight_opts: crate::search::SearchOpts::default(),
             hover_pointer: None,
-            released_bookmarks: Vec::new(),
+            released_marks: None,
         }
     }
 
@@ -488,11 +488,20 @@ impl EditorTabs {
         self.release_bookmarks(&old);
     }
 
-    /// Keep a closing tab's bookmarks for the App, which holds a file's
-    /// marks once no tab does.
+    /// Keep a closing tab's bookmarks and breakpoints for the App, which holds
+    /// a file's marks once no tab does (#1049).
     pub(super) fn release_bookmarks(&mut self, closed: &Editor) {
         if !closed.bookmarks.is_empty() {
-            self.released_bookmarks.push(closed.bookmarks_on_disk());
+            self.released_marks
+                .get_or_insert_with(Box::default)
+                .bookmarks
+                .push(closed.bookmarks_on_disk());
+        }
+        if !closed.breakpoints.is_empty() {
+            self.released_marks
+                .get_or_insert_with(Box::default)
+                .breakpoints
+                .push(closed.breakpoints_on_disk());
         }
     }
 
@@ -500,7 +509,28 @@ impl EditorTabs {
     pub fn take_released_bookmarks(
         &mut self,
     ) -> Vec<std::collections::HashMap<PathBuf, std::collections::BTreeSet<usize>>> {
-        std::mem::take(&mut self.released_bookmarks)
+        let Some(marks) = self.released_marks.as_mut() else {
+            return Vec::new();
+        };
+        let out = std::mem::take(&mut marks.bookmarks);
+        if marks.breakpoints.is_empty() {
+            self.released_marks = None;
+        }
+        out
+    }
+
+    /// The breakpoints of the tabs closed since the last call, oldest first (#1049).
+    pub fn take_released_breakpoints(
+        &mut self,
+    ) -> Vec<std::collections::HashMap<PathBuf, Vec<crate::session_state::SavedBreakpoint>>> {
+        let Some(marks) = self.released_marks.as_mut() else {
+            return Vec::new();
+        };
+        let out = std::mem::take(&mut marks.breakpoints);
+        if marks.bookmarks.is_empty() {
+            self.released_marks = None;
+        }
+        out
     }
 
     /// Close every tab whose index ≠ `keep_idx`, except pinned tabs, which
