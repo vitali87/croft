@@ -63,7 +63,9 @@ editor | alt+shift+f12 | -
 editor | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 editor | alt+shift+i | status="Select the lines to put cursors at the ends of"
 editor | alt+shift+left | -
+editor | alt+shift+o | status="No language server for this file"
 editor | alt+shift+right | caret=4:13 sel=4:8-4:13
+editor | alt+shift+s | status="No language server for this file"
 editor | alt+shift+up | tabs=*● main.rs text=16L#321d831e
 editor | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:8
 editor | alt+w | -
@@ -258,7 +260,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -355,7 +357,9 @@ selection | alt+shift+f12 | -
 selection | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 selection | alt+shift+i | caret=4:26 sel=- status="1 cursors at line ends"
 selection | alt+shift+left | -
+selection | alt+shift+o | status="No language server for this file"
 selection | alt+shift+right | caret=4:26 sel=4:4-4:26
+selection | alt+shift+s | status="No language server for this file"
 selection | alt+shift+up | tabs=*● main.rs text=16L#321d831e
 selection | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:13 sel=3:8-3:13
 selection | alt+w | -
@@ -550,7 +554,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -647,7 +651,9 @@ explorer | alt+shift+f12 | -
 explorer | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 explorer | alt+shift+i | -
 explorer | alt+shift+left | -
+explorer | alt+shift+o | -
 explorer | alt+shift+right | status="Opened <root>/main.rs"
+explorer | alt+shift+s | -
 explorer | alt+shift+up | tree=./+,.vscode/,docs/,main.rs > docs marked=.,.vscode,docs
 explorer | alt+up | tree=./+,.vscode/,docs/,main.rs > docs
 explorer | alt+w | -
@@ -842,7 +848,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -938,7 +944,9 @@ terminal | alt+shift+f12 | typed=0:"\u{1b}[24;4~"
 terminal | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 terminal | alt+shift+i | typed=0:"\u{1b}I"
 terminal | alt+shift+left | typed=0:"\u{1b}[1;4D"
+terminal | alt+shift+o | typed=0:"\u{1b}O"
 terminal | alt+shift+right | typed=0:"\u{1b}[1;4C"
+terminal | alt+shift+s | typed=0:"\u{1b}S"
 terminal | alt+shift+up | typed=0:"\u{1b}[1;4A"
 terminal | alt+up | typed=0:"\u{1b}[1;3A"
 terminal | alt+w | typed=0:"\u{1b}w"
@@ -1133,7 +1141,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1230,7 +1238,9 @@ search | alt+shift+f12 | -
 search | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 search | alt+shift+i | -
 search | alt+shift+left | search="total" @Query:0 hits=4@0
+search | alt+shift+o | -
 search | alt+shift+right | -
+search | alt+shift+s | -
 search | alt+shift+up | -
 search | alt+up | -
 search | alt+w | status="Search: Match Whole Word on" search="total" @Query:5 +word hits=0@0
@@ -1425,7 +1435,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1522,7 +1532,9 @@ scm | alt+shift+f12 | -
 scm | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 scm | alt+shift+i | -
 scm | alt+shift+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
+scm | alt+shift+o | -
 scm | alt+shift+right | -
+scm | alt+shift+s | -
 scm | alt+shift+up | -
 scm | alt+up | -
 scm | alt+w | -
@@ -1717,7 +1729,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 424 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1814,7 +1826,9 @@ palette | alt+shift+f12 | -
 palette | alt+shift+f9 | -
 palette | alt+shift+i | ~palette("I" @1 > "Replace in File")
 palette | alt+shift+left | -
+palette | alt+shift+o | ~palette("O" @1 > "View: Keep Editor")
 palette | alt+shift+right | -
+palette | alt+shift+s | ~palette("S" @1 > "File: Save")
 palette | alt+shift+up | -
 palette | alt+up | -
 palette | alt+w | ~palette("w" @1 > "File: Save with Sudo")
@@ -2109,7 +2123,9 @@ confirm | alt+shift+f12 | -
 confirm | alt+shift+f9 | -
 confirm | alt+shift+i | -
 confirm | alt+shift+left | -
+confirm | alt+shift+o | -
 confirm | alt+shift+right | -
+confirm | alt+shift+s | -
 confirm | alt+shift+up | -
 confirm | alt+up | -
 confirm | alt+w | -

@@ -208,6 +208,10 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// LSP source action kinds and their VS Code save policies (#1396).
+/// Unknown kinds or policies are inert, so other extensions can coexist.
+pub type CodeActionsOnSave = BTreeMap<String, serde_json::Value>;
+
 /// The settings one language may override (#1440). Each is unset unless a
 /// `languages.<id>` block names it, and an unset one falls back to the
 /// global setting of the same name. Any other key in a block is ignored.
@@ -215,6 +219,8 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 pub struct LanguagePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub code_actions_on_save: CodeActionsOnSave,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +234,7 @@ pub struct LanguagePrefs {
 /// The [`LanguagePrefs`] keys: the settings a language block may set.
 pub const LANGUAGE_KEYS: &[&str] = &[
     "format_on_save",
+    "code_actions_on_save",
     "format_on_type",
     "render_whitespace",
     "disable_inlay_hints",
@@ -321,6 +328,9 @@ pub struct Prefs {
     /// an older config parses straight to disabled.
     #[serde(default)]
     pub format_on_save: bool,
+    /// Source edits to request before formatting and writing a file.
+    #[serde(default)]
+    pub code_actions_on_save: CodeActionsOnSave,
     /// The formatter a project names for every file, VS Code's
     /// `editor.defaultFormatter` (#1499), as an extension id such as
     /// `biomejs.biome`. Format on save skips a file whose named formatter

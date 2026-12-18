@@ -180,7 +180,7 @@ fn write_image(path: &Path, from: &Image, to: &Image) -> Result<()> {
 
 /// Reject malformed positions before the normal span editor can clamp or
 /// skip one and leave the rest of a refactoring applied.
-fn validate(lines: &[String], edits: &[TextSpanEdit]) -> Result<()> {
+pub(super) fn validate(lines: &[String], edits: &[TextSpanEdit]) -> Result<()> {
     let mut ranges = Vec::with_capacity(edits.len());
     for e in edits {
         ensure!(e.start <= e.end, "backwards edit range");

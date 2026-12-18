@@ -2916,6 +2916,16 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    SourceAction {
+        id: "source_action",
+        title: "Source Action…",
+        hint: "Shift+Alt+S",
+    }
+    OrganizeImports {
+        id: "organize_imports",
+        title: "Organize Imports",
+        hint: "Shift+Alt+O",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

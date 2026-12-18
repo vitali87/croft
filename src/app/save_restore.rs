@@ -828,7 +828,7 @@ impl App {
         automatic: bool,
     ) {
         self.auto_format_save_queue
-            .retain(|(id, p)| match buffer_id {
+            .retain(|(id, p, _)| match buffer_id {
                 Some(bid) => *id != bid,
                 None => p != &path,
             });
@@ -883,12 +883,12 @@ impl App {
         }
     }
 
-    /// Start the next queued focus-change auto-format-save, writing directly
+    /// Start the next queued focus-change save or Save All action, writing directly
     /// if its formatter is no longer available so no dirty buffer is dropped
     /// (#1089). Returns true when any format request or fallback write ran.
     pub(super) fn start_next_auto_format_save(&mut self) -> bool {
         let mut progressed = false;
-        while let Some((buffer_id, path)) = self.auto_format_save_queue.pop_front() {
+        while let Some((buffer_id, path, automatic)) = self.auto_format_save_queue.pop_front() {
             let eligible = self
                 .find_open_tab_for_format(&path, Some(buffer_id))
                 .is_some_and(|e| {
@@ -905,8 +905,19 @@ impl App {
             if !eligible {
                 continue;
             }
-            self.arm_deferred_save_for(path.clone(), Some(buffer_id), true);
-            if self.start_format_document_for(path.clone(), Some(buffer_id)) {
+            self.arm_deferred_save_for(path.clone(), Some(buffer_id), automatic);
+            let prettier = crate::prettier::for_file(&path).is_some();
+            let format = self
+                .find_open_tab_for_format(&path, Some(buffer_id))
+                .is_some_and(|tab| {
+                    self.tab_format_on_save_eligible(
+                        tab,
+                        prettier || self.path_language_supports_formatting(&path),
+                    ) && self.foreign_formatter_for_path(&path, prettier).is_none()
+                });
+            if self.start_save_actions(&path, buffer_id, automatic, format)
+                || (format && self.start_format_document_for(path.clone(), Some(buffer_id)))
+            {
                 return true;
             }
             // Formatter stopped between queueing and starting: flush now so
@@ -915,7 +926,7 @@ impl App {
             self.save_after_format = None;
             self.save_after_format_buffer = None;
             self.save_after_format_auto = false;
-            self.write_tab_to_disk_for(&path, Some(buffer_id), true);
+            self.write_tab_to_disk_for(&path, Some(buffer_id), automatic);
             self.sync_symbol_views();
             progressed = true;
         }
@@ -1090,7 +1101,7 @@ impl App {
                 // croft caused itself.
                 && !(pending_format.as_deref() == e.path.as_deref()
                     && (automatic || pending_format_buf.is_none_or(|id| id == e.tab_id)))
-                && !queued_format.iter().any(|(id, p)| {
+                && !queued_format.iter().any(|(id, p, _)| {
                     *id == e.tab_id || (automatic && e.path.as_ref() == Some(p))
                 })
                 && (!require_delay
@@ -1102,7 +1113,7 @@ impl App {
         // `afterDelay` (`require_delay == true`) deliberately skips formatting.
         let mut to_format: Vec<(u64, PathBuf)> = Vec::new();
         let mut foreign_notes: Vec<(PathBuf, String)> = Vec::new();
-        if automatic && !require_delay {
+        if !require_delay {
             let mut collect = |editors: &[crate::widgets::editor::Editor], skip: Option<usize>| {
                 for (i, e) in editors.iter().enumerate() {
                     if Some(i) == skip || !due(e) {
@@ -1118,12 +1129,18 @@ impl App {
                     {
                         continue;
                     }
-                    let prettier = crate::prettier::for_file(path).is_some();
-                    let supports = prettier || self.path_language_supports_formatting(path);
-                    if !self.tab_format_on_save_eligible(e, supports) {
+                    let actions = !self.save_action_kinds(e, automatic).is_empty();
+                    if !automatic && !actions {
                         continue;
                     }
-                    if let Some(formatter) = self.foreign_formatter_for_path(path, prettier) {
+                    let prettier = crate::prettier::for_file(path).is_some();
+                    let supports = prettier || self.path_language_supports_formatting(path);
+                    if !actions && !self.tab_format_on_save_eligible(e, supports) {
+                        continue;
+                    }
+                    if !actions
+                        && let Some(formatter) = self.foreign_formatter_for_path(path, prettier)
+                    {
                         if !foreign_notes.iter().any(|(p, _)| p == path) {
                             foreign_notes.push((path.clone(), formatter));
                         }
@@ -1256,9 +1273,10 @@ impl App {
                     && !self
                         .auto_format_save_queue
                         .iter()
-                        .any(|(id, _)| *id == buf_id)
+                        .any(|(id, _, _)| *id == buf_id)
                 {
-                    self.auto_format_save_queue.push_back((buf_id, path));
+                    self.auto_format_save_queue
+                        .push_back((buf_id, path, automatic));
                 }
             }
             if self.save_after_format.is_none() {
@@ -1319,6 +1337,19 @@ impl App {
         let left = self
             .unsaved_count()
             .saturating_sub(usize::from(pending.is_some()));
+        if self.source_save.is_some() {
+            let queued = self.auto_format_save_queue.len().min(left);
+            let skipped = left - queued;
+            self.status = if skipped == 0 {
+                format!(
+                    "Save All: running source actions for {} of {before} editors",
+                    queued + 1
+                )
+            } else {
+                format!("Save All: running source actions, {skipped} still need a manual save")
+            };
+            return;
+        }
         let active_refusal = if self.editor.dirty && !self.editor.scratch {
             active_status
         } else {
@@ -1581,6 +1612,22 @@ impl App {
             .as_deref()
             .and_then(crate::prettier::for_file)
             .is_some();
+        if !self.save_action_kinds(&self.editor, false).is_empty()
+            && let Some(path) = self.editor.path.clone()
+        {
+            let format = self.format_on_save_eligible(prettier || supports_formatting)
+                && self.foreign_formatter(prettier).is_none();
+            self.arm_deferred_save();
+            if self.start_save_actions(&path, self.editor.tab_id, false, format) {
+                return;
+            }
+            if format {
+                self.start_format_document();
+            } else {
+                self.complete_pending_save();
+            }
+            return;
+        }
         if self.format_on_save_eligible(prettier || supports_formatting) {
             if let Some(formatter) = self.foreign_formatter(prettier) {
                 self.save_for_foreign_formatter(formatter);
@@ -1718,7 +1765,7 @@ impl App {
                 if let Some(path) = self.editor.path.clone() {
                     let active_buf = self.editor.tab_id;
                     self.auto_format_save_queue
-                        .retain(|(id, _)| *id != active_buf);
+                        .retain(|(id, _, _)| *id != active_buf);
                     let seats = self.editor.provenance_to_record();
                     let described = self.editor.bytes_for_disk();
                     self.record_history_snapshot_of(&path, seats, described);
