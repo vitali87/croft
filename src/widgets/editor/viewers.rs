@@ -1424,13 +1424,15 @@ impl Editor {
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
-        let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
-            &md,
-            self.theme,
-            &mut self.registry,
-            scratch.as_deref(),
-            width.map(usize::from),
-        );
+        let (lines, images, _, _, links, has_tables) =
+            crate::markdown::render_markdown_mapped_at_width(
+                &md,
+                self.theme,
+                &mut self.registry,
+                scratch.as_deref(),
+                crate::markdown::BlockOutputs::new(),
+                width.map(usize::from),
+            );
         self.become_viewer(path, Self::disk_stamp_of(path));
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
@@ -1451,7 +1453,7 @@ impl Editor {
             source_map: Vec::new(),
             row_of_line: Vec::new(),
             scroll_to_source: None,
-            links: crate::markdown::MdLinks::default(),
+            links,
             follows: None,
             built_width: width,
             has_tables,
@@ -2729,15 +2731,20 @@ impl Editor {
             } else {
                 crate::paths::doc_images_scratch_dir().ok()
             };
-            let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
-                &source,
-                self.theme,
-                &mut self.registry,
-                scratch.as_deref(),
-                Some(usize::from(width)),
-            );
+            let (lines, images, _, _, links, has_tables) =
+                crate::markdown::render_markdown_mapped_at_width(
+                    &source,
+                    self.theme,
+                    &mut self.registry,
+                    scratch.as_deref(),
+                    crate::markdown::BlockOutputs::new(),
+                    Some(usize::from(width)),
+                );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
+                if !is_media {
+                    md.links = links;
+                }
                 md.images = images;
                 md.has_tables = has_tables;
                 md.built_width = Some(width);
