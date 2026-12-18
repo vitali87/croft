@@ -556,6 +556,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
+ "html5gum",
  "ignore",
  "image",
  "libc",

@@ -67,6 +67,9 @@ streaming-iterator = "0.1"
 # rustdoc / mdBook's engine; parser only, no HTML output needed.
 # 0.13.4 verified current on crates.io 2026-07-11.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Tokenize README HTML fragments without executing or fetching anything.
+# Already pulled in by the document renderer.
+html5gum = "0.8"
 # Display width of a char (CJK and most emoji take two cells) for the
 # rendered-log painter and its cell-to-column mapping (#404). Already in the
 # tree transitively via ratatui.

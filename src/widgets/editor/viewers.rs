@@ -1298,11 +1298,12 @@ impl Editor {
                 .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
         let (md_text, scratch) = Self::media_card_markdown(path, &info);
         let width = self.preview_table_width();
+        let allow_inline_images = !self.cell_images;
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
             &md_text,
             self.theme,
             &mut self.registry,
-            scratch.as_deref(),
+            scratch.as_deref().filter(|_| allow_inline_images),
             width.map(usize::from),
         );
         self.become_viewer(path, Self::disk_stamp_of(path));
@@ -1329,7 +1330,8 @@ impl Editor {
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md_text),
+            table_source: Some(md_text),
+            built_inline_images: allow_inline_images,
         });
         if needs_full_probe {
             let owned = path.to_path_buf();
@@ -1381,12 +1383,13 @@ impl Editor {
                 }
                 let (md_text, scratch) = Self::media_card_markdown(&probe_path, &info);
                 let width = self.preview_table_width();
+                let allow_inline_images = !self.cell_images;
                 let (lines, images, has_tables) =
                     crate::markdown::render_markdown_with_images_at_width(
                         &md_text,
                         self.theme,
                         &mut self.registry,
-                        scratch.as_deref(),
+                        scratch.as_deref().filter(|_| allow_inline_images),
                         width.map(usize::from),
                     );
                 if let Some(md) = self.markdown_preview.as_mut() {
@@ -1395,7 +1398,8 @@ impl Editor {
                     md.wrap_key = (0, 0);
                     md.built_width = width;
                     md.has_tables = has_tables;
-                    md.table_source = has_tables.then_some(md_text);
+                    md.table_source = Some(md_text);
+                    md.built_inline_images = allow_inline_images;
                 }
                 true
             }
@@ -1424,12 +1428,13 @@ impl Editor {
         })
         .ok_or_else(|| anyhow::anyhow!("not a recognisable document"))?;
         let width = self.preview_table_width();
+        let allow_inline_images = !self.cell_images;
         let (lines, images, _, _, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 &md,
                 self.theme,
                 &mut self.registry,
-                scratch.as_deref(),
+                scratch.as_deref().filter(|_| allow_inline_images),
                 crate::markdown::BlockOutputs::new(),
                 width.map(usize::from),
             );
@@ -1457,7 +1462,8 @@ impl Editor {
             follows: None,
             built_width: width,
             has_tables,
-            table_source: has_tables.then_some(md),
+            table_source: Some(md),
+            built_inline_images: allow_inline_images,
         });
         self.status = format!("Opened document {}", path.display());
         Ok(())
@@ -2701,16 +2707,18 @@ impl Editor {
         // md.images pointing at anchors into the REPLACED lines, and
         // the wrap-key recompute then sliced with stale first_line
         // values - an out-of-range panic on a theme switch.
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2724,7 +2732,8 @@ impl Editor {
             md.follows = follows;
             md.built_width = width;
             md.has_tables = has_tables;
-            md.table_source = (follows.is_some() && has_tables).then(|| text.to_string());
+            md.table_source = follows.is_some().then(|| text.to_string());
+            md.built_inline_images = allow_inline_images;
             // The visual-row caches (images, play glyphs, scroll sync) are
             // keyed on `(built_seq, width)`, and a preview following another
             // pane rebuilds with its own `built_seq` unchanged (#1605
@@ -2735,17 +2744,19 @@ impl Editor {
         }
     }
 
-    /// Re-render a preview containing tables when the pane width changes
-    /// (#1056), keeping side-preview and docx/media sources intact.
-    fn refit_markdown_preview_tables(&mut self, width: u16) {
+    /// Re-render a preview when table fit width or inline-image capability
+    /// changes (#1056, #970), keeping side-preview and docx/media sources intact.
+    fn refit_markdown_preview_layout(&mut self, width: Option<u16>) {
         let Some(md) = self.markdown_preview.as_ref() else {
             return;
         };
+        let allow_inline_images = !self.cell_images;
         if md.doc_path.is_some() {
             let is_media = md.media;
             let Some(source) = md.table_source.clone() else {
                 if let Some(md) = self.markdown_preview.as_mut() {
-                    md.built_width = Some(width);
+                    md.built_width = width;
+                    md.built_inline_images = allow_inline_images;
                 }
                 return;
             };
@@ -2759,9 +2770,9 @@ impl Editor {
                     &source,
                     self.theme,
                     &mut self.registry,
-                    scratch.as_deref(),
+                    scratch.as_deref().filter(|_| allow_inline_images),
                     crate::markdown::BlockOutputs::new(),
-                    Some(usize::from(width)),
+                    width.map(usize::from),
                 );
             if let Some(md) = self.markdown_preview.as_mut() {
                 md.lines = lines;
@@ -2770,21 +2781,23 @@ impl Editor {
                 }
                 md.images = images;
                 md.has_tables = has_tables;
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
                 md.wrap_key = (0, 0);
             }
             return;
         }
         if let Some(follows) = md.follows {
             if let Some(source) = md.table_source.clone() {
-                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), Some(width));
+                self.rebuild_markdown_preview_from_at_width(&source, Some(follows), width);
             } else if let Some(md) = self.markdown_preview.as_mut() {
-                md.built_width = Some(width);
+                md.built_width = width;
+                md.built_inline_images = allow_inline_images;
             }
             return;
         }
         let text = self.lines.join("\n");
-        self.rebuild_markdown_preview_from_at_width(&text, None, Some(width));
+        self.rebuild_markdown_preview_from_at_width(&text, None, width);
     }
 
     /// Whether this buffer is a plain `.log` file shown as text (#1537): no
@@ -2870,17 +2883,19 @@ impl Editor {
             return false;
         }
         let text = self.lines.join("\n");
+        let allow_inline_images = !self.cell_images;
         let base = self
             .path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            .as_deref()
+            .filter(|_| allow_inline_images)
+            .and_then(Path::parent);
         let width = self.preview_table_width();
         let (lines, images, runnables, source_map, links, has_tables) =
             crate::markdown::render_markdown_mapped_at_width(
                 &text,
                 self.theme,
                 &mut self.registry,
-                base.as_deref(),
+                base,
                 self.md_outputs.clone(),
                 width.map(usize::from),
             );
@@ -2910,6 +2925,7 @@ impl Editor {
             built_width: width,
             has_tables,
             table_source: None,
+            built_inline_images: allow_inline_images,
         });
         true
     }
@@ -2990,6 +3006,7 @@ impl Editor {
             built_width: None,
             has_tables: false,
             table_source: None,
+            built_inline_images: !self.cell_images,
         });
         true
     }
@@ -3345,11 +3362,21 @@ impl Editor {
             ..inner
         };
         let target_width = (text_area.width > 0).then_some(text_area.width);
+        let inline_images = !self.cell_images;
         let stale = self
             .markdown_preview
             .as_ref()
             .is_some_and(|md| md.built_seq != self.edit_seq);
         let is_nb = self.markdown_preview.as_ref().is_some_and(|md| md.notebook);
+        let inline_changed = self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| !md.notebook && md.built_inline_images != inline_images);
+        let width_changed = target_width.is_some_and(|w| {
+            self.markdown_preview
+                .as_ref()
+                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
+        });
         if stale && is_nb {
             // A JSON made invalid by the edit drops to the raw text.
             self.rebuild_notebook_preview();
@@ -3358,13 +3385,8 @@ impl Editor {
             // images list pointing at STALE anchors after a live edit.
             let text = self.lines.join("\n");
             self.rebuild_markdown_preview_from_at_width(&text, None, target_width);
-        } else if let Some(w) = target_width
-            && self
-                .markdown_preview
-                .as_ref()
-                .is_some_and(|md| !md.notebook && md.has_tables && md.built_width != Some(w))
-        {
-            self.refit_markdown_preview_tables(w);
+        } else if inline_changed || width_changed {
+            self.refit_markdown_preview_layout(target_width);
         }
         let Some(md) = self.markdown_preview.as_mut() else {
             return;
