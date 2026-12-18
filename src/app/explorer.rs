@@ -399,6 +399,17 @@ impl App {
                     .as_deref()
                     .and_then(crate::widgets::editor::sqlite_wal_path)
             });
+        // Watch ancestor `.editorconfig` files for open tabs so creating,
+        // editing, or deleting one reaches open tabs even on unwatched
+        // boundary directories (#992).
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in &paths {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
         paths.extend(wal);
         // Only the left path lives in Editor.path for a two-file diff.
         paths.extend(
@@ -412,6 +423,7 @@ impl App {
                 })
                 .cloned(),
         );
+        paths.extend(editorconfigs);
         paths
     }
 
@@ -612,6 +624,9 @@ impl App {
         // saw activity, not only when the active file's own stat moved.
         if poll.open_file_changed || poll.dirs_changed {
             self.reload_open_file_after_external_change();
+        }
+        if poll.editorconfig_changed {
+            self.refresh_open_tabs_editorconfig();
         }
         if poll.dirs_changed {
             self.refresh_git_status_debounced();
@@ -1555,6 +1570,16 @@ impl App {
         // events never get here: `FsWatch::drain` drops them (#898).
         if drain.got_any {
             self.reload_open_file_after_external_change();
+            if drain
+                .changed_files
+                .iter()
+                .chain(&drain.created_files)
+                .chain(&drain.moved_in)
+                .chain(&drain.vanished)
+                .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")))
+            {
+                self.refresh_open_tabs_editorconfig();
+            }
             // An open diff view follows the file the same way a buffer does
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.

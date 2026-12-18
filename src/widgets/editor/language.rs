@@ -132,6 +132,18 @@ impl Editor {
         self.hscroll_content_cols = None;
     }
 
+    /// Pin the buffer's line-ending style (status-bar LF / CRLF picker),
+    /// outranking `.editorconfig` the same way [`Self::set_indent_style`] does (#992).
+    pub fn set_line_ending(&mut self, eol: LineEnding) {
+        self.eol_override = Some(eol);
+        if self.eol != eol {
+            self.eol = eol;
+            // The content is unchanged but the on-disk bytes will differ:
+            // mark dirty so the user saves to apply the new EOL.
+            self.mark_dirty();
+        }
+    }
+
     /// The indentation unit as text for the active style: N spaces or one tab.
     pub(super) fn indent_unit(&self) -> String {
         self.indent_style().unit()
