@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// A hit in the text area, before rounding to a buffer character.
+struct TextHit {
+    line: usize,
+    start: usize,
+    end: usize,
+    cell: usize,
+}
+
 impl Editor {
     /// Mouse-down: position the cursor at the click point and start a
     /// fresh zero-area selection there. A subsequent drag widens it.
@@ -86,52 +94,78 @@ impl Editor {
     }
 
     pub fn buffer_pos_at(&self, col: u16, row: u16) -> Option<(usize, usize)> {
-        if self.last_inner.height == 0 || self.lines.is_empty() || row < self.last_inner.y {
+        let hit = self.text_hit(col, row)?;
+        let c = self.buffer_col_at_display(hit.line, hit.start, hit.cell);
+        Some((hit.line, c.min(hit.end)))
+    }
+
+    /// Keep the pointer's cell even past a short line. For a wrapped
+    /// continuation map the point back to the logical line's display column.
+    pub(super) fn box_pos_at(&self, col: u16, row: u16) -> Option<(usize, usize)> {
+        let hit = self.text_hit(col, row)?;
+        let text = self.lines.get(hit.line)?;
+        if !self.wrap_enabled() || hit.start == 0 && hit.end >= self.line_char_len(hit.line) {
+            return Some((hit.line, hit.cell));
+        }
+        let segment = RowCells::of_line_at(text, hit.start, 0);
+        let len = self.line_char_len(hit.line);
+        let c = segment.nearest_col(hit.cell, hit.end.min(len));
+        let beyond = hit.cell.saturating_sub(segment.text_before(len));
+        Some((hit.line, cells_before(text, c) + beyond))
+    }
+
+    /// Map through the last paint's layout so folded lines, wrapped
+    /// segments and intervening comment boxes work for both kinds of hit.
+    fn text_hit(&self, col: u16, row: u16) -> Option<TextHit> {
+        if self.lines.is_empty() || row < self.last_inner.y || row >= self.last_inner.bottom() {
             return None;
         }
         self.sync_tab_cells();
         let text_x = self.last_inner.x + self.last_gutter_width + 1;
+        let cell = usize::from(col.checked_sub(text_x)?);
+        let index = usize::from(row - self.last_inner.y);
         if self.wrap_enabled() {
-            // Map the screen row through the last render's visual-row layout so
-            // a click lands on the right logical line/column even when wrapped.
-            // The blank tail of a folded row maps to the segment end, letting
-            // you click to end-of-visual-line.
-            let (line, start, end) = self.text_row((row - self.last_inner.y) as usize)?;
-            if col < text_x {
-                return None;
-            }
-            let visible_col = (col - text_x) as usize;
-            let char_col = self
-                .buffer_col_at_display(line, start, visible_col)
-                .min(end)
-                .min(self.line_char_len(line));
-            return Some((line, char_col));
-        }
-        // Non-wrap: map through the painted layout (comment boxes shift the
-        // rows below them); before the first paint the linear map is exact.
-        if row >= self.last_inner.y + self.last_inner.height {
-            return None;
+            let (line, start, end) = self.text_row(index)?;
+            return Some(TextHit {
+                line,
+                start,
+                end,
+                cell,
+            });
         }
         let line = if self.last_wrap_rows.is_empty() {
-            self.scroll + (row - self.last_inner.y) as usize
+            self.scroll + index
         } else {
-            self.text_row((row - self.last_inner.y) as usize)?.0
+            self.text_row(index)?.0
         };
-        if line >= self.lines.len() || col < text_x {
-            return None;
-        }
         let text_width = self
             .last_inner
             .width
             .saturating_sub(self.last_gutter_width + 2 + u16::from(self.last_scrollbar.width > 0));
-        let visible_col = (col - text_x) as usize;
-        if visible_col >= text_width as usize {
+        if line >= self.lines.len() || cell >= usize::from(text_width) {
             return None;
         }
-        Some((
+        Some(TextHit {
             line,
-            self.buffer_col_at_display(line, self.scroll_col, visible_col),
-        ))
+            start: self.scroll_col,
+            end: usize::MAX,
+            cell,
+        })
+    }
+
+    /// Build the same row geometry for ordinary clicks and box edges.
+    /// The caller supplies a character boundary at or before line end.
+    pub(super) fn fill_mouse_row(&self, row: &mut RowCells, line: usize, base: usize) {
+        let text = self.lines.get(line).map_or("", String::as_str);
+        row.fill(
+            &text[byte_index_of_char(text, base)..],
+            base,
+            self.row_origin(text, base),
+            self.row_inlay_spans(line)
+                .iter()
+                .filter(|(hc, _, _)| *hc >= base)
+                .map(|(hc, l, _)| (*hc, l.chars().count())),
+        );
     }
 
     /// Invert the row's display map: the first buffer column of `line`
@@ -149,17 +183,8 @@ impl Editor {
         self.sync_tab_cells();
         let line_len = self.line_char_len(line);
         let base = base.min(line_len);
-        let text = self.lines.get(line).map_or("", String::as_str);
         let mut row = RowCells::default();
-        row.fill(
-            &text[byte_index_of_char(text, base)..],
-            base,
-            self.row_origin(text, base),
-            self.row_inlay_spans(line)
-                .iter()
-                .filter(|(hc, _, _)| *hc >= base)
-                .map(|(hc, l, _)| (*hc, l.chars().count())),
-        );
+        self.fill_mouse_row(&mut row, line, base);
         let mut c = base;
         while c < line_len && row.cell(c) < visible_cells {
             c += 1;

@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// A keyboard column selection (#1560): its corners as `(row, col)`, the
+/// A keyboard column selection (#1560): corners as `(row, display_cell)`, the
 /// head's column free to run past a short line's end as VS Code's does,
 /// and the carets and selections it left, to tell whether they are still
 /// its own.
@@ -1146,14 +1146,12 @@ impl Editor {
     /// parks the primary at the anchor. Returns false if the cell misses text.
     pub fn begin_box_select(&mut self, col: u16, row: u16) -> bool {
         self.multi_typing = None;
-        let Some((r, c)) = self.buffer_pos_at(col, row) else {
+        let Some((r, vcol)) = self.box_pos_at(col, row) else {
             return false;
         };
-        self.box_anchor = Some((r, c));
-        self.carets.clear();
-        self.selection = None;
-        self.cursor_row = r;
-        self.cursor_col = c;
+        self.box_anchor = Some((r, vcol));
+        self.column_box = None;
+        self.box_select_to((r, vcol), (r, vcol));
         true
     }
 
@@ -1165,31 +1163,40 @@ impl Editor {
     /// Extend the live column selection to the screen cell `(col, row)`,
     /// rebuilding one caret per spanned row. No-op if no box drag is active.
     pub fn box_drag_to_screen(&mut self, col: u16, row: u16) {
-        if self.box_anchor.is_none() {
-            return;
-        }
-        if let Some((r, c)) = self.buffer_pos_at(col, row) {
-            self.box_select_to(r, c);
+        if let Some(anchor) = self.box_anchor
+            && let Some(head) = self.box_pos_at(col, row)
+        {
+            self.box_select_to(anchor, head);
         }
     }
 
-    /// Rebuild the column selection so it spans the rectangle from the box
-    /// anchor to `(head_row, head_col)`: every row in the range gets a caret
-    /// over the shared column span (clamped to that line's length); the head
-    /// row is the primary. Zero-width columns become bare carets.
-    pub(super) fn box_select_to(&mut self, head_row: usize, head_col: usize) {
+    /// Each line maps the same pair of cells to its own character range.
+    /// A mouse rectangle starts at the viewport left edge, so account for
+    /// each row's hidden prefix and painted hints. Keyboard rectangles use
+    /// columns in the underlying text, independent of horizontal scrolling.
+    fn box_select_to(&mut self, (ar, ac): (usize, usize), (head_row, hc): (usize, usize)) {
         self.multi_typing = None;
-        let Some((ar, ac)) = self.box_anchor else {
-            return;
-        };
-        let (r0, r1) = (ar.min(head_row), ar.max(head_row));
-        let (c0, c1) = (ac.min(head_col), ac.max(head_col));
+        self.sync_tab_cells();
+        let (left, right) = (ac.min(hc), ac.max(hc));
+        let mut map = RowCells::default();
+        let mouse = self.box_selecting() && !self.wrap_enabled();
         self.carets.clear();
         self.selection = None;
-        for r in r0..=r1 {
+        for r in ar.min(head_row)..=ar.max(head_row) {
+            let text = self.lines.get(r).map_or("", String::as_str);
             let len = self.line_char_len(r);
-            let s = c0.min(len);
-            let e = c1.min(len);
+            if mouse {
+                let start = floor_grapheme_col(text, self.scroll_col.min(len));
+                self.fill_mouse_row(&mut map, r, start);
+            } else {
+                map.fill(text, 0, 0, []);
+            }
+            let s = map.nearest_col(left, len);
+            let e = if left == right {
+                s
+            } else {
+                map.nearest_col(right, len)
+            };
             let sel = EditorSelection {
                 anchor: (r, s),
                 head: (r, e),
@@ -1210,22 +1217,27 @@ impl Editor {
         self.box_anchor = None;
     }
 
-    /// Grow the column (box) selection from the keyboard (#1560), VS
+    /// Grow the column (box) selection from the keyboard (#1560, #1118), VS
     /// Code's Ctrl+Shift+Alt+arrows: move its head `rows` rows and `cols`
-    /// columns, then rebuild one selection per spanned row, as the
+    /// screen columns, then rebuild one selection per spanned row, as the
     /// Shift+Alt+drag does. A box starts at the caret (or the one-line
     /// selection's anchor) unless the carets are still the ones the last
     /// column-select key made. The head stays on the buffer's rows and,
-    /// like VS Code's, may sit past a short line's end, up to the longest
-    /// line in the box.
+    /// like VS Code's, may sit past a short line's end, up to the widest
+    /// visual line in the box.
     pub fn column_select(&mut self, rows: isize, cols: isize) {
+        self.sync_tab_cells();
         let current = self.column_box_carets();
         let (anchor, head) = match &self.column_box {
             Some(b) if b.left == current => (b.anchor, b.head),
             _ => {
-                let caret = (self.cursor_row, self.cursor_col);
+                let to_vcol =
+                    |r: usize, c: usize| self.lines.get(r).map_or(0, |line| cells_before(line, c));
+                let caret = (self.cursor_row, to_vcol(self.cursor_row, self.cursor_col));
                 let anchor = match self.selection {
-                    Some(sel) if self.carets.is_empty() && sel.anchor.0 == sel.head.0 => sel.anchor,
+                    Some(sel) if self.carets.is_empty() && sel.anchor.0 == sel.head.0 => {
+                        (sel.anchor.0, to_vcol(sel.anchor.0, sel.anchor.1))
+                    }
                     _ => caret,
                 };
                 (anchor, caret)
@@ -1234,11 +1246,21 @@ impl Editor {
         let last = self.lines.len().saturating_sub(1);
         let row = head.0.saturating_add_signed(rows).min(last);
         let (r0, r1) = (anchor.0.min(row), anchor.0.max(row));
-        let widest = (r0..=r1).map(|r| self.line_char_len(r)).max().unwrap_or(0);
-        let col = head.1.saturating_add_signed(cols).min(widest.max(anchor.1));
-        self.box_anchor = Some(anchor);
-        self.box_select_to(row, col);
+        // A vertical move from a single caret doesn't need to scan the
+        // entire width of each line. Only measure until the box fits.
+        let wanted = head.1.saturating_add_signed(cols);
+        let mut widest = anchor.1;
+        for r in r0..=r1 {
+            if widest >= wanted {
+                break;
+            }
+            if let Some(line) = self.lines.get(r) {
+                widest = widest.max(cells_from(line, 0));
+            }
+        }
+        let col = wanted.min(widest);
         self.box_anchor = None;
+        self.box_select_to(anchor, (row, col));
         self.column_box = Some(ColumnBox {
             anchor,
             head: (row, col),
