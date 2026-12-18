@@ -81,6 +81,16 @@ impl SheetKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetView {
     pub kind: SheetKind,
+    /// Delimiter byte used when reading and saving CSV/TSV (`b','`, `b';'`,
+    /// `b'\t'`, `b'|'`, #1003). `b','` for non-delimited formats.
+    pub delim: u8,
+    /// Optional Excel `sep=<ch>` header line preserved verbatim across saves
+    /// (#1003).
+    pub sep_header: Option<String>,
+    /// Whether the CSV/TSV file started with a UTF-8 BOM (`\xef\xbb\xbf`),
+    /// stripped for parsing so cell (0, 0) stays clean and re-emitted on save
+    /// (#1003).
+    pub has_utf8_bom: bool,
     /// Raw file size on disk, for the header line.
     pub source_byte_size: u64,
     /// One entry per worksheet (single entry for CSV/TSV).
@@ -240,6 +250,9 @@ pub fn view_from_sheets(
 ) -> SheetView {
     SheetView {
         kind,
+        delim: if kind == SheetKind::Tsv { b'\t' } else { b',' },
+        sep_header: None,
+        has_utf8_bom: false,
         source_byte_size,
         sheets,
         current_sheet: 0,
@@ -294,15 +307,24 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 )));
             }
             let bytes = std::fs::read(path)?;
-            let delim = if matches!(kind, SheetKind::Tsv) {
-                b'\t'
-            } else {
-                b','
+            let (has_utf8_bom, body) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+                Some(rest) => (true, rest),
+                None => (false, bytes.as_slice()),
             };
-            let sheet = parse_delimited(&bytes, delim, "Sheet1")
+            let (delim, sep_header, parse_bytes) = if matches!(kind, SheetKind::Tsv) {
+                (b'\t', None, body)
+            } else if let Some((d, hdr, rest)) = parse_sep_directive(body) {
+                (d, Some(hdr), rest)
+            } else {
+                (sniff_delimiter(body), None, body)
+            };
+            let sheet = parse_grid_records(parse_bytes, delim, "Sheet1", kind == SheetKind::Csv)
                 .map_err(|e| std::io::Error::other(format!("CSV parse: {e}")))?;
             Ok(SheetView {
                 kind,
+                delim,
+                sep_header,
+                has_utf8_bom,
                 source_byte_size: meta.len(),
                 sheets: vec![sheet],
                 current_sheet: 0,
@@ -348,6 +370,9 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
             }
             Ok(SheetView {
                 kind,
+                delim: b',',
+                sep_header: None,
+                has_utf8_bom: false,
                 source_byte_size: meta.len(),
                 sheets,
                 current_sheet: 0,
@@ -365,7 +390,156 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
     }
 }
 
+/// Parse an Excel `sep=<ch>` (or `"sep=<ch>"`) first-line directive (#1003).
+/// Returns `(delimiter, raw_first_line_without_eol, remaining_bytes)` when the
+/// first line is a valid directive naming a single ASCII delimiter byte.
+pub(crate) fn parse_sep_directive(bytes: &[u8]) -> Option<(u8, String, &[u8])> {
+    let line_end = bytes
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(bytes.len());
+    let raw_line = std::str::from_utf8(&bytes[..line_end]).ok()?;
+    let trimmed = raw_line.trim_matches(' ');
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if !unquoted.as_bytes().get(..4)?.eq_ignore_ascii_case(b"sep=") {
+        return None;
+    }
+    let spec = &unquoted[4..];
+    let delim = match spec {
+        "," => b',',
+        ";" => b';',
+        "\t" | "\\t" => b'\t',
+        "|" => b'|',
+        ":" => b':',
+        _ => return None,
+    };
+    let rest_start = if bytes.get(line_end..line_end + 2) == Some(b"\r\n") {
+        line_end + 2
+    } else if matches!(bytes.get(line_end), Some(b'\n' | b'\r')) {
+        line_end + 1
+    } else {
+        line_end
+    };
+    Some((delim, raw_line.to_string(), &bytes[rest_start..]))
+}
+
+/// Sniff the most consistent column delimiter for a CSV file (#1003): picks
+/// among `,`, `;`, `\t`, and `|` by scanning up to the first 20 logical records
+/// (respecting double-quoted fields and embedded newlines). Defaults to `,`
+/// when no candidate appears or on a tie (preserving comma priority).
+pub fn sniff_delimiter(bytes: &[u8]) -> u8 {
+    const CANDIDATES: &[(u8, u8)] = &[(b',', 3), (b';', 2), (b'\t', 1), (b'|', 0)];
+    const MAX_SAMPLE_BYTES: usize = 64 * 1024;
+    const MAX_SAMPLE_ROWS: usize = 20;
+
+    let sample = &bytes[..bytes.len().min(MAX_SAMPLE_BYTES)];
+    let mut rows: Vec<[usize; 4]> = Vec::new();
+    let mut counts = [0usize; 4];
+    let mut has_content = false;
+    let mut in_quotes = false;
+    let mut i = 0usize;
+    while i < sample.len() && rows.len() < MAX_SAMPLE_ROWS {
+        let b = sample[i];
+        if in_quotes {
+            if b == b'"' {
+                if sample.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            }
+            has_content = true;
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_quotes = true;
+                has_content = true;
+            }
+            b'\r' | b'\n' => {
+                if b == b'\r' && sample.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                if has_content {
+                    rows.push(counts);
+                    counts = [0; 4];
+                    has_content = false;
+                }
+            }
+            _ => {
+                has_content = true;
+                for (ci, &(cand, _)) in CANDIDATES.iter().enumerate() {
+                    if b == cand {
+                        counts[ci] += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // Do not score a row cut short at the sampling boundary.
+    if has_content
+        && rows.len() < MAX_SAMPLE_ROWS
+        && !in_quotes
+        && (sample.len() == bytes.len() || rows.is_empty())
+    {
+        rows.push(counts);
+    }
+    if rows.is_empty() {
+        return b',';
+    }
+
+    type DelimScore = (bool, bool, usize, usize, u8);
+    let total_rows = rows.len();
+    let mut best: Option<(DelimScore, u8)> = None;
+    for (ci, &(cand, tie_prio)) in CANDIDATES.iter().enumerate() {
+        let mut freq: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut non_zero_rows = 0usize;
+        let mut min_c = usize::MAX;
+        let mut max_c = 0usize;
+        for row in &rows {
+            let c = row[ci];
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+            if c > 0 {
+                non_zero_rows += 1;
+                *freq.entry(c).or_insert(0) += 1;
+            }
+        }
+        if non_zero_rows == 0 {
+            continue;
+        }
+        let consistent = total_rows >= 2 && min_c > 0 && min_c == max_c;
+        let all_nonzero = non_zero_rows == total_rows;
+        let (modal_count, modal_freq) = freq
+            .into_iter()
+            .max_by_key(|&(count, f)| (f, count))
+            .unwrap_or((0, 0));
+        let score = (consistent, all_nonzero, modal_freq, modal_count, tie_prio);
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, cand));
+        }
+    }
+    best.map_or(b',', |(_, cand)| cand)
+}
+
+#[cfg(test)]
 pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<SheetData, csv::Error> {
+    parse_grid_records(bytes, delim, sheet_name, delim != b'\t')
+}
+
+/// Read the quoting convention of the file type. A tab-delimited CSV still
+/// supports quoted newlines, unlike a plain .tsv export.
+pub(crate) fn parse_grid_records(
+    bytes: &[u8],
+    delim: u8,
+    sheet_name: &str,
+    quoting: bool,
+) -> Result<SheetData, csv::Error> {
     // TSV has no quoting (#1136): `psql`, `mysql -B` and `cut` write a `"`
     // as a plain character, and reading one as a quote swallowed every row
     // after a cell that started with it.
@@ -373,7 +547,7 @@ pub fn parse_delimited(bytes: &[u8], delim: u8, sheet_name: &str) -> Result<Shee
         .has_headers(false)
         .flexible(true)
         .delimiter(delim)
-        .quoting(delim != b'\t')
+        .quoting(quoting)
         .from_reader(bytes);
     let mut rows: Vec<Vec<String>> = Vec::new();
     // The reader skips blank lines, so a single-column file lost every
@@ -614,20 +788,46 @@ impl SheetData {
 /// was written with (#1375). A changed or new row is quoted the way the
 /// file is: every field (R `write.csv`, Python `QUOTE_ALL`), every field
 /// but numbers (`QUOTE_NONNUMERIC`), or only where csv needs it.
+#[cfg(test)]
 pub fn serialize_delimited(data: &SheetData, delim: u8, crlf: bool, original: &[u8]) -> Vec<u8> {
-    let records = raw_records(original, delim);
+    serialize_delimited_with_meta(data, delim, crlf, original, false, None, delim != b'\t')
+}
+
+/// Serialize a grid preserving a leading UTF-8 BOM and/or Excel `sep=`
+/// directive line (#1003) while still keeping untouched records byte-identical
+/// (#1375).
+pub fn serialize_delimited_with_meta(
+    data: &SheetData,
+    delim: u8,
+    crlf: bool,
+    original: &[u8],
+    has_utf8_bom: bool,
+    sep_header: Option<&str>,
+    quoting: bool,
+) -> Vec<u8> {
+    let orig_has_bom = original.starts_with(b"\xef\xbb\xbf");
+    let orig_no_bom = original.strip_prefix(b"\xef\xbb\xbf").unwrap_or(original);
+    let orig_body = if sep_header.is_some()
+        && let Some((d, _, body)) = parse_sep_directive(orig_no_bom)
+        && d == delim
+    {
+        body
+    } else {
+        orig_no_bom
+    };
+    let records = raw_records(orig_body, delim, quoting);
     // The file's record terminator, read from its first record rather than
     // its first `\n`, which may sit inside a quoted field.
     let terminator: &[u8] = match records.first() {
-        Some(r) if !r.term.is_empty() => &original[r.term.clone()],
+        Some(r) if !r.term.is_empty() => &orig_body[r.term.clone()],
         _ if crlf => b"\r\n",
         _ => b"\n",
     };
     // Never quoted for TSV, as it was read (#1136).
-    let quote_style = if delim == b'\t' {
+    let quote_style = if !quoting {
         csv::QuoteStyle::Never
     } else {
-        file_quote_style(&records, original, delim)
+        file_quote_style(&records, orig_body, delim)
     };
     // Record indexes by values, in file order. A row takes the record at
     // its own position when that one has its values, so of two equal rows
@@ -639,6 +839,20 @@ pub fn serialize_delimited(data: &SheetData, delim: u8, crlf: bool, original: &[
         unchanged.entry(r.fields.as_slice()).or_default().push(i);
     }
     let mut out = Vec::new();
+    if has_utf8_bom || orig_has_bom {
+        out.extend_from_slice(b"\xef\xbb\xbf");
+    }
+    if orig_body.len() < orig_no_bom.len() {
+        // Excel's directive may use a different line ending from the data.
+        let directive = &orig_no_bom[..orig_no_bom.len() - orig_body.len()];
+        out.extend_from_slice(directive);
+        if !directive.ends_with(b"\n") && !directive.ends_with(b"\r") && !data.headers.is_empty() {
+            out.extend_from_slice(terminator);
+        }
+    } else if let Some(hdr) = sep_header {
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(terminator);
+    }
     let mut at = 0usize;
     let mut write = |record: &[String]| {
         // A row with no fields is a blank line the file had (see
@@ -655,12 +869,12 @@ pub fn serialize_delimited(data: &SheetData, delim: u8, crlf: bool, original: &[
         });
         if let Some(i) = reused {
             let r = &records[i];
-            out.extend_from_slice(&original[r.span.clone()]);
+            out.extend_from_slice(&orig_body[r.span.clone()]);
             // Its own line ending; none only for the file's last line.
             out.extend_from_slice(if r.term.is_empty() {
                 terminator
             } else {
-                &original[r.term.clone()]
+                &orig_body[r.term.clone()]
             });
             return;
         }
@@ -685,7 +899,9 @@ pub fn serialize_delimited(data: &SheetData, delim: u8, crlf: bool, original: &[
     }
     // A file that ended without a line ending still does, unless its last
     // row is a blank line, which is nothing but its line ending.
-    let unterminated = original.last().is_some_and(|b| !matches!(b, b'\r' | b'\n'));
+    let unterminated = orig_body
+        .last()
+        .is_some_and(|b| !matches!(b, b'\r' | b'\n'));
     if unterminated && data.rows.last().is_none_or(|r| !r.is_empty()) {
         let cut = if out.ends_with(b"\r\n") {
             2
@@ -711,12 +927,12 @@ struct RawRecord {
 /// Every record of a delimited file with the bytes it was read from (#1375).
 /// Read as [`parse_delimited`] reads, so a record's values are the ones the
 /// grid shows. A file that does not parse yields none.
-fn raw_records(bytes: &[u8], delim: u8) -> Vec<RawRecord> {
+fn raw_records(bytes: &[u8], delim: u8, quoting: bool) -> Vec<RawRecord> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .delimiter(delim)
-        .quoting(delim != b'\t')
+        .quoting(quoting)
         .from_reader(bytes);
     let mut out: Vec<RawRecord> = Vec::new();
     for record in reader.records() {
@@ -5573,5 +5789,112 @@ pub(crate) mod tests {
             out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
             "A4 dependent formula was not materialized accurately:\n{out}"
         );
+    }
+
+    /// #1003: European semicolon CSVs (with decimal commas and UTF-8 BOM),
+    /// pipe-delimited CSVs, and Excel `sep=;` headers sniff the right
+    /// delimiter and preserve BOM, `sep=`, and delimiter across edits and save.
+    #[test]
+    fn csv_sniffs_semicolon_pipe_and_sep_directive_and_preserves_them_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Semicolon CSV with UTF-8 BOM and European decimal commas.
+        let euro = dir.path().join("euro.csv");
+        let euro_src = b"\xef\xbb\xbfid;name;amount\n1;M\xc3\xbcller;1.234,56\n2;Dupont;99,90\n";
+        std::fs::write(&euro, euro_src).unwrap();
+        let mut view = super::open_sheet(&euro).unwrap();
+        assert_eq!(view.delim, b';');
+        assert!(view.has_utf8_bom);
+        assert_eq!(view.sheets[0].headers, vec!["id", "name", "amount"]);
+        assert_eq!(view.sheets[0].rows[0], vec!["1", "Müller", "1.234,56"]);
+        assert_eq!(view.sheets[0].rows[1], vec!["2", "Dupont", "99,90"]);
+
+        // Edit row 1 and verify save keeps `;`, UTF-8 BOM, and untouched row 0.
+        view.sheets[0].set_cell(1, 2, String::from("100,00"));
+        let saved = super::serialize_delimited_with_meta(
+            &view.sheets[0],
+            view.delim,
+            false,
+            euro_src,
+            view.has_utf8_bom,
+            view.sep_header.as_deref(),
+            true,
+        );
+        assert!(saved.starts_with(b"\xef\xbb\xbf"), "UTF-8 BOM preserved");
+        assert_eq!(
+            String::from_utf8(saved).unwrap(),
+            "\u{feff}id;name;amount\n1;Müller;1.234,56\n2;Dupont;100,00\n"
+        );
+
+        // 2. Excel `sep=;` directive overrides sniffing even on 1-column data.
+        let sep = dir.path().join("excel.csv");
+        let sep_src = b"sep=;\r\na;b,c\r\n1;2,3\r\n";
+        std::fs::write(&sep, sep_src).unwrap();
+        let sep_view = super::open_sheet(&sep).unwrap();
+        assert_eq!(sep_view.delim, b';');
+        assert_eq!(sep_view.sep_header.as_deref(), Some("sep=;"));
+        assert_eq!(sep_view.sheets[0].headers, vec!["a", "b,c"]);
+        assert_eq!(sep_view.sheets[0].rows[0], vec!["1", "2,3"]);
+        let sep_saved = super::serialize_delimited_with_meta(
+            &sep_view.sheets[0],
+            sep_view.delim,
+            true,
+            sep_src,
+            sep_view.has_utf8_bom,
+            sep_view.sep_header.as_deref(),
+            true,
+        );
+        assert_eq!(sep_saved, sep_src, "sep=; round-trips byte-identical");
+
+        let tabs = b"id\tnote\n1\t\"a\tb\nc\"\n2\tok\n";
+        std::fs::write(&sep, tabs).unwrap();
+        let mut view = super::open_sheet(&sep).unwrap();
+        assert_eq!(view.delim, b'\t');
+        assert_eq!(view.sheets[0].cell(0, 1), "a\tb\nc");
+        view.sheets[0].set_cell(1, 1, "a\nb".into());
+        assert_eq!(
+            super::serialize_delimited_with_meta(
+                &view.sheets[0],
+                view.delim,
+                false,
+                tabs,
+                false,
+                None,
+                true
+            ),
+            b"id\tnote\n1\t\"a\tb\nc\"\n2\t\"a\nb\"\n"
+        );
+
+        let mixed = b"\xef\xbb\xbf\"SEP=;\"\r\na;b,c\n1;2,3\n";
+        std::fs::write(&sep, mixed).unwrap();
+        let view = super::open_sheet(&sep).unwrap();
+        assert_eq!(
+            super::serialize_delimited_with_meta(
+                &view.sheets[0],
+                view.delim,
+                false,
+                mixed,
+                view.has_utf8_bom,
+                view.sep_header.as_deref(),
+                true,
+            ),
+            mixed
+        );
+        assert!(super::parse_sep_directive("工場;時刻\n".as_bytes()).is_none());
+        assert_eq!(
+            super::parse_sep_directive(b"sep=\t\nx\ty").unwrap().0,
+            b'\t'
+        );
+        assert_eq!(
+            super::sniff_delimiter(b"id;note\n1;\"a,b\nc,d\"\n2;\"k\"\";l\"\n"),
+            b';'
+        );
+
+        // 3. Pipe delimiter and quoted commas don't fool the sniffer.
+        assert_eq!(
+            super::sniff_delimiter(b"id|note\n1|\"a,b,c\"\n2|\"d,e,f\"\n"),
+            b'|'
+        );
+        assert_eq!(super::sniff_delimiter(b"a,b\n1,\"x;y\"\n2,\"p;q\"\n"), b',');
     }
 }

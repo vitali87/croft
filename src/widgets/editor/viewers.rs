@@ -1091,13 +1091,66 @@ pub(super) fn render_sheet(
     } else {
         format!("rows {visible_first}–{visible_last} of {row_count}")
     };
-    let status = format!(
-        " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · ←/→ ↑/↓ PgUp/PgDn Tab=next sheet "
-    );
-    buf.set_string(
+    let selected_preview: Option<String> = if editing.is_none()
+        && !sheet.null_cells.contains(&(sheet.cur_row, sheet.cur_col))
+        && let Some(val) = sheet
+            .rows
+            .get(sheet.cur_row)
+            .and_then(|r| r.get(sheet.cur_col))
+    {
+        let drawn_w = visible
+            .iter()
+            .find(|(c, _, _)| *c == sheet.cur_col)
+            .map(|(_, _, w)| *w as usize)
+            .unwrap_or(0);
+        // Inspect only what this status row can show. A single CSV field
+        // can span megabytes, and this runs on every paint.
+        let width = usize::from(inner.width);
+        let limit = width.max(drawn_w) + 1;
+        let head = val.chars().take(limit).collect::<String>();
+        if head.chars().any(char::is_control)
+            || crate::sheet::text_width(&head) > drawn_w
+            || head.len() < val.len()
+        {
+            let col_name = sheet
+                .headers
+                .get(sheet.cur_col)
+                .filter(|h| !h.is_empty())
+                .map(|s| {
+                    s.chars()
+                        .take(width / 3)
+                        .map(super::render::visible_control)
+                        .collect::<String>()
+                })
+                .unwrap_or_else(|| crate::sheet::column_letters_pub(sheet.cur_col as u32 + 1));
+            let shown: String = head.chars().map(super::render::visible_control).collect();
+            Some(format!("{col_name}: {shown}"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let status = match selected_preview {
+        Some(preview) => {
+            let with_counts = format!(
+                " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · {preview} "
+            );
+            if crate::sheet::text_width(&with_counts) > usize::from(inner.width) {
+                format!(" {preview}")
+            } else {
+                with_counts
+            }
+        }
+        None => format!(
+            " {rows} · cols {visible_col_first}–{visible_col_last} of {col_count} · ←/→ ↑/↓ PgUp/PgDn Tab=next sheet "
+        ),
+    };
+    buf.set_stringn(
         inner.x,
         status_y,
         &status,
+        inner.width as usize,
         Style::default()
             .fg(theme.ui(Color::Gray))
             .bg(theme.ui(Color::Rgb(0x14, 0x18, 0x22))),
@@ -1133,14 +1186,6 @@ pub fn image_format_label_from_ext(ext: &str) -> String {
     }
 }
 
-/// The delimiter a CSV or TSV grid was read and is written with.
-pub(super) fn sheet_delim(kind: crate::sheet::SheetKind) -> u8 {
-    match kind {
-        crate::sheet::SheetKind::Tsv => b'\t',
-        _ => b',',
-    }
-}
-
 impl Editor {
     /// Drop every view this tab could be showing other than its text: the
     /// diff and merge views with their hunk-arrow rects, the image or PDF,
@@ -1156,6 +1201,7 @@ impl Editor {
     /// document preview kept the keys of the image, PDF or sheet opened after
     /// it (#2069).
     pub(super) fn clear_viewers(&mut self) {
+        self.text_refusal = None;
         self.diff = None;
         self.merge = None;
         self.diff_prev_arrow = Rect::default();
@@ -1635,6 +1681,18 @@ impl Editor {
         self.hex.as_ref()?.routed_because.as_deref()
     }
 
+    /// Recreate the fallback message even when Quick Open or `croft view`
+    /// activated an existing tab whose own status has since changed.
+    pub(crate) fn fallback_open_status(&self, label: impl std::fmt::Display) -> Option<String> {
+        if let Some(why) = self.hex_routed_because() {
+            Some(format!("Opened {label} in the hex viewer: {why}"))
+        } else {
+            self.text_refusal
+                .as_ref()
+                .map(|why| format!("Opened {label} as text: {why}"))
+        }
+    }
+
     /// True when this tab shows any non-text view: a diff, sheet,
     /// image/PDF, or hex tab. Text-only affordances (save, LSP sync,
     /// vim, merge commands, encoding, markdown preview) refuse on it.
@@ -1965,8 +2023,7 @@ impl Editor {
             anyhow::bail!("Not a sheet tab");
         };
         let delim = match view.kind {
-            crate::sheet::SheetKind::Csv => Some(b','),
-            crate::sheet::SheetKind::Tsv => Some(b'\t'),
+            crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv => Some(view.delim),
             crate::sheet::SheetKind::Xlsx => None,
             crate::sheet::SheetKind::Sqlite => {
                 anyhow::bail!("SQLite databases are read-only in the browser")
@@ -1991,8 +2048,18 @@ impl Editor {
                     .iter()
                     .position(|&c| c == b'\n')
                     .is_some_and(|i| i > 0 && original[i - 1] == b'\r');
-                // Unchanged rows go back as the file had them (#1375).
-                let bytes = crate::sheet::serialize_delimited(data, delim, crlf, &original);
+                // Unchanged rows go back as the file had them (#1375), keeping
+                // the detected delimiter, UTF-8 BOM, and Excel `sep=` line
+                // (#1003).
+                let bytes = crate::sheet::serialize_delimited_with_meta(
+                    data,
+                    delim,
+                    crlf,
+                    &original,
+                    view.has_utf8_bom,
+                    view.sep_header.as_deref(),
+                    view.kind == crate::sheet::SheetKind::Csv,
+                );
                 std::fs::write(&path, &bytes)
                     .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
                 view.dirty = false;
@@ -2180,8 +2247,15 @@ impl Editor {
                     }
                     None => data,
                 };
-                let bytes =
-                    crate::sheet::serialize_delimited(data, sheet_delim(view.kind), false, &[]);
+                let bytes = crate::sheet::serialize_delimited_with_meta(
+                    data,
+                    view.delim,
+                    false,
+                    &[],
+                    view.has_utf8_bom,
+                    view.sep_header.as_deref(),
+                    view.kind == crate::sheet::SheetKind::Csv,
+                );
                 Some((
                     Some(String::from_utf8_lossy(&bytes).into_owned()),
                     Vec::new(),
@@ -2240,9 +2314,18 @@ impl Editor {
                     .sheets
                     .first()
                     .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
-                let Ok(data) =
-                    crate::sheet::parse_delimited(text.as_bytes(), sheet_delim(view.kind), &name)
-                else {
+                let raw = text.as_bytes();
+                let body = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+                let parse_bytes = match crate::sheet::parse_sep_directive(body) {
+                    Some((d, _, rest)) if view.sep_header.is_some() && d == view.delim => rest,
+                    _ => body,
+                };
+                let Ok(data) = crate::sheet::parse_grid_records(
+                    parse_bytes,
+                    view.delim,
+                    &name,
+                    view.kind == crate::sheet::SheetKind::Csv,
+                ) else {
                     return Vec::new();
                 };
                 view.sheets = vec![data];

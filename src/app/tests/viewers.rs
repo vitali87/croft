@@ -1230,6 +1230,34 @@ fn hex_find_handles_quoted_text_column_focus_and_hex_bytes() {
     assert_eq!(app.status, "Not found: text \"no such text\"");
 }
 
+/// The editor's CSV grid fallback must reach the app status, including
+/// at launch and when revisiting a tab with a different status (#1003).
+#[test]
+fn oversized_csv_explains_text_fallback_on_each_open_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sales.csv");
+    let line = "123,2026-06-01,export,12.30\n";
+    std::fs::write(
+        &path,
+        line.repeat(crate::sheet::CSV_BYTES_CAP as usize / line.len() + 1),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let why = "sales.csv as text: CSV over 25 MB grid limit";
+    assert!(app.open_file_at_launch(&path));
+    assert!(app.status.contains(why), "launch: {:?}", app.status);
+    assert!(app.editor.sheet.is_none() && app.editor.hex.is_none());
+    app.editor.status.clear();
+    let _ = app.apply_view_request(&path);
+    assert!(app.status.contains(why), "croft view: {:?}", app.status);
+    app.handle_key(key(KeyCode::Char('p'), KeyModifiers::SUPER))
+        .unwrap();
+    type_keys(&mut app, "sales.csv");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains(why), "Quick Open: {:?}", app.status);
+}
+
 /// A zip past the listing cap opens as hex, and the status says why (#2711),
 /// whichever way it was opened: Quick Open and `croft <file>` from croft's
 /// terminal wrote their own "Opened big.zip" over the reason the Explorer
