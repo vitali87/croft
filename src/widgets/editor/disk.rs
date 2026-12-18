@@ -800,6 +800,32 @@ impl Editor {
             .rev()
             .chain(self.redo_stack.iter().rev())
             .find(|s| !s.dirty && s.save_seq == self.save_seq)?;
+        let (encoded, had_errors) = self.encode_for_disk(&self.snapshot_text(snap));
+        (!had_errors).then_some(encoded)
+    }
+
+    /// The actual next step matters for a workspace undo. Typing then
+    /// undoing a local edit changes the step ID even though the original
+    /// refactoring is once more on top of the stack.
+    pub(crate) fn workspace_step_matches(&self, redo: bool, target: &[u8]) -> bool {
+        let stack = if redo {
+            &self.redo_stack
+        } else {
+            &self.undo_stack
+        };
+        stack.last().is_some_and(|snap| {
+            let text = self.snapshot_text(snap);
+            let (encoded, had_errors) = self.encode_for_disk(&text);
+            let bytes = if had_errors {
+                text.as_bytes()
+            } else {
+                &encoded
+            };
+            bytes == target
+        })
+    }
+
+    fn snapshot_text(&self, snap: &Snapshot) -> String {
         let mut content = snap
             .lines
             .iter()
@@ -808,8 +834,7 @@ impl Editor {
         if snap.final_newline && !content.is_empty() {
             content.push_str(self.eol.sequence());
         }
-        let (encoded, had_errors) = self.encode_for_disk(&content);
-        (!had_errors).then_some(encoded)
+        content
     }
 
     /// [`Self::last_saved_bytes`], for the sweep about to reload this tab

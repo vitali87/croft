@@ -419,6 +419,11 @@ impl App {
                 self.close_all_tabs();
                 true
             }
+            // Cmd+K Cmd+U: the last refactoring, even from an unrelated file.
+            KeyCode::Char(c) if plain && cmd_held && !shifted && c.eq_ignore_ascii_case(&'u') => {
+                self.undo_last_refactoring();
+                true
+            }
             // Cmd+K U: close all saved (non-dirty) editor tabs.
             KeyCode::Char(c) if plain && c.eq_ignore_ascii_case(&'u') => {
                 self.close_saved_tabs();

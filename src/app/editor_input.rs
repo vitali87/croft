@@ -1076,19 +1076,11 @@ impl App {
             return;
         }
         if is_editor_undo_key(key) {
-            if self.editor.undo() {
-                self.status = String::from("Undo");
-            } else {
-                self.status = String::from("Nothing to undo");
-            }
+            self.undo_active_editor();
             return;
         }
         if is_editor_redo_key(key) {
-            if self.editor.redo() {
-                self.status = String::from("Redo");
-            } else {
-                self.status = String::from("Nothing to redo");
-            }
+            self.redo_active_editor();
             return;
         }
         if let Some(idx) = jump_to_tab_index(key) {
@@ -1439,22 +1431,14 @@ impl App {
             VimAction::Insert(at) => self.vim_enter_insert(at),
             VimAction::Paste(at, count) => self.vim_paste(at, count),
             VimAction::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
+                self.undo_active_editor();
                 // The step an operator opened holds the selection it acted
                 // on; Normal mode shows none, and `x` must not delete it.
                 self.editor.clear_selection();
                 self.vim_clamp_normal_col();
             }
             VimAction::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
+                self.redo_active_editor();
                 self.editor.clear_selection();
                 self.vim_clamp_normal_col();
             }
