@@ -1112,11 +1112,12 @@ impl LspRequests {
         uri: Url,
         line: u32,
         character: u32,
+        context: Option<lsp_types::SignatureHelpContext>,
     ) -> Result<Option<lsp_types::SignatureHelp>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/signatureHelp")>(
                 lsp_types::SignatureHelpParams {
-                    context: None,
+                    context,
                     text_document_position_params: position_params(uri, line, character),
                     work_done_progress_params: WorkDoneProgressParams::default(),
                 },

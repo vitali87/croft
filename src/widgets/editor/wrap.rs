@@ -804,7 +804,7 @@ pub(super) fn is_wrap_break_after(c: char) -> bool {
 /// so the line still occupies a row. Mirrors VS Code's monospace wrap: pick
 /// the rightmost break opportunity within the column, else split the
 /// over-long token.
-pub(super) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
+pub(in crate::widgets) fn wrap_segments(line: &str, width: usize) -> Vec<(usize, usize)> {
     if width == 0 {
         return vec![(
             0,

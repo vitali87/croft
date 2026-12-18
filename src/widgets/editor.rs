@@ -115,6 +115,7 @@ pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
 pub(crate) use wrap::NAVIGATOR_ACCENT;
+pub(super) use wrap::wrap_segments;
 use wrap::*;
 
 /// An image drawn with half blocks (#1591): `rows` × `cols` cells, each a
