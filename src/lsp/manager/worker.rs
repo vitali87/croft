@@ -13,6 +13,7 @@ pub(super) async fn worker_loop(
     workspace_root: PathBuf,
     registry: ServerRegistry,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<Cmd>,
+    worker: tokio_mpsc::WeakUnboundedSender<Cmd>,
     tx: ResultSenders,
     capability_support: CapabilitySupport,
     semantic_refresh: Arc<AtomicBool>,
@@ -21,6 +22,7 @@ pub(super) async fn worker_loop(
     servers_restarted: Arc<AtomicBool>,
 ) {
     let mut state = WorkerState {
+        eslint: eslint::Projects::new(worker),
         settings: Default::default(),
         workspace_root,
         extra_roots: Vec::new(),
@@ -53,6 +55,9 @@ pub(super) async fn worker_loop(
             }
             Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
+            Cmd::AllowEslint { project, lang } => {
+                state.enable_eslint(project, lang).await;
+            }
             Cmd::Configure(settings) => {
                 if settings != state.settings {
                     state.settings = settings;

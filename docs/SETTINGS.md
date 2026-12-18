@@ -189,6 +189,26 @@ set them.
 The mapped values sit **below** `.croft/config.json` in the chain, so a
 croft-native workspace file always wins over the VS Code one.
 
+## Project ESLint
+
+Open a JavaScript, JSX, TypeScript or TSX file in a project with ESLint
+installed in `node_modules`. Croft looks for `eslint.config.js` and its
+module or TypeScript variants, a legacy `.eslintrc` file, or an
+`eslintConfig` object in `package.json`. It also finds dependencies
+installed higher up in the same workspace folder.
+
+ESLint can run the project's code, configuration and plugins. Choose
+**Run ESLint for this session** only in a project you trust. Keeping it
+off or pressing Esc leaves vtsls running. Restart all language servers
+to reconsider the choice. Croft provisions the language server and
+uses the project's own ESLint and plugins.
+
+After approval, lint errors appear alongside type diagnostics in Problems.
+Use Quick Fix for the rule under the caret, Source Action for the whole
+file, or `source.fixAll.eslint` below to apply safe fixes on explicit save.
+The ESLint version installed in the project determines which configuration
+formats it supports.
+
 ## Source actions on save
 
 To run language server actions before formatting a file, set
