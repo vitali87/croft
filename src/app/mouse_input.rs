@@ -2100,6 +2100,7 @@ impl App {
             // browser's status bar does.
             if in_editor
                 && let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.links.focused.is_none()
                 && let Some(i) = md.link_at(m.column, m.row)
             {
                 self.status = format!("{} (click to follow)", md.links.links[i].dest);
