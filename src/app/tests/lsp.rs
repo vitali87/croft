@@ -115,7 +115,10 @@ fn answer_hover(app: &App, request_id: u64, text: &str) {
         .unwrap()
         .push_hover_for_test(crate::lsp::manager::HoverResult {
             request_id,
-            text: Some(String::from(text)),
+            text: Some(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::PlainText,
+                value: text.to_string(),
+            }),
         });
 }
 

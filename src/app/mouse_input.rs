@@ -637,21 +637,19 @@ impl App {
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
             let anchor = self.hover.anchor.unwrap_or((0, 0));
-            // The server's part is about a symbol in this file's language,
-            // which a `surfaces` card lays out as path, signature and docs.
-            let lang = self.editor.language();
-            let symbol = result.text.is_some();
-            self.hover.popup =
-                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            let body = result.text.as_ref();
+            self.hover.popup = compose_hover(
+                self.hover.diagnostic.as_deref(),
+                body.map(|doc| doc.value.as_str()),
+            )
+            .map(|text| {
+                let mut popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
+                popup.theme = self.theme;
+                match body {
+                    Some(doc) => popup.about_symbol(self.editor.language(), doc),
+                    None => popup,
+                }
+            });
             if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
