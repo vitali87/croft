@@ -5236,7 +5236,7 @@ fn a_zero_width_tagged_hint_is_still_marked() {
             true,
         )],
     );
-    assert!(e.diagnostic_tag_spans[0].is_empty());
+    assert!(e.diagnostic_tag_spans.get(&0).is_none_or(Vec::is_empty));
     assert_eq!(e.diagnostic_spans_for_test()[0].len(), 1);
 }
 
@@ -5255,10 +5255,13 @@ fn a_multi_line_unnecessary_hint_fades_every_line_it_covers() {
         )],
     );
     assert!(e.diagnostic_spans_for_test().iter().all(|l| l.is_empty()));
-    let tagged: Vec<_> = e
-        .diagnostic_tag_spans
-        .iter()
-        .map(|l| l.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>())
+    let tagged: Vec<_> = (0..e.lines.len())
+        .map(|row| {
+            e.diagnostic_tag_spans
+                .get(&row)
+                .map(|l| l.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
         .collect();
     assert_eq!(tagged, vec![vec![], vec![(0, 13)], vec![(0, 7)]]);
 }
@@ -10220,7 +10223,10 @@ fn final_newline_save_document_text_eof_diagnostic_and_formatter_edit() {
         tmp.path().to_path_buf(),
         vec![diag(1, 0, 1, 0, DiagnosticSeverity::Error)],
     );
-    assert_eq!(d.diagnostic_spans[0], [(11, 12, DiagnosticSeverity::Error)]);
+    assert_eq!(
+        d.diagnostic_spans_for_test()[0],
+        [(11, 12, DiagnosticSeverity::Error)]
+    );
     assert_eq!(d.diagnostics_at(0, 11, Path::new("/tmp")).len(), 1);
 
     // Formatter span edit up to EOF keeps one newline, removing it works and undoes.

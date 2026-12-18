@@ -226,6 +226,26 @@ impl SearchPanel {
     /// one line being two results, as in VS Code and the Replace All
     /// confirmation (#860).
     pub fn result_counts(&self) -> (usize, usize) {
+        let hits_len = self.hits.len();
+        if hits_len == 0 {
+            return (0, 0);
+        }
+        let hits_ptr = self.hits.as_ptr() as usize;
+        let first_matches = self.hits[0].matches;
+        let last_matches = self.hits[hits_len - 1].matches;
+        let first_path = self.hits[0].path.as_path();
+        let last_path = self.hits[hits_len - 1].path.as_path();
+        if let Some(c) = self.counts_cache.borrow().as_ref()
+            && c.revision == self.hits_revision
+            && c.hits_len == hits_len
+            && c.hits_ptr == hits_ptr
+            && c.first_matches == first_matches
+            && c.last_matches == last_matches
+            && c.first_path.as_deref() == Some(first_path)
+            && c.last_path.as_deref() == Some(last_path)
+        {
+            return c.counts;
+        }
         let results = self.hits.iter().map(|h| h.matches).sum();
         // Drawn on every render, so a path is hashed once per run of hits
         // rather than once per hit: a file's hits arrive together, and one
@@ -243,6 +263,17 @@ impl SearchPanel {
             .map(|h| &h.path)
             .collect::<HashSet<_>>()
             .len();
-        (results, files)
+        let counts = (results, files);
+        *self.counts_cache.borrow_mut() = Some(ResultCountsCache {
+            revision: self.hits_revision,
+            hits_len,
+            hits_ptr,
+            first_matches,
+            last_matches,
+            first_path: Some(first_path.to_path_buf()),
+            last_path: Some(last_path.to_path_buf()),
+            counts,
+        });
+        counts
     }
 }

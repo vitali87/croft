@@ -108,11 +108,10 @@ impl PackedLines {
         }
         let shift = insert.len() as isize - (b - a) as isize;
         self.text.replace_range(a..b, &insert);
-        let tail = self.ends.split_off(to);
-        self.ends.truncate(from);
-        self.ends.extend(inserted);
-        self.ends
-            .extend(tail.into_iter().map(|end| end.wrapping_add_signed(shift)));
+        self.ends.splice(from..to, inserted);
+        for end in &mut self.ends[from + with.len()..] {
+            *end = end.wrapping_add_signed(shift);
+        }
     }
 
     /// The lines joined by `\n`.
@@ -171,6 +170,106 @@ impl PackedLines {
         match i {
             0 => 0,
             _ => self.ends[i - 1] + 1,
+        }
+    }
+}
+
+/// Shared [`PackedLines`] baseline with a tiny sparse overlay of single-line
+/// edits. Carrying syntax/semantic highlights across in-place keystrokes edits
+/// only the sparse overlay instead of deep-cloning a shared `Arc<PackedLines>`
+/// or memmoving megabytes of file tail on every character.
+#[derive(Clone, Debug, Default)]
+pub struct CarryBase {
+    base: std::sync::Arc<PackedLines>,
+    /// Unsorted sparse `(line_index, current_text)` overrides; kept tiny
+    /// (typically 0–2 entries between background syntax passes).
+    overrides: Vec<(usize, String)>,
+}
+
+impl CarryBase {
+    /// Wrap a shared [`PackedLines`] snapshot with no overrides.
+    pub fn from_arc(base: std::sync::Arc<PackedLines>) -> Self {
+        Self {
+            base,
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Wrap an owned [`PackedLines`] snapshot with no overrides.
+    pub fn from_packed(base: PackedLines) -> Self {
+        Self::from_arc(std::sync::Arc::new(base))
+    }
+
+    /// Number of logical lines represented.
+    pub fn len(&self) -> usize {
+        self.base.len()
+    }
+
+    /// Current text of line `i`, consulting sparse overrides before `base`.
+    pub fn get(&self, i: usize) -> Option<&str> {
+        if let Some((_, text)) = self.overrides.iter().find(|(row, _)| *row == i) {
+            return Some(text.as_str());
+        }
+        self.base.get(i)
+    }
+
+    /// Iterate lines in `range` with overrides applied.
+    pub fn lines_in(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        range.map(|i| self.get(i).unwrap_or(""))
+    }
+
+    /// Iterate all lines in order with overrides applied.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        self.lines_in(0..self.len())
+    }
+
+    /// Update a single line in place without cloning or memmoving `base`.
+    pub fn set_line(&mut self, i: usize, line: &str) {
+        if let Some((_, existing)) = self.overrides.iter_mut().find(|(row, _)| *row == i) {
+            existing.clear();
+            existing.push_str(line);
+            return;
+        }
+        if self.base.get(i) == Some(line) {
+            return;
+        }
+        self.overrides.push((i, line.to_string()));
+    }
+
+    /// Replace a line range (multi-line edit / insert / delete), folding any
+    /// pending single-line overrides into a unique [`PackedLines`] first.
+    pub fn splice<S: AsRef<str>>(&mut self, range: std::ops::Range<usize>, with: &[S]) {
+        if range.len() == 1 && with.len() == 1 {
+            self.set_line(range.start, with[0].as_ref());
+            return;
+        }
+        let packed = std::sync::Arc::make_mut(&mut self.base);
+        if !self.overrides.is_empty() {
+            self.overrides.sort_unstable_by_key(|(row, _)| *row);
+            let pending = std::mem::take(&mut self.overrides);
+            for (row, text) in pending {
+                if row < packed.len() && !(range.start..range.end).contains(&row) {
+                    packed.splice(row..row + 1, &[text.as_str()]);
+                }
+            }
+        }
+        packed.splice(range, with);
+    }
+
+    /// Borrow the underlying shared `Arc<PackedLines>` when no sparse overrides
+    /// are pending and it matches `lines` exactly (zero-copy handoff to git
+    /// diff workers).
+    pub fn shared_if_matching<S: AsRef<str>>(
+        &self,
+        lines: &[S],
+    ) -> Option<std::sync::Arc<PackedLines>> {
+        if self.overrides.is_empty() && *self.base == *lines {
+            Some(std::sync::Arc::clone(&self.base))
+        } else {
+            None
         }
     }
 }
@@ -313,5 +412,40 @@ mod tests {
             got,
             [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0)]
         );
+    }
+
+    /// `CarryBase` shares the backing `Arc<PackedLines>` across single-line
+    /// edits and keeps `get`, `lines_in`, `iter`, `splice`, and
+    /// `shared_if_matching` consistent with a flat `Vec<String>`.
+    #[test]
+    fn carry_base_overrides_and_splice_match_packed_lines() {
+        let initial = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+        let arc = std::sync::Arc::new(PackedLines::from(initial.as_slice()));
+        let mut base = CarryBase::from_arc(std::sync::Arc::clone(&arc));
+        assert!(
+            base.shared_if_matching(&initial)
+                .is_some_and(|a| std::sync::Arc::ptr_eq(&a, &arc))
+        );
+
+        base.set_line(1, "BETA");
+        assert_eq!(base.get(0), Some("alpha"));
+        assert_eq!(base.get(1), Some("BETA"));
+        assert_eq!(base.get(2), Some("gamma"));
+        assert_eq!(
+            base.iter().collect::<Vec<_>>(),
+            vec!["alpha", "BETA", "gamma"]
+        );
+        assert_eq!(
+            base.lines_in(0..3).collect::<Vec<_>>(),
+            vec!["alpha", "BETA", "gamma"]
+        );
+        assert!(base.shared_if_matching(&initial).is_none());
+
+        base.splice(1..2, &["b1".to_string(), "b2".to_string()]);
+        assert_eq!(
+            base.iter().collect::<Vec<_>>(),
+            vec!["alpha", "b1", "b2", "gamma"]
+        );
+        assert_eq!(base.len(), 4);
     }
 }

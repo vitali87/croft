@@ -644,6 +644,24 @@ impl PtyTerminal {
                         } else {
                             trigger_scanner.scan(&buf[..n], &trig, &mut trigger_hits);
                         }
+                        // Record the WHOLE read BEFORE advancing the parser
+                        // (and before taking `term_for_thread.lock()`) so the
+                        // buffer holds the bytes that produced the state while
+                        // avoiding copying up to 64 KiB under `term`'s mutex.
+                        if let Ok(mut rb) = rewind_for_thread.lock() {
+                            let at = rewind_epoch.elapsed().as_millis() as u64;
+                            let _wants_keyframe = rb.push(at, &buf[..n]);
+                        }
+                        struct PendingCompletion {
+                            exit: Option<i32>,
+                            dur: std::time::Duration,
+                            cmd: String,
+                            raw_cwd: Option<std::path::PathBuf>,
+                            raw_host: Option<String>,
+                            output: String,
+                            authenticated: bool,
+                        }
+                        let mut pending_completions: Vec<PendingCompletion> = Vec::new();
                         let mut t = term_for_thread.lock();
                         let wipes =
                             wipe_sniffer.scan(&buf[..n], t.mode().contains(TermMode::ALT_SCREEN));
@@ -664,41 +682,6 @@ impl PtyTerminal {
                         }));
                         if stops.len() > 1 {
                             stops.sort_by_key(|(end, _)| *end);
-                        }
-                        // Record the WHOLE read, before the OSC split below.
-                        // The loop advances the parser per segment and leaves
-                        // `done` at the LAST mark, so recording `buf[done..n]`
-                        // afterwards kept only the tail — with shell
-                        // integration on, marks arrive around every prompt and
-                        // command, so most of the session was parsed to the
-                        // screen and never recorded. That is the one thing
-                        // this buffer exists to prevent, and the pty test
-                        // covering it could not see the bug because its script
-                        // emitted no marks (fixed: the OSC variant alongside
-                        // it fails without this).
-                        //
-                        // Still recorded BEFORE the advance, so the buffer
-                        // holds the bytes that PRODUCED the state a keyframe
-                        // would capture. Takes only its own lock: the pane's
-                        // order is term -> clock -> line_times and `t` is held
-                        // here, so anything reaching back for `term` would
-                        // deadlock — `push` returns a keyframe request rather
-                        // than rendering one for exactly that reason.
-                        // Poisons independently of `term` (std Mutex vs
-                        // alacritty's FairMutex): a panic taken under this
-                        // lock disables recording for the pane's life, and the
-                        // `if let Ok` degrades to silence rather than
-                        // propagating. Acceptable for a cache, but not the
-                        // same failure mode as `term`'s.
-                        if let Ok(mut rb) = rewind_for_thread.lock() {
-                            let at = rewind_epoch.elapsed().as_millis() as u64;
-                            // The keyframe request is dropped for now: this is
-                            // the recording half, and nothing replays yet. The
-                            // overlay that does will honour it here, taking the
-                            // screen while it holds `t` rather than reaching
-                            // back for the lock. Until then the buffer replays
-                            // from the start, which is correct but unbounded.
-                            let _wants_keyframe = rb.push(at, &buf[..n]);
                         }
                         let mut done = 0usize;
                         for (end, stop) in stops.drain(..) {
@@ -816,20 +799,16 @@ impl PtyTerminal {
                                                     osc7_for_thread.lock().unwrap().clone();
                                                 let raw_host =
                                                     osc7_host_for_thread.lock().unwrap().clone();
-                                                // Verify local cwd against the kernel at 133;D
-                                                // completion time rather than drain time, so a
-                                                // subsequent `cd` never overwrites an earlier
-                                                // command's directory while forged local OSC 7
-                                                // paths are still rejected.
-                                                let (cwd, host) = verify_completion_cwd(
-                                                    raw_cwd, raw_host, shell_pid,
-                                                );
-                                                let _ = finished_tx.send(FinishedCommand {
+                                                // Defer `verify_completion_cwd` (which calls
+                                                // `fs::canonicalize` / `/proc/pid/cwd`) until
+                                                // immediately after `drop(t)` so syscalls do
+                                                // not stall UI frames waiting on `term`.
+                                                pending_completions.push(PendingCompletion {
                                                     exit: *exit,
                                                     dur,
                                                     cmd: run.typed,
-                                                    cwd,
-                                                    host,
+                                                    raw_cwd,
+                                                    raw_host,
                                                     output,
                                                     authenticated: run.authenticated
                                                         && mark_authenticated,
@@ -920,8 +899,21 @@ impl PtyTerminal {
                         pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Release);
                         // Done with the screen. What follows reads only this
                         // read's own lines, so painting and typing go on
-                        // while the problem matchers run.
+                        // while completions and problem matchers run.
                         drop(t);
+                        for pending in pending_completions {
+                            let (cwd, host) =
+                                verify_completion_cwd(pending.raw_cwd, pending.raw_host, shell_pid);
+                            let _ = finished_tx.send(FinishedCommand {
+                                exit: pending.exit,
+                                dur: pending.dur,
+                                cmd: pending.cmd,
+                                cwd,
+                                host,
+                                output: pending.output,
+                                authenticated: pending.authenticated,
+                            });
+                        }
                         #[cfg(test)]
                         super::lock_probe::after_screen_work(&term_for_thread);
                         // Matcher ownership changed since the last chunk

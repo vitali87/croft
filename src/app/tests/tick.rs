@@ -368,9 +368,9 @@ mod budget {
     /// An idle pass with a 2,000-line file open: nothing, likewise.
     pub(super) const IDLE_PASS_WITH_FILE: u64 = 0;
     /// A redraw of the welcome page, with two release notes.
-    pub(super) const FRAME_WELCOME: u64 = 13;
+    pub(super) const FRAME_WELCOME: u64 = 6;
     /// A redraw with a 2,000-line file open.
-    pub(super) const FRAME_WITH_FILE: u64 = 45;
+    pub(super) const FRAME_WITH_FILE: u64 = 6;
 }
 
 /// Hold a measured count to its budget: over it fails, and so does a count
