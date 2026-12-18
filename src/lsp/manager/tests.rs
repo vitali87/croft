@@ -1102,6 +1102,32 @@ fn save_notify_reads_every_text_document_sync_shape() {
 // Pure response normalisation and data helpers
 // ---------------------------------------------------------------------------
 
+/// #1528: honour both ways servers mark obsolete items and default the
+/// key to the label only when the server omits sortText.
+#[test]
+fn completion_ranking_metadata_survives_normalisation() {
+    let convert = |raw| into_item(serde_json::from_value(raw).unwrap());
+    let item = convert(serde_json::json!({
+        "label":"trim_left", "sortText":"7fffffff", "tags":[1], "preselect":true
+    }));
+    assert!(item.preselect && item.deprecated);
+    assert_eq!(item.sort_text.as_deref(), Some("7fffffff"));
+    let legacy = convert(serde_json::json!({"label":"trim_right", "deprecated":true}));
+    assert!(legacy.deprecated && !legacy.preselect);
+    assert_eq!(legacy.sort_text.as_deref(), Some("trim_right"));
+    let caps = build_client_capabilities()
+        .text_document
+        .unwrap()
+        .completion
+        .unwrap()
+        .completion_item
+        .unwrap();
+    assert_eq!(
+        caps.tag_support.unwrap().value_set,
+        [lsp_types::CompletionItemTag::DEPRECATED]
+    );
+}
+
 /// #1527: completion items keep documentation and `labelDetails`
 /// signature/description, trim blank qualifiers, and leave both `None` on a
 /// bare item.
