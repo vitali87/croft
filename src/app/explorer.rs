@@ -2648,6 +2648,8 @@ impl App {
             self.discover_tests();
         }
         self.rebind_search(&new_root);
+        self.workspace_undo_stack.clear();
+        self.workspace_redo_stack.clear();
         self.restart_file_index();
         // Rebind the resident navigator: the activation record, relay
         // socket, and single-host lock are all keyed by workspace root, so

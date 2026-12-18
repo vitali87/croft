@@ -543,6 +543,9 @@ impl App {
                     .filter(|c| c.is_codeql()),
             );
         }
+        if self.workspace_undo_stack.is_empty() {
+            hidden.push(crate::widgets::command_palette::Command::UndoLastRefactoring);
+        }
         palette.set_hidden(hidden);
         palette.set_pinned(crate::user_menu::UserMenu::load().pinned());
         // The chords as keybindings.json leaves them (#1482): a user's own
@@ -1501,20 +1504,9 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
-            Cmd::Undo => {
-                self.status = if self.editor.undo() {
-                    String::from("Undo")
-                } else {
-                    String::from("Nothing to undo")
-                };
-            }
-            Cmd::Redo => {
-                self.status = if self.editor.redo() {
-                    String::from("Redo")
-                } else {
-                    String::from("Nothing to redo")
-                };
-            }
+            Cmd::Undo => self.undo_active_editor(),
+            Cmd::UndoLastRefactoring => self.undo_last_refactoring(),
+            Cmd::Redo => self.redo_active_editor(),
             // The keyboard route on Linux, where Ctrl+A is line start and a
             // terminal without Super forwarding never delivers Cmd+A (#852).
             Cmd::SelectAll => {
