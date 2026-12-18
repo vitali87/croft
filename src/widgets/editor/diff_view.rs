@@ -911,7 +911,7 @@ pub(super) fn render_diff(
         buf[(seam_x, y)].set_style(Style::default().fg(inks.seam.1));
     }
 
-    let total = diff.rows.len();
+    let total = diff.display_rows().len();
     let viewport = body_height as usize;
     let max_scroll = total.saturating_sub(viewport);
     if diff.scroll > max_scroll {
@@ -1160,13 +1160,12 @@ pub(super) fn render_diff(
         // line's seat describes work the change did not do, and a line with
         // no record paints nothing rather than being guessed.
         // The REAL row, the basis `added_lines_by_seat` counts on: the
-        // whitespace lens reclassifies a re-indented line as Equal, and a
-        // line this change wrote must not lose its bar while the header
-        // still counts it. `display_rows` is index-for-index with `rows`.
-        let seat_row = diff.rows.get(row_idx).copied().unwrap_or(row);
+        // whitespace lens realigns and reclassifies re-indented lines as
+        // Equal, and a line this change wrote must not lose its bar while
+        // the header still counts it (#1014).
         if diff.group_by_seat
-            && matches!(seat_row, DiffRow::Added { .. } | DiffRow::Replaced { .. })
             && let Some(i) = r_right_idx
+            && diff.right_line_is_real_change(row_idx, i)
             && let Some(seat) = diff.seats.seat(i)
         {
             let (sr, sg, sb) = seat.hue();
@@ -1489,7 +1488,7 @@ pub fn diff_hit_test(
 
     let vis_row = (row - body_top) as usize;
     let row_idx = diff.scroll + vis_row;
-    if row_idx >= diff.rows.len() {
+    if row_idx >= diff.display_rows().len() {
         return None;
     }
 
@@ -1527,7 +1526,7 @@ pub(super) fn diff_side_line(
 ) -> &str {
     use crate::diff::DiffRow;
     use crate::widgets::diff::DiffSide;
-    let (left, right) = match diff.rows.get(row_idx) {
+    let (left, right) = match diff.display_rows().get(row_idx) {
         Some(DiffRow::Equal { left, right } | DiffRow::Replaced { left, right }) => {
             (Some(*left), Some(*right))
         }
@@ -1651,7 +1650,7 @@ pub(super) fn render_unified_deletion(
     let text_x = sign_x + 2;
     let text_w = inner.width.saturating_sub(gutter + 2);
 
-    let total = diff.rows.len();
+    let total = diff.display_rows().len();
     let viewport = body_height as usize;
     let max_scroll = total.saturating_sub(viewport);
     if diff.scroll > max_scroll {
