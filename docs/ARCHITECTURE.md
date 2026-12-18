@@ -264,7 +264,7 @@ src/
 │   │   ├── active_file.rs      running and debugging the active file, the adapter picked by its kind
 │   │   ├── adapters.rs         finding lldb-dap, telling a runnable binary, and installing delve
 │   │   ├── attach.rs           the attach process pickers and attaching to the chosen process
-│   │   ├── breakpoint_list.rs  the BREAKPOINTS list: its rows, clicks and removal
+│   │   ├── breakpoint_list.rs  the BREAKPOINTS list, its checkable exception filters and the controls for line breakpoints (#975)
 │   │   ├── breakpoints.rs      line, conditional, hit-count, function and data breakpoints, logpoints, exceptions
 │   │   ├── builds.rs           debug builds: `cargo`, C/C++ and single Rust files, then lldb-dap on the binary
 │   │   ├── compounds.rs        compounds, preLaunchTask waits, postDebugTask and switching sessions
@@ -350,7 +350,7 @@ src/
 │   │   ├── breakpoints.rs       line, function and data breakpoints, what the adapter reports back, and Run to Cursor
 │   │   ├── child_sessions.rs    vscode-js-debug's `startDebugging` reverse request, the answer every reverse request needs, and opening the child
 │   │   ├── events.rs            a raw DAP message classified into a `DapEvent`, the output worth showing, and why an adapter refused to start
-│   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
+│   │   ├── exceptions.rs        per-workspace exception choices, negotiation of supported filters during launch, live updates and what was thrown (#975)
 │   │   ├── inspection.rs        threads, the call stack, scopes and variables, evaluate, and the locals inline values draw from
 │   │   ├── launch.rs            spawning or reaching each adapter, delve's build folder, the fresh session, and disconnecting
 │   │   ├── messages.rs          the per-frame poll: the handshake, each message's effect on the session, and the adapter's capabilities

@@ -138,6 +138,10 @@ pub(super) struct DebugState {
     /// (breakpoint / step / exception). Drives the "exited without hitting a
     /// breakpoint" end message. Reset when a new session starts.
     pub(super) ever_stopped: bool,
+    /// Workspace choices applied before the adapter configures the program (#975).
+    pub(super) exception_prefs: crate::dap::session::ExceptionPrefs,
+    /// An edit made before the saved session arrives takes precedence.
+    pub(super) exception_prefs_changed: bool,
 }
 
 impl DebugState {
@@ -164,6 +168,8 @@ impl DebugState {
             console: Vec::new(),
             console_dropped: 0,
             ever_stopped: false,
+            exception_prefs: Default::default(),
+            exception_prefs_changed: false,
         }
     }
 }

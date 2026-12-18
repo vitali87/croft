@@ -2977,6 +2977,10 @@ impl App {
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if let Some(id) = self.run_debug.exception_filter_at(m.row) {
+                        self.toggle_exception_filter(&id);
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;

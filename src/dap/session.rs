@@ -34,6 +34,7 @@ use child_sessions::*;
 pub use events::output_is_user_visible;
 use events::*;
 use exceptions::*;
+pub use exceptions::{ExceptionPrefs, is_raised_filter_id};
 pub use inspection::inline_locals;
 use inspection::*;
 #[cfg(test)]
@@ -242,10 +243,9 @@ pub struct DapSession {
     /// once the adapter lists its own filters (#1426) only the ones it
     /// offers are kept, plus those it turns on by default.
     pub exception_filters: Vec<String>,
-    /// Break on Raised Exceptions toggled before the adapter answered
-    /// `initialize` (#1426): the filter ids are not known yet, so the wanted
-    /// state waits here and is translated once the capabilities arrive.
-    pending_raised: Option<bool>,
+    /// The user's choices before `initialize`. Wait for this adapter's
+    /// supported filter ids before translating the choices (#1426, #975).
+    pending_exceptions: ExceptionPrefs,
     /// Most recently seen thread id (from `thread`/`stopped` events). Used to
     /// target `pause` while the program is running and `stopped_thread` is None.
     known_thread: Option<i64>,

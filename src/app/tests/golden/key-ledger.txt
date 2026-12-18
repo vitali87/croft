@@ -50,7 +50,7 @@ editor | alt+delete | tabs=*● main.rs text=15L#bb0bf786
 editor | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:8
 editor | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 editor | alt+f12 | status="No language server for this file"
-editor | alt+f9 | status="Start debugging first to set exception breakpoints"
+editor | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 editor | alt+l | -
 editor | alt+left | caret=4:4
 editor | alt+o | -
@@ -345,7 +345,7 @@ selection | alt+delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
 selection | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:13 sel=5:8-5:13
 selection | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 selection | alt+f12 | status="No language server for this file"
-selection | alt+f9 | status="Start debugging first to set exception breakpoints"
+selection | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 selection | alt+l | -
 selection | alt+left | caret=4:8 sel=-
 selection | alt+o | -
@@ -640,7 +640,7 @@ explorer | alt+delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | alt+down | -
 explorer | alt+f | -
 explorer | alt+f12 | -
-explorer | alt+f9 | status="Start debugging first to set exception breakpoints"
+explorer | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 explorer | alt+l | -
 explorer | alt+left | -
 explorer | alt+o | -
@@ -934,7 +934,7 @@ terminal | alt+delete | typed=0:"\u{1b}[3;3~"
 terminal | alt+down | typed=0:"\u{1b}[1;3B"
 terminal | alt+f | typed=0:"\u{1b}f"
 terminal | alt+f12 | typed=0:"\u{1b}[24;3~"
-terminal | alt+f9 | status="Start debugging first to set exception breakpoints"
+terminal | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 terminal | alt+l | typed=0:"\u{1b}l"
 terminal | alt+left | typed=0:"\u{1b}b"
 terminal | alt+o | typed=0:"\u{1b}o"
@@ -1229,7 +1229,7 @@ search | alt+delete | -
 search | alt+down | search="total" @Query:5 hits=4@1
 search | alt+f | -
 search | alt+f12 | -
-search | alt+f9 | status="Start debugging first to set exception breakpoints"
+search | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 search | alt+l | -
 search | alt+left | search="total" @Query:0 hits=4@0
 search | alt+o | -
@@ -1524,7 +1524,7 @@ scm | alt+delete | -
 scm | alt+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+f | -
 scm | alt+f12 | -
-scm | alt+f9 | status="Start debugging first to set exception breakpoints"
+scm | alt+f9 | status="Breaking on raised exceptions (and uncaught)"
 scm | alt+l | -
 scm | alt+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+o | -

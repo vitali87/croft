@@ -269,6 +269,11 @@ impl DapSession {
         // Kept current so Run to Cursor can restore exactly this set.
         self.breakpoints
             .insert(path.to_path_buf(), breakpoints.to_vec());
+        // A fast F5 can race the workspace session read. The initialized
+        // event will send this set once, along with the exception filters.
+        if matches!(self.phase, SessionPhase::Initializing) {
+            return;
+        }
         // A pending Run to Cursor in this file keeps its line.
         let set = self.with_run_to(path, breakpoints);
         let _ = self.active().send(set_breakpoints_request(path, &set));

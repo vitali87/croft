@@ -33,6 +33,21 @@ impl App {
             return false;
         }
         let mut changed_background = false;
+        // F5 can beat the startup worker. Keep initialization queued until
+        // saved breakpoints are available, so an early exception cannot run
+        // past the saved filters. Later polls still drain every member.
+        if self.saved_session.is_some()
+            && self
+                .debug
+                .sessions
+                .iter_mut()
+                .any(|s| s.capabilities.is_null())
+        {
+            changed_background = self.poll_saved_session();
+            if self.saved_session.is_some() {
+                return changed_background;
+            }
+        }
         // EVERY session is polled, not just the focused one (#310). `poll` is
         // the protocol state machine, not a passive read: it is where
         // `initialized` triggers the breakpoint push and `configurationDone`,

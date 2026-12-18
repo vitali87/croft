@@ -216,7 +216,7 @@ impl DapSession {
             exception_info_seq: None,
             step_in_targets_seq: None,
             exception_filters: vec![String::from("uncaught")],
-            pending_raised: None,
+            pending_exceptions: ExceptionPrefs::default(),
             known_thread: None,
             capabilities: Value::Null,
             function_breakpoints: Vec::new(),
