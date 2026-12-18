@@ -353,6 +353,9 @@ impl WorkerState {
         };
         let project_root =
             project_root_for_roots(&path, lang, &self.workspace_root, &self.extra_roots);
+        // A configured linter can execute project code. Ask only for an
+        // opened file, never as a side effect of prewarming this root.
+        self.offer_eslint(lang, &project_root, &path);
         let clients = self.ensure_clients(lang, &project_root).await;
         if clients.is_empty() {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
