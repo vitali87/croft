@@ -1636,6 +1636,7 @@ impl App {
     /// runs on a worker thread and [`Self::drain_http_responses`] opens the
     /// response tab when it lands.
     pub(crate) fn send_http_request_under_caret(&mut self) {
+        use crate::idle_wait::SendToUi;
         let Some((req, resolved, path)) = self.http_request_under_caret() else {
             return;
         };
@@ -1646,14 +1647,18 @@ impl App {
         // History records the RAW line: what the user wrote, secrets still
         // folded inside their {{names}}.
         let raw_line = format!("{} {}", req.method, req.url);
+        let timeout =
+            crate::http_file::effective_timeout(req.timeout_secs, self.http_request_timeout_secs);
+        let cancel = crate::net::RequestCancel::default();
+        let worker_cancel = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let file = path.clone();
         let line = raw_line.clone();
         let spawned = std::thread::Builder::new()
             .name(String::from("croft-http"))
             .spawn(move || {
-                let result = crate::http_file::send(&resolved, crate::http_file::REQUEST_TIMEOUT);
-                let _ = tx.send(HttpRunOutcome {
+                let result = crate::http_file::send(&resolved, timeout, worker_cancel);
+                let _ = tx.send_to_ui(HttpRunOutcome {
                     file,
                     raw_line: line,
                     result,
@@ -1663,8 +1668,24 @@ impl App {
             self.status = String::from("HTTP: could not start the request worker");
             return;
         }
-        self.http_run = Some(rx);
-        self.status = format!("Sending {raw_line}");
+        self.http_run = Some(HttpRun {
+            rx,
+            raw_line: raw_line.clone(),
+            started: std::time::Instant::now(),
+            cancel,
+        });
+        self.status = format!("Sending {raw_line} (Esc to cancel)");
+    }
+
+    /// HTTP: Cancel Request (#1086): abort an in-flight `.http`/`.rest`
+    /// request immediately, dropping the waiting handle so the response tab
+    /// never opens and another request can start right away.
+    pub(crate) fn cancel_http_request(&mut self) {
+        let Some(run) = self.http_run.take() else {
+            self.status = String::from("No HTTP request is in flight");
+            return;
+        };
+        self.status = format!("HTTP: {} cancelled", run.raw_line);
     }
 
     /// `.http` (#370): put the request under the caret on the clipboard as
@@ -1788,10 +1809,10 @@ impl App {
     /// a text document with status/headers as comments, or the image
     /// itself. Returns whether a repaint is due.
     pub fn drain_http_responses(&mut self) -> bool {
-        let Some(rx) = self.http_run.as_ref() else {
+        let Some(run) = self.http_run.as_ref() else {
             return false;
         };
-        let outcome = match rx.try_recv() {
+        let outcome = match run.rx.try_recv() {
             Ok(o) => o,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {

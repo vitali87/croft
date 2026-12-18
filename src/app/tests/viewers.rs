@@ -3003,7 +3003,12 @@ fn an_http_file_runs_requests_and_keeps_secrets_out_of_history_and_the_tab() {
 
     // Concurrent send refused; dead worker reported on drain.
     let (dummy_tx, dummy_rx) = std::sync::mpsc::channel();
-    app.http_run = Some(dummy_rx);
+    app.http_run = Some(HttpRun {
+        rx: dummy_rx,
+        raw_line: String::from("GET {{host}}/users"),
+        started: std::time::Instant::now(),
+        cancel: crate::net::RequestCancel::default(),
+    });
     app.editor.open_pinned(&http).unwrap();
     app.editor.cursor_row = 0;
     app.send_http_request_under_caret();
@@ -3190,6 +3195,131 @@ fn http_environment_picker_handles_named_flat_and_jetbrains_env_files() {
     app.confirm_list_picker();
     let (_, resolved, _) = app.http_request_under_caret().expect("resolves");
     assert_eq!(resolved.url, "http://local.test/a");
+}
+
+/// #1086: an in-flight `.http` request shows a clickable status-bar chip and
+/// can be cancelled via HTTP: Cancel Request, `Esc`, or clicking the chip,
+/// without opening a late response tab; and a per-request `# @timeout 1`
+/// reports a timeout rather than "Network Error".
+#[test]
+fn an_in_flight_http_request_can_be_cancelled_and_timeouts_say_so() {
+    use crate::widgets::command_palette::Command;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let start = |app: &mut App| {
+        app.send_http_request_under_caret();
+        assert!(app.http_run.is_some());
+        let mut peer = None;
+        crate::test_budget::await_spawned(Duration::from_secs(2), "HTTP worker connected", || {
+            peer = listener.accept().ok();
+            peer.is_some()
+        });
+        let (stream, _) = peer.unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut header = String::new();
+            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let disconnected = |mut peer: std::net::TcpStream| {
+        let result = peer.read(&mut [0]);
+        assert!(
+            matches!(result, Ok(0))
+                || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset),
+            "cancellation must interrupt socket I/O even with no timeout"
+        );
+    };
+
+    let http = tmp.path().join("slow.http");
+    std::fs::write(
+        &http,
+        format!("### Slow\n# @timeout 0\nGET http://127.0.0.1:{port}/slow\n### Short\n# @timeout 1\nGET http://127.0.0.1:{port}/short\n"),
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&http).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.editor.cursor_row = 2;
+
+    // Idle cancel says nothing is in flight.
+    app.run_command(Command::CancelHttpRequest);
+    assert_eq!(app.status, "No HTTP request is in flight");
+
+    // 1. Cancel via palette command.
+    let peer = start(&mut app);
+    app.run_command(Command::CancelHttpRequest);
+    assert!(app.http_run.is_none());
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 2. Cancel via Esc in the editor.
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.http_run.is_none(),
+        "Esc must cancel the in-flight request"
+    );
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+
+    // 3. Cancel by clicking the status-bar chip.
+    let peer = start(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let chip = app.status_hits.http;
+    assert!(chip.width > 0, "the Sending chip must be clickable");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: chip.x + 1,
+        row: chip.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.http_run.is_none(), "clicking the chip must cancel");
+    assert!(app.status.contains("cancelled"), "{}", app.status);
+    disconnected(peer);
+    assert!(!app.drain_http_responses());
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(app.status_hits.http, ratatui::layout::Rect::default());
+
+    // 4. Letting `# @timeout 1` expire reports "timed out after 1 s".
+    app.editor.cursor_row = 5;
+    app.http_request_timeout_secs = Some(0);
+    let mut peer = start(&mut app);
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npart")
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(5),
+        "1 s HTTP timeout",
+        || {
+            app.drain_http_responses();
+            app.http_run.is_none()
+        },
+    );
+    assert!(
+        app.status.contains("timed out after 1 s"),
+        "expected explicit timeout error, got: {}",
+        app.status
+    );
+    disconnected(peer);
+    assert_eq!(app.editor.path.as_ref(), Some(&http));
 }
 
 /// #465: a viewer runs the declared program on the file in a pane of its own,

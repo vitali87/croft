@@ -1527,6 +1527,10 @@ impl App {
                 self.cancel_codeql_run();
                 return;
             }
+            if rect_contains(self.status_hits.http, m.column, m.row) {
+                self.cancel_http_request();
+                return;
+            }
             if rect_contains(self.status_hits.offer, m.column, m.row) {
                 if let Some(t) = self.update_toast.as_mut() {
                     t.open = !t.open;
