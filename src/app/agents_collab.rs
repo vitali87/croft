@@ -3097,8 +3097,11 @@ impl App {
         }
         match crate::git::add_worktree_lane(&repo, &mut lane) {
             Ok(()) => {
-                self.add_workspace_folder(lane.path.clone());
-                self.open_lane_pane(&lane);
+                self.load_workspace(
+                    workspace_load::Request::Add(lane.path.clone()),
+                    true,
+                    Some(Box::new(move |app| app.open_lane_pane(&lane))),
+                );
             }
             Err(why) => self.status = format!("Could not create the lane: {why}"),
         }
@@ -4720,7 +4723,14 @@ impl App {
     /// croft was closed; an empty one when nothing is saved or there is no
     /// store.
     pub(super) fn load_agent_ledger(&self, root: &Path) -> crate::agent_lane::AgentLedger {
-        let Some(store) = self.agent_ledger_store.as_ref() else {
+        Self::read_agent_ledger(self.agent_ledger_store.as_deref(), &agent_ledger_key(root))
+    }
+
+    pub(super) fn read_agent_ledger(
+        store: Option<&Path>,
+        key: &str,
+    ) -> crate::agent_lane::AgentLedger {
+        let Some(store) = store else {
             return crate::agent_lane::AgentLedger::new();
         };
         let map: std::collections::HashMap<String, crate::agent_lane::AgentLedger> =
@@ -4728,7 +4738,7 @@ impl App {
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-        map.get(&agent_ledger_key(root))
+        map.get(key)
             .cloned()
             .map(|l| l.restored(Path::exists))
             .unwrap_or_default()

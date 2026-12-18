@@ -1851,6 +1851,7 @@ fn workspace_switch_clears_old_problems_badge_and_pending_check() {
     }
 
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
     assert_eq!(
         app.problems.total_count(),
         0,
@@ -1911,6 +1912,7 @@ fn a_workspace_switch_stops_the_old_projects_checker() {
         .unwrap();
 
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
     let running = |pid: i32| {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()

@@ -205,6 +205,18 @@ impl ConfigWatch {
             .collect();
     }
 
+    /// Use worker-prepared stamps for new paths but keep the old baselines
+    /// for shared files, just as `set_paths` does. A user edit made during a
+    /// slow workspace switch must still surface on the next poll.
+    pub(crate) fn install_prepared(&mut self, mut next: Self) {
+        for (path, stamp) in &mut next.files {
+            if let Some((_, seen)) = self.files.iter().find(|(old, _)| old == path) {
+                *stamp = *seen;
+            }
+        }
+        self.files = next.files;
+    }
+
     /// Whether `path` is one of the watched files.
     #[cfg(test)]
     pub fn watches(&self, path: &std::path::Path) -> bool {
@@ -881,6 +893,21 @@ mod tests {
         std::fs::write(&old_root, r#"{ "theme": "light" }"#).unwrap();
         let t_chain = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
         assert_eq!(chain.poll(t_chain), [cfg], "the new file was not changed");
+    }
+
+    #[test]
+    fn workspace_switch_preserves_changes_during_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("user.json");
+        let added = dir.path().join("workspace.json");
+        let mut live = ConfigWatch::new(vec![shared.clone(), dir.path().join("gone.json")]);
+        std::fs::write(&shared, "{}").unwrap();
+        let ready = ConfigWatch::new(vec![shared.clone(), added.clone()]);
+        std::fs::write(&added, "{}").unwrap();
+        live.install_prepared(ready);
+        let later = std::time::Instant::now() + ConfigWatch::INTERVAL * 2;
+        assert_eq!(live.poll(later), [shared, added]);
+        assert!(!live.watches(&dir.path().join("gone.json")));
     }
 
     /// #1435, #2874: croft's own writes (`write_own` and `Prefs::save`, including

@@ -97,6 +97,7 @@ fn a_task_pane_from_the_old_workspace_is_not_reused_after_a_re_root() {
     // task pane along (the reviewer's scenario: it is NOT cd'd).
     app.active_terminal = 0;
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(
         app.last_task.is_none(),
         "Rerun Last Task must not carry a task across a re-root"

@@ -629,6 +629,7 @@ fn single_root_review_queue_format_and_reroot_cleanup() {
     assert!(empty.tree.agent_touched.contains(&inside));
 
     empty.change_workspace_root(child);
+    empty.settle_workspace_load();
     assert!(empty.tree.agent_touched.is_empty());
     assert_eq!(empty.agent_ledger.unreviewed_files(), 0);
     assert!(!empty.tree.is_agent_touched(&inside));
@@ -646,6 +647,7 @@ fn multi_root_review_queue_groups_by_lane_and_fits_status_bar() {
     app.terminal_session_path = tmp.path().join("sessions.json");
     app.lane_agent = None;
     app.create_worktree_lane("fix login");
+    app.settle_workspace_load();
     let repo = app.roots.primary().to_path_buf();
     let lane = tmp.path().join("repo-fix-login").canonicalize().unwrap();
 
@@ -1767,6 +1769,7 @@ fn review_mode_checks_the_pr_out_and_leaving_removes_a_clean_checkout() {
                 app.review.pr_checkout_rx.is_none()
             },
         );
+        app.settle_workspace_load();
         let checkout = tmp.path().join("app-pr-579").canonicalize().unwrap();
         assert!(app.status.contains("checked out"), "{}", app.status);
         assert!(
@@ -1821,6 +1824,7 @@ fn review_mode_checks_the_pr_out_and_leaving_removes_a_clean_checkout() {
                 app.review.pr_checkout_rx.is_none()
             },
         );
+        app.settle_workspace_load();
         let checkout = tmp.path().join("app-pr-579").canonicalize().unwrap();
         app.editor.open(&checkout.join("a.txt")).unwrap();
         app.editor.dirty = true;

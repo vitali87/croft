@@ -984,6 +984,7 @@ fn file_associations_apply_on_open_reopen_and_workspace_folder_changes() {
     let card = extra_root.join("card.tpl");
     assert_eq!(crate::highlight::associated_language_id(&card), None);
     app.add_workspace_folder(extra_root.clone());
+    app.settle_workspace_load();
     assert_eq!(
         crate::highlight::associated_language_id(&card).as_deref(),
         Some("html")
@@ -1904,6 +1905,7 @@ fn config_watch_tracks_layers_reroot_and_outside_extends_carried_by_reset() {
 
     // 2. Re-rooting switches watched workspace layer.
     app.change_workspace_root(new.path().to_path_buf());
+    app.settle_workspace_load();
     let old_layer = crate::config_layers::workspace_config_path(old.path());
     let new_layer = crate::config_layers::workspace_config_path(new.path());
     assert!(app.config_watch.watches(&new_layer));

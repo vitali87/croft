@@ -1198,6 +1198,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     assert_eq!(app.run_debug.config_count, 2);
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Run API"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     assert_eq!(app.selected_debug_config, None);
     assert_eq!(app.run_debug.selected_config, None, "before any refresh");
     app.refresh_run_debug();
@@ -1210,6 +1211,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.refresh_run_debug();
     assert_eq!(app.run_debug.selected_config.as_deref(), Some("Stack"));
     app.change_workspace_root(b.clone());
+    app.settle_workspace_load();
     app.refresh_run_debug();
     assert_eq!(app.selected_debug_compound, None);
     assert_eq!(app.run_debug.selected_config, None);
@@ -1219,6 +1221,7 @@ fn workspace_switch_clears_picked_debug_target_and_recounts_entries() {
     app.set_sidebar_view(SidebarView::RunDebug);
     assert_eq!(app.run_debug.config_count, 2);
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     assert_eq!(app.run_debug.config_count, 1);
     assert_eq!(app.run_debug.selected_config, None);
 }
@@ -2187,6 +2190,7 @@ fn multi_root_parked_launches_keep_their_folder_for_compounds_and_js() {
     .unwrap();
     let mut app = App::new(a.clone()).unwrap();
     app.add_workspace_folder(b.clone());
+    app.settle_workspace_load();
     let root = app.active_workspace_root();
     let cfg = configs::parse_launch_json(
         r#"{ "configurations": [
@@ -5684,6 +5688,7 @@ fn debugger_setup_parked_launch_dropped_by_stop_debug_test_and_workspace_switch(
     assert_eq!(app.parked_setup_launches(), 1);
     let other = tempfile::tempdir().unwrap();
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert_eq!(app.parked_setup_launches(), 0);
 }
 
@@ -6218,6 +6223,7 @@ fn a_rust_lldb_launch_keeps_its_folder_while_it_waits_for_formatters() {
     let other = other_tmp.path().canonicalize().unwrap();
     std::fs::write(other.join("notes.txt"), "notes\n").unwrap();
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
 
     launch_named_1424(&mut app, "Rs");
     if lldb_dap_path().is_none() {
