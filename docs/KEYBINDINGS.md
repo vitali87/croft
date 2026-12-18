@@ -731,7 +731,7 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 
 * Linked editing drops when the caret leaves the tag or the edit stops looking like a tag name (space, `>`, newline).
 
-* Column selection: typing edits the same columns of every line. The box starts at the caret and keeps growing while the carets are the ones it made.
+* Column selection follows display cells across tabs, wide characters and emoji. A box edge inside a tab or glyph snaps to the nearer boundary, with ties going right. Short lines get a caret at the end without padding. The box starts at the caret and keeps growing while the carets are the ones it made.
 
 * Overwrite: at the end of a line a character appends; a selection is replaced as usual. The ⎁ sits after the workspace name at the status bar's left end.
 
