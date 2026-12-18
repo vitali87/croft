@@ -1162,6 +1162,7 @@ fn validate_new_name_and_target_resolution_rules() {
         expanded: depth == 0,
         loaded: depth == 0,
         folded: 0,
+        symlink: None,
     };
 
     let dir_node = make_node(PathBuf::from("/r/a"), 1, true);
@@ -1259,15 +1260,22 @@ fn rename_in_handles_files_folders_noop_clashes_and_invalid_names() {
     // Hard link under the new name is still a clash; missing spelling is not a respelling.
     let linked = tmp.path().join("readme.md");
     fs::write(&linked, "x").unwrap();
-    fs::hard_link(&linked, tmp.path().join("README.md")).unwrap();
+    let insensitive = tmp.path().join("README.md").exists();
+    // A case-insensitive disk cannot hold two spellings of the same name.
+    // Still exercise the hard-link collision and the case-only exception.
+    let alias = if insensitive { "alias.md" } else { "README.md" };
+    fs::hard_link(&linked, tmp.path().join(alias)).unwrap();
     for err in [
-        rename_target(tmp.path(), &linked, "README.md").unwrap_err(),
-        rename_in(tmp.path(), &linked, "README.md").unwrap_err(),
+        rename_target(tmp.path(), &linked, alias).unwrap_err(),
+        rename_in(tmp.path(), &linked, alias).unwrap_err(),
     ] {
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
     assert!(linked.exists());
-    assert!(!is_case_only_respelling(tmp.path(), &linked, "Readme.md"));
+    assert_eq!(
+        is_case_only_respelling(tmp.path(), &linked, "Readme.md"),
+        insensitive
+    );
 
     // Invalid names fail before syscall, leaving source intact.
     for bad in ["sub/x.txt", "", ".", ".."] {
@@ -1932,5 +1940,96 @@ fn redrawing_the_file_tree_makes_no_heap_allocations() {
         !(tree.last_inner.y..tree.last_inner.bottom())
             .any(|y| row_text(&buf, y).contains("f00.rs")),
         "collapsed children must not remain painted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explorer_lists_symlinked_dirs_as_expandable_marks_links_and_survives_cycles() {
+    use std::os::unix::fs::symlink;
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("helpers.py"), "SHARED_MARKER = 1\n").unwrap();
+    std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+
+    symlink(&shared, root.join("shared")).unwrap();
+    symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+    symlink(outer.path().join("nowhere"), root.join("broken.txt")).unwrap();
+    // Single-child folder containing a symlink back to the root tests compact-folder cycle guard.
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    symlink(&root, root.join("nested").join("loop_back")).unwrap();
+
+    let mut tree = FileTree::new(root.clone());
+    let shared_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("shared"))
+        .expect("symlinked folder listed");
+    assert!(
+        tree.nodes[shared_idx].is_dir,
+        "symlink to directory must be listed as a directory"
+    );
+    tree.select(shared_idx);
+    tree.activate();
+    assert!(tree.nodes[shared_idx].expanded);
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.path == root.join("shared").join("helpers.py")),
+        "expanding a symlinked folder lists its children"
+    );
+
+    let link_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("link.txt"))
+        .expect("symlinked file listed");
+    assert!(!tree.nodes[link_idx].is_dir);
+
+    let broken_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("broken.txt"))
+        .expect("dangling symlink listed");
+    assert!(!tree.nodes[broken_idx].is_dir);
+    assert_eq!(tree.nodes[broken_idx].symlink, Some(LinkState::Broken));
+
+    // Expanding `nested` (whose sole child is a symlink loop) terminates cleanly.
+    let nested_idx = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("nested"))
+        .expect("nested listed");
+    tree.select(nested_idx);
+    tree.activate();
+    assert!(tree.nodes[nested_idx].expanded);
+
+    // Draw shows the link indicator glyph on symlink rows.
+    let cx = ViewCx {
+        theme: crate::theme::Theme::default(),
+        focused: true,
+        pointer: None,
+    };
+    let area = Rect::new(0, 0, 40, 20);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&cx, area, &mut buf);
+    let rendered: String = (area.y..area.bottom())
+        .map(|y| {
+            (area.x..area.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("shared \u{21aa}"),
+        "symlinked folder row must show link indicator: {rendered}"
+    );
+    assert!(
+        rendered.contains("broken.txt \u{21aa}"),
+        "broken symlink row must show link indicator: {rendered}"
     );
 }

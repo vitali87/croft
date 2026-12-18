@@ -4,23 +4,41 @@
 
 use super::*;
 
+/// Metadata for one directory child read by the Explorer (#985).
+pub(super) struct DirEntryInfo {
+    pub(super) path: PathBuf,
+    pub(super) is_dir: bool,
+    pub(super) symlink: Option<LinkState>,
+}
+
 impl FileTree {
     /// The entries the Explorer lists in `dir`, unsorted, each with whether
-    /// it is a folder.
-    pub(super) fn read_entries(&self, dir: &Path) -> Vec<(PathBuf, bool)> {
+    /// it is a folder (following symlinks so a symlinked folder expands like
+    /// any directory instead of opening as a file, #985).
+    pub(super) fn read_entries(&self, dir: &Path) -> Vec<DirEntryInfo> {
         std::fs::read_dir(dir)
             .ok()
             .into_iter()
             .flat_map(|rd| rd.filter_map(Result::ok))
-            .map(|e| {
-                let p = e.path();
-                let is_dir = e
-                    .file_type()
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or_else(|_| p.is_dir());
-                (p, is_dir)
+            .filter_map(|e| {
+                let path = e.path();
+                if self.exclude.excludes(&self.root, &path) {
+                    return None;
+                }
+                let (is_dir, symlink) = match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => match std::fs::metadata(&path) {
+                        Ok(meta) => (meta.is_dir(), Some(LinkState::Linked)),
+                        Err(_) => (false, Some(LinkState::Broken)),
+                    },
+                    Ok(ft) => (ft.is_dir(), None),
+                    Err(_) => (path.is_dir(), None),
+                };
+                Some(DirEntryInfo {
+                    path,
+                    is_dir,
+                    symlink,
+                })
             })
-            .filter(|(p, _)| !self.exclude.excludes(&self.root, p))
             .collect()
     }
 
@@ -29,8 +47,9 @@ impl FileTree {
     /// folder that is the only entry of the one above. Only a listed row
     /// folds (on expand, as VS Code resolves single-child folders), at one
     /// listing per level, what expanding each would have cost. A workspace
-    /// root never folds: it heads its section.
-    pub(super) fn fold(&mut self, idx: usize) -> Vec<(PathBuf, bool)> {
+    /// root never folds. Stop on both sides of a symlink, keeping the link's
+    /// name and badge visible and never folding a cycle (#985).
+    pub(super) fn fold(&mut self, idx: usize) -> Vec<DirEntryInfo> {
         let node = &mut self.nodes[idx];
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
@@ -39,9 +58,12 @@ impl FileTree {
         let mut entries = self.read_entries(&self.nodes[idx].path);
         while self.compact_folders
             && self.nodes[idx].depth > 0
-            && let [(only, true)] = entries.as_slice()
+            && entries.len() == 1
+            && entries[0].is_dir
+            && self.nodes[idx].symlink.is_none()
+            && entries[0].symlink.is_none()
         {
-            let only = only.clone();
+            let only = entries[0].path.clone();
             entries = self.read_entries(&only);
             let node = &mut self.nodes[idx];
             node.path = only;
@@ -56,17 +78,18 @@ impl FileTree {
         }
         let depth = self.nodes[idx].depth + 1;
         let mut entries = self.fold(idx);
-        entries.sort_by(|a, b| match (a.1, b.1) {
+        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => explorer_name_cmp(&a.0, &b.0),
+            _ => explorer_name_cmp(&a.path, &b.path),
         });
         let new_nodes: Vec<Node> = entries
             .into_iter()
-            .map(|(p, is_dir)| Node {
-                path: p,
+            .map(|e| Node {
+                path: e.path,
                 depth,
-                is_dir,
+                is_dir: e.is_dir,
+                symlink: e.symlink,
                 expanded: false,
                 loaded: false,
                 folded: 0,

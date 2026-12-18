@@ -3423,6 +3423,8 @@ pub struct App {
     /// Exact dirty hit files that the pending Replace All will skip (#1052),
     /// named in the confirmation modal before writing.
     pending_replace_all_skipped: Vec<PathBuf>,
+    /// Aliases that resolve outside the workspace, read-only for Replace All.
+    pending_replace_all_outside: Vec<PathBuf>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
     file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
@@ -4582,6 +4584,7 @@ impl App {
             edit_wait_return_pane: std::collections::HashMap::new(),
             pending_replace_all: None,
             pending_replace_all_skipped: Vec::new(),
+            pending_replace_all_outside: Vec::new(),
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,

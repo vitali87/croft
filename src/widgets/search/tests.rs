@@ -987,6 +987,38 @@ fn replace_all_and_query_whitespace_handling() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn replace_all_deduplicates_aliases_respects_dirty_targets_and_skips_escaping_links() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ws");
+    fs::create_dir(&root).unwrap();
+    let target = root.join("real.txt");
+    let alias = root.join("alias.txt");
+    let outside = dir.path().join("outside.txt");
+    write(&target, "red\n");
+    write(&outside, "red\n");
+    symlink(&target, &alias).unwrap();
+    symlink(&outside, root.join("external.txt")).unwrap();
+    let mut panel = SearchPanel::new(root.clone());
+    panel.query = "red".into();
+    panel.replace = "redder".into();
+    panel.run_query();
+    assert_eq!(panel.hits.len(), 3);
+    assert_eq!(panel.count_replacements(&HashSet::new()), (1, 1));
+    let dirty = HashSet::from([alias.clone()]);
+    let skipped = panel.replace_all_skipping(&dirty);
+    assert_eq!(skipped.skipped, std::slice::from_ref(&alias));
+    assert_eq!(skipped.outside, [root.join("external.txt")]);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "red\n");
+    let report = panel.replace_all_skipping(&HashSet::new());
+    assert_eq!(report.replaced, 1);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "redder\n");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "red\n");
+    assert!(alias.is_symlink());
+}
+
 /// #860: result rows drop leading context (plainly, without `…`, and whole
 /// glyphs for wide CJK characters) only when the match sits past the sidebar
 /// width, keeping in-bounds and exact-edge matches intact and showing replace
