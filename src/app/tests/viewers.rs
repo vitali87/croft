@@ -994,8 +994,11 @@ fn sheet_explorer_open_navigation_wheel_sort_and_close() {
         .unwrap();
     assert!(app.editor.sheet.is_none(), "Cmd+W closes sheet tab");
 
-    // Single-click in Explorer also focuses the grid for arrow keys.
+    // Enter on a previewed sheet hands the keys to the grid.
     click_open_in_explorer(&mut app, "data.csv");
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(sheet_cursor(&app).0, 1);
@@ -1039,6 +1042,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1053,6 +1057,7 @@ fn sheet_preview_tab_pins_on_committed_or_in_progress_cell_edit() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "data.csv");
     assert_eq!(app.editor.preview_index(), Some(0));
+    app.focus_pane(Pane::Editor);
     app.handle_key(key(KeyCode::Char('9'), KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.sheet_pending_cell().is_some());
@@ -1356,12 +1361,16 @@ fn markdown_preview_then_one_click(
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "notes.md");
+    app.focus_pane(Pane::Editor);
     app.toggle_markdown_preview();
     assert!(
         app.editor.markdown_preview.is_some(),
         "setup: the rendered Markdown must be showing"
     );
     click_open_in_explorer(&mut app, next);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         app.editor.tab_count(),
         1,
@@ -1774,10 +1783,13 @@ fn pdf_keyboard_paging_explorer_open_overlay_rebake_and_handoff() {
         .unwrap();
     assert_eq!(current_pdf_page(&mut app), 1);
 
-    // One-click in Explorer focuses the editor so Right and Space turn pages.
+    // After Enter on the preview, Right and Space turn PDF pages.
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     click_open_in_explorer(&mut app, "doc.pdf");
     assert_eq!(current_pdf_page(&mut app), 1);
+    assert!(app.is_explorer_focused());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert!(matches!(app.focus, Pane::Editor));
     app.handle_key(key(KeyCode::Right, KeyModifiers::NONE))
         .unwrap();
