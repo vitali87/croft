@@ -425,6 +425,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 | `Alt`/`Option`+click or `Ctrl`+click | Toggle a single row in or out of the selection |
 | `Ctrl`+`A` / `Cmd`+`A` | Select every visible row |
 | `Esc` | Clear the multi-selection |
+| `F2` | Rename the selected entry. Typing or pasting replaces the file stem or the whole folder name. Use `Ctrl`+`A` / `Cmd`+`A` to include the extension, or hold `Shift` with arrows, `Home` or `End` to adjust the selection |
 | `Ctrl`+`C` / `Cmd`+`C` | Copy selected paths to the explorer clipboard |
 | `Ctrl`+`X` / `Cmd`+`X` | Cut selected paths |
 | `Ctrl`+`V` / `Cmd`+`V` | Paste into the focused folder (move on Cut, copy on Copy) |
@@ -782,7 +783,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Watch: a changed value highlights and a rejected expression reads `<not available>`. The list lasts for the croft run; values reset when a debug session ends.
 
-* Rename Symbol pre-fills the server's exact symbol range, and an invalid position fails with the server's own message. A reply that arrives after you typed into a file it edits is refused, with a status saying so.
+* Rename Symbol selects the server's exact symbol range for replacement, and an invalid position fails with the server's own message. A reply that arrives after you typed into a file it edits is refused, with a status saying so.
 
 * Go to Definition into another file keeps the starting tab open, promoting it from preview; Go Back and Go Forward do the same.
 

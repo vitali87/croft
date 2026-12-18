@@ -2,26 +2,97 @@
 //! `submit_input_prompt` and `confirm_list_picker`, and the small inline prompt.
 
 use super::*;
+use crate::widgets::line_edit;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 
 impl Prompt {
     /// The caret, clamped into `buffer`.
     pub(super) fn caret(&self) -> usize {
-        crate::widgets::line_edit::clamp(&self.buffer, self.caret)
+        line_edit::clamp(&self.buffer, self.caret)
     }
 
-    /// Run one edit (`insert_at`, `delete_before`, ...) at the caret and keep
-    /// what it returns.
-    pub(super) fn edit(&mut self, edit: impl FnOnce(&str, usize) -> (String, usize)) {
-        let (text, caret) = edit(&self.buffer, self.caret());
-        self.buffer = text;
-        self.caret = caret;
+    /// The selected range, with the active end in either direction.
+    fn selection(&self) -> Option<std::ops::Range<usize>> {
+        let anchor = line_edit::clamp(&self.buffer, self.anchor?);
+        let at = self.caret();
+        (anchor != at).then_some(anchor.min(at)..anchor.max(at))
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let range = self.selection()?;
+        Some(
+            &self.buffer[line_edit::byte_of(&self.buffer, range.start)
+                ..line_edit::byte_of(&self.buffer, range.end)],
+        )
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        let selection = self.selection();
+        self.anchor = None;
+        let Some(range) = selection else {
+            return false;
+        };
+        let start = line_edit::byte_of(&self.buffer, range.start);
+        let end = line_edit::byte_of(&self.buffer, range.end);
+        self.buffer.replace_range(start..end, "");
+        self.caret = range.start;
+        self.error = None;
+        true
+    }
+
+    /// Typing and either paste route share selection replacement (#1123).
+    /// A paste containing only filtered control characters changes nothing.
+    pub(super) fn insert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.delete_selection();
+        (self.buffer, self.caret) = line_edit::insert_at(&self.buffer, self.caret(), text);
         self.error = None;
     }
 
-    /// Move the caret with one of `line_edit`'s walkers.
-    pub(super) fn walk(&mut self, to: impl FnOnce(&str, usize) -> usize) {
-        self.caret = to(&self.buffer, self.caret());
+    fn delete(&mut self, key: KeyEvent) {
+        if self.delete_selection() {
+            return;
+        }
+        let word = key_walks_by_word(key);
+        let delete = if key.code == KeyCode::Backspace {
+            line_edit::delete_before
+        } else {
+            line_edit::delete_at
+        };
+        (self.buffer, self.caret) = delete(&self.buffer, self.caret(), word);
+        self.error = None;
+    }
+
+    /// Shift fixes the anchor. An unmodified horizontal arrow first
+    /// collapses the selection to that edge, without skipping a character.
+    fn walk(&mut self, key: KeyEvent) {
+        let at = self.caret();
+        let word = key_walks_by_word(key);
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            self.anchor.get_or_insert(at);
+        } else {
+            let selection = self.selection();
+            self.anchor = None;
+            if !word
+                && let Some(range) = selection
+                && matches!(key.code, KeyCode::Left | KeyCode::Right)
+            {
+                self.caret = if key.code == KeyCode::Left {
+                    range.start
+                } else {
+                    range.end
+                };
+                return;
+            }
+        }
+        self.caret = match key.code {
+            KeyCode::Left => line_edit::caret_left(&self.buffer, at, word),
+            KeyCode::Right => line_edit::caret_right(&self.buffer, at, word),
+            KeyCode::Home => 0,
+            _ => usize::MAX,
+        };
     }
 }
 
@@ -37,27 +108,25 @@ impl App {
         use ratatui::text::Span;
         let text_style = Style::default().fg(self.theme.ui(Color::White));
         let caret_style = Style::default().fg(cursor_fg);
-        let chars: Vec<char> = p.buffer.chars().collect();
+        use unicode_segmentation::UnicodeSegmentation;
         let caret = p.caret();
-        let win = crate::widgets::line_edit::window(&p.buffer, caret, width.saturating_sub(2));
+        let selection = p.selection().unwrap_or(0..0);
+        let win = line_edit::window(&p.buffer, caret, width.saturating_sub(2));
         let mut spans = vec![Span::raw("> ")];
-        let before: String = chars[win.start..caret].iter().collect();
-        if !before.is_empty() {
-            spans.push(Span::styled(before, text_style));
+        let mut at = win.start;
+        for glyph in line_edit::visible_slice(&p.buffer, win).graphemes(true) {
+            let style = if at == caret {
+                caret_style.add_modifier(Modifier::REVERSED)
+            } else if selection.contains(&at) {
+                text_style.add_modifier(Modifier::REVERSED)
+            } else {
+                text_style
+            };
+            spans.push(Span::styled(glyph.to_owned(), style));
+            at += glyph.chars().count();
         }
-        let mut drawn = caret;
-        if caret < win.end {
-            spans.push(Span::styled(
-                chars[caret].to_string(),
-                caret_style.add_modifier(Modifier::REVERSED),
-            ));
-            drawn = caret + 1;
-        } else {
+        if caret >= win.end {
             spans.push(Span::styled("█", caret_style));
-        }
-        let tail: String = chars[drawn.min(win.end)..win.end].iter().collect();
-        if !tail.is_empty() {
-            spans.push(Span::styled(tail, text_style));
         }
         ratatui::text::Line::from(spans)
     }
@@ -1171,6 +1240,7 @@ impl App {
                     label: String::from("Review summary"),
                     buffer: String::new(),
                     caret: usize::MAX,
+                    anchor: None,
                     kind: PromptKind::ReviewSummary,
                     target_dir: self.tree.root.clone(),
                     error: None,
@@ -1183,6 +1253,7 @@ impl App {
                         label: String::from("New profile name"),
                         buffer: String::new(),
                         caret: usize::MAX,
+                        anchor: None,
                         kind: PromptKind::NewProfile,
                         target_dir,
                         error: None,
@@ -1563,6 +1634,7 @@ impl App {
             label,
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::Create(kind),
             target_dir,
             error: None,
@@ -1582,11 +1654,30 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // Select the last extension's stem, including the leading dot in
+        // dotfiles. A dotted folder name has no file extension (#1123).
+        let is_dir = self
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path == path)
+            .map_or_else(|| path.is_dir(), |n| n.is_dir);
+        let end = if is_dir {
+            current.chars().count()
+        } else {
+            Path::new(&current)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&current)
+                .chars()
+                .count()
+        };
         let label = format!("Rename {}", self.status_path(&path));
         self.prompt = Some(Prompt {
             label,
             buffer: current,
-            caret: usize::MAX,
+            caret: end,
+            anchor: Some(0),
             kind: PromptKind::Rename(path),
             target_dir: parent,
             error: None,
@@ -1604,34 +1695,30 @@ impl App {
                 self.status = String::from("Cancelled");
             }
             KeyCode::Enter => self.commit_prompt(),
-            // The caret walks and deletes the way the find bar's does
-            // (#1729): Left/Right/Home/End, a word at a time with Ctrl, Cmd
-            // or Alt, and Delete forward.
             KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
-                let word = key_walks_by_word(key);
                 if let Some(p) = self.prompt.as_mut() {
-                    match key.code {
-                        KeyCode::Left => {
-                            p.walk(|t, c| crate::widgets::line_edit::caret_left(t, c, word))
-                        }
-                        KeyCode::Right => {
-                            p.walk(|t, c| crate::widgets::line_edit::caret_right(t, c, word))
-                        }
-                        KeyCode::Home => p.caret = 0,
-                        _ => p.caret = usize::MAX,
+                    p.walk(key);
+                }
+            }
+            KeyCode::Backspace | KeyCode::Delete => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.delete(key);
+                }
+            }
+            _ if is_editor_select_all_key(key) => {
+                if let Some(p) = self.prompt.as_mut() {
+                    p.anchor = Some(0);
+                    p.caret = usize::MAX;
+                }
+            }
+            _ if is_editor_copy_key(key) || is_editor_cut_key(key) => {
+                if let Some(p) = self.prompt.as_mut()
+                    && let Some(text) = p.selected_text().map(str::to_owned)
+                {
+                    if is_editor_cut_key(key) {
+                        p.delete_selection();
                     }
-                }
-            }
-            KeyCode::Backspace => {
-                let word = key_walks_by_word(key);
-                if let Some(p) = self.prompt.as_mut() {
-                    p.edit(|t, c| crate::widgets::line_edit::delete_before(t, c, word));
-                }
-            }
-            KeyCode::Delete => {
-                let word = key_walks_by_word(key);
-                if let Some(p) = self.prompt.as_mut() {
-                    p.edit(|t, c| crate::widgets::line_edit::delete_at(t, c, word));
+                    self.copy_where_pasted(&text);
                 }
             }
             // Ctrl/Cmd+V that reaches us as a key rather than a bracketed
@@ -1642,7 +1729,7 @@ impl App {
                     && let Some(p) = self.prompt.as_mut()
                 {
                     let text: String = text.chars().filter(|c| !c.is_control()).collect();
-                    p.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &text));
+                    p.insert(&text);
                 }
             }
             KeyCode::Char(c) => {
@@ -1651,7 +1738,7 @@ impl App {
                     && !key.modifiers.contains(KeyModifiers::SUPER)
                     && let Some(p) = self.prompt.as_mut()
                 {
-                    p.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &c.to_string()));
+                    p.insert(&c.to_string());
                 }
             }
             _ => {}
