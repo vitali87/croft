@@ -18,19 +18,12 @@ pub(super) fn build_replace_regex(query: &str, opts: SearchOpts) -> Option<Patte
     } else {
         regex::escape(q)
     };
-    let mut pattern = String::new();
-    if !opts.case_sensitive {
-        pattern.push_str("(?i)");
-    }
-    // Applied to one line at a time (see `replace_in_text`), as the search
-    // matches, so `^` and `$` are that line's ends. Whole-word is checked on
-    // each match by the search's own rule, not `\b`, which never matches
-    // beside a query that starts or ends with punctuation (`$var`, `@x`).
+    let mut pattern = pattern_flags(opts, is_multiline_query(q, opts)).to_owned();
     pattern.push_str(&body);
     Pattern::new(&pattern)
 }
 
-/// Replace the matches in ONE line (no terminator), returning the new text
+/// Replace the matches in one search unit (a line or the whole text), returning the new text
 /// and how many were replaced. Matches are found by the SAME grep matcher
 /// the search used, so replace touches exactly the hits it listed: the
 /// `regex` crate's leftmost-first choice missed a whole-word match that
@@ -47,41 +40,21 @@ pub(super) fn replace_in_line(
 ) -> (String, usize) {
     let mut out = String::with_capacity(line.len());
     let mut last = 0;
-    let mut pos = 0;
     let mut count = 0;
-    let mut prev_end: Option<usize> = None;
-    while pos <= line.len() {
-        let Ok(Some(m)) = matcher.find_at(line.as_bytes(), pos) else {
-            break;
-        };
+    for m in match_spans(line, matcher) {
         let (start, end) = (m.start(), m.end());
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            break;
-        }
-        let adjacent_empty = start == end && prev_end == Some(start);
-        if !adjacent_empty {
-            out.push_str(&line[last..start]);
-            let expanded = full
-                .filter(|_| opts.use_regex)
-                .and_then(|re| re.expand_at(line, start, end, replacement))
-                .unwrap_or_else(|| replacement.to_string());
-            if opts.preserve_case {
-                out.push_str(&preserve_case(&line[start..end], &expanded));
-            } else {
-                out.push_str(&expanded);
-            }
-            count += 1;
-            last = end;
-            prev_end = Some(end);
-        }
-        pos = if start == end {
-            match line[end..].chars().next() {
-                Some(c) => end + c.len_utf8(),
-                None => break,
-            }
+        out.push_str(&line[last..start]);
+        let expanded = full
+            .filter(|_| opts.use_regex)
+            .and_then(|re| re.expand_at(line, start, end, replacement))
+            .unwrap_or_else(|| replacement.to_string());
+        if opts.preserve_case {
+            out.push_str(&preserve_case(&line[start..end], &expanded));
         } else {
-            end
-        };
+            out.push_str(&expanded);
+        }
+        count += 1;
+        last = end;
     }
     out.push_str(&line[last..]);
     (out, count)
@@ -349,14 +322,29 @@ pub fn replace_in_text(
 ) -> Option<(String, usize)> {
     let q = as_typed(query);
     let matcher = build_matcher(q, opts)?;
+    let multiline = is_multiline_query(q, opts);
     // The pattern itself, for `$1` expansion only. Not wrapped in anything:
     // a `(?x)` query's trailing `# comment` swallowed a closing `)$`.
     let full = if opts.use_regex {
-        let case = if opts.case_sensitive { "" } else { "(?i)" };
-        Some(Pattern::new(&format!("{case}{q}"))?)
+        let flags = pattern_flags(opts, multiline);
+        Some(Pattern::new(&format!("{flags}{q}"))?)
     } else {
         None
     };
+    if multiline {
+        if !multiline_text_allowed(content) {
+            return None;
+        }
+        // Multi-line queries explicitly cross line breaks (#1005): run over the
+        // whole text using the exact same matcher the multi-line search used.
+        return Some(replace_in_line(
+            content,
+            &matcher,
+            full.as_ref(),
+            replacement,
+            opts,
+        ));
+    }
     // Line by line, exactly as the search matched: over the whole file,
     // `[^;]*`, `\s` or `\W` ran across line breaks, so Replace All deleted
     // lines the search had never listed.

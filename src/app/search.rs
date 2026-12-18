@@ -345,6 +345,13 @@ impl App {
                     self.refresh_search_if_filtering();
                 }
             }
+            KeyCode::Enter
+                if key.modifiers == KeyModifiers::CONTROL
+                    && self.search.field == SearchField::Query =>
+            {
+                self.search.insert_query_break();
+                self.refresh_search_if_filtering();
+            }
             KeyCode::Enter => {
                 // On the Replace field, Enter runs Replace All across the
                 // current results; elsewhere it opens the selected hit.
@@ -600,6 +607,13 @@ impl App {
                 // "current match" highlight.
                 let first_match = if needle.is_empty() {
                     None
+                } else if let Some(span) = &hit.multiline {
+                    let len = hit.line_text[span.preview.clone()]
+                        .lines()
+                        .next()
+                        .map_or(0, |s| s.chars().count());
+                    let col = span.column.min(line.chars().count());
+                    Some((col, len.min(line.chars().count() - col)))
                 } else {
                     let mut col = 0usize;
                     let mut found = None;
