@@ -1595,6 +1595,46 @@ fn flatten_symbols_orders_nested_and_flat_replies_by_position() {
     assert_eq!(flat_names, ["a", "b"]);
 }
 
+/// #1531: only the answering server gets the selected overload on a
+/// retrigger, and its UTF-16 range still selects a non-BMP parameter.
+#[test]
+fn signature_help_keeps_docs_and_retriggers_the_selected_overload() {
+    let help: lsp_types::SignatureHelp = serde_json::from_value(serde_json::json!({
+        "signatures":[{"label":"foo()"}, {
+            "label":"foo(𝑥, y)",
+            "parameters":[{"label":[4,6]}, {"label":[8,9], "documentation":"`literal`"}],
+            "activeParameter":1,
+            "documentation":{"kind":"markdown","value":"**docs**"}
+        }, {
+            "label":"echo(echo, echo)",
+            "parameters":[{"label":"echo"}, {"label":"echo"}],
+            "activeParameter":1
+        }], "activeSignature":0, "activeParameter":0
+    }))
+    .unwrap();
+    let (sigs, _) = normalise_signature_help(help.clone());
+    assert_eq!(sigs[1].active_param, Some((7, 8)));
+    assert_eq!(sigs[2].active_param, Some((11, 15)));
+    assert_eq!(
+        sigs[1].parameter_doc.as_ref().unwrap().kind,
+        MarkupKind::PlainText
+    );
+    assert_eq!(
+        sigs[1].documentation.as_ref().unwrap().kind,
+        MarkupKind::Markdown
+    );
+    let source = SignatureSource {
+        server: "ty".into(),
+        help: Arc::new(help),
+    };
+    assert!(source.context("other", 1).is_none());
+    let context = source.context("ty", 1).unwrap();
+    assert!(context.is_retrigger);
+    let previous = context.active_signature_help.unwrap();
+    assert_eq!(previous.active_signature, Some(1));
+    assert_eq!(previous.active_parameter, Some(1));
+}
+
 /// `normalise_signature_help` resolves both `LabelOffsets` and `Simple`
 /// parameter labels to character ranges in the signature label.
 #[test]

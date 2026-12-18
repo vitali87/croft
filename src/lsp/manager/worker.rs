@@ -222,9 +222,17 @@ pub(super) async fn worker_loop(
                 path,
                 line,
                 character,
+                previous,
             } => {
                 state
-                    .request_signature_help(request_id, path, line, character, &tx.signature_help)
+                    .request_signature_help(
+                        request_id,
+                        path,
+                        line,
+                        character,
+                        previous,
+                        &tx.signature_help,
+                    )
                     .await
             }
             Cmd::RequestHover {
