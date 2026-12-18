@@ -2977,6 +2977,7 @@ impl Editor {
         let Some(md) = self.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         md.scroll = md.scroll.saturating_add_signed(delta as i16);
         true
     }
@@ -3368,11 +3369,16 @@ impl Editor {
         {
             md.scroll = row.min(usize::from(max_scroll)) as u16;
         }
+        md.reveal_focused_link(text_area, max_scroll);
         md.last_area = text_area;
         // The link under the pointer lifts like a hovered row (#1939), so it
         // reads as clickable before the click. Asked after the frame's
         // scroll, area and wrap are settled, so the hit-test sees this frame.
-        match self.pointer.and_then(|(col, row)| md.link_at(col, row)) {
+        match md
+            .links
+            .focused
+            .or_else(|| self.pointer.and_then(|(col, row)| md.link_at(col, row)))
+        {
             Some(i) => {
                 let bg = crate::widgets::hover::hover_bg(self.theme);
                 let (lines, skip) = md.view_with_hovered_link(i, bg, text_area.height);

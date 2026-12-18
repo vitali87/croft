@@ -423,6 +423,9 @@ impl App {
         // navigation scrolls the preview and every other key is swallowed
         // (no invisible edits). Cmd+Shift+V above flips back to the source.
         if self.editor.markdown_preview.is_some() {
+            if self.preview_link_key(key) {
+                return;
+            }
             // Copy Path / Copy Relative Path first: their chords are
             // Cmd+Opt+C and Cmd+Opt+Shift+C, which the looser copy-key
             // predicate below also matches. They are meaningful while a
