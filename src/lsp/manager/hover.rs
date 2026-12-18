@@ -95,7 +95,7 @@ impl WorkerState {
             let _ = tx.send_to_ui(not_running());
             return;
         };
-        let key = (doc.language, doc.project_root.clone());
+        let key = doc.client_key();
         self.ensure_clients(key.0, &key.1).await;
         let picked = self.clients.get(&key).and_then(|clients| {
             clients

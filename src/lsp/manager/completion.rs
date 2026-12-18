@@ -180,10 +180,11 @@ impl LspManager {
             return false;
         };
         self.capability_support.lock().is_ok_and(|support| {
-            support
-                .document_roots
-                .get(path)
-                .is_some_and(|root| support.inline_completion.contains(&(lang, root.clone())))
+            support.document_roots.get(path).is_some_and(|root| {
+                support
+                    .inline_completion
+                    .contains(&(self.server_language(lang), root.clone()))
+            })
         })
     }
 
@@ -199,7 +200,9 @@ impl LspManager {
             support
                 .document_roots
                 .insert(path.to_path_buf(), root.clone());
-            support.inline_completion.insert((lang, root));
+            support
+                .inline_completion
+                .insert((self.server_language(lang), root));
         }
     }
 
@@ -212,7 +215,10 @@ impl LspManager {
         let lang = path_to_language(path)?;
         let support = self.capability_support.lock().ok()?;
         let root = support.document_roots.get(path)?.clone();
-        support.completion_triggers.get(&(lang, root)).cloned()
+        support
+            .completion_triggers
+            .get(&(self.server_language(lang), root))
+            .cloned()
     }
 
     /// Test hook: `path` is open at its directory, whose completion server
@@ -229,7 +235,7 @@ impl LspManager {
                 .insert(path.to_path_buf(), root.clone());
             support
                 .completion_triggers
-                .insert((lang, root), triggers.to_string());
+                .insert((self.server_language(lang), root), triggers.to_string());
         }
     }
 }
@@ -248,12 +254,12 @@ impl WorkerState {
             return;
         };
         let lang = doc.language;
-        let root = doc.project_root.clone();
+        let key = doc.client_key();
         // Re-probe so a server installed since the file was opened (e.g. the
         // managed vtsls finishing its lazy background install) is picked up
         // without reopening the file. Cheap once the list is non-empty.
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         let picked = clients
@@ -349,7 +355,7 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let key = doc.client_key();
         let Some(client_arc) = self
             .clients
             .get(&key)
@@ -395,10 +401,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         // Every server that advertises the capability, in registration order.
@@ -411,6 +416,7 @@ impl WorkerState {
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         if candidates.is_empty() {
+            let lang = key.0;
             log_file::log(&format!(
                 "signatureHelp request id={request_id} dropped: no client advertises signature_help_provider for {lang:?}"
             ));
