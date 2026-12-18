@@ -982,7 +982,17 @@ impl EditorTabs {
         ) {
             (false, _) => MoveLanding::Twin(idx),
             (true, false) => MoveLanding::Replace(idx),
-            (true, true) => MoveLanding::Clash(idx),
+            (true, true) => {
+                // Mirrored views of one shared text buffer (#1020) carry the
+                // exact same unsaved content and collapse cleanly onto the
+                // target tab instead of reporting a conflict.
+                let twin = &self.editors[idx];
+                if moved.same_document(twin) {
+                    MoveLanding::Twin(idx)
+                } else {
+                    MoveLanding::Clash(idx)
+                }
+            }
         }
     }
 

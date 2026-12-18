@@ -5190,12 +5190,11 @@ fn after_delay_skips_format_and_failing_focus_formatter_still_saves() {
     );
 }
 
-/// #1089: when the same file is open in two splits — dirty in an inactive
-/// split and clean in the focused split — focus-change auto-save must format
-/// and save the dirty split instead of being shadowed by the clean copy.
+/// #1089: focus-change auto-save formats the inactive split even when
+/// the focused copy sharing its file is skipped (#1020).
 #[cfg(unix)]
 #[test]
-fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_split() {
+fn focus_change_auto_save_formats_dirty_inactive_split_beside_focused_split() {
     let tmp = prettier_project(true, PRETTIER_STUB);
     let file = tmp.path().join("app.ts");
 
@@ -5207,13 +5206,12 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     // Prime focus before editing.
     assert!(!app.tick_auto_save());
 
-    // Edit the first split, then split the editor: the new focused split reads
-    // the clean on-disk copy while the dirty copy moves to the inactive split.
+    // Split after editing. Both tabs show the unsaved text.
     app.editor.lines[1] = String::from("export const b = \"dirty\";");
     app.editor.mark_dirty();
     let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
-    assert!(!app.editor.dirty, "focused split holds clean disk copy");
+    assert!(app.editor.dirty, "split inherits unsaved edits");
     assert_ne!(
         app.editor.tab_id, dirty_buf_id,
         "split must create a distinct buffer_id"
@@ -5226,10 +5224,9 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
         "inactive split still holds the dirty buffer"
     );
 
-    // Leaving the focused split triggers focus-change auto-save on the dirty
-    // inactive split without the clean focused copy shadowing it.
-    app.focus_pane(Pane::Terminal);
-    assert!(app.tick_auto_save());
+    // Run the focus-change sweep while the new split is focused. The
+    // previous tab must format once on behalf of both views.
+    assert!(app.sweep_auto_save(false));
     assert_eq!(app.save_after_format.as_deref(), Some(file.as_path()));
     assert_eq!(app.save_after_format_buffer, Some(dirty_buf_id));
     wait_for_prettier(&mut app);
@@ -5250,11 +5247,8 @@ fn focus_change_auto_save_formats_dirty_inactive_split_behind_clean_focused_spli
     );
 }
 
-/// An app with `file` open in two splits, a dirty copy in the inactive split
-/// and its clean on-disk copy focused, and focus-change auto-save's LSP
-/// format-on-save in flight for the dirty copy (#1089). The language server
-/// is told to format Rust, so no real one has to answer first. Returns the
-/// app and the dirty copy's `buffer_id`.
+/// Start the first view's format-on-save with another split focused,
+/// so the server must hold the request's text until its reply (#1089).
 fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Path) -> (App, u64) {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     let lsp = crate::lsp::LspManager::new(tmp.path().to_path_buf()).unwrap();
@@ -5266,25 +5260,20 @@ fn split_format_on_save_in_flight(tmp: &tempfile::TempDir, file: &std::path::Pat
     app.focus_pane(Pane::Editor);
     assert!(!app.tick_auto_save());
 
-    // Edit the first split, then split so the focused split holds the clean
-    // on-disk copy while the dirty copy moves to the inactive split.
+    // The newly focused copy shares this edit.
     app.editor.lines[0] = String::from("fn main() { let dirty = 2; }");
     app.editor.mark_dirty();
     let dirty_buf_id = app.editor.tab_id;
     app.split_editor();
-    assert!(!app.editor.dirty);
-
-    // Focus change triggers LSP format-on-save targeting `dirty_buf_id`.
-    app.focus_pane(Pane::Terminal);
-    assert!(app.tick_auto_save());
+    assert!(app.editor.dirty);
+    // Leaving the first pane triggers LSP format-on-save for its tab.
+    assert!(app.sweep_auto_save(false));
     assert_eq!(app.format_request_buffer, Some(dirty_buf_id));
     (app, dirty_buf_id)
 }
 
-/// #1089: when LSP formatting targets a dirty inactive split behind a clean
-/// focused split of the same file, `sync_lsp()` must hold that path back until
-/// the format request settles so the clean focused split cannot overwrite the
-/// server's text mid-format and cause `land_format` to clobber unsaved edits.
+/// #1089: an inactive view's request holds the path until formatting
+/// completes. The server then sees the text just saved in both splits.
 #[test]
 fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5308,7 +5297,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
     );
 
     // Calling `sync_lsp()` while formatting is still in flight must NOT
-    // overwrite the server with the clean focused split's text.
+    // overwrite the server with the focused split's text.
     app.sync_lsp();
     assert_eq!(
         app.lsp
@@ -5318,7 +5307,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
             .synced_text_for_test(&file)
             .as_deref(),
         Some("fn main() { let dirty = 2; }\n"),
-        "sync_lsp must not clobber the server's text with the clean split mid-format"
+        "sync_lsp must not clobber the server's text with the other split mid-format"
     );
 
     // Once formatting lands, the hold releases and the next `sync_lsp()`
@@ -5333,7 +5322,7 @@ fn lsp_format_for_dirty_inactive_split_holds_sync_lsp_until_reply_lands() {
             .unwrap()
             .synced_text_for_test(&file)
             .as_deref(),
-        Some("fn main() { let clean = 1; }\n")
+        Some("fn main() { let dirty = 2; }\n")
     );
 }
 
@@ -5364,7 +5353,7 @@ fn restarting_language_servers_mid_split_format_releases_its_hold() {
     app.sync_lsp();
     assert_eq!(
         server_text(&app, &file).as_deref(),
-        Some("fn main() { let clean = 1; }\n"),
+        Some("fn main() { let dirty = 2; }\n"),
         "the restarted servers get the file's primary copy"
     );
 }
