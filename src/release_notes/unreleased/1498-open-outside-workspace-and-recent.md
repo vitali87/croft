@@ -1,0 +1,1 @@
+feature: Type an absolute path, `~/`, `./` or `../` in Quick Open to reach files outside the workspace. Tab completes a path. The File commands can open a folder or file by path, and Ctrl+R shows recent folders and files.

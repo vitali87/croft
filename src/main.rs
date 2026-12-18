@@ -120,6 +120,7 @@ mod python_env;
 mod quick_select;
 mod quickfix;
 mod rebase_todo;
+mod recent;
 mod release_notes;
 mod remote;
 mod remote_bulk;

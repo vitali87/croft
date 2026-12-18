@@ -999,15 +999,121 @@ impl App {
             .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
         let entries = self.without_project_excludes(entries);
         let count = entries.len();
-        let mut finder = crate::widgets::file_finder::FileFinder::new(entries);
+        let mut finder = crate::widgets::file_finder::FileFinder::with_base_dir(
+            entries,
+            self.workspace_root().to_path_buf(),
+        );
         finder.set_open_lines(self.open_text_line_counts());
         self.file_finder = Some(finder);
         self.overlays.popup_clear.request();
         self.status = format!("Go to File: {count} files indexed — Esc to close");
     }
 
+    /// Apply the latest directory listing and an Enter queued by that query.
+    pub(super) fn poll_file_finder_paths(&mut self) -> bool {
+        let Some(finder) = self.file_finder.as_mut() else {
+            self.path_loader.forget();
+            return false;
+        };
+        let (changed, open) = finder.poll_paths(&mut self.path_loader);
+        if open {
+            self.open_file_finder_selection();
+        }
+        changed
+    }
+
+    /// **File: Open File…** (#1498): open any file on disk with filesystem
+    /// path completion, starting from the active workspace root.
+    pub(super) fn open_file_picker(&mut self) {
+        self.close_file_finder();
+        let mut finder = crate::widgets::file_finder::FileFinder::for_path_mode(
+            crate::widgets::file_finder::FileFinderMode::OpenFile,
+            self.workspace_root().to_path_buf(),
+        );
+        finder.set_open_lines(self.open_text_line_counts());
+        self.file_finder = Some(finder);
+        self.overlays.popup_clear.request();
+        self.status = String::from(
+            "Open File: type /, ~/, ./ or a path — Tab completes, Enter opens, Esc closes",
+        );
+    }
+
+    /// **File: Open Folder…** (#1498): switch the workspace root to any
+    /// directory on disk with filesystem path completion.
+    pub(super) fn open_folder_picker(&mut self) {
+        self.close_file_finder();
+        let finder = crate::widgets::file_finder::FileFinder::for_path_mode(
+            crate::widgets::file_finder::FileFinderMode::OpenFolder,
+            self.workspace_root().to_path_buf(),
+        );
+        self.file_finder = Some(finder);
+        self.overlays.popup_clear.request();
+        self.status = String::from(
+            "Open Folder: type /, ~/, ./ or a path — Tab drills in, Enter opens, Esc closes",
+        );
+    }
+
+    /// Tests write only when they supply their own isolated directory.
+    fn recent_disk_enabled(&self) -> bool {
+        !cfg!(test) || self.config_dir != crate::paths::config_dir()
+    }
+
+    pub(super) fn record_recent_folder(&mut self, path: &Path) {
+        if self.recent.record_folder(path) {
+            self.persist_recent(path, true);
+        }
+    }
+
+    pub(super) fn record_recent_file(&mut self, path: &Path) {
+        if self.recent.record_file(path) {
+            self.persist_recent(path, false);
+        }
+    }
+
+    fn persist_recent(&self, path: &Path, folder: bool) {
+        if self.recent_disk_enabled()
+            && let Err(error) =
+                crate::recent::remember(&self.config_dir.join("recent.json"), path, folder)
+        {
+            crate::output::push("Open Recent", crate::output::OutputLevel::Warn, &error);
+        }
+    }
+
+    /// **File: Open Recent…** (#1498): pick a recently opened workspace folder
+    /// or file from `<config_dir>/recent.json`.
+    pub(super) fn open_recent_picker(&mut self) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let mut list = if self.recent_disk_enabled() {
+            crate::recent::RecentList::load(&self.config_dir.join("recent.json"))
+        } else {
+            crate::recent::RecentList::default()
+        };
+        list.merge_older(self.recent.clone());
+        // Listing history must not probe every remembered mount.
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        for (is_folder, kind, paths) in
+            [(true, "Folder", list.folders), (false, "File", list.files)]
+        {
+            for path in paths
+                .into_iter()
+                .filter(|path| path.is_absolute())
+                .take(crate::recent::MAX_RECENT)
+            {
+                let id = targets.len().to_string();
+                let label = format!("{kind}  {}", crate::recent::display_path(&path));
+                targets.push((is_folder, path));
+                rows.push(ListRow { id, label });
+            }
+        }
+        self.pending_recent = targets;
+        let picker = ListPicker::new(ListPurpose::OpenRecent, "Open Recent", rows);
+        self.open_list_picker(picker, "No recent folders or files");
+    }
+
     pub(super) fn close_file_finder(&mut self) {
         if self.file_finder.take().is_some() {
+            self.path_loader.forget();
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
@@ -1030,11 +1136,7 @@ impl App {
             if let Some(text) = self.clipboard_text()
                 && let Some(finder) = self.file_finder.as_mut()
             {
-                for c in text.chars() {
-                    if !c.is_control() {
-                        finder.push_char(c);
-                    }
-                }
+                finder.push_str(&text.chars().filter(|c| !c.is_control()).collect::<String>());
             }
             self.follow_quick_open_prefix();
             return;
@@ -1047,6 +1149,9 @@ impl App {
                 self.close_file_finder();
             }
             (KeyCode::Enter, _) => self.open_file_finder_selection(),
+            (KeyCode::Tab, _) => {
+                finder.complete_selected();
+            }
             (KeyCode::Up, _) => finder.select_prev(),
             (KeyCode::Down, _) => finder.select_next(),
             (KeyCode::PageUp, _) => {
@@ -1080,7 +1185,10 @@ impl App {
     /// Go to Symbol's own `:N` mode. Anything else stays a file search,
     /// `name:12` included.
     pub(super) fn follow_quick_open_prefix(&mut self) {
-        let Some(query) = self.file_finder.as_ref().map(|f| f.query.clone()) else {
+        let Some(query) = self.file_finder.as_ref().and_then(|f| {
+            (f.mode == crate::widgets::file_finder::FileFinderMode::QuickOpen)
+                .then(|| f.query.clone())
+        }) else {
             return;
         };
         let mut chars = query.chars();
@@ -1114,12 +1222,27 @@ impl App {
     /// Open the highlighted result and dismiss the finder: Enter's action,
     /// shared with a mouse click on a result row.
     pub(super) fn open_file_finder_selection(&mut self) {
-        let Some(finder) = self.file_finder.as_ref() else {
+        use crate::widgets::file_finder::{FileFinderMode, PathAction};
+        let Some(finder) = self.file_finder.as_mut() else {
             return;
         };
+        if finder.defer_path_action(PathAction::Open) {
+            return;
+        }
+        let mode = finder.mode;
         let path = finder.selected_entry().map(|e| e.path.clone());
         let hint = finder.line_hint();
         if let Some(path) = path {
+            if mode == FileFinderMode::OpenFolder {
+                self.close_file_finder();
+                self.change_workspace_root(path);
+                return;
+            }
+            if finder.selected_directory() {
+                finder.complete_selected();
+                return;
+            }
+            let preview = mode == FileFinderMode::QuickOpen && self.quick_open_preview;
             self.close_file_finder();
             // `alpha:236-239` (#472): land on the line, centred, and select
             // the range so it reads as highlighted; `alpha:236` lands with
@@ -1128,7 +1251,7 @@ impl App {
                 Some(hint) => {
                     let row = hint.line.saturating_sub(1);
                     let col = hint.col.map_or(0, |c| c.saturating_sub(1));
-                    if self.quick_open_preview {
+                    if preview {
                         self.open_at(&path, row, col)
                     } else {
                         self.hover.popup = None;
@@ -1140,7 +1263,7 @@ impl App {
                     }
                 }
                 None => {
-                    if self.quick_open_preview {
+                    if preview {
                         self.editor.open_preview(&path)
                     } else {
                         self.editor.open_pinned(&path)

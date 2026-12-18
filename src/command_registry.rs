@@ -2922,6 +2922,27 @@ commands! {
         title: "Search: Undo Replace All",
         hint: "Cmd+K Cmd+Z",
     }
+    /// File: Open File… (#1498): open any file by filesystem path with
+    /// directory completion.
+    OpenFile {
+        id: "open_file",
+        title: "File: Open File\u{2026}",
+        hint: "Cmd+K Cmd+O",
+    }
+    /// File: Open Folder… (#1498): switch the workspace root to any folder by
+    /// filesystem path with directory completion.
+    OpenFolder {
+        id: "open_folder",
+        title: "File: Open Folder\u{2026}",
+        hint: "Cmd+K Cmd+Shift+O",
+    }
+    /// File: Open Recent… (#1498): switch to a recently opened workspace
+    /// folder or file (`Ctrl+R` outside Explorer, Terminal, Search, and Vim).
+    OpenRecent {
+        id: "open_recent",
+        title: "File: Open Recent\u{2026}",
+        hint: "Ctrl+R",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

@@ -501,6 +501,9 @@
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
 500 | SearchUndoReplaceAll | search_undo_replace_all | Search: Undo Replace All |  | Cmd+K Cmd+Z | Ctrl+K Ctrl+Z |
+501 | OpenFile | open_file | File: Open File… |  | Cmd+K Cmd+O | Ctrl+K Ctrl+O |
+502 | OpenFolder | open_folder | File: Open Folder… |  | Cmd+K Cmd+Shift+O | Ctrl+K Ctrl+Shift+O |
+503 | OpenRecent | open_recent | File: Open Recent… |  | Ctrl+R | Ctrl+R |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

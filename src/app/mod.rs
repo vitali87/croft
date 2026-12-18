@@ -3222,6 +3222,13 @@ pub struct App {
     /// VS Code-style Cmd+P / Ctrl+P quick-open file finder. None when
     /// the modal is closed.
     pub file_finder: Option<crate::widgets::file_finder::FileFinder>,
+    /// Shared across picker lifetimes to cap outstanding directory reads.
+    path_loader: crate::widgets::file_finder::PathLoader,
+    /// Most-recently-used workspace folders and files (`recent.json`, #1498).
+    pub(super) recent: crate::recent::RecentList,
+    /// Targets backing the currently open **File: Open Recent…** picker
+    /// (`(is_folder, path)`), indexed by row `id`.
+    pending_recent: Vec<(bool, PathBuf)>,
     /// The range the last hinted quick-open pick installed, and the file it
     /// was installed in: the next pick clears it if it is still the
     /// selection there, and nothing else, so a selection the user made by
@@ -4528,6 +4535,9 @@ impl App {
             ending_terminals: Vec::new(),
             closed_tabs: Vec::new(),
             file_finder: None,
+            path_loader: crate::widgets::file_finder::path_loader(),
+            recent: crate::recent::RecentList::default(),
+            pending_recent: Vec::new(),
             quick_open_range: None,
             command_palette: None,
             go_to_symbol: None,
@@ -4723,6 +4733,7 @@ impl App {
         crate::highlight::set_syntax_palette(app.theme.syntax());
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
+        app.record_recent_folder(&root);
         app.watch_project_snippets();
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
@@ -4849,6 +4860,13 @@ impl App {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
         self.sync_run_debug_if_file_changed();
+        if !self.editor.scratch
+            && self.tour.is_none()
+            && let Some(path) = self.editor.path.clone()
+            && self.recent.files.first() != Some(&path)
+        {
+            self.record_recent_file(&path);
+        }
     }
 
     /// The repository toplevel owning the workspace, from the git worker's
