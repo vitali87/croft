@@ -547,8 +547,10 @@ impl Editor {
     /// `auto_indent_on_paste`). One Ctrl+Z therefore gives back the verbatim
     /// text. Pasting a loop into a nested Python block left its body at the
     /// clipboard's absolute indentation, outside the block.
+    /// Multiple carets take literal text, distributed by line when counts
+    /// match. The primary caret's indent cannot describe the others.
     pub fn paste_str(&mut self, s: &str, reindent: bool) {
-        if self.snippet_active() && self.has_multi_cursor() {
+        if self.has_multi_cursor() {
             self.multi_insert_str(s);
             return;
         }

@@ -6822,6 +6822,84 @@ fn carets_on_one_line_keep_their_places_across_keystrokes() {
 }
 
 #[test]
+fn multi_cursor_paste_distinguishes_blank_rows_and_multiline_blocks() {
+    let mut e = editor_with("x x x");
+    e.select_all_occurrences_of_word_at_cursor();
+    e.paste_str("α\n\nω", true);
+    assert_eq!(e.lines, ["α  ω"]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["x x x"]);
+    e.select_all_occurrences_of_word_at_cursor();
+    e.paste_str("first\rsecond", true);
+    assert_eq!(e.lines, ["first", "second first", "second first", "second"]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["x x x"]);
+
+    // A copied whole line with its terminator is one line, not two.
+    let mut e = editor_with("x x");
+    e.select_all_occurrences_of_word_at_cursor();
+    e.paste_str("row\n", false);
+    assert_eq!(e.lines, ["row", " row", ""]);
+}
+
+#[test]
+fn multi_cursor_indent_targets_each_row_once_and_preserves_reversed_ranges() {
+    let mut e = editor_with("a\nb\nc\nd");
+    e.set_indent_style(IndentStyle {
+        width: 4,
+        use_spaces: false,
+    });
+    e.set_selections(&[
+        EditorSelection {
+            anchor: (2, 0),
+            head: (0, 0),
+        },
+        EditorSelection::new(3, 1),
+    ]);
+    e.multi_tab();
+    assert_eq!(e.lines, ["\ta", "\tb", "c", "\td"]);
+    let primary = e.selection.unwrap();
+    assert_eq!(primary.anchor, (2, 0));
+    assert_eq!(primary.head, (0, 1));
+    assert_eq!(e.carets[0].head, (3, 2));
+    e.dedent_lines();
+    assert_eq!(e.lines, ["a", "b", "c", "d"]);
+    assert_eq!(e.carets[0].head, (3, 1));
+
+    let mut e = editor_with("界x\nxx");
+    e.set_selections(&[
+        EditorSelection {
+            anchor: (0, 2),
+            head: (0, 1),
+        },
+        EditorSelection {
+            anchor: (1, 0),
+            head: (1, 2),
+        },
+    ]);
+    e.multi_tab();
+    assert_eq!(e.lines, ["界  ", "    "]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["界x", "xx"]);
+}
+
+#[test]
+fn multi_cursor_word_deletion_merges_overlaps_before_modifying_text() {
+    let mut e = editor_with("keep value done");
+    e.set_selections(&[EditorSelection::new(0, 8), EditorSelection::new(0, 10)]);
+    e.multi_delete_word(false);
+    assert_eq!(e.lines, ["keep  done"]);
+    assert!(!e.has_multi_cursor());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["keep value done"]);
+    e.set_selections(&[EditorSelection::new(0, 5), EditorSelection::new(0, 8)]);
+    e.multi_delete_word(true);
+    assert_eq!(e.lines, ["keep  done"]);
+    assert!(e.undo());
+    assert_eq!(e.lines, ["keep value done"]);
+}
+
+#[test]
 fn multi_backspace_deletes_at_every_caret() {
     let mut e = editor_with("ab ab ab");
     e.cursor_row = 0;
