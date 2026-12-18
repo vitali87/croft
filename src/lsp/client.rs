@@ -1715,6 +1715,7 @@ impl LspRequests {
         uri: Url,
         range: Range,
         diagnostics: Vec<LspDiagnostic>,
+        only: Option<&str>,
     ) -> Result<Option<CodeActionResponse>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/codeAction")>(CodeActionParams {
@@ -1722,7 +1723,7 @@ impl LspRequests {
                 range,
                 context: CodeActionContext {
                     diagnostics,
-                    only: None,
+                    only: only.map(|kind| vec![lsp_types::CodeActionKind::from(kind.to_owned())]),
                     trigger_kind: None,
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),

@@ -1641,6 +1641,7 @@ pub struct App {
     /// server to format the buffer, then writes once the reply lands. Loaded
     /// from prefs at startup, toggled from the palette / `Cmd+K F`.
     format_on_save: bool,
+    code_actions_on_save: crate::prefs::CodeActionsOnSave,
     /// The formatter the settings name for every file and per language
     /// (VS Code's `editor.defaultFormatter`, #1499). Format on save skips a
     /// file whose named formatter croft does not run.
@@ -1706,10 +1707,9 @@ pub struct App {
     /// than an explicit Cmd+S, so completing it uses auto-save semantics
     /// (#1089, #1455).
     save_after_format_auto: bool,
-    /// Additional dirty tabs `(buffer_id, path)` queued for format-then-save
-    /// by focus-change auto-save when multiple eligible tabs lose focus
-    /// together (#1089).
-    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf)>,
+    /// Additional dirty tabs (buffer, path, automatic) waiting for source
+    /// actions and formatting before a focus save or Save All.
+    auto_format_save_queue: std::collections::VecDeque<(u64, PathBuf, bool)>,
     /// The project's Prettier formatting the target tab (#1255), whose
     /// reply completes a deferred save like an LSP format reply does.
     prettier_job: Option<crate::prettier::Job>,
@@ -2868,6 +2868,8 @@ pub struct App {
     /// Resolve and execute on the document that offered the action, even
     /// if a tab switch happened while the server was working (#1001).
     code_action_path: Option<PathBuf>,
+    action_menu: ActionMenu,
+    source_save: Option<SourceSave>,
     /// True when the in-flight code-action request is a `codeAction/resolve`
     /// (the reply is one resolved action to apply directly) rather than the
     /// initial `textDocument/codeAction` (whose reply opens the picker).
@@ -4003,6 +4005,7 @@ impl App {
                 load_all_snippets([root.as_path()]),
             ),
             format_on_save: built.format_on_save,
+            code_actions_on_save: built.code_actions_on_save.clone(),
             default_formatter: built.default_formatter.clone(),
             language_formatters: built.language_formatters.clone(),
             foreign_formatters_noted: std::collections::BTreeSet::new(),
@@ -4609,6 +4612,8 @@ impl App {
             on_type_request: None,
             code_action_request_id: None,
             code_action_path: None,
+            action_menu: ActionMenu::QuickFix,
+            source_save: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),

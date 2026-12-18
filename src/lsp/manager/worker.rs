@@ -478,6 +478,7 @@ pub(super) async fn worker_loop(
                 end_line,
                 end_char,
                 diagnostics,
+                only,
             } => {
                 state
                     .request_code_action(
@@ -488,6 +489,7 @@ pub(super) async fn worker_loop(
                         end_line,
                         end_char,
                         diagnostics,
+                        only,
                         &tx.code_action,
                     )
                     .await
