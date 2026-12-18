@@ -3234,11 +3234,12 @@ pub(super) fn is_rebindable_chord(key: KeyEvent) -> bool {
 }
 
 /// Whether a key should keep an active snippet tab-stop session alive: plain
-/// typing (an unmodified char), Backspace, and Tab (which advances the session).
-/// Every other key ends it so Tab reverts to indenting.
+/// typing (an unmodified char), Backspace, Delete, and Tab (which advances the
+/// session). Every other key ends it so Tab reverts to indenting.
 pub(super) fn snippet_key_continues(key: KeyEvent) -> bool {
     match key.code {
-        KeyCode::Tab | KeyCode::Backspace => true,
+        KeyCode::Tab => key.modifiers.is_empty(),
+        KeyCode::Backspace | KeyCode::Delete => key.modifiers.is_empty(),
         KeyCode::Char(_) => !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
