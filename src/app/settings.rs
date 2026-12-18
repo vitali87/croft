@@ -1811,7 +1811,7 @@ impl App {
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
         self.copy_on_select = p.copy_on_select;
-        self.multi_cursor_persist = p.multi_cursor_persist;
+        self.multi_cursor_persist = p.multi_cursor_persist.0;
         self.apply_project_excludes(p);
         self.tree.set_compact_folders(!p.disable_compact_folders);
         self.apply_file_associations(p);

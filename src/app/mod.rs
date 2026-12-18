@@ -4005,7 +4005,7 @@ impl App {
             foreign_formatters_noted: std::collections::BTreeSet::new(),
             language_prefs: built.languages.clone(),
             copy_on_select: built.copy_on_select,
-            multi_cursor_persist: built.multi_cursor_persist,
+            multi_cursor_persist: built.multi_cursor_persist.0,
             files_exclude: Vec::new(),
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),

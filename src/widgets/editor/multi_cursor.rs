@@ -27,6 +27,9 @@ pub(super) type ColumnBoxCarets = (
 pub(super) enum CaretEdit<'a> {
     Insert(char),
     Paste(&'a str),
+    Tab,
+    DeleteWordLeft,
+    DeleteWordRight,
     Backspace,
     DeleteForward,
 }
@@ -481,7 +484,47 @@ impl Editor {
         self.recompute_highlights();
     }
 
-    /// A single paste is one undo step across all mirrors (#914).
+    /// Tab replaces short selections at each caret. A block selection
+    /// indents whole lines, once per row even when two blocks overlap.
+    pub fn multi_tab(&mut self) {
+        if self.selection_is_multiline() || self.carets.iter().any(|s| s.head.0 != s.anchor.0) {
+            self.indent_lines();
+        } else {
+            self.multi_apply(CaretEdit::Tab);
+        }
+    }
+
+    pub fn multi_delete_word(&mut self, forward: bool) {
+        self.multi_apply(if forward {
+            CaretEdit::DeleteWordRight
+        } else {
+            CaretEdit::DeleteWordLeft
+        });
+    }
+
+    /// Compute deletion ranges before the first edit changes word boundaries.
+    /// Merging overlapping selections keeps two carets in one word from
+    /// deleting into its neighbour. Plain Delete/Backspace still handles a
+    /// line join (and symbol boundaries) when the range stays empty.
+    fn select_words_for_delete(&mut self, forward: bool) {
+        let mut ranges = self.caret_selections();
+        for s in &mut ranges {
+            let (row, col) = s.head;
+            if !s.has_area()
+                && let Some(line) = self.lines.get(row)
+            {
+                s.anchor.1 = if forward {
+                    word_end_after(line, col)
+                } else {
+                    word_start_before(line, col)
+                };
+            }
+        }
+        self.set_selections(&ranges);
+    }
+
+    /// A single paste is one undo step across all carets and mirrors.
+    /// Matching line counts are distributed in document order (#1022).
     pub(super) fn multi_insert_str(&mut self, s: &str) {
         if !s.is_empty() {
             self.multi_apply(CaretEdit::Paste(&normalize_newlines(s)));
@@ -546,14 +589,17 @@ impl Editor {
         self.pin_on_edit();
         let kind = match edit {
             CaretEdit::Insert(_) => EditKind::MultiInsertChar,
-            CaretEdit::Backspace | CaretEdit::DeleteForward | CaretEdit::Paste(_) => {
-                EditKind::MultiEdit
-            }
+            _ => EditKind::MultiEdit,
         };
         if !burst || matches!(edit, CaretEdit::Paste(_)) {
             self.break_undo_coalescing();
         }
         self.push_undo(kind);
+
+        // Take the undo snapshot with the original carets first.
+        if matches!(edit, CaretEdit::DeleteWordLeft | CaretEdit::DeleteWordRight) {
+            self.select_words_for_delete(edit == CaretEdit::DeleteWordRight);
+        }
 
         let primary = self
             .selection
@@ -565,6 +611,17 @@ impl Editor {
         }
         // Descending by start so the lowest caret is edited first.
         items.sort_by_key(|item| std::cmp::Reverse(item.1.normalised().0));
+        // Clipboard lines run top to bottom, but edits run backwards. A
+        // final newline from copying whole lines is optional. An empty
+        // line between two others is a real replacement. Snippet mirrors
+        // always receive the entire value, even if the counts match.
+        let mut distributed = match edit {
+            CaretEdit::Paste(text) if !self.snippet_active() => {
+                let lines = text.split_terminator('\n');
+                (lines.clone().count() == items.len()).then(|| lines.rev())
+            }
+            _ => None,
+        };
         // Clear so the per-caret raw ops can't see stale carets.
         self.carets.clear();
 
@@ -593,6 +650,10 @@ impl Editor {
             let last = self.lines.len().saturating_sub(1);
             self.cursor_row = sel.head.0.min(last);
             self.cursor_col = sel.head.1.min(self.line_char_len(self.cursor_row));
+            let edit = distributed
+                .as_mut()
+                .and_then(Iterator::next)
+                .map_or(edit, CaretEdit::Paste);
             let paired = self.apply_caret_edit_raw(edit, armed.contains(&sel.head));
             let place = |this: &Self, (row, col): (usize, usize)| {
                 (
@@ -774,7 +835,11 @@ impl Editor {
             CaretEdit::Paste(text) => {
                 self.insert_text_raw(text, crate::provenance::Seat::Me);
             }
-            CaretEdit::Backspace => {
+            CaretEdit::Tab => {
+                let pad = self.indent_padding();
+                self.insert_text_raw(&pad, crate::provenance::Seat::Me);
+            }
+            CaretEdit::Backspace | CaretEdit::DeleteWordLeft => {
                 let row = self.cursor_row;
                 let col = self.cursor_col;
                 let sel = self.selection.filter(|s| s.has_area());
@@ -816,7 +881,7 @@ impl Editor {
                 }
                 self.auto_closers_seq = self.edit_seq;
             }
-            CaretEdit::DeleteForward => {
+            CaretEdit::DeleteForward | CaretEdit::DeleteWordRight => {
                 let row = self.cursor_row;
                 let col = self.cursor_col;
                 let sel = self.selection.filter(|s| s.has_area());

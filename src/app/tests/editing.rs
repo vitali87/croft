@@ -1185,7 +1185,7 @@ fn editor_shift_alt_arrows_expand_and_shrink_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nbaz qux");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
@@ -1400,30 +1400,157 @@ fn column_selection_mode_toggle_status_bar_and_palette() {
 fn cmd_k_shift_k_toggles_multi_cursor_persist_without_taking_cmd_k_k() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\n");
-    assert!(!app.multi_cursor_persist);
+    assert!(app.multi_cursor_persist);
 
     // Classic terminal encoding: uppercase 'K' + SHIFT.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('K'), KeyModifiers::SHIFT))
         .unwrap();
-    assert!(app.multi_cursor_persist, "{}", app.status);
-    assert_eq!(app.status, "Multi-Cursor Persistence: on");
+    assert!(!app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: off");
 
     // CSI-u encoding: lowercase 'k' + SHIFT.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SHIFT))
         .unwrap();
-    assert!(!app.multi_cursor_persist, "{}", app.status);
-    assert_eq!(app.status, "Multi-Cursor Persistence: off");
+    assert!(app.multi_cursor_persist, "{}", app.status);
+    assert_eq!(app.status, "Multi-Cursor Persistence: on");
 
     // Negative: plain Cmd+K K keeps clearing the terminal and leaves the toggle alone.
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::SUPER))
         .unwrap();
     app.handle_key(key(KeyCode::Char('k'), KeyModifiers::NONE))
         .unwrap();
-    assert!(!app.multi_cursor_persist, "plain Cmd+K K must not toggle");
+    assert!(app.multi_cursor_persist, "plain Cmd+K K must not toggle");
+}
+
+/// #1022's two keyboard repros use the defaults on both desktop platforms.
+#[test]
+fn multi_cursors_survive_end_and_repeated_add_cursor_below_by_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "const a\nconst bb\nconst ccc\nconst dddd";
+    let mut app = app_with_open_file(tmp.path(), "a.txt", text);
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::CONTROL))
+            .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 3);
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE))
+        .unwrap();
+    for c in " // done".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(
+        app.editor.lines,
+        [
+            "const a // done",
+            "const bb // done",
+            "const ccc // done",
+            "const dddd // done"
+        ]
+    );
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines.join("\n"), text);
+
+    let mut app = app_with_open_file(tmp.path(), "b.txt", text);
+    for _ in 0..3 {
+        app.handle_key(key(
+            KeyCode::Down,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ))
+        .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 3);
+    app.handle_paste("export ");
+    assert!(
+        app.editor
+            .lines
+            .iter()
+            .all(|s| s.starts_with("export const"))
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+}
+
+/// The primary selection is the last match. Clipboard lines still run
+/// from the first document match to the last for both paste routes.
+#[test]
+fn multi_cursor_paste_replaces_every_match_in_document_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "name: 1\nname: 2\nname: 3";
+    let mut app = app_with_open_file(tmp.path(), "names.txt", text);
+    for _ in 0..3 {
+        app.handle_key(key(KeyCode::Char('d'), KeyModifiers::SUPER))
+            .unwrap();
+    }
+    assert_eq!(app.editor.cursor_row, 2);
+    app.clipboard_reader = || Some("red\r\n🟢\r\nblue\r\n".to_owned());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["red: 1", "🟢: 2", "blue: 3"]);
+    assert_eq!(app.editor.carets.len(), 2);
+    app.handle_paste("A\nB\nC");
+    assert_eq!(app.editor.lines, ["redA: 1", "🟢B: 2", "blueC: 3"]);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["red: 1", "🟢: 2", "blue: 3"]);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines.join("\n"), text);
+}
+
+/// #1022: shift-drag and keyboard boxes should accept one line per row.
+#[test]
+fn multi_cursor_box_paste_assigns_one_line_to_each_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "box.txt", "one\ntwo\nthree\nfour\nfive");
+    for _ in 0..4 {
+        app.handle_key(key(
+            KeyCode::Down,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ))
+        .unwrap();
+    }
+    assert_eq!(app.editor.carets.len(), 4);
+    app.handle_paste("A_\nB_\nC_\nD_\nE_");
+    assert_eq!(
+        app.editor.lines,
+        ["A_one", "B_two", "C_three", "D_four", "E_five"]
+    );
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["one", "two", "three", "four", "five"]);
+}
+
+/// Both deletion directions, Tab and BackTab route through the editor's
+/// usual rules for each caret, including the line commands on Alt+arrows.
+#[test]
+fn multi_cursor_word_delete_indent_and_line_commands_keep_the_carets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "m.txt", "aa one!\nother\nb two!");
+    app.editor.cursor_col = 6;
+    app.editor.carets = vec![crate::widgets::editor::EditorSelection::new(2, 5)];
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::ALT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["aa !", "other", "b !"]);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["aa  !", "other", "b   !"]);
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["  !", "other", "   !"]);
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["!", "other", "!"]);
+    app.handle_key(key(KeyCode::Down, KeyModifiers::ALT | KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(app.editor.lines, ["!", "!", "other", "!", "!"]);
+    assert_eq!(app.editor.carets.len(), 1);
+    assert!(app.editor.undo());
+    assert_eq!(app.editor.lines, ["!", "other", "!"]);
 }
 
 /// With `multi_cursor_persist` on, carets survive moves, typing, indented Enter,
@@ -1436,9 +1563,10 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
             .collect()
     };
 
-    // Negative: with persist off (default), Down collapses extra carets.
+    // Negative: with persistence explicitly off, Down collapses extra carets.
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "aaa\nbbb\nccc");
+    app.apply_merged_settings(&serde_json::from_str(r#"{"multi_cursor_persist":false}"#).unwrap());
     assert!(!app.multi_cursor_persist);
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
     app.editor.carets = vec![
@@ -1453,7 +1581,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // With persist on: Down, typing, Enter, and Esc collapse.
     let mut app = app_with_open_file(tmp.path(), "m2.py", "aaa\nbbb\nccc\nddd\neee");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     assert!(app.multi_cursor_persist);
@@ -1483,7 +1611,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // Enter preserves each caret's indentation.
     let mut app = app_with_open_file(tmp.path(), "ind.py", "def f():\n    a = 1\n    b = 2");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (1, 9);
@@ -1498,7 +1626,7 @@ fn multi_cursor_persist_moves_enter_collapse_and_add_cursors() {
     // Repeating Ctrl+Alt+Down/Up accumulates carets without collapsing existing ones.
     let mut app = app_with_open_file(tmp.path(), "lines.txt", "a0\na1\na2\na3\na4\n");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (2, 1);
@@ -1525,7 +1653,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = app_with_open_file(tmp.path(), "m.py", "foo bar\nfoo bar\nfoo bar");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 7);
@@ -1547,7 +1675,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     let body: String = (0..40).map(|i| format!("line-{i:02}-abcdef\n")).collect();
     let mut app = app_with_open_file(tmp.path(), "pages.txt", &body);
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     app.editor.last_inner = ratatui::layout::Rect::new(0, 0, 80, 5);
@@ -1568,7 +1696,7 @@ fn multi_cursor_persist_word_and_page_motions() {
     assert_eq!(app.editor.carets[0].normalised(), ((11, 5), (11 + page, 5)));
 
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: false,
+        multi_cursor_persist: crate::prefs::DefaultOn(false),
         ..Default::default()
     });
     app.handle_key(key(KeyCode::PageDown, KeyModifiers::NONE))
@@ -1598,7 +1726,7 @@ fn align_cursors_pads_selections_reports_status_and_uses_indent_settings() {
     // End + Shift+Left x2 + AlignCursors puts every selection start in column 3.
     let mut app = app_with_open_file(tmp.path(), "t2.txt", "aaa\nbbbbb\ncc\ndddddd");
     app.apply_merged_settings(&crate::prefs::Prefs {
-        multi_cursor_persist: true,
+        multi_cursor_persist: crate::prefs::DefaultOn(true),
         ..Default::default()
     });
     (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);

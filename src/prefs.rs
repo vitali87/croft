@@ -141,6 +141,18 @@ fn default_true() -> bool {
     true
 }
 
+/// A boolean that defaults to true both for `Prefs::default()` and for a
+/// missing key in a saved config. An explicit false survives a round trip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DefaultOn(pub bool);
+
+impl Default for DefaultOn {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 impl Default for ExplorerViewsPrefs {
     fn default() -> Self {
         Self {
@@ -403,13 +415,10 @@ pub struct Prefs {
     /// only while the `vim` extension is enabled.
     #[serde(default)]
     pub vim_mode: bool,
-    /// Keep every caret through ordinary movement (arrows, Home/End,
-    /// word-wise moves, Enter), as VS Code does, instead of collapsing to
-    /// one caret on the first move. Off by default, so croft's own
-    /// collapse-on-move behaviour is what people get unless they ask for
-    /// this; Esc and a mouse click still collapse either way.
+    /// Keep every caret through movement and Enter. Turn this off for
+    /// collapse-on-move. Esc and a plain click always collapse the carets.
     #[serde(default)]
-    pub multi_cursor_persist: bool,
+    pub multi_cursor_persist: DefaultOn,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.
@@ -1576,7 +1585,7 @@ pub fn save_vim_mode_in(config_dir: &Path, enabled: bool) -> Result<()> {
 pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<()> {
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
-    prefs.multi_cursor_persist = enabled;
+    prefs.multi_cursor_persist = DefaultOn(enabled);
     prefs.save(&path)
 }
 
@@ -1950,7 +1959,7 @@ mod tests {
             auto_save: true,
             copy_on_select: true,
             terminal_scrollback: 20_000,
-            multi_cursor_persist: true,
+            multi_cursor_persist: DefaultOn(false),
             column_select_mode: ColumnSelectMode::ShiftAlt,
             explorer_views: ExplorerViewsPrefs {
                 open_editors: true,
@@ -1989,7 +1998,8 @@ mod tests {
         assert!(!old.auto_save);
         assert!(!old.copy_on_select);
         assert_eq!(old.terminal_scrollback, 0);
-        assert!(!old.multi_cursor_persist);
+        assert!(old.multi_cursor_persist.0);
+        assert!(Prefs::default().multi_cursor_persist.0);
         assert_eq!(old.column_select_mode, ColumnSelectMode::VsCode);
 
         assert_eq!(old.explorer_views, ExplorerViewsPrefs::default());
