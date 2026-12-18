@@ -122,6 +122,7 @@ src/
 ├── prefs.rs              durable user preferences (theme, layout chrome, format-on-save, auto-save) at `~/.config/croft/config.json` behind the "Preferences: Open Settings" hub; `host_accents` rules drive per-host terminal pane dressing
 ├── quick_select.rs       WezTerm-style quick-select pure core for the terminal pane (Ctrl+Shift+Space): a priority-ordered pattern set matched over soft-wrap-stitched logical lines, with home-row labels
 ├── release_notes.rs      hand-curated "IN THIS RELEASE" highlights on the welcome panel; the text is DATA, one file per version in `src/release_notes/<version>.md`, or the pending fragments in `src/release_notes/unreleased/` for a build past its release (headed "IN THIS BUILD"), baked in by `build.rs` through `release_notes/select.rs` — no git log, no network, and a build with neither is a build error
+├── recent.rs             bounded lists of recently opened workspace folders and files for Open Recent, updated under the shared JSON store lock (#1498)
 ├── remote.rs             remote (SSH) sessions, the ssh-pane re-root offer and installs: what every part shares (the `SshControl` connection, the config re-push's state, `shell_quote`); each feature lives in a file in `remote/` below
 ├── remote/               remote's feature files, beside remote.rs; each file's `//!` doc says what it holds
 │   ├── clipboard.rs      the relay's clipboard requests: pasting from and copying to this machine's clipboard
@@ -485,6 +486,7 @@ src/
     │   ├── wrap.rs          soft wrap and comment boxes: the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
     ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, case/whole-word/regex toggles and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
     ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
+    ├── file_finder/paths.rs path completion for Quick Open, Open File and Open Folder. A bounded worker reads directory entries, and Enter or Tab waits only for the current query (#1498).
     ├── file_finder.rs   VS Code-style Quick Open (Cmd+P) fuzzy file picker with tiered match ranking (exact filename > prefix > substring > path > subsequence); the index it searches is `src/file_index.rs`
     ├── file_tree.rs          `ignore::WalkBuilder` backed file tree: lazy children, fs-watcher refresh, multi-select, drag-drop, bulk trash, reveal-path, multi-root section rows, sticky scroll and compact folders: what its parts share (`FileTree`, its constructor, and `Node`, the row its fields hold); each part is in a file in `file_tree/` below
     ├── file_tree/        the Explorer's file tree's feature files, beside file_tree.rs; each file's `//!` doc says what it holds

@@ -149,6 +149,9 @@ pub enum ListPurpose {
     /// highlight previews the theme live without persisting; Enter / click
     /// commits it; Esc / click outside / focus loss restores the original.
     ColorTheme,
+    /// File: Open Recent… (#1498): recently opened workspace folders and
+    /// files, `id` an index into `App::pending_recent`.
+    OpenRecent,
 }
 
 /// The Review Pull Request row that asks for a number or URL instead.

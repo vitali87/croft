@@ -142,6 +142,21 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Cmd+K Cmd+O",
+                description: "Open File by path (Tab completes a name)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Cmd+K Cmd+Shift+O",
+                description: "Open Folder by path (Tab enters a directory)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Ctrl+R",
+                description: "Open Recent folder or file (outside Explorer, Terminal, Search, and Vim)",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+K B",
                 description: "Show the Testing view",
                 handler: "",

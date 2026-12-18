@@ -2573,6 +2573,9 @@ impl App {
             let _ = out.flush();
         }
         self.tree.set_root(listing);
+        if sync_terminals {
+            self.record_recent_folder(&new_root);
+        }
         self.arm_startup_project_check();
         self.tree_clipboard = None;
         self.compare_anchor = None;
