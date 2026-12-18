@@ -1396,6 +1396,7 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
     )
     .unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
     app.editor.open(&tmp.path().join("doc.md")).unwrap();
     assert!(app.editor.toggle_markdown_preview());
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -1412,6 +1413,35 @@ fn markdown_preview_images_scroll_cmd_w_and_viewer_handoff() {
         }
     }
     assert!(!all.contains("(pic.png)"), "no labelled placeholder");
+
+    // #970: on a terminal without inline-image protocol (tmux, Alacritty,
+    // etc.), local images must not reserve blank rows or hide alt text; they
+    // render on one line as labelled placeholders like remote images.
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::None;
+    term.draw(|f| app.render(f)).unwrap();
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(
+        md.images.is_empty(),
+        "no blank reserved image blocks without an inline protocol"
+    );
+    let mut plain = String::new();
+    for y in 0..30 {
+        for x in 0..100 {
+            plain.push_str(term.backend().buffer()[(x, y)].symbol());
+        }
+    }
+    assert!(
+        plain.contains("(pic.png) p"),
+        "alt text and path render on a single placeholder line: {plain}"
+    );
+
+    assert!(md.anchor_rows.is_empty());
+    app.inline_protocol = crate::iterm2_inline::InlineImageProtocol::Kitty;
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(
+        app.editor.markdown_preview.as_ref().unwrap().images.len(),
+        1
+    );
 
     // Wheel scroll + #2069 Cmd+W closes rendered Markdown.
     let notes = tmp.path().join("notes.md");
