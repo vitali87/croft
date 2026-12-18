@@ -3815,23 +3815,125 @@ fn a_wide_glyph_that_would_straddle_the_cell_edge_is_left_out() {
 }
 
 #[test]
-fn oversized_csv_keeps_its_size_refusal_instead_of_silently_opening() {
-    // #188 review: the parse-failure fallthrough must not swallow
-    // the sheet viewer's SIZE refusal — pre-#174 an over-cap CSV
-    // errored loudly, and rerouting it into the text/binary path
-    // silently bypassed the cap.
+fn oversized_csv_falls_back_with_explicit_note_while_oversized_xlsx_refuses() {
+    // #1003: plain-text CSV/TSV files between the 25 MB grid cap and the 50 MB
+    // text cap open as text with an explicit status note rather than dead-ending;
+    // binary files wearing .csv open in hex with the cap note, and binary
+    // workbooks (.xlsx) still keep their hard size refusal.
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("big.csv");
-    let f = std::fs::File::create(&p).unwrap();
-    f.set_len(26 * 1024 * 1024).unwrap(); // sparse: over the 25MB cap
-    drop(f);
+
+    // 1. Plain-text CSV past CSV_BYTES_CAP opens in text editor with note.
+    let txt_csv = tmp.path().join("sales.csv");
+    {
+        use std::io::Write as _;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&txt_csv).unwrap());
+        let line = b"1,2026-01-01,customer_name,sku_12345,10,99.95\n";
+        let mut written = 0u64;
+        while written <= crate::sheet::CSV_BYTES_CAP {
+            w.write_all(line).unwrap();
+            written += line.len() as u64;
+        }
+        w.flush().unwrap();
+    }
     let mut e = Editor::new();
-    let err = e.open(&p).unwrap_err().to_string();
+    e.open(&txt_csv).unwrap();
+    assert!(e.sheet.is_none() && e.hex.is_none());
+    assert!(
+        e.status.contains("as text: CSV over 25 MB grid limit"),
+        "expected explicit text fallback note: {}",
+        e.status
+    );
+    assert!(e.lines[0].starts_with("1,2026-01-01"));
+
+    // 2. Binary/NUL-padded .csv past CSV_BYTES_CAP opens in hex with cap note.
+    let bin_csv = tmp.path().join("sparse.csv");
+    let f = std::fs::File::create(&bin_csv).unwrap();
+    f.set_len(26 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut e_bin = Editor::new();
+    e_bin.open(&bin_csv).unwrap();
+    assert!(e_bin.sheet.is_none() && e_bin.hex.is_some());
+    assert!(
+        e_bin.status.contains("CSV/TSV too large"),
+        "hex fallback must carry cap note: {}",
+        e_bin.status
+    );
+
+    // 3. Oversized .xlsx still errors loudly.
+    let big_xlsx = tmp.path().join("huge.xlsx");
+    let f = std::fs::File::create(&big_xlsx).unwrap();
+    f.set_len(51 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut e_xlsx = Editor::new();
+    let err = e_xlsx.open(&big_xlsx).unwrap_err().to_string();
     assert!(
         err.contains("too large"),
-        "size refusal must surface: {err}"
+        "xlsx keeps the size refusal: {err}"
     );
-    assert!(e.sheet.is_none() && e.hex.is_none());
+}
+
+/// #1003: a cell edit survives hot exit without changing the quoted
+/// bytes of its neighbours or the original delimiter and line endings.
+#[test]
+fn csv_european_edit_and_backup_preserve_untouched_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("kunden.csv");
+    let prefix = "\u{feff}sep=;\r\nName;Stadt;Betrag\r\n\"Müller; Hans\";Berlin;\"1.234,50\"\r\n\"Schmidt, Anna\";München;\"99,00\"\r\n";
+    std::fs::write(&path, format!("{prefix}Klein;Hamburg;\"12,30\"\r\n")).unwrap();
+    let mut e = Editor::new();
+    e.open(&path).unwrap();
+    let view = e.sheet.as_mut().unwrap();
+    assert_eq!(view.sheets[0].cell(2, 2), "12,30");
+    view.sheets[0].set_cell(2, 2, "12,40".into());
+    view.dirty = true;
+    let (text, cells) = e.sheet_backup().unwrap();
+    let mut restored = Editor::new();
+    restored.open(&path).unwrap();
+    restored.restore_sheet_edits(text.as_deref(), &cells, false);
+    assert_eq!(
+        restored.sheet.as_ref().unwrap().sheets[0].cell(2, 2),
+        "12,40"
+    );
+    restored.sheet_save(false, true).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(prefix), "{saved:?}");
+    let reopened = crate::sheet::open_sheet(&path).unwrap();
+    assert_eq!(reopened.sheets[0].cell(2, 2), "12,40");
+}
+
+/// #1003: embedded newlines/tabs show visibly in cells and the selected cell's
+/// full value appears in the sheet status bar.
+#[test]
+fn sheet_status_bar_shows_selected_multiline_cell_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("quoted.csv");
+    std::fs::write(&p, "id,name,comment\n2,Ann,\"multi\nline\tnote\"\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&p).unwrap();
+    let view = e.sheet.as_mut().unwrap();
+    view.sheets[0].cur_row = 0;
+    view.sheets[0].cur_col = 2;
+    let area = Rect::new(0, 0, 80, 6);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    render_sheet(
+        view,
+        Some(&p),
+        area,
+        &mut buf,
+        Color::Reset,
+        crate::theme::Theme::default(),
+    );
+    let row = |y: u16| -> String { (0..area.width).map(|x| buf[(x, y)].symbol()).collect() };
+    assert!(
+        row(2).contains("multi\u{23ce}line\u{2192}note"),
+        "grid cell shows visible markers: {}",
+        row(2)
+    );
+    assert!(
+        row(5).contains("comment: multi\u{23ce}line\u{2192}note"),
+        "status bar shows selected cell full value: {}",
+        row(5)
+    );
 }
 
 #[test]
@@ -19562,7 +19664,7 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"pic.svg: [] Opened <dir>/pic.svg"#,
         r#"data.csv: ["sheet"] Opened <dir>/data.csv (CSV)"#,
         r#"data.xlsx: [] Opened <dir>/data.xlsx"#,
-        r#"big.csv: error: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
+        r#"big.csv: ["hex"] Opened <dir>/big.csv in the hex viewer: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
         r#"book: ["sheet"] Opened <dir>/book (XLSX)"#,
         r#"big.zip: ["hex"] Opened <dir>/big.zip in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
