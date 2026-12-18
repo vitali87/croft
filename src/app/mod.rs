@@ -1289,9 +1289,11 @@ enum PromptKind {
 struct Prompt {
     label: String,
     buffer: String,
-    /// Caret as a char index into `buffer`; `usize::MAX` is the end, which is
-    /// where every prompt opens (read it through [`Prompt::caret`]).
+    /// Caret as a char index into `buffer`. `usize::MAX` is the end.
     caret: usize,
+    /// The other end of a selection, also in chars. A rename opens with
+    /// its name selected, ready for typing or pasting a replacement.
+    anchor: Option<usize>,
     kind: PromptKind,
     target_dir: PathBuf,
     error: Option<String>,
