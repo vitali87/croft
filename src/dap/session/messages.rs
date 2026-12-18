@@ -181,31 +181,14 @@ impl DapSession {
                     if let Some(body) = msg.get("body") {
                         self.capabilities = body.clone();
                         // Keep only the filters this adapter knows (#1426),
-                        // plus those it turns on by default.
+                        // plus those it turns on by default and any saved or
+                        // pre-initialize user preferences (#975).
                         if let Some(offered) = offered_exception_filters(body) {
-                            let mut keep: Vec<String> = self
-                                .exception_filters
-                                .iter()
-                                .filter(|f| offered.iter().any(|(id, _)| id == *f))
-                                .cloned()
-                                .collect();
-                            for (id, default) in &offered {
-                                if *default && !keep.contains(id) {
-                                    keep.push(id.clone());
-                                }
-                            }
-                            // A toggle made before this reply, in this
-                            // adapter's own ids.
-                            if self.pending_raised == Some(true) {
-                                for id in raised_filter_ids(&offered).unwrap_or_default() {
-                                    if !keep.contains(&id) {
-                                        keep.push(id);
-                                    }
-                                }
-                            }
-                            self.exception_filters = keep;
+                            self.exception_filters = self
+                                .pending_exceptions
+                                .resolve(&offered, &self.exception_filters);
                         }
-                        self.pending_raised = None;
+                        self.pending_exceptions = ExceptionPrefs::default();
                     }
                 }
                 Some("launch" | "attach")

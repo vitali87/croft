@@ -777,6 +777,13 @@ fn poll_until(session: &mut DapSession, log: &Path, done: impl Fn(&[Value]) -> b
 /// literal) as its `exceptionBreakpointFilters`, or with none when
 /// `filters` is empty; polled until it has had `configurationDone`.
 fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::TempDir, PathBuf)> {
+    configured_exception_session(filters, &ExceptionPrefs::default())
+}
+
+fn configured_exception_session(
+    filters: &str,
+    prefs: &ExceptionPrefs,
+) -> Option<(DapSession, tempfile::TempDir, PathBuf)> {
     if python3_missing() {
         return None;
     }
@@ -802,6 +809,9 @@ fn exception_filter_session(filters: &str) -> Option<(DapSession, tempfile::Temp
         BTreeMap::new(),
     )
     .expect("fake adapter spawns");
+    session.apply_initial_exception_prefs(prefs);
+    // The workspace restore can finish after the adapter has been spawned.
+    session.update_breakpoints(&tmp.path().join("app.js"), &[SourceBreakpoint::plain(7)]);
     poll_until(&mut session, &log, |r| {
         r.iter().any(|q| q["command"] == "configurationDone")
     });
@@ -815,6 +825,55 @@ fn sent_exception_filters(log: &Path) -> Vec<Value> {
         .filter(|q| q["command"] == "setExceptionBreakpoints")
         .map(|q| q["arguments"]["filters"].clone())
         .collect()
+}
+
+/// A saved choice is on the wire before the first configurationDone (#975).
+/// Translation uses the receiving adapter's ids, even for a mixed compound.
+#[test]
+fn saved_exception_filters_precede_configuration_and_omit_foreign_ids() {
+    let mut prefs = ExceptionPrefs::default();
+    prefs.set_raised(true);
+    prefs.set_filter("uncaught", false);
+    prefs.set_filter("userUnhandled", true);
+    let Some((mut js, _tmp, log)) = configured_exception_session(
+        r#"[{"filter":"uncaught","default":True},{"filter":"all"}]"#,
+        &prefs,
+    ) else {
+        return;
+    };
+    let calls = requests(&log);
+    let position = |name: &str| calls.iter().position(|req| req["command"] == name).unwrap();
+    assert!(position("setExceptionBreakpoints") < position("configurationDone"));
+    assert!(position("setBreakpoints") < position("configurationDone"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r["command"] == "setBreakpoints")
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls[position("setBreakpoints")]["arguments"]["breakpoints"][0]["line"],
+        7
+    );
+    assert_eq!(sent_exception_filters(&log), [json!(["all"])]);
+    js.set_exception_filter_enabled("userUnhandled", true);
+    assert_eq!(js.exception_filters, ["all"]);
+
+    let mut prefs = ExceptionPrefs::default();
+    let offered = vec![
+        ("rust_panic".into(), true),
+        ("cpp_throw".into(), false),
+        ("objc_throw".into(), false),
+    ];
+    prefs.set_filter("cpp_throw", true);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic", "cpp_throw"]);
+    prefs.set_raised(true);
+    prefs.set_filter("cpp_throw", false);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic", "objc_throw"]);
+    prefs.set_raised(false);
+    assert_eq!(prefs.resolve(&offered, &[]), ["rust_panic"]);
+    assert!(prefs.overrides.is_empty());
 }
 
 /// Negotiates exception breakpoint filters and toggles raised exceptions for

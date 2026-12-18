@@ -369,6 +369,23 @@ pub enum DebugRowKind {
         path: PathBuf,
         line: usize,
     },
+    /// A checkable exception-breakpoint filter under BREAKPOINTS (#975).
+    /// Clicking or pressing Enter/Space toggles the filter.
+    ExceptionFilter {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
+}
+
+/// One checkable exception-breakpoint filter under BREAKPOINTS (#975).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionFilterItem {
+    /// Adapter filter id (`"raised"`, `"uncaught"`, `"all"`, `"userUnhandled"`, …).
+    pub id: String,
+    /// Human-readable label shown beside the checkbox.
+    pub label: String,
+    pub enabled: bool,
 }
 
 /// One breakpoint as the BREAKPOINTS list shows it (#250), filled by the app
@@ -410,6 +427,7 @@ enum RowKey<'a> {
     Watch(&'a str),
     WatchAdd,
     Breakpoint(&'a std::path::Path, usize),
+    ExceptionFilter(&'a str),
 }
 
 fn row_key(row: &DebugRow) -> RowKey<'_> {
@@ -427,6 +445,7 @@ fn row_key(row: &DebugRow) -> RowKey<'_> {
         K::Watch { expression, .. } => RowKey::Watch(expression),
         K::WatchAdd => RowKey::WatchAdd,
         K::Breakpoint { path, line, .. } => RowKey::Breakpoint(path, *line),
+        K::ExceptionFilter { id, .. } => RowKey::ExceptionFilter(id),
     }
 }
 
@@ -531,6 +550,10 @@ pub struct RunDebugPanel {
     watch_remove_rects: Vec<(u16, u16, usize, String)>,
     /// Every breakpoint, for the BREAKPOINTS list (#250).
     pub breakpoints: Vec<BreakpointItem>,
+    /// Checkable exception-breakpoint filters under BREAKPOINTS (#975).
+    pub exception_filters: Vec<ExceptionFilterItem>,
+    /// Idle checkbox rows this frame (active sessions use the row tree): `(y, filter id)`.
+    exception_filter_rects: Vec<(u16, String)>,
     /// Painted breakpoint rows this frame: `(y, index, file and line)`, and
     /// their remove `✕` cells `(y, x, index, file and line)`. Cleared at
     /// every render. A click follows the breakpoint it was drawn for
@@ -602,6 +625,8 @@ impl RunDebugPanel {
             debug_active: false,
             watch_remove_rects: Vec::new(),
             breakpoints: Vec::new(),
+            exception_filters: Vec::new(),
+            exception_filter_rects: Vec::new(),
             breakpoint_row_rects: Vec::new(),
             breakpoint_remove_rects: Vec::new(),
             debug_status: String::new(),
@@ -713,6 +738,42 @@ impl RunDebugPanel {
             .iter()
             .find(|&&(ry, ..)| ry == y)?;
         now(*at, key).map(|i| (i, false))
+    }
+
+    /// Map a click at screen row `y` to a painted exception-filter checkbox
+    /// under BREAKPOINTS (#975), returning its filter id.
+    pub fn exception_filter_at(&self, y: u16) -> Option<String> {
+        self.exception_filter_rects
+            .iter()
+            .find(|&&(ry, _)| ry == y)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// Paint one checkable exception-filter row on `y` between `x0` and `right` (#975).
+    fn put_exception_filter(
+        cx: &ViewCx,
+        buf: &mut Buffer,
+        label: &str,
+        enabled: bool,
+        x0: u16,
+        y: u16,
+        right: u16,
+    ) {
+        let box_str = if enabled { "[x] " } else { "[ ] " };
+        let box_style = if enabled {
+            Style::default().fg(cx.theme.ui(Color::Rgb(0xa3, 0xbe, 0x8c)))
+        } else {
+            Style::default().fg(cx.theme.ui(DBG_TYPE))
+        };
+        let x = put_clipped(buf, x0, y, right, box_str, box_style);
+        put_clipped(
+            buf,
+            x,
+            y,
+            right,
+            label,
+            Style::default().fg(cx.theme.ui(DBG_NAME)),
+        );
     }
 
     /// Paint one breakpoint on row `y` between `x0` and `right`, recording
@@ -992,6 +1053,7 @@ impl RunDebugPanel {
         self.watch_remove_rects.clear();
         self.breakpoint_row_rects.clear();
         self.breakpoint_remove_rects.clear();
+        self.exception_filter_rects.clear();
         self.debug_control_rects.clear();
         let right = inner.x + inner.width;
         let mut y = inner.y;
@@ -1064,8 +1126,8 @@ impl RunDebugPanel {
         self.replaced_debug_rows = None;
 
         let mut shown = 0usize;
-        // Breakpoint rows paint after the loop: `put_breakpoint` needs
-        // `&mut self` while the loop holds `debug_rows`.
+        // Line breakpoints paint after the loop while `put_breakpoint`
+        // records their hit targets.
         let mut breakpoint_rows: Vec<(usize, u16, u16, u16)> = Vec::new();
         for row in self
             .debug_rows
@@ -1312,6 +1374,10 @@ impl RunDebugPanel {
                 DebugRowKind::Breakpoint { index, .. } => {
                     let indent = (row.indent as u16) * 2;
                     breakpoint_rows.push((*index, inner.x + indent, row_y, right));
+                }
+                DebugRowKind::ExceptionFilter { label, enabled, .. } => {
+                    let x = inner.x + (row.indent as u16) * 2;
+                    Self::put_exception_filter(cx, buf, label, *enabled, x, row_y, right);
                 }
                 DebugRowKind::WatchAdd => {
                     let indent = (row.indent as u16) * 2;
@@ -1572,8 +1638,10 @@ impl RunDebugPanel {
         let show_ended_console = self.session_ended && !self.console_tail.is_empty();
         self.breakpoint_row_rects.clear();
         self.breakpoint_remove_rects.clear();
+        self.exception_filter_rects.clear();
         self.debug_control_rects.clear();
-        let top_pad = if show_ended_console || !self.breakpoints.is_empty() {
+        let has_bp_section = !self.breakpoints.is_empty() || !self.exception_filters.is_empty();
+        let top_pad = if show_ended_console || has_bp_section {
             0
         } else if inner.height > cluster {
             (inner.height - cluster) / 2
@@ -1734,9 +1802,9 @@ impl RunDebugPanel {
                 next_y = next_y.saturating_add(1);
             }
         }
-        // BREAKPOINTS (#250): listed at rest too, so they can be found and
-        // cleared without starting a session.
-        if !self.breakpoints.is_empty() && next_y + 1 < inner.y + inner.height {
+        // BREAKPOINTS (#250, #975): listed at rest too, so exception filters
+        // and line breakpoints can be toggled or cleared before starting F5.
+        if has_bp_section && next_y + 1 < inner.y + inner.height {
             next_y = next_y.saturating_add(1);
             buf.set_string(
                 inner.x + 1,
@@ -1748,6 +1816,22 @@ impl RunDebugPanel {
             );
             next_y = next_y.saturating_add(1);
             let right = inner.x + inner.width;
+            for item in &self.exception_filters {
+                if next_y >= inner.y + inner.height {
+                    break;
+                }
+                self.exception_filter_rects.push((next_y, item.id.clone()));
+                Self::put_exception_filter(
+                    cx,
+                    buf,
+                    &item.label,
+                    item.enabled,
+                    inner.x + 2,
+                    next_y,
+                    right,
+                );
+                next_y = next_y.saturating_add(1);
+            }
             for i in 0..self.breakpoints.len() {
                 if next_y >= inner.y + inner.height {
                     break;

@@ -2590,6 +2590,146 @@ fn raised_exceptions_toggle_adapts_to_adapter_filters_before_and_after_init() {
     app.debug_stop();
 }
 
+/// #975: Alt+F9 works before any debug session starts, persists per workspace,
+/// carries into every new session during configuration, and BREAKPOINTS lists
+/// checkable exception filters both at rest and for the active adapter.
+#[test]
+fn raised_exceptions_can_be_toggled_before_session_persists_and_shows_in_breakpoints() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = tmp.path().join("sessions");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.session_dir = Some(store.clone());
+
+    // 1. Before any session: Alt+F9 arms raised exceptions instead of refusing,
+    //    persists to disk, and reflects in the idle BREAKPOINTS checkboxes.
+    app.debug_toggle_raised_exceptions();
+    assert_eq!(app.status, "Breaking on raised exceptions (and uncaught)");
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    app.set_sidebar_view(SidebarView::RunDebug);
+    let term = draw_terminal(&mut app, 112, 36);
+    let (x, y) = find_painted(&term, "Uncaught Exceptions", 0..112).expect("idle checkbox");
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(false));
+    assert_eq!(app.debug.exception_prefs.raised, Some(true));
+    left_click(&mut app, x, y);
+    assert_eq!(app.debug.exception_prefs.uncaught, Some(true));
+    app.save_session_for_next_launch().unwrap();
+    assert!(
+        app.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "raised" && f.enabled),
+        "idle BREAKPOINTS must show Raised Exceptions checked"
+    );
+
+    // 2. A fresh App loading the same workspace store restores the choice and
+    //    applies it to a new debugpy session during `initialize` -> `initialized`.
+    let mut app2 = App::new(tmp.path().to_path_buf()).unwrap();
+    app2.session_dir = Some(store.clone());
+    // Launch before the background read has been polled, as a fast F5 can do.
+    app2.read_saved_session(false);
+    app2.adopt_debug_session(
+        "Python",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let filters = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        filters.contains(&String::from("raised")) && filters.contains(&String::from("uncaught")),
+        "new session must inherit saved raised+uncaught filters: {filters:?}"
+    );
+    // BREAKPOINTS lists the adapter's real filters (including userUnhandled).
+    app2.sync_breakpoint_list();
+    assert_eq!(app2.run_debug.exception_filters.len(), 3);
+    assert!(
+        app2.run_debug
+            .exception_filters
+            .iter()
+            .any(|f| f.id == "userUnhandled" && !f.enabled)
+    );
+    // Clicking/toggling `userUnhandled` updates the live session and persists.
+    app2.set_sidebar_view(SidebarView::RunDebug);
+    app2.focus_pane(Pane::Tree);
+    app2.refresh_debug_panel();
+    draw(&mut app2, 120, 40);
+    use crate::widgets::run_debug::DebugRowKind;
+    let index = app2.run_debug.debug_rows.iter().position(|row| {
+        matches!(&row.kind, DebugRowKind::ExceptionFilter { id, .. } if id == "userUnhandled")
+    }).expect("the adapter-specific filter");
+    let y = (0..40)
+        .find(|&y| app2.run_debug.debug_row_at(y) == Some(index))
+        .unwrap();
+    let x = app2.run_debug.last_area.x + 3;
+    left_click(&mut app2, x, y);
+    assert_eq!(app2.run_debug.row_cursor, Some(index));
+    press_in_run_debug(&mut app2, KeyCode::Char(' '));
+    assert!(
+        !app2
+            .debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    press_in_run_debug(&mut app2, KeyCode::Enter);
+    assert!(
+        app2.debug
+            .sessions
+            .focused()
+            .unwrap()
+            .has_exception_filter("userUnhandled")
+    );
+    app2.save_session_for_next_launch().unwrap();
+    let reloaded =
+        crate::session_state::SessionState::load(&app2.saved_session_path().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.exception_prefs.overrides.get("userUnhandled"),
+        Some(&true)
+    );
+
+    // 3. A second session (run 2) STILL inherits `raised` + `userUnhandled`.
+    app2.adopt_debug_session(
+        "Python 2",
+        stub_emitting(&[
+            r#"{"seq":1,"type":"response","request_seq":1,"success":true,"command":"initialize","body":{"exceptionBreakpointFilters":[{"filter":"raised","label":"Raised Exceptions"},{"filter":"uncaught","label":"Uncaught Exceptions","default":true},{"filter":"userUnhandled","label":"User Uncaught Exceptions"}]}}"#,
+        ]),
+        LaunchSlot::Replace,
+    );
+    poll_until(&mut app2, |a| {
+        a.debug
+            .sessions
+            .focused()
+            .is_some_and(|s| !s.capabilities.is_null())
+    });
+    let run2 = app2
+        .debug
+        .sessions
+        .focused()
+        .unwrap()
+        .exception_filters
+        .clone();
+    assert!(
+        run2.contains(&String::from("raised"))
+            && run2.contains(&String::from("uncaught"))
+            && run2.contains(&String::from("userUnhandled")),
+        "run 2 must preserve all saved exception filters: {run2:?}"
+    );
+}
+
 /// #1421: expensive scopes start collapsed and toggle open/closed on click,
 /// cheap scopes stay open without chevrons, and two expensive scopes sharing a
 /// name toggle independently by index.
