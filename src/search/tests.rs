@@ -1639,6 +1639,120 @@ fn the_scan_prefilter_never_hides_a_real_match() {
     assert!(!line_may_match("ERROR here", "warning", ci));
 }
 
+#[test]
+fn multiline_results_and_replacements_agree_for_context_and_zero_width_matches() {
+    let re = regex_opts();
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("multiline.txt");
+    for (query, input, replacement, expected, count) in [
+        (
+            r"^(\w+)\r?\n(b)$",
+            "aa\r\nb\r\nx\nb\n",
+            "$2/$1",
+            "aa\r\nb\r\nb/x\n",
+            1,
+        ),
+        (r"(?<=x\n)(a)(?=\nb)", "x\na\nb\nc", "$1!", "x\na!\nb\nc", 1),
+        (r"(?=\né)", "é\né\né", "!", "é!\né!\né", 2),
+        (r"(?s)a.*?b", "αa\nbβa\nb", "!", "α!β!", 2),
+        (r"(?m)^a|b\nc", "ab\nc", "!", "!!", 2),
+        (r"\\n", "a\\nb\nc", "!", "a!b\nc", 1),
+        (r"a\s+b", "a\nb", "!", "a\nb", 0),
+    ] {
+        write(&file, input);
+        let disk = search_workspace(tmp.path(), query, re);
+        let mut buffer = Vec::new();
+        collect_matches_in_text(&file, input, query, re, &mut buffer);
+        assert_eq!(disk, buffer, "{query}");
+        assert_eq!(
+            disk.iter().map(|h| h.matches).sum::<usize>(),
+            count,
+            "{query}"
+        );
+        assert_eq!(
+            replace_in_text(input, query, replacement, re),
+            Some((expected.into(), count)),
+            "{query}"
+        );
+    }
+    write(&file, "a\nb\0");
+    assert!(search_workspace(tmp.path(), r"a\nb", re).is_empty());
+    assert!(replace_in_file(&file, r"a\nb", "x", re).is_none());
+}
+
+/// #1005: regex queries containing `\n` (and literal multi-line queries) switch
+/// to multi-line search & replace across line breaks, while single-line queries
+/// (and escaped `\\n`) stay single-line.
+#[test]
+fn multiline_regex_search_replace_and_highlight_cross_line_breaks() {
+    let re = regex_opts();
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("shop")).unwrap();
+    let stats = tmp.path().join("shop/stats.py");
+    write(
+        &stats,
+        "def run():\n    total = 0\n    count = 0\n    total = 0\n    count = 1\n",
+    );
+
+    // 1. Workspace search finds both two-line matches at their exact start lines.
+    let mut hits = search_workspace(tmp.path(), r"= 0\n\s+count", re);
+    hits.sort_by_key(|h| h.line_no);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits[0].line_no, 2);
+    assert_eq!(hits[0].line_text, "total = 0\n    count");
+    assert_eq!(hits[0].matches, 1);
+    assert_eq!(hits[1].line_no, 4);
+    assert_eq!(hits[1].line_text, "total = 0\n    count");
+    assert_eq!(hits[1].matches, 1);
+
+    // 2. Dirty-buffer text search (`collect_matches_in_text`) matches identically.
+    let mut buf_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("a.rs"),
+        "if ok()\n{\n    return;\n}\n",
+        r"\)\n\s*\{",
+        re,
+        &mut buf_hits,
+    );
+    assert_eq!(buf_hits.len(), 1, "{buf_hits:?}");
+    assert_eq!(buf_hits[0].line_no, 1);
+    assert_eq!(buf_hits[0].line_text, "if ok()\n{");
+
+    // 3. Fancy-regex fallback (look-around + `\n`) also works across lines.
+    let mut fancy_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("b.py"),
+        "if cond:\n    return 1\nif cond:\n    pass\n",
+        r"if cond:\n(?=\s+return)",
+        re,
+        &mut fancy_hits,
+    );
+    assert_eq!(fancy_hits.len(), 1, "{fancy_hits:?}");
+    assert_eq!(fancy_hits[0].line_no, 1);
+
+    // 4. Multi-line Replace All replaces the exact matched spans (with captures & `\n`).
+    let (replaced, count) = replace_in_text(
+        "    total = 0\n    count = 0\n",
+        r"= 0\n(\s+)count",
+        r"= 1\n$1items",
+        re,
+    )
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(replaced, "    total = 1\n    items = 0\n");
+
+    // The preview records the exact span even for a grouped pattern.
+    let span = hits[0].multiline.as_ref().unwrap();
+    assert_eq!(span.column, 10);
+    assert_eq!(span.end_line, 3);
+    assert_eq!(&hits[0].line_text[span.preview.clone()], "= 0\n    count");
+
+    // 6. Negative: escaped `\\n` matches literal `\n` and does NOT enable multi-line.
+    assert!(!is_multiline_query(r"\\n", re));
+    assert!(is_multiline_query(r"= 0\n\s+count", re));
+    assert!(is_multiline_query("a\nb", SearchOpts::default()));
+}
+
 #[cfg(unix)]
 #[test]
 fn search_workspace_follows_symlinked_files_and_folders_and_survives_cycles() {

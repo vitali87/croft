@@ -47,6 +47,7 @@ fn render_panel(panel: &mut SearchPanel, cx: &ViewCx, width: u16) -> Buffer {
 
 fn hit(path: &Path, line_no: usize) -> SearchHit {
     SearchHit {
+        multiline: None,
         path: path.to_path_buf(),
         line_no,
         line_text: format!("line {line_no}"),
@@ -75,6 +76,7 @@ fn make_panel_with_hits(tmp: &TempDir, n: usize) -> SearchPanel {
     panel.query = "needle".into();
     panel.hits = (0..n)
         .map(|i| SearchHit {
+            multiline: None,
             path: tmp.path().join("a.txt"),
             line_no: i + 1,
             line_text: format!("line {i}"),
@@ -117,6 +119,7 @@ fn loch_results_panel(tmp: &TempDir) -> SearchPanel {
     panel.query = "needle".into();
     panel.hits = (1..=2)
         .map(|line_no| SearchHit {
+            multiline: None,
             path: tmp.path().join("a.rs"),
             line_no,
             line_text: String::from("let needle = 1;"),
@@ -684,6 +687,7 @@ fn result_counts_and_header_pluralisation() {
 
     // Non-contiguous hits for the same file still count that file once; empty -> (0, 0).
     let make_hit = |path: &str, line_no: usize, matches: usize| SearchHit {
+        multiline: None,
         path: PathBuf::from(path),
         line_no,
         line_text: String::from("foo"),
@@ -729,30 +733,35 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     panel.query = String::from("mod");
     panel.hits = vec![
         SearchHit {
+            multiline: None,
             path: root.join("src/lsp/mod.rs"),
             line_no: 10,
             line_text: String::from("pub mod registry;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("src/dap/mod.rs"),
             line_no: 20,
             line_text: String::from("pub mod registry;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("src/main.rs"),
             line_no: 1,
             line_text: String::from("mod app;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("a/sub/lib.rs"),
             line_no: 2,
             line_text: String::from("mod x;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: root.join("b/sub/lib.rs"),
             line_no: 3,
             line_text: String::from("mod y;"),
@@ -775,24 +784,28 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     multi.query = String::from("PORT");
     multi.hits = vec![
         SearchHit {
+            multiline: None,
             path: api.join("config.py"),
             line_no: 1,
             line_text: String::from("PORT = 8000"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: web.join("config.py"),
             line_no: 1,
             line_text: String::from("PORT = 3000"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: api.join("src/v1/mod.rs"),
             line_no: 5,
             line_text: String::from("const PORT: u16 = 8001;"),
             matches: 1,
         },
         SearchHit {
+            multiline: None,
             path: api.join("src/v2/mod.rs"),
             line_no: 6,
             line_text: String::from("const PORT: u16 = 8002;"),
@@ -813,6 +826,7 @@ fn search_results_disambiguate_same_named_files_and_multi_root_paths() {
     narrow.roots = vec![long_root.clone(), other_root];
     narrow.query = String::from("PORT");
     narrow.hits = vec![SearchHit {
+        multiline: None,
         path: long_root.join("config.py"),
         line_no: 1,
         line_text: String::from("PORT = 8000"),
@@ -875,6 +889,7 @@ fn navigation_clamps_and_scroll_follows_keys_but_not_wheel_or_renders() {
     draw_rect(&mut panel, &ViewCx::default(), 60, 30);
     assert_eq!(panel.scroll, 30);
     panel.hits.extend((100..150).map(|i| SearchHit {
+        multiline: None,
         path: tmp.path().join("a.txt"),
         line_no: i + 1,
         line_text: format!("line {i}"),

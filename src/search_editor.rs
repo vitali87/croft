@@ -86,7 +86,13 @@ pub fn render(header: &Header, hits: &[SearchHit], root: &Path) -> String {
             out.push_str(&format!("\n{}:\n", shown.display()));
             current = Some(hit.path.as_path());
         }
-        out.push_str(&format!("  {:>width$}: {}\n", hit.line_no, hit.line_text));
+        out.push_str(&format!(
+            "  {:>width$}: {}\n",
+            hit.line_no,
+            hit.line_text
+                .replace("\r\n", "\n")
+                .replace(['\n', '\r'], "↵")
+        ));
     }
     out
 }
@@ -157,6 +163,7 @@ mod tests {
 
     fn hit(path: &str, line_no: usize, text: &str) -> SearchHit {
         SearchHit {
+            multiline: None,
             path: PathBuf::from(path),
             line_no,
             line_text: text.to_string(),

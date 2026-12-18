@@ -210,17 +210,18 @@ pub(super) fn render_field(
             .selection
             .map(|(a, b)| (a.max(sb) - sb.min(a.max(sb)), b.min(eb).saturating_sub(sb)))
             .filter(|&(a, b)| a < b && b <= shown.len());
+        let draw = |s: &str| s.replace('\n', "↵");
         match sel {
             Some((a, b)) => {
                 if a > 0 {
-                    spans.push(Span::styled(shown[..a].to_string(), plain));
+                    spans.push(Span::styled(draw(&shown[..a]), plain));
                 }
-                spans.push(Span::styled(shown[a..b].to_string(), selected));
+                spans.push(Span::styled(draw(&shown[a..b]), selected));
                 if b < shown.len() {
-                    spans.push(Span::styled(shown[b..].to_string(), plain));
+                    spans.push(Span::styled(draw(&shown[b..]), plain));
                 }
             }
-            None => spans.push(Span::styled(shown.to_string(), plain)),
+            None => spans.push(Span::styled(draw(shown), plain)),
         }
     }
     if text_w > 0 {
@@ -1101,7 +1102,12 @@ impl SearchPanel {
                 _ => highlight_style,
             };
             let mut active_pending = is_selected;
-            let line_suffix = format!(":{}: ", hit.line_no);
+            let line_suffix = match &hit.multiline {
+                Some(span) if hit.line_no < span.end_line => {
+                    format!(":{}-{}: ", hit.line_no, span.end_line)
+                }
+                _ => format!(":{}: ", hit.line_no),
+            };
             // Bound expanded path labels in narrow sidebars so the line number
             // and match/replace preview always retain visible columns (#1075).
             let fixed = 1 + line_suffix.width();
@@ -1118,8 +1124,24 @@ impl SearchPanel {
             // each match renders dim and crossed out with the expanded
             // replacement (capture refs honoured) in green beside it — the
             // bad-pattern catch before Replace All commits anything.
-            let preview = self.replace_open && !self.replace.is_empty();
-            let mut chunks = split_for_highlight(&hit.line_text, needle, self.opts);
+            let preview = self.replace_open
+                && !self.replace.is_empty()
+                && !hit.multiline.as_ref().is_some_and(|span| span.clipped);
+            let mut chunks = if let Some(span) = &hit.multiline {
+                vec![
+                    (hit.line_text[..span.preview.start].to_string(), false),
+                    (hit.line_text[span.preview.clone()].to_string(), true),
+                ]
+            } else {
+                split_for_highlight(&hit.line_text, needle, self.opts)
+            };
+            let on_one_row = |s: String| {
+                if s.contains(['\r', '\n']) {
+                    s.replace("\r\n", "\n").replace(['\r', '\n'], "↵")
+                } else {
+                    s
+                }
+            };
             // A match past the row's edge was clipped away with everything
             // after it (#860): drop leading context so it shows.
             if let Some(first) = chunks.iter().position(|(_, is_match)| *is_match) {
@@ -1139,13 +1161,13 @@ impl SearchPanel {
                 if is_match && preview {
                     let new_text = expand_replacement(&chunk, needle, &self.replace, self.opts);
                     spans.push(Span::styled(
-                        chunk,
+                        on_one_row(chunk),
                         Style::default()
                             .fg(cx.theme.ui(Color::Rgb(0x8b, 0x93, 0xa5)))
                             .add_modifier(Modifier::CROSSED_OUT),
                     ));
                     spans.push(Span::styled(
-                        new_text,
+                        on_one_row(new_text),
                         Style::default()
                             .fg(cx.theme.ui(Color::Rgb(0xb6, 0xee, 0xc4)))
                             .add_modifier(Modifier::BOLD),
@@ -1158,7 +1180,7 @@ impl SearchPanel {
                 } else {
                     plain_style
                 };
-                spans.push(Span::styled(chunk, style));
+                spans.push(Span::styled(on_one_row(chunk), style));
             }
             let line = Line::from(spans);
             buf.set_line(inner.x, y, &line, row_width);

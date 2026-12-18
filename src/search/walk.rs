@@ -50,6 +50,7 @@ impl<'a> Sink for HitSink<'a> {
             path: self.path.clone(),
             line_no,
             line_text: cut,
+            multiline: None,
             // A listed line is at least one result, even one whose bytes
             // are not UTF-8 and so cannot be counted.
             matches: count.max(1),
@@ -62,37 +63,90 @@ impl<'a> Sink for HitSink<'a> {
 /// `line` in one pass, avoiding double-matching every hit line while sharing
 /// the UTF-8 advancement and adjacent-empty-match rules of `replace_in_line`.
 fn match_first_and_count(line: &str, matcher: &SearchMatcher) -> (Option<usize>, usize) {
-    let bytes = line.as_bytes();
-    let mut first: Option<usize> = None;
-    let mut count = 0usize;
-    let mut pos = 0usize;
-    let mut prev_end: Option<usize> = None;
-    while pos <= bytes.len() {
-        let Ok(Some(m)) = matcher.find_at(bytes, pos) else {
-            break;
-        };
-        let (start, end) = (m.start(), m.end());
-        if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-            break;
-        }
-        let adjacent_empty = start == end && prev_end == Some(start);
-        if !adjacent_empty {
-            if first.is_none() {
-                first = Some(start);
-            }
-            count += 1;
-            prev_end = Some(end);
-        }
-        pos = if start == end {
-            match line[end..].chars().next() {
-                Some(c) => end + c.len_utf8(),
-                None => break,
-            }
-        } else {
-            end
-        };
+    let mut spans = match_spans(line, matcher);
+    match spans.next() {
+        Some(first) => (Some(first.start()), 1 + spans.count()),
+        None => (None, 0),
     }
-    (first, count)
+}
+
+// An explicit multi-line query needs the entire UTF-8 file. Bound each
+// worker to the same maximum size as a normal editable document.
+const MULTILINE_LIMIT: usize = 50 * 1024 * 1024;
+
+pub(super) fn multiline_text_allowed(content: &str) -> bool {
+    content.len() <= MULTILINE_LIMIT && !content.as_bytes().contains(&0)
+}
+
+fn read_multiline(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > MULTILINE_LIMIT as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MULTILINE_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Match against full text so even assertions outside the matched lines
+/// see exactly what Replace All will see. Advance coordinates incrementally
+/// instead of recounting all preceding lines for each match.
+fn collect_multiline(
+    path: &Path,
+    content: &str,
+    matcher: &SearchMatcher,
+    cancel: Option<&AtomicBool>,
+    out: &mut Vec<SearchHit>,
+) {
+    if !multiline_text_allowed(content) {
+        return;
+    }
+    let (mut line_no, mut column, mut scanned, mut line_start) = (1, 0, 0, 0);
+    for m in match_spans(content, matcher) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let (start, end) = (m.start(), m.end());
+        for (i, c) in content[scanned..start].char_indices() {
+            if c == '\n' {
+                line_no += 1;
+                line_start = scanned + i + 1;
+                column = 0;
+            } else {
+                column += 1;
+            }
+        }
+        scanned = start;
+        // Keep a bounded amount of context even on minified lines.
+        let prefix = &content[line_start..start];
+        let from = prefix
+            .char_indices()
+            .rev()
+            .nth(MAX_LINE_LEN / 2 - 1)
+            .map_or(0, |(i, _)| i);
+        let lead = prefix[from..].trim_start();
+        let matched = &content[start..end];
+        let mut line_text = lead.to_owned();
+        line_text.extend(matched.chars().take(MAX_LINE_LEN - lead.chars().count()));
+        let preview = lead.len()..line_text.len();
+        let clipped = preview.len() != matched.len();
+        let end_line = line_no + matched.matches('\n').count();
+        out.push(SearchHit {
+            path: path.to_path_buf(),
+            line_no,
+            line_text,
+            multiline: Some(Box::new(MultilineSpan {
+                column,
+                end_line,
+                preview,
+                clipped,
+            })),
+            matches: 1,
+        });
+    }
 }
 
 /// The query as the user typed it (#1175): spaces and tabs are part of
@@ -167,6 +221,7 @@ pub fn search_workspace_streaming_filtered<F>(
     let Some(matcher) = build_matcher(q, opts) else {
         return;
     };
+    let multiline = is_multiline_query(q, opts);
     // Dotfiles are searched (#1648): `.env`, `.github/workflows` and lint
     // configs are among the files most searched, and Quick Open already
     // lists them. `hidden(true)` skipped every dot-entry, whole `.github`
@@ -236,7 +291,11 @@ pub fn search_workspace_streaming_filtered<F>(
                 return WalkState::Continue;
             }
             let mut batch: Vec<SearchHit> = Vec::new();
-            {
+            if multiline {
+                if let Some(text) = read_multiline(path) {
+                    collect_multiline(path, &text, &matcher, Some(&cancel), &mut batch);
+                }
+            } else {
                 let mut sink = HitSink {
                     path: path.to_path_buf(),
                     matcher: &matcher,
@@ -330,6 +389,10 @@ pub fn collect_matches_in_text(
     let Some(matcher) = build_matcher(q, opts) else {
         return;
     };
+    if is_multiline_query(q, opts) {
+        collect_multiline(path, content, &matcher, None, out);
+        return;
+    }
     let mut sink = HitSink {
         path: path.to_path_buf(),
         matcher: &matcher,

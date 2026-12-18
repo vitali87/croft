@@ -10,6 +10,132 @@ pub(super) fn build_matcher(query: &str, opts: SearchOpts) -> Option<SearchMatch
     compile_matcher(query, opts).ok()
 }
 
+/// Whether `query` under `opts` asks for multi-line matching (#1005): either
+/// the query itself carries a literal newline, or regex mode is on and the
+/// pattern contains an unescaped newline escape (`\n`, `\r`, `\x0a`, `\x0d`,
+/// `\u000a`, `\u{a}`, ...) or an active dotall flag `(?s)`.
+///
+/// Ordinary single-line patterns such as `a[^;]*`, `foo\s+`, or an escaped
+/// literal `\\n` stay single-line so Replace All never crosses line breaks
+/// unexpectedly.
+pub(super) fn is_multiline_query(query: &str, opts: SearchOpts) -> bool {
+    if query.contains('\n') || query.contains('\r') {
+        return true;
+    }
+    if !opts.use_regex {
+        return false;
+    }
+    regex_mentions_newline(query)
+}
+
+/// Escape-aware scan for newline matchers in a regex pattern (#1005).
+fn regex_mentions_newline(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let Some(&next) = bytes.get(i + 1) else {
+                break;
+            };
+            match next {
+                b'n' | b'r' => return true,
+                b'x' => {
+                    if let Some(hex) = pattern.get(i + 2..i + 4)
+                        && (hex.eq_ignore_ascii_case("0a") || hex.eq_ignore_ascii_case("0d"))
+                    {
+                        return true;
+                    }
+                    i += 2;
+                }
+                b'u' => {
+                    if bytes.get(i + 2) == Some(&b'{') {
+                        if let Some(close) = bytes[i + 3..].iter().position(|&b| b == b'}') {
+                            let hex = &pattern[i + 3..i + 3 + close];
+                            if u32::from_str_radix(hex, 16).is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
+                            {
+                                return true;
+                            }
+                        }
+                    } else if let Some(hex) = pattern.get(i + 2..i + 6)
+                        && (hex.eq_ignore_ascii_case("000a") || hex.eq_ignore_ascii_case("000d"))
+                    {
+                        return true;
+                    }
+                    i += 2;
+                }
+                // Escaped backslash or any other escape: consume both bytes so
+                // `\\n` is recognised as literal `\n`, not a newline escape.
+                _ => i += 2,
+            }
+            continue;
+        }
+        // Inline dotall flag `(?s)` / `(?is)` / `(?ms:...)` (before any `-`).
+        if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'?') {
+            let mut j = i + 2;
+            let mut neg = false;
+            while let Some(&b) = bytes.get(j) {
+                match b {
+                    b'-' => neg = true,
+                    b's' if !neg => return true,
+                    b'i' | b'm' | b's' | b'R' | b'U' | b'u' | b'x' => {}
+                    b':' | b')' => break,
+                    _ => break,
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Flags shared by capture expansion and the fallback matcher.
+pub(super) fn pattern_flags(opts: SearchOpts, multiline: bool) -> &'static str {
+    match (opts.case_sensitive, multiline) {
+        (true, false) => "",
+        (false, false) => "(?i)",
+        (true, true) => "(?m)",
+        (false, true) => "(?im)",
+    }
+}
+
+/// Non-overlapping UTF-8 spans, shared by list, count and replacement. An
+/// empty match adjacent to the previous match is suppressed, as in regex.
+pub(super) fn match_spans<'a>(
+    text: &'a str,
+    matcher: &'a SearchMatcher,
+) -> impl Iterator<Item = Match> + 'a {
+    let mut pos = Some(0);
+    let mut previous = None;
+    std::iter::from_fn(move || {
+        loop {
+            let at = pos?;
+            let m = match matcher {
+                // The caller already has UTF-8. Validating the entire file
+                // again at every match would make this quadratic.
+                SearchMatcher::Fancy(re) => {
+                    let m = re.find_from_pos(text, at).ok()??;
+                    Match::new(m.start(), m.end())
+                }
+                SearchMatcher::Fast(re) => re.find_at(text.as_bytes(), at).ok()??,
+            };
+            let (start, end) = (m.start(), m.end());
+            if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                return None;
+            }
+            pos = if start == end {
+                text[end..].chars().next().map(|c| end + c.len_utf8())
+            } else {
+                Some(end)
+            };
+            if start != end || previous != Some(start) {
+                previous = Some(end);
+                return Some(m);
+            }
+        }
+    })
+}
+
 /// The search's matcher: ripgrep's own engine, or, for a pattern it can't
 /// compile because it needs look-around or a backreference, fancy-regex
 /// (#1552), as ripgrep's `--engine auto` falls back to PCRE2 and so VS Code
@@ -19,21 +145,23 @@ pub(super) fn compile_matcher(
     query: &str,
     opts: SearchOpts,
 ) -> Result<SearchMatcher, grep_regex::Error> {
+    let multiline = is_multiline_query(query, opts);
     let mut b = RegexMatcherBuilder::new();
     b.case_insensitive(!opts.case_sensitive);
     b.word(opts.whole_word);
     b.fixed_strings(!opts.use_regex);
+    b.multi_line(multiline);
     match b.build(query) {
         Ok(m) => Ok(SearchMatcher::Fast(m)),
         Err(err) => {
             if !opts.use_regex {
                 return Err(err);
             }
-            let case = if opts.case_sensitive { "" } else { "(?i)" };
+            let flags = pattern_flags(opts, multiline);
             let pattern = if opts.whole_word {
-                format!(r"{case}(?<!\w)(?:{query})(?!\w)")
+                format!(r"{flags}(?<!\w)(?:{query})(?!\w)")
             } else {
-                format!("{case}{query}")
+                format!("{flags}{query}")
             };
             fancy_regex::Regex::new(&pattern)
                 .map(|re| SearchMatcher::Fancy(Arc::new(re)))
@@ -46,9 +174,7 @@ pub(super) fn compile_matcher(
 #[derive(Clone, Debug)]
 pub(super) enum SearchMatcher {
     Fast(RegexMatcher),
-    /// Run line by line: it reports no line terminator, so the searcher
-    /// hands it one line at a time, which also keeps a `\s` or `[^x]` from
-    /// matching across lines, as with the fast engine.
+    /// Look-around and backreferences, using the same scope as the fast engine.
     Fancy(Arc<fancy_regex::Regex>),
 }
 
