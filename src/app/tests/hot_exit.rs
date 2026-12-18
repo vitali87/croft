@@ -1272,13 +1272,20 @@ fn hot_exit_handles_corrupt_backups_fresh_vs_expired() {
     assert!(aged.status.contains("removed"), "{}", aged.status);
 }
 
-/// #862: backups owned by a live process (legacy pid-only `1.json` or matching
+/// #862: backups owned by a live process (legacy `pid.json` or matching
 /// `pid-start.json`) are left untouched; a backup whose live pid has a
 /// mismatched start time (recycled pid) is restored and consumed.
 #[test]
 fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
-    let init = crate::hot_exit::start_time_of(1).expect("pid 1 runs");
-    for live_name in [String::from("1.json"), format!("1-{init}.json")] {
+    // macOS can hide the start time of pid 1 from an unprivileged user.
+    // Hold a child at an open pipe so its pid and start time are ours to read.
+    let mut owner = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = owner.id();
+    let started = crate::hot_exit::start_time_of(pid).expect("live child");
+    for live_name in [format!("{pid}.json"), format!("{pid}-{started}.json")] {
         let tmp = tempfile::tempdir().unwrap();
         let cache = tempfile::tempdir().unwrap();
         let (app, _) = app_with_unsaved_file(tmp.path());
@@ -1298,7 +1305,7 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
         assert!(live.exists(), "{live_name}: not removed");
     }
 
-    // pid 1 did not start one second into 1970: recycled pid is restored.
+    // An earlier start time with the same live pid denotes a recycled pid.
     let tmp = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let (app, a) = app_with_unsaved_file(tmp.path());
@@ -1306,7 +1313,7 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
     settle_hot_exit(&mut app);
     drop(app);
     let mine = hot_exit_files(cache.path(), tmp.path()).remove(0);
-    let recycled = mine.with_file_name("1-1.json");
+    let recycled = mine.with_file_name(format!("{pid}-1.json"));
     std::fs::rename(&mine, &recycled).unwrap();
 
     let mut next = with_hot_exit(App::new(tmp.path().to_path_buf()).unwrap(), cache.path());
@@ -1314,10 +1321,12 @@ fn hot_exit_respects_live_pids_and_reclaims_recycled_pids() {
     let ed = tab_for(&next, &a);
     assert!(ed.dirty && ed.lines[0] == "xalpha");
     assert!(!recycled.exists(), "consumed");
+    // Waiting closes the pipe and lets cat exit.
+    owner.wait().unwrap();
 }
 
-/// Two dead crofts' backups (`1-1.json`, `1-2.json`: pid 1 never started
-/// in 1970), each holding `a.txt` with the unsaved text `texts` gives it,
+/// Two dead crofts' backups under the same out-of-range pid as
+/// `as_a_dead_crofts_backup`, each holding `a.txt` with the text `texts` gives it,
 /// the second written later, and `extra` buffers added to the first.
 fn two_dead_backups_of_a(
     tmp: &std::path::Path,
@@ -1338,7 +1347,7 @@ fn two_dead_backups_of_a(
         if i == 0 {
             backup.buffers.extend(extra.iter().cloned());
         }
-        let file = mine.with_file_name(format!("1-{}.json", i + 1));
+        let file = mine.with_file_name(format!("999999999-{}.json", i + 1));
         backup.save(&file).unwrap();
         let written =
             std::time::SystemTime::now() - std::time::Duration::from_secs(60 - 30 * i as u64);
@@ -1474,7 +1483,7 @@ fn a_backup_at_this_crofts_own_path_is_moved_aside_before_restoring() {
     );
     let older = hot_exit_files(cache.path(), tmp.path())
         .into_iter()
-        .find(|f| f.ends_with("1-1.json"))
+        .find(|f| f.ends_with("999999999-1.json"))
         .unwrap();
     let own = crate::hot_exit::own_path(cache.path(), tmp.path());
     std::fs::rename(&older, &own).unwrap();
@@ -2103,6 +2112,159 @@ fn poll_saved_session_until_done(app: &mut App) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+fn expand_for_session(app: &mut App, path: &Path) {
+    app.tree.selected = app
+        .tree
+        .nodes
+        .iter()
+        .position(|row| row.path == path)
+        .unwrap();
+    app.tree.expand_selected();
+}
+
+fn settle_session_folders(app: &mut App) {
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(5), "saved folders", || {
+        app.poll_saved_session();
+        app.saved_folders.is_none()
+    });
+}
+
+#[test]
+fn saved_folders_follow_restored_roots_and_split_compact_rows_without_any_tabs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let lib = tmp.path().join("lib");
+    let unused = tmp.path().join("unused");
+    let sessions = tmp.path().join("sessions");
+    let src = ws.join("src");
+    let package = lib.join("pkg");
+    let leaf = src.join("first/second/answer.txt");
+    let gone = ws.join("gone");
+    for path in [leaf.parent().unwrap(), &package, &unused, &gone] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(&leaf, "42").unwrap();
+    std::fs::write(package.join("header.h"), "").unwrap();
+    std::fs::write(unused.join("hidden"), "").unwrap();
+    let mut initial = App::new(ws.clone()).unwrap();
+    initial.session_dir = Some(sessions.clone());
+    initial.workspace_folders_path = tmp.path().join("folders.json");
+    for root in [&lib, &unused] {
+        initial.add_workspace_folder(root.clone());
+        initial.settle_workspace_load();
+    }
+    for path in [&src, &package, &gone] {
+        expand_for_session(&mut initial, path);
+    }
+    initial.tree.selected = initial
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == unused)
+        .unwrap();
+    initial.tree.collapse_selected();
+    initial.save_session_for_next_launch().unwrap();
+    std::fs::write(src.join("top.txt"), "new sibling splits the compact row").unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+
+    let mut next = App::new(ws).unwrap();
+    next.session_dir = Some(sessions);
+    next.workspace_folders_path = initial.workspace_folders_path.clone();
+    next.restore_workspace_folders();
+    next.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut next));
+    assert!(
+        !next.poll_saved_session(),
+        "waiting for extra workspace sections"
+    );
+    assert!(next.saved_folders.is_some());
+    next.settle_workspace_load();
+    settle_session_folders(&mut next);
+    let paths: Vec<_> = next.tree.nodes.iter().map(|n| n.path.clone()).collect();
+    assert!(
+        paths.contains(&leaf) && paths.contains(&src.join("top.txt")),
+        "{paths:?}"
+    );
+    assert!(paths.contains(&package.join("header.h")));
+    assert!(!paths.contains(&unused.join("hidden")));
+    assert!(!paths.contains(&gone));
+    assert!(next.editor.is_blank_initial());
+}
+
+#[test]
+fn saved_folders_preserve_the_active_file_and_yield_to_navigation_or_an_opt_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("project");
+    let dir = ws.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = ws.join("a");
+    let b = ws.join("b");
+    let c = ws.join("c");
+    let child = dir.join("child");
+    for path in [&a, &b, &c, &child] {
+        std::fs::write(path, "first\nsecond\nthird\n").unwrap();
+    }
+    let sessions = tmp.path().join("sessions");
+    let new_app = || {
+        let mut app = App::new(ws.clone()).unwrap();
+        app.session_dir = Some(sessions.clone());
+        app
+    };
+    let mut initial = new_app();
+    expand_for_session(&mut initial, &dir);
+    for path in [&a, &b, &c] {
+        initial.editor.open_pinned(path).unwrap();
+    }
+    initial.editor.select(1);
+    initial.editor.cursor_row = 1;
+    initial.editor.cursor_col = 2;
+    initial.editor.scroll = 1;
+    initial.toggle_bookmark();
+    initial.save_session_for_next_launch().unwrap();
+    std::fs::remove_file(&a).unwrap();
+
+    let mut next = new_app();
+    next.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut next));
+    assert_eq!(next.editor.path.as_deref(), Some(b.as_path()));
+    assert_eq!(next.editor.tab_count(), 2);
+    assert_eq!(
+        (
+            next.editor.cursor_row,
+            next.editor.cursor_col,
+            next.editor.scroll
+        ),
+        (1, 2, 1)
+    );
+    assert!(!next.poll_saved_session(), "started the folder job");
+    next.tree.selected = 1;
+    settle_session_folders(&mut next);
+    assert_eq!(next.tree.selected, 1);
+    assert!(!next.tree.nodes.iter().any(|row| row.path == child));
+
+    let mut welcome = new_app();
+    welcome.restore_editors = false;
+    welcome.read_saved_session(true);
+    assert!(poll_saved_session_until_done(&mut welcome));
+    assert!(welcome.editor.is_blank_initial());
+    assert!(welcome.saved_folders.is_none());
+    assert_eq!(
+        welcome.all_bookmarks()[&b]
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [2]
+    );
+
+    let mut switched = new_app();
+    switched.read_saved_session(true);
+    switched.change_workspace_root(dir.clone());
+    switched.settle_workspace_load();
+    assert!(!switched.poll_saved_session());
+    assert!(switched.editor.is_blank_initial());
+    assert_eq!(switched.workspace_root(), dir);
 }
 
 /// A clean exit saves tabs and bookmarks without unsaved text and keeps the

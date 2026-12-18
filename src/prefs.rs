@@ -398,6 +398,10 @@ pub struct Prefs {
     /// Off by default so each Ctrl+P pick opens a pinned tab.
     #[serde(default)]
     pub quick_open_preview: bool,
+    /// Start at Welcome instead of reopening saved editors and expanded
+    /// Explorer folders. Hot exit, bookmarks and update handoffs are separate.
+    #[serde(default)]
+    pub disable_editor_restore: bool,
     /// Start in Vim mode (#1286). Toggle Vim Mode saves it, so the mode a
     /// user left croft in is the one the next launch starts in. Applies
     /// only while the `vim` extension is enabled.

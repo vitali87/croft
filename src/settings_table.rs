@@ -116,6 +116,7 @@ pub static SETTINGS: &[Setting] = &[
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
+    user("disable_editor_restore").applies(Applies::NextStart),
     user("mcp_consented"),
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),

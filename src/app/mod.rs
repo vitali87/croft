@@ -2421,6 +2421,9 @@ pub struct App {
     /// [`crate::session_state::saved_path`]). `None` saves none, as under
     /// test unless a test points it at a tempdir.
     pub session_dir: Option<PathBuf>,
+    /// Normal startup only. Crash recovery and update handoffs are independent.
+    restore_editors: bool,
+    saved_folders: Option<SavedFolders>,
     /// The saved session being read off the UI thread once the first frame
     /// is up, and whether its tabs may come back (hot exit brought none) or
     /// only its bookmarks.
@@ -4306,6 +4309,8 @@ impl App {
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
             session_dir: data_dir.as_deref().map(|dir| dir.join("sessions")),
+            restore_editors: !loaded_prefs.disable_editor_restore,
+            saved_folders: None,
             saved_session: None,
             closed_bookmarks: std::collections::HashMap::new(),
             run_tasks: Vec::new(),

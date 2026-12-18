@@ -22,6 +22,29 @@ fn fixture() -> (TempDir, FileTree) {
 }
 
 #[test]
+fn saved_folders_stamp_the_entire_compact_chain_before_installing_without_rereading() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    let metrics = src.join("metrics");
+    let file = metrics.join("report.txt");
+    fs::create_dir_all(&metrics).unwrap();
+    fs::write(&file, "").unwrap();
+    let mut tree = FileTree::new(tmp.path().to_path_buf());
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([src.clone(), metrics.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let modified = |path: &Path| Some(fs::metadata(path).unwrap().modified().unwrap());
+    let before = [modified(&src), modified(&metrics)];
+    fs::rename(&src, tmp.path().join("moved")).unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert_eq!([stamps[&src], stamps[&metrics]], before);
+    assert_eq!(tree.nodes[1].path, metrics);
+    assert_eq!(tree.nodes[2].path, file);
+}
+
+#[test]
 fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
     let (_, mut tree) = fixture();
     let tmp = TempDir::new().unwrap();
