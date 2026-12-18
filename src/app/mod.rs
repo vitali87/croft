@@ -721,6 +721,20 @@ enum MenuAction {
     /// (VS Code's "Copy Relative Path"). Falls back to the absolute path when
     /// the file lives outside the workspace root. Local or remote.
     CopyTabRelativePath(PathBuf),
+    /// Copy multiple Explorer-selected paths (newline-joined), absolute or
+    /// relative to their workspace root (#1028).
+    CopyExplorerPaths {
+        paths: Vec<PathBuf>,
+        relative: bool,
+    },
+    /// Open Search scoped to the clicked Explorer folder (#1028).
+    FindInFolder(PathBuf),
+    /// Open a new integrated terminal pane whose cwd is the clicked folder
+    /// (or the clicked file's parent folder, #1028).
+    OpenInTerminal(PathBuf),
+    /// Open the clicked Explorer file in an adjacent editor group, creating a
+    /// horizontal split if needed (#1028).
+    OpenToSide(PathBuf),
     /// Reveal the right-clicked editor tab's file in the Explorer tree:
     /// expand its parent folders, select its row, and focus the Explorer.
     /// Mirrors VS Code's "Reveal in Explorer View". Works local and remote.

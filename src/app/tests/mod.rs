@@ -478,6 +478,11 @@ fn menu_row_actions(app: &App, file: &Path) -> Vec<MenuAction> {
         Some(&root.join("selected-for-compare.rs")),
     );
     all.extend(tree.into_iter().map(|(_, a)| a));
+    let mut node = file_node(root);
+    node.is_dir = true;
+    let folder =
+        build_tree_context_menu_items(Some(&node), root, &[root.to_path_buf()], root, None, None);
+    all.extend(folder.into_iter().map(|(_, a)| a));
     let (row, col, line) = (0, 0, 0);
     let path = file.to_path_buf();
     all.extend([
