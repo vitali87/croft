@@ -1713,6 +1713,27 @@ impl App {
         }
     }
 
+    /// Click and Right preview while the tree keeps the keys. Double-click
+    /// and Enter pin the same tab and hand the keys to its editor or viewer.
+    pub(super) fn open_explorer_file(&mut self, path: &Path, pin: bool) {
+        let result = if pin {
+            self.editor.open_pinned(path)
+        } else {
+            self.editor.open_preview(path)
+        };
+        if let Err(e) = result {
+            self.status = format!("Error: {e}");
+            return;
+        }
+        self.sync_open_file_poll_mtime();
+        self.status = self.editor.status.clone();
+        // The editor otherwise has no visible rows when previewing over a
+        // maximized terminal, even though focus stays in the Explorer.
+        self.terminal_maximized = false;
+        self.explorer_preview_on_move = !pin;
+        self.focus_pane(if pin { Pane::Editor } else { Pane::Tree });
+    }
+
     pub(super) fn handle_tree_key(&mut self, key: KeyEvent) {
         // Delete key (or Cmd+Backspace) trashes every selected node.
         if is_delete_node_key(key) {
@@ -1747,18 +1768,27 @@ impl App {
         }
         let extending = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Up => {
-                if extending {
-                    self.tree.move_up_extend();
-                } else {
-                    self.tree.move_up();
+            KeyCode::Up | KeyCode::Down => {
+                let previous = self.tree.selected;
+                match (key.code, extending) {
+                    (KeyCode::Up, true) => self.tree.move_up_extend(),
+                    (KeyCode::Up, false) => self.tree.move_up(),
+                    (_, true) => self.tree.move_down_extend(),
+                    (_, false) => self.tree.move_down(),
                 }
-            }
-            KeyCode::Down => {
-                if extending {
-                    self.tree.move_down_extend();
-                } else {
-                    self.tree.move_down();
+                // Moving the selection never toggles folders. Shift is a
+                // range selection, so it leaves the preview alone.
+                if self.explorer_preview_on_move
+                    && key.modifiers.is_empty()
+                    && previous != self.tree.selected
+                    && let Some(file) = self
+                        .tree
+                        .nodes
+                        .get(self.tree.selected)
+                        .filter(|n| !n.is_dir)
+                        .map(|n| n.path.clone())
+                {
+                    self.open_explorer_file(&file, false);
                 }
             }
             KeyCode::PageUp => {
@@ -1791,33 +1821,8 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(path) = self.tree.activate() {
-                    // Ctrl+Enter on files opens to the side before we get
-                    // here. Cmd+Enter still pins in the current group.
-                    let in_new_tab = key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META,
-                    );
-                    let result = if in_new_tab {
-                        self.editor.open_pinned(&path)
-                    } else {
-                        self.editor.open_preview(&path)
-                    };
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                            // Hand the keyboard to the editor, as VS Code does
-                            // on Enter. Without this every navigation key the
-                            // new tab defines is dead on arrival - arrows walk
-                            // the file list while a PDF sits frozen on page 1
-                            // and a spreadsheet never scrolls. Right-arrow
-                            // (below) is the gesture that previews *without*
-                            // leaving the tree.
-                            self.focus_pane(Pane::Editor);
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    // Ctrl+Enter already opened to the side in the shortcut handler.
+                    self.open_explorer_file(&path, true);
                 }
             }
             KeyCode::Right => {
@@ -1829,16 +1834,7 @@ impl App {
                 if selected_is_dir {
                     self.tree.expand_selected();
                 } else if let Some(path) = self.tree.activate() {
-                    let result = self.editor.open_preview(&path);
-                    match result {
-                        Ok(()) => {
-                            self.sync_open_file_poll_mtime();
-                            self.status = self.editor.status.clone();
-                        }
-                        Err(e) => {
-                            self.status = format!("Error: {e}");
-                        }
-                    }
+                    self.open_explorer_file(&path, false);
                 }
             }
             KeyCode::Left => {

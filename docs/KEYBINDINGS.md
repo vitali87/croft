@@ -415,10 +415,10 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 | Keys | Action |
 |------|--------|
-| `↑` / `↓` | Move selection |
-| `Enter` | Open a file and focus the editor; on a folder, expand or collapse it |
+| `↑` / `↓` | Move selection. After a file preview, follow the selected file until you leave the Explorer |
+| `Enter` | Pin the file and focus the editor, or expand or collapse a folder |
 | `→` | Preview a file without leaving the tree; on a folder, expand it |
-| Click a file | Open it in the preview tab and focus the editor; double-click pins the tab. Clicking a folder expands it and keeps focus in the tree |
+| Click a file | Preview it with the keyboard still in the tree for F2, Delete and navigation. Double-click pins the tab and focuses the editor. Clicking a folder toggles it |
 | `←` | Collapse a folder |
 | `Shift`+`↑` / `↓` / `PageUp` / `PageDown` / `Home` / `End` | Extend multi-selection from the anchor row |
 | `Shift`+click | Extend multi-selection across a range |
