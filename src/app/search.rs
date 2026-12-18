@@ -1212,7 +1212,7 @@ impl App {
         let half = inner.width / 2;
         let text_cols = match self.editor.diff.as_ref() {
             Some(diff) => {
-                let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+                let r_gutter = diff.right_gutter_width();
                 inner
                     .width
                     .saturating_sub(half + 1)
