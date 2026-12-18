@@ -280,6 +280,9 @@ pub struct LspServerPrefs {
     /// Extra command-line arguments, after croft's own.
     #[serde(default)]
     pub args: Vec<String>,
+    /// LSP configuration sections sent only to this server (#1026).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The on-disk preferences document. New fields must default so an older
@@ -529,6 +532,12 @@ pub struct Prefs {
     /// server is run with.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub lsp: std::collections::BTreeMap<String, LspServerPrefs>,
+    /// JSON schema associations, including inline schemas (VS Code `json.schemas`).
+    #[serde(default)]
+    pub json_schemas: Vec<serde_json::Value>,
+    /// YAML schema URL to glob or list of globs (`yaml.schemas`).
+    #[serde(default)]
+    pub yaml_schemas: serde_json::Map<String, serde_json::Value>,
     /// Globs kept out of Search, Replace All and Go to File, on top of
     /// `files_exclude` (VS Code's `search.exclude`, #1345).
     #[serde(default)]

@@ -154,6 +154,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (progress_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -178,6 +179,7 @@ async fn spawn_stub_client(config: &ServerConfig, root: &Path) -> LspClient {
         config,
         root,
         build_client_capabilities(),
+        None,
         &[],
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -299,6 +301,94 @@ fn an_associated_file_gets_its_associations_server() {
         crate::lsp::languages::resolve("go"),
         "an unassociated file keeps its extension's server"
     );
+}
+
+/// A settings push can trigger an immediate pull. The latter must see
+/// that same snapshot, including after a layer is removed.
+#[test]
+fn per_server_configuration_live_reload_and_yaml_style_missing_sections() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let registry=python_stub_worker(&python,&root,"configured",r#"
+import pathlib
+out = open(pathlib.Path(__file__).with_suffix(".log"), "a")
+counter = 0
+while (m := read_msg()) is not None:
+    method = m.get("method")
+    params = m.get("params", {})
+    if method == "initialize":
+        caps = params["capabilities"]["workspace"]
+        assert caps["configuration"] and caps["didChangeConfiguration"]["dynamicRegistration"]
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"capabilities":{}}})
+    elif method == "initialized":
+        send({"jsonrpc":"2.0","id":100,"method":"client/registerCapability","params":{"registrations":[{"id":"cfg","method":"workspace/didChangeConfiguration"}]}})
+    elif method == "workspace/didChangeConfiguration":
+        counter += 1
+        print(json.dumps(["push",params["settings"]]),file=out,flush=True)
+        items = [{"section":s} for s in ["yaml","http","[yaml]","editor","files","test.nested"]] + [{}]
+        send({"jsonrpc":"2.0","id":100+counter,"method":"workspace/configuration","params":{"items":items}})
+    elif method is None:
+        assert "error" not in m
+        if m["id"] != 100:
+            print(json.dumps(["pull",m["result"]]),file=out,flush=True)
+    elif method == "exit":
+        break
+    elif "id" in m:
+        send({"jsonrpc":"2.0","id":m["id"],"result":None})
+"#).registry;
+    let manager = LspManager::new(root.clone()).unwrap();
+    manager
+        .cmd_tx
+        .send(Cmd::ReplaceRegistry { registry })
+        .unwrap();
+    let log = root.join("configured.log");
+    let config = |s: serde_json::Value| {
+        let values = Arc::new(std::collections::BTreeMap::from([("configured".into(), s)]));
+        manager.configure(&values);
+        manager.configure(&values);
+    };
+    let check = |n: usize, expected: serde_json::Value| {
+        let lines = drain_blocking(
+            || {
+                let text = std::fs::read_to_string(&log).ok()?;
+                let lines: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect();
+                (lines.len() >= n * 2).then_some(lines)
+            },
+            Duration::from_secs(8),
+        )
+        .expect("the server received its push and pull reply");
+        assert_eq!(lines[n * 2 - 2], serde_json::json!(["push", expected]));
+        assert_eq!(
+            lines[n * 2 - 1],
+            serde_json::json!([
+                "pull",
+                [
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    expected["test"]["nested"],
+                    expected
+                ]
+            ])
+        );
+    };
+    let first = serde_json::json!({"test":{"nested":1}});
+    config(first.clone());
+    manager.open_doc(root.join("m.py"), "x=1\n".into());
+    check(1, first);
+    let next = serde_json::json!({"test":{"nested":false}});
+    config(next.clone());
+    check(2, next);
+    manager.configure(&Default::default());
+    check(3, serde_json::json!({}));
 }
 
 /// #1532, #1084: CSS preprocessors resolve to `scss`/`less` (never `.sass`),
@@ -4860,6 +4950,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -4970,6 +5061,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     WorkerState {
         workspace_root: root.to_path_buf(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -5257,6 +5349,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
     let (prog_tx, _prog_rx) = std_mpsc::channel();
     let mut state = WorkerState {
         workspace_root: root.clone(),
+        settings: Default::default(),
         extra_roots: Vec::new(),
         registry,
         clients: HashMap::new(),
@@ -5416,6 +5509,7 @@ while True:
             &config,
             &root,
             build_client_capabilities(),
+            None,
             &[],
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
