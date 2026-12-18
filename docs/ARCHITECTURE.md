@@ -92,7 +92,7 @@ src/
 ├── archive.rs            archive browser core: zip-based packages (zip/jar/whl/apk/vsix/epub/...) and tar/tar.gz/tar.xz/tar.bz2/tar.zst member listing without payload reads, size-gated before the parse; extract_member writes one member under a strictly lexical containment check; the tab is read-only
 ├── highlight.rs          tree-sitter highlight registry per language; every span, captured or not, styles from the active theme's `SyntaxPalette`, snapshotted once per pass rather than a hardcoded Base16 literal; Markdown alone resolves injections (the inline grammar, fenced code by its language, front matter), each with its children included since the block grammar leaves delimiter hints inside the ranges it hands off
 ├── hot_exit.rs           hot exit (#862): the workspace's unsaved buffers backed up while unsaved under `~/.local/state/croft/hot-exit/<workspace digest>/<pid>.json`, one file per running croft; a launch restores only the files of crofts that are gone, as unsaved tabs, and a clean quit removes its own
-├── history.rs            local history: per-save snapshots under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
+├── history.rs            local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history` (raw bytes, deduped, capped, 10s merge window), merged into the Explorer timeline, backing snapshot diff/restore plus a per-line `.seats` authorship sidecar
 ├── icons.rs             Codicon and file-type Nerd Font glyphs and per-language colors
 ├── install_session.rs   streams install-progress events while a remote host builds / installs the croft binary, failing the connect when its thread crashes
 ├── inline_complete.rs    inline suggestions (#607): ghost text from a model after a pause in typing, or from the file's language server when it offers LSP 3.18 inline completions; a server's replace-range answer that only types ahead becomes plain ghost text, any other is applied whole by Tab
@@ -521,7 +521,7 @@ src/
     │   ├── fields.rs        the input fields: caret, selection, typing, focus, the Replace and details rows
     │   ├── hit_test.rs      what a click or the pointer lands on: toggles, buttons, fields, result rows
     │   ├── render.rs        drawing the panel and each input field
-    │   ├── replace.rs       Replace All counts and writes each resolved target once, skipping dirty files and paths outside the workspace roots
+    │   ├── replace.rs       Replace All checkpoints each resolved target before writing and verifies both versions before Undo, skipping dirty files and paths outside the workspace roots
     │   ├── results.rs       the results list: hits in order, counts, selection, scrolling, the mode toggles
     │   ├── tests.rs         the Search view's own tests
     ├── shortcuts.rs     F1 shortcuts modal: every binding grouped by pane, scrollable
@@ -1684,7 +1684,7 @@ A read-only preview for docx and odt. Both are zip+XML, so the walker emits mark
 
 ### history.rs
 
-Local history: per-save snapshots under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
+Local history: per-save snapshots and labelled Replace All checkpoints under `~/.config/croft/history`, FNV-keyed with legacy-key migration, stored as raw bytes so any encoding round-trips, deduped and capped. It merges into the Explorer TIMELINE beside git commits (out-of-root files list snapshots only) and backs snapshot diff and restore. Recording runs off the render thread.
 
 **Saves inside a 10s merge window replace the newest entry**, the way VS Code's mergeWindow does.
 

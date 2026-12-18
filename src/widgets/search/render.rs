@@ -474,6 +474,8 @@ impl SearchPanel {
         // Header action icons, laid out from the right edge: clear (rightmost)
         // then refresh, each a single-cell click target that lifts to the accent
         // on hover. Only drawn when the panel is wide enough to clear the label.
+        self.undo_replace_all_x = 0;
+        self.undo_replace_all_y = inner.y;
         self.refresh_x = 0;
         self.refresh_y = inner.y;
         self.clear_x = 0;
@@ -481,10 +483,7 @@ impl SearchPanel {
         if inner.width > 16 {
             let clear_x = inner.x + inner.width - 1;
             let refresh_x = clear_x - 3;
-            for (x, glyph) in [
-                (refresh_x, crate::icons::SEARCH_REFRESH),
-                (clear_x, crate::icons::SEARCH_CLEAR_ALL),
-            ] {
+            let draw_header_action = |buf: &mut Buffer, x: u16, glyph: char| {
                 let hot = cx.pointer.is_some_and(|(px, py)| py == inner.y && px == x);
                 // Croft Loch: the side bar's header actions, muted at rest
                 // and lifted to the strong ink on a faint chip under the
@@ -497,6 +496,18 @@ impl SearchPanel {
                     Style::default().fg(cx.theme.ui(Color::Rgb(0x8b, 0x94, 0xa4)))
                 };
                 buf.set_string(x, inner.y, glyph.to_string(), style);
+            };
+            if self.last_replace_all.is_some() && inner.width > 19 {
+                let undo_x = refresh_x - 3;
+                // Same counter-clockwise undo arrow (`↶`) Source Control uses for Discard (#983).
+                draw_header_action(buf, undo_x, '\u{21b6}');
+                self.undo_replace_all_x = undo_x;
+            }
+            for (x, glyph) in [
+                (refresh_x, crate::icons::SEARCH_REFRESH),
+                (clear_x, crate::icons::SEARCH_CLEAR_ALL),
+            ] {
+                draw_header_action(buf, x, glyph);
             }
             self.refresh_x = refresh_x;
             self.clear_x = clear_x;

@@ -56,7 +56,7 @@ pub const LOCAL_PREFIX: &str = "local:";
 
 /// Map snapshots to TIMELINE rows (`crate::git::FileHistoryEntry`) so they
 /// render in the same panel as commits. The author reads `You`, the summary
-/// `Local snapshot`, and the `short_hash` carries the [`LOCAL_PREFIX`]
+/// the checkpoint label or `Local snapshot`, and the `short_hash` carries the [`LOCAL_PREFIX`]
 /// sentinel + millis so a click opens the snapshot diff instead of `git show`.
 pub fn to_timeline_entries(
     snaps: &[Snapshot],
@@ -66,7 +66,7 @@ pub fn to_timeline_entries(
         .iter()
         .map(|s| crate::git::FileHistoryEntry {
             short_hash: format!("{LOCAL_PREFIX}{}", s.millis),
-            summary: "Local snapshot".to_string(),
+            summary: label_for_snapshot(&s.file).unwrap_or_else(|| "Local snapshot".to_string()),
             author: "You".to_string(),
             age_secs: (now_millis.saturating_sub(s.millis) / 1000) as i64,
         })
@@ -149,7 +149,7 @@ pub fn record_in(
     content: &[u8],
     millis: u64,
 ) -> std::io::Result<()> {
-    record_impl(root_dir, abs_path, content, millis, false)
+    record_impl(root_dir, abs_path, content, millis, false, None).map(|_| ())
 }
 
 /// Record `content` as a snapshot the merge window neither merges into nor
@@ -163,7 +163,24 @@ pub fn record_kept_in(
     content: &[u8],
     millis: u64,
 ) -> std::io::Result<()> {
-    record_impl(root_dir, abs_path, content, millis, true)
+    record_impl(root_dir, abs_path, content, millis, true, None).map(|_| ())
+}
+
+/// Record `content` as a kept snapshot with a human-readable TIMELINE label
+/// (for example `"Before Replace All: foo → bar"`, #983), returning the
+/// millisecond key of the snapshot holding `content`. Unlike an ordinary save,
+/// a labelled checkpoint is never coalesced into an earlier unlabelled save so
+/// TIMELINE always shows a fresh recovery point right before the operation.
+pub fn record_kept_labeled_in(
+    root_dir: &Path,
+    abs_path: &Path,
+    content: &[u8],
+    millis: u64,
+    label: &str,
+) -> std::io::Result<u64> {
+    let clean = sanitize_label(label);
+    let label = (!clean.is_empty()).then_some(clean.as_str());
+    record_impl(root_dir, abs_path, content, millis, true, label)
 }
 
 /// Whether the snapshot at `millis` in `dir` is kept (see [`record_kept_in`]).
@@ -177,28 +194,68 @@ fn keep_path(dir: &Path, millis: u64) -> PathBuf {
 
 const KEEP_EXT: &str = "keep";
 
+/// Optional sidecar holding a human-readable TIMELINE label for a snapshot
+/// (such as a pre-Replace-All checkpoint, #983).
+const LABEL_EXT: &str = "label";
+
+fn label_path(dir: &Path, millis: u64) -> PathBuf {
+    dir.join(format!("{millis}.{LABEL_EXT}"))
+}
+
+fn label_for_snapshot(snap_file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(snap_file.with_extension(LABEL_EXT)).ok()?;
+    let clean = sanitize_label(&text);
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Normalise a snapshot label to a single bounded line for TIMELINE rows.
+fn sanitize_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    for ch in raw.chars().take(120) {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn record_impl(
     root_dir: &Path,
     abs_path: &Path,
     content: &[u8],
     millis: u64,
     keep: bool,
-) -> std::io::Result<()> {
+    label: Option<&str>,
+) -> std::io::Result<u64> {
     if !keep && too_large_to_snapshot(content.len() as u64) {
-        return Ok(());
+        return Ok(millis);
     }
     let dir = dir_for(root_dir, abs_path);
     // First, so the merge path below and a directory an older build made
     // (or a migrated legacy one) are owner-only too.
     create_private_dir(&dir)?;
     if let Some(latest) = entries_in(root_dir, abs_path).first() {
-        // Skip when the newest snapshot already holds this exact content;
-        // a kept record marks it kept instead of adding a duplicate.
-        if std::fs::read(&latest.file).is_ok_and(|prev| prev == content) {
+        // Skip when the newest snapshot already holds this exact content
+        // (and, for a labelled checkpoint, the same label — an earlier
+        // unlabelled save from an hour ago must not hide a fresh "Before
+        // Replace All" point in TIMELINE, #983). A kept record marks it kept
+        // instead of adding a duplicate.
+        let same_label = match label {
+            None => true,
+            Some(want) => label_for_snapshot(&latest.file).as_deref() == Some(want),
+        };
+        if same_label && std::fs::read(&latest.file).is_ok_and(|prev| prev == content) {
             if keep {
                 write_staged(&dir, latest.millis, KEEP_EXT, b"")?;
             }
-            return Ok(());
+            return Ok(latest.millis);
         }
         // Inside the merge window: this save supersedes the newest snapshot
         // rather than appending, so a 1s auto save can't churn out history.
@@ -215,12 +272,14 @@ fn record_impl(
             // (every line unknown) rather than a snapshot wearing the seats
             // of text it does not hold.
             let _ = std::fs::remove_file(seats_path(&dir, millis));
+            let _ = std::fs::remove_file(label_path(&dir, millis));
             write_snapshot(&dir, millis, content)?;
             if latest.millis != millis {
                 let _ = std::fs::remove_file(&latest.file);
                 let _ = std::fs::remove_file(seats_path(&dir, latest.millis));
+                let _ = std::fs::remove_file(label_path(&dir, latest.millis));
             }
-            return Ok(());
+            return Ok(millis);
         }
     }
     // Never over a snapshot already at this millisecond: a restore keeps the
@@ -233,6 +292,7 @@ fn record_impl(
         millis += 1;
     }
     let _ = std::fs::remove_file(seats_path(&dir, millis));
+    let _ = std::fs::remove_file(label_path(&dir, millis));
     if !keep {
         let _ = std::fs::remove_file(keep_path(&dir, millis));
     }
@@ -240,8 +300,11 @@ fn record_impl(
     if keep {
         write_staged(&dir, millis, KEEP_EXT, b"")?;
     }
+    if let Some(label) = label {
+        write_staged(&dir, millis, LABEL_EXT, label.as_bytes())?;
+    }
     prune_in(root_dir, abs_path);
-    Ok(())
+    Ok(millis)
 }
 
 /// Create `dir` (and missing parents) owner-only: snapshots copy the files
@@ -467,7 +530,7 @@ fn record_seated(
     if !keep && too_large_to_snapshot(content.len() as u64) {
         return Ok(());
     }
-    record_impl(root_dir, abs_path, content, millis, keep)?;
+    record_impl(root_dir, abs_path, content, millis, keep, None)?;
     // Nothing attributed writes nothing (see `record_seats_in`), so skip the
     // listing and the snapshot read that would find its holder.
     if seats.attributed() == 0 {
@@ -529,6 +592,7 @@ fn prune_in(root_dir: &Path, abs_path: &Path) {
         let _ = std::fs::remove_file(&old.file);
         let _ = std::fs::remove_file(seats_path(&dir, old.millis));
         let _ = std::fs::remove_file(keep_path(&dir, old.millis));
+        let _ = std::fs::remove_file(label_path(&dir, old.millis));
     }
     sweep_abandoned_staging(&dir, std::time::SystemTime::now());
 }
@@ -1085,5 +1149,30 @@ mod tests {
         );
         assert!(entries_in(hist.path(), &src).is_empty());
         assert_eq!(snap_millis(hist.path(), &other), [1_000]);
+    }
+
+    /// #983: a labelled checkpoint records a fresh kept snapshot even when an
+    /// older unlabelled save held identical bytes, and surfaces its label in
+    /// TIMELINE rows instead of the generic `"Local snapshot"`.
+    #[test]
+    fn kept_labeled_snapshot_surfaces_in_timeline_and_is_not_coalesced_with_unlabeled_save() {
+        let hist = tempfile::tempdir().unwrap();
+        let f = Path::new("/work/app.py");
+        record_in(hist.path(), f, b"def foo(x):\n", 1_000).unwrap();
+        let snap_ms = record_kept_labeled_in(
+            hist.path(),
+            f,
+            b"def foo(x):\n",
+            3_601_000,
+            "Before Replace All: foo -> bar",
+        )
+        .unwrap();
+        assert_eq!(snap_ms, 3_601_000);
+        let snaps = entries_in(hist.path(), f);
+        assert_eq!(snaps.len(), 2);
+        let rows = to_timeline_entries(&snaps, 3_601_500);
+        assert_eq!(rows[0].summary, "Before Replace All: foo -> bar");
+        assert_eq!(rows[0].age_secs, 0);
+        assert_eq!(rows[1].summary, "Local snapshot");
     }
 }
