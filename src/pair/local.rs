@@ -37,7 +37,7 @@ fn explicit_max_tokens() -> Option<u64> {
 
 /// Which wire a local endpoint speaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Api {
+pub(crate) enum Api {
     /// `POST /v1/messages` (Anthropic), `message_stop`-terminated SSE.
     Anthropic,
     /// `POST /v1/chat/completions` (OpenAI), `[DONE]`-terminated SSE.
@@ -101,6 +101,133 @@ fn reasoning_effort() -> Option<String> {
         .map(|v| v.trim().to_lowercase())
         .filter(|v| !v.is_empty())
         .or_else(|| TUNING.with_borrow(|t| t.reasoning.clone()))
+}
+
+/// The sampler settings of this turn: the record's, each overridden by its
+/// `CROFT_PAIR_*` variable (`TEMPERATURE`, `TOP_P`, `TOP_K`, `SEED`,
+/// `PRESENCE_PENALTY`, `FREQUENCY_PENALTY`). Unset everywhere = not sent.
+fn sampler() -> crate::session::PairTuning {
+    fn env<T: std::str::FromStr>(name: &str) -> Option<T> {
+        std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+    }
+    let mut t = turn_tuning();
+    t.temperature = env("CROFT_PAIR_TEMPERATURE").or(t.temperature);
+    t.top_p = env("CROFT_PAIR_TOP_P").or(t.top_p);
+    t.top_k = env("CROFT_PAIR_TOP_K").or(t.top_k);
+    t.seed = env("CROFT_PAIR_SEED").or(t.seed);
+    t.presence_penalty = env("CROFT_PAIR_PRESENCE_PENALTY").or(t.presence_penalty);
+    t.frequency_penalty = env("CROFT_PAIR_FREQUENCY_PENALTY").or(t.frequency_penalty);
+    t
+}
+
+/// One request, whole: the route, the headers and the JSON body, built per
+/// wire and never mixed. The OpenAI wire carries the system prompt as the
+/// first message (never a top-level `system`); the Anthropic wire carries it
+/// top-level, with only user/assistant messages. The navigator has no tools,
+/// so neither body has a `tools` field; one added later must be mapped per
+/// wire here or refused, never dropped silently.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Request {
+    pub(crate) path: &'static str,
+    pub(crate) headers: Vec<(&'static str, String)>,
+    pub(crate) body: Value,
+}
+
+/// Everything [`request`] needs besides the conversation.
+pub(crate) struct RequestParams<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) system: &'a str,
+    /// The reply cap, in each wire's own field (`max_tokens` on both).
+    pub(crate) cap: u64,
+    pub(crate) reasoning: Option<&'a str>,
+    pub(crate) sampler: &'a crate::session::PairTuning,
+}
+
+fn is_system_role(m: &Value) -> bool {
+    matches!(m["role"].as_str(), Some("system" | "developer"))
+}
+
+pub(crate) fn request(api: Api, p: &RequestParams, messages: &[Value]) -> Request {
+    let s = p.sampler;
+    // A system/developer message already in the conversation wins over the
+    // `system` argument; there is never more than one system prompt.
+    let carried = messages.iter().find(|m| is_system_role(m));
+    let system: Option<Value> = carried
+        .map(|m| m["content"].clone())
+        .or_else(|| (!p.system.is_empty()).then(|| json!(p.system)));
+    let rest: Vec<Value> = messages
+        .iter()
+        .filter(|m| !is_system_role(m))
+        .cloned()
+        .collect();
+    match api {
+        Api::Anthropic => {
+            let mut body = json!({
+                "model": p.model,
+                "max_tokens": p.cap,
+                "stream": true,
+                "messages": rest,
+            });
+            if let Some(system) = system {
+                body["system"] = system;
+            }
+            if let Some(t) = s.temperature {
+                body["temperature"] = json!(t.clamp(0.0, 1.0));
+            }
+            if let Some(v) = s.top_p {
+                body["top_p"] = json!(v);
+            }
+            if let Some(v) = s.top_k {
+                body["top_k"] = json!(v);
+            }
+            // No seed and no penalties: the Anthropic wire has neither.
+            Request {
+                path: "/v1/messages",
+                headers: vec![("anthropic-version", String::from("2023-06-01"))],
+                body,
+            }
+        }
+        Api::OpenAi => {
+            let mut all = Vec::with_capacity(rest.len() + 1);
+            if let Some(system) = system {
+                all.push(json!({ "role": "system", "content": system }));
+            }
+            all.extend(rest);
+            let mut body = json!({
+                "model": p.model,
+                "max_tokens": p.cap,
+                "stream": true,
+                "messages": all,
+            });
+            if let Some(effort) = p.reasoning {
+                body["reasoning_effort"] = json!(effort);
+            }
+            if let Some(v) = s.temperature {
+                body["temperature"] = json!(v);
+            }
+            if let Some(v) = s.top_p {
+                body["top_p"] = json!(v);
+            }
+            // top_k is a vLLM/llama.cpp extension: only when asked for.
+            if let Some(v) = s.top_k {
+                body["top_k"] = json!(v);
+            }
+            if let Some(v) = s.seed {
+                body["seed"] = json!(v);
+            }
+            if let Some(v) = s.presence_penalty {
+                body["presence_penalty"] = json!(v);
+            }
+            if let Some(v) = s.frequency_penalty {
+                body["frequency_penalty"] = json!(v);
+            }
+            Request {
+                path: "/v1/chat/completions",
+                headers: Vec::new(),
+                body,
+            }
+        }
+    }
 }
 
 /// What the endpoint's model list says about the model, turned into this
@@ -420,35 +547,23 @@ fn stream_turn_with(
     // The model's own room and any explicit cap, never above what a small
     // declared window kept for the answer.
     let max_tok = plan.max_tokens.min(ceiling);
+    let reasoning = reasoning_effort();
+    let sampling = sampler();
     let token = super::providers::token_for_route(configured, base_url);
     let (api_key, bearer) = auth_for(base_url, token.as_deref());
     let send = |api: Api| {
-        let (path, req) = match api {
-            Api::Anthropic => (
-                "/v1/messages",
-                json!({
-                    "model": model,
-                    "max_tokens": max_tok,
-                    "stream": true,
-                    "system": system,
-                    "messages": messages,
-                }),
-            ),
-            Api::OpenAi => {
-                let mut all = vec![json!({ "role": "system", "content": system })];
-                all.extend(messages.iter().cloned());
-                let mut body = json!({
-                    "model": model,
-                    "max_tokens": max_tok,
-                    "stream": true,
-                    "messages": all,
-                });
-                if let Some(effort) = reasoning_effort() {
-                    body["reasoning_effort"] = json!(effort);
-                }
-                ("/v1/chat/completions", body)
-            }
-        };
+        let req = request(
+            api,
+            &RequestParams {
+                model,
+                system,
+                cap: max_tok,
+                reasoning: reasoning.as_deref(),
+                sampler: &sampling,
+            },
+            messages,
+        );
+        let path = req.path;
         let mut post = agent
             .post(endpoint_url(base_url, path))
             .config()
@@ -459,8 +574,8 @@ fn stream_turn_with(
             ))
             .build()
             .header("content-type", "application/json");
-        if api == Api::Anthropic {
-            post = post.header("anthropic-version", "2023-06-01");
+        for (name, value) in &req.headers {
+            post = post.header(*name, value.as_str());
         }
         // Some gateways authenticate by this header on either wire, so a
         // pinned or fallen-back OpenAI request carries it too.
@@ -473,7 +588,7 @@ fn stream_turn_with(
         if wants_session_header(base_url) {
             post = post.header("x-opencode-session", session_id());
         }
-        post.send(req.to_string())
+        post.send(req.body.to_string())
     };
     // A busy or flaky endpoint (free tiers especially) answers 429 / 5xx or
     // drops the connection before any reply: retry with a growing pause while
