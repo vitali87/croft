@@ -1952,7 +1952,7 @@ impl App {
     /// [`settings_to_build_with`]) as on every reload. Only on a change: a
     /// session toggle (the PROBLEMS scope, the auto-hide side bar) stays as
     /// the user left it when another setting is saved. `locale`,
-    /// `disabled_extensions`, `layout` and `tour_done` are read once, at start
+    /// `disabled_extensions`, `layout`, `disable_editor_restore` and `tour_done` are read once, at start
     /// (`crate::settings_table::Applies::NextStart`).
     fn apply_changed_startup_settings(
         &mut self,

@@ -304,6 +304,18 @@ impl FsWatch {
             .insert(listing.path.clone(), listing.modified);
     }
 
+    /// Adopt baselines prepared with a restored Explorer. A root the user
+    /// left collapsed no longer contributes a poll target.
+    pub(super) fn seed_restored_folders(
+        &mut self,
+        tree: &FileTree,
+        stamps: BTreeMap<PathBuf, Option<SystemTime>>,
+    ) {
+        self.poll_dir_mtimes.extend(stamps);
+        self.retain_expanded_dirs(tree);
+        self.sync_bg_poll_targets();
+    }
+
     /// Restart native watches without re-statting the newly opened folder.
     /// Retain the baseline for expanded directories that stayed open.
     pub fn rebind_sharing(&mut self, root: &Path, tree: &FileTree, shares: usize) {
@@ -311,10 +323,14 @@ impl FsWatch {
         self.bg_poll = None;
         self.rx = None;
         self.init_rx = Some(Self::start_watcher_thread(root, shares));
+        self.retain_expanded_dirs(tree);
+        self.watch_root = root.to_path_buf();
+    }
+
+    fn retain_expanded_dirs(&mut self, tree: &FileTree) {
         let current: BTreeSet<_> = Self::expanded_dirs(tree).collect();
         self.poll_dir_mtimes
             .retain(|path, _| current.contains(path.as_path()));
-        self.watch_root = root.to_path_buf();
     }
 
     pub fn disable(&mut self) {

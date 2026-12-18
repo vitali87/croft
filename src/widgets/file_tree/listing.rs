@@ -78,12 +78,17 @@ impl FileTree {
     /// listing per level, what expanding each would have cost. A workspace
     /// root never folds. Stop on both sides of a symlink, keeping the link's
     /// name and badge visible and never folding a cycle (#985).
-    pub(super) fn fold(&mut self, idx: usize) -> Vec<DirEntryInfo> {
+    pub(super) fn fold(
+        &mut self,
+        idx: usize,
+        before_read: &mut impl FnMut(&Path),
+    ) -> Vec<DirEntryInfo> {
         let node = &mut self.nodes[idx];
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
         }
         node.folded = 0;
+        before_read(&self.nodes[idx].path);
         let mut entries = self.read_entries(&self.nodes[idx].path);
         while self.compact_folders
             && self.nodes[idx].depth > 0
@@ -93,6 +98,7 @@ impl FileTree {
             && entries[0].symlink.is_none()
         {
             let only = entries[0].path.clone();
+            before_read(&only);
             entries = self.read_entries(&only);
             let node = &mut self.nodes[idx];
             node.path = only;
@@ -102,11 +108,15 @@ impl FileTree {
     }
 
     pub(super) fn load_children(&mut self, idx: usize) {
+        self.load_children_with(idx, &mut |_| {});
+    }
+
+    fn load_children_with(&mut self, idx: usize, before_read: &mut impl FnMut(&Path)) {
         if self.nodes[idx].loaded {
             return;
         }
         let depth = self.nodes[idx].depth + 1;
-        let new_nodes = child_nodes(self.fold(idx), depth);
+        let new_nodes = child_nodes(self.fold(idx, before_read), depth);
         let insert_at = idx + 1;
         for (i, n) in new_nodes.into_iter().enumerate() {
             self.nodes.insert(insert_at + i, n);
@@ -122,8 +132,9 @@ impl FileTree {
         idx: usize,
         expanded_paths: &BTreeSet<PathBuf>,
         folded_tops: &BTreeSet<PathBuf>,
+        before_read: &mut impl FnMut(&Path),
     ) {
-        self.load_children(idx);
+        self.load_children_with(idx, before_read);
         let child_depth = self.nodes[idx].depth + 1;
         let mut child = idx + 1;
         while child < self.nodes.len() {
@@ -136,9 +147,14 @@ impl FileTree {
             }
             if self.nodes[child].is_dir && expanded_paths.contains(&self.nodes[child].path) {
                 self.nodes[child].expanded = true;
-                self.load_children_preserving_expansion(child, expanded_paths, folded_tops);
+                self.load_children_preserving_expansion(
+                    child,
+                    expanded_paths,
+                    folded_tops,
+                    before_read,
+                );
             } else if folded_tops.contains(&self.nodes[child].path) {
-                self.fold(child);
+                self.fold(child, before_read);
             }
             child += 1;
             while child < self.nodes.len() && self.nodes[child].depth > child_depth {
@@ -198,11 +214,16 @@ impl FileTree {
         self.nodes.drain((idx + 1)..end);
         self.nodes[idx].loaded = false;
         if self.nodes[idx].expanded {
-            self.load_children_preserving_expansion(idx, &expanded_paths, &folded_tops);
+            self.load_children_preserving_expansion(
+                idx,
+                &expanded_paths,
+                &folded_tops,
+                &mut |_| {},
+            );
         } else if self.nodes[idx].folded > 0 {
             // A collapsed compact row checks its chain too, so an entry
             // added to a folder it folds in splits it now.
-            self.fold(idx);
+            self.fold(idx, &mut |_| {});
         }
         if let Some(path) = selected_path
             && let Some(new_idx) = self.row_of(&path)
