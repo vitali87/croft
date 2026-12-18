@@ -1813,11 +1813,8 @@ impl App {
                     }
                     None => {}
                 }
-                if !self.roots.iter().any(|r| r == fresh.path) {
-                    self.add_workspace_folder(fresh.path.clone());
-                }
                 let short: String = fresh.oid.chars().take(8).collect();
-                self.status = if fresh.created {
+                let message = if fresh.created {
                     format!(
                         "PR #{number} checked out at {short} in {} — leaving review removes it if nothing changed",
                         fresh.path.display()
@@ -1828,6 +1825,15 @@ impl App {
                         fresh.path.display()
                     )
                 };
+                if self.roots.iter().any(|r| r == fresh.path) {
+                    self.status = message;
+                } else {
+                    self.load_workspace(
+                        workspace_load::Request::Add(fresh.path.clone()),
+                        true,
+                        Some(Box::new(move |app| app.status = message)),
+                    );
+                }
                 self.review.pr_checkout = Some(fresh);
             }
             Err(why) => self.status = format!("Could not check out PR #{number}: {why}"),
@@ -1843,6 +1849,11 @@ impl App {
         let PrCheckout {
             path, oid, created, ..
         } = checkout;
+        if matches!(self.workspace_load.as_ref().map(|load| &load.request),
+            Some(workspace_load::Request::Add(p)) if p == &path)
+        {
+            self.cancel_workspace_load();
+        }
         if !path.exists() {
             return String::from("its checkout is already gone");
         }

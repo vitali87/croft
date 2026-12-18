@@ -1198,6 +1198,12 @@ impl App {
             }
             return Ok(());
         }
+        // A popup keeps its own Esc. Otherwise the current workspace
+        // stays usable while it is waiting on an incoming folder (#3121).
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() && self.cancel_workspace_load() {
+            self.status = String::from("Workspace load cancelled");
+            return Ok(());
+        }
         // History scrubber (#371): arrows step, Home returns to the working
         // tree, Esc closes.
         //

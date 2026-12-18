@@ -1586,6 +1586,7 @@ fn esc_in_a_palette_the_user_opened_keeps_the_tour() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.start_demo();
+        app.settle_workspace_load();
         assert!(
             app.command_palette.is_none(),
             "fixture: step 1 opens no modal"
@@ -1596,6 +1597,7 @@ fn esc_in_a_palette_the_user_opened_keeps_the_tour() {
         assert!(app.command_palette.is_none());
         assert!(app.tour.is_some(), "the tour goes on");
         app.finish_tour();
+        app.settle_workspace_load();
     });
 }
 
@@ -1834,6 +1836,7 @@ fn palette_merge_accept_incoming_and_both_resolve_conflicts() {
 
     // Multi-root workspace: stages are still read from the file's own repo.
     app.add_workspace_folder(other.clone());
+    app.settle_workspace_load();
     app.active_scm_root = other;
     app.editor.cursor_row = shared_brace_footer(&app) - 1;
     app.run_command(Command::MergeAcceptBoth);

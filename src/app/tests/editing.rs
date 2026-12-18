@@ -2255,6 +2255,7 @@ fn project_snippets_load_from_vscode_and_croft_respecting_scope() {
     .unwrap();
     let mut app = App::new(vs.path().to_path_buf()).unwrap();
     app.change_workspace_root(new.path().to_path_buf());
+    app.settle_workspace_load();
     let f = new.path().join("app.py");
     std::fs::write(&f, "").unwrap();
     app.editor.open(&f).unwrap();

@@ -4394,6 +4394,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     );
 
     app.change_workspace_root(b.path().to_path_buf());
+    app.settle_workspace_load();
 
     assert!(
         app.list_picker
@@ -4449,6 +4450,7 @@ fn a_reroot_during_a_source_build_leaves_the_servers_stopped() {
     assert!(app.lsp.manager.is_none());
 
     app.change_workspace_root(other.path().to_path_buf());
+    app.settle_workspace_load();
     assert!(
         app.lsp.manager.is_none(),
         "a re-root started the servers while the build still runs"

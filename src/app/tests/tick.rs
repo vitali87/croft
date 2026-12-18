@@ -192,6 +192,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_zoxide_install",
     "app.poll_zoxide_paths",
     "app.poll_zoxide_path_check",
+    "app.poll_workspace_load",
     "crate::lsp::install::take_status",
     "crate::lsp::install::take_just_installed",
     "app.lsp.manager.as_ref",

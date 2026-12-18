@@ -1057,6 +1057,17 @@ fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.start_demo();
+        let Some(workspace_load::Request::Root(pending)) =
+            app.workspace_load.as_ref().map(|load| load.request.clone())
+        else {
+            panic!("missing scratch root");
+        };
+        assert!(pending.is_dir());
+        assert!(app.cancel_workspace_load());
+        assert!(!pending.exists());
+        assert_eq!(app.workspace_root(), tmp.path());
+        app.start_demo();
+        app.settle_workspace_load();
 
         assert!(app.tour.is_some());
         assert!(!dead.exists(), "the dead tour's folder is swept");
@@ -1068,6 +1079,11 @@ fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
 
         let scratch = app.workspace_root().to_path_buf();
         assert_ne!(scratch, tmp.path(), "not the user's workspace");
+        app.finish_tour();
+        assert!(app.cancel_workspace_load());
+        assert!(app.tour.is_some());
+        assert_eq!(app.workspace_root(), scratch);
+        assert!(scratch.is_dir());
         assert!(scratch.join(crate::tour::SCRATCH_MARKER).is_file());
         assert_eq!(
             app.editor.path.as_deref(),
@@ -1101,6 +1117,7 @@ fn demo_tour_lifecycle_reentry_guard_dead_sweep_and_edited_tab_cleanup() {
         app.close_all_modals_for_test();
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
+        app.settle_workspace_load();
         assert!(app.tour.is_none(), "Esc leaves the tour");
         assert_eq!(
             app.workspace_root(),
@@ -1144,6 +1161,7 @@ fn welcome_tour_button_starts_tour_and_esc_from_picker_persists_done() {
         let button = app.welcome_tour_button;
         assert!(button.width > 0, "the welcome panel offers the tour");
         left_click(&mut app, button.x + 1, button.y);
+        app.settle_workspace_load();
         assert!(app.tour.is_some(), "clicking starts it: {}", app.status);
 
         let scratch = app.workspace_root().to_path_buf();
@@ -1161,6 +1179,7 @@ fn welcome_tour_button_starts_tour_and_esc_from_picker_persists_done() {
         assert_ne!(app.theme, theme, "fixture: Down previews another theme");
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
+        app.settle_workspace_load();
         assert!(app.tour.is_none(), "Esc leaves the tour from a picker");
         assert!(
             app.list_picker.is_none() && app.context_menu.is_none(),
@@ -1199,11 +1218,12 @@ fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.start_demo();
+        app.settle_workspace_load();
         let scratch = app.workspace_root().to_path_buf();
         let mut opened = Vec::new();
         let mut presses = 0;
         let mut saw_theme_picker = false;
-        while app.tour.is_some() && presses < 30 {
+        while app.tour.is_some() && app.workspace_load.is_none() && presses < 30 {
             if let Some(step) = app.tour.as_ref().and_then(|r| r.tour.current()) {
                 for (rel, text) in crate::tour::sample_files() {
                     if let Ok(on_disk) = std::fs::read_to_string(scratch.join(rel)) {
@@ -1229,6 +1249,7 @@ fn the_whole_tour_takes_enter_only_and_leaves_nothing_behind() {
                 .collect();
             assert!(dirty.is_empty(), "Enter #{presses} edited {dirty:?}");
         }
+        app.settle_workspace_load();
         assert!(app.tour.is_none(), "Enter alone finishes the tour");
         assert!(presses <= 12, "{presses} presses for an 8-step tour");
         assert!(
@@ -1276,6 +1297,7 @@ fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
         let mut app = App::new(tmp.path().to_path_buf()).unwrap();
         let _settings = own_settings(&mut app);
         app.start_demo();
+        app.settle_workspace_load();
         let scratch = app.workspace_root().to_path_buf();
 
         // Small-frame guard: omit caption panel when frame is too small.
@@ -1320,7 +1342,7 @@ fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
         let mut steps = 0;
         let mut saw_picker = false;
         let mut saw_platform_modifier = false;
-        while app.tour.is_some() && steps < 20 {
+        while app.tour.is_some() && app.workspace_load.is_none() && steps < 20 {
             let action = app
                 .tour
                 .as_ref()
@@ -1366,6 +1388,7 @@ fn every_tour_caption_shows_whole_with_platform_keys_and_small_frame_guard() {
             app.advance_tour();
             steps += 1;
         }
+        app.settle_workspace_load();
         assert!(app.tour.is_none(), "the tour ends");
         assert_eq!(steps, 8, "every built-in step was checked");
         assert!(saw_picker, "the theme picker step was checked");
@@ -1440,6 +1463,7 @@ fn tour_isolates_busy_user_and_tour_terminals_and_cleans_up_all_panes() {
         start_foreground_stdin_app(&mut app.terminals[0]);
 
         app.start_demo();
+        app.settle_workspace_load();
         let scratch = app.workspace_root().to_path_buf();
         let canonical_scratch = scratch.canonicalize().unwrap_or_else(|_| scratch.clone());
 
@@ -1516,6 +1540,7 @@ fn tour_isolates_busy_user_and_tour_terminals_and_cleans_up_all_panes() {
         );
 
         app.finish_tour();
+        app.settle_workspace_load();
         assert_eq!(
             app.terminals.len(),
             1,
@@ -1570,6 +1595,7 @@ fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
         let user_cwd_before = app.terminals[0].kernel_shell_cwd();
 
         app.start_demo();
+        app.settle_workspace_load();
         let scratch = app.workspace_root().to_path_buf();
 
         advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Terminal));
@@ -1622,6 +1648,7 @@ fn tour_uses_dedicated_terminal_and_leaves_idle_user_shell_untouched() {
         }
 
         app.finish_tour();
+        app.settle_workspace_load();
         assert_eq!(app.terminals.len(), 1);
         assert_eq!(app.terminals[0].uid(), user_uid);
         assert_eq!(app.active_terminal, 0);
@@ -1667,6 +1694,7 @@ fn tour_does_not_replace_hidden_terminal_running_a_program() {
         );
 
         app.start_demo();
+        app.settle_workspace_load();
         advance_tour_to(&mut app, |a| matches!(a, crate::tour::TourAction::Run(_)));
         assert_eq!(
             app.terminals.len(),
@@ -1703,6 +1731,7 @@ fn tour_does_not_replace_hidden_terminal_running_a_program() {
         );
 
         app.finish_tour();
+        app.settle_workspace_load();
         assert_eq!(app.terminals.len(), 1);
         assert_eq!(app.terminals[0].uid(), user_uid);
         assert!(!app.show_terminal, "hidden terminal panel stays hidden");

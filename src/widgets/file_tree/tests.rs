@@ -21,6 +21,49 @@ fn fixture() -> (TempDir, FileTree) {
     (tmp, tree)
 }
 
+#[test]
+fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
+    let (_, mut tree) = fixture();
+    let tmp = TempDir::new().unwrap();
+    let new = tmp.path().join("new");
+    fs::create_dir_all(new.join("dir/only")).unwrap();
+    for name in ["z", "a", "skip"] {
+        fs::write(new.join(name), "").unwrap();
+    }
+    let filter = crate::search::PathFilter::excluding(&[String::from("skip")]);
+    let root = RootListing::read(new.clone(), None, &filter).unwrap();
+    let extra = RootListing::read(new.clone(), Some(&tree.root), &filter).unwrap();
+    fs::rename(&new, tmp.path().join("gone")).unwrap();
+    tree.add_root_listing(extra);
+    assert_eq!(tree.nodes.last().unwrap().path.file_name().unwrap(), "z");
+    tree.set_root(root);
+    assert!(tree.nodes[0].loaded && tree.nodes[0].expanded);
+    assert_eq!(tree.nodes.len(), 4);
+    for (node, name) in tree.nodes[1..].iter().zip(["dir", "a", "z"]) {
+        assert_eq!(node.path, new.join(name));
+        assert!(!node.loaded && !node.expanded);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_preserves_link_metadata_after_a_target_disappears() {
+    let (tmp, mut tree) = fixture();
+    let folder = tmp.path().join("links");
+    let target = tmp.path().join("target");
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, folder.join("mounted")).unwrap();
+    std::os::unix::fs::symlink("absent", folder.join("broken")).unwrap();
+    let root = RootListing::read(folder, None, &tree.exclude).unwrap();
+    fs::remove_dir(&target).unwrap();
+    tree.set_root(root);
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    assert!(tree.nodes[1].is_dir);
+    assert_eq!(tree.nodes[2].symlink, Some(LinkState::Broken));
+    assert!(!tree.nodes[2].is_dir);
+}
+
 /// Two-root fixture: the primary from `fixture()` plus a second root
 /// holding `lib/util.rs`, appended via `add_root`.
 fn two_root_fixture() -> (TempDir, TempDir, FileTree) {

@@ -974,6 +974,7 @@ fn vs_code_files_encoding_applies_to_root_and_clears_on_change_workspace_root() 
     assert_eq!(app.editor.encoding, encoding_rs::WINDOWS_1252);
 
     app.change_workspace_root(inner);
+    app.settle_workspace_load();
     app.editor.open_pinned(&utf8_file).unwrap();
     assert_eq!(app.editor.encoding, encoding_rs::UTF_8);
     assert_eq!(app.editor.lines[0], "Grüße aus Köln");
@@ -1145,6 +1146,7 @@ fn cmd_shift_slash_on_a_file_changes_workspace_root_to_the_file_s_parent_dir() {
         handled,
         "Cmd+Shift+/ must be handled by the Explorer dispatcher"
     );
+    app.settle_workspace_load();
     assert_eq!(app.workspace_root(), inner);
     assert_eq!(app.tree.root, inner);
 }
@@ -1652,6 +1654,7 @@ fn cmd_p_index_builds_in_background_and_rebuilds_on_workspace_root_change() {
     );
 
     app.change_workspace_root(b);
+    app.settle_workspace_load();
     let mut saw_b = false;
     for _ in 0..400 {
         app.poll_file_finder_index();

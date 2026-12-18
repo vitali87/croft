@@ -416,8 +416,10 @@ fn tick_timers_and_installs(app: &mut App) -> bool {
     let zen_hint_changed = app.expire_zen_hint(std::time::Instant::now());
     let cmd_k_changed = app.expire_cmd_k(std::time::Instant::now());
     let screencast_changed = app.screencast.expire(std::time::Instant::now());
-    let zoxide_changed =
-        app.poll_zoxide_install() | app.poll_zoxide_paths() | app.poll_zoxide_path_check();
+    let zoxide_changed = app.poll_zoxide_install()
+        | app.poll_zoxide_paths()
+        | app.poll_zoxide_path_check()
+        | app.poll_workspace_load();
     // Surface managed language-server install progress in the status bar so
     // the background work (which can take a few seconds) is visible.
     let install_status_changed = match crate::lsp::install::take_status() {

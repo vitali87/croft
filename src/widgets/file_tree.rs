@@ -45,6 +45,7 @@ pub use new_and_rename::rename_target;
 pub use new_and_rename::validate_new_name;
 #[cfg(test)]
 use new_and_rename::*;
+pub(crate) use roots::RootListing;
 use sticky::*;
 
 /// Link state captured while listing a folder, so redraw has no disk I/O.
