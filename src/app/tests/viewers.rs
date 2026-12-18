@@ -806,6 +806,193 @@ fn csv_sheet_editing_f2_unicode_quoting_and_structure_ops() {
     term.draw(|f| app.render(f)).unwrap();
 }
 
+/// #1037: Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl+Y, and Command Palette Undo/Redo
+/// revert and reapply sheet cell edits, Delete clears, row/column structure
+/// edits, and sorts, and clear the dirty mark when returning to saved state.
+#[test]
+fn sheet_undo_and_redo_cover_cell_edits_delete_structure_ops_and_palette() {
+    use crate::widgets::command_palette::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = tmp.path().join("sales.csv");
+    std::fs::write(&csv, "region,q1,q2\nnorth,10,12\nsouth,7,9\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&csv).unwrap();
+
+    // Move to "10" at (0, 1), type "x", commit with Enter.
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "x");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Ctrl+Z restores "10", returns cursor to (0, 1), and clears dirty.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Undo");
+    {
+        let sheet = &app.editor.sheet.as_ref().unwrap().sheets[0];
+        assert_eq!(sheet.cell(0, 1), "10");
+        assert_eq!((sheet.cur_row, sheet.cur_col), (0, 1));
+    }
+    assert!(!app.editor.dirty);
+
+    // Nothing left to undo.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Nothing to undo");
+
+    // Ctrl+Y redoes "x".
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Command Palette Undo / Redo route through the sheet stack too.
+    app.run_command(Command::Undo);
+    assert_eq!(app.status, "Undo");
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+    app.run_command(Command::Redo);
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    assert!(app.editor.dirty);
+
+    // Delete clears the cell and is undoable via Cmd+Z and redoable via Cmd+Shift+Z.
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::SUPER));
+    assert_eq!(app.status, "Undo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "x");
+    app.handle_sheet_key(key(
+        KeyCode::Char('Z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.status, "Redo");
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Ctrl+Z while typing uncommitted text cancels the open cell editor first.
+    type_into_sheet(&mut app, "mistake");
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_some());
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1), "");
+
+    // Revert both prior edits back to clean saved state before testing structure ops.
+    app.run_command(Command::Undo);
+    app.run_command(Command::Undo);
+    assert!(!app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+
+    // Row delete, row insert, col delete, col insert, and sort all undo cleanly.
+    app.sheet_structure_op(Command::SheetDeleteRow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 1);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertRowBelow);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 3);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].row_count(), 2);
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetDeleteCol);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 2);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].headers[1],
+        "q1"
+    );
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        "10"
+    );
+    assert!(!app.editor.dirty);
+
+    app.sheet_structure_op(Command::SheetInsertColRight);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 4);
+    app.run_command(Command::Undo);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().sheets[0].col_count(), 3);
+    assert!(!app.editor.dirty);
+
+    app.run_command(Command::SheetSortByColumn);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "south"
+    );
+    app.run_command(Command::Undo);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 0),
+        "north"
+    );
+    assert!(!app.editor.dirty);
+}
+
+/// #1037: on xlsx workbooks, undoing a cell edit before saving drops it from
+/// `cell_edits` (so untouched/formula cells are never rewritten), while
+/// undoing past a save re-dirties the tab and re-queues the cell for saving.
+#[test]
+fn sheet_undo_across_save_and_xlsx_cell_edits_tracking() {
+    let (_tmp, p, mut app) = prices_xlsx_app();
+    let original = app.editor.sheet.as_ref().unwrap().sheets[0]
+        .cell(0, 1)
+        .to_string();
+
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "55");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    assert!(app.editor.dirty);
+
+    // Undo before saving clears both `dirty` and `cell_edits`.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(!app.editor.dirty);
+    assert!(app.editor.sheet.as_ref().unwrap().cell_edits.is_empty());
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        original
+    );
+
+    // Redo re-queues the edit, then save writes "55" to disk.
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(xlsx_value(&p, 2, 2), "55");
+
+    // Undoing past the save marks the tab dirty and queues the cell so a
+    // subsequent save writes the original value back to the workbook.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().cell_edits,
+        vec![(0, 0, 1)]
+    );
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(0, 1),
+        original
+    );
+    app.save();
+    assert!(!app.editor.dirty);
+    assert_eq!(xlsx_value(&p, 2, 2), original);
+}
+
 /// #1140: saving an unedited sheet writes nothing, Esc discards an edit before
 /// save, and saving with a cell still being typed commits it whether or not
 /// prior cells were already edited.
@@ -979,6 +1166,26 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let ws2 = book2.sheet_by_name("Sheet1").unwrap();
     assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
     assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
+
+    // Undo the skipped overwrite only. The other edit is on disk, so
+    // the tab is clean again. Its save removed the obsolete cached total.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(!app.editor.dirty);
+    let view = app.editor.sheet.as_ref().unwrap();
+    assert!(view.cell_edits.is_empty());
+    assert_eq!(view.sheets[0].cell(1, 1), "=SUM(B2)");
+    assert_eq!(view.sheets[0].cell(0, 1), "42");
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.sheet.as_ref().unwrap().cell_edits, [(0, 1, 1)]);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.editor.dirty,
+        "redo needs fresh confirmation: {}",
+        app.status
+    );
+    assert!(app.status.contains("formula"), "{}", app.status);
 
     // Second Cmd+S consents to overwrite the formula.
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))

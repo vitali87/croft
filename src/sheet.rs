@@ -1,5 +1,8 @@
 use std::path::Path;
 
+mod history;
+pub(crate) use history::StructureEdit;
+
 /// An xlsx grid's edited cell as hot exit keeps it (#1593):
 /// `(sheet name, row, col, value)`. The worksheet goes by its name, which
 /// a workbook keeps unique, so a reorder since the backup does not put the
@@ -109,29 +112,18 @@ pub struct SheetView {
     /// SQLite paging state (#182/#201): per-sheet (table name, page).
     /// Empty for every other kind.
     pub sqlite_pages: Vec<(String, usize)>,
+    history: history::History,
 }
 
 impl SheetView {
     /// Commit the cell being typed into at the current sheet's caret: the
-    /// value goes in the cell, the cell joins `cell_edits` and the view turns
+    /// value goes in the cell, an xlsx cell joins `cell_edits` and the view turns
     /// dirty. Every commit (Enter, Tab, a click elsewhere, a save) goes
     /// through here, so none can skip the record the xlsx save writes from
     /// (#1140, #1141). Returns the committed cell, or None with no edit open.
     pub fn commit_edit(&mut self) -> Option<(usize, usize)> {
-        let current = self.current_sheet;
-        let data = self.sheets.get_mut(current)?;
         let edit = self.editing.take()?;
-        let (r, c) = (data.cur_row, data.cur_col);
-        self.confirm_formulas = false;
-        self.confirm_manual = false;
-        self.warning_revision = None;
-        self.conflict_revision = None;
-        data.set_cell(r, c, edit.value);
-        if !self.cell_edits.contains(&(current, r, c)) {
-            self.cell_edits.push((current, r, c));
-        }
-        self.dirty = true;
-        Some((r, c))
+        self.edit_cell(edit.value)
     }
 
     /// Whether the grid takes edits: CSV, TSV and xlsx.
@@ -252,6 +244,7 @@ pub fn view_from_sheets(
         conflict_revision: None,
         grid: SheetGridLayout::default(),
         sqlite_pages: Vec::new(),
+        history: history::History::default(),
     }
 }
 
@@ -315,6 +308,7 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
+                history: history::History::default(),
             })
         }
         SheetKind::Sqlite => Err(std::io::Error::other(
@@ -360,6 +354,7 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 conflict_revision: None,
                 grid: SheetGridLayout::default(),
                 sqlite_pages: Vec::new(),
+                history: history::History::default(),
             })
         }
     }
@@ -430,7 +425,12 @@ impl SheetData {
     /// numbers compare as numbers and come before the rest, which compare
     /// as text without case. The sort is stable, and the cursor stays on
     /// the row it was on. Returns whether the order is now ascending.
+    #[cfg(test)]
     pub fn sort_by_column(&mut self, col: usize) -> bool {
+        self.sort_with_order(col).0
+    }
+
+    fn sort_with_order(&mut self, col: usize) -> (bool, Vec<usize>) {
         self.revision += 1;
         // Numbers sort before text. Comparing a mixed pair as text instead
         // made the order cyclic (2 < 10 < "1a" < 2), and the standard sort
@@ -475,7 +475,7 @@ impl SheetData {
         if let Some(c) = cursor {
             self.cur_row = c;
         }
-        ascending
+        (ascending, order)
     }
 
     /// Overwrite one body cell (#177), growing a short row (the csv
