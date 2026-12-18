@@ -860,7 +860,7 @@ Which server runs per language:
 | Language | Server |
 |---|---|
 | Python | Astral's `ty` as the primary, `basedpyright` as a fallback for the few capabilities `ty` does not yet advertise, and `ruff` for lint |
-| TypeScript / JavaScript | `vtsls` |
+| TypeScript / JavaScript | `vtsls` and [project ESLint](SETTINGS.md#project-eslint) after confirmation |
 | YAML | `yaml-language-server` |
 | JSON / HTML / CSS, SCSS, Less | the VS Code servers: `vscode-json-language-server`, `vscode-html-language-server`, `vscode-css-language-server`, which also serves `.scss` and `.less`; `.sass` is highlighted only |
 | Bash | `bash-language-server` |
@@ -888,7 +888,7 @@ Files written as JSON with comments open as `jsonc`, as in VS Code, so comments 
 
 croft provisions these for itself on first use:
 
-* **Via npm:** `vtsls`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
+* **Via npm:** `vtsls`, `vscode-eslint-language-server`, `yaml-language-server`, the JSON / HTML / CSS servers, and `bash-language-server`.
 * **Via uv:** `ty` / `ruff` / `rumdl`. On Termux, `ty` and `ruff` come from `pkg`, which packages no `rumdl`.
 * **Prebuilt binaries:** `taplo`, `clangd`, `rust-analyzer`, and `marksman`. croft downloads the right release for your platform into `~/.croft/servers`.
   * On Termux `rust-analyzer` and `marksman` come from `pkg`, since the glibc releases can't run on bionic.

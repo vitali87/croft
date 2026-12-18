@@ -242,13 +242,16 @@ impl ClientState {
                     "lsp[{}] registerCapability watched_files={stored}",
                     this.name
                 ));
-                let configuration = params.registrations.iter()
-                    .any(|r| r.method == "workspace/didChangeConfiguration");
-                std::future::ready(match stored || configuration {
+                // ESLint registers for folder changes. Each client has one
+                // immutable project root, so its folder set never changes.
+                let supported = params.registrations.iter().any(|r| matches!(r.method.as_str(),
+                    "workspace/didChangeConfiguration" | "workspace/didChangeWorkspaceFolders"
+                ));
+                std::future::ready(match stored || supported {
                     true => Ok(()),
                     false => Err(async_lsp::ResponseError::new(
                         async_lsp::ErrorCode::METHOD_NOT_FOUND,
-                        "only watched files and configuration changes can be registered",
+                        "only watched files, workspace folders and configuration changes can be registered",
                     )),
                 })
             })
@@ -743,6 +746,7 @@ impl LspClient {
         workspace_root: &Path,
         client_capabilities: ClientCapabilities,
         configured: Option<&serde_json::Value>,
+        server_defaults: Option<serde_json::Value>,
         extra_path: &[std::path::PathBuf],
         semantic_refresh: Arc<AtomicBool>,
         inlay_refresh: Arc<AtomicBool>,
@@ -813,9 +817,8 @@ impl LspClient {
         let stderr = child.stderr.take().context("server stderr missing")?;
 
         let name = config.name.to_string();
-        let settings_base = venv
-            .as_deref()
-            .and_then(|venv| venv_settings(config, venv))
+        let settings_base = server_defaults
+            .or_else(|| venv.as_deref().and_then(|venv| venv_settings(config, venv)))
             .unwrap_or_else(|| serde_json::json!({}));
         let initial = settings::effective(config.name, &settings_base, configured);
         let configuration = Arc::new(Mutex::new(initial.clone()));
@@ -2077,6 +2080,15 @@ mod tests {
         router.call(req)
     }
 
+    #[test]
+    fn a_folder_registration_is_valid_for_an_immutable_project_root() {
+        let (mut router, _) = router_with_updates("vscode-eslint-language-server");
+        let response=futures::executor::block_on(request(&mut router,"client/registerCapability",
+            json!({"registrations":[{"id":"folders","method":"workspace/didChangeWorkspaceFolders","registerOptions":{}}]})
+        )).unwrap();
+        assert_eq!(response, serde_json::Value::Null);
+    }
+
     /// #37: stderr tracing-level tokens map to the matching OUTPUT level, while
     /// words deeper in the line and unstructured chatter stay Info.
     #[test]
@@ -2624,6 +2636,7 @@ mod tests {
                 &config,
                 &root,
                 ClientCapabilities::default(),
+                None,
                 None,
                 &[],
                 Arc::new(AtomicBool::new(false)),

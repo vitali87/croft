@@ -600,6 +600,7 @@ impl WorkerState {
                         root,
                         caps,
                         self.settings.get(config.name),
+                        self.eslint.defaults(config.name, root),
                         &extra_path,
                         refresh,
                         inlay_refresh,
@@ -776,6 +777,7 @@ impl WorkerState {
                 .for_language(key.0)
                 .iter()
                 .filter(|c| !running_names.contains(c.name))
+                .filter(|c| self.eslint.allowed(c.name, &key.1))
                 .cloned()
                 .map(ServerConfig::with_user_args)
                 .collect();
@@ -957,6 +959,7 @@ impl WorkerState {
                 .registry
                 .for_language(server_lang)
                 .iter()
+                .filter(|c| self.eslint.allowed(c.name, root))
                 .cloned()
                 .map(ServerConfig::with_user_args)
                 .collect();
