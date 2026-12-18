@@ -76,7 +76,7 @@ src/
 │   ├── worktrees.rs      lanes and pull-request checkouts in worktrees of their own, and when one is kept
 ├── magic.rs              content-based format detection: a magic-byte signature table (images, PDF, zip family, gzip, xz, bzip2, zstd, tar, SQLite) used as the SECOND routing hint in `Editor::open` — extension first, sniffing decides when it gave no answer or lied
 ├── markdown.rs           rendered Markdown preview (Cmd/Ctrl+Shift+V): pulldown-cmark events to styled ratatui lines, tree-sitter fenced code, inline local images; pure, the editor holds the state
-├── media.rs              audio/video info view for `.mp3`/`.wav`/`.flac`/`.m4a`/`.mp4`/`.m4v`/`.mov`: pure-Rust header parsers over a bounded head read, never decoding streams, rendered as a markdown card with an optional ffmpeg poster frame
+├── media.rs              audio/video info cards from bounded header reads, optional ffprobe stream details and ffmpeg posters
 ├── mem_relief.rs         hands freed heap back to the OS (`malloc_trim` on glibc, zone pressure relief on macOS) once the resident size has grown well past its low-water mark, which starts at launch so a restored tab's parse peak is not kept; a release that frees little backs off rather than repeating every tick
 ├── merge.rs              merge-conflict marker scanning into ConflictBlocks plus Accept Current / Incoming / Both splicing; the editor caches blocks per `edit_seq`, Cmd+. opens the resolve picker, F7/Shift+F7 walk blocks, and "Complete Merge" refuses while any remain
 ├── merge_editor.rs       three-way merge editor (`MergeView`): diffs base→ours and base→theirs, clusters overlapping hunks, auto-resolves one-sided ones; the Result IS the host editor's ordinary buffer, so LSP, undo and save need nothing special
@@ -1744,11 +1744,11 @@ Data-driven MCP registration. `contributed_commands_in_dir()` does eager palette
 
 ### media.rs
 
-An audio/video info view for `.mp3`, `.wav`, `.flac`, `.m4a`, `.mp4`, `.m4v` and `.mov`.
+The audio/video view recognizes MP3, WAV, FLAC, MP4/MOV, Matroska, WebM, Ogg (Vorbis or Opus), AVI, AAC, AIFF, M4B, 3GP and MPEG transport streams. The editor checks signatures on its existing read for misnamed files and distinguishes MPEG `.ts` from TypeScript (#1590).
 
 **Bounded header reads.** The Rust parsers read WAV fmt, FLAC STREAMINFO, MP3 ID3v2 tags and MPEG frames, and MP4/MOV `mvhd` and `tkhd` boxes. The movie reader follows validated 32-bit, 64-bit and to-end box lengths. It skips `mdat` and reads only fixed-size header fields, with a limit of 256 extra seeks. During startup, a miss in the first 512 KiB schedules the remaining probe after the first frame (#1111, #1112).
 
-**The card renders as markdown through the preview machinery**, with `doc_path` and media flags driving theme rebuilds. Video gets a hash-named ffmpeg poster frame when the tool exists on PATH, following the pdftoppm optional-tool pattern.
+**Stream details and video posters (#1590).** The first card uses header data, including MP4 sample types from `stsd`. A cancellable worker runs after the first frame. Optional `ffprobe` adds duration, bitrate and per-stream codecs, rates, sizes and languages. Optional `ffmpeg` extracts a cached poster. Both tools have time and output limits and accept local files in known formats. Closing or replacing the card cancels this work. The card uses the Markdown preview with `doc_path` and media flags for theme changes.
 
 **Junk wearing a media extension falls through to the binary path.**
 

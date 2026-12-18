@@ -1287,15 +1287,11 @@ impl Editor {
         Ok(())
     }
 
-    /// Media info view (#183): header-probed properties rendered as a
-    /// markdown card, with an ffmpeg poster frame when available. On the
-    /// launch path before the first frame, extra seeks past the 512 KiB head
-    /// window are deferred to a background job so startup stays non-blocking
-    /// (#1111).
+    /// Show the bounded Rust header card immediately. Any extra reads,
+    /// stream details and poster extraction run after the first frame.
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
-        let (info, needs_full_probe) =
-            crate::media::probe_deferred(path, crate::startup_gate::first_frame_pending())
-                .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        let (info, needs_full_probe) = crate::media::probe_deferred(path, true)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
         let (md_text, scratch) = Self::media_card_markdown(path, &info);
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(
@@ -1331,37 +1327,31 @@ impl Editor {
             has_tables,
             table_source: has_tables.then_some(md_text),
         });
-        if needs_full_probe {
-            let owned = path.to_path_buf();
-            self.media_probe = crate::jobs::Job::spawn(
-                "media-probe",
-                crate::jobs::Start::AfterFirstFrame,
-                move || {
-                    let info = crate::media::probe(&owned);
-                    (owned, info)
-                },
-            )
-            .ok();
-        }
+        let owned = path.to_path_buf();
+        self.media_probe = crate::jobs::Job::spawn_stoppable(
+            "media-probe",
+            crate::jobs::Start::AfterFirstFrame,
+            move |unwanted| {
+                let details = crate::media::details(&owned, info, needs_full_probe, unwanted);
+                (owned, details)
+            },
+        )
+        .ok();
         self.status = format!("Opened media info {}", path.display());
         Ok(())
     }
 
-    /// The media card's markdown and the scratch directory its poster
-    /// frame goes to: only video containers extract one, so audio
-    /// containers never touch the temp directory.
+    /// Use the worker's poster directory when resolving image paths.
     fn media_card_markdown(
         path: &Path,
         info: &crate::media::MediaInfo,
     ) -> (String, Option<PathBuf>) {
-        let scratch = if info.width.is_some() {
-            crate::paths::media_scratch_dir().ok()
-        } else {
-            None
-        };
-        let md_text =
-            crate::media::to_markdown(path, info, scratch.as_deref().unwrap_or(Path::new("")));
-        (md_text, scratch)
+        let scratch = info
+            .poster
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        (crate::media::to_markdown(path, info), scratch)
     }
 
     /// Apply a completed deferred media probe once it lands after the first
