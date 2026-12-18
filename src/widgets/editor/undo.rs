@@ -26,7 +26,7 @@ impl Snapshot {
             sel.anchor = map(sel.anchor);
             sel.head = map(sel.head);
         }
-        self.lines
+        std::sync::Arc::make_mut(&mut self.lines)
             .replace_range(s.at..s.at + s.deleted, &s.inserted);
         self.bytes = self.lines.heap_bytes();
         // No save so far wrote the peer's edit, which arrives only now.
@@ -159,7 +159,7 @@ impl Editor {
         let lines = PackedLines::from(&self.lines[..]);
         let bytes = lines.heap_bytes();
         Snapshot {
-            lines,
+            lines: std::sync::Arc::new(lines),
             bytes,
             final_newline: self.final_newline,
             cursor_row: self.cursor_row,

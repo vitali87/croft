@@ -243,7 +243,8 @@ enum EditKind {
 #[derive(Clone, Debug)]
 struct Snapshot {
     /// Packed (#1707): a step held as a `Vec<String>` cost twice its text.
-    lines: PackedLines,
+    /// Splits share this allocation until a peer rebases a step.
+    lines: std::sync::Arc<PackedLines>,
     /// Whether that text ended in a newline: a language server's edit can
     /// add or remove it (#911), and an undo brings it back with the text.
     final_newline: bool,
@@ -808,6 +809,9 @@ pub struct Editor {
     /// symbol-tab siblings. `None` = not (yet) mirrored with them, so this
     /// buffer is a copy that may predate them and never a mirror source.
     pub mirror_seq: Option<u64>,
+    /// Last revision this plain text view shared with another group.
+    /// Unlike a selection or scroll change, a line-ending change counts.
+    split_revision: Option<symbol_tabs::SplitRevision>,
     /// Id of this buffer's latest undo step (or undo/redo), 0 before any.
     /// A mirrored sibling takes one step per source step, so undo walks it
     /// back as far as the source's own undo would.
@@ -1258,6 +1262,7 @@ impl Editor {
             edit_seq: 0,
             symbol_view: None,
             mirror_seq: None,
+            split_revision: None,
             undo_step_id: 0,
             mirrored_step: None,
             mirror_caret: None,

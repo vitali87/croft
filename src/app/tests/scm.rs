@@ -7535,7 +7535,7 @@ fn unsaved_file_scm_diff_shows_buffer_reuses_tab_and_gates_hunk_actions() {
 fn scm_diff_finds_unsaved_copy_in_inactive_split_and_reuses_clean_tab() {
     let (_tmp, _f, mut app, idx) = scm_app_with_an_unsaved_modified_file();
     app.split_editor();
-    assert!(!app.editor.dirty, "the active group's copy is clean");
+    assert!(app.editor.dirty, "the split shares the live edits");
     app.open_source_control_entry(idx);
     let diff = app.editor.diff.as_ref().expect("a diff view is open");
     assert_eq!(

@@ -1193,7 +1193,7 @@ impl Editor {
         if self.has_non_text_view() || self.encoding != encoding {
             return;
         }
-        if before.lines == self.lines[..] {
+        if *before.lines == self.lines[..] {
             // Only the stamp moved (`touch`, a formatter with nothing to
             // do): no step that undoes to the same text.
             self.undo_stack = undo;

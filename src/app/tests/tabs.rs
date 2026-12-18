@@ -1125,6 +1125,274 @@ fn split_editor_directions_grid_geometry_and_guards() {
     }
 }
 
+/// #1020: Split Editor shares one live buffer across panes — unsaved edits
+/// appear in the new split immediately, edits in either pane mirror to the
+/// other, saving one clears the dirty flag and disk stamp on both (no
+/// self-inflicted disk conflict), and closing one split preserves the edits in
+/// the surviving pane.
+#[test]
+fn split_editor_shares_unsaved_edits_syncs_typing_and_avoids_save_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_py = tmp.path().join("app.py");
+    std::fs::write(
+        &app_py,
+        "def total(items):\n    s = 0\n    for i in items:\n        s += i\n    return s\n",
+    )
+    .unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.format_on_save = false;
+    app.editor.open_pinned(&app_py).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    // 1. Append an unsaved draft on line 2 before splitting.
+    app.editor.cursor_row = 1;
+    app.editor.cursor_col = app.editor.lines[1].chars().count();
+    type_keys(&mut app, "  # unsaved draft");
+    assert!(app.editor.dirty);
+
+    // 2. Split Editor: right pane must immediately show the unsaved draft.
+    app.split_editor();
+    assert!(app.editor.dirty, "split pane inherits dirty state");
+    assert_eq!(app.editor.lines[1], "    s = 0  # unsaved draft");
+
+    // 3. Edit line 5 in the right pane: left pane must immediately mirror it.
+    app.editor.cursor_row = 4;
+    app.editor.cursor_col = app.editor.lines[4].chars().count();
+    type_keys(&mut app, "  # edited on the right");
+    let left_lines = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .unwrap()
+        .lines
+        .clone();
+    assert_eq!(left_lines[1], "    s = 0  # unsaved draft");
+    assert_eq!(left_lines[4], "    return s  # edited on the right");
+
+    // 4. Save in the right pane: writes both edits and marks both panes clean.
+    app.save();
+    let on_disk = std::fs::read_to_string(&app_py).unwrap();
+    assert!(on_disk.contains("# unsaved draft"));
+    assert!(on_disk.contains("# edited on the right"));
+    assert!(!app.editor.dirty);
+    assert!(
+        !app.editor_layout.inactive_groups().next().unwrap().dirty,
+        "saving one split marks the sibling clean too"
+    );
+
+    // 5. Switch to the left pane and save (and edit + save): no disk conflict!
+    app.focus_editor_group(true);
+    app.save();
+    assert!(
+        !app.status.contains("changed on disk"),
+        "left pane must not conflict with right pane's save: {}",
+        app.status
+    );
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    type_keys(&mut app, "# header");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    app.save();
+    assert!(
+        !app.status.contains("changed on disk"),
+        "follow-up save on left pane must succeed cleanly: {}",
+        app.status
+    );
+    assert!(
+        std::fs::read_to_string(&app_py)
+            .unwrap()
+            .starts_with("# header\n")
+    );
+}
+
+/// Undo in either view continues the previous view's history. Cursor and
+/// scroll position stay local during typing in a different view.
+#[test]
+fn split_undo_redo_crosses_groups_without_moving_the_other_caret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "demo.txt", "first\nmiddle\nlast\n");
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.focus_pane(Pane::Editor);
+    type_keys(&mut app, "A");
+    app.editor.scroll = 1;
+    app.split_editor();
+    app.editor.cursor_row = 2;
+    app.editor.cursor_col = 4;
+    type_keys(&mut app, "B");
+    let other = app.editor_layout.inactive_groups().next().unwrap();
+    assert_eq!((other.cursor_row, other.cursor_col), (0, 1));
+    assert_eq!(other.scroll, 1);
+    assert_eq!(other.lines, ["Afirst", "middle", "lastB"]);
+    app.focus_editor_group(true);
+    let undo = key(KeyCode::Char('z'), KeyModifiers::SUPER);
+    let redo = key(
+        KeyCode::Char('z'),
+        KeyModifiers::SUPER | KeyModifiers::SHIFT,
+    );
+    app.handle_key(undo).unwrap();
+    assert_eq!(app.editor.lines, ["Afirst", "middle", "last"]);
+    app.focus_editor_group(false);
+    app.handle_key(undo).unwrap();
+    assert_eq!(app.editor.lines, ["first", "middle", "last"]);
+    assert_eq!(app.unsaved_count(), 0);
+    app.focus_editor_group(true);
+    app.handle_key(redo).unwrap();
+    assert_eq!(app.editor.lines, ["Afirst", "middle", "last"]);
+    app.focus_editor_group(false);
+    app.handle_key(redo).unwrap();
+    assert_eq!(app.editor.lines, ["Afirst", "middle", "lastB"]);
+    assert_eq!(app.unsaved_count(), 1);
+    assert!(!app.sync_symbol_views(), "idle sync does no work");
+    // A further split must first pick up an edit between ticks.
+    app.editor.insert_char('C');
+    app.split_editor();
+    assert_eq!(app.editor_layout.leaf_count(), 3);
+    assert!(
+        app.editor_layout
+            .inactive_groups()
+            .all(|g| g.lines == app.editor.lines)
+    );
+}
+
+/// A split carries the unsaved file's original stamp even if a different
+/// process already changed the copy on disk. A new file gets the same guard.
+#[test]
+fn split_inherits_disk_conflict_guard_and_pending_new_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.txt");
+    for new in [false, true] {
+        if new {
+            std::fs::remove_file(&file).unwrap();
+        } else {
+            std::fs::write(&file, "original").unwrap();
+        }
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.editor.open_new_pinned(&file).unwrap();
+        app.focus_pane(Pane::Editor);
+        type_keys(&mut app, "edit");
+        std::fs::write(&file, "another program wrote here").unwrap();
+        app.split_editor();
+        assert!(app.editor.dirty);
+        assert!(app.editor.disk_changed_externally());
+        app.save();
+        assert!(app.force_save_armed, "{}", app.status);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "another program wrote here"
+        );
+        assert!(app.editor_layout.inactive_groups().next().unwrap().dirty);
+    }
+}
+
+/// An EOL edit changes the bytes to save without moving the edit counter.
+#[test]
+fn split_shares_bom_line_endings_and_save_point() {
+    use crate::widgets::editor::LineEnding;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("demo.txt");
+    std::fs::write(&file, "\u{feff}one\ntwo").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&file).unwrap();
+    app.split_editor();
+    app.dispatch_menu_action(
+        MenuAction::SetLineEnding(LineEnding::Crlf),
+        tmp.path().to_path_buf(),
+    );
+    app.focus_editor_group(true);
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.eol, LineEnding::Crlf);
+    app.save_all();
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        "\u{feff}one\r\ntwo".as_bytes()
+    );
+    assert_eq!(app.unsaved_count(), 0);
+    assert!(
+        !app.editor_layout
+            .inactive_groups()
+            .next()
+            .unwrap()
+            .disk_changed_externally()
+    );
+}
+
+/// #1020: editing in a split pane and closing that pane with Cmd+W keeps the
+/// edits alive in the surviving pane instead of dropping them, and only prompts
+/// when closing the last surviving view.
+#[test]
+fn closing_an_edited_split_pane_preserves_edits_in_the_surviving_pane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("notes.txt");
+    std::fs::write(&f, "hello\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+
+    // Edit in the focused (right) split, then close it with Cmd+W.
+    type_keys(&mut app, "draft ");
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.pending_unsaved.is_none(),
+        "closing one of two mirrored views does not prompt because the other view holds the edits"
+    );
+    assert!(
+        !app.editor_layout.is_split(),
+        "split collapsed to surviving left pane"
+    );
+    assert!(app.editor.dirty, "surviving pane stays dirty");
+    assert_eq!(app.editor.lines[0], "draft hello");
+
+    // Closing the LAST view of the dirty file now prompts.
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.pending_unsaved.is_some(),
+        "closing the last view with unsaved edits prompts"
+    );
+}
+
+/// #1020: opening an already-dirty file in another split group via `open_at`
+/// shares the live unsaved buffer instead of replacing it with disk text.
+#[test]
+fn opening_a_dirty_file_in_another_group_shares_the_unsaved_buffer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.txt");
+    let b = tmp.path().join("b.txt");
+    std::fs::write(&a, "original\n").unwrap();
+    std::fs::write(&b, "other\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&a).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    app.editor.open_preview(&b).unwrap();
+    assert!(app.editor.find_buffer_tab(&a).is_none());
+
+    // Edit a.txt in the left group while right group holds b.txt.
+    app.focus_editor_group(true);
+    type_keys(&mut app, "LIVE ");
+    assert_eq!(app.editor.lines[0], "LIVE original");
+
+    // Focus right group and open a.txt there: must show "LIVE original", not
+    // overwrite left with stale disk "original".
+    app.focus_editor_group(false);
+    app.open_at(&a, 0, 0).unwrap();
+    assert_eq!(app.editor.lines[0], "LIVE original");
+    assert!(app.editor.dirty);
+    let left = app.editor_layout.inactive_groups().next().unwrap();
+    assert_eq!(left.lines[0], "LIVE original");
+    assert!(left.dirty);
+}
+
 /// #843, #1635: focusing left/right without a split is a no-op; opening a
 /// preview in a split replaces the duplicate in place; group focus swaps
 /// symmetrically without recording a Go Back location; closing the last tab
@@ -1427,10 +1695,15 @@ fn moving_duplicate_tab_into_group_merges_or_refuses_dirty_state() {
     {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = twin_groups(tmp.path());
-        type_keys(&mut app, "z");
-        app.focus_editor_group(false);
-        type_keys(&mut app, "y");
-        app.focus_editor_group(true);
+        // Ordinary typing is shared (#1020). Model edits which really
+        // arrived independently, before a tick could reconcile the views.
+        app.editor.insert_char('z');
+        app.editor_layout
+            .inactive_groups_mut()
+            .next()
+            .unwrap()
+            .insert_char('y');
+        app.sync_symbol_views();
         let before = two_groups(&app);
         app.dispatch_menu_action(MenuAction::MoveEditorRight, tmp.path().to_path_buf());
         assert_eq!(two_groups(&app), before, "nothing moved");
@@ -1806,6 +2079,11 @@ fn rename_targets_file_tab_over_diff_in_same_or_other_split_group() {
     app2.editor
         .open_head_diff_with_text(PathBuf::from("main.ts (HEAD)"), "greet(1);\n", &main2, true)
         .unwrap();
+    // The new split shares the dirty file. Leave the diff as this
+    // group's only view, with the real buffer in the other group.
+    let shared = app2.editor.find_buffer_tab(&main2).unwrap();
+    app2.request_close_tab(shared);
+    assert!(app2.pending_unsaved.is_none());
     assert_eq!(app2.editor.find_buffer_tab(&main2), None);
     let edits = greet_to_welcome(&main2);
     let baseline = app2.edit_seqs_in_every_group();
