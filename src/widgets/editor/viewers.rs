@@ -1996,7 +1996,6 @@ impl Editor {
                 let bytes = crate::sheet::serialize_delimited(data, delim, crlf, &original);
                 std::fs::write(&path, &bytes)
                     .map_err(|e| anyhow::anyhow!("Sheet save failed: {e}"))?;
-                view.dirty = false;
                 view.cell_edits.clear();
                 self.status = format!("Saved {}", path.display());
             }
@@ -2072,7 +2071,6 @@ impl Editor {
                 view.warning_revision = view.confirm_formulas.then_some(report.revision);
                 if report.formula_skipped.is_empty() && report.array_blocked.is_empty() {
                     view.cell_edits.clear();
-                    view.dirty = false;
                     self.status = format!(
                         "Saved {} ({} cell{})",
                         path.display(),
@@ -2094,7 +2092,6 @@ impl Editor {
                                 || report.array_blocked.contains(&address)
                         })
                     });
-                    view.dirty = true;
                     self.status = format!(
                         "Saved {} cell{}; {} formula cell{} kept ({}) - Cmd+S again overwrites the formulas",
                         report.written,
@@ -2136,6 +2133,7 @@ impl Editor {
                     .map(|(si, s)| (s.name.as_str(), si))
                     .collect();
                 let mut shown: std::collections::BTreeMap<usize, Vec<_>> = Default::default();
+                let mut skipped = Vec::new();
                 for (sheet_name, row_1based, col_1based, formula) in &report.cleared_formulas {
                     let Some(&si) = index.get(sheet_name.as_str()) else {
                         continue;
@@ -2149,17 +2147,24 @@ impl Editor {
                         continue;
                     };
                     let row = r.checked_sub(1);
-                    if row.is_some_and(|r| view.cell_edits.contains(&(si, r, c))) {
+                    if let Some(r) = row
+                        && view.cell_edits.contains(&(si, r, c))
+                    {
+                        skipped.push(((si, r, c), formula));
                         continue;
                     }
                     let display = crate::sheet::formula_display(formula);
                     shown.entry(si).or_default().push((row, c, display));
+                }
+                for (cell, formula) in skipped {
+                    view.refresh_undo_formula(cell, formula);
                 }
                 for (si, cells) in shown {
                     view.sheets[si].set_cells(cells);
                 }
             }
         }
+        view.saved_grid();
         self.overwrite_protected_armed = false;
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
@@ -2176,7 +2181,12 @@ impl Editor {
         let edit = view.editing.as_ref()?;
         let data = view.sheets.get(view.current_sheet)?;
         let (r, c) = (data.cur_row, data.cur_col);
-        (data.cell(r, c) != edit.value).then_some((view.current_sheet, r, c, edit.value.as_str()))
+        (data.cell_value(r, c) != edit.value).then_some((
+            view.current_sheet,
+            r,
+            c,
+            edit.value.as_str(),
+        ))
     }
 
     /// What hot exit and the update relaunch keep of a grid's unsaved
