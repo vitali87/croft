@@ -52,15 +52,13 @@ impl LspManager {
     /// position for start and end for a caret request). `diagnostics` are the
     /// app's diagnostics overlapping the range, forwarded as context so the
     /// server can attach fixes to them. Reply arrives via [`Self::drain_code_action`].
-    #[allow(clippy::too_many_arguments)]
     pub fn request_code_action(
         &mut self,
         path: PathBuf,
-        start_line: u32,
-        start_char: u32,
-        end_line: u32,
-        end_char: u32,
+        (start_line, start_char): (u32, u32),
+        (end_line, end_char): (u32, u32),
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
     ) -> u64 {
         self.send_request(|request_id| Cmd::RequestCodeAction {
             request_id,
@@ -70,6 +68,7 @@ impl LspManager {
             end_line,
             end_char,
             diagnostics,
+            only,
         })
     }
 
@@ -128,9 +127,15 @@ impl WorkerState {
         end_line: u32,
         end_char: u32,
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
         tx: &std_mpsc::Sender<CodeActionResult>,
     ) {
         let Some(doc) = self.docs.get(&path) else {
+            let _ = tx.send_to_ui(CodeActionResult {
+                request_id,
+                items: None,
+                unsupported: true,
+            });
             return;
         };
         let key = doc.client_key();
@@ -185,11 +190,21 @@ impl WorkerState {
                         Some(CodeActionProviderCapability::Options(opts)) if opts.resolve_provider == Some(true));
                     (client.requests(), can_resolve)
                 };
-                let resp = client.code_action(uri.clone(), range, diags).await;
+                let resp = client
+                    .code_action(uri.clone(), range, diags, only.as_deref())
+                    .await;
                 drop(client);
                 match resp {
-                    Ok(Some(r)) => {
+                    Ok(Some(mut r)) => {
                         any_ran = true;
+                        // Some servers ignore context.only. Never auto-apply an
+                        // unrelated quick fix, even if it is the first item.
+                        if let Some(kind) = only.as_deref() {
+                            r.retain(|item| {
+                                matches!(item, CodeActionOrCommand::CodeAction(a)
+                                if a.kind.as_ref().is_some_and(|k| kind_matches(k.as_str(), kind)))
+                            });
+                        }
                         combined.extend(code_action_items(&r, &server_name, can_resolve));
                     }
                     Ok(None) => any_ran = true,
@@ -234,6 +249,11 @@ impl WorkerState {
             return;
         };
         let Some(doc) = self.docs.get(&path) else {
+            let _ = tx.send_to_ui(CodeActionResult {
+                request_id,
+                items: None,
+                unsupported: true,
+            });
             return;
         };
         let key = doc.client_key();
@@ -301,6 +321,15 @@ impl WorkerState {
             }
         });
     }
+}
+
+/// A source kind includes its descendants (source.fixAll.eslint) but
+/// excludes similarly prefixed peers (source.fixAllOther).
+fn kind_matches(actual: &str, requested: &str) -> bool {
+    actual == requested
+        || actual
+            .strip_prefix(requested)
+            .is_some_and(|tail| tail.starts_with('.'))
 }
 
 /// Hide disabled actions, retain workspace edits in protocol order, and

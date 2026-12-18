@@ -500,6 +500,8 @@
 497 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
+500 | SourceAction | source_action | Source Action… |  | Shift+Alt+S | Shift+Alt+S |
+501 | OrganizeImports | organize_imports | Organize Imports |  | Shift+Alt+O | Shift+Alt+O |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

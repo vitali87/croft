@@ -776,6 +776,18 @@ impl App {
             }
             return;
         }
+        if key.modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT
+            && let KeyCode::Char(c @ ('o' | 'O' | 's' | 'S')) = key.code
+        {
+            if self.editor_is_text() {
+                self.start_source_action(if c.eq_ignore_ascii_case(&'o') {
+                    ActionMenu::OrganizeImports
+                } else {
+                    ActionMenu::Source
+                });
+            }
+            return;
+        }
         // VS Code "Quick Fix" (Cmd+. / Ctrl+.): code actions at the cursor.
         if is_quick_fix_key(key) {
             if self.editor_is_text() {

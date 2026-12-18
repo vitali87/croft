@@ -1803,6 +1803,7 @@ impl App {
         }
         crate::lsp::config::set_user_args(&p.lsp);
         self.format_on_save = p.format_on_save;
+        self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;

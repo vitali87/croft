@@ -298,6 +298,11 @@ const SETTINGS: &[SettingMap] = &[
         convert: as_bool,
     },
     SettingMap {
+        vscode: "editor.codeActionsOnSave",
+        croft: "code_actions_on_save",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.defaultFormatter",
         croft: "default_formatter",
         convert: as_string,
@@ -581,6 +586,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.commentLine", "toggle_line_comment"),
     ("editor.action.blockComment", "toggle_block_comment"),
     ("editor.action.quickFix", "quick_fix"),
+    ("editor.action.sourceAction", "source_action"),
+    ("editor.action.organizeImports", "organize_imports"),
     ("editor.action.peekDefinition", "peek_definition"),
     ("editor.action.referenceSearch.trigger", "peek_references"),
     ("editor.action.revealDefinition", "go_to_definition"),
