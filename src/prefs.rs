@@ -214,6 +214,18 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LanguagePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_spaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_indentation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_final_newline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_trailing_whitespace: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_final_newlines: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_save: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
@@ -227,6 +239,12 @@ pub struct LanguagePrefs {
 
 /// The [`LanguagePrefs`] keys: the settings a language block may set.
 pub const LANGUAGE_KEYS: &[&str] = &[
+    "tab_size",
+    "insert_spaces",
+    "detect_indentation",
+    "insert_final_newline",
+    "trim_trailing_whitespace",
+    "trim_final_newlines",
     "format_on_save",
     "format_on_type",
     "render_whitespace",
@@ -241,6 +259,41 @@ pub struct LspServerPrefs {
     /// Extra command-line arguments, after croft's own.
     #[serde(default)]
     pub args: Vec<String>,
+}
+
+/// Default indentation before language, detection and EditorConfig overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndentPrefs {
+    /// Default indentation width in spaces (VS Code's `editor.tabSize`, #1553).
+    /// Unset (`None`) keeps croft's language default (2 for YAML, 4 otherwise).
+    /// Overridden by a per-language `languages.<id>.tab_size`, detected file
+    /// indentation (when `detect_indentation` is true), `.editorconfig`, and
+    /// the status-bar indent picker.
+    #[serde(default)]
+    pub tab_size: Option<u32>,
+    /// Whether Tab inserts spaces (`true`, default) or a literal tab (`false`)
+    /// (VS Code's `editor.insertSpaces`, #1553). Overridden by per-language
+    /// overrides, detected file indentation (when `detect_indentation` is
+    /// true), `.editorconfig`, and the status-bar indent picker.
+    #[serde(default = "default_true")]
+    pub insert_spaces: bool,
+    /// Whether opening a file sniffs its existing indentation style and width
+    /// before falling back to `tab_size` / `insert_spaces` (VS Code's
+    /// `editor.detectIndentation`, #1553). On by default. Turning it off lets
+    /// `tab_size` and `insert_spaces` apply even to files that already have
+    /// indentation. `.editorconfig` still wins either way.
+    #[serde(default = "default_true")]
+    pub detect_indentation: bool,
+}
+
+impl Default for IndentPrefs {
+    fn default() -> Self {
+        Self {
+            tab_size: None,
+            insert_spaces: true,
+            detect_indentation: true,
+        }
+    }
 }
 
 /// The on-disk preferences document. New fields must default so an older
@@ -332,6 +385,9 @@ pub struct Prefs {
     /// #1499). Wins over `default_formatter` for that language.
     #[serde(default)]
     pub language_formatters: BTreeMap<String, String>,
+    /// Indentation defaults share the top-level JSON keys with the save settings.
+    #[serde(flatten)]
+    pub indentation: IndentPrefs,
     /// When true, every save ends the file with a newline (VS Code's
     /// `files.insertFinalNewline`, #1657). Off by default, matching VS Code;
     /// a `.editorconfig` `insert_final_newline` wins for its file.

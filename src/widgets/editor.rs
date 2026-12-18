@@ -57,6 +57,7 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
     position_after_span_edits, view_top_after_span_edits,
@@ -452,8 +453,12 @@ pub struct Editor {
     /// replaces the one under the caret instead of pushing it along. Mirrored
     /// from the app's single global switch, like `auto_close_pairs`.
     pub overwrite: bool,
-    /// The global on-save clean-ups (#1657), set by the app before each save.
+    /// The global/per-language on-save clean-ups (#1657, #1553), set by the app
+    /// before each save and when settings change.
     pub save_cleanup: SaveCleanup,
+    /// Configured indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), synced by the app per language.
+    pub indent_prefs: IndentPrefs,
     /// Auto-closing TAGS (VS Code's `html.autoClosingTags` /
     /// `javascript.autoClosingTags`, filling the "no tag auto-close" gap
     /// in `src/vscode_extensions.rs`): typing `>` at the end of an opening
@@ -1284,6 +1289,7 @@ impl Editor {
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
+            indent_prefs: IndentPrefs::default(),
             auto_close_tags: true,
             auto_pair_at: None,
             auto_closers: Vec::new(),

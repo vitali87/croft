@@ -194,6 +194,12 @@ pub fn typed_value(row: &Row, text: &str) -> Result<Value, String> {
 /// word an enum setting doesn't know, would otherwise be saved, reported as
 /// saved, and then ignored.
 pub fn check(prefs: &crate::prefs::Prefs, key: &str, value: &Value) -> Result<(), String> {
+    if key == "tab_size"
+        && !value.is_null()
+        && !value.as_u64().is_some_and(|n| (1..=16).contains(&n))
+    {
+        return Err(format!("{key} must be between 1 and 16"));
+    }
     let Ok(Value::Object(mut map)) = serde_json::to_value(prefs) else {
         return Ok(());
     };
@@ -538,6 +544,12 @@ mod tests {
         assert_eq!(check(&prefs, "code_scanning", &json!("prompt")), Ok(()));
         assert_eq!(check(&prefs, "terminal_rewind_mb", &json!(500)), Ok(()));
         assert_eq!(check(&prefs, "locale", &Value::Null), Ok(()));
+        for width in [json!(1), json!(16), Value::Null] {
+            assert_eq!(check(&prefs, "tab_size", &width), Ok(()));
+        }
+        for width in [json!(0), json!(17), json!(2.5), json!("two")] {
+            assert!(check(&prefs, "tab_size", &width).is_err());
+        }
     }
 
     /// #612, #1555, #2904: `set_key` updates, inserts, and removes (`null`) keys
