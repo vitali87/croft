@@ -443,7 +443,11 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 
 * Zoxide jump: the popup ranks directories by frecency and shares one database with the shell's `j` command.
 
-* If zoxide is missing, the popup offers to install it and add the shell hook, showing the exact command and rc file; nothing happens until you press `y`.
+* When zoxide is missing, press `y` in the jump popup to install it and add its `j` hook to the displayed shell file. Press `n` or `Esc` to leave both unchanged. The hook is marked `croft zoxide (managed)` in `~/.zshrc` or `~/.bashrc`.
+
+* On supported Linux and macOS hosts, croft checks the [zoxide 0.11.0 release](https://github.com/ajeetdsouza/zoxide/releases/tag/v0.11.0) archive against the SHA-256 digest built into croft and installs the executable at `~/.croft/bin/zoxide`. On Termux it runs `pkg install -y zoxide`. An existing installation on `PATH` takes priority.
+
+* The popup remembers an install failure across launches for the current release and platform. Press `y` to retry. An existing file at the managed destination is left intact.
 
 * If zoxide is installed but your rc has no `zoxide init` line and its list is empty, the popup offers the hook alone, the same way.
 
