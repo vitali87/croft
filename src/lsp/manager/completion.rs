@@ -10,6 +10,11 @@ pub struct CompletionItem {
     pub detail: Option<String>,
     pub insert_text: Option<String>,
     pub filter_text: Option<String>,
+    /// Server ordering key, falling back to the label. Local suggestions
+    /// leave this empty to retain their proximity or snippet order.
+    pub sort_text: Option<String>,
+    pub deprecated: bool,
+    pub preselect: bool,
     pub kind: Option<CompletionItemKind>,
     /// The `insert_text` is a snippet body (`$1`/`$0` tab stops) rather than
     /// literal text: an LSP item with `insertTextFormat: Snippet`, or a user
@@ -543,6 +548,13 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         })
     });
     CompletionItem {
+        sort_text: Some(item.sort_text.unwrap_or_else(|| item.label.clone())),
+        deprecated: item.deprecated == Some(true)
+            || item
+                .tags
+                .as_ref()
+                .is_some_and(|tags| tags.contains(&lsp_types::CompletionItemTag::DEPRECATED)),
+        preselect: item.preselect == Some(true),
         label: item.label,
         detail,
         documentation,
