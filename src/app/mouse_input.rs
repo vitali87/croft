@@ -1140,6 +1140,9 @@ impl App {
             Bar::SourceControl => {
                 self.source_control.scroll_to_bar_y(row);
             }
+            Bar::RunDebug => {
+                self.run_debug.scroll_to_bar_y(row);
+            }
             Bar::Testing => {
                 self.testing.scroll_to_bar_y(row);
             }
@@ -2972,6 +2975,13 @@ impl App {
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if self.run_debug.debug_active
+                        && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
+                    {
+                        self.run_debug.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;
@@ -3856,7 +3866,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_down(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(3),
                         SidebarView::Extensions => self.extensions.scroll_down(3),
                         SidebarView::Testing => self.testing.scroll_down(3),
                         SidebarView::CodeQL => self.codeql.scroll_down(3),
@@ -3932,7 +3942,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_up(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(-3),
                         SidebarView::Extensions => self.extensions.scroll_up(3),
                         SidebarView::Testing => self.testing.scroll_up(3),
                         SidebarView::CodeQL => self.codeql.scroll_up(3),
