@@ -1802,6 +1802,10 @@ impl App {
             self.apply_theme_visuals(theme);
         }
         crate::lsp::config::set_user_args(&p.lsp);
+        self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
+        if let Some(manager) = &self.lsp.manager {
+            manager.configure(&self.lsp.settings);
+        }
         self.format_on_save = p.format_on_save;
         self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
