@@ -24,8 +24,9 @@ pub(super) type ColumnBoxCarets = (
 
 /// A single keystroke to fan out across every multi-cursor caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CaretEdit {
+pub(super) enum CaretEdit<'a> {
     Insert(char),
+    Paste(&'a str),
     Backspace,
     DeleteForward,
 }
@@ -480,11 +481,29 @@ impl Editor {
         self.recompute_highlights();
     }
 
+    /// A single paste is one undo step across all mirrors (#914).
+    pub(super) fn multi_insert_str(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.multi_apply(CaretEdit::Paste(&normalize_newlines(s)));
+        }
+    }
+
     /// Apply `edit` at the primary caret and every secondary caret as a
     /// single undo step, which a typed character extends when it continues
     /// a typing burst. Carets are processed bottom-to-top so an edit never
     /// shifts the coordinates of a caret still to be processed.
-    pub(super) fn multi_apply(&mut self, edit: CaretEdit) {
+    pub(super) fn multi_apply(&mut self, edit: CaretEdit<'_>) {
+        // A mirror is edited only by replacing or extending it. With no
+        // selection the caret is at its end. A deletion beyond the field
+        // would remove different surrounding text at each occurrence.
+        if let Some(session) = &self.snippet
+            && !self.selection.is_some_and(|s| s.has_area())
+            && (edit == CaretEdit::DeleteForward
+                || (edit == CaretEdit::Backspace
+                    && (self.cursor_row, self.cursor_col) <= session.current[0].anchor))
+        {
+            return;
+        }
         self.multi_vertical_goals.clear();
         // A Backspace right after a keystroke that paired at every caret
         // takes both sides of each empty pair, as one caret's does (#1597).
@@ -506,6 +525,7 @@ impl Editor {
         // records no undo step, as one caret's type-over does.
         if let CaretEdit::Insert(c) = edit
             && self.auto_close_pairs
+            && !self.snippet_active()
             && self.types_over_at_every_caret(c)
         {
             for (row, col) in self.caret_places() {
@@ -526,9 +546,11 @@ impl Editor {
         self.pin_on_edit();
         let kind = match edit {
             CaretEdit::Insert(_) => EditKind::MultiInsertChar,
-            CaretEdit::Backspace | CaretEdit::DeleteForward => EditKind::MultiEdit,
+            CaretEdit::Backspace | CaretEdit::DeleteForward | CaretEdit::Paste(_) => {
+                EditKind::MultiEdit
+            }
         };
-        if !burst {
+        if !burst || matches!(edit, CaretEdit::Paste(_)) {
             self.break_undo_coalescing();
         }
         self.push_undo(kind);
@@ -684,13 +706,15 @@ impl Editor {
     /// quote replaced every Ctrl+D selection and `)` doubled the closer.
     /// `pairs_armed` lets Backspace take both sides of an empty pair the
     /// last keystroke inserted. Returns true when a pair was inserted.
-    pub(super) fn apply_caret_edit_raw(&mut self, edit: CaretEdit, pairs_armed: bool) -> bool {
+    pub(super) fn apply_caret_edit_raw(&mut self, edit: CaretEdit<'_>, pairs_armed: bool) -> bool {
         match edit {
             CaretEdit::Insert(c) => {
                 if self.lines.is_empty() {
                     self.lines.push(String::new());
                 }
-                let action = match self.auto_close_pairs {
+                // Adjacent text can differ between mirrors. Insert the
+                // literal character everywhere, so the occurrences agree.
+                let action = match self.auto_close_pairs && !self.snippet_active() {
                     true => self.pair_action(c),
                     false => PairAction::Plain,
                 };
@@ -746,6 +770,9 @@ impl Editor {
                         self.auto_closers_seq = self.edit_seq;
                     }
                 }
+            }
+            CaretEdit::Paste(text) => {
+                self.insert_text_raw(text, crate::provenance::Seat::Me);
             }
             CaretEdit::Backspace => {
                 let row = self.cursor_row;
