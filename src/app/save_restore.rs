@@ -1356,6 +1356,9 @@ impl App {
     }
 
     pub(super) fn save(&mut self) {
+        if self.editor.diff.is_some() && self.save_diff_buffer() {
+            return;
+        }
         self.save_active_tab(true);
         // The saved text is every same-file tab's text: settle them now, so
         // none reads as dirty or as changed on disk before the next tick

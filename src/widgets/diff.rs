@@ -244,6 +244,9 @@ pub struct DiffData {
     /// refuse this view until a save (whose disk write rebuilds it) lines the
     /// two up again.
     pub right_is_unsaved: bool,
+    /// The text tab behind the editable column and the revision rendered
+    /// here. The tab alone owns undo history, dirty state and disk stamps.
+    pub(crate) right_buffer: Option<(u64, u64)>,
 
     /// The encoding both sides were decoded with: UTF-8 unless the file's tab
     /// was reopened with another (#1242). Hunk patches are built from the
@@ -347,6 +350,7 @@ pub const INTRALINE_REMOVED_BG: (u8, u8, u8) = (0x8c, 0x2f, 0x2f);
 pub const INTRALINE_ADDED_BG: (u8, u8, u8) = (0x2f, 0x7a, 0x45);
 
 impl DiffData {
+    #[cfg(test)]
     pub fn build(
         left_path: PathBuf,
         right_path: PathBuf,
@@ -370,7 +374,27 @@ impl DiffData {
         left_raw: Option<&str>,
         right_raw: Option<&str>,
     ) -> Self {
-        let (mut rows, coarse) = build_diff_rows_within(&left_lines, &right_lines, DIFF_DEADLINE);
+        Self::build_with_budget(
+            left_path,
+            right_path,
+            left_lines,
+            right_lines,
+            left_raw,
+            right_raw,
+            DIFF_DEADLINE,
+        )
+    }
+
+    fn build_with_budget(
+        left_path: PathBuf,
+        right_path: PathBuf,
+        left_lines: Vec<String>,
+        right_lines: Vec<String>,
+        left_raw: Option<&str>,
+        right_raw: Option<&str>,
+        budget: std::time::Duration,
+    ) -> Self {
+        let (mut rows, coarse) = build_diff_rows_within(&left_lines, &right_lines, budget);
         // `str::lines()` (the display split) strips `\r` and forgets whether
         // the file ended in a newline; record both so `hunk_patch` can emit
         // byte-exact lines and the `\ No newline at end of file` marker.
@@ -432,6 +456,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf,
@@ -479,6 +504,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf: Vec::new(),
@@ -539,6 +565,7 @@ impl DiffData {
                 nav_anchor: None,
                 left_is_git_head: false,
                 right_is_unsaved: false,
+                right_buffer: None,
 
                 text_encoding: encoding_rs::UTF_8,
                 left_crlf: Vec::new(),
@@ -738,6 +765,7 @@ impl DiffData {
             nav_anchor: None,
             left_is_git_head: false,
             right_is_unsaved: false,
+            right_buffer: None,
 
             text_encoding: encoding_rs::UTF_8,
             left_crlf: Vec::new(),
@@ -887,6 +915,88 @@ impl DiffData {
                 self.scroll_x = end - text_cols;
             }
         }
+    }
+
+    /// A raw patch can mention many files. Only whole-file comparisons
+    /// have a one-to-one mapping to a writable buffer (#1604).
+    pub fn right_is_editable(&self) -> bool {
+        !self.unified
+            && !self.right_path.as_os_str().is_empty()
+            && matches!(
+                self.source,
+                DiffSource::HeadVsWorking { .. }
+                    | DiffSource::FixedLeft { .. }
+                    | DiffSource::TwoFiles
+            )
+    }
+
+    pub fn is_editing_right(&self) -> bool {
+        self.right_is_editable() && self.selection.is_some_and(|s| s.side == DiffSide::Right)
+    }
+
+    /// Map through the visible alignment, including ignore-whitespace
+    /// modes. A deletion gap is not a position in the next line of text.
+    pub(crate) fn right_position(&self, row: usize, col: usize) -> Option<(usize, usize)> {
+        if self.right_lines.is_empty() {
+            return Some((0, 0));
+        }
+        let &right = match self.display_rows().get(row)? {
+            DiffRow::Equal { right, .. }
+            | DiffRow::Added { right }
+            | DiffRow::Replaced { right, .. } => right,
+            DiffRow::Removed { .. } => return None,
+        };
+        Some((right, col.min(self.right_lines[right].chars().count())))
+    }
+
+    pub(crate) fn right_display_row(&self, line: usize) -> usize {
+        self.display_rows()
+            .iter()
+            .position(|row| match row {
+                DiffRow::Equal { right, .. }
+                | DiffRow::Added { right }
+                | DiffRow::Replaced { right, .. } => *right == line,
+                DiffRow::Removed { .. } => false,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Keep the left snapshot byte-exact across right-side edits. Use
+    /// the same comparison, newline metadata and display lenses as opening
+    /// the diff, even when saving normalises line endings.
+    pub(crate) fn replace_right(&mut self, lines: Vec<String>, text: &str, dirty: bool) {
+        let mut left = String::new();
+        for (i, line) in self.left_lines.iter().enumerate() {
+            left.push_str(line);
+            if self.left_crlf.get(i) == Some(&true) {
+                left.push('\r');
+            }
+            if i + 1 < self.left_lines.len() || !self.left_no_final_nl {
+                left.push('\n');
+            }
+        }
+        // Keep pathological replacements out of the keystroke path.
+        // Save and Undo back to clean get the full comparison budget.
+        let budget = if dirty {
+            std::time::Duration::from_millis(12)
+        } else {
+            DIFF_DEADLINE
+        };
+        let mut next = Self::build_with_budget(
+            self.left_path.clone(),
+            self.right_path.clone(),
+            self.left_lines.clone(),
+            lines,
+            Some(&left),
+            Some(text),
+            budget,
+        );
+        next.carry_view_with_budget(self, budget);
+        next.source = std::mem::replace(&mut self.source, DiffSource::Static);
+        next.text_encoding = self.text_encoding;
+        next.left_stamp = self.left_stamp;
+        next.right_stamp = self.right_stamp;
+        *self = next;
     }
 
     pub fn start_selection(&mut self, side: DiffSide, row: usize, col: usize) {
@@ -1339,6 +1449,9 @@ impl DiffData {
     /// shared backend for the diff-pane › arrow and the F7 keybinding.
     pub fn jump_next_change(&mut self) {
         if let Some(row) = self.next_change_row_wrap(self.jump_anchor()) {
+            if self.is_editing_right() {
+                self.clear_selection();
+            }
             self.scroll_to_row(row);
             self.nav_anchor = Some(row);
         }
@@ -1348,6 +1461,9 @@ impl DiffData {
     /// back to the last. Backs the ‹ arrow and Shift+F7.
     pub fn jump_prev_change(&mut self) {
         if let Some(row) = self.prev_change_row_wrap(self.jump_anchor()) {
+            if self.is_editing_right() {
+                self.clear_selection();
+            }
             self.scroll_to_row(row);
             self.nav_anchor = Some(row);
         }
@@ -1420,7 +1536,11 @@ impl DiffData {
     /// the rows are unchanged) and the find needle. A rebuild must read as "the rows updated under
     /// me", never as "the tab reopened at the first hunk".
     pub fn carry_view_from(&mut self, old: &DiffData) {
-        self.set_whitespace_mode(old.ws_mode);
+        self.carry_view_with_budget(old, DIFF_DEADLINE);
+    }
+
+    fn carry_view_with_budget(&mut self, old: &DiffData, budget: std::time::Duration) {
+        self.set_whitespace_with_budget(old.ws_mode, budget);
         self.scroll = old.scroll.min(self.display_rows().len().saturating_sub(1));
         self.scroll_x = old.scroll_x;
         // The hunk-navigation anchor survives only while the rows are the
@@ -1565,6 +1685,10 @@ impl DiffData {
     /// Switch whitespace mode, recomputing the display alignment (#1014).
     /// [`Self::rows`] is never touched, so staging stays byte-exact.
     pub fn set_whitespace_mode(&mut self, mode: DiffWhitespace) {
+        self.set_whitespace_with_budget(mode, DIFF_DEADLINE);
+    }
+
+    fn set_whitespace_with_budget(&mut self, mode: DiffWhitespace, budget: std::time::Duration) {
         self.ws_mode = mode;
         self.display_rows = Self::normalised_rows(
             &self.rows,
@@ -1573,6 +1697,7 @@ impl DiffData {
             mode,
             self.unified,
             self.right_path.as_os_str().is_empty(),
+            budget,
         );
         let len = self.display_rows().len();
         self.right_to_raw.clear();
@@ -1664,6 +1789,7 @@ impl DiffData {
         mode: DiffWhitespace,
         unified: bool,
         right_path_empty: bool,
+        budget: std::time::Duration,
     ) -> Option<Vec<DiffRow>> {
         if mode == DiffWhitespace::Off || unified {
             return None;
@@ -1671,7 +1797,7 @@ impl DiffData {
         if !right_path_empty {
             let left_keys: Vec<_> = left.iter().map(|l| mode.key(l)).collect();
             let right_keys: Vec<_> = right.iter().map(|r| mode.key(r)).collect();
-            let (realigned, _) = build_diff_rows_within(&left_keys, &right_keys, DIFF_DEADLINE);
+            let (realigned, _) = build_diff_rows_within(&left_keys, &right_keys, budget);
             return Some(realigned);
         }
         // All hunks share one deadline. A large series of tiny patches
@@ -1701,7 +1827,7 @@ impl DiffData {
             }
             let l_keys: Vec<_> = ls.iter().map(|&idx| mode.key(&left[idx])).collect();
             let r_keys: Vec<_> = rs.iter().map(|&idx| mode.key(&right[idx])).collect();
-            let budget = DIFF_DEADLINE.saturating_sub(started.elapsed());
+            let budget = budget.saturating_sub(started.elapsed());
             let (sub, _) = build_diff_rows_within(&l_keys, &r_keys, budget);
             for row in sub {
                 out.push(match row {
