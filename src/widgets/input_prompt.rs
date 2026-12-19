@@ -41,6 +41,12 @@ pub enum InputPurpose {
     ArchiveExtract {
         member: String,
     },
+    /// Answer a Jupyter notebook kernel `input_request` (`input()`,
+    /// `getpass()`, `pdb`, #972).
+    NotebookInput {
+        path: PathBuf,
+        cell_id: String,
+    },
     /// Name a new worktree lane (#348): the typed value becomes the branch
     /// `agent/<slug>` and a sibling directory beside the repo.
     NewWorktreeLane,
@@ -520,6 +526,11 @@ impl InputPrompt {
     /// field is a no-op the caller treats as "keep waiting"). A confirm's
     /// answer is always the empty value.
     pub fn submit_value(&self) -> Option<String> {
+        // The kernel receives an exact line, including leading and trailing
+        // spaces and an empty response.
+        if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
+            return Some(self.value.clone());
+        }
         let v = self.value.trim();
         (self.allow_blank || self.confirm || !v.is_empty()).then(|| v.to_string())
     }
