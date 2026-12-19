@@ -2674,6 +2674,15 @@ impl App {
         if self.paste_into_popup(s) {
             return false;
         }
+        // A Debug Console paste is input for the adapter, even when it
+        // happens to look like a path. Enter is still required to run it.
+        if self.focus == Pane::Tree
+            && self.sidebar_view == SidebarView::RunDebug
+            && self.run_debug.debug_active
+        {
+            self.run_debug.insert_repl(s);
+            return false;
+        }
         // A focused comment-box reply field owns the paste while the editor
         // is focused: it is an input line, and the text must not reach the
         // buffer behind it.

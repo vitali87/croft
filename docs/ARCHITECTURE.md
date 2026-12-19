@@ -346,6 +346,7 @@ src/
 │   ├── session/         the debug session's feature files, beside session.rs; each file's `//!` doc says what it holds
 │   │   ├── breakpoints.rs       line, function and data breakpoints, what the adapter reports back, and Run to Cursor
 │   │   ├── child_sessions.rs    vscode-js-debug's `startDebugging` reverse request, the answer every reverse request needs, and opening the child
+│   │   ├── completions.rs       selected-frame console suggestions, adapter insertion text, and UTF-16 replacement ranges
 │   │   ├── events.rs            a raw DAP message classified into a `DapEvent`, the output worth showing, and why an adapter refused to start
 │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
 │   │   ├── inspection.rs        threads, the call stack, frame-scoped variable reads and writes, evaluate, and locals for inline values
@@ -514,6 +515,7 @@ src/
     ├── process_picker.rs centered selectable list of attachable Python 3.14+ processes for "Debug: Attach to Python Process"; selecting one has the App spawn `pdb -p <pid>` in a PTY
     ├── remote.rs        Remote (SSH) sidebar widget with empty-state hero illustration
     ├── run_debug.rs          Run and Debug sidebar widget: the Run button empty state, and when a session is live the call stack, expandable variables, watches and console results, a debug console and a `❯` REPL prompt; the App builds the rows and maps clicks back to frames and variables
+    ├── run_debug/repl.rs     in-memory workspace history, multiline paste and the Debug Console completion list
     ├── testing.rs            Testing sidebar widget: the test suite tree with pass/fail/skip glyphs, the Activity summary line, and the failing-test count feeding the beaker activity badge
     ├── scrollbar.rs     shared vertical- and horizontal-scrollbar geometry
     ├── search.rs        the Search view (query/replace/include/exclude inputs, results and Replace All): the `SearchPanel` type, its constructor and the types its parts share (`SearchField`, `SearchToggle`, `SearchProgress`); the engine it drives is `src/search.rs`; each feature lives in a file in `search/` below
@@ -1542,6 +1544,8 @@ Hand-curated "IN THIS RELEASE" highlights (feature or fix, glyph plus summary) s
 ### run_debug.rs
 
 The Run and Debug sidebar widget: an empty-state Run [filename] button, and when a session is live the paused-state tree (call stack, variables, watches and console results), a debug console of program output (soft-wrapped to the panel width by display columns, #867, and coloured by the program's own SGR sequences, which `ansi_text` turns into spans; other escapes are dropped, #1501; a line per newline the program printed, however the adapter cut its output into events, #932), and a `❯` REPL prompt. Every console line is also mirrored, as plain text, to the OUTPUT bus's "Debug Console" channel. The App builds the rows and maps clicks back to frames and variables.
+
+**Debug Console input (#1422).** The prompt keeps the last 100 distinct expressions per workspace in memory. Each history walk sets aside the draft and its caret. Line breaks and tabs remain in the pasted expression and display as single characters. The adapter receives one-based UTF-16 positions within the selected frame. Moving the caret, changing the input or leaving the frame invalidates the outstanding completion request.
 
 **The debug tree scrolls independently of the prompt (#962).** The last drawn page excludes the toolbar, wrapped console output and input field. It bounds wheel, page and scrollbar movement. A manual scroll keeps the row cursor in view so a refresh cannot snap the page back. Clicks in the same event batch still resolve against the last drawn rows and offset.
 

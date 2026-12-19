@@ -156,6 +156,17 @@ impl DapSession {
                         out.push(DapEvent::InspectionUpdated);
                     }
                 }
+                Some("completions") => {
+                    if let Some(request_seq) = msg.get("request_seq").and_then(Value::as_i64)
+                        && self.pending_completion == Some(request_seq)
+                    {
+                        self.pending_completion = None;
+                        out.push(DapEvent::Completions {
+                            request_seq,
+                            items: parse_completions(&msg),
+                        });
+                    }
+                }
                 Some("evaluate") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
                     if let Some((context, expression, inspection)) =
@@ -419,6 +430,7 @@ impl DapSession {
             DapEvent::Output { .. } => {}
             DapEvent::BreakpointsUpdated
             | DapEvent::InspectionUpdated
+            | DapEvent::Completions { .. }
             | DapEvent::Evaluated { .. }
             | DapEvent::ExceptionInfo { .. }
             | DapEvent::StepInTargets { .. }

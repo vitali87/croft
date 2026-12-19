@@ -21,6 +21,7 @@ use super::transport::DapTransport;
 
 mod breakpoints;
 mod child_sessions;
+mod completions;
 mod events;
 mod exceptions;
 mod inspection;
@@ -31,6 +32,8 @@ mod start_requests;
 mod stepping;
 use breakpoints::*;
 use child_sessions::*;
+pub use completions::Completion;
+use completions::*;
 pub use events::output_is_user_visible;
 use events::*;
 use exceptions::*;
@@ -104,6 +107,12 @@ pub enum DapEvent {
         /// Non-zero when the adapter returned a `variablesReference` whose
         /// children can be fetched with a `variables` request (#1405).
         variables_ref: i64,
+    },
+    /// Suggestions for the Debug Console. The prompt discards the response
+    /// if the user edited the text or moved the caret in the meantime.
+    Completions {
+        request_seq: i64,
+        items: Vec<Completion>,
     },
     /// A `setVariable` or `setExpression` request resolved (#976).
     VariableSet {
@@ -248,6 +257,8 @@ pub struct DapSession {
     /// In-flight `evaluate` requests: request `seq` -> (context, expression, inspection), so
     /// the response can be turned into an [`DapEvent::Evaluated`].
     pending_evals: std::collections::HashMap<i64, (String, String, u64)>,
+    /// Only the latest completion request for this frame can open the list.
+    pending_completion: Option<i64>,
     /// Distinguishes frames, including across simultaneous debug sessions.
     inspection: u64,
     pending_scopes: Option<i64>,

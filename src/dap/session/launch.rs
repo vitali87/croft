@@ -212,6 +212,7 @@ impl DapSession {
             variables: BTreeMap::new(),
             selected_frame: None,
             pending_var_refs: std::collections::HashMap::new(),
+            pending_completion: None,
             pending_evals: std::collections::HashMap::new(),
             inspection: 0,
             pending_scopes: None,

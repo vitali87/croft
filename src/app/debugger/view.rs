@@ -57,17 +57,45 @@ pub(in crate::app) fn push_variable_rows(
 impl App {
     pub(in crate::app) fn handle_run_debug_key(&mut self, key: KeyEvent) {
         // While a session is live the panel is a REPL: text edits the prompt and
-        // Enter evaluates it. Esc leaves the view. Tab and Shift+Tab hand the
-        // keys to the rows above (#2748), which have keys of their own.
+        // Enter evaluates it. Tab completes an expression when possible.
+        // Empty Tab and Shift+Tab hand the keys to the rows above (#2748).
         if self.run_debug.debug_active {
+            if is_clipboard_paste_key(key) {
+                if let Some(text) = self.clipboard_text() {
+                    self.run_debug.insert_repl(&text);
+                } else {
+                    self.status = "Clipboard is empty or unavailable".into();
+                }
+                return;
+            }
             if self.run_debug.row_cursor.is_some() {
                 self.handle_debug_rows_key(key);
                 return;
             }
+            if self.run_debug.repl_completion_key(key.code) {
+                return;
+            }
             match key.code {
                 KeyCode::Tab => {
-                    self.run_debug.enter_rows(false);
+                    if !self.run_debug.repl_input.trim().is_empty()
+                        && let Some(session) = self.debug.sessions.focused_mut()
+                        && let Some(seq) = session
+                            .complete_repl(&self.run_debug.repl_input, self.run_debug.repl_caret())
+                    {
+                        self.run_debug.await_repl_completions(seq);
+                    } else {
+                        self.run_debug.enter_rows(false);
+                    }
                 }
+                KeyCode::Up | KeyCode::Down => self
+                    .run_debug
+                    .recall_repl(&self.tree.root, key.code == KeyCode::Up),
+                KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
+                    self.run_debug.move_repl_caret(|_, _| 0)
+                }
+                KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => self
+                    .run_debug
+                    .move_repl_caret(|t, _| crate::line_edit::char_len(t)),
                 KeyCode::BackTab => {
                     self.run_debug.enter_rows(true);
                 }

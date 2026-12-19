@@ -358,6 +358,39 @@ fn start_debugging_and_reverse_request_protocol() {
     assert!(ok["message"].is_null());
 }
 
+/// DAP counts columns and replacement spans in UTF-16 units. Both
+/// one-based ranges and debugpy's zero-based ranges can start after a dot.
+#[test]
+fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
+    let req = completions_request("a\n🙂.it + 1", 6, 17);
+    assert_eq!(
+        req["arguments"],
+        json!({"frameId":17,"text":"a\n🙂.it + 1","line":2,"column":6})
+    );
+    for start in [3, 4] {
+        let items = parse_completions(&json!({"success":true,"body":{"targets":[
+            {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
+            {"label":""},{"type":"field"}
+        ]}}));
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].apply("a\n🙂.it + 1", 6),
+            Some(("a\n🙂.items() + 1".into(), 10))
+        );
+    }
+    let suffix =
+        parse_completions(&json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}));
+    assert_eq!(suffix[0].apply("it+1", 2), Some(("items+1".into(), 5)));
+    let bad = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"bad","start":2,"length":1}]}}),
+    );
+    assert_eq!(bad[0].apply("🙂", 1), None);
+    assert!(
+        parse_completions(&json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}))
+            .is_empty()
+    );
+}
+
 /// Builds control, exception-filter, stack-trace, evaluate, and step-in-target
 /// messages and parses evaluate and step-in-target responses (#1543).
 #[test]

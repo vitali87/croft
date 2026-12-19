@@ -3029,6 +3029,11 @@ impl App {
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
                     if self.run_debug.debug_active
+                        && self.run_debug.repl_completion_click(m.column, m.row)
+                    {
+                        return;
+                    }
+                    if self.run_debug.debug_active
                         && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
                     {
                         self.run_debug.scroll_to_bar_y(m.row);
