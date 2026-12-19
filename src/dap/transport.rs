@@ -801,6 +801,64 @@ while True:
         assert_eq!(seen.debuggee, Some(77), "an unmarked pid is local");
     }
 
+    /// #1390: Stop must end a running Python worker as well as the
+    /// launched parent. The child reports both PIDs once it is executing.
+    /// Bound its lifetime even if a regression prevents disconnection.
+    #[test]
+    #[ignore = "requires ~/.croft/debug-venv (uv + debugpy on CPython 3.14)"]
+    fn disconnect_stops_debugpy_parent_and_python_worker() {
+        let _one = TEARDOWN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let py = crate::dap::install::ensure_debug_venv().expect("provision debug venv");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let script = root.join("work.py");
+        let marker = root.join("work.py.started");
+        std::fs::write(
+            &script,
+            r#"import subprocess, sys
+worker = """
+import os, sys, time
+from pathlib import Path
+Path(sys.argv[1]).write_text(f"{os.getppid()} {os.getpid()}")
+time.sleep(30)
+"""
+subprocess.run([sys.executable, "-c", worker, sys.argv[0] + ".started"], timeout=40)
+"#,
+        )
+        .unwrap();
+        let mut session = crate::dap::session::DapSession::launch(
+            &py.to_string_lossy(),
+            &["-m".into(), "debugpy.adapter".into()],
+            &root,
+            &script,
+            &py,
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        let mut pids = Vec::new();
+        crate::test_budget::await_spawned(
+            std::time::Duration::from_secs(10),
+            "the worker to start",
+            || {
+                session.poll();
+                pids = std::fs::read_to_string(&marker)
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|v| v.parse::<i32>().ok())
+                    .collect();
+                pids.len() == 2
+            },
+        );
+        assert!(pids.iter().all(|&p| p > 1 && running(p)));
+        session.disconnect();
+        drop(session);
+        join_teardowns();
+        for pid in pids {
+            assert!(ends_soon(pid), "process {pid} outlived Stop Debugging");
+        }
+    }
+
     /// #1536: Stop Debugging sends `disconnect` and drops without blocking the UI;
     /// an answering adapter gets to end its debuggee, and a silent adapter is killed
     /// along with its reported debuggee after the grace period.

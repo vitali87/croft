@@ -986,7 +986,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 * A `cppdbg` configuration's `environment` and `stopAtEntry` map to `env` and `stopOnEntry`; its gdb-only keys (`MIMode`, `miDebuggerPath`, `setupCommands`, …) have no effect.
 
-* A Python session steps through your own code only unless the configuration sets `"justMyCode": false`.
+* A Python session steps through your own code only unless the configuration sets `"justMyCode": false`. Python launches and Debug Test default to `"subProcess": false` so workers can run while you debug the parent. Breakpoints apply to the parent. Croft passes through an explicit `"subProcess": true`, but cannot attach to the children automatically, so they may wait for a debugger.
 
 * A background `preLaunchTask` (such as `tsc --watch` with `$tsc-watch`) keeps running after its first build.
 

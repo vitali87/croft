@@ -492,11 +492,12 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(default_req["arguments"]["justMyCode"], true);
+    assert_eq!(default_req["arguments"]["subProcess"], false);
 
     let lib_req = debugpy_request(
         &resolve(
             &config(
-                r#"[{ "name": "API", "type": "python", "program": "/p/api.py", "justMyCode": false }]"#,
+                r#"[{ "name": "API", "type": "python", "program": "/p/api.py", "justMyCode": false, "subProcess": true }]"#,
             ),
             &ctx(),
         )
@@ -504,6 +505,7 @@ fn debugpy_launch_request_options_and_interpreter_selection() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(lib_req["arguments"]["justMyCode"], false);
+    assert_eq!(lib_req["arguments"]["subProcess"], true);
 
     let full = debugpy_request(
         &resolve(
@@ -579,6 +581,7 @@ fn debugpy_attach_connect_address_and_negative_cases() {
         Path::new("/venv/bin/python"),
     );
     assert_eq!(attach_req["command"], "attach");
+    assert!(attach_req["arguments"].get("subProcess").is_none());
     assert_eq!(attach_req["arguments"]["connect"]["port"], 5678);
     assert_eq!(attach_req["arguments"]["connect"]["host"], "127.0.0.1");
 
@@ -681,6 +684,7 @@ fn debug_test_config_discovery_and_pytest_overlay() {
     )
     .unwrap();
     assert_eq!(with_debug_test_config(base.clone(), &empty), base);
+    assert_eq!(base["arguments"]["subProcess"], false);
 }
 
 /// Builds LLDB launch/attach requests (KV env, string pid, program/`waitFor`,
