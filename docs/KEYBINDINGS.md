@@ -1069,6 +1069,9 @@ The panel's rows take the keys too, as VS Code's VARIABLES, WATCH and CALL STACK
 | `Delete` (`Cmd+Backspace` on a Mac) | Stop watching a WATCH row, or remove a BREAKPOINTS row. Plain `Backspace` edits the prompt, as typing does |
 | `Shift+F10` / Menu key | The row's right-click menu: Copy Value, Copy as Expression, Add to Watch, Remove Expression, Copy Call Stack |
 
+* Click a structured watch or use `Enter` or `→` to expand it. Hover to read the full value. Expanded watches reopen at the next pause.
+* CONSOLE RESULTS holds the last 32 distinct object expressions at this pause. Expand one to inspect its children without running the command again. Leaving the frame clears these rows and keeps the console transcript.
+
 * Program output keeps its colours (pytest `--color=yes`, chalk, coloured logging) and long lines wrap to the panel's width. The OUTPUT channel shows it at full width, without colour codes.
 
 * The gutter breakpoint menu does not move the cursor.

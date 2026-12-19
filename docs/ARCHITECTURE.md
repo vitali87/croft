@@ -513,7 +513,7 @@ src/
     ├── ports.rs              the panel group's PORTS tab: the registry of detected loopback ports with a `⇄ host` marker for forwarded remote ports; pure widget, App runs open/forward/copy/stop, and `reconcile_live` compares against every loopback listener, never the pane-subtree scan
     ├── process_picker.rs centered selectable list of attachable Python 3.14+ processes for "Debug: Attach to Python Process"; selecting one has the App spawn `pdb -p <pid>` in a PTY
     ├── remote.rs        Remote (SSH) sidebar widget with empty-state hero illustration
-    ├── run_debug.rs          Run and Debug sidebar widget: the Run button empty state, and when a session is live the call stack, expandable variables, WATCH, a debug console and a `❯` REPL prompt; the App builds the rows and maps clicks back to frames and variables
+    ├── run_debug.rs          Run and Debug sidebar widget: the Run button empty state, and when a session is live the call stack, expandable variables, watches and console results, a debug console and a `❯` REPL prompt; the App builds the rows and maps clicks back to frames and variables
     ├── testing.rs            Testing sidebar widget: the test suite tree with pass/fail/skip glyphs, the Activity summary line, and the failing-test count feeding the beaker activity badge
     ├── scrollbar.rs     shared vertical- and horizontal-scrollbar geometry
     ├── search.rs        the Search view (query/replace/include/exclude inputs, results and Replace All): the `SearchPanel` type, its constructor and the types its parts share (`SearchField`, `SearchToggle`, `SearchProgress`); the engine it drives is `src/search.rs`; each feature lives in a file in `search/` below
@@ -1541,9 +1541,11 @@ Hand-curated "IN THIS RELEASE" highlights (feature or fix, glyph plus summary) s
 
 ### run_debug.rs
 
-The Run and Debug sidebar widget: an empty-state Run [filename] button, and when a session is live the paused-state tree (call stack, expandable variables, WATCH), a debug console of program output (soft-wrapped to the panel width by display columns, #867, and coloured by the program's own SGR sequences, which `ansi_text` turns into spans; other escapes are dropped, #1501; a line per newline the program printed, however the adapter cut its output into events, #932), and a `❯` REPL prompt. Every console line is also mirrored, as plain text, to the OUTPUT bus's "Debug Console" channel. The App builds the rows and maps clicks back to frames and variables.
+The Run and Debug sidebar widget: an empty-state Run [filename] button, and when a session is live the paused-state tree (call stack, variables, watches and console results), a debug console of program output (soft-wrapped to the panel width by display columns, #867, and coloured by the program's own SGR sequences, which `ansi_text` turns into spans; other escapes are dropped, #1501; a line per newline the program printed, however the adapter cut its output into events, #932), and a `❯` REPL prompt. Every console line is also mirrored, as plain text, to the OUTPUT bus's "Debug Console" channel. The App builds the rows and maps clicks back to frames and variables.
 
 **The debug tree scrolls independently of the prompt (#962).** The last drawn page excludes the toolbar, wrapped console output and input field. It bounds wheel, page and scrollbar movement. A manual scroll keeps the row cursor in view so a refresh cannot snap the page back. Clicks in the same event batch still resolve against the last drawn rows and offset.
+
+**Object handles last for one frame (#1405).** Variables, watches and structured console results use the same child rows. Each open watch follows its expression to the next stop and requests children using the new handle. Console results keep up to 32 distinct expressions for the current pause, newest first. Expanding a result requests its children without evaluating the command again. Hover hints follow the last painted row through a refresh or scroll.
 
 **WATCH is frame-relative.** Session-scoped expressions are re-evaluated on every stop via DAP `evaluate` with context `watch`, against the SELECTED frame. The stop selects the top frame, and clicking a call-stack frame re-evaluates every watch against that frame.
 

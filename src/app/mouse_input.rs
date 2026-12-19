@@ -50,15 +50,21 @@ impl App {
     /// the pointer rather than a control's name: a Search result row shows
     /// its file's full path (#2008), and a PROBLEMS row shows its full message
     /// and location so long truncated diagnostics stay readable (#1104).
+    /// Debugger rows also show the full variable, watch or console result.
     pub(super) fn ui_tooltip_text_at(
         &self,
         col: u16,
         row: u16,
     ) -> Option<std::borrow::Cow<'static, str>> {
-        self.search_result_hint_at(col, row)
+        self.row_hint_at(col, row)
             .map(Into::into)
-            .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+    }
+
+    fn row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        self.search_result_hint_at(col, row)
+            .or_else(|| self.debug_row_hint_at(col, row))
+            .or_else(|| self.problem_row_hint_at(col, row))
     }
 
     /// Full message, source/code, and location for the PROBLEMS diagnostic row
@@ -82,6 +88,46 @@ impl App {
             format!("{file}:{}:{} ({source})", item.line + 1, item.col + 1)
         };
         Some(format!("{}\n{meta}", item.message))
+    }
+
+    /// The full value of a Watch, REPL result, or Variable row under
+    /// `(col, row)` in the active Run and Debug panel (#1405), so values
+    /// clipped by the narrow sidebar can still be read in full on hover.
+    pub(super) fn debug_row_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        use crate::widgets::run_debug::DebugRowKind;
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::RunDebug
+            && self.run_debug.debug_active
+            && rect_contains(self.run_debug.last_area, col, row)
+            && !rect_contains(self.run_debug.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        if self.run_debug.debug_control_painted_at(col, row).is_some() {
+            return None;
+        }
+        if self
+            .run_debug
+            .watch_remove_at(col, row, &self.watch_exprs)
+            .is_some()
+        {
+            return Some(String::from("Remove Expression"));
+        }
+        let idx = self.run_debug.debug_row_at(row)?;
+        match &self.run_debug.debug_rows.get(idx)?.kind {
+            DebugRowKind::Watch {
+                expression,
+                value,
+                available: true,
+                pending: false,
+                ..
+            } => Some(format!("{expression} = {value}")),
+            DebugRowKind::ReplResult {
+                expression, value, ..
+            } => Some(format!("❯ {expression} = {value}")),
+            DebugRowKind::Variable { name, value, .. } => Some(format!("{name} = {value}")),
+            _ => None,
+        }
     }
 
     /// The full path of the Search result row under `(col, row)` (#2008):
@@ -216,7 +262,7 @@ impl App {
         })
     }
 
-    /// Read the hint again when the Search or Problems list changed under a
+    /// Read the hint again when Search, Problems or Run and Debug changed under a
     /// resting pointer (#2008, #1104): rows move as hits/diagnostics arrive or
     /// the list scrolls by wheel, key or scrollbar, so a hint naming the old
     /// row would mislabel the row there now. A changed hint waits out its own
@@ -236,7 +282,18 @@ impl App {
         );
         let problems_changed =
             std::mem::replace(&mut self.problems_hint_view, problems_shown) != problems_shown;
-        if !search_changed && !problems_changed {
+        let debug_shown = (
+            self.run_debug.hint_revision,
+            self.run_debug.last_debug_scroll,
+            self.run_debug.last_debug_rows_shown,
+            self.run_debug.last_debug_row_y0,
+            self.show_tree
+                && self.sidebar_view == SidebarView::RunDebug
+                && self.run_debug.debug_active,
+        );
+        let debug_changed =
+            std::mem::replace(&mut self.debug_hint_view, debug_shown) != debug_shown;
+        if !search_changed && !problems_changed && !debug_changed {
             return false;
         }
         let Some((col, row)) = self.pointer_cell else {
@@ -249,10 +306,8 @@ impl App {
             && rect_contains(popup.last_area, col, row)
         {
             let (ac, ar) = popup.anchor;
-            let anchor_label: Option<std::borrow::Cow<'static, str>> = self
-                .search_result_hint_at(ac, ar)
-                .or_else(|| self.problem_row_hint_at(ac, ar))
-                .map(Into::into);
+            let anchor_label: Option<std::borrow::Cow<'static, str>> =
+                self.row_hint_at(ac, ar).map(Into::into);
             if anchor_label == self.ui_tooltip_label {
                 return false;
             }
@@ -260,9 +315,7 @@ impl App {
             self.ui_tooltip_label = None;
             return self.ui_tooltip.take().is_some();
         }
-        let row_hint = self
-            .search_result_hint_at(col, row)
-            .or_else(|| self.problem_row_hint_at(col, row));
+        let row_hint = self.row_hint_at(col, row);
         let on_row = row_hint.is_some();
         let label = row_hint
             .map(Into::into)
