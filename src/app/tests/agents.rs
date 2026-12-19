@@ -4872,6 +4872,37 @@ fn show_thinking_follows_the_reasoning_as_it_streams_in() {
     );
 }
 
+/// What lies under the Show Thinking window is not hovered: a pointer moving
+/// over it arms no tooltip for the editor text behind it.
+#[test]
+fn nothing_under_the_thinking_popup_is_hovered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, "one\ntwo\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_in_new_tab(&file).unwrap();
+    app.focus_pane(Pane::Editor);
+    draw(&mut app, 120, 40);
+    app.pair.thinking = (0..80).map(|n| format!("line {n}\n")).collect();
+    app.show_navigator_thinking();
+    draw(&mut app, 120, 40);
+    let area = app.thinking_popup.as_ref().unwrap().last_area;
+    // Arm the dwell as if the pointer had rested on the text, then move
+    // inside the window.
+    app.hover
+        .dwell
+        .on_move(std::time::Instant::now(), area.x + 3, area.y + 3);
+    assert!(app.hover.dwell.is_armed());
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Moved,
+        column: area.x + 4,
+        row: area.y + 3,
+        modifiers: KeyModifiers::empty(),
+    });
+    assert!(!app.hover.dwell.is_armed(), "no hover under the window");
+    assert!(app.hover.popup.is_none());
+}
+
 /// The editor's caret is hidden while the reasoning popup is open; its `↓ N more lines` note is
 /// a button that jumps to the last line and follows the text again.
 #[test]
