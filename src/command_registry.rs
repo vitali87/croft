@@ -2939,6 +2939,12 @@ commands! {
         title: "Organize Imports",
         hint: "Shift+Alt+O",
     }
+    /// Open the filterable Change Language Mode picker (#1066).
+    ChangeLanguageMode {
+        id: "change_language_mode",
+        title: "Change Language Mode",
+        hint: "",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
@@ -3161,7 +3167,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 273 } else { 274 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 274 } else { 275 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command

@@ -1008,7 +1008,7 @@ fn file_association_updates_relanguage_tabs_respect_hand_picks_and_reroute_lsp()
 
     std::fs::write(tmp.path().join("c.tpl"), "<u>z</u>\n").unwrap();
     app.editor.open_pinned(&tmp.path().join("c.tpl")).unwrap();
-    app.dispatch_menu_action(MenuAction::SetLanguage(None), tmp.path().to_path_buf());
+    app.set_editor_language("plaintext");
 
     let rs = tmp.path().join("d.rs");
     std::fs::write(&rs, "fn main() {}\n").unwrap();

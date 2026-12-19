@@ -180,8 +180,8 @@ impl App {
         self.sync_lsp();
         let primary = self
             .lsp_doc_tabs()
-            .find(|t| t.path.as_deref() == Some(path))
-            .map(|t| t.tab_id);
+            .find(|(t, _)| t.path.as_deref() == Some(path))
+            .map(|(t, _)| t.tab_id);
         let held = buffer_id.is_some() && primary != buffer_id;
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
@@ -499,7 +499,14 @@ impl App {
         // answers every request with no edits (#1511), which is not "already
         // formatted". Another formatter's empty reply is its own answer.
         let shfmt_missing = server == Some(BASH_SERVER)
-            && path.as_deref().is_some_and(is_shell_script)
+            && path.as_deref().is_some_and(|path| {
+                self.lsp_doc_tabs()
+                    .find(|(tab, _)| tab.path.as_deref() == Some(path))
+                    .map_or_else(
+                        || is_shell_script(path),
+                        |(_, lang)| lang == crate::lsp::Language::BASH,
+                    )
+            })
             && !tool_on_path("shfmt", self.tool_search_path.as_deref());
         if unsupported {
             self.status = if selection {

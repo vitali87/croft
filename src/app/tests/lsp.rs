@@ -6237,3 +6237,207 @@ sed -e "s/\"/'/g" -e 's/;$//'
         "b.ts must remain unwritten until its own formatter answers"
     );
 }
+
+#[test]
+fn the_outline_and_save_formatter_follow_language_mode_without_an_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(
+        root.path(),
+        "run",
+        "#!/usr/bin/env python3\ndef deploy():\n    pass\n",
+    );
+    let path = app.editor.path.clone().unwrap();
+    app.language_formatters
+        .insert("python".into(), "example.format".into());
+    for choice in ["auto", "plaintext", "python"] {
+        app.set_editor_language(choice);
+        app.sync_lsp();
+        app.sync_outline();
+        let python = choice != "plaintext";
+        assert_eq!(
+            app.outline.symbols().iter().any(|s| s.name == "deploy"),
+            python,
+            "outline for {choice}"
+        );
+        assert_eq!(
+            app.foreign_formatter_for_path(&path, false).is_some(),
+            python
+        );
+    }
+}
+
+/// #1066: extensionless shebang scripts and shell dotfiles highlight and sync
+/// to the matching language server automatically; picking a language via the
+/// filterable Change Language Mode picker re-routes the LSP layer as well.
+#[test]
+fn shebang_dotfiles_manual_override_and_filterable_language_picker() {
+    use crate::highlight::LangKind;
+    use crate::lsp::Language;
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let py_script = tmp.path().join("run");
+    let sh_script = tmp.path().join("deploy");
+    let bashrc = tmp.path().join(".bashrc");
+    let plain_script = tmp.path().join("no_shebang");
+    std::fs::write(&py_script, "#!/usr/bin/env python3\nimport sys\n").unwrap();
+    std::fs::write(&sh_script, "#!/bin/bash\nset -euo pipefail\necho \"$1\"\n").unwrap();
+    std::fs::write(&bashrc, "export PATH=$HOME/bin:$PATH\n").unwrap();
+    std::fs::write(&plain_script, "echo hello\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    // 1. Shebang Python script -> Python highlighting + Python LSP open.
+    assert!(app.open_file_at_launch(&py_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&py_script),
+        Some(Some(Language::PYTHON))
+    );
+
+    // 2. Shebang Bash script -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&sh_script));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&sh_script),
+        Some(Some(Language::BASH))
+    );
+
+    // 3. Shell dotfile `.bashrc` -> Shell Script highlighting + Bash LSP open.
+    assert!(app.open_file_at_launch(&bashrc));
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&bashrc),
+        Some(Some(Language::BASH))
+    );
+
+    // 4. Extensionless plain script without shebang -> Plain Text, no LSP;
+    //    then Change Language Mode palette command opens a filterable picker,
+    //    filtering by "shell" and confirming switches BOTH highlighting AND LSP.
+    assert!(app.open_file_at_launch(&plain_script));
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    app.sync_lsp();
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None
+    );
+
+    app.run_command(Command::ChangeLanguageMode);
+    let picker = app
+        .list_picker
+        .as_mut()
+        .expect("Change Language Mode opens a filterable list picker");
+    assert_eq!(picker.purpose, ListPurpose::LanguageMode);
+    for ch in "shell".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.visible_count(), 1);
+    assert!(
+        picker
+            .selected_row()
+            .unwrap()
+            .label
+            .contains("Shell Script")
+    );
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(app.editor_language(), Some(Language::BASH));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH)),
+        "picking Shell Script must open the document on bash-language-server"
+    );
+
+    assert!(
+        app.editor.clean_cache_text().is_none(),
+        "keep override tokens out of the disk cache"
+    );
+    app.set_editor_language("python");
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    assert!(!app.lsp_sync_has_work());
+
+    // 5. Switching back to Plain Text closes it on the language server.
+    app.set_editor_language("plaintext");
+    assert_eq!(app.editor.language(), None);
+    assert_eq!(app.editor_language(), None);
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        None,
+        "picking Plain Text must close the document on its language server"
+    );
+
+    // A forced Plain Text choice outlives a content restore. Auto Detect
+    // reads the modified opening line, without saving or reopening the tab.
+    app.editor
+        .restore_unsaved_text("#!/usr/bin/env python3\nprint('recovered')\n");
+    app.sync_lsp();
+    assert_eq!(app.editor_language(), None);
+    app.open_language_mode_picker();
+    let picker = app.list_picker.as_mut().unwrap();
+    for ch in "auto".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(picker.selected_row().unwrap().id, "auto");
+    app.confirm_list_picker();
+    assert_eq!(app.editor.language(), Some(LangKind::Python));
+    assert_eq!(app.editor_language(), Some(Language::PYTHON));
+    assert!(!app.editor.language_picked_by_hand());
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::PYTHON))
+    );
+    app.editor.restore_unsaved_text("#!/bin/bash\necho hello\n");
+    app.sync_lsp();
+    assert_eq!(app.editor.language(), Some(LangKind::Bash));
+    assert_eq!(
+        app.lsp
+            .manager
+            .as_ref()
+            .unwrap()
+            .synced_language_for_test(&plain_script),
+        Some(Some(Language::BASH))
+    );
+    assert!(!app.lsp_sync_has_work());
+}

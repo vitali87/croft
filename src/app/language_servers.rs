@@ -42,8 +42,10 @@ pub(super) use outline::syntax_kind_of;
 pub(super) use peek::peek_excerpt;
 #[cfg(test)]
 pub(super) use semantic::semantic_reply_is_current;
+pub(super) use sync::just_installed_covers_lang;
 pub(super) use sync::just_installed_covers_path;
 pub(super) use sync::store_diagnostics_update;
+pub(super) use sync::tab_lsp_language;
 pub(super) use sync::tool_on_path;
 use sync::*;
 pub(super) use typing::is_signature_help_trigger;
@@ -124,10 +126,10 @@ pub(super) struct LspState {
 /// matches, running it again would do nothing.
 pub(super) struct LspSynced {
     /// Each tab whose text the servers are sent, in order: its file, its
-    /// edit seq, and whether it spoke for the file (the first tab holding
-    /// it, and not held back for a proposal check), so that the file's
-    /// `last_seen` entry is that seq.
-    pub(super) docs: Vec<(PathBuf, u64, bool)>,
+    /// edit seq, its effective LSP language (#1066), and whether it spoke for
+    /// the file (the first tab holding it, and not held back for a proposal
+    /// check), so that the file's `last_seen` entry is that seq.
+    pub(super) docs: Vec<(PathBuf, u64, crate::lsp::Language, bool)>,
     /// The file a proposal check held back (#347), and its `last_seen`
     /// entry then.
     pub(super) held: Option<(PathBuf, Option<u64>)>,

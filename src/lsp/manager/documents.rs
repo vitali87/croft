@@ -105,9 +105,26 @@ impl LspManager {
     }
 
     pub fn open_doc(&self, path: PathBuf, text: String) {
+        self.open_doc_with_language(path, text, None);
+    }
+
+    /// Open `path` on the servers for `language` (when given) or the language
+    /// resolved from its path and first line (#1066).
+    pub fn open_doc_with_language(&self, path: PathBuf, text: String, language: Option<Language>) {
         #[cfg(test)]
-        self.record_synced_text(&path, &text);
-        let _ = self.cmd_tx.send(Cmd::OpenDoc { path, text });
+        {
+            self.record_synced_text(&path, &text);
+            if let Ok(mut langs) = self.synced_languages.lock() {
+                let resolved =
+                    language.or_else(|| path_and_first_line_to_language(&path, Some(&text)));
+                langs.insert(path.clone(), resolved);
+            }
+        }
+        let _ = self.cmd_tx.send(Cmd::OpenDoc {
+            path,
+            text,
+            language,
+        });
     }
 
     pub fn change_doc(&self, path: PathBuf, text: String) {
@@ -128,7 +145,17 @@ impl LspManager {
     }
 
     pub fn close_doc(&self, path: PathBuf) {
+        #[cfg(test)]
+        if let Ok(mut langs) = self.synced_languages.lock() {
+            langs.remove(&path);
+        }
         let _ = self.cmd_tx.send(Cmd::CloseDoc { path });
+    }
+
+    /// Test hook: the language the last open sent for `path` (#1066).
+    #[cfg(test)]
+    pub fn synced_language_for_test(&self, path: &Path) -> Option<Option<Language>> {
+        self.synced_languages.lock().ok()?.get(path).copied()
     }
 
     /// Test hook: the text the last open or change sent for `path`, as
@@ -153,15 +180,32 @@ impl LspManager {
 }
 
 impl WorkerState {
+    #[cfg(test)]
     pub(super) async fn open_doc(&mut self, path: PathBuf, text: String) {
+        self.open_doc_with_language(path, text, None).await;
+    }
+
+    pub(super) async fn open_doc_with_language(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        language: Option<Language>,
+    ) {
+        let resolved = language.or_else(|| path_and_first_line_to_language(&path, Some(&text)));
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
-        // would break the protocol, so it goes out as a full-text change.
-        if self.docs.contains_key(&path) {
-            self.change_doc(path, text).await;
-            return;
+        // would break the protocol, so it goes out as a full-text change —
+        // UNLESS its language mode changed (#1066), in which case close it on
+        // the old server first and re-open it on the new one.
+        if let Some(existing) = self.docs.get_mut(&path) {
+            if resolved == Some(existing.language) {
+                existing.language_by_hand = language.is_some();
+                self.change_doc(path, text).await;
+                return;
+            }
+            self.close_doc(path.clone()).await;
         }
-        let Some(lang) = path_to_language(&path) else {
+        let Some(lang) = resolved else {
             return;
         };
         let project_root =
@@ -224,11 +268,13 @@ impl WorkerState {
             support
                 .document_roots
                 .insert(path.clone(), project_root.clone());
+            support.document_languages.insert(path.clone(), lang);
         }
         self.docs.insert(
             path,
             DocState {
                 language: lang,
+                language_by_hand: language.is_some(),
                 server_language,
                 project_root,
                 version: 0,
@@ -346,6 +392,7 @@ impl WorkerState {
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
             support.document_versions.remove(&path);
+            support.document_languages.remove(&path);
         }
         let Ok(uri) = Url::from_file_path(&path) else {
             return;

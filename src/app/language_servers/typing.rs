@@ -36,7 +36,7 @@ impl App {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        let Some(lang) = crate::lsp::Language::from_path(&path) else {
+        let Some(lang) = self.editor_language() else {
             return;
         };
         let triggers = self

@@ -202,6 +202,36 @@ impl Editor {
         self.language_by_hand
     }
 
+    /// Clear cached LSP decorations (semantic overlay, diagnostics, inlay hints,
+    /// document links, color swatches, code lenses, LSP folds) after a buffer's
+    /// language mode changes so stale decorations from the old server do not
+    /// linger (#1066).
+    pub fn clear_lsp_decorations(&mut self) {
+        self.semantic_overlay.clear();
+        self.semantic_data.clear();
+        self.semantic_base = PackedLines::default();
+        self.semantic_carry_pending = None;
+        self.semantic_exact = false;
+        self.semantic_legend = None;
+        self.semantic_path = None;
+        self.semantic_is_full = false;
+        self.diagnostics.clear();
+        self.diagnostics_path = None;
+        self.diagnostic_spans.clear();
+        self.diagnostic_tag_spans.clear();
+        self.inlay_hints.clear();
+        self.inlay_path = None;
+        self.inlay_spans.clear();
+        self.doc_links.clear();
+        self.doc_links_path = None;
+        self.color_infos.clear();
+        self.color_path = None;
+        self.occurrences.clear();
+        self.code_lenses.clear();
+        self.lsp_folds = None;
+        self.lsp_folds_lines = 0;
+    }
+
     /// The language id (VS Code identifier) of this buffer, for snippet scoping.
     ///
     /// `.jsx` and `.jsonc` share a grammar with JavaScript and JSON but not

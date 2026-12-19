@@ -222,6 +222,8 @@ struct LanguageDecl {
     #[serde(default)]
     filenames: Vec<String>,
     #[serde(default)]
+    first_line: Option<String>,
+    #[serde(default)]
     root_markers: Vec<String>,
     #[serde(default)]
     family: Option<String>,
@@ -571,6 +573,8 @@ fn emit_manifest(out: &mut String, m: &Manifest) {
             emit_str_vec(out, &l.extensions);
             out.push_str(", filenames: ");
             emit_str_vec(out, &l.filenames);
+            out.push_str(", first_line: ");
+            emit_opt_str(out, &l.first_line);
             out.push_str(", root_markers: ");
             emit_str_vec(out, &l.root_markers);
             out.push_str(", family: ");

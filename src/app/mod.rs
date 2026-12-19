@@ -1050,8 +1050,6 @@ enum MenuAction {
     ToggleMinimap,
     /// Minimap right-click menu: move the strip to the given editor edge.
     SetMinimapSide(MinimapSide),
-    /// Status-bar language picker: set the active buffer's language mode.
-    SetLanguage(Option<crate::highlight::LangKind>),
     /// Status-bar EOL picker: switch the buffer's line-ending style.
     SetLineEnding(crate::widgets::editor::LineEnding),
     /// Status-bar encoding picker: reopen the file decoded with this encoding.

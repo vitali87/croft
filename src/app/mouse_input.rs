@@ -1528,10 +1528,7 @@ impl App {
         // "change" picker; the diagnostics counts jump to the PROBLEMS panel.
         if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             if rect_contains(self.status_hits.language, m.column, m.row) {
-                self.open_status_language_menu(
-                    self.status_hits.language.x,
-                    self.status_hits.language.y,
-                );
+                self.open_language_mode_picker();
                 return;
             }
             if rect_contains(self.status_hits.eol, m.column, m.row) {

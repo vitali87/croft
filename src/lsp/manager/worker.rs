@@ -54,7 +54,11 @@ pub(super) async fn worker_loop(
                 let _ = done.send(());
                 return;
             }
-            Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
+            Cmd::OpenDoc {
+                path,
+                text,
+                language,
+            } => state.open_doc_with_language(path, text, language).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::AllowEslint { project, lang } => {
                 state.enable_eslint(project, lang).await;

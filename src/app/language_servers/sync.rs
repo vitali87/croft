@@ -130,10 +130,11 @@ impl App {
             return;
         }
         let mut current: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-        // `(is_open, path, text, seq, viewport_sem, hint_range)`.
+        // `(is_open, path, (language, manual), text, seq, viewport_sem, hint_range)`.
         type DocSync = (
             bool,
             PathBuf,
+            (crate::lsp::Language, bool),
             String,
             u64,
             Option<(u32, lsp_types::Position)>,
@@ -146,8 +147,18 @@ impl App {
         // before the server finishes its ~1.8s cold analysis. See
         // `crate::lsp::semantic_cache`.
         let mut cache_hits: Vec<(PathBuf, std::sync::Arc<Vec<String>>, Vec<u32>)> = Vec::new();
+        // A new first line or a different split can change the server even
+        // without a picker action. Only build this map on a full sync.
+        let previous_languages: std::collections::HashMap<_, _> = self
+            .lsp
+            .synced
+            .iter()
+            .flat_map(|sync| &sync.docs)
+            .filter(|(_, _, _, sent)| *sent)
+            .map(|(path, _, lang, _)| (path, *lang))
+            .collect();
         let mut docs = Vec::new();
-        for tab in self.lsp_doc_tabs() {
+        for (tab, lang) in self.lsp_doc_tabs() {
             let Some(path) = tab.path.as_ref() else {
                 continue;
             };
@@ -161,12 +172,17 @@ impl App {
                 .as_ref()
                 .is_some_and(|c| &c.path == path)
                 || self.format_request_held_path.as_deref() == Some(path.as_path());
-            docs.push((path.clone(), tab.edit_seq, first && !held));
+            docs.push((path.clone(), tab.edit_seq, lang, first && !held));
             if !first || held {
                 continue;
             }
             let seq = tab.edit_seq;
-            let prev = self.lsp.last_seen.get(path).copied();
+            let prev = self
+                .lsp
+                .last_seen
+                .get(path)
+                .copied()
+                .filter(|_| previous_languages.get(path).is_none_or(|old| *old == lang));
             let hint_range = inlay_hint_range_for_editor(tab);
             match prev {
                 None => {
@@ -179,7 +195,8 @@ impl App {
                     // Paint the last-known semantic colours instantly from the
                     // disk cache for normal-sized files (skip synchronous
                     // SHA-256 on >512 KiB buffers so large opens never stall).
-                    if text.len() <= 512 * 1024
+                    if !tab.language_picked_by_hand()
+                        && text.len() <= 512 * 1024
                         && let Some((legend, data)) = crate::lsp::semantic_cache::load(path, &text)
                     {
                         cache_hits.push((path.clone(), legend, data));
@@ -187,6 +204,7 @@ impl App {
                     to_send.push((
                         true,
                         path.clone(),
+                        (lang, tab.language_picked_by_hand()),
                         text,
                         seq,
                         Some((start, end)),
@@ -196,6 +214,7 @@ impl App {
                 Some(p) if p != seq => to_send.push((
                     false,
                     path.clone(),
+                    (lang, tab.language_picked_by_hand()),
                     tab.document_text(),
                     seq,
                     None,
@@ -212,11 +231,20 @@ impl App {
         // `lsp-bash` lints nothing, with or without shellcheck.
         let opened_shell = to_send
             .iter()
-            .any(|(is_open, path, ..)| *is_open && is_shell_script(path))
+            .any(|(is_open, _, (lang, _), ..)| *is_open && *lang == crate::lsp::Language::BASH)
             && lsp.server_registered(crate::lsp::Language::BASH, BASH_SERVER);
-        for (is_open, path, text, seq, viewport, (hint_start, hint_end, hint_partial)) in to_send {
+        for (
+            is_open,
+            path,
+            (lang, manual),
+            text,
+            seq,
+            viewport,
+            (hint_start, hint_end, hint_partial),
+        ) in to_send
+        {
             if is_open {
-                lsp.open_doc(path.clone(), text);
+                lsp.open_doc_with_language(path.clone(), text, manual.then_some(lang));
                 // Paint the visible lines first: ty answers a viewport range
                 // query in tens of ms even on a cold workspace, so on-screen
                 // code colours immediately while the full request fills in the
@@ -367,7 +395,7 @@ impl App {
     /// for it fits the buffer it lands in, not the disk (#915).
     pub(super) fn lsp_doc_tabs(
         &self,
-    ) -> impl Iterator<Item = &crate::widgets::editor::Editor> + '_ {
+    ) -> impl Iterator<Item = (&crate::widgets::editor::Editor, crate::lsp::Language)> + '_ {
         self.editor_layout
             .all_groups(&self.editor)
             .flat_map(|group| {
@@ -379,21 +407,20 @@ impl App {
                     .filter(move |&(i, tab)| i == active || tab.path.as_ref() != active_path)
                     .map(|(_, tab)| tab)
             })
-            .filter(|tab| {
-                !tab.has_non_text_view()
-                    && tab
-                        .path
-                        .as_deref()
-                        .is_some_and(|p| crate::lsp::manager::path_to_language(p).is_some())
+            .filter_map(|tab| {
+                if tab.has_non_text_view() || tab.path.is_none() {
+                    return None;
+                }
+                tab_lsp_language(tab).map(|lang| (tab, lang))
             })
     }
 
     /// Whether [`Self::sync_lsp`] has anything to do (#2062): whether any of
-    /// what the last full sync worked from has moved since — a tab's file or
-    /// edit seq, the file a proposal check holds back, an entry of
-    /// `last_seen` (a server restart clears it, a check ending drops one),
-    /// or which files are open for PROBLEMS. Each is compared in place, once
-    /// per tab, so the usual pass, with nothing moved, allocates nothing;
+    /// what the last full sync worked from has moved since — a tab's file,
+    /// language mode or edit seq, the file a proposal check holds back, an
+    /// entry of `last_seen` (a server restart clears it, a check ending drops
+    /// one), or which files are open for PROBLEMS. Each is compared in place,
+    /// once per tab, so the usual pass, with nothing moved, allocates nothing;
     /// anything else runs the full sync, which works it all out as before.
     pub(in crate::app) fn lsp_sync_has_work(&self) -> bool {
         let Some(synced) = self.lsp.synced.as_ref() else {
@@ -417,11 +444,11 @@ impl App {
         };
         let docs_same = self
             .lsp_doc_tabs()
-            .map(|tab| (tab.path.as_deref(), tab.edit_seq))
+            .map(|(tab, lang)| (tab.path.as_deref(), tab.edit_seq, lang))
             .eq(synced
                 .docs
                 .iter()
-                .map(|(path, seq, _)| (Some(path.as_path()), *seq)));
+                .map(|(path, seq, lang, _)| (Some(path.as_path()), *seq, *lang)));
         // The entries it left were exactly the spoken-for files at their
         // seqs, and the held-back file's: the same count, each still there
         // with its value, is the same map.
@@ -429,8 +456,8 @@ impl App {
             && synced
                 .docs
                 .iter()
-                .filter(|(_, _, spoke)| *spoke)
-                .all(|(path, seq, _)| self.lsp.last_seen.get(path) == Some(seq));
+                .filter(|(_, _, _, spoke)| *spoke)
+                .all(|(path, seq, _, _)| self.lsp.last_seen.get(path) == Some(seq));
         let buffers_same = self
             .buffer_paths()
             .eq(synced.buffers.iter().map(PathBuf::as_path));
@@ -529,7 +556,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let has_language = crate::lsp::Language::from_path(&path).is_some();
+        let has_language = self.editor_language().is_some();
         if !has_language {
             self.status = format!("No language server serves {name}");
             return;
@@ -571,9 +598,40 @@ pub(super) fn inlay_hint_range_for_editor(
     (0u32, tab.lsp_document_end(), false)
 }
 
+/// Effective LSP language for an editor tab (#1066):
+/// - if the user picked a Language Mode by hand, honour that choice (`None` /
+///   Plain Text means no language server; a language resolves via its VS Code
+///   language id);
+/// - otherwise resolve from `files_associations`, filename, extension and the
+///   buffer's first line (shebang).
+pub(in crate::app) fn tab_lsp_language(
+    tab: &crate::widgets::editor::Editor,
+) -> Option<crate::lsp::Language> {
+    if tab.language_picked_by_hand() {
+        let kind = tab.language()?;
+        let id = crate::widgets::editor::language_scope_id(Some(kind));
+        return crate::lsp::languages::resolve(id);
+    }
+    let path = tab.path.as_deref()?;
+    crate::lsp::manager::path_and_first_line_to_language(
+        path,
+        tab.lines.first().map(String::as_str),
+    )
+}
+
 /// Whether `path` is a shell script, the files bash-language-server serves.
 pub(in crate::app) fn is_shell_script(path: &Path) -> bool {
     crate::lsp::Language::from_path(path) == Some(crate::lsp::Language::BASH)
+}
+
+/// True when `lang` is served by one of the just-installed servers (#1066).
+pub(in crate::app) fn just_installed_covers_lang(
+    installed: &[crate::lsp::Language],
+    lang: crate::lsp::Language,
+) -> bool {
+    installed
+        .iter()
+        .any(|&i| lsp_server_family(i) == lsp_server_family(lang))
 }
 
 /// Whether a program named `tool` is in one of `path_var`'s directories,
@@ -596,12 +654,8 @@ pub(in crate::app) fn just_installed_covers_path(
     installed: &[crate::lsp::Language],
     path: &Path,
 ) -> bool {
-    let Some(lang) = crate::lsp::Language::from_path(path) else {
-        return false;
-    };
-    installed
-        .iter()
-        .any(|&i| lsp_server_family(i) == lsp_server_family(lang))
+    crate::lsp::Language::from_path(path)
+        .is_some_and(|lang| just_installed_covers_lang(installed, lang))
 }
 
 /// File one server's diagnostics batch in the store. An empty batch is the

@@ -744,7 +744,7 @@ Click a segment to change it:
 * **Indentation** opens the Select Indentation menu: Indent Using Spaces / Tabs, change the tab size, or convert the buffer's existing indentation.
 * **Encoding** reopens the file with a different encoding.
 * **Line ending** switches LF/CRLF.
-* **Language mode** overrides the language mode.
+* **Language mode** opens the searchable **Change Language Mode** picker, also available in the Command Palette. Choose a language to switch highlighting and the language server together. **Plain Text** turns off both for the tab. **Auto Detect** clears a manual choice.
 
 ## Screencast Mode
 

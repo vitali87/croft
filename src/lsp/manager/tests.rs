@@ -4388,6 +4388,17 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     let first = logged_pids(&root, "python", 1);
     assert_eq!(first.len(), 1);
 
+    // Choosing the same language explicitly pins this file, even if a
+    // later extension claims the suffix. A shebang stays auto-detected.
+    let pinned = root.join("manual.py");
+    let script = root.join("run");
+    handle.block_on(state.open_doc_with_language(
+        pinned.clone(),
+        String::from("x = 2\n"),
+        Some(Language::PYTHON),
+    ));
+    handle.block_on(state.open_doc(script.clone(), String::from("#!/usr/bin/env python3\n")));
+
     // The worker runs on this thread here, so it reads this table.
     crate::lsp::languages::reload_with_user_sources(&[
         "id = \"snake\"\nname = \"Snake\"\napi_version = 1\n\n[[languages]]\nid = \"snake\"\nextensions = [\"py\"]\n",
@@ -4395,6 +4406,8 @@ fn a_file_an_added_extension_claims_leaves_its_old_servers() {
     let registry = same(&state);
     handle.block_on(state.replace_registry(registry));
     assert!(!state.docs.contains_key(&py), "off python's servers");
+    assert_eq!(state.docs[&pinned].language, Language::PYTHON);
+    assert_eq!(state.docs[&script].language, Language::PYTHON);
     let log = root.join("python.log");
     crate::test_budget::await_spawned(Duration::from_secs(5), "the didClose", || {
         std::fs::read_to_string(&log).is_ok_and(|l| l.contains("textDocument/didClose"))
