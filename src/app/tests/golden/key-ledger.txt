@@ -248,6 +248,7 @@ editor | ctrl+shift+d | focus=side side=RunDebug
 editor | ctrl+shift+e | focus=side
 editor | ctrl+shift+enter | tabs=*● main.rs text=16L#2fdf5584 caret=4:4 status="Opened line above"
 editor | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
+editor | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 editor | ctrl+shift+f12 | -
 editor | ctrl+shift+f5 | +input("Program" "" @0)
 editor | ctrl+shift+g | caret=14:0 status="Bottom of file"
@@ -540,6 +541,7 @@ selection | ctrl+shift+d | focus=side side=RunDebug
 selection | ctrl+shift+e | focus=side
 selection | ctrl+shift+enter | tabs=*● main.rs text=16L#2fdf5584 caret=4:4 sel=- status="Opened line above"
 selection | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
+selection | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 selection | ctrl+shift+f12 | -
 selection | ctrl+shift+f5 | +input("Program" "" @0)
 selection | ctrl+shift+g | caret=14:0 sel=- status="Bottom of file"
@@ -832,6 +834,7 @@ explorer | ctrl+shift+d | side=RunDebug
 explorer | ctrl+shift+e | -
 explorer | ctrl+shift+enter | focus=editor status="Opened <root>/main.rs"
 explorer | ctrl+shift+f | side=Search search="" @Query:0 hits=0@0
+explorer | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 explorer | ctrl+shift+f12 | -
 explorer | ctrl+shift+f5 | +input("Program" "" @0)
 explorer | ctrl+shift+g | -
@@ -1123,6 +1126,7 @@ terminal | ctrl+shift+d | focus=side side=RunDebug
 terminal | ctrl+shift+e | focus=side
 terminal | ctrl+shift+enter | typed=0:"\r"
 terminal | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
+terminal | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 terminal | ctrl+shift+f12 | typed=0:"\u{1b}[24;6~"
 terminal | ctrl+shift+f5 | +input("Program" "" @0)
 terminal | ctrl+shift+g | typed=0:"\u{7}"
@@ -1415,6 +1419,7 @@ search | ctrl+shift+d | side=RunDebug search="total" hits=4@0
 search | ctrl+shift+e | side=Explorer search="total" hits=4@0
 search | ctrl+shift+enter | focus=editor caret=1:35 status="Opened main.rs at line 2" search="total" hits=4@0
 search | ctrl+shift+f | search="total" @Query:5 sel=0-5 hits=4@0
+search | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 search | ctrl+shift+f12 | -
 search | ctrl+shift+f5 | +input("Program" "" @0)
 search | ctrl+shift+g | status="Search: unhandled Ctrl+G"
@@ -1707,6 +1712,7 @@ scm | ctrl+shift+d | side=RunDebug scm="Ship it"@7 StagedModified:docs/notes.md 
 scm | ctrl+shift+e | side=Explorer scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+enter | status="Commit ok; push failed: no remote to publish this branch to" scm=""@0 +focus Untracked:todo.txt git=main,??:todo.txt +commit_feedback("commit ok; push failed: no remote to publish this branch to")
 scm | ctrl+shift+f | side=Search search="" @Query:0 hits=0@0 scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+shift+f10 | status="Jump to Cursor: no debug session"
 scm | ctrl+shift+f12 | -
 scm | ctrl+shift+f5 | +input("Program" "" @0)
 scm | ctrl+shift+g | -
@@ -2001,6 +2007,7 @@ palette | ctrl+shift+d | -
 palette | ctrl+shift+e | -
 palette | ctrl+shift+enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 status="" -palette
 palette | ctrl+shift+f | -
+palette | ctrl+shift+f10 | -
 palette | ctrl+shift+f12 | -
 palette | ctrl+shift+f5 | -
 palette | ctrl+shift+f9 | -
@@ -2296,6 +2303,7 @@ confirm | ctrl+shift+d | -
 confirm | ctrl+shift+e | -
 confirm | ctrl+shift+enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+shift+f | -
+confirm | ctrl+shift+f10 | -
 confirm | ctrl+shift+f12 | -
 confirm | ctrl+shift+f5 | -
 confirm | ctrl+shift+f9 | -

@@ -523,6 +523,16 @@ impl App {
         } else {
             crate::widgets::command_palette::Command::UnpinEditor
         }];
+        if self.editor.path.is_none()
+            || !self.editor_is_text()
+            || !self
+                .debug
+                .sessions
+                .focused()
+                .is_some_and(|s| s.can_jump_to_cursor())
+        {
+            hidden.push(crate::widgets::command_palette::Command::DebugJumpToCursor);
+        }
         // rust-analyzer's commands (#1626) only where it serves the file.
         if !self.rust_analyzer_serves_active_file() {
             use crate::widgets::command_palette::Command as C;
@@ -2239,6 +2249,7 @@ impl App {
             Cmd::DebugAddFunctionBreakpoint => self.debug_add_function_breakpoint(),
             Cmd::DebugRemoveFunctionBreakpoints => self.debug_clear_function_breakpoints(),
             Cmd::DebugRunToCursor => self.debug_run_to_cursor(),
+            Cmd::DebugJumpToCursor => self.debug_jump_to_cursor(),
             Cmd::DebugBreakOnValueChange => self.debug_break_on_value_change(),
             Cmd::DebugRemoveDataBreakpoints => self.debug_clear_data_breakpoints(),
             Cmd::RunCodeLens => self.run_code_lens_at_cursor(),

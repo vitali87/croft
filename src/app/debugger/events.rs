@@ -328,6 +328,9 @@ impl App {
                 DapEvent::StepInTargets { targets } => {
                     self.offer_step_in_targets(targets);
                 }
+                DapEvent::GotoRejected { line } => {
+                    self.status = format!("Can't jump to line {line}");
+                }
                 DapEvent::ExceptionInfo { summary } => {
                     self.run_debug.feedback = Some(format!("Paused (exception): {summary}"));
                     self.status = format!("Paused on exception: {summary}");
@@ -383,6 +386,11 @@ impl App {
                     && let Some(reason) = self.debug.pause_reason.take()
                 {
                     let at = if has_source { loc.as_ref() } else { None };
+                    if reason == "goto"
+                        && let Some((_, line)) = at
+                    {
+                        self.status = format!("Jumped to line {line}");
+                    }
                     let said = self.debug_pause_announcement(&reason, at, &frame);
                     self.announce_event(said);
                     changed = true;

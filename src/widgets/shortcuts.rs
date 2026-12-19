@@ -1192,6 +1192,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_run_to_cursor_key",
             },
             ShortcutEntry {
+                keys: "Ctrl+Shift+F10",
+                description: "Jump to Cursor (Set Next Statement) while paused",
+                handler: "is_jump_to_cursor_key",
+            },
+            ShortcutEntry {
                 keys: "F10",
                 description: "Step over",
                 handler: "",

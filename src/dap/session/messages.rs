@@ -108,6 +108,33 @@ impl DapSession {
                         });
                     }
                 }
+                Some("gotoTargets") => {
+                    let req_seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if let Some((want_seq, line)) = self.goto_targets_pending
+                        && req_seq == Some(want_seq)
+                    {
+                        self.goto_targets_pending = None;
+                        if !msg["success"].as_bool().unwrap_or(false)
+                            || !msg
+                                .pointer("/body/targets/0/id")
+                                .and_then(Value::as_i64)
+                                .is_some_and(|target| self.send_goto_target(target, line))
+                        {
+                            out.push(DapEvent::GotoRejected { line });
+                        }
+                    }
+                }
+                Some("goto") => {
+                    let req_seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if let Some((want_seq, line)) = self.goto_seq
+                        && req_seq == Some(want_seq)
+                    {
+                        self.goto_seq = None;
+                        if msg["success"] != true {
+                            out.push(DapEvent::GotoRejected { line });
+                        }
+                    }
+                }
                 Some("exceptionInfo") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
                     if req_seq.is_some() && req_seq == self.exception_info_seq {
@@ -368,6 +395,7 @@ impl DapSession {
                 self.stopped_thread = Some(*thread_id);
                 self.known_thread = Some(*thread_id);
                 self.phase = SessionPhase::Stopped;
+
                 self.clear_inspection();
                 let stack_trace_seq = self.active().send(stack_trace_request(*thread_id)).ok();
                 let _ = self.active().send(threads_request());
@@ -411,6 +439,7 @@ impl DapSession {
                 self.phase = SessionPhase::Running;
                 self.current_location = None;
                 self.exception_info_seq = None;
+
                 self.pending_pytest_exception_stop = None;
                 self.clear_inspection();
             }
@@ -423,6 +452,7 @@ impl DapSession {
                     self.phase = SessionPhase::Terminated;
                     self.current_location = None;
                     self.exception_info_seq = None;
+
                     self.pending_pytest_exception_stop = None;
                     self.clear_inspection();
                 }
@@ -434,6 +464,7 @@ impl DapSession {
             | DapEvent::Evaluated { .. }
             | DapEvent::ExceptionInfo { .. }
             | DapEvent::StepInTargets { .. }
+            | DapEvent::GotoRejected { .. }
             | DapEvent::VariableSet { .. } => {}
         }
         // Suppress the parent's own `terminated` for js-debug while a child is

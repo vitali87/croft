@@ -54,6 +54,7 @@ pub use start_requests::pytest_debug_launch_request;
 pub use start_requests::rust_lldb_init_commands;
 pub use start_requests::with_lldb_init_commands;
 use start_requests::*;
+pub use stepping::GotoTargetsAsk;
 pub use stepping::StepInTargetsAsk;
 use stepping::*;
 
@@ -127,6 +128,9 @@ pub enum DapEvent {
     /// from a `stepInTargets` response: `(targetId, label)` in the
     /// adapter's order. Empty when the line makes no call it can name.
     StepInTargets { targets: Vec<(i64, String)> },
+    /// `gotoTargets` returned no target for `line` (or the adapter refused
+    /// `goto`), so execution stayed where it was (#1403).
+    GotoRejected { line: u32 },
 }
 
 /// A breakpoint to set on a source line, with an optional `condition` (a boolean
@@ -273,6 +277,12 @@ pub struct DapSession {
     /// The `stepInTargets` request awaiting its answer (#1543), so a reply
     /// for a stop that is already over is dropped.
     step_in_targets_seq: Option<i64>,
+    /// The in-flight `gotoTargets` request `(seq, 1-based line)` awaiting its
+    /// answer (#1403), cleared on resume/stop so stale replies are dropped.
+    goto_targets_pending: Option<(i64, u32)>,
+    /// The in-flight `goto` request `(seq, 1-based line)` so a `success: false`
+    /// response reports `"Can't jump to line N"` (#1403).
+    goto_seq: Option<(i64, u32)>,
     /// Active exception-breakpoint filter ids (debugpy: `raised`, `uncaught`;
     /// js-debug: `all`, `uncaught`; lldb-dap: `cpp_throw`, …). Sent on
     /// `initialized` and whenever toggled. Defaults to `uncaught` so an

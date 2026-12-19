@@ -1403,6 +1403,10 @@ impl App {
             }
             return Ok(());
         }
+        if is_jump_to_cursor_key(key) && !terminal_owns_fkeys {
+            self.debug_jump_to_cursor();
+            return Ok(());
+        }
         if is_run_to_cursor_key(key) && !terminal_owns_fkeys {
             self.debug_run_to_cursor();
             return Ok(());
@@ -3520,6 +3524,11 @@ pub(super) fn is_show_context_menu_key(key: KeyEvent) -> bool {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
         _ => false,
     }
+}
+
+/// Move execution directly to the caret, Visual Studio's Set Next Statement (#1403).
+pub(super) fn is_jump_to_cursor_key(key: KeyEvent) -> bool {
+    key.code == KeyCode::F(10) && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
 }
 
 /// Debug: Run to Cursor, `Ctrl+F10` (#611), Visual Studio's binding. Checked

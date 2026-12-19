@@ -14,6 +14,22 @@ pub enum StepInTargetsAsk {
     NoFrame,
 }
 
+/// What [`DapSession::request_goto_targets`] did (#1403).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GotoTargetsAsk {
+    /// `gotoTargets` was sent; when the adapter replies, the session sends
+    /// `goto` for the first target or emits [`DapEvent::GotoRejected`].
+    Sent,
+    /// The session is not currently paused on a thread.
+    NotPaused,
+    /// The adapter does not advertise `supportsGotoTargetsRequest`.
+    Unsupported,
+    /// The transport closed before the adapter could accept a new request.
+    SendFailed,
+    /// A target was already selected and sent for this stop.
+    InProgress,
+}
+
 /// Build a thread-scoped request (`continue` / `next` / `stepIn` /
 /// `stepOut`, and `exceptionInfo`, which takes the same `threadId`).
 pub fn thread_request(command: &str, thread_id: i64) -> Value {
@@ -40,6 +56,32 @@ pub fn step_in_target_request(thread_id: i64, target_id: i64) -> Value {
         "type": "request",
         "command": "stepIn",
         "arguments": { "threadId": thread_id, "targetId": target_id }
+    })
+}
+
+/// Build a `gotoTargets` request (#1403): executable jump targets at 1-based
+/// `line` in `path`.
+pub fn goto_targets_request(path: &Path, line: u32) -> Value {
+    json!({
+        "type": "request",
+        "command": "gotoTargets",
+        "arguments": {
+            "source": { "path": path.to_string_lossy() },
+            "line": line
+        }
+    })
+}
+
+/// Build a `goto` request (#1403): move `thread_id`'s execution point to
+/// `target_id` without executing the lines in between.
+pub fn goto_request(thread_id: i64, target_id: i64) -> Value {
+    json!({
+        "type": "request",
+        "command": "goto",
+        "arguments": {
+            "threadId": thread_id,
+            "targetId": target_id
+        }
     })
 }
 
@@ -76,6 +118,8 @@ impl DapSession {
             self.phase = SessionPhase::Running;
             self.exception_info_seq = None;
             self.step_in_targets_seq = None;
+            self.goto_targets_pending = None;
+            self.goto_seq = None;
         }
     }
 
@@ -86,6 +130,8 @@ impl DapSession {
             // The stop is over; its exception reply no longer applies (#864).
             self.exception_info_seq = None;
             self.step_in_targets_seq = None;
+            self.goto_targets_pending = None;
+            self.goto_seq = None;
         }
     }
 
@@ -119,6 +165,62 @@ impl DapSession {
             let _ = self.active().send(step_in_target_request(tid, target_id));
             self.exception_info_seq = None;
             self.step_in_targets_seq = None;
+            self.goto_targets_pending = None;
+            self.goto_seq = None;
         }
+    }
+
+    /// Identify a paused frame so an old editor menu cannot act on another
+    /// stop even if the adapter reuses its thread and frame ids.
+    pub fn paused_inspection(&self) -> Option<u64> {
+        (self.phase == SessionPhase::Stopped
+            && self.stopped_thread.is_some()
+            && self.selected_frame.is_some())
+        .then_some(self.inspection)
+    }
+
+    /// Jump changes execution flow and requires an explicit capability.
+    pub fn can_jump_to_cursor(&self) -> bool {
+        self.paused_inspection().is_some()
+            && !self.capabilities.is_null()
+            && self.supports("supportsGotoTargetsRequest")
+    }
+
+    /// Ask the adapter for Jump to Cursor (`gotoTargets`) at 1-based `line` in
+    /// `path` (#1403). When the reply arrives with at least one target,
+    /// [`DapSession::poll`] sends `goto` for the first target. An empty
+    /// list or failed request produces [`DapEvent::GotoRejected`].
+    pub fn request_goto_targets(&mut self, path: &Path, line: u32) -> GotoTargetsAsk {
+        if self.paused_inspection().is_none() {
+            return GotoTargetsAsk::NotPaused;
+        }
+        if !self.can_jump_to_cursor() {
+            return GotoTargetsAsk::Unsupported;
+        }
+        if self.goto_seq.is_some() {
+            return GotoTargetsAsk::InProgress;
+        }
+        let Ok(seq) = self.active().send(goto_targets_request(path, line)) else {
+            return GotoTargetsAsk::SendFailed;
+        };
+        self.goto_targets_pending = Some((seq, line));
+        GotoTargetsAsk::Sent
+    }
+
+    /// Send `goto` for `target_id` on the currently stopped thread (#1403).
+    pub(super) fn send_goto_target(&mut self, target_id: i64, line: u32) -> bool {
+        if !self.can_jump_to_cursor() {
+            return false;
+        }
+        let Some(tid) = self.stopped_thread else {
+            return false;
+        };
+        let Ok(seq) = self.active().send(goto_request(tid, target_id)) else {
+            return false;
+        };
+        // The adapter can reject a jump even after returning a target.
+        // Keep the old stop and its inspection until a new stop arrives.
+        self.goto_seq = Some((seq, line));
+        true
     }
 }

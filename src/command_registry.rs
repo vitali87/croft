@@ -2916,6 +2916,13 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Move the paused debugger's execution point to the caret line without
+    /// running the code in between (Set Next Statement, #1403).
+    DebugJumpToCursor {
+        id: "debug_jump_to_cursor",
+        title: "Debug: Jump to Cursor",
+        hint: "Ctrl+Shift+F10",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
@@ -2966,6 +2973,8 @@ impl Command {
             Command::GitOpenLineCommit | Command::GitCopyLineCommitHash
         ) {
             "blame"
+        } else if self == Command::DebugJumpToCursor {
+            "set next statement"
         } else {
             ""
         }

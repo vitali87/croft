@@ -7,10 +7,15 @@ impl App {
     /// Debug: Run to Cursor (#611, Ctrl+F10): resume and pause once at the
     /// caret line, without leaving a breakpoint behind.
     pub fn debug_run_to_cursor(&mut self) {
+        let line = self.editor.cursor_row as u32 + 1;
+        self.debug_run_to_cursor_at(line);
+    }
+
+    /// Run to Cursor at 1-based `line` in the active editor (#611, #1403).
+    pub(in crate::app) fn debug_run_to_cursor_at(&mut self, line: u32) {
         let Some(path) = self.editor.path.clone() else {
             return;
         };
-        let line = self.editor.cursor_row as u32 + 1;
         match self.debug.sessions.focused_mut() {
             Some(session) if session.stopped_thread.is_some() => {
                 session.run_to_cursor(&path, line);
@@ -18,6 +23,38 @@ impl App {
             }
             Some(_) => self.status = String::from("Run to Cursor needs the debugger paused"),
             None => self.status = String::from("Run to Cursor: no debug session"),
+        }
+    }
+
+    /// Debug: Jump to Cursor / Set Next Statement (#1403): move the paused
+    /// execution point to the caret line without executing the code in between.
+    pub fn debug_jump_to_cursor(&mut self) {
+        let line = self.editor.cursor_row as u32 + 1;
+        self.debug_jump_to_cursor_at(line);
+    }
+
+    /// Jump to Cursor at 1-based `line` in the active editor (#1403).
+    pub(in crate::app) fn debug_jump_to_cursor_at(&mut self, line: u32) {
+        use crate::dap::session::GotoTargetsAsk;
+        let Some(path) = self.editor.path.clone() else {
+            self.status = String::from("Jump to Cursor: no file open");
+            return;
+        };
+        match self.debug.sessions.focused_mut() {
+            Some(session) => match session.request_goto_targets(&path, line) {
+                GotoTargetsAsk::Sent => {
+                    self.status = format!("Jumping to line {line}");
+                }
+                GotoTargetsAsk::SendFailed => self.status = format!("Can't jump to line {line}"),
+                GotoTargetsAsk::InProgress => self.status = "A jump is already in progress".into(),
+                GotoTargetsAsk::NotPaused => {
+                    self.status = String::from("Jump to Cursor needs the debugger paused");
+                }
+                GotoTargetsAsk::Unsupported => {
+                    self.status = String::from("Jump to Cursor is not supported by this debugger");
+                }
+            },
+            None => self.status = String::from("Jump to Cursor: no debug session"),
         }
     }
 

@@ -2390,6 +2390,191 @@ fn evaluate_response_preserves_variables_reference() {
     );
 }
 
+/// Fake adapter advertising `supportsGotoTargetsRequest` (or not) and answering
+/// `gotoTargets` / `goto` with a `stopped` (`reason: "goto"`) event at line 7
+/// (#1403).
+pub(crate) fn goto_targets_session(
+    supported: bool,
+    empty_targets: bool,
+) -> (tempfile::TempDir, PathBuf, PathBuf, DapSession) {
+    let targets_json = if empty_targets {
+        "[]"
+    } else {
+        r#"[{"id": 42, "label": "line 7", "line": 7}, {"id": 43, "label": "other"}]"#
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("app.py");
+    std::fs::write(&src, "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n").unwrap();
+    let src_s = src.display().to_string().replace('\\', "\\\\");
+    let handler = format!(
+        r#"    elif c == "stackTrace":
+        cur_line = globals().get("_goto_line", 1)
+        reply(req, {{"stackFrames": [{{"id": 7, "name": "<module>", "line": cur_line, "column": 1, "source": {{"path": "{src_s}"}}}}], "totalFrames": 1}})
+    elif c == "gotoTargets":
+        line = req["arguments"]["line"]
+        targets = [] if line == 5 else ([{{"id": 43}}] if line == 6 else {targets_json})
+        reply(req, {{"targets": targets}})
+    elif c == "goto":
+        if req["arguments"]["targetId"] == 43:
+            send({{"type":"response","request_seq":req["seq"],"command":c,"success":False,"message":"invalid jump"}})
+        else:
+            reply(req)
+            globals()["_goto_line"] = 7
+            send({{"type": "event", "event": "stopped", "body": {{"reason": "goto", "threadId": 1}}}})
+    elif c == "dataBreakpointInfo":"#
+    );
+    let mut script = FAKE_DAP.replace("    elif c == \"dataBreakpointInfo\":", &handler);
+    if supported {
+        script = script.replace(
+            r#""supportsHitConditionalBreakpoints": True"#,
+            r#""supportsHitConditionalBreakpoints": True, "supportsGotoTargetsRequest": True"#,
+        );
+    }
+    let path = tmp.path().join("fake_dap.py");
+    std::fs::write(&path, script).unwrap();
+    let log = tmp.path().join("requests.jsonl");
+    let mut session = DapSession::launch_with(
+        "python3",
+        &[path.display().to_string(), log.display().to_string()],
+        tmp.path(),
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("fake adapter spawns");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !(session.stopped_thread.is_some() && !session.stack_frames.is_empty()) {
+        assert!(std::time::Instant::now() < deadline, "fake never paused");
+        session.poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    (tmp, src, log, session)
+}
+
+/// #1403: Jump to Cursor sends `gotoTargets` with `{source.path, line: 7}`,
+/// then sends `goto` with the first target's `id` and the stopped thread, and
+/// the resulting `stopped` (`reason: "goto"`) refreshes `current_location`.
+#[test]
+fn jump_to_cursor_sends_goto_targets_then_goto_and_moves_location() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, false);
+    assert_eq!(session.current_location, Some((src.clone(), 1)));
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut saw_goto_stop = false;
+    while session.current_location != Some((src.clone(), 7)) || !saw_goto_stop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never jumped to line 7: loc={:?}",
+            session.current_location
+        );
+        for ev in session.poll() {
+            if matches!(ev, DapEvent::Stopped { ref reason, .. } if reason == "goto") {
+                saw_goto_stop = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let asked = requests(&log);
+    let gt = asked
+        .iter()
+        .find(|q| q["command"] == "gotoTargets")
+        .expect("gotoTargets sent");
+    assert_eq!(gt["arguments"]["source"]["path"], src.display().to_string());
+    assert_eq!(gt["arguments"]["line"], 7);
+    let go = asked
+        .iter()
+        .find(|q| q["command"] == "goto")
+        .expect("goto sent");
+    assert_eq!(go["arguments"]["threadId"], 1);
+    assert_eq!(go["arguments"]["targetId"], 42);
+    session.disconnect();
+}
+
+/// A fresh inspection can reuse a frame id. A delayed target from a
+/// previous inspection must never move execution at this stop.
+#[test]
+fn jump_to_cursor_ignores_stale_target_after_reselecting_a_frame() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, false);
+    session.goto_targets_pending = Some((9000, 7));
+    session.load_frame(7);
+    session.handle_message(
+        json!({"type":"response","command":"gotoTargets","request_seq":9000,
+        "success":true,"body":{"targets":[{"id":42}]}}),
+        false,
+        &mut Vec::new(),
+    );
+    assert!(session.goto_seq.is_none());
+    session.capabilities = Value::Null;
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::Unsupported
+    );
+    session.disconnect();
+    assert!(
+        requests(&log)
+            .iter()
+            .all(|r| r["command"] != "goto" && r["command"] != "gotoTargets")
+    );
+}
+
+/// #1403 negative: without `supportsGotoTargetsRequest`, Jump to Cursor
+/// reports `Unsupported` and sends nothing.
+#[test]
+fn jump_to_cursor_without_capability_sends_nothing() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(false, false);
+    assert_eq!(
+        session.request_goto_targets(&src, 7),
+        GotoTargetsAsk::Unsupported
+    );
+    session.step("next");
+    poll_until(&mut session, &log, |qs| {
+        qs.iter().any(|q| q["command"] == "next")
+    });
+    assert!(
+        !requests(&log)
+            .iter()
+            .any(|q| q["command"] == "gotoTargets" || q["command"] == "goto"),
+        "{:?}",
+        requests(&log)
+    );
+    session.disconnect();
+}
+
+/// #1403: when `gotoTargets` returns no targets, `DapEvent::GotoRejected` is
+/// emitted and no `goto` request is sent.
+#[test]
+fn jump_to_cursor_with_no_targets_emits_rejected_and_skips_goto() {
+    if python3_missing() {
+        return;
+    }
+    let (_tmp, src, log, mut session) = goto_targets_session(true, true);
+    assert_eq!(session.request_goto_targets(&src, 7), GotoTargetsAsk::Sent);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut rejected = false;
+    while !rejected {
+        assert!(std::time::Instant::now() < deadline, "no GotoRejected");
+        for ev in session.poll() {
+            if matches!(ev, DapEvent::GotoRejected { line: 7 }) {
+                rejected = true;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !requests(&log).iter().any(|q| q["command"] == "goto"),
+        "no goto when targets empty"
+    );
+    session.disconnect();
+}
+
 /// End to end against a real delve: stopping a session at a breakpoint,
 /// or letting the program run to its end, leaves no `__debug_bin` in the
 /// package folder (#1206). Needs Go and `dlv`; run it with `--ignored`.

@@ -220,6 +220,8 @@ impl DapSession {
             watches_dirty: false,
             exception_info_seq: None,
             step_in_targets_seq: None,
+            goto_targets_pending: None,
+            goto_seq: None,
             exception_filters: vec![String::from("uncaught")],
             pending_raised: None,
             known_thread: None,
