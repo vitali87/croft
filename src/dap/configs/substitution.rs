@@ -52,7 +52,7 @@ fn file_workspace_root<'a>(file: &Path, ctx: &'a SubstCtx) -> &'a Path {
         .map(|(_, root)| root.as_path())
         .filter(|root| !root.as_os_str().is_empty() && file.starts_with(root))
         .max_by_key(|root| root.as_os_str().len())
-        .unwrap_or_else(|| ctx.workspace_folder.as_path())
+        .unwrap_or(ctx.workspace_folder.as_path())
 }
 
 pub(super) fn expand_variable(var: &str, ctx: &SubstCtx) -> Result<String, String> {
