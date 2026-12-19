@@ -917,6 +917,11 @@ enum MenuAction {
     CopyDebugExpression(String),
     /// VARIABLES row: watch its `evaluateName`.
     AddDebugWatch(String),
+    /// VARIABLES row: edit its value via DAP `setVariable` / `setExpression` (#976).
+    SetDebugVariable {
+        target: crate::dap::session::VariableTarget,
+        value: String,
+    },
     /// WATCH row: stop watching expression `index`.
     RemoveDebugWatch(usize),
     /// CALL STACK row: copy the whole stack, a frame a line.
