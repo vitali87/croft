@@ -740,3 +740,74 @@ fn failed_sarif_download_marks_background_pass_changed() {
         app.status
     );
 }
+
+/// `next_idle_wait` must not collapse to `Duration::ZERO` when a watched test
+/// rerun is blocked behind an in-flight test run or when an automatic save
+/// fails and backs off.
+#[test]
+fn next_idle_wait_does_not_spin_on_blocked_watch_or_failed_auto_save() {
+    let _slot = crash_slot_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("note.txt");
+    std::fs::write(&file, "hello\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let_startup_land(&mut app);
+
+    // 1. Blocked test-watch rerun: expired watch deadline while runner is busy
+    //    must keep the 64 ms busy interval instead of spinning at 0 ms.
+    app.testing
+        .watch
+        .toggle(crate::testing::watch::WatchScope::All);
+    app.testing.watch.set_due_at(Some(
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    ));
+    app.testing
+        .on_busy_started(crate::testing::model::Activity::Running);
+    assert!(app.testing.is_busy());
+    assert_eq!(
+        app.next_idle_wait(0),
+        std::time::Duration::from_millis(64),
+        "blocked test-watch rerun must not override the 64 ms busy poll wait"
+    );
+    // Once the runner finishes, the preserved expired deadline wakes immediately.
+    app.testing.on_finished(Some(true));
+    assert!(!app.testing.is_busy());
+    assert_eq!(
+        app.next_idle_wait(0),
+        std::time::Duration::ZERO,
+        "expired watch rerun must fire immediately once the runner is free"
+    );
+    app.testing.watch.clear();
+
+    // 2. Failed auto-save backoff: point the buffer's path under a regular file
+    //    so `create_dir_all` returns `Err(ENOTDIR)` without latching conflict
+    //    or write-protection.
+    let blocker = tmp.path().join("not_a_dir");
+    std::fs::write(&blocker, "blocker\n").unwrap();
+    app.editor.open(&file).unwrap();
+    app.editor.path = Some(blocker.join("child.txt"));
+    app.editor.set_disk_stamp(None);
+    app.editor.insert_char('!');
+    app.editor.last_edit_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(10));
+    app.auto_save = true;
+    app.auto_save_on_focus_change = false;
+    assert!(!app.tick_auto_save());
+    assert!(app.editor.dirty, "failed save must leave buffer dirty");
+    assert!(
+        app.auto_save_retry_at.is_some(),
+        "failed automatic save must schedule retry backoff"
+    );
+    let deadline = app
+        .next_auto_save_deadline()
+        .expect("backed-off auto-save still reports a future retry deadline");
+    assert!(
+        deadline.saturating_duration_since(std::time::Instant::now())
+            >= std::time::Duration::from_millis(100),
+        "failed auto-save deadline must be backed off into the future"
+    );
+    let wait = app.next_idle_wait(0);
+    assert!(
+        wait >= std::time::Duration::from_millis(64),
+        "failed auto-save must not spin idle wait at 0 ms (got {wait:?})"
+    );
+}

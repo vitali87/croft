@@ -2407,6 +2407,10 @@ pub struct App {
     /// is retried every [`App::HOT_EXIT_DELAY`], not every frame. `None`
     /// once a write lands.
     hot_exit_retry_at: Option<std::time::Instant>,
+    /// When a failed `afterDelay` auto-save may be tried again: backs off by
+    /// [`App::AUTO_SAVE_DELAY`] so a disk error leaves `next_idle_wait` bounded
+    /// rather than spinning on an expired edit deadline.
+    auto_save_retry_at: Option<std::time::Instant>,
     /// Backups of crofts that are gone whose text this croft restored
     /// (#862). Removed once its own backup holds that text, so a write that
     /// fails never leaves the text in memory only.
@@ -4297,6 +4301,7 @@ impl App {
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),
             hot_exit_written: None,
             hot_exit_retry_at: None,
+            auto_save_retry_at: None,
             hot_exit_consumed: Vec::new(),
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
@@ -6185,6 +6190,7 @@ impl App {
             cap(toast.shown_at + PORT_TOAST_TTL);
         }
         if self.testing.watch.scope().is_some()
+            && !self.testing.is_busy()
             && let Some(due) = self.testing.watch.due_at()
         {
             cap(due);

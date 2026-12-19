@@ -380,6 +380,7 @@ pub fn build_multi_file_index(roots: &[PathBuf]) -> Vec<FileEntry> {
             e.rel_lower = e.rel.to_lowercase();
             e.filename_start = e.rel.rfind('/').map(|i| i + 1).unwrap_or(0);
             e.filename_start_lower = e.rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+            e.char_mask = ascii_char_mask(&e.rel_lower);
             out.push(e);
         }
     }
@@ -870,5 +871,35 @@ mod tests {
         let uni_mask = ascii_char_mask("src/café/naïve.rs");
         let uni_query = ascii_char_mask("café rs");
         assert_eq!(uni_mask & uni_query, uni_query);
+    }
+
+    /// Multi-root indexing prepends `<root>/` to `rel`/`rel_lower` and must
+    /// recompute `char_mask` so root-qualified Quick Open queries match.
+    #[test]
+    fn multi_root_index_recomputes_char_mask_for_root_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha = tmp.path().join("alpha");
+        let beta = tmp.path().join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(alpha.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(beta.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let entries = build_multi_file_index(&[alpha, beta]);
+        assert_eq!(entries.len(), 2);
+        for e in &entries {
+            assert_eq!(
+                e.char_mask,
+                ascii_char_mask(&e.rel_lower),
+                "stale char_mask on multi-root entry {:?}",
+                e.rel
+            );
+        }
+        let alpha_query = ascii_char_mask("alpha/main.rs");
+        let alpha_entry = entries
+            .iter()
+            .find(|e| e.rel == "alpha/main.rs")
+            .expect("alpha/main.rs entry");
+        assert_eq!(alpha_entry.char_mask & alpha_query, alpha_query);
     }
 }

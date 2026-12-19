@@ -8,7 +8,8 @@ impl Editor {
     /// the bracket-matching helpers, which work in char indices.
     pub(super) fn char_at(&self, row: usize, col: usize) -> Option<char> {
         let line = self.lines.get(row)?;
-        if line.is_ascii() {
+        let prefix_end = col.saturating_add(1).min(line.len());
+        if line.as_bytes()[..prefix_end].is_ascii() {
             return line.as_bytes().get(col).map(|&b| b as char);
         }
         line.chars().nth(col)

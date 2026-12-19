@@ -666,6 +666,7 @@ impl Editor {
                 span.end_line = map(span.end_line);
             }
             spans.retain(|span| span.start_line < span.end_line);
+            spans.sort_unstable_by_key(|r| (r.start_line, r.end_line));
         }
         // The marker and comment table is rebuilt from the moved text.
         self.refresh_fold_tables();

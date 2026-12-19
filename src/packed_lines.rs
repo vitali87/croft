@@ -187,6 +187,11 @@ pub struct CarryBase {
 }
 
 impl CarryBase {
+    /// Maximum sparse single-line overrides retained before folding them into
+    /// `base` in one linear pass, keeping both `get()` lookups and subsequent
+    /// multi-line splices bounded.
+    const MAX_OVERRIDES: usize = 64;
+
     /// Wrap a shared [`PackedLines`] snapshot with no overrides.
     pub fn from_arc(base: std::sync::Arc<PackedLines>) -> Self {
         Self {
@@ -226,6 +231,61 @@ impl CarryBase {
         self.lines_in(0..self.len())
     }
 
+    /// Fold all pending sparse overrides (and an optional line-range splice)
+    /// into a fresh [`PackedLines`] in a single O(N) pass rather than calling
+    /// `PackedLines::splice` once per override.
+    fn rebuild_with_splice<S: AsRef<str>>(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        with: &[S],
+    ) {
+        self.overrides.sort_unstable_by_key(|(row, _)| *row);
+        let old_len = self.base.len();
+        let (from, to) = match range {
+            Some(r) => (r.start.min(old_len), r.end.min(old_len)),
+            None => (old_len, old_len),
+        };
+        let new_len = old_len - (to - from) + with.len();
+        let mut rebuilt = PackedLines {
+            text: String::with_capacity(self.base.text.len()),
+            ends: Vec::with_capacity(new_len),
+        };
+        let mut oi = 0usize;
+        fn next_override<'a>(
+            row: usize,
+            oi: &mut usize,
+            overrides: &'a [(usize, String)],
+        ) -> Option<&'a str> {
+            while *oi < overrides.len() && overrides[*oi].0 < row {
+                *oi += 1;
+            }
+            if *oi < overrides.len() && overrides[*oi].0 == row {
+                let text = overrides[*oi].1.as_str();
+                *oi += 1;
+                Some(text)
+            } else {
+                None
+            }
+        }
+        for row in 0..from {
+            let line = next_override(row, &mut oi, &self.overrides)
+                .or_else(|| self.base.get(row))
+                .unwrap_or("");
+            rebuilt.push(line);
+        }
+        for line in with {
+            rebuilt.push(line.as_ref());
+        }
+        for row in to..old_len {
+            let line = next_override(row, &mut oi, &self.overrides)
+                .or_else(|| self.base.get(row))
+                .unwrap_or("");
+            rebuilt.push(line);
+        }
+        self.base = std::sync::Arc::new(rebuilt);
+        self.overrides.clear();
+    }
+
     /// Update a single line in place without cloning or memmoving `base`.
     pub fn set_line(&mut self, i: usize, line: &str) {
         if let Some((_, existing)) = self.overrides.iter_mut().find(|(row, _)| *row == i) {
@@ -237,26 +297,23 @@ impl CarryBase {
             return;
         }
         self.overrides.push((i, line.to_string()));
+        if self.overrides.len() > Self::MAX_OVERRIDES {
+            self.rebuild_with_splice::<&str>(None, &[]);
+        }
     }
 
     /// Replace a line range (multi-line edit / insert / delete), folding any
-    /// pending single-line overrides into a unique [`PackedLines`] first.
+    /// pending single-line overrides in a single linear pass.
     pub fn splice<S: AsRef<str>>(&mut self, range: std::ops::Range<usize>, with: &[S]) {
         if range.len() == 1 && with.len() == 1 {
             self.set_line(range.start, with[0].as_ref());
             return;
         }
-        let packed = std::sync::Arc::make_mut(&mut self.base);
-        if !self.overrides.is_empty() {
-            self.overrides.sort_unstable_by_key(|(row, _)| *row);
-            let pending = std::mem::take(&mut self.overrides);
-            for (row, text) in pending {
-                if row < packed.len() && !(range.start..range.end).contains(&row) {
-                    packed.splice(row..row + 1, &[text.as_str()]);
-                }
-            }
+        if self.overrides.is_empty() {
+            std::sync::Arc::make_mut(&mut self.base).splice(range, with);
+        } else {
+            self.rebuild_with_splice(Some(range), with);
         }
-        packed.splice(range, with);
     }
 
     /// Borrow the underlying shared `Arc<PackedLines>` when no sparse overrides
@@ -447,5 +504,49 @@ mod tests {
             vec!["alpha", "b1", "b2", "gamma"]
         );
         assert_eq!(base.len(), 4);
+    }
+
+    /// `CarryBase` folds overrides into `base` once `MAX_OVERRIDES` is
+    /// exceeded and applies pending overrides + multi-line splices in one pass.
+    #[test]
+    fn carry_base_bounds_overrides_and_folds_multi_line_splice_in_one_pass() {
+        let mut expected: Vec<String> = (0..100).map(|i| format!("line-{i}")).collect();
+        let mut base = CarryBase::from_packed(PackedLines::from(expected.as_slice()));
+
+        // Exceed MAX_OVERRIDES (64) with distinct-row edits.
+        for (i, slot) in expected.iter_mut().enumerate().take(80) {
+            let text = format!("edited-{i}");
+            base.set_line(i, &text);
+            *slot = text;
+            assert!(
+                base.overrides.len() <= CarryBase::MAX_OVERRIDES,
+                "overrides exceeded bound at step {i}: {}",
+                base.overrides.len()
+            );
+        }
+        assert_eq!(
+            base.iter().collect::<Vec<_>>(),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+
+        // Leave pending overrides before, inside, and after a multi-line splice
+        // (15 left over after the fold at step 65, plus these 3 distinct rows).
+        for &(row, txt) in &[(2, "before"), (10, "overwritten"), (95, "after")] {
+            base.set_line(row, txt);
+            expected[row] = txt.to_string();
+        }
+        assert_eq!(base.overrides.len(), 18);
+        let replacement = [
+            "mid-a".to_string(),
+            "mid-b".to_string(),
+            "mid-c".to_string(),
+        ];
+        base.splice(8..12, &replacement);
+        expected.splice(8..12, replacement);
+        assert!(base.overrides.is_empty());
+        assert_eq!(
+            base.iter().collect::<Vec<_>>(),
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
     }
 }

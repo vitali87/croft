@@ -2891,9 +2891,14 @@ pub fn decode_semantic_tokens(
     let mut line: usize = 0;
     let mut col_u16: u32 = 0;
     // Tokens within a line arrive in non-decreasing UTF-16 column order;
-    // carry `(line_idx, u16_pos, byte_pos)` so non-ASCII lines decode in
-    // O(line_len) total rather than O(tokens * line_len).
-    let mut non_ascii_cursor: (usize, u32, usize) = (usize::MAX, 0, 0);
+    // cache the current line slice, its ASCII status (checked once per line,
+    // not once per token), and the `(u16_pos, byte_pos)` cursor so both huge
+    // minified ASCII lines and non-ASCII lines decode in O(line_len) total.
+    let mut cached_line: usize = usize::MAX;
+    let mut cached_line_str: &str = "";
+    let mut cached_is_ascii = true;
+    let mut cursor_u16: u32 = 0;
+    let mut cursor_byte: usize = 0;
     for group in data.chunks_exact(5) {
         let (delta_line, delta_start, length, ttype) = (group[0], group[1], group[2], group[3]);
         if delta_line > 0 {
@@ -2908,26 +2913,34 @@ pub fn decode_semantic_tokens(
         let Some(style) = style_of(ttype) else {
             continue;
         };
-        let line_start = line_starts[line];
-        let content_end = match line_starts.get(line + 1) {
-            Some(&next) => next.saturating_sub(1).max(line_start),
-            None => src.len(),
-        };
-        let line_str = &src[line_start..content_end];
-        let span = if line_str.is_ascii() {
+        if cached_line != line {
+            let line_start = line_starts[line];
+            let content_end = match line_starts.get(line + 1) {
+                Some(&next) => next.saturating_sub(1).max(line_start),
+                None => src.len(),
+            };
+            cached_line = line;
+            cached_line_str = &src[line_start..content_end];
+            cached_is_ascii = cached_line_str.is_ascii();
+            cursor_u16 = 0;
+            cursor_byte = 0;
+        }
+        let span = if cached_is_ascii {
             let b0 = col_u16 as usize;
             let b1 = col_u16.checked_add(length).map(|e| e as usize);
-            b1.filter(|&end| end <= line_str.len()).map(|end| (b0, end))
+            b1.filter(|&end| end <= cached_line_str.len())
+                .map(|end| (b0, end))
         } else {
-            if non_ascii_cursor.0 != line || col_u16 < non_ascii_cursor.1 {
-                non_ascii_cursor = (line, 0, 0);
+            if col_u16 < cursor_u16 {
+                cursor_u16 = 0;
+                cursor_byte = 0;
             }
             utf16_span_to_bytes_from(
-                line_str,
+                cached_line_str,
                 col_u16,
                 length,
-                &mut non_ascii_cursor.1,
-                &mut non_ascii_cursor.2,
+                &mut cursor_u16,
+                &mut cursor_byte,
             )
         };
         if let Some((b0, b1)) = span
@@ -4489,5 +4502,42 @@ fn f() {\n\
                 "protected_ranges_for_tree mismatch for {kind:?}"
             );
         }
+    }
+
+    /// `decode_semantic_tokens` caches the line slice and ASCII check per line
+    /// and advances its UTF-16 cursor accurately across ASCII and multi-byte
+    /// lines (including surrogate-pair emoji).
+    #[test]
+    fn decode_semantic_tokens_handles_multi_token_ascii_and_unicode_lines() {
+        let src = "let foo = bar + baz;\nlet 🚀 = café + x;\nlet end = ok;\n";
+        let ls = compute_line_starts(src.as_bytes());
+        let legend = vec!["variable".to_string()];
+        // Line 0 (ASCII): `foo` @ 4..7, `bar` @ 10..13, `baz` @ 16..19
+        // Line 1 (UTF-16): `🚀` is 2 UTF-16 units (4 bytes) at u16 col 4;
+        // `café` starts at u16 col 9 (byte 11), len 4 (byte len 5);
+        // `x` starts at u16 col 16 (byte 19), len 1.
+        // Line 2 (ASCII): `end` @ 4..7, `ok` @ 10..12
+        let data = vec![
+            0, 4, 3, 0, 0, // foo
+            0, 6, 3, 0, 0, // bar
+            0, 6, 3, 0, 0, // baz
+            1, 9, 4, 0, 0, // café
+            0, 7, 1, 0, 0, // x
+            1, 4, 3, 0, 0, // end
+            0, 6, 2, 0, 0, // ok
+        ];
+        let spans = decode_semantic_tokens(&data, &legend, src.as_bytes(), &ls);
+        let extract = |line: usize| -> Vec<&str> {
+            let line_start = ls[line];
+            let line_end = ls.get(line + 1).map_or(src.len(), |&n| n - 1);
+            let line_str = &src[line_start..line_end];
+            spans[line]
+                .iter()
+                .map(|s| &line_str[s.start as usize..s.end as usize])
+                .collect()
+        };
+        assert_eq!(extract(0), vec!["foo", "bar", "baz"]);
+        assert_eq!(extract(1), vec!["café", "x"]);
+        assert_eq!(extract(2), vec!["end", "ok"]);
     }
 }

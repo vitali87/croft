@@ -18592,6 +18592,59 @@ fn server_fold_spans_replace_the_heuristics_until_the_buffer_moves() {
     assert_eq!(e.fold_range(0), Some((0, 2)), "stale spans ignored");
 }
 
+/// Moving adjacent collapsed LSP fold regions down and back up keeps `lsp_folds`
+/// sorted so binary-search lookups (`fold_range`, `is_foldable`, `fold_kind_at`)
+/// and `hidden_ranges` continue to find both regions.
+#[test]
+fn moving_collapsed_lsp_fold_regions_preserves_sorted_lookup_and_collapse() {
+    use crate::lsp::manager::{FoldRangeKind, FoldingRangeItem};
+    let mut e = editor_with("a0\n  a1\n  a2\nb0\n  b1\n  b2");
+    e.set_lsp_folds(vec![
+        FoldingRangeItem {
+            start_line: 0,
+            end_line: 2,
+            kind: FoldRangeKind::Region,
+        },
+        FoldingRangeItem {
+            start_line: 3,
+            end_line: 5,
+            kind: FoldRangeKind::Imports,
+        },
+    ]);
+    e.toggle_fold(0);
+    e.toggle_fold(3);
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(2));
+    assert!(e.is_line_hidden(4) && e.is_line_hidden(5));
+
+    // Move collapsed region (0..=2) down past collapsed region (3..=5).
+    e.cursor_row = 0;
+    e.move_lines_down();
+    assert_eq!(e.lines[0], "b0");
+    assert_eq!(e.lines[3], "a0");
+    assert_eq!(e.fold_range(0), Some((0, 2)));
+    assert_eq!(e.fold_range(3), Some((3, 5)));
+    assert!(e.is_foldable(0) && e.is_foldable(3));
+    assert_eq!(e.fold_kind_at(0), Some(FoldRangeKind::Imports));
+    assert_eq!(e.fold_kind_at(3), Some(FoldRangeKind::Region));
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(2));
+    assert!(e.is_line_hidden(4) && e.is_line_hidden(5));
+
+    // Moving back up takes the whole collapsed `a0..a2` region, not just `a0`.
+    e.move_lines_up();
+    assert_eq!(e.lines, vec!["a0", "  a1", "  a2", "b0", "  b1", "  b2"]);
+    assert_eq!(e.fold_range(0), Some((0, 2)));
+    assert_eq!(e.fold_range(3), Some((3, 5)));
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(4));
+
+    // Also verify bounded ASCII prefix in `char_at` on mixed ASCII + Unicode line.
+    let mixed = editor_with("fn f() { /* café 🚀 */ }");
+    assert_eq!(mixed.char_at(0, 0), Some('f'));
+    assert_eq!(mixed.char_at(0, 7), Some('{'));
+    assert_eq!(mixed.char_at(0, 15), Some('é'));
+    assert_eq!(mixed.char_at(0, 17), Some('🚀'));
+    assert_eq!(mixed.char_at(0, 99), None);
+}
+
 /// Fold toggling (header & interior body snap), fold_all/unfold_all, rendered
 /// row omission, and clearing fold state when opening another file.
 #[test]

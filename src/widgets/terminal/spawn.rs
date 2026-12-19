@@ -652,16 +652,6 @@ impl PtyTerminal {
                             let at = rewind_epoch.elapsed().as_millis() as u64;
                             let _wants_keyframe = rb.push(at, &buf[..n]);
                         }
-                        struct PendingCompletion {
-                            exit: Option<i32>,
-                            dur: std::time::Duration,
-                            cmd: String,
-                            raw_cwd: Option<std::path::PathBuf>,
-                            raw_host: Option<String>,
-                            output: String,
-                            authenticated: bool,
-                        }
-                        let mut pending_completions: Vec<PendingCompletion> = Vec::new();
                         let mut t = term_for_thread.lock();
                         let wipes =
                             wipe_sniffer.scan(&buf[..n], t.mode().contains(TermMode::ALT_SCREEN));
@@ -799,16 +789,20 @@ impl PtyTerminal {
                                                     osc7_for_thread.lock().unwrap().clone();
                                                 let raw_host =
                                                     osc7_host_for_thread.lock().unwrap().clone();
-                                                // Defer `verify_completion_cwd` (which calls
-                                                // `fs::canonicalize` / `/proc/pid/cwd`) until
-                                                // immediately after `drop(t)` so syscalls do
-                                                // not stall UI frames waiting on `term`.
-                                                pending_completions.push(PendingCompletion {
+                                                // Verify local cwd against the kernel at 133;D
+                                                // completion time rather than drain time, so a
+                                                // subsequent `cd` never overwrites an earlier
+                                                // command's directory while forged local OSC 7
+                                                // paths are still rejected.
+                                                let (cwd, host) = verify_completion_cwd(
+                                                    raw_cwd, raw_host, shell_pid,
+                                                );
+                                                let _ = finished_tx.send(FinishedCommand {
                                                     exit: *exit,
                                                     dur,
                                                     cmd: run.typed,
-                                                    raw_cwd,
-                                                    raw_host,
+                                                    cwd,
+                                                    host,
                                                     output,
                                                     authenticated: run.authenticated
                                                         && mark_authenticated,
@@ -899,21 +893,8 @@ impl PtyTerminal {
                         pty_output_bytes_for_thread.fetch_add(n as u64, Ordering::Release);
                         // Done with the screen. What follows reads only this
                         // read's own lines, so painting and typing go on
-                        // while completions and problem matchers run.
+                        // while the problem matchers run.
                         drop(t);
-                        for pending in pending_completions {
-                            let (cwd, host) =
-                                verify_completion_cwd(pending.raw_cwd, pending.raw_host, shell_pid);
-                            let _ = finished_tx.send(FinishedCommand {
-                                exit: pending.exit,
-                                dur: pending.dur,
-                                cmd: pending.cmd,
-                                cwd,
-                                host,
-                                output: pending.output,
-                                authenticated: pending.authenticated,
-                            });
-                        }
                         #[cfg(test)]
                         super::lock_probe::after_screen_work(&term_for_thread);
                         // Matcher ownership changed since the last chunk
