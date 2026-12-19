@@ -31,6 +31,7 @@ mod running_set;
 mod start_requests;
 mod stepping;
 use breakpoints::*;
+pub use child_sessions::RunInTerminalRequest;
 use child_sessions::*;
 pub use completions::Completion;
 use completions::*;
@@ -131,6 +132,9 @@ pub enum DapEvent {
     /// `gotoTargets` returned no target for `line` (or the adapter refused
     /// `goto`), so execution stayed where it was (#1403).
     GotoRejected { line: u32 },
+    /// The adapter sent a `runInTerminal` reverse request asking croft to run
+    /// the debuggee in a terminal pane so interactive stdin works (#1032).
+    RunInTerminal(RunInTerminalRequest),
 }
 
 /// A breakpoint to set on a source line, with an optional `condition` (a boolean
@@ -312,6 +316,13 @@ pub struct DapSession {
     /// The session attached to a process croft did not start, so ending
     /// it must leave that process running.
     attached: bool,
+    /// The adapter's launch directory, only for a locally launched program
+    /// configured to use a terminal. Attach targets cannot run local commands.
+    terminal_root: Option<PathBuf>,
+    /// For adapter-managed terminal I/O, keep the slave open between
+    /// allocating the PTY and the program opening its standard streams.
+    /// Dropping the debug session releases the lease, including on failure.
+    pub(crate) terminal_slave: Option<Box<dyn portable_pty::SlavePty + Send>>,
     /// Run Without Debugging (#1404): launched with DAP `noDebug: true`, so
     /// no line, function, data or exception breakpoints are pushed.
     pub no_debug: bool,

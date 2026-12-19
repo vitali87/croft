@@ -20,6 +20,35 @@ pub fn parse_ps_processes(output: &str, skip: i64) -> Vec<(i64, String)> {
         .collect()
 }
 
+/// Apple's lldb-dap may be unable to attach to its own launcher. Give
+/// the target a dedicated PTY directly. The arguments, environment, cwd,
+/// stop policy and user commands still go through the normal LLDB launch.
+/// The device name comes from the PTY we just opened, never launch.json.
+pub fn lldb_terminal_io(request: &mut Value, device: &Path) -> Result<(), String> {
+    let tty = device
+        .to_str()
+        .filter(|s| {
+            s.starts_with("/dev/")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        })
+        .ok_or("Invalid terminal device")?;
+    let args = request["arguments"]
+        .as_object_mut()
+        .ok_or("Missing LLDB arguments")?;
+    let commands = args
+        .entry("preRunCommands")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("LLDB preRunCommands must be an array")?;
+    for stream in ["input", "output", "error"] {
+        commands.push(json!(format!("settings set target.{stream}-path {tty}")));
+    }
+    args.insert("runInTerminal".into(), json!(false));
+    args.remove("terminal");
+    Ok(())
+}
+
 /// Build the lldb-dap `launch`/`attach` request. `env` uses the
 /// `"VAR=VALUE"` string-array format lldb-dap has accepted since
 /// lldb-vscode. Attach targets `pid`.
@@ -32,7 +61,17 @@ pub fn lldb_request(rc: &ResolvedConfig) -> Value {
         args.insert("env".into(), json!(pairs));
     }
     match rc.request {
-        RequestKind::Launch => request_value("launch", args),
+        RequestKind::Launch => {
+            // CodeLLDB spells this option `terminal`, lldb-dap requests a
+            // terminal with a boolean. Preserve an explicit native setting.
+            if matches!(
+                args.get("terminal").and_then(Value::as_str),
+                Some("integrated" | "external")
+            ) {
+                args.entry("runInTerminal").or_insert(json!(true));
+            }
+            request_value("launch", args)
+        }
         RequestKind::Attach => {
             if let Some(pid) = rc.process_id {
                 args.insert("pid".into(), json!(pid));

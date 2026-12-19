@@ -73,6 +73,16 @@ while True:
             if category == "stderr" && text.contains("minimum supported version 1.25"))),
         "{events:?}"
     );
+    // Some lldb-dap builds still announce "initialized" after failing
+    // to attach to the terminal launcher. This must stay a failed launch.
+    events.clear();
+    session.handle_message(
+        json!({"type":"event", "event":"initialized"}),
+        false,
+        &mut events,
+    );
+    assert!(events.is_empty());
+    assert_eq!(session.phase, SessionPhase::Terminated);
     // The short `message` is the fallback when there is no `format`.
     let bare = json!({"type": "response", "command": "attach", "success": false, "message": "no such process"});
     assert_eq!(launch_failure_reason(&bare), "no such process");
@@ -273,11 +283,11 @@ fn classify_event_and_output_visibility() {
 #[test]
 fn start_debugging_and_reverse_request_protocol() {
     assert_eq!(
-        initialize_request(true)["arguments"]["supportsStartDebuggingRequest"],
+        initialize_request(true, false)["arguments"]["supportsStartDebuggingRequest"],
         true
     );
     assert_eq!(
-        initialize_request(false)["arguments"]["supportsStartDebuggingRequest"],
+        initialize_request(false, true)["arguments"]["supportsStartDebuggingRequest"],
         false
     );
 
@@ -658,6 +668,99 @@ fn set_breakpoints_request_and_run_to_cursor_override() {
         ),
         [logpoint]
     );
+}
+
+/// A debuggee we attach to cannot start commands on the client. A local
+/// launch has to opt in, and its original cwd survives workspace switches.
+#[test]
+fn run_in_terminal_is_only_advertised_for_interactive_local_launches() {
+    let cwd = Path::new("/project");
+    let mut start = json!({"command":"launch","arguments":{"console":"internalConsole"}});
+    assert!(terminal_launch_root(&start, cwd).is_none());
+    for args in [
+        json!({"console":"integratedTerminal"}),
+        json!({"console":"externalTerminal"}),
+        json!({"terminal":"integrated"}),
+        json!({"runInTerminal":true}),
+    ] {
+        start["arguments"] = args;
+        start["command"] = json!("launch");
+        assert_eq!(terminal_launch_root(&start, cwd).as_deref(), Some(cwd));
+        start["command"] = json!("attach");
+        assert!(terminal_launch_root(&start, cwd).is_none());
+    }
+    for enabled in [true, false] {
+        assert_eq!(
+            initialize_request(false, enabled)["arguments"]["supportsRunInTerminalRequest"],
+            enabled
+        );
+    }
+}
+
+/// #1032: validate direct argv, nullable environment changes and reply routing.
+#[test]
+fn run_in_terminal_request_parses_args_cwd_env_and_builds_response() {
+    let msg = json!({
+        "type": "request",
+        "seq": 17,
+        "command": "runInTerminal",
+        "arguments": {
+            "kind": "integrated",
+            "title": "Python Debug Console",
+            "cwd": "/work/proj",
+            "args": ["/venv/bin/python", "ask.py"],
+            "env": { "FOO": "bar", "UNSET_ME": null }
+        }
+    });
+    let root = Path::new("/home/project");
+    let req = run_in_terminal_request(&msg, false, root).expect("recognised");
+    assert_eq!(req.request_seq, 17);
+    assert!(!req.from_child);
+    assert_eq!(req.title.as_deref(), Some("Python Debug Console"));
+    assert_eq!(req.cwd, Path::new("/work/proj"));
+    assert_eq!(req.args, vec!["/venv/bin/python", "ask.py"]);
+    assert!(
+        req.env
+            .contains(&(String::from("FOO"), Some(String::from("bar"))))
+    );
+    assert!(req.env.contains(&(String::from("UNSET_ME"), None)));
+
+    let mut child = msg.clone();
+    child["arguments"]["kind"] = json!("external");
+    child["arguments"]["cwd"] = json!("reports");
+    child["arguments"]["args"] = json!(["tool", "two words", "$HOME", ""]);
+    let parsed = run_in_terminal_request(&child, true, root).unwrap();
+    assert!(parsed.from_child);
+    assert_eq!(parsed.cwd, root.join("reports"));
+    assert_eq!(parsed.args, ["tool", "two words", "$HOME", ""]);
+    for (key, value) in [
+        ("args", json!([])),
+        ("args", json!([""])),
+        ("args", json!(["tool", 1, "ignored"])),
+        ("args", json!(["tool", "x\0y"])),
+        ("env", json!({"FOO":false})),
+        ("env", json!({"BAD=KEY":"1"})),
+        ("argsCanBeInterpretedByShell", json!(true)),
+        ("kind", json!("unknown")),
+    ] {
+        let mut bad = msg.clone();
+        bad["arguments"][key] = value;
+        assert!(
+            run_in_terminal_request(&bad, false, root).is_none(),
+            "{bad}"
+        );
+    }
+
+    let ok = run_in_terminal_response(17, Ok(Some(4242)));
+    assert_eq!(ok["type"], "response");
+    assert_eq!(ok["request_seq"], 17);
+    assert_eq!(ok["command"], "runInTerminal");
+    assert_eq!(ok["success"], true);
+    assert_eq!(ok["body"]["processId"], 4242);
+
+    let err = run_in_terminal_response(17, Err("spawn failed"));
+    assert_eq!(err["success"], false);
+    assert_eq!(err["message"], "spawn failed");
 }
 
 /// Parses `setBreakpoints` responses and singular `breakpoint` events (skipping
@@ -1679,7 +1782,15 @@ fn a_session_without_a_child_path_declines_start_debugging() {
         writer
             .write_all(&crate::dap::transport::encode(&ask))
             .unwrap();
-        (init, read_dap_message(&mut reader))
+        let first = read_dap_message(&mut reader);
+        // #1032: even a valid terminal request from the attach endpoint
+        // must never turn into a local command.
+        let terminal = json!({"type": "request", "seq":6,"command":"runInTerminal",
+            "arguments":{"kind":"integrated","cwd":"/","args":["echo","hello"]}});
+        writer
+            .write_all(&crate::dap::transport::encode(&terminal))
+            .unwrap();
+        (init, first, read_dap_message(&mut reader))
     });
     let attach = json!({"type": "request", "command": "attach",
         "arguments": {"connect": {"host": "127.0.0.1", "port": port}}});
@@ -1693,8 +1804,13 @@ fn a_session_without_a_child_path_declines_start_debugging() {
             server.is_finished()
         },
     );
-    let (init, reply) = server.join().unwrap();
+    let (init, reply, terminal) = server.join().unwrap();
     let init = init.expect("croft's initialize");
+    assert_eq!(init["arguments"]["supportsRunInTerminalRequest"], false);
+    let terminal = terminal.expect("croft declines the terminal request");
+    assert_eq!(terminal["command"], "runInTerminal");
+    assert_eq!(terminal["request_seq"], 6);
+    assert_eq!(terminal["success"], false);
     assert_eq!(init["arguments"]["supportsStartDebuggingRequest"], false);
     let reply = reply.expect("croft answers the reverse request");
     assert_eq!(reply["type"], "response");

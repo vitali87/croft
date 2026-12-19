@@ -40,13 +40,15 @@ impl DapSession {
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
         let transport = DapTransport::spawn(adapter_program, adapter_args, cwd)?;
-        transport.send(initialize_request(false))?;
+        let terminal_root = terminal_launch_root(&launch_request, cwd);
+        transport.send(initialize_request(false, terminal_root.is_some()))?;
         let attached = is_attach(&launch_request);
         let no_debug = is_no_debug(&launch_request);
         let pytest_test = is_pytest_module_launch(&launch_request);
         transport.send(launch_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.terminal_root = terminal_root;
         session.no_debug = no_debug;
         if pytest_test && !no_debug {
             // #1397: pytest catches test assertions itself, so debugpy's
@@ -71,7 +73,7 @@ impl DapSession {
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
         let transport = DapTransport::connect_tcp_once(host, port)?;
-        transport.send(initialize_request(false))?;
+        transport.send(initialize_request(false, false))?;
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
@@ -120,13 +122,15 @@ impl DapSession {
         let node_dir = crate::dap::install::node_bin_dir(node);
         let transport =
             DapTransport::connect_tcp_server(node, &args, cwd, host, port, node_dir.as_deref())?;
-        transport.send(initialize_request(true))?;
+        let terminal_root = terminal_launch_root(&start_request, cwd);
+        transport.send(initialize_request(true, terminal_root.is_some()))?;
         let attached = is_attach(&start_request);
         let no_debug = is_no_debug(&start_request);
         transport.send(start_request)?;
         let mut session =
             Self::new_with_transport(transport, breakpoints, Some((host.to_string(), port)));
         session.attached = attached;
+        session.terminal_root = terminal_root;
         session.no_debug = no_debug;
         Ok(session)
     }
@@ -161,12 +165,14 @@ impl DapSession {
                 port,
                 crate::proc::find::go_dir_off_path().as_deref(),
             )?;
-        transport.send(initialize_request(false))?;
+        let terminal_root = terminal_launch_root(&start_request, cwd);
+        transport.send(initialize_request(false, terminal_root.is_some()))?;
         let attached = is_attach(&start_request);
         let no_debug = is_no_debug(&start_request);
         transport.send(with_remote_output(start_request))?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = attached;
+        session.terminal_root = terminal_root;
         session.no_debug = no_debug;
         session.build_dir = build_dir;
         Ok(session)
@@ -186,7 +192,7 @@ impl DapSession {
         breakpoints: BTreeMap<PathBuf, Vec<SourceBreakpoint>>,
     ) -> Result<DapSession> {
         let transport = DapTransport::connect_tcp(host, port)?;
-        transport.send(initialize_request(false))?;
+        transport.send(initialize_request(false, false))?;
         transport.send(attach_request)?;
         let mut session = Self::new_with_transport(transport, breakpoints, None);
         session.attached = true;
@@ -237,6 +243,8 @@ impl DapSession {
             data_breakpoints: Vec::new(),
             pending_data_info: std::collections::HashMap::new(),
             attached: false,
+            terminal_root: None,
+            terminal_slave: None,
             no_debug: false,
             skip_pytest_system_exit: false,
             pending_pytest_exception_stop: None,
@@ -256,6 +264,7 @@ impl DapSession {
         }
         let _ = self.transport.send(req);
         self.phase = SessionPhase::Terminated;
+        self.terminal_slave = None;
         self.exception_info_seq = None;
         self.pending_pytest_exception_stop = None;
     }

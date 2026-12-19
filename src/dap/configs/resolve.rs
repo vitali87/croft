@@ -71,10 +71,6 @@ pub(super) const MAPPED_KEYS: &[&str] = &[
     "stopOnEntry",
     "port",
     "processId",
-    // Forced to internalConsole: croft debugs in-process and declines the
-    // `runInTerminal` reverse request, so honouring an integratedTerminal
-    // console would hang the session at launch.
-    "console",
 ];
 
 /// cppdbg's spellings of mapped fields (#1394): `environment` joins `env`

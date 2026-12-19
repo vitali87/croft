@@ -271,7 +271,7 @@ src/
 │   │   ├── console.rs          the debug console, its REPL and OUTPUT mirror, and hover-to-evaluate
 │   │   ├── controls.rs         continue, pause, stepping, Step Into Target, Run to Cursor, restart and stop
 │   │   ├── debug_test.rs       Debug Test: the test at the caret or by name, its build, launch and failure breakpoint
-│   │   ├── events.rs           the sessions' events, drained each frame: stops, output and endings
+│   │   ├── events.rs           the sessions' events, including stops, output, terminal requests from any compound member and endings
 │   │   ├── inline_values.rs    inline values beside the paused lines
 │   │   ├── launch.rs           F5 and Run Without Debugging share saving, resolving configurations, spawning and installing
 │   │   ├── python.rs           which Python a debugged program runs under, and the note on an old one
@@ -345,7 +345,7 @@ src/
 │   ├── session.rs            one debug launch session: the initialize → setBreakpoints → configurationDone → stopped state machine, event classifier, the stackTrace → scopes → variables chain, evaluate, breakpoints and logpoints, over one adapter-agnostic launch_with: what its parts share (`DapSession` and the types its fields hold: its phase, a source breakpoint, a stack frame, a scope, a variable and delve's build folder; and the `DapEvent`s `poll` returns); each part is in a file in `session/` below
 │   ├── session/         the debug session's feature files, beside session.rs; each file's `//!` doc says what it holds
 │   │   ├── breakpoints.rs       line, function and data breakpoints, what the adapter reports back, and Run to Cursor
-│   │   ├── child_sessions.rs    vscode-js-debug's `startDebugging` reverse request, the answer every reverse request needs, and opening the child
+│   │   ├── child_sessions.rs    reverse requests, opening the vscode-js-debug child and validating `runInTerminal` for local launches
 │   │   ├── completions.rs       selected-frame console suggestions, adapter insertion text, and UTF-16 replacement ranges
 │   │   ├── events.rs            a raw DAP message classified into a `DapEvent`, the output worth showing, and why an adapter refused to start
 │   │   ├── exceptions.rs        the exception filters an adapter offers, breaking on raised exceptions, and what was thrown
@@ -367,7 +367,7 @@ src/
 │   │   ├── go.rs                delve's requests, `auto` mode, and Connect to server
 │   │   ├── inputs.rs            the `inputs` array, the `${input:id}` ids a configuration uses, and which are still to ask
 │   │   ├── js.rs                vscode-js-debug's requests: browsers, `node-terminal`, and what a Node launch must name
-│   │   ├── lldb.rs              lldb-dap's requests, the processes to attach to, and building a `cargo` block
+│   │   ├── lldb.rs              lldb-dap's requests, redirecting standard streams to a PTY on macOS, process selection and `cargo` builds
 │   │   ├── presentation.rs      `presentation` blocks: hidden entries, groups and order, and the picker's sort
 │   │   ├── python.rs            debugpy's `launch` and `attach` requests
 │   │   ├── resolve.rs           resolving a configuration: substitution, `envFile`, the mapped fields and the adapter a `type` maps to
@@ -552,7 +552,7 @@ src/
     ├── terminal.rs           the embedded terminal pane (`portable-pty` + `alacritty_terminal` drawn through ratatui): the `PtyTerminal` type, the scrollback size, and the structs its parts share (selection anchors, marks, images, notes, captured rows, the scroll clock); each feature lives in a file in `terminal/` below
     ├── terminal/             the terminal pane's feature files, beside terminal.rs; each file's `//!` doc says what it holds
     │   ├── annotations.rs   notes pinned to output, and the text under a masked secret for click-to-reveal
-    │   ├── backend.rs       the process behind a pane: the local pty or the session host, waiting on its output, resizing it, noticing it exit, and shutting it down
+    │   ├── backend.rs       the local PTY, adapter-owned debug terminal or session host behind a pane, waiting on its output, resizing it, noticing it exit, and shutting it down
     │   ├── captures.rs      what a clear wipes away: spotting a program clearing the screen, keeping the rows it cleared, finding a captured line again, and the rewind buffer
     │   ├── clock.rs         the scroll clock and row times: how far output has scrolled, which keeps selections and notes on their text, and the time each row was printed
     │   ├── commands.rs      shell integration: the prompt and command marks the shell reports, finished commands and their decorations, a command's input and output text, jumping between prompts, and the prompt line as typed
@@ -565,7 +565,7 @@ src/
     │   ├── scroll.rs        scrolling and resizing: the scrollback offset, scrolling to a line, clearing the screen and scrollback, and reflowing the grid on resize
     │   ├── selection.rs     selecting text: making, extending and clearing a selection, words and blocks, keeping it on its text as output scrolls, alt-screen selections, the copy cursor, and the text a selection holds
     │   ├── shell_env.rs     the environment a pane's shell starts in: shell integration for each shell, the terminal and locale variables, and croft's helpers on PATH
-    │   ├── spawn.rs         starting a pane: spawning the shell or a program, attaching to a hosted pane, the reader thread that parses its output, and replaying a saved transcript
+    │   ├── spawn.rs         starting a pane: spawning the shell or a program with its own environment, attaching to a hosted pane, the reader thread that parses its output, and replaying a saved transcript
     │   ├── status.rs        the pane's state the app reads each frame: its label and name, the agent in it, its reported status and progress, bells, notifications and ports, and whether it is quiet or untouched
     │   ├── tests.rs         the terminal pane's own tests
     │   ├── text.rs          reading the grid as text: visible and wrapped lines, logical rows across soft wraps, find lines, and the screen as ANSI with its colours

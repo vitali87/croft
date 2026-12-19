@@ -239,17 +239,40 @@ impl PtyTerminal {
     }
 
     pub fn new_running(program: &str, args: &[String], cwd: &std::path::Path) -> Result<Self> {
+        Self::new_running_with_env(program, args, cwd, &[], None)
+    }
+
+    /// Spawn `program` directly in a PTY with explicit argv, working directory,
+    /// environment delta (`Some(v)` sets/overwrites, `None` unsets per DAP
+    /// `runInTerminal`), and optional pane label (#1032).
+    pub fn new_running_with_env(
+        program: &str,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(String, Option<String>)],
+        title: Option<String>,
+    ) -> Result<Self> {
         let mut cmd = CommandBuilder::new(program);
-        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
         for a in args {
             cmd.arg(a);
         }
         cmd.cwd(cwd);
-        let label = if args.is_empty() {
-            program.to_string()
-        } else {
-            format!("{program} {}", args.join(" "))
-        };
+        for (k, v) in env {
+            match v {
+                Some(val) => cmd.env(k, val),
+                None => cmd.env_remove(k),
+            }
+        }
+        // Debug programs never inherit a shell integration token, even if
+        // the adapter copied the parent's environment into its request.
+        cmd.env_remove(crate::shell_integration::OSC133_TOKEN_ENV);
+        let label = title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+            if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            }
+        });
         Self::spawn_with(cmd, Some(label))
     }
 
@@ -336,6 +359,18 @@ impl PtyTerminal {
             None,
             &[],
             uid,
+            None,
+        )
+    }
+
+    /// Display a program whose PTY is opened before the debugger starts
+    /// it. The debugger owns the process and closes the slave on exit.
+    pub fn for_debugger(master: Box<dyn MasterPty + Send>) -> Result<Self> {
+        Self::spawn_from(
+            PaneSource::Debugger(master),
+            Some("Debug terminal".to_string()),
+            &[],
+            Self::next_pane_uid(),
             None,
         )
     }

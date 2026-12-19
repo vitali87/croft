@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// Allocate a terminal that a native debugger can open directly.
+fn lldb_pty(request: &mut serde_json::Value) -> Result<portable_pty::PtyPair, String> {
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .map_err(|e| e.to_string())?;
+    let tty = pair.master.tty_name().ok_or("No terminal device name")?;
+    crate::dap::configs::lldb_terminal_io(request, &tty)?;
+    Ok(pair)
+}
+
 /// An lldb launch's `program`, resolved against the session's cwd (VS Code's
 /// contract for relative programs, and NOT croft's own working directory) and
 /// checked for existence, so the validation and the adapter can never read a
@@ -362,6 +372,7 @@ impl App {
         // A note for the status: the debuggee interpreter's (#864) for a
         // Python launch, or a browser run headless (#1410).
         let mut launch_note = None;
+        let mut lldb_terminal = None;
         let result = match rc.kind {
             AdapterKind::Debugpy => {
                 if rc.request == RequestKind::Launch && rc.program.is_none() && rc.module.is_none()
@@ -477,10 +488,26 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                let request = crate::dap::session::with_lldb_init_commands(
+                let mut request = crate::dap::session::with_lldb_init_commands(
                     configs::lldb_request(&rc),
                     &formatters,
                 );
+                // The macOS system adapter cannot always attach to its
+                // own terminal launcher. Route the debuggee's stdio to a
+                // pane directly, keeping LLDB in charge of the launch.
+                if cfg!(target_os = "macos")
+                    && rc.request == RequestKind::Launch
+                    && request["arguments"]["runInTerminal"] == true
+                {
+                    let pair = match lldb_pty(&mut request) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.debug_error(format!("Could not open LLDB terminal: {e}"));
+                            return;
+                        }
+                    };
+                    lldb_terminal = Some(pair);
+                }
                 crate::dap::session::DapSession::launch_with(
                     &adapter,
                     &[],
@@ -573,7 +600,20 @@ impl App {
             }
         };
         match result {
-            Ok(session) => {
+            Ok(mut session) => {
+                let pane = if let Some(pair) = lldb_terminal {
+                    session.terminal_slave = Some(pair.slave);
+                    match PtyTerminal::for_debugger(pair.master) {
+                        Ok(term) => Some(term),
+                        Err(e) => {
+                            session.disconnect();
+                            self.debug_error(format!("Could not open LLDB terminal: {e}"));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let no_debug = session.no_debug;
                 self.adopt_debug_session(&name, session, slot);
                 let verb = match (rc.request, no_debug) {
@@ -590,6 +630,10 @@ impl App {
                     format!("{lead} — F5 continue · F10 step over · Shift+F5 stop")
                 };
                 self.reveal_debug_view();
+                if let Some(term) = pane {
+                    self.set_bottom_panel_tab(BottomPanelTab::Terminal);
+                    self.insert_terminal(term);
+                }
                 if launch_note.is_some() {
                     self.debug_console_push(lead);
                 }

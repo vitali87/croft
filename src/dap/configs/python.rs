@@ -24,7 +24,12 @@ pub fn debugpy_request(rc: &ResolvedConfig, project_python: &Path) -> Value {
             if !args.contains_key("python") && !args.contains_key("pythonPath") {
                 args.insert("python".into(), json!([project_python.to_string_lossy()]));
             }
-            args.insert("console".into(), json!("internalConsole"));
+            // Honour explicit `console` (`integratedTerminal` / `externalTerminal`)
+            // via croft's `runInTerminal` handler (#1032); default to
+            // `internalConsole` when omitted.
+            if !args.contains_key("console") {
+                args.insert("console".into(), json!("internalConsole"));
+            }
             // debugpy's and VS Code's default (#1519): step through the
             // user's own code only. A config that sets it keeps its value.
             if !args.contains_key("justMyCode") {
