@@ -1262,15 +1262,23 @@ fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path().to_path_buf()).unwrap();
         app.keybindings_file = dir.path().join("keybindings.json");
-        let chord = key(
-            KeyCode::Char('k'),
-            KeyModifiers::CONTROL | KeyModifiers::ALT,
-        );
-        app.shortcut_capture = Some(ShortcutCapture::Confirming {
+        // Start with the actual built-in shortcut so the confirmation's
+        // on-disk owner check sees the same conflict after the card closes.
+        let modifier = if cfg!(target_os = "macos") {
+            KeyModifiers::SUPER
+        } else {
+            KeyModifiers::CONTROL
+        };
+        let chord = key(KeyCode::Char('/'), modifier);
+        app.shortcut_capture = Some(ShortcutCapture::Recording {
             cmd: Command::TransformUpper,
-            chord: crate::keymap::Shortcut::single(crate::keymap::Chord::from_event(chord)),
-            owners: vec![Command::ToggleLineComment],
+            since: std::time::Instant::now(),
         });
+        app.handle_key(chord).unwrap();
+        assert!(matches!(
+            &app.shortcut_capture,
+            Some(ShortcutCapture::Confirming { owners, .. }) if owners.contains(&Command::ToggleLineComment)
+        ));
         app.show_error_card("Error", "something failed");
 
         app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -1293,6 +1301,7 @@ fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
             .unwrap();
         assert!(app.shortcut_capture.is_none());
         assert!(app.keybindings_file.exists());
+        assert_eq!(app.keymap.command_for(chord), Some(Command::TransformUpper));
 
         // Recording mode is also protected while a message card is open.
         let dir2 = tempfile::tempdir().unwrap();
