@@ -475,6 +475,9 @@ impl WorkerState {
     pub(super) async fn retire_key(&mut self, key: &ClientKey) -> Vec<String> {
         let clients = self.clients.remove(key).unwrap_or_default();
         let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
+        for client in &clients {
+            client.withdraw_workspace_diagnostics(&self.diagnostics_tx, &self.workspace_report_tx);
+        }
         // Withdraw what the old servers published or answered to a pull
         // (#1102) for their documents: a server that does not come back
         // would never clear it, and one that does reports again once the
@@ -831,6 +834,7 @@ impl WorkerState {
             spawn_workspace_pull(
                 workspace_pull_targets(spawned.iter()),
                 self.diagnostics_tx.clone(),
+                self.workspace_report_tx.clone(),
             );
             // Send `didOpen` and initial pull diagnostics for open documents
             // under `(lang, root)` ONLY to the newly spawned sibling servers,
@@ -998,6 +1002,7 @@ impl WorkerState {
             spawn_workspace_pull(
                 workspace_pull_targets(spawned.iter()),
                 self.diagnostics_tx.clone(),
+                self.workspace_report_tx.clone(),
             );
             // An empty list that comes back is a restart as far as the app is
             // concerned: it sent its tabs while the list was empty, so these

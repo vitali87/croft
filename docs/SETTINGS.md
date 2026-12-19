@@ -209,6 +209,35 @@ file, or `source.fixAll.eslint` below to apply safe fixes on explicit save.
 The ESLint version installed in the project determines which configuration
 formats it supports.
 
+## Whole-project checks
+
+Use **Problems: Check Whole Project** in a trusted project. Croft runs the
+matching tools in the primary folder. These commands can run project code,
+including Cargo build scripts and ESLint plugins.
+
+| Files at the project root | Commands |
+| --- | --- |
+| `tsconfig.json` | `tsc --noEmit`, including referenced projects |
+| ESLint configuration or an `eslint` dependency in `package.json` | The project's `node_modules/.bin/eslint --format stylish --no-color .` |
+| `pyproject.toml`, `ruff.toml`, `.ruff.toml`, `ty.toml`, `setup.cfg` or `setup.py` | `ruff check --output-format=concise .` and `ty check --output-format concise .` when available |
+| `Cargo.toml` | `cargo check --workspace --message-format=short` |
+| `go.mod` | `go vet ./...` |
+
+Python checks prefer `.venv` and `venv`, followed by your PATH and
+Croft's managed tools. The status line shows a count or failure for
+each checker when several apply. A failed tool leaves the other results
+visible. Automatic checks on open and save (`problems_project_scope`)
+run TypeScript only. The explicit command runs even when that setting
+is `off`.
+
+**Problems: Toggle Scope (Open Files / Whole Project)** changes which
+results appear in Problems. In Whole Project scope, Croft asks the ty
+language server for diagnostics in unopened files. An explicit
+`lsp.ty.settings.ty.diagnosticMode` overrides that default. Changing
+the effective mode restarts the affected Python servers. Until a workspace
+report or an explicit check completes, an empty panel says that the report
+is still pending.
+
 ## Source actions on save
 
 To run language server actions before formatting a file, set

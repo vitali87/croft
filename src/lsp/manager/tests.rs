@@ -164,6 +164,7 @@ fn test_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx,
         progress_tx,
         restarts: ServerRestarts::default(),
@@ -2222,7 +2223,9 @@ fn workspace_diagnostic_report_and_result_id_cache_incrementality() {
             ),
         ],
     };
-    let forwarded = apply_workspace_report("taplo", report.into(), &mut ids, &tx);
+    let mut files = HashSet::from([PathBuf::from("/ws/fixed.toml")]);
+    let forwarded = apply_workspace_report("taplo", report.into(), &mut ids, &mut files, &tx);
+    assert_eq!(files, HashSet::from([PathBuf::from("/ws/broken.toml")]));
     assert_eq!(forwarded, 2, "both Full reports are the server's new word");
 
     let sent: Vec<DiagnosticsUpdate> = rx.try_iter().collect();
@@ -2486,6 +2489,9 @@ while (msg := read_msg()) is not None:
     elif method == "workspace/diagnostic":
         with open(sys.argv[1], "a") as f:
             f.write("pull\n")
+        import os
+        if os.path.exists(sys.argv[1] + ".answer"):
+            send({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"items": []}}}})
     elif method == "shutdown":
         send({{"jsonrpc": "2.0", "id": msg["id"], "result": None}})
     elif "id" in msg:
@@ -2524,6 +2530,58 @@ fn managed_client_for_pull_test(client: LspClient) -> ManagedClient {
     ManagedClient::new(String::from("mute-pull"), client, support)
 }
 
+/// An empty response is the difference between a clean report and no
+/// workspace report yet (#1013), even though it emits zero file updates.
+#[test]
+fn an_empty_workspace_pull_confirms_the_server_checked_unopened_files() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().unwrap();
+    stub_runtime().block_on(async {
+        let (client, receipt) = spawn_mute_pull_client(&python, &root).await;
+        std::fs::write(format!("{}.answer", receipt.display()), "").unwrap();
+        let managed = managed_client_for_pull_test(client);
+        let (tx, rx) = std_mpsc::channel();
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull(workspace_pull_targets([&managed].into_iter()), tx, report);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while reported.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the empty report reached the panel");
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
+fn a_scope_restart_withdraws_workspace_problems_for_unopened_files_without_waiting_for_a_pull() {
+    let Some(python) = python_for_stub_server() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().unwrap();
+    stub_runtime().block_on(async {
+        let (client, _) = spawn_mute_pull_client(&python, &root).await;
+        let managed = managed_client_for_pull_test(client);
+        let path = root.join("broken.py");
+        managed.workspace_files.lock().unwrap().insert(path.clone());
+        // A pull holds this lock until the server replies or times out.
+        let _in_flight = managed.diagnostic_result_ids.lock().await;
+        let (tx, updates) = std_mpsc::channel();
+        let (report, reported) = std_mpsc::channel();
+        managed.withdraw_workspace_diagnostics(&tx, &report);
+        let withdrawn = updates.try_recv().unwrap();
+        assert_eq!(withdrawn.path, path);
+        assert!(withdrawn.pulled && withdrawn.diagnostics.is_empty());
+        assert_eq!(reported.try_recv(), Ok(false));
+        assert!(workspace_pull_targets([&managed].into_iter()).is_empty());
+    });
+}
+
 /// A pull already QUEUED when the server is retired must issue nothing
 /// (#533).
 ///
@@ -2553,8 +2611,14 @@ fn a_pull_queued_before_retirement_issues_no_request() {
         assert_eq!(second.len(), 1, "the second pull must start un-retired");
 
         let (tx, _rx) = std_mpsc::channel();
-        spawn_workspace_pull_within(first, tx.clone(), Duration::from_millis(200));
-        spawn_workspace_pull_within(second, tx, Duration::from_millis(200));
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull_within(first, tx.clone(), report, Duration::from_millis(200));
+        spawn_workspace_pull_within(
+            second,
+            tx,
+            std_mpsc::channel().0,
+            Duration::from_millis(200),
+        );
 
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             while !managed.diagnostic_pull_stalled.load(Ordering::Relaxed) {
@@ -2563,6 +2627,10 @@ fn a_pull_queued_before_retirement_issues_no_request() {
         })
         .await;
         assert!(retired.is_ok(), "the first pull must retire the server");
+        assert!(
+            reported.try_recv().is_err(),
+            "a timeout is not a workspace report"
+        );
 
         // Give the queued second pull time to wake and (wrongly) send.
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -2608,7 +2676,8 @@ fn an_expired_workspace_pull_frees_ids_and_retires_the_server() {
         );
 
         let (tx, _rx) = std_mpsc::channel();
-        spawn_workspace_pull_within(first, tx.clone(), Duration::from_millis(200));
+        let (report, reported) = std_mpsc::channel();
+        spawn_workspace_pull_within(first, tx.clone(), report, Duration::from_millis(200));
 
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             while !managed.diagnostic_pull_stalled.load(Ordering::Relaxed) {
@@ -2644,10 +2713,12 @@ fn an_expired_workspace_pull_frees_ids_and_retires_the_server() {
         spawn_workspace_pull_within(
             workspace_pull_targets(std::iter::once(&managed)),
             tx,
+            std_mpsc::channel().0,
             Duration::from_millis(200),
         );
         tokio::time::sleep(Duration::from_millis(400)).await;
         let after_second = std::fs::read_to_string(&receipt).unwrap_or_default();
+        assert!(reported.try_recv().is_err());
         assert_eq!(
             after_second.lines().count(),
             1,
@@ -2692,9 +2763,11 @@ fn a_hung_workspace_pull_leaves_the_client_lockable() {
                 client: client.clone(),
                 identifier: None,
                 result_ids: Arc::new(TokioMutex::new(DiagnosticResultIds::default())),
+                workspace_files: Default::default(),
                 stalled: Arc::new(AtomicBool::new(false)),
             }],
             tx,
+            std_mpsc::channel().0,
         );
 
         // Wait for the request to actually REACH the stub.
@@ -4873,6 +4946,7 @@ fn late_installed_sibling_server_spawns_alongside_running_server_and_receives_op
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(restarted),
@@ -4985,6 +5059,7 @@ fn late_install_worker(root: &Path, registry: ServerRegistry) -> WorkerState {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),
@@ -5274,6 +5349,7 @@ fn a_listed_item_is_resolved_by_its_own_server_after_a_sibling_sorts_ahead() {
         semantic_refresh: Arc::new(AtomicBool::new(false)),
         inlay_refresh: Arc::new(AtomicBool::new(false)),
         diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        workspace_report_tx: std_mpsc::channel().0,
         diagnostics_tx: diag_tx,
         progress_tx: prog_tx,
         restarts: ServerRestarts::reporting_to(Arc::new(AtomicBool::new(false))),

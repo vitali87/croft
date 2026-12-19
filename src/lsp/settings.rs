@@ -45,6 +45,24 @@ pub fn from_prefs(p: &crate::prefs::Prefs, root: &Path) -> Settings {
     Arc::new(servers)
 }
 
+/// ty only answers workspace/diagnostic in workspace mode. Supply the
+/// scope as a default without changing the user's imported server options.
+/// Keep the unmodified map so toggling back restores ty's default.
+pub fn for_problem_scope(settings: &Settings, whole_project: bool) -> Settings {
+    let mut scoped = settings.clone();
+    if whole_project && ty_diagnostic_mode(settings).is_none() {
+        let server = Arc::make_mut(&mut scoped)
+            .entry(String::from("ty"))
+            .or_insert_with(|| json!({}));
+        merge(server, &json!({"ty":{"diagnosticMode":"workspace"}}));
+    }
+    scoped
+}
+
+pub(super) fn ty_diagnostic_mode(settings: &Settings) -> Option<&Value> {
+    settings.get("ty")?.pointer("/ty/diagnosticMode")
+}
+
 fn schema_uri(root: &Path, url: &str) -> String {
     if url.is_empty() || Url::parse(url).is_ok() {
         return url.to_string();
@@ -309,6 +327,24 @@ fn cached_schema(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ty_follows_the_problems_scope_unless_the_user_set_a_diagnostic_mode() {
+        let mut settings = Settings::default();
+        Arc::make_mut(&mut settings).insert("ty".into(), json!({"ty":{"logLevel":"warn"}}));
+        let scoped = for_problem_scope(&settings, true);
+        assert_eq!(
+            resolve_section(&scoped["ty"], Some("ty")),
+            json!({"logLevel":"warn","diagnosticMode":"workspace"})
+        );
+        assert_eq!(
+            for_problem_scope(&settings, false)["ty"],
+            json!({"ty":{"logLevel":"warn"}})
+        );
+        Arc::make_mut(&mut settings).get_mut("ty").unwrap()["ty"]["diagnosticMode"] =
+            json!("openFilesOnly");
+        assert_eq!(for_problem_scope(&settings, true), settings);
+    }
 
     #[test]
     fn only_schema_associations_can_come_from_a_workspace() {

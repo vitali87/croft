@@ -2685,15 +2685,6 @@ impl App {
     }
 }
 
-/// What Problems: Check Whole Project runs (#256, #1291).
-pub(super) enum ProjectCheck {
-    /// Each `(program, args)` in turn, with their output merged.
-    Run(Vec<(std::ffi::OsString, Vec<String>)>),
-    /// The root tsconfig names no files and no references: tsc would
-    /// compile nothing and exit clean.
-    Empty,
-}
-
 /// The command typed into a pane for a fenced block (#353): a one-line shell
 /// block as written (a trailing newline runs it). Any other language
 /// is written to a private file under `scripts` and read from it on stdin,

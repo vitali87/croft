@@ -50,6 +50,7 @@ mod nav;
 mod overlay;
 mod perf_hud;
 mod popups;
+mod project_check;
 mod prompts;
 mod remote_sessions;
 mod review;
@@ -97,6 +98,7 @@ use menus::*;
 use nav::{NavHistory, NavLoc};
 use overlay::OverlayManager;
 use perf_hud::PerfHud;
+use project_check::*;
 use prompts::*;
 use remote_sessions::*;
 use review::*;
@@ -1875,6 +1877,9 @@ pub struct App {
     /// How many rows the last sweep produced (#256), counted before its
     /// items join a store shared with every other producer.
     project_check_rows: usize,
+    /// The last explicit non-TypeScript results. A background TypeScript
+    /// refresh replaces its own rows without clearing these.
+    project_check_extra: Vec<crate::build_matchers::BuildDiag>,
     /// Whether the sweep may run unasked (#256): `auto`, `on` or `off`.
     /// Only an explicit user setting enables automatic execution.
     problems_project_scope: String,
@@ -4060,6 +4065,7 @@ impl App {
             project_check_auto_too_large: false,
             project_check_auto_limit: Self::PROJECT_CHECK_AUTO_MAX_FILES,
             project_check_rows: 0,
+            project_check_extra: Vec::new(),
             project_hint_rx,
             project_hint_tx,
             project_check_hinted: false,
