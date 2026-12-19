@@ -353,7 +353,7 @@ impl App {
             // disk. A relaunch carries it, or the Result would be lost.
             let dirty = ed.dirty && (keep_merge_results || ed.merge.is_none());
             let unsaved_text = if dirty {
-                Some(ed.lines.join("\n"))
+                Some(ed.text_with_notebook_edit())
             } else {
                 None
             };
@@ -393,7 +393,7 @@ impl App {
                 {
                     continue;
                 }
-                let unsaved = Some(ed.lines.join("\n"));
+                let unsaved = Some(ed.text_with_notebook_edit());
                 if let Some(existing) = ed
                     .path
                     .as_ref()
@@ -1070,6 +1070,7 @@ impl App {
                 && !e.disk_conflict
                 // A file deleted on disk stays deleted until the user saves
                 // it (#900): a checkout or `git stash` may have meant it.
+                && !(automatic && e.markdown_preview.as_ref().is_some_and(|m| m.notebook_editing.is_some()))
                 && !(automatic && e.deleted_on_disk())
                 // A latched encoding refusal: only an explicit Cmd+S can
                 // consent to the lossy write, so retrying here would just
@@ -1305,6 +1306,24 @@ impl App {
         true
     }
 
+    /// Resolve pending notebook edits before comparing duplicate buffers or
+    /// deciding which tabs to write.
+    fn commit_notebook_edits(&mut self, only: Option<usize>) {
+        if let Some(idx) = only {
+            if let Some(ed) = self.editor.editors.get_mut(idx) {
+                ed.commit_notebook_edit();
+            }
+            return;
+        }
+        let others = self
+            .editor_layout
+            .inactive_groups_mut()
+            .flat_map(|g| g.editors.iter_mut());
+        for ed in self.editor.editors.iter_mut().chain(others) {
+            ed.commit_notebook_edit();
+        }
+    }
+
     /// File: Save All (#852, `Cmd+Opt+S` / `Ctrl+Alt+S`): the active tab
     /// saves with formatting, hex and sheet edits, but cannot confirm a
     /// workbook warning. Every other dirty buffer in every split
@@ -1312,6 +1331,7 @@ impl App {
     /// be written blind (a disk conflict, a lossy encoding, an unresolved
     /// merge, a hex or sheet edit) to its own `Cmd+S`.
     pub(super) fn save_all(&mut self) {
+        self.commit_notebook_edits(None);
         let before = self.unsaved_count();
         if before == 0 {
             self.status = String::from("Save All: nothing to save");
@@ -1381,6 +1401,7 @@ impl App {
     /// Save only the active tab; its same-file siblings are left as they
     /// are. Only the explicit Save command can confirm workbook warnings.
     fn save_active_tab(&mut self, direct_save: bool) {
+        self.editor.commit_notebook_edit();
         // A hex tab with pending overwrites saves through its own byte
         // path (#173) — never `write_buffer_to_disk`, whose #185 guard
         // refuses every preview kind. Same disk-conflict double-press
@@ -2736,6 +2757,7 @@ impl App {
     /// blind either, and an untitled buffer has no file to go to. Returns a
     /// line per file still unsaved; empty means everything is on disk.
     pub(super) fn save_tabs_for_exit(&mut self, only: Option<usize>) -> Vec<String> {
+        self.commit_notebook_edits(only);
         let cleanup = self.save_cleanup;
         use crate::widgets::editor::SaveOutcome;
         // The tabs of a file with a symbol tab mirror one text (#369): the

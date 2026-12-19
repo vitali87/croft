@@ -500,6 +500,18 @@
 497 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
+500 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
+501 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
+502 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
+503 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
+504 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
+505 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
+506 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
+507 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
+508 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
+509 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
+510 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
+511 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

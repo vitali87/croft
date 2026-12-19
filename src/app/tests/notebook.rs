@@ -821,3 +821,347 @@ fn notebook_stdin_prompt_and_carriage_return_progress_coalesce() {
     app.poll_notebook_kernels();
     assert!(app.input_prompt.is_none());
 }
+
+/// #1048: Enter on a notebook cell edits its source in place; Esc commits it
+/// back into the `.ipynb` JSON as one undoable edit so Cmd+Z undoes it and
+/// Cmd+S writes valid nbformat to disk.
+#[test]
+fn notebook_inline_cell_edit_commits_undoes_and_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("edit.ipynb");
+    std::fs::write(&path, NOTEBOOK_355).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    // Command mode: unrecognized printable key shows a guidance hint instead
+    // of silently dropping the keystroke.
+    app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("Enter"),
+        "expected hint to press Enter, got: {:?}",
+        app.status
+    );
+
+    // Enter opens inline editing on cell 0 (`print(1+1)`).
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .is_some()
+    );
+    type_keys(&mut app, "  # edited");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "print(42)");
+    // Esc commits back into the `.ipynb` JSON buffer as one undoable edit.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .is_none()
+    );
+    assert!(app.editor.dirty);
+    let doc: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(
+        doc["cells"][0]["source"],
+        serde_json::json!(["print(1+1)  # edited\n", "print(42)"])
+    );
+
+    // Cmd+S saves the updated valid nbformat JSON to disk.
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["cells"][0]["source"],
+        serde_json::json!(["print(1+1)  # edited\n", "print(42)"])
+    );
+
+    // Cmd+Z in command mode undoes the whole committed cell edit in one step.
+    app.handle_key(key(KeyCode::Char('z'), KeyModifiers::SUPER))
+        .unwrap();
+    let undone: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(
+        undone["cells"][0]["source"],
+        serde_json::json!(["print(1+1)"])
+    );
+}
+
+/// #1048: Shift+Enter while editing a code cell commits the new code and runs
+/// it in the kernel immediately (the core "change a cell and re-run it" loop).
+#[test]
+fn notebook_shift_enter_commits_and_runs_updated_cell_in_kernel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("rerun.ipynb");
+    std::fs::write(&path, NOTEBOOK_355).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+    let (run, _kernel, requests) = crate::notebook_kernel::NotebookRun::for_test();
+    app.notebook_kernels.insert(path.clone(), run);
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, " # v2");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::SHIFT))
+        .unwrap();
+
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .is_none(),
+        "Shift+Enter must commit and exit cell edit mode"
+    );
+    let sent: Vec<_> = requests.try_iter().collect();
+    match sent.as_slice() {
+        [crate::notebook_kernel::Request::Execute { code, .. }] => {
+            assert_eq!(code, "print(1+1) # v2");
+        }
+        other => panic!("expected updated cell to run, got {other:?}"),
+    }
+}
+
+/// #1048: Jupyter command-mode keys (`a`, `b`, `dd`, `m`, `y`, `Alt+Up`/`Down`,
+/// `c`) and palette commands add, delete, reorder, convert, and clear cells.
+#[test]
+fn notebook_cell_structure_shortcuts_and_palette_commands_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("struct.ipynb");
+    let with_output = NOTEBOOK_355.replace(
+        "\"outputs\": [],",
+        "\"outputs\": [{\"output_type\": \"stream\", \"name\": \"stdout\", \"text\": [\"2\\n\"]}],",
+    );
+    std::fs::write(&path, with_output).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    // `c` clears outputs on selected cell 0.
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    assert!(doc["cells"][0]["outputs"].as_array().unwrap().is_empty());
+
+    // `b` inserts a new code cell below (now index 1, selected).
+    app.handle_key(key(KeyCode::Char('b'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        crate::notebook_edit::cell_count(&app.editor.lines.join("\n")),
+        Some(2)
+    );
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_selected,
+        1
+    );
+
+    // `m` switches cell 1 to Markdown; `Alt+Up` moves it above cell 0.
+    app.handle_key(key(KeyCode::Char('m'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Up, KeyModifiers::ALT)).unwrap();
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_selected,
+        0
+    );
+    let doc: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"][0]["cell_type"], "markdown");
+    assert_eq!(doc["cells"][1]["cell_type"], "code");
+
+    // `y` converts cell 0 back to code; `a` inserts a cell above (now 3 cells).
+    app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        crate::notebook_edit::cell_count(&app.editor.lines.join("\n")),
+        Some(3)
+    );
+
+    // `dd` deletes the selected cell (back to 2 cells).
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Char('d'), KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        crate::notebook_edit::cell_count(&app.editor.lines.join("\n")),
+        Some(2)
+    );
+
+    // Palette command inserts a Markdown cell below.
+    app.run_command(crate::widgets::command_palette::Command::NotebookInsertMarkdownBelow);
+    let doc: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    assert_eq!(doc["cells"].as_array().unwrap().len(), 3);
+    assert_eq!(doc["cells"][1]["cell_type"], "markdown");
+}
+
+/// #1048: Cmd+S pressed while still typing inside an inline notebook cell
+/// commits the cell edit into the `.ipynb` JSON before writing to disk.
+#[test]
+fn notebook_save_while_editing_cell_commits_edit_to_disk() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("save_mid_edit.ipynb");
+    std::fs::write(&path, NOTEBOOK_355).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, " + 10");
+    // Save directly without pressing Esc first.
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        on_disk["cells"][0]["source"],
+        serde_json::json!(["print(1+1) + 10"])
+    );
+}
+
+#[test]
+fn notebook_cell_recovery_save_all_and_close_include_the_open_edit() {
+    use crate::widgets::command_palette::Command;
+    let (_tmp, mut app, path, _kernel, _) = notebook_with_kernel("python3");
+    app.run_command(Command::NotebookEditCell);
+    app.handle_paste("\r\nprint('世界')");
+    assert!(app.editor.dirty && !app.editor.preview);
+    assert_eq!(app.unsaved_count(), 1);
+    let session = app.capture_session_state_with(false);
+    let tab = &session.tabs[session.active_tab];
+    let text = tab
+        .unsaved_text
+        .as_ref()
+        .expect("unsaved edit is recoverable");
+    assert_eq!(
+        crate::notebook::parse(text).unwrap()["cells"][0]["source"][1],
+        "print('世界')"
+    );
+    app.run_command(Command::ReopenAsText);
+    assert!(app.is_notebook_view());
+    assert!(app.status.contains("Save or revert"));
+    app.run_command(Command::Undo);
+    assert!(!app.editor.dirty);
+    app.run_command(Command::Redo);
+    app.save_all();
+    assert!(!app.editor.dirty);
+    assert!(text.ends_with('}'));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{text}\n"));
+    app.run_command(Command::NotebookEditCell);
+    app.handle_paste(" # close");
+    app.request_close_tab(app.editor.active_index());
+    assert!(app.pending_unsaved.is_some());
+    app.answer_unsaved(true);
+    assert!(std::fs::read_to_string(&path).unwrap().contains(" # close"));
+}
+
+#[test]
+fn notebook_output_during_cell_edit_keeps_both_changes_undoable() {
+    use crate::notebook_kernel::{Event, code_cells};
+    let (_tmp, mut app, _, kernel, _) = notebook_with_kernel("python3");
+    app.run_notebook_cells(code_cells(NOTEBOOK_355));
+    app.notebook_start_edit(None);
+    let seq = app.editor.edit_seq;
+    type_keys(&mut app, " # new");
+    assert_eq!(
+        seq, app.editor.edit_seq,
+        "typing should not reserialize the file"
+    );
+    app.notebook_delete_cell();
+    assert!(app.status.contains("queued cells"));
+
+    kernel
+        .send(Event::Output {
+            id: "0-1".into(),
+            output: serde_json::json!({"output_type":"stream","name":"stdout","text":"2\n"}),
+        })
+        .unwrap();
+    kernel
+        .send(Event::Done {
+            id: "0-1".into(),
+            execution_count: Some(1),
+            status: "ok".into(),
+        })
+        .unwrap();
+    assert!(app.poll_notebook_kernels());
+    draw(&mut app, 100, 24);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let first = |app: &App| {
+        crate::notebook::parse(&app.editor.lines.join("\n")).unwrap()["cells"][0].clone()
+    };
+    assert_eq!(first(&app)["source"][0], "print(1+1) # new");
+    assert_eq!(first(&app)["outputs"][0]["text"][0], "2\n");
+    app.notebook_history(false);
+    assert_eq!(first(&app)["source"][0], "print(1+1)");
+    assert_eq!(first(&app)["outputs"][0]["text"][0], "2\n");
+    app.notebook_history(true);
+    assert_eq!(first(&app)["source"][0], "print(1+1) # new");
+}
+
+#[test]
+fn notebook_double_click_unicode_hit_testing_and_long_cell_caret() {
+    let (_tmp, mut app, _, _kernel, _) = notebook_with_kernel("python3");
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    let (x, y) = (md.last_area.x + 5, md.last_area.y + 1);
+    assert!(app.begin_preview_selection(x, y));
+    assert!(app.begin_preview_selection(x, y));
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .is_some()
+    );
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_paste("界x");
+    draw(&mut app, 100, 26);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    let (x, y) = md.notebook_caret_screen_pos().unwrap();
+    assert_eq!(x, md.last_area.x + 5);
+    assert!(app.begin_preview_selection(x - 1, y));
+    app.handle_paste("!");
+    assert_eq!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .notebook_editing
+            .as_ref()
+            .unwrap()
+            .text(),
+        "界!x"
+    );
+    app.handle_paste(&format!("{}\n{}", "\nrow".repeat(60), "abc界".repeat(38)));
+    draw(&mut app, 80, 18);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    let (x, y) = md.notebook_caret_screen_pos().unwrap();
+    assert!(md.scroll > 0 && x < md.last_area.right() && y < md.last_area.bottom());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.lines.join("\n").contains("界!"));
+}

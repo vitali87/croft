@@ -953,15 +953,19 @@ A Word 97-2003 `.doc` shows its text, headings, lists and tables, without emphas
 
 Open as a rendered document (markdown cells, highlighted code with `In [n]` frames, outputs including inline images). `File: Reopen as Text` shows the raw JSON; `File: Reopen as Preview` returns to the render.
 
+Select a cell, then press `Enter` or double-click to edit its source with syntax highlighting. `Esc` commits the edit. `Shift+Enter` commits, runs code and selects the next cell. `Cmd+Enter` runs without advancing. Undo and redo work within the cell until you commit. The committed source change is one notebook undo step. Saving also commits the open edit.
+
+In command mode, `Up`/`Down` or `k`/`j` select cells. Press `a` or `b` to insert code above or below. Use `Shift+A` or `Shift+B` for Markdown. Press `d d` to delete the selected cell, `m` or `y` to change it to Markdown or code, and `Shift+Up` or `Shift+Down` to move it. `Alt+Up` and `Alt+Down` also move a cell. Press `c` to clear its outputs or `Shift+C` to clear all outputs. Change the notebook structure once the run queue is empty. Move embedded attachments out of a Markdown cell before converting it to code.
+
 Click a code cell's `▷` to run it in the notebook's kernel. The first run starts the kernel with a Python that has `jupyter_client` and `ipykernel`: the workspace's `.venv` or `venv`, then `$VIRTUAL_ENV`, then `python3`.
 
 The notebook's `metadata.kernelspec.name` picks the kernel. If this machine does not have that kernel, a picker of the installed kernels opens, and the choice is written to `metadata.kernelspec`.
 
 A running cell can ask for input. In **Notebook input**, `Enter` sends the exact line (including an empty line). `Esc` or a click outside interrupts the cell. Password prompts mask what you type. Progress bars that overwrite a line update in place, including in the saved output.
 
-A running or queued cell shows `In [*]`. Outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
+A running or queued cell shows `In [*]`. Cell edits and outputs are edits to the notebook: `Cmd+S` saves them and `Cmd+Z` takes them back.
 
-Palette: `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
+Palette: `Notebook: Edit Cell`, `Notebook: Insert Code Cell Above/Below`, `Notebook: Insert Markdown Cell Above/Below`, `Notebook: Delete Cell`, `Notebook: Move Cell Up/Down`, `Notebook: Change Cell to Code/Markdown`, `Notebook: Clear Cell Outputs`, `Notebook: Clear All Outputs`, `Notebook: Run All Cells`, `Notebook: Interrupt Kernel` (stops the running cell and keeps the kernel), `Notebook: Restart Kernel` and `Notebook: Select Kernel`. Closing croft shuts the kernels down.
 
 * `File: Reopen as Text` sticks for the tab. A kernel this machine lacks (a `conda-env-…` or a venv kernel from someone else's machine) opens the picker; it starts on the kernel for the notebook's language, and Save keeps the choice.
 

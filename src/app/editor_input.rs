@@ -452,6 +452,16 @@ impl App {
                 self.request_close_tab(self.editor.active_index());
                 return;
             }
+            // In-place notebook cell edit mode owns Cmd+C / Esc / typing (#1048).
+            if self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook && m.notebook_editing.is_some())
+                && self.handle_notebook_key(key)
+            {
+                return;
+            }
             // Copy the rendered selection (#215): the preview swallows every
             // other key, so without this branch Cmd+C here never copies.
             if is_editor_copy_key(key) {
@@ -464,6 +474,9 @@ impl App {
             {
                 md.selection = None;
                 md.dragging = false;
+                return;
+            }
+            if self.handle_notebook_key(key) {
                 return;
             }
             let page = self.editor.text_rows() as i32;
@@ -2496,7 +2509,11 @@ impl App {
         // The rendered preview hides the source buffer, so its selection
         // is the only one the user can see (#215).
         if let Some(md) = self.editor.markdown_preview.as_ref() {
-            let text = md.selection_text();
+            let text = md
+                .notebook_editing
+                .as_ref()
+                .and_then(|ed| ed.selection_text())
+                .unwrap_or_else(|| md.selection_text());
             if !text.is_empty() {
                 self.deliver_copied_text(&text);
             }
@@ -2537,7 +2554,11 @@ impl App {
     /// or log's own selection, a diff's, else the buffer's in a text view.
     pub(super) fn editor_view_has_selection(&self) -> bool {
         if let Some(md) = self.editor.markdown_preview.as_ref() {
-            return !md.selection_text().is_empty();
+            return md
+                .notebook_editing
+                .as_ref()
+                .is_some_and(|ed| ed.normalized_selection().is_some())
+                || !md.selection_text().is_empty();
         }
         if let Some(log) = self.editor.log.as_ref() {
             return log.has_selection();
@@ -2549,6 +2570,19 @@ impl App {
     }
 
     pub(super) fn cut_editor_selection(&mut self) {
+        if let Some(md) = self.editor.markdown_preview.as_mut()
+            && md.notebook
+        {
+            if let Some(text) = md
+                .notebook_editing
+                .as_mut()
+                .and_then(|ed| ed.cut_selection())
+            {
+                self.deliver_copied_text(&text);
+                self.editor.refresh_notebook_edit();
+            }
+            return;
+        }
         let Some(sel) = self.editor.selection else {
             return;
         };
@@ -2596,7 +2630,30 @@ impl App {
         }
     }
 
+    fn paste_notebook_source(&mut self, s: &str) -> bool {
+        if let Some(ed) = self
+            .editor
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.as_mut())
+        {
+            ed.insert_str(s);
+            self.editor.refresh_notebook_edit();
+            self.status = format!("Pasted {} chars", s.chars().count());
+            true
+        } else {
+            self.status = String::from("Press Enter to edit a notebook cell before pasting");
+            false
+        }
+    }
+
     pub(super) fn paste_clipboard_into_editor(&mut self, text: Option<&str>) {
+        if self.is_notebook_view()
+            && let Some(s) = text
+        {
+            self.paste_notebook_source(s);
+            return;
+        }
         let Some(s) = text else {
             self.status = String::from("Cmd+V: clipboard read failed");
             return;
@@ -2793,6 +2850,7 @@ impl App {
             return false;
         }
         match self.focus {
+            Pane::Editor if self.is_notebook_view() => return self.paste_notebook_source(s),
             Pane::Editor => {
                 self.editor.paste_str(s, self.paste_reindent);
                 self.status = format!("Pasted {} chars", s.chars().count());

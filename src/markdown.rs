@@ -50,6 +50,15 @@ pub struct MarkdownPreview {
     /// stale-rebuild and theme-switch paths dispatch to the notebook
     /// builder instead of the markdown one.
     pub notebook: bool,
+    /// Per-cell built-line ranges `(start, end_excl)` inside `lines` when
+    /// `notebook` is true (#1048).
+    pub notebook_cells: Vec<(usize, usize)>,
+    /// Currently selected notebook cell index in command mode (#1048).
+    pub notebook_selected: usize,
+    /// Active inline cell editor while editing a notebook cell in place (#1048).
+    pub notebook_editing: Option<crate::notebook_edit::NotebookCellEditor>,
+    /// Armed first `d` of Jupyter's `dd` delete-cell chord in command mode (#1048).
+    pub notebook_pending_d: bool,
     /// Frame truth, written by the editor's render: one entry per painted
     /// visual row of `last_area`, each holding that row's cell symbols by
     /// SCREEN COLUMN. Per-column (not a joined string) keeps wide glyphs
@@ -105,6 +114,75 @@ pub struct MarkdownPreview {
 }
 
 impl MarkdownPreview {
+    /// The notebook cell index whose visual rows cover `visual_row` (#1048).
+    pub fn notebook_cell_at_row(&self, visual_row: usize) -> Option<usize> {
+        if !self.notebook || self.notebook_cells.is_empty() {
+            return None;
+        }
+        let line_row = |line_idx: usize| -> usize {
+            self.row_of_line.get(line_idx).copied().unwrap_or(line_idx)
+        };
+        for (idx, &(start, end)) in self.notebook_cells.iter().enumerate() {
+            let r_start = line_row(start);
+            let r_end = if end < self.row_of_line.len() {
+                self.row_of_line[end]
+            } else {
+                usize::MAX
+            };
+            if visual_row >= r_start && visual_row < r_end {
+                return Some(idx);
+            }
+        }
+        Some(self.notebook_cells.len().saturating_sub(1))
+    }
+
+    /// Screen `(x, y)` of the active inline notebook cell editor's caret (#1048).
+    pub fn notebook_caret_screen_pos(&self) -> Option<(u16, u16)> {
+        let ed = self.notebook_editing.as_ref()?;
+        if !self.notebook || self.last_area.width == 0 || self.last_area.height == 0 {
+            return None;
+        }
+        let built_line = ed.first_edit_line + ed.cursor_row;
+        let vis_row = self
+            .row_of_line
+            .get(built_line)
+            .copied()
+            .unwrap_or(built_line);
+        let scroll = self.scroll as usize;
+        if vis_row < scroll {
+            return None;
+        }
+        let dy = vis_row - scroll;
+        if dy >= self.last_area.height as usize {
+            return None;
+        }
+        // Prefix `"▌ "` occupies 2 cells before the cell's text.
+        let col_offset = (2 + ed
+            .caret_width()
+            .saturating_sub(ed.left_column(self.last_area.width)))
+        .min(self.last_area.width.saturating_sub(1) as usize);
+        Some((
+            self.last_area.x + col_offset as u16,
+            self.last_area.y + dy as u16,
+        ))
+    }
+
+    /// Scroll the notebook preview so cell `idx`'s header sits inside the
+    /// viewport (#1048).
+    pub fn scroll_notebook_cell_into_view(&mut self, idx: usize) {
+        let Some(&(start, _)) = self.notebook_cells.get(idx) else {
+            return;
+        };
+        let row = self.row_of_line.get(start).copied().unwrap_or(start);
+        let h = self.last_area.height as usize;
+        let scroll = self.scroll as usize;
+        if row < scroll {
+            self.scroll = row.min(u16::MAX as usize) as u16;
+        } else if h > 0 && row >= scroll + h {
+            self.scroll = row.saturating_sub(h / 3).min(u16::MAX as usize) as u16;
+        }
+    }
+
     /// The visual row showing `source_line`, when the map covers it.
     ///
     /// Interpolated in visual ROWS, not built lines: a wrapped paragraph is
@@ -3943,6 +4021,10 @@ mod preview_selection_tests {
             selection: None,
             dragging: false,
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
             doc_path: None,
             media: false,
             source_map: Vec::new(),

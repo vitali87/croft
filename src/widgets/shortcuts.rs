@@ -527,6 +527,41 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_run_fence_key",
             },
             ShortcutEntry {
+                keys: "Enter / Esc in notebook",
+                description: "Notebook cell: edit the source or finish editing",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Enter in notebook",
+                description: "Notebook cell: finish editing, run and advance",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "A / B / Shift+A / Shift+B in notebook",
+                description: "Notebook: insert code above or below (hold Shift for Markdown)",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "D D in notebook",
+                description: "Notebook: delete the selected cell",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "M / Y in notebook",
+                description: "Notebook: convert the selected cell to Markdown or code",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "C / Shift+C in notebook",
+                description: "Notebook: clear this cell's outputs or all outputs",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Up / Shift+Down in notebook",
+                description: "Notebook: move the selected cell",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+Opt+Shift+F",
                 description: "Format Document (reformat the whole buffer via the language server)",
                 handler: "is_format_document_key",

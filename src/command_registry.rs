@@ -2916,6 +2916,66 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    NotebookEditCell {
+        id: "notebook_edit_cell",
+        title: "Notebook: Edit Cell",
+        hint: "Enter in notebook",
+    }
+    NotebookInsertCodeAbove {
+        id: "notebook_insert_code_above",
+        title: "Notebook: Insert Code Cell Above",
+        hint: "A in notebook",
+    }
+    NotebookInsertCodeBelow {
+        id: "notebook_insert_code_below",
+        title: "Notebook: Insert Code Cell Below",
+        hint: "B in notebook",
+    }
+    NotebookInsertMarkdownAbove {
+        id: "notebook_insert_markdown_above",
+        title: "Notebook: Insert Markdown Cell Above",
+        hint: "Shift+A in notebook",
+    }
+    NotebookInsertMarkdownBelow {
+        id: "notebook_insert_markdown_below",
+        title: "Notebook: Insert Markdown Cell Below",
+        hint: "Shift+B in notebook",
+    }
+    NotebookDeleteCell {
+        id: "notebook_delete_cell",
+        title: "Notebook: Delete Cell",
+        hint: "D D in notebook",
+    }
+    NotebookMoveCellUp {
+        id: "notebook_move_cell_up",
+        title: "Notebook: Move Cell Up",
+        hint: "Shift+↑ in notebook",
+    }
+    NotebookMoveCellDown {
+        id: "notebook_move_cell_down",
+        title: "Notebook: Move Cell Down",
+        hint: "Shift+↓ in notebook",
+    }
+    NotebookChangeCellToCode {
+        id: "notebook_change_cell_to_code",
+        title: "Notebook: Change Cell to Code",
+        hint: "Y in notebook",
+    }
+    NotebookChangeCellToMarkdown {
+        id: "notebook_change_cell_to_markdown",
+        title: "Notebook: Change Cell to Markdown",
+        hint: "M in notebook",
+    }
+    NotebookClearCellOutputs {
+        id: "notebook_clear_cell_outputs",
+        title: "Notebook: Clear Cell Outputs",
+        hint: "C in notebook",
+    }
+    NotebookClearAllOutputs {
+        id: "notebook_clear_all_outputs",
+        title: "Notebook: Clear All Outputs",
+        hint: "Shift+C in notebook",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,

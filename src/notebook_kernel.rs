@@ -817,7 +817,7 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
 
 /// Split text into nbformat's list-of-lines form, each line keeping its
 /// newline, as Jupyter writes it.
-fn lines_of(text: &str) -> Value {
+pub(crate) fn lines_of(text: &str) -> Value {
     Value::Array(
         text.split_inclusive('\n')
             .map(|l| Value::String(l.to_string()))

@@ -249,6 +249,73 @@ impl App {
             self.run_markdown_block(idx);
             return true;
         }
+        let is_double =
+            self.editor_click
+                .is_double(std::time::Instant::now(), col, row, KeyModifiers::NONE);
+        let nb_click = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook && rect_contains(m.last_area, col, row))
+            .map(|md| {
+                let vis = (row - md.last_area.y) as usize + md.scroll as usize;
+                let clicked_cell = md.notebook_cell_at_row(vis);
+                let editing_cell = md.notebook_editing.as_ref().map(|e| e.cell_index);
+                (vis, clicked_cell, editing_cell, md.last_area.x)
+            });
+        if let Some((vis, clicked_cell, editing_cell, area_x)) = nb_click {
+            self.focus_pane(Pane::Editor);
+            if let Some(cell) = clicked_cell {
+                if is_double {
+                    self.editor_click.clear();
+                } else {
+                    self.editor_click.record(
+                        std::time::Instant::now(),
+                        col,
+                        row,
+                        KeyModifiers::NONE,
+                    );
+                }
+                if let Some(ed_cell) = editing_cell {
+                    if ed_cell != cell {
+                        self.editor.commit_notebook_edit();
+                        self.notebook_select_cell(cell);
+                    } else if let Some(md) = self.editor.markdown_preview.as_mut()
+                        && let Some(ed) = md.notebook_editing.as_mut()
+                    {
+                        let first_vis = md
+                            .row_of_line
+                            .get(ed.first_edit_line)
+                            .copied()
+                            .unwrap_or(ed.first_edit_line);
+                        if let Some(target_row) = vis.checked_sub(first_vis)
+                            && target_row < ed.lines.len()
+                        {
+                            ed.place_caret(
+                                target_row,
+                                usize::from(col.saturating_sub(area_x)),
+                                md.last_area.width,
+                            );
+                            self.editor.refresh_notebook_edit();
+                        }
+                    }
+                    return true;
+                }
+                self.notebook_select_cell(cell);
+                if is_double {
+                    self.notebook_start_edit(Some(cell));
+                    return true;
+                }
+            }
+            if let Some(md) = self.editor.markdown_preview.as_mut()
+                && rect_contains(md.last_area, col, row)
+            {
+                let cell = (row - md.last_area.y, col - md.last_area.x);
+                md.selection = Some((cell, cell));
+                md.dragging = true;
+            }
+            return true;
+        }
         let Some(md) = self.editor.markdown_preview.as_mut() else {
             return false;
         };

@@ -1609,6 +1609,14 @@ impl Editor {
     }
 
     pub(super) fn write_buffer_to_disk(&mut self, reason: SaveReason) -> Result<SaveOutcome> {
+        if self
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|md| md.notebook_editing.is_some())
+            && !self.commit_notebook_edit()
+        {
+            anyhow::bail!("Could not save the edited notebook cell");
+        }
         // Preview tabs (image/PDF, sheet, diff, hex) hold the whole-
         // buffer-swap PLACEHOLDER in `lines`, not the file's content:
         // serialising it truncated the previewed file to nothing (#185).
