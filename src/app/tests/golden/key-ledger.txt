@@ -2,7 +2,7 @@
 # `context | chord | effects`. Rewrite with CROFT_BLESS=1 after a change meant to move one.
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+d d | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+g g | N stands for a count
-# not pressed | F1 Editor: vim chords | Cmd+N Cmd+y y | N stands for a count
+# not pressed | F1 Editor: vim chords | Super+N Super+y y | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+g N g | N stands for a count
 # not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | 0 / ^ / $ | vim mode's keys (a capital means Shift there); the ledger has no vim context
@@ -65,6 +65,7 @@ editor | alt+shift+i | status="Select the lines to put cursors at the ends of"
 editor | alt+shift+left | -
 editor | alt+shift+right | caret=4:13 sel=4:8-4:13
 editor | alt+shift+up | tabs=*● main.rs text=16L#321d831e
+editor | alt+t | tabs=*● main.rs text=15L#fa56b536 caret=4:9
 editor | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:8
 editor | alt+w | -
 editor | alt+x | caret=5:0 status="Ran 1 line in " typed=0:"    let total = add(1, 2);\r"
@@ -73,13 +74,13 @@ editor | backspace | tabs=*● main.rs text=15L#9e4f1a90 caret=4:7
 editor | cmd+[ | -
 editor | cmd+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 editor | cmd+] | -
-editor | cmd+a | caret=14:13 sel=0:0-14:13 status="Selected 221 chars"
 editor | cmd+c | -
 editor | cmd+e | status="vim mode on" +vim
 editor | cmd+f12 | -
 editor | cmd+t | focus=panel status="Split terminal: 2 active" terms=2@1
 editor | cmd+v | tabs=*● main.rs text=15L#ebaedc8c caret=4:12 status="Pasted 4 chars"
 editor | cmd+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed tab"
+editor | cmd+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
 editor | ctrl+- | status="No previous location"
 editor | ctrl+. | status="No language server for this file"
 editor | ctrl+/ | tabs=*● main.rs text=15L#dbdca184 caret=4:11
@@ -92,8 +93,8 @@ editor | ctrl+6 | -
 editor | ctrl+7 | -
 editor | ctrl+8 | -
 editor | ctrl+9 | -
-editor | ctrl+a | caret=4:0
-editor | ctrl+a ctrl+s | caret=4:0 status="Saved <root>/main.rs"
+editor | ctrl+a | caret=14:13 sel=0:0-14:13 status="Selected 221 chars"
+editor | ctrl+a ctrl+s | caret=14:13 sel=0:0-14:13 status="Saved <root>/main.rs"
 editor | ctrl+alt+, | status="No bookmarks in this file (Cmd+Opt+Shift+K sets one)"
 editor | ctrl+alt+- | tabs=*● main.rs text=15L#247221d3 caret=4:20
 editor | ctrl+alt+. | status="No bookmarks in this file (Cmd+Opt+Shift+K sets one)"
@@ -136,7 +137,7 @@ editor | ctrl+c | -
 editor | ctrl+d | caret=4:13 sel=4:8-4:13
 editor | ctrl+d d | tabs=*● main.rs text=15L#9ccd3884 caret=4:9
 editor | ctrl+delete | tabs=*● main.rs text=15L#bb0bf786
-editor | ctrl+e | caret=4:26
+editor | ctrl+e | status="Go to File: 3 files indexed — Esc to close" +quick_open("" @0 > ".vscode/launch.json")
 editor | ctrl+end | caret=14:13
 editor | ctrl+enter | tabs=*● main.rs text=16L#3947f2c8 caret=5:4 status="Opened line below"
 editor | ctrl+f | status="Find: type to search, Enter next, Shift+Enter prev, Esc close" +find
@@ -144,6 +145,7 @@ editor | ctrl+f10 | status="Run to Cursor: no debug session"
 editor | ctrl+f12 | -
 editor | ctrl+f2 | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 4 occurrences (type to replace, Esc to cancel)"
 editor | ctrl+g g | caret=0:0 status="Top of file"
+editor | ctrl+h | status="Replace: Tab switches field, Enter replaces, Cmd+Opt+Enter replaces all, Esc close" +find
 editor | ctrl+home | caret=0:0
 editor | ctrl+insert | -
 editor | ctrl+j | panel=hidden
@@ -258,7 +260,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -272,12 +274,12 @@ editor | ctrl+shift+x | focus=side side=Extensions
 editor | ctrl+shift+y | -
 editor | ctrl+shift+z | status="Nothing to redo"
 editor | ctrl+space | +completion("" > "add")
-editor | ctrl+t | tabs=*● main.rs text=15L#fa56b536 caret=4:9
+editor | ctrl+t | status="Go to Symbol in Workspace: type to search — Esc to close" +workspace_symbols("" @0 > "")
 editor | ctrl+u | tabs=*● main.rs text=15L#074dae91 caret=4:0 status="Killed 8 chars" clip="    let "
 editor | ctrl+v | tabs=*● main.rs text=15L#ebaedc8c caret=4:12 status="Pasted 4 chars"
 editor | ctrl+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 status="Closed tab"
 editor | ctrl+x | -
-editor | ctrl+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
+editor | ctrl+y | status="Nothing to redo"
 editor | ctrl+z | status="Nothing to undo"
 editor | d | tabs=*● main.rs text=15L#6c17b2f4 caret=4:9
 editor | delete | tabs=*● main.rs text=15L#39142b54
@@ -357,6 +359,7 @@ selection | alt+shift+i | caret=4:26 sel=- status="1 cursors at line ends"
 selection | alt+shift+left | -
 selection | alt+shift+right | caret=4:26 sel=4:4-4:26
 selection | alt+shift+up | tabs=*● main.rs text=16L#321d831e
+selection | alt+t | tabs=*● main.rs text=15L#6f3cd906 caret=4:14 sel=-
 selection | alt+up | tabs=*● main.rs text=15L#614ba9a0 caret=3:13 sel=3:8-3:13
 selection | alt+w | -
 selection | alt+x | status="Ran 1 line in " typed=0:"total\r"
@@ -365,13 +368,13 @@ selection | backspace | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
 selection | cmd+[ | -
 selection | cmd+\ | groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] sel=-
 selection | cmd+] | -
-selection | cmd+a | caret=14:13 sel=0:0-14:13 status="Selected 221 chars"
 selection | cmd+c | status="Copied 5 chars to clipboard" clip="total"
 selection | cmd+e | status="vim mode on" +vim
 selection | cmd+f12 | -
 selection | cmd+t | focus=panel status="Split terminal: 2 active" terms=2@1
 selection | cmd+v | tabs=*● main.rs text=15L#968f684c caret=4:12 sel=- status="Pasted 4 chars"
 selection | cmd+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed tab"
+selection | cmd+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
 selection | ctrl+- | status="No previous location"
 selection | ctrl+. | status="No language server for this file"
 selection | ctrl+/ | tabs=*● main.rs text=15L#dbdca184 caret=4:16 sel=4:11-4:16
@@ -384,8 +387,8 @@ selection | ctrl+6 | -
 selection | ctrl+7 | -
 selection | ctrl+8 | -
 selection | ctrl+9 | -
-selection | ctrl+a | caret=4:0 sel=-
-selection | ctrl+a ctrl+s | caret=4:0 sel=- status="Saved <root>/main.rs"
+selection | ctrl+a | caret=14:13 sel=0:0-14:13 status="Selected 221 chars"
+selection | ctrl+a ctrl+s | caret=14:13 sel=0:0-14:13 status="Saved <root>/main.rs"
 selection | ctrl+alt+, | status="No bookmarks in this file (Cmd+Opt+Shift+K sets one)"
 selection | ctrl+alt+- | tabs=*● main.rs text=15L#247221d3 caret=4:20 sel=-
 selection | ctrl+alt+. | status="No bookmarks in this file (Cmd+Opt+Shift+K sets one)"
@@ -428,7 +431,7 @@ selection | ctrl+c | status="Copied 5 chars to clipboard" clip="total"
 selection | ctrl+d | caret=5:12 sel=5:7-5:12 carets=4:8-4:13 status="Selected 2 occurrences (type to replace, Esc to cancel)"
 selection | ctrl+d d | tabs=*● main.rs text=15L#9987e09e caret=5:8 sel=- carets=4:9 status="Selected 2 occurrences (type to replace, Esc to cancel)"
 selection | ctrl+delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
-selection | ctrl+e | caret=4:26 sel=-
+selection | ctrl+e | status="Go to File: 3 files indexed — Esc to close" +quick_open("" @0 > ".vscode/launch.json")
 selection | ctrl+end | caret=14:13 sel=-
 selection | ctrl+enter | tabs=*● main.rs text=16L#3947f2c8 caret=5:4 sel=- status="Opened line below"
 selection | ctrl+f | status="Find: type to search, Enter next, Shift+Enter prev, Esc close" +find
@@ -436,6 +439,7 @@ selection | ctrl+f10 | status="Run to Cursor: no debug session"
 selection | ctrl+f12 | -
 selection | ctrl+f2 | status="No symbol under cursor"
 selection | ctrl+g g | caret=0:0 sel=- status="Top of file"
+selection | ctrl+h | status="Replace: Tab switches field, Enter replaces, Cmd+Opt+Enter replaces all, Esc close" +find
 selection | ctrl+home | caret=0:0 sel=-
 selection | ctrl+insert | status="Copied 5 chars to clipboard" clip="total"
 selection | ctrl+j | panel=hidden
@@ -550,7 +554,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -564,12 +568,12 @@ selection | ctrl+shift+x | focus=side side=Extensions
 selection | ctrl+shift+y | -
 selection | ctrl+shift+z | status="Nothing to redo"
 selection | ctrl+space | status="No suggestions"
-selection | ctrl+t | tabs=*● main.rs text=15L#6f3cd906 caret=4:14 sel=-
+selection | ctrl+t | status="Go to Symbol in Workspace: type to search — Esc to close" +workspace_symbols("" @0 > "")
 selection | ctrl+u | tabs=*● main.rs text=15L#8206ff8f caret=4:0 sel=- status="Killed 13 chars" clip="    let total"
 selection | ctrl+v | tabs=*● main.rs text=15L#968f684c caret=4:12 sel=- status="Pasted 4 chars"
 selection | ctrl+w | tabs=*untitled text=0L#811c9dc5 caret=0:0 sel=- status="Closed tab"
 selection | ctrl+x | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=- status="Cut 5 chars to clipboard" clip="total"
-selection | ctrl+y y | status="Yanked 1 line" clip="    let total = add(1, 2);\n"
+selection | ctrl+y | status="Nothing to redo"
 selection | ctrl+z | status="Nothing to undo"
 selection | d | tabs=*● main.rs text=15L#9ccd3884 caret=4:9 sel=-
 selection | delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
@@ -649,6 +653,7 @@ explorer | alt+shift+i | -
 explorer | alt+shift+left | -
 explorer | alt+shift+right | status="Opened <root>/main.rs"
 explorer | alt+shift+up | tree=./+,.vscode/,docs/,main.rs > docs marked=.,.vscode,docs
+explorer | alt+t | -
 explorer | alt+up | tree=./+,.vscode/,docs/,main.rs > docs
 explorer | alt+w | -
 explorer | alt+x | -
@@ -657,13 +662,13 @@ explorer | backspace | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | cmd+[ | -
 explorer | cmd+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 explorer | cmd+] | -
-explorer | cmd+a | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | cmd+c | status="Copied 1 item"
 explorer | cmd+e | status="vim mode on" +vim
 explorer | cmd+f12 | -
 explorer | cmd+t | focus=panel status="Split terminal: 2 active" terms=2@1
 explorer | cmd+v | status="Explorer clipboard is empty"
 explorer | cmd+w | -
+explorer | cmd+y y | -
 explorer | ctrl+- | -
 explorer | ctrl+. | -
 explorer | ctrl+/ | -
@@ -728,6 +733,7 @@ explorer | ctrl+f10 | status="Run to Cursor: no debug session"
 explorer | ctrl+f12 | -
 explorer | ctrl+f2 | +prompt("Rename main.rs" "main.rs")
 explorer | ctrl+g g | -
+explorer | ctrl+h | -
 explorer | ctrl+home | tree=./+,.vscode/,docs/,main.rs > .
 explorer | ctrl+insert | status="Copied 1 item"
 explorer | ctrl+j | panel=hidden
@@ -842,7 +848,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -861,7 +867,7 @@ explorer | ctrl+u | -
 explorer | ctrl+v | status="Explorer clipboard is empty"
 explorer | ctrl+w | -
 explorer | ctrl+x | status="Cut 1 item"
-explorer | ctrl+y y | -
+explorer | ctrl+y | -
 explorer | d | -
 explorer | delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | down | -
@@ -940,6 +946,7 @@ terminal | alt+shift+i | typed=0:"\u{1b}I"
 terminal | alt+shift+left | typed=0:"\u{1b}[1;4D"
 terminal | alt+shift+right | typed=0:"\u{1b}[1;4C"
 terminal | alt+shift+up | typed=0:"\u{1b}[1;4A"
+terminal | alt+t | typed=0:"\u{1b}t"
 terminal | alt+up | typed=0:"\u{1b}[1;3A"
 terminal | alt+w | typed=0:"\u{1b}w"
 terminal | alt+x | typed=0:"\u{1b}x"
@@ -948,13 +955,13 @@ terminal | backspace | typed=0:"\u{7f}"
 terminal | cmd+[ | -
 terminal | cmd+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs]
 terminal | cmd+] | -
-terminal | cmd+a | typed=0:"a"
 terminal | cmd+c | status="Nothing selected: drag to select first"
 terminal | cmd+e | status="vim mode on" +vim
 terminal | cmd+f12 | typed=0:"\u{1b}[24~"
 terminal | cmd+t | status="Split terminal: 2 active" terms=2@1
 terminal | cmd+v | typed=0:"CLIP"
 terminal | cmd+w | status="Cannot close the last terminal; press Ctrl+J to hide"
+terminal | cmd+y y | typed=0:"yy"
 terminal | ctrl+- | -
 terminal | ctrl+. | -
 terminal | ctrl+/ | typed=0:"\u{1f}"
@@ -1019,6 +1026,7 @@ terminal | ctrl+f10 | status="Run to Cursor: no debug session"
 terminal | ctrl+f12 | typed=0:"\u{1b}[24;5~"
 terminal | ctrl+f2 | typed=0:"\u{1b}[1;5Q"
 terminal | ctrl+g g | typed=0:"\u{7}g"
+terminal | ctrl+h | typed=0:"\u{8}"
 terminal | ctrl+home | typed=0:"\u{1b}[1;5H"
 terminal | ctrl+insert | typed=0:"\u{1b}[2;5~"
 terminal | ctrl+j | focus=editor panel=hidden
@@ -1133,7 +1141,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1152,7 +1160,7 @@ terminal | ctrl+u | typed=0:"\u{15}"
 terminal | ctrl+v | typed=0:"\u{16}"
 terminal | ctrl+w | typed=0:"\u{17}"
 terminal | ctrl+x | typed=0:"\u{18}"
-terminal | ctrl+y y | typed=0:"\u{19}y"
+terminal | ctrl+y | typed=0:"\u{19}"
 terminal | ctrl+z | typed=0:"\u{1a}"
 terminal | d | typed=0:"d"
 terminal | delete | typed=0:"\u{1b}[3~"
@@ -1232,6 +1240,7 @@ search | alt+shift+i | -
 search | alt+shift+left | search="total" @Query:0 hits=4@0
 search | alt+shift+right | -
 search | alt+shift+up | -
+search | alt+t | -
 search | alt+up | -
 search | alt+w | status="Search: Match Whole Word on" search="total" @Query:5 +word hits=0@0
 search | alt+x | -
@@ -1240,13 +1249,13 @@ search | backspace | search="tota" @Query:4 hits=0@0
 search | cmd+[ | status="Search: unhandled Cmd+["
 search | cmd+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] search="total" hits=4@0
 search | cmd+] | status="Search: unhandled Cmd+]"
-search | cmd+a | search="total" @Query:5 sel=0-5 hits=4@0
 search | cmd+c | -
 search | cmd+e | status="vim mode on" +vim
 search | cmd+f12 | -
 search | cmd+t | focus=panel status="Split terminal: 2 active" terms=2@1 search="total" hits=4@0
 search | cmd+v | status="Cmd+V: pasted into search field" search="totalCLIP" @Query:9 hits=0@0
 search | cmd+w | status="Search: unhandled Cmd+w"
+search | cmd+y y | status="Search: unhandled Cmd+y" search="totaly" @Query:6 hits=0@0
 search | ctrl+- | status="Search: unhandled Ctrl+-"
 search | ctrl+. | status="Search: unhandled Ctrl+."
 search | ctrl+/ | status="Search: unhandled Ctrl+/"
@@ -1311,6 +1320,7 @@ search | ctrl+f10 | status="Run to Cursor: no debug session"
 search | ctrl+f12 | -
 search | ctrl+f2 | -
 search | ctrl+g g | status="Search: unhandled Ctrl+g" search="totalg" @Query:6 hits=0@0
+search | ctrl+h | status="Search: unhandled Ctrl+h"
 search | ctrl+home | search="total" @Query:0 hits=4@0
 search | ctrl+insert | -
 search | ctrl+j | panel=hidden
@@ -1425,7 +1435,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1444,7 +1454,7 @@ search | ctrl+u | status="Search: unhandled Ctrl+u"
 search | ctrl+v | status="Cmd+V: pasted into search field" search="totalCLIP" @Query:9 hits=0@0
 search | ctrl+w | status="Search: unhandled Ctrl+w"
 search | ctrl+x | -
-search | ctrl+y y | status="Search: unhandled Ctrl+y" search="totaly" @Query:6 hits=0@0
+search | ctrl+y | status="Search: unhandled Ctrl+y"
 search | ctrl+z | status="Search: unhandled Ctrl+z"
 search | d | search="totald" @Query:6 hits=0@0
 search | delete | -
@@ -1524,6 +1534,7 @@ scm | alt+shift+i | -
 scm | alt+shift+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+shift+right | -
 scm | alt+shift+up | -
+scm | alt+t | -
 scm | alt+up | -
 scm | alt+w | -
 scm | alt+x | -
@@ -1532,13 +1543,13 @@ scm | backspace | scm="Ship i"@6 +focus StagedModified:docs/notes.md Untracked:t
 scm | cmd+[ | -
 scm | cmd+\ | focus=editor groups=0,0+60x40[*main.rs] *60,0+60x40[*main.rs] scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | cmd+] | -
-scm | cmd+a | status="Selected 2 change(s)" scm="Ship it"@7 +focus sel=0 multi=0-1 StagedModified:docs/notes.md Untracked:todo.txt
 scm | cmd+c | -
 scm | cmd+e | status="vim mode on" +vim
 scm | cmd+f12 | -
 scm | cmd+t | focus=panel status="Split terminal: 2 active" terms=2@1 scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | cmd+v | scm="Ship itCLIP"@11 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | cmd+w | -
+scm | cmd+y y | scm="Ship ity"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+- | -
 scm | ctrl+. | -
 scm | ctrl+/ | -
@@ -1603,6 +1614,7 @@ scm | ctrl+f10 | status="Run to Cursor: no debug session"
 scm | ctrl+f12 | -
 scm | ctrl+f2 | -
 scm | ctrl+g g | scm="Ship itg"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+h | -
 scm | ctrl+home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+insert | -
 scm | ctrl+j | panel=hidden
@@ -1717,7 +1729,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 422 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 425 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1736,7 +1748,7 @@ scm | ctrl+u | -
 scm | ctrl+v | scm="Ship itCLIP"@11 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+w | -
 scm | ctrl+x | -
-scm | ctrl+y y | scm="Ship ity"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
+scm | ctrl+y | -
 scm | ctrl+z | -
 scm | d | scm="Ship itd"@8 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | delete | -
@@ -1816,6 +1828,7 @@ palette | alt+shift+i | ~palette("I" @1 > "Replace in File")
 palette | alt+shift+left | -
 palette | alt+shift+right | -
 palette | alt+shift+up | -
+palette | alt+t | ~palette("t" @1 > "Toggle Fold")
 palette | alt+up | -
 palette | alt+w | ~palette("w" @1 > "File: Save with Sudo")
 palette | alt+x | ~palette("x" @1 > "Quick Fix")
@@ -1824,13 +1837,13 @@ palette | backspace | -
 palette | cmd+[ | -
 palette | cmd+\ | -
 palette | cmd+] | -
-palette | cmd+a | -
 palette | cmd+c | -
 palette | cmd+e | -
 palette | cmd+f12 | -
 palette | cmd+t | -
 palette | cmd+v | -
 palette | cmd+w | -
+palette | cmd+y y | ~palette("y" @1 > "View: Toggle Primary Side Bar")
 palette | ctrl+- | -
 palette | ctrl+. | -
 palette | ctrl+/ | -
@@ -1896,6 +1909,7 @@ palette | ctrl+f12 | -
 palette | ctrl+f2 | -
 palette | ctrl+f5 | -
 palette | ctrl+g g | ~palette("g" @1 > "Go Back")
+palette | ctrl+h | -
 palette | ctrl+home | -
 palette | ctrl+insert | -
 palette | ctrl+j | -
@@ -2031,7 +2045,7 @@ palette | ctrl+u | -
 palette | ctrl+v | -
 palette | ctrl+w | -
 palette | ctrl+x | -
-palette | ctrl+y y | ~palette("y" @1 > "View: Toggle Primary Side Bar")
+palette | ctrl+y | -
 palette | ctrl+z | -
 palette | d | ~palette("d" @1 > "Delete Line")
 palette | delete | -
@@ -2111,6 +2125,7 @@ confirm | alt+shift+i | -
 confirm | alt+shift+left | -
 confirm | alt+shift+right | -
 confirm | alt+shift+up | -
+confirm | alt+t | -
 confirm | alt+up | -
 confirm | alt+w | -
 confirm | alt+x | -
@@ -2119,13 +2134,13 @@ confirm | backspace | -
 confirm | cmd+[ | -
 confirm | cmd+\ | -
 confirm | cmd+] | -
-confirm | cmd+a | -
 confirm | cmd+c | -
 confirm | cmd+e | -
 confirm | cmd+f12 | -
 confirm | cmd+t | -
 confirm | cmd+v | -
 confirm | cmd+w | -
+confirm | cmd+y y | -
 confirm | ctrl+- | -
 confirm | ctrl+. | -
 confirm | ctrl+/ | -
@@ -2191,6 +2206,7 @@ confirm | ctrl+f12 | -
 confirm | ctrl+f2 | -
 confirm | ctrl+f5 | -
 confirm | ctrl+g g | -
+confirm | ctrl+h | -
 confirm | ctrl+home | -
 confirm | ctrl+insert | -
 confirm | ctrl+j | -
@@ -2326,7 +2342,7 @@ confirm | ctrl+u | -
 confirm | ctrl+v | -
 confirm | ctrl+w | -
 confirm | ctrl+x | -
-confirm | ctrl+y y | -
+confirm | ctrl+y | -
 confirm | ctrl+z | -
 confirm | d | +quit -unsaved
 confirm | delete | -

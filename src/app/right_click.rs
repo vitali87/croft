@@ -806,6 +806,10 @@ impl App {
         }
         if editable {
             clipboard.push(MenuEntry::item("Paste", MenuAction::EditorPaste));
+            clipboard.push(MenuEntry::item(
+                "Select All",
+                MenuAction::RunCommand(crate::command_registry::Command::SelectAll),
+            ));
         }
         if !clipboard.is_empty() {
             menu.items.push(MenuEntry::Separator);

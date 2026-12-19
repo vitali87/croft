@@ -2050,6 +2050,10 @@ pub(super) fn is_terminal_find_key(key: KeyEvent) -> bool {
 /// Linux kitty-protocol terminals report Ctrl+Alt+F as ALT|CONTROL.
 /// Shift excluded: `Cmd+Opt+Shift+F` is Format Document.
 pub(super) fn is_editor_replace_key(key: KeyEvent) -> bool {
+    // A terminal that reports Backspace as a named key keeps it.
+    if !cfg!(target_os = "macos") && editor_ctrl(key, 'h') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -2270,8 +2274,7 @@ pub(super) fn align_command_for(key: KeyEvent) -> Option<crate::widgets::command
 /// `Ctrl+Z` counts on every platform, as the Make Root chords do (#1294):
 /// xterm, GNOME Terminal, Konsole and tmux never deliver Super, and this
 /// predicate only runs while the Explorer is focused, so a `Ctrl+Z` here is
-/// never a shell's suspend or the editor's undo. The Explorer has no undo
-/// of its own to clash with.
+/// never a shell's suspend or the editor's undo.
 /// SHIFT is rejected because `Cmd+Shift+Z` is the reserved redo chord.
 /// Editor-pane `Cmd+Z` is untouched: this predicate is only consulted from
 /// `handle_explorer_shortcut`, which runs solely when the Explorer is
@@ -2771,21 +2774,45 @@ pub(super) fn is_navigate_forward_key(key: KeyEvent) -> bool {
         && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
-/// `Ctrl+T`: Transpose Characters around the Cursor (VS Code's
-/// `editor.action.transpose`). A raw control byte, so it needs no iTerm2 /
-/// Ghostty forwarder; the editor intercepts it only when focused, leaving the
-/// shell's own `Ctrl+T` intact when the terminal is focused.
-pub(super) fn is_transpose_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'t') {
-        return false;
+/// Exact editor control chords. Leave Shift, Alt and Super combinations
+/// to their own commands and named keys (such as Backspace) alone.
+pub(super) fn editor_ctrl(key: KeyEvent, letter: char) -> bool {
+    key.modifiers == KeyModifiers::CONTROL
+        && matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&letter))
+}
+
+/// Crossterm decodes the legacy byte 0x08 as Ctrl+H even on a tty
+/// configured with `stty erase ^H`. Only consult the tty for that one
+/// ambiguous event. Enhanced keyboards report Backspace separately.
+pub(super) fn editor_erase_key(key: KeyEvent, enhanced: bool) -> KeyEvent {
+    if cfg!(target_os = "macos") || enhanced || !editor_ctrl(key, 'h') {
+        return key;
     }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::SHIFT)
+    #[cfg(unix)]
+    {
+        let mut tty = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes tty on success. Only read it then.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, tty.as_mut_ptr()) } == 0
+            && unsafe { tty.assume_init() }.c_cc[libc::VERASE] == 0x08
+        {
+            return KeyEvent {
+                code: KeyCode::Backspace,
+                modifiers: KeyModifiers::NONE,
+                ..key
+            };
+        }
+    }
+    key
+}
+
+/// Ctrl+T opens workspace symbols off macOS. Keep transpose available on
+/// Alt+T there without consuming any shell input.
+pub(super) fn is_transpose_key(key: KeyEvent) -> bool {
+    if cfg!(target_os = "macos") {
+        editor_ctrl(key, 't')
+    } else {
+        key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Char('t' | 'T'))
+    }
 }
 
 /// `Cmd+Opt+Shift+S`: Convert Indentation to Spaces
@@ -3371,6 +3398,9 @@ pub(super) fn is_editor_undo_key(key: KeyEvent) -> bool {
 /// Redo: `Shift+Cmd+Z` / `Shift+Ctrl+Z` (VS Code's default). `Cmd+Y` is not a
 /// redo alias here because it is already the `Cmd+y y` yank-line leader.
 pub(super) fn is_editor_redo_key(key: KeyEvent) -> bool {
+    if !cfg!(target_os = "macos") && editor_ctrl(key, 'y') {
+        return true;
+    }
     let KeyCode::Char(c) = key.code else {
         return false;
     };
@@ -3586,30 +3616,6 @@ pub(super) fn is_vim_toggle_key(key: KeyEvent) -> bool {
     matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
         && key.modifiers.contains(KeyModifiers::SUPER)
         && !key.modifiers.contains(KeyModifiers::SHIFT)
-}
-
-pub(super) fn is_editor_line_home_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'a') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
-}
-
-pub(super) fn is_editor_line_end_key(key: KeyEvent) -> bool {
-    let KeyCode::Char(c) = key.code else {
-        return false;
-    };
-    if !c.eq_ignore_ascii_case(&'e') {
-        return false;
-    }
-    key.modifiers.contains(KeyModifiers::CONTROL)
-        && !key.modifiers.contains(KeyModifiers::SUPER)
-        && !key.modifiers.contains(KeyModifiers::ALT)
 }
 
 pub(super) fn is_editor_kill_to_eol_key(key: KeyEvent) -> bool {

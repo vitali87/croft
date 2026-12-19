@@ -81,6 +81,12 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Quick Open: fuzzy-search workspace files by name",
                 handler: "is_file_finder_key",
             },
+            #[cfg(not(target_os = "macos"))]
+            ShortcutEntry {
+                keys: "Ctrl+E",
+                description: "Quick Open from the editor",
+                handler: "",
+            },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+Shift+P",
                 description: "Command Palette: fuzzy-search and run any named command",
@@ -134,6 +140,12 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             ShortcutEntry {
                 keys: "Cmd/Ctrl+K Shift+W",
                 description: "Reopen the editor closed last",
+                handler: "",
+            },
+            #[cfg(not(target_os = "macos"))]
+            ShortcutEntry {
+                keys: "Ctrl+T",
+                description: "Go to Symbol in Workspace from the editor",
                 handler: "",
             },
             ShortcutEntry {
@@ -396,6 +408,12 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Replace in current file (Tab switches field, Enter replaces, Cmd+Opt+Enter all)",
                 handler: "is_editor_replace_key",
             },
+            #[cfg(not(target_os = "macos"))]
+            ShortcutEntry {
+                keys: "Ctrl+H",
+                description: "Replace in current file",
+                handler: "is_editor_replace_key",
+            },
             ShortcutEntry {
                 keys: "Arrows / Home / End",
                 description: "Navigate; clears any active selection",
@@ -571,9 +589,15 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Redo",
                 handler: "is_editor_redo_key",
             },
+            #[cfg(not(target_os = "macos"))]
+            ShortcutEntry {
+                keys: "Ctrl+Y",
+                description: "Redo",
+                handler: "is_editor_redo_key",
+            },
             ShortcutEntry {
                 keys: "Cmd/Ctrl+A",
-                description: "Select the entire buffer (in the editor off macOS Ctrl+A is line start: the palette's Select All)",
+                description: "Select the entire buffer",
                 handler: "is_editor_select_all_key",
             },
             ShortcutEntry {
@@ -643,7 +667,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
             },
             ShortcutEntry {
                 keys: "Cmd+E",
-                description: "Toggle native modal (vim) editing (off macOS Ctrl+E is end of line: Super+E, or the palette's Toggle Vim Mode)",
+                description: "Toggle vim mode (Super+E off macOS, or use Toggle Vim Mode in the palette)",
                 handler: "is_vim_toggle_key",
             },
             ShortcutEntry {
@@ -657,7 +681,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_navigate_forward_key",
             },
             ShortcutEntry {
-                keys: "Ctrl+T",
+                keys: if cfg!(target_os = "macos") {
+                    "Ctrl+T"
+                } else {
+                    "Alt+T"
+                },
                 description: "Transpose the characters around the cursor",
                 handler: "is_transpose_key",
             },
@@ -911,15 +939,17 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Editor: line motion",
         entries: &[
+            #[cfg(target_os = "macos")]
             ShortcutEntry {
                 keys: "Ctrl+A",
                 description: "Move to start of current line (readline-style)",
-                handler: "is_editor_line_home_key",
+                handler: "",
             },
+            #[cfg(target_os = "macos")]
             ShortcutEntry {
                 keys: "Ctrl+E",
                 description: "Move to end of current line",
-                handler: "is_editor_line_end_key",
+                handler: "",
             },
             ShortcutEntry {
                 keys: "Ctrl+K",
@@ -967,12 +997,20 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Cmd+y y",
+                keys: if cfg!(target_os = "macos") {
+                    "Cmd+y y"
+                } else {
+                    "Super+y y"
+                },
                 description: "Yank (copy) the current line",
                 handler: "",
             },
             ShortcutEntry {
-                keys: "Cmd+N Cmd+y y",
+                keys: if cfg!(target_os = "macos") {
+                    "Cmd+N Cmd+y y"
+                } else {
+                    "Super+N Super+y y"
+                },
                 description: "Yank N lines",
                 handler: "",
             },

@@ -1760,7 +1760,6 @@ fn editor_chord_cancels_on_unrelated_key() {
 #[test]
 fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
     use std::collections::BTreeSet;
-    type Pred = fn(KeyEvent) -> bool;
     let predicates = key_predicates();
 
     // Every predicate the key router defines is walked (the scan F1's own
@@ -1789,8 +1788,6 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
     enum NoCtrl {
         /// The predicate refuses the `Ctrl` spelling.
         Refused,
-        /// The predicate would take it, but this one takes it first there.
-        TakenBy(&'static str, Pred),
         /// croft takes `Ctrl`, but a legacy terminal sends the bare key.
         LegacySendsBareKey,
     }
@@ -1875,13 +1872,6 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
             code: &[KeyCode::Char('e')],
             mods: any,
             how: NoCtrl::Refused,
-        },
-        Row {
-            doc: "`Cmd`+`A` select all, in the editor",
-            pred: "is_editor_select_all_key",
-            code: &[KeyCode::Char('a')],
-            mods: &[KeyModifiers::NONE, KeyModifiers::SHIFT],
-            how: NoCtrl::TakenBy("is_editor_line_home_key", is_editor_line_home_key),
         },
         Row {
             doc: "`Cmd`+`Shift`+`T` focus the terminal",
@@ -1988,7 +1978,6 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
                 // The negative half: a listed chord really has no Ctrl form.
                 let holds = match row.how {
                     NoCtrl::Refused => !pred(ctrl),
-                    NoCtrl::TakenBy(_, first) => first(ctrl),
                     NoCtrl::LegacySendsBareKey => pred(ctrl) && !pred(key(code, extra)),
                 };
                 if !holds {
@@ -1998,7 +1987,6 @@ fn every_cmd_chord_is_ctrl_off_macos_unless_linux_md_lists_it() {
                         spell(ctrl),
                         match row.how {
                             NoCtrl::Refused => String::from("matches"),
-                            NoCtrl::TakenBy(owner, _) => format!("is not taken first by {owner}"),
                             NoCtrl::LegacySendsBareKey =>
                                 String::from("is refused, or the bare key matches too"),
                         }
@@ -2098,7 +2086,7 @@ fn every_app_keybinding_predicate_is_documented_in_f1() {
 /// #843: the Keyboard Shortcuts view (`Ctrl`+`K` `Ctrl`+`S`) spells each
 /// chord for Linux: `Cmd` is `Ctrl` there, as LINUX.md says, and a chord
 /// without a `Ctrl` form reads `Super` rather than a `Ctrl` that does
-/// something else (`Ctrl`+`E` is end of line). Hints without `Cmd` are left
+/// something else (`Ctrl`+`E` is Quick Open in the editor). Hints without `Cmd` are left
 /// as written.
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -2118,6 +2106,10 @@ fn the_keyboard_shortcuts_view_spells_chords_for_linux() {
     assert_eq!(shown("toggle_line_comment"), "Ctrl+/");
     assert_eq!(shown("join_lines"), "Ctrl+Alt+Shift+J");
     assert_eq!(shown("toggle_vim_mode"), "Super+E");
+    assert_eq!(shown("select_all"), "Ctrl+A");
+    assert_eq!(shown("replace_in_file"), "Ctrl+H");
+    assert_eq!(shown("go_to_workspace_symbol"), "Ctrl+T");
+    assert_eq!(shown("transpose_characters"), "Alt+T");
     assert_eq!(shown("toggle_terminal"), "Ctrl+J");
     assert_eq!(shown("move_line_up"), "Alt+\u{2191}");
     assert_eq!(shown("copy_line_down"), "Shift+Alt+\u{2193}");

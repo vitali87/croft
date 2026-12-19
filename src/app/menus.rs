@@ -193,6 +193,9 @@ pub(super) fn menu_action_command(
         MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
         MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
         MenuAction::RunCommand(cmd) => *cmd,
+        MenuAction::EditorCopy => Cmd::EditorCopy,
+        MenuAction::EditorCut => Cmd::EditorCut,
+        MenuAction::EditorPaste => Cmd::EditorPaste,
         _ => return None,
     })
 }

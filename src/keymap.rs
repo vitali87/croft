@@ -337,17 +337,29 @@ pub fn display_chord(config: &str) -> String {
 
 /// The built-in commands whose own shortcut is `chord` (#1482).
 pub fn builtin_commands_on(chord: Shortcut) -> Vec<Command> {
+    // Aliases that the editor accepts in addition to the command's
+    // primary palette hint also need a warning when reassigned.
+    let alias = if chord.leader.is_some() {
+        None
+    } else {
+        let ctrl = KeyModifiers::CONTROL;
+        let cmd = KeyModifiers::SUPER;
+        let other = !cfg!(target_os = "macos");
+        match (chord.key.code, chord.key.mods) {
+            (KeyCode::Char('s'), m) if m == ctrl || m == cmd => Some(Command::SaveFile),
+            (KeyCode::Char('a'), m) if m == cmd => Some(Command::SelectAll),
+            (KeyCode::Char('e'), m) if other && m == ctrl => Some(Command::QuickOpen),
+            (KeyCode::Char('y'), m) if other && m == ctrl => Some(Command::Redo),
+            (KeyCode::Char('f'), m) if m == (ctrl | KeyModifiers::ALT) => {
+                Some(Command::ReplaceInFile)
+            }
+            _ => None,
+        }
+    };
     crate::command_registry::ALL_COMMANDS
         .iter()
         .copied()
-        .filter(|cmd| {
-            Shortcut::hint(cmd.keybinding_hint()) == Some(chord)
-                // Save also accepts Ctrl on the Mac and Super elsewhere.
-                || (*cmd == Command::SaveFile
-                    && chord.leader.is_none()
-                    && chord.key.code == KeyCode::Char('s')
-                    && matches!(chord.key.mods, KeyModifiers::CONTROL | KeyModifiers::SUPER))
-        })
+        .filter(|cmd| Some(*cmd) == alias || Shortcut::hint(cmd.keybinding_hint()) == Some(chord))
         .collect()
 }
 
@@ -1596,6 +1608,32 @@ mod tests {
             km.command_in(key, MouseContext::TabStrip),
             Some(Command::QuickOpen)
         );
+    }
+
+    #[test]
+    fn editor_aliases_are_named_when_reassigned() {
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                builtin_commands_on(Shortcut::parse("ctrl+t").unwrap()),
+                [Command::TransposeCharacters]
+            );
+            return;
+        }
+        for (key, cmd) in [
+            ("ctrl+a", Command::SelectAll),
+            ("ctrl+y", Command::Redo),
+            ("ctrl+e", Command::QuickOpen),
+            ("ctrl+h", Command::ReplaceInFile),
+            ("ctrl+alt+f", Command::ReplaceInFile),
+            ("ctrl+t", Command::GoToWorkspaceSymbol),
+            ("alt+t", Command::TransposeCharacters),
+        ] {
+            assert_eq!(
+                builtin_commands_on(Shortcut::parse(key).unwrap()),
+                [cmd],
+                "{key}"
+            );
+        }
     }
 
     /// Single-key overrides, scoped sequences, built-ins and gestures
