@@ -1260,6 +1260,8 @@ fn vim_registers_marks_and_ctrl_navigation_chords() {
     app.show_tree = true;
     app.editor.cursor_row = 0;
     app.editor.scroll = 0;
+    draw(&mut app, 105, 20);
+    let half_page = (app.editor.page_size() / 2).max(1);
     app.handle_key(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
         .unwrap();
     assert!(app.editor_find.is_none(), "Ctrl+F scrolls, not Find");
@@ -1274,7 +1276,7 @@ fn vim_registers_marks_and_ctrl_navigation_chords() {
         !app.editor.has_multi_cursor(),
         "Ctrl+D scrolls, not Add Next Match"
     );
-    assert!(app.editor.cursor_row > 0);
+    assert_eq!(app.editor.cursor_row, half_page);
     app.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL))
         .unwrap();
     assert_eq!(app.editor.cursor_row, 0);

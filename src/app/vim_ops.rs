@@ -897,24 +897,21 @@ impl App {
         let half = (page / 2).max(1);
         let last_row = self.editor.lines.len().saturating_sub(1);
         match kind {
-            ScrollKind::HalfPageDown => {
-                let delta = half.saturating_mul(n);
-                self.editor.scroll_down(delta);
-                self.editor.cursor_row = self.editor.cursor_row.saturating_add(delta).min(last_row);
-                self.editor.cursor_col = self
-                    .editor
-                    .cursor_col
-                    .min(self.vim_line_len(self.editor.cursor_row));
-                self.editor.ensure_cursor_col_visible();
-            }
-            ScrollKind::HalfPageUp => {
-                let delta = half.saturating_mul(n);
-                self.editor.scroll_up(delta);
-                self.editor.cursor_row = self.editor.cursor_row.saturating_sub(delta);
-                self.editor.cursor_col = self
-                    .editor
-                    .cursor_col
-                    .min(self.vim_line_len(self.editor.cursor_row));
+            ScrollKind::HalfPageDown | ScrollKind::HalfPageUp => {
+                let delta = if n == 1 { half } else { n };
+                // The viewport scroll already brings an off-screen caret
+                // back into view. Move from the original row exactly once.
+                let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
+                let target = if kind == ScrollKind::HalfPageDown {
+                    self.editor.scroll_down(delta);
+                    row.saturating_add(delta).min(last_row)
+                } else {
+                    self.editor.scroll_up(delta);
+                    row.saturating_sub(delta)
+                };
+                let (r, c) = self.vim_endpoint((target, col));
+                self.editor.cursor_row = r;
+                self.editor.cursor_col = c;
                 self.editor.ensure_cursor_col_visible();
             }
             ScrollKind::PageDown | ScrollKind::PageUp => {
