@@ -1892,7 +1892,9 @@ impl App {
                     let label = self.vim.mode_label().unwrap_or("NORMAL");
                     let bg = match self.vim.mode() {
                         crate::vim::VimMode::Insert => self.theme.ui(Color::Rgb(0x1f, 0x7a, 0x33)),
-                        crate::vim::VimMode::Visual | crate::vim::VimMode::VisualLine => {
+                        crate::vim::VimMode::Visual
+                        | crate::vim::VimMode::VisualLine
+                        | crate::vim::VimMode::VisualBlock => {
                             self.theme.ui(Color::Rgb(0x8a, 0x4f, 0xbf))
                         }
                         _ => self.theme.ui(Color::Rgb(0x4e, 0x9a, 0xff)),

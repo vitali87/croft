@@ -1668,7 +1668,7 @@ impl App {
         let terminal_owns_ctrl = self.focus == Pane::Terminal
             && matches!(self.bottom_panel_tab, BottomPanelTab::Terminal)
             && key.modifiers == KeyModifiers::CONTROL;
-        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl {
+        if is_sidebar_toggle_key(key) && !terminal_owns_ctrl && !self.vim_owns_ctrl_key(key) {
             self.toggle_side_bar();
             return Ok(());
         }

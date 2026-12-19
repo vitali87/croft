@@ -8,16 +8,17 @@
 //! brittle parts — counts, operator-pending, text objects, `f`/`t`, search,
 //! ex-commands — unit-testable in isolation.
 //!
-//! Scope is the practical daily-driver subset: Normal / Insert / Visual modes,
-//! motions `h j k l w b e 0 ^ $ gg G f t F T ; ,`, operators `d y c` (plus the
-//! doubled `dd yy cc` and the `iw`/`aw` text objects), `x`, `i a I A o O`,
-//! `p P`, `u`, numeric counts, `/ ? n N` search, and `:` ex-commands. It is an
-//! emulation, not embedded neovim: plugins and `init.lua` are out of scope (a
-//! real `nvim` still runs in croft's shell pane for that). `.` and `>>`/`<<`
-//! are not implemented, and say so rather than vanish (#934).
+//! Normal, Insert, Visual, line and block selections share one command
+//! parser. Operators combine with motions or the spans in [`objects`]. The
+//! app owns registers, marks, undo boundaries, repeat and scrolling. [`ex`]
+//! parses commands and evaluates substitutions against the same regex
+//! dialect as [`compile_vim_search`]. See `docs/KEYBINDINGS.md` for the keys.
 //!
 //! When vim mode is disabled the machine reports [`VimKeyResult::PassThrough`]
 //! for every key, so the editor behaves exactly as before.
+
+pub mod ex;
+pub mod objects;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -29,19 +30,32 @@ pub enum VimMode {
     Insert,
     Visual,
     VisualLine,
+    VisualBlock,
     /// Typing an ex command after `:`.
     Command,
     /// Typing a search pattern after `/` or `?`.
     Search,
 }
 
-/// The three operators in scope. Each combines with a motion, a text object,
-/// or itself (the doubled linewise form `dd`/`yy`/`cc`).
+/// Operators in scope. Each combines with a motion, a text object, or itself
+/// (the doubled linewise form `dd`/`yy`/`cc`/`>>`/`<<`/`gUU`/`guu`/`g~~`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Delete,
     Yank,
     Change,
+    Indent,
+    Dedent,
+    UpperCase,
+    LowerCase,
+    ToggleCase,
+}
+
+impl Op {
+    /// Whether this operator reads/writes the selected Vim register.
+    fn uses_register(self) -> bool {
+        matches!(self, Op::Delete | Op::Yank | Op::Change)
+    }
 }
 
 /// Direction of a character search (`f`/`t` family) within the current line.
@@ -86,15 +100,57 @@ pub enum Motion {
     RepeatFind,
     /// `,` — repeat the last `f`/`t` reversed.
     RepeatFindRev,
+    /// `%` — jump to matching bracket.
+    MatchBracket,
+    /// `'{mark}` — jump to first non-blank of mark's line (linewise under ops).
+    MarkLine(char),
+    /// `` `{mark} `` — jump to exact `(row, col)` of mark (charwise under ops).
+    MarkExact(char),
 }
 
-/// The two text objects in scope, selected by `iw` / `aw`.
+/// Viewport scroll commands bound to Vim Ctrl chords in Normal/Visual mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollKind {
+    HalfPageDown,
+    HalfPageUp,
+    PageDown,
+    PageUp,
+    LineDown,
+    LineUp,
+}
+
+/// Text objects selected by `i`/`a` + object char in operator-pending or Visual
+/// mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextObject {
     /// `iw` — the word under the cursor, no surrounding whitespace.
     InnerWord,
-    /// `aw` — the word under the cursor plus trailing whitespace.
+    /// `aw` — the word under the cursor plus surrounding whitespace.
     AWord,
+    /// `iW` — the non-whitespace WORD under the cursor.
+    InnerBigWord,
+    /// `aW` — the WORD plus surrounding whitespace.
+    ABigWord,
+    /// `i"` / `i'` / `` i` `` — inside a quote pair on the current line.
+    InnerQuote(char),
+    /// `a"` / `a'` / `` a` `` — quote pair plus surrounding spaces.
+    AQuote(char),
+    /// `i(` / `i{` / `i[` / `i<` — inside balanced delimiters.
+    InnerBracket(char, char),
+    /// `a(` / `a{` / `a[` / `a<` — balanced delimiters inclusive.
+    ABracket(char, char),
+    /// `ip` — contiguous paragraph lines (linewise).
+    InnerParagraph,
+    /// `ap` — paragraph lines plus adjacent blank lines (linewise).
+    AParagraph,
+    /// `is` — inner sentence.
+    InnerSentence,
+    /// `as` — sentence plus surrounding whitespace.
+    ASentence,
+    /// `it` — inner HTML/XML tag body.
+    InnerTag,
+    /// `at` — HTML/XML tag pair inclusive.
+    ATag,
 }
 
 /// What an operator acts on.
@@ -166,6 +222,11 @@ pub enum VimAction {
     EnterVisual {
         line: bool,
     },
+    /// Toggle between charwise Visual (`v`) and linewise Visual (`V`) while
+    /// keeping the active visual anchor.
+    SwitchVisual {
+        line: bool,
+    },
     ExitVisual,
     /// Apply an operator to the active visual selection, then leave Visual.
     VisualOperate(Op),
@@ -189,9 +250,48 @@ pub enum VimAction {
     MacroRecord(Option<char>),
     /// `@{a-z}` with a count; `@@` replays the last macro (`None`).
     MacroReplay(Option<char>, usize),
-    /// A Vim command this subset does not implement, named for the status
-    /// bar (#934).
-    Unsupported(&'static str),
+    /// Start or switch to a rectangular selection.
+    VisualBlock,
+    /// Insert on each row of the rectangle at its left (`I`) or right (`A`) edge.
+    BlockInsert {
+        append: bool,
+    },
+    /// Reapply the last completed edit. An explicit count replaces its count.
+    Repeat(Option<usize>),
+    /// Dynamic feedback for an unsupported text object, `g` prefix, register,
+    /// mark, or invalid operator target (#1042).
+    UnsupportedMsg(String),
+    /// Select register `{reg}` for the immediately following yank/delete/
+    /// change/paste action (`"ayy`, `"ap`, `"+y`, `"_d`).
+    UseRegister(char),
+    /// `r{c}` / `{count}r{c}` — replace `count` chars starting at cursor.
+    ReplaceChar(char, usize),
+    /// Visual `r{c}` — replace every non-newline char in the visual selection.
+    VisualReplaceChar(char),
+    /// `J` / `{count}J` — join `count.max(2)` lines.
+    JoinLines(usize),
+    /// Visual `J` — join all lines in the visual selection.
+    VisualJoinLines,
+    /// `s` / `{count}s` — delete `count` chars on line and enter Insert mode.
+    SubstituteChar(usize),
+    /// `~` / `{count}~` — toggle case of `count` chars and advance cursor.
+    SwapCaseChar(usize),
+    /// `vi"` / `va(` / `vip` / ... — select a text object while in Visual mode.
+    VisualSelectObject(TextObject, usize),
+    /// Visual `o` — swap anchor and cursor end of the visual selection.
+    VisualSwapEnds,
+    /// `gv` — reselect the previous Visual / VisualLine selection.
+    ReselectVisual,
+    /// `m{a-zA-Z}` — record mark at the current cursor position.
+    SetMark(char),
+    /// `*` / `#` — search forward/backward for the whole word under cursor.
+    SearchWord(SearchDir, usize),
+    /// `Ctrl+D/U/F/B/E/Y` viewport scroll commands.
+    Scroll(ScrollKind, usize),
+    /// `Ctrl+O` — jump back in navigation history.
+    JumpBack(usize),
+    /// `Ctrl+I` — jump forward in navigation history.
+    JumpForward(usize),
 }
 
 /// The outcome of feeding one key to the machine.
@@ -232,8 +332,18 @@ pub struct VimState {
     /// After an operator, `i`/`a` was pressed and we await the object char.
     /// `Some(true)` = inner (`i`), `Some(false)` = around (`a`).
     pending_textobj: Option<bool>,
-    /// `g` was pressed and we await a second `g` (for `gg`).
+    /// `g` was pressed and we await a second key (`gg`, `gU`, `gu`, `g~`, `gv`).
     pending_g: bool,
+    /// `r` was pressed (Normal or Visual) and we await the replacement char.
+    pending_replace: bool,
+    /// `"` was pressed and we await the register name char.
+    pending_register_pick: bool,
+    /// Register chosen by `"{reg}`, applied to the next register-aware action.
+    selected_register: Option<char>,
+    /// `m` was pressed and we await the mark letter.
+    pending_mark_set: bool,
+    /// `'` (`Some(true)`) or `` ` `` (`Some(false)`) awaiting the mark char.
+    pending_mark_goto: Option<bool>,
     /// Buffer for the `:` / `/` / `?` line currently being typed.
     cmdline: String,
     /// Direction of the search line currently being typed.
@@ -265,6 +375,11 @@ impl Default for VimState {
             pending_replay: false,
             pending_textobj: None,
             pending_g: false,
+            pending_replace: false,
+            pending_register_pick: false,
+            selected_register: None,
+            pending_mark_set: false,
+            pending_mark_goto: None,
             cmdline: String::new(),
             search_dir: SearchDir::Forward,
             search_count: 1,
@@ -305,6 +420,67 @@ impl VimState {
             || self.pending_replay
             || self.pending_textobj.is_some()
             || self.pending_g
+            || self.pending_replace
+            || self.pending_register_pick
+            || self.selected_register.is_some()
+            || self.pending_mark_set
+            || self.pending_mark_goto.is_some()
+    }
+
+    /// True when Vim Normal/Visual mode owns this plain `Ctrl+{letter}` chord
+    /// (`Ctrl+O/I/V/D/U/F/B/E/Y/R`), preventing global/editor shortcuts like
+    /// sidebar toggle (`Ctrl+B`), Find (`Ctrl+F`), and Add Next Match
+    /// (`Ctrl+D`) from stealing it while Vim mode is active in the editor
+    /// (#1042). `Cmd` (`SUPER`) shortcuts are never claimed.
+    pub fn owns_ctrl_key(&self, key: KeyEvent) -> bool {
+        self.enabled
+            && matches!(
+                self.mode,
+                VimMode::Normal | VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+            )
+            && key.modifiers == KeyModifiers::CONTROL
+            && matches!(
+                key.code,
+                KeyCode::Char(
+                    'b' | 'd'
+                        | 'e'
+                        | 'f'
+                        | 'i'
+                        | 'o'
+                        | 'r'
+                        | 'u'
+                        | 'v'
+                        | 'y'
+                        | 'B'
+                        | 'D'
+                        | 'E'
+                        | 'F'
+                        | 'I'
+                        | 'O'
+                        | 'R'
+                        | 'U'
+                        | 'V'
+                        | 'Y'
+                )
+            )
+    }
+
+    /// Record the last search term from app-side `*` / `#` so `n` and `N`
+    /// repeat it with matching direction and whole-word semantics.
+    pub fn set_last_search(&mut self, dir: SearchDir, term: String) {
+        self.last_search = Some((dir, term));
+    }
+
+    /// The last search pattern (used by `:s//rep/` when the pattern is empty).
+    pub fn last_search_pattern(&self) -> Option<&str> {
+        self.last_search.as_ref().map(|(_, s)| s.as_str())
+    }
+
+    /// Restore the selection kind and anchor for `gv` or a text object.
+    pub fn set_visual_mode(&mut self, mode: VimMode, anchor: (usize, usize)) {
+        self.clear_pending();
+        self.mode = mode;
+        self.visual_anchor = Some(anchor);
     }
 
     /// A command is half typed: a count, operator or other prefix awaits its
@@ -337,6 +513,7 @@ impl VimState {
             VimMode::Insert => Some("INSERT"),
             VimMode::Visual => Some("VISUAL"),
             VimMode::VisualLine => Some("V-LINE"),
+            VimMode::VisualBlock => Some("V-BLOCK"),
             VimMode::Command | VimMode::Search => None,
         }
     }
@@ -383,7 +560,7 @@ impl VimState {
         self.mode = VimMode::Insert;
     }
 
-    fn reset_to_normal(&mut self) {
+    pub(crate) fn reset_to_normal(&mut self) {
         self.mode = VimMode::Normal;
         self.clear_pending();
         self.visual_anchor = None;
@@ -397,10 +574,24 @@ impl VimState {
         self.pending_find = None;
         self.pending_textobj = None;
         self.pending_g = false;
+        self.pending_replace = false;
+        self.pending_register_pick = false;
+        self.selected_register = None;
+        self.pending_mark_set = false;
+        self.pending_mark_goto = None;
         self.pending_record = false;
         self.pending_replay = false;
         self.search_count = 1;
         self.search_op = None;
+    }
+
+    fn with_register(&mut self, uses_reg: bool, action: VimAction) -> Vec<VimAction> {
+        let reg = self.selected_register.take();
+        if uses_reg && let Some(r) = reg {
+            vec![VimAction::UseRegister(r), action]
+        } else {
+            vec![action]
+        }
     }
 
     fn take_count(&mut self) -> usize {
@@ -410,7 +601,10 @@ impl VimState {
     /// Effective count for an operator+motion: the count before the operator
     /// multiplied by the count before the motion (vim's `2d3w` = 6 words).
     fn operator_eff(&mut self) -> usize {
-        self.op_count.take().unwrap_or(1) * self.count.take().unwrap_or(1)
+        self.op_count
+            .take()
+            .unwrap_or(1)
+            .saturating_mul(self.count.take().unwrap_or(1))
     }
 
     /// Apply the resolved motion: as an operator target if one is pending,
@@ -419,12 +613,17 @@ impl VimState {
         self.pending_g = false;
         if let Some(op) = self.pending_op.take() {
             let count = self.operator_eff();
-            return VimKeyResult::Consumed(vec![VimAction::Operate {
-                op,
-                target: Target::Motion(motion),
-                count,
-            }]);
+            let actions = self.with_register(
+                op.uses_register(),
+                VimAction::Operate {
+                    op,
+                    target: Target::Motion(motion),
+                    count,
+                },
+            );
+            return VimKeyResult::Consumed(actions);
         }
+        self.selected_register = None;
         let count = self.take_count();
         VimKeyResult::Consumed(vec![VimAction::Move(motion, count)])
     }
@@ -444,7 +643,9 @@ impl VimState {
             VimMode::Insert => self.on_key_insert(key),
             VimMode::Command => self.on_key_cmdline(key, false),
             VimMode::Search => self.on_key_cmdline(key, true),
-            VimMode::Normal | VimMode::Visual | VimMode::VisualLine => self.on_key_normal_like(key),
+            VimMode::Normal | VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock => {
+                self.on_key_normal_like(key)
+            }
         }
     }
 
@@ -510,32 +711,148 @@ impl VimState {
     }
 
     fn on_key_normal_like(&mut self, key: KeyEvent) -> VimKeyResult {
+        let in_visual = matches!(
+            self.mode,
+            VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+        );
+
+        // A pending `r` (Normal or Visual) consumes the very next character as
+        // the replacement character; Esc cancels without changing mode.
+        if self.pending_replace {
+            self.pending_replace = false;
+            if let Some(c) = plain_char(key) {
+                if in_visual {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualReplaceChar(c)]);
+                }
+                let count = self.take_count();
+                self.clear_pending();
+                return VimKeyResult::Consumed(vec![VimAction::ReplaceChar(c, count)]);
+            }
+            if !in_visual {
+                self.clear_pending();
+            } else {
+                self.count = None;
+            }
+            return VimKeyResult::Consumed(vec![]);
+        }
+
+        // A pending `"` register prefix consumes the next key as the register
+        // name (`a-z`, `A-Z`, `+`, `*`, `"`, `_`, `0`). Any other printable
+        // key reports an error rather than falling through to an insert (#1042).
+        if self.pending_register_pick {
+            self.pending_register_pick = false;
+            if let Some(c) = plain_char(key) {
+                if c.is_ascii_alphabetic() || matches!(c, '+' | '*' | '"' | '_' | '0') {
+                    self.selected_register = Some(c);
+                    return VimKeyResult::Consumed(vec![]);
+                }
+                self.clear_pending();
+                return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                    "vim: register '{c}' is not supported"
+                ))]);
+            }
+            self.clear_pending();
+            return VimKeyResult::Consumed(vec![]);
+        }
+
+        // A pending `m` mark-set consumes the next key as the mark name.
+        if self.pending_mark_set {
+            self.pending_mark_set = false;
+            if let Some(c) = plain_char(key) {
+                self.clear_pending();
+                if c.is_ascii_alphabetic() {
+                    return VimKeyResult::Consumed(vec![VimAction::SetMark(c)]);
+                }
+                return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                    "vim: mark '{c}' is not supported"
+                ))]);
+            }
+            self.clear_pending();
+            return VimKeyResult::Consumed(vec![]);
+        }
+
+        // A pending `'` / `` ` `` mark-jump consumes the next key as a mark
+        // motion (honoured in Normal, Visual, and operator-pending modes).
+        if let Some(linewise) = self.pending_mark_goto.take() {
+            if let Some(c) = plain_char(key) {
+                let valid =
+                    c.is_ascii_alphabetic() || (linewise && c == '\'') || (!linewise && c == '`');
+                if valid {
+                    let motion = if linewise {
+                        Motion::MarkLine(c)
+                    } else {
+                        Motion::MarkExact(c)
+                    };
+                    return self.resolve_motion(motion);
+                }
+                let prefix = if linewise { '\'' } else { '`' };
+                if !in_visual {
+                    self.clear_pending();
+                } else {
+                    self.count = None;
+                }
+                return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                    "vim: mark '{prefix}{c}' is not supported"
+                ))]);
+            }
+            if !in_visual {
+                self.clear_pending();
+            }
+            return VimKeyResult::Consumed(vec![]);
+        }
+
         // A pending f/t/F/T consumes the very next character as its target.
         if let Some(kind) = self.pending_find {
             self.pending_find = None;
             if let Some(c) = plain_char(key) {
                 return self.resolve_motion(Motion::Find(kind, c));
             }
-            self.clear_pending();
+            if !in_visual {
+                self.clear_pending();
+            }
             return VimKeyResult::Consumed(vec![]);
         }
-        // A pending text object (after operator + i/a) expects the object char.
-        if let Some(inner) = self.pending_textobj {
-            self.pending_textobj = None;
-            if let (KeyCode::Char('w'), Some(op)) = (key.code, self.pending_op.take()) {
-                let obj = if inner {
-                    TextObject::InnerWord
+
+        // A pending text object (after operator + i/a, or Visual + i/a)
+        // expects the object char. Unsupported objects report clearly instead
+        // of silently dropping and leaking follow-up keys into edits (#1042).
+        if let Some(inner) = self.pending_textobj.take() {
+            if let Some(c) = plain_char(key) {
+                if let Some(obj) = parse_text_object(inner, c) {
+                    if let Some(op) = self.pending_op.take() {
+                        let count = self.operator_eff();
+                        let actions = self.with_register(
+                            op.uses_register(),
+                            VimAction::Operate {
+                                op,
+                                target: Target::Object(obj),
+                                count,
+                            },
+                        );
+                        return VimKeyResult::Consumed(actions);
+                    }
+                    if in_visual {
+                        let count = self.take_count();
+                        return VimKeyResult::Consumed(vec![VimAction::VisualSelectObject(
+                            obj, count,
+                        )]);
+                    }
                 } else {
-                    TextObject::AWord
-                };
-                let count = self.operator_eff();
-                return VimKeyResult::Consumed(vec![VimAction::Operate {
-                    op,
-                    target: Target::Object(obj),
-                    count,
-                }]);
+                    let prefix = if inner { 'i' } else { 'a' };
+                    if !in_visual {
+                        self.clear_pending();
+                    } else {
+                        self.count = None;
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                        "vim: text object '{prefix}{c}' is not supported"
+                    ))]);
+                }
             }
-            self.clear_pending();
+            if !in_visual {
+                self.clear_pending();
+            }
             return VimKeyResult::Consumed(vec![]);
         }
 
@@ -554,12 +871,25 @@ impl VimState {
 
         match key.code {
             KeyCode::Esc => {
-                if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+                if in_visual {
                     self.exit_visual();
                     return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
                 }
                 self.clear_pending();
                 return VimKeyResult::Consumed(vec![VimAction::ClearPending]);
+            }
+            // Legacy terminals send the same byte for Ctrl+I and Tab.
+            KeyCode::Tab if key.modifiers.is_empty() => {
+                let count = self.take_count();
+                if in_visual {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![
+                        VimAction::ExitVisual,
+                        VimAction::JumpForward(count),
+                    ]);
+                }
+                self.clear_pending();
+                return VimKeyResult::Consumed(vec![VimAction::JumpForward(count)]);
             }
             KeyCode::Up => return self.resolve_motion(Motion::Up),
             KeyCode::Down => return self.resolve_motion(Motion::Down),
@@ -568,17 +898,126 @@ impl VimState {
             _ => {}
         }
 
-        // Ctrl+R: redo (vim's redo). Normal mode with nothing pending; it
-        // arrives as a Ctrl chord that `plain_char` would otherwise drop to
-        // PassThrough. `Cmd/Ctrl+Shift+Z` still works too via the editor chord.
-        if self.mode == VimMode::Normal
-            && self.pending_op.is_none()
-            && !self.pending_g
-            && matches!(key.code, KeyCode::Char('r' | 'R'))
-            && key.modifiers.contains(KeyModifiers::CONTROL)
+        // Vim Ctrl chords in Normal and Visual mode (#1042): redo (`Ctrl+R`),
+        // jump list (`Ctrl+O`/`Ctrl+I`), scrolling (`Ctrl+D/U/F/B/E/Y`), and
+        // Visual Block (`Ctrl+V`, owned so it never pastes clipboard text).
+        if key.modifiers == KeyModifiers::CONTROL
+            && let KeyCode::Char(ch) = key.code
         {
-            self.clear_pending();
-            return VimKeyResult::Consumed(vec![VimAction::Redo]);
+            match ch.to_ascii_lowercase() {
+                'r' if self.mode == VimMode::Normal
+                    && self.pending_op.is_none()
+                    && !self.pending_g =>
+                {
+                    self.clear_pending();
+                    return VimKeyResult::Consumed(vec![VimAction::Redo]);
+                }
+                'r' => {
+                    self.clear_pending();
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![
+                            VimAction::ExitVisual,
+                            VimAction::Redo,
+                        ]);
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::ClearPending]);
+                }
+                'o' => {
+                    let count = self.take_count();
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![
+                            VimAction::ExitVisual,
+                            VimAction::JumpBack(count),
+                        ]);
+                    }
+                    self.clear_pending();
+                    return VimKeyResult::Consumed(vec![VimAction::JumpBack(count)]);
+                }
+                'i' => {
+                    let count = self.take_count();
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![
+                            VimAction::ExitVisual,
+                            VimAction::JumpForward(count),
+                        ]);
+                    }
+                    self.clear_pending();
+                    return VimKeyResult::Consumed(vec![VimAction::JumpForward(count)]);
+                }
+                'd' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::HalfPageDown,
+                        count,
+                    )]);
+                }
+                'u' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::HalfPageUp,
+                        count,
+                    )]);
+                }
+                'f' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::PageDown,
+                        count,
+                    )]);
+                }
+                'b' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::PageUp,
+                        count,
+                    )]);
+                }
+                'e' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::LineDown,
+                        count,
+                    )]);
+                }
+                'y' => {
+                    let count = self.take_count();
+                    if !in_visual {
+                        self.clear_pending();
+                    }
+                    return VimKeyResult::Consumed(vec![VimAction::Scroll(
+                        ScrollKind::LineUp,
+                        count,
+                    )]);
+                }
+                'v' => {
+                    if self.mode == VimMode::VisualBlock {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
+                    }
+                    self.clear_pending();
+                    self.mode = VimMode::VisualBlock;
+                    return VimKeyResult::Consumed(vec![VimAction::VisualBlock]);
+                }
+                _ => {}
+            }
         }
 
         let Some(c) = plain_char(key) else {
@@ -587,50 +1026,191 @@ impl VimState {
             return VimKeyResult::PassThrough;
         };
 
-        // Second `g` of a `gg`, honoured under a pending operator too.
+        // Second char of a `g` prefix (`gg`, `gU`, `gu`, `g~`, `gv`).
         if self.pending_g {
             self.pending_g = false;
-            if c == 'g' {
-                let m = match self.count.take() {
-                    Some(n) => Motion::GotoLine(n),
-                    None => Motion::FileStart,
-                };
-                return self.resolve_motion(m);
+            match c {
+                'g' => {
+                    let m = match self.count.take() {
+                        Some(n) => Motion::GotoLine(n),
+                        None => Motion::FileStart,
+                    };
+                    return self.resolve_motion(m);
+                }
+                'U' => {
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![VimAction::VisualOperate(
+                            Op::UpperCase,
+                        )]);
+                    }
+                    if self.pending_op == Some(Op::UpperCase) {
+                        self.pending_op = None;
+                        let count = self.operator_eff();
+                        return VimKeyResult::Consumed(vec![VimAction::Operate {
+                            op: Op::UpperCase,
+                            target: Target::Lines,
+                            count,
+                        }]);
+                    }
+                    if self.pending_op.is_none() && self.mode == VimMode::Normal {
+                        return self.arm_operator(Op::UpperCase);
+                    }
+                }
+                'u' => {
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![VimAction::VisualOperate(
+                            Op::LowerCase,
+                        )]);
+                    }
+                    if self.pending_op == Some(Op::LowerCase) {
+                        self.pending_op = None;
+                        let count = self.operator_eff();
+                        return VimKeyResult::Consumed(vec![VimAction::Operate {
+                            op: Op::LowerCase,
+                            target: Target::Lines,
+                            count,
+                        }]);
+                    }
+                    if self.pending_op.is_none() && self.mode == VimMode::Normal {
+                        return self.arm_operator(Op::LowerCase);
+                    }
+                }
+                '~' => {
+                    if in_visual {
+                        self.exit_visual();
+                        return VimKeyResult::Consumed(vec![VimAction::VisualOperate(
+                            Op::ToggleCase,
+                        )]);
+                    }
+                    if self.pending_op == Some(Op::ToggleCase) {
+                        self.pending_op = None;
+                        let count = self.operator_eff();
+                        return VimKeyResult::Consumed(vec![VimAction::Operate {
+                            op: Op::ToggleCase,
+                            target: Target::Lines,
+                            count,
+                        }]);
+                    }
+                    if self.pending_op.is_none() && self.mode == VimMode::Normal {
+                        return self.arm_operator(Op::ToggleCase);
+                    }
+                }
+                'v' if self.pending_op.is_none() && self.mode == VimMode::Normal => {
+                    self.clear_pending();
+                    return VimKeyResult::Consumed(vec![VimAction::ReselectVisual]);
+                }
+                _ => {}
             }
-            self.clear_pending();
-            return VimKeyResult::Consumed(vec![]);
+            if !in_visual {
+                self.clear_pending();
+            } else {
+                self.count = None;
+            }
+            return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                "vim: 'g{c}' is not supported"
+            ))]);
         }
 
         if self.pending_op.is_some() {
             return self.on_operator_pending_char(c);
         }
 
-        if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+        if in_visual {
             match c {
                 'd' | 'x' => {
+                    let actions = self.with_register(true, VimAction::VisualOperate(Op::Delete));
                     self.exit_visual();
-                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Delete)]);
+                    return VimKeyResult::Consumed(actions);
                 }
                 'y' => {
+                    let actions = self.with_register(true, VimAction::VisualOperate(Op::Yank));
                     self.exit_visual();
-                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Yank)]);
+                    return VimKeyResult::Consumed(actions);
                 }
                 'c' | 's' => {
+                    let actions = self.with_register(true, VimAction::VisualOperate(Op::Change));
                     self.visual_anchor = None;
                     self.clear_pending();
                     self.mode = VimMode::Insert;
-                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Change)]);
+                    return VimKeyResult::Consumed(actions);
+                }
+                '>' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Indent)]);
+                }
+                '<' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::Dedent)]);
+                }
+                'U' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::UpperCase)]);
+                }
+                'u' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::LowerCase)]);
+                }
+                '~' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualOperate(Op::ToggleCase)]);
+                }
+                'r' => {
+                    self.pending_replace = true;
+                    return VimKeyResult::Consumed(vec![]);
+                }
+                'J' => {
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::VisualJoinLines]);
+                }
+                'o' => {
+                    return VimKeyResult::Consumed(vec![VimAction::VisualSwapEnds]);
+                }
+                'i' => {
+                    self.pending_textobj = Some(true);
+                    return VimKeyResult::Consumed(vec![]);
+                }
+                'a' => {
+                    self.pending_textobj = Some(false);
+                    return VimKeyResult::Consumed(vec![]);
+                }
+                '"' => {
+                    self.pending_register_pick = true;
+                    return VimKeyResult::Consumed(vec![]);
                 }
                 'v' => {
+                    if self.mode != VimMode::Visual {
+                        self.mode = VimMode::Visual;
+                        return VimKeyResult::Consumed(vec![VimAction::SwitchVisual {
+                            line: false,
+                        }]);
+                    }
                     self.exit_visual();
                     return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
                 }
                 'V' => {
-                    self.mode = VimMode::VisualLine;
-                    return VimKeyResult::Consumed(vec![]);
+                    if self.mode != VimMode::VisualLine {
+                        self.mode = VimMode::VisualLine;
+                        return VimKeyResult::Consumed(vec![VimAction::SwitchVisual {
+                            line: true,
+                        }]);
+                    }
+                    self.exit_visual();
+                    return VimKeyResult::Consumed(vec![VimAction::ExitVisual]);
                 }
-                'i' | 'a' | 'I' | 'A' | 'o' | 'O' | 'p' | 'P' | 'u' | ':' => {
-                    return VimKeyResult::Consumed(vec![]);
+                'I' | 'A' if self.mode == VimMode::VisualBlock => {
+                    self.exit_visual();
+                    self.mode = VimMode::Insert;
+                    return VimKeyResult::Consumed(vec![VimAction::BlockInsert {
+                        append: c == 'A',
+                    }]);
+                }
+                'I' | 'A' | 'O' | 'p' | 'P' | ':' | '.' | 'C' | 'D' | 'Y' | 'S' => {
+                    self.clear_pending();
+                    return VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                        "vim: '{c}' is not supported in Visual mode"
+                    ))]);
                 }
                 _ => {}
             }
@@ -646,19 +1226,23 @@ impl VimState {
                 return self.resolve_motion(Motion::LineStart);
             }
             let d = c as usize - '0' as usize;
-            self.count = Some(self.count.unwrap_or(0) * 10 + d);
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
             return VimKeyResult::Consumed(vec![]);
         }
-        // Doubled operator (dd / yy / cc) is linewise.
+        // Doubled operator (dd / yy / cc / >> / << / gUU / guu / g~~) is linewise.
         let op = self.pending_op.expect("operator pending");
         if c == op_char(op) {
             self.pending_op = None;
             let count = self.operator_eff();
-            return VimKeyResult::Consumed(vec![VimAction::Operate {
-                op,
-                target: Target::Lines,
-                count,
-            }]);
+            let actions = self.with_register(
+                op.uses_register(),
+                VimAction::Operate {
+                    op,
+                    target: Target::Lines,
+                    count,
+                },
+            );
+            return VimKeyResult::Consumed(actions);
         }
         match c {
             'i' => {
@@ -671,6 +1255,14 @@ impl VimState {
             }
             'g' => {
                 self.pending_g = true;
+                VimKeyResult::Consumed(vec![])
+            }
+            '\'' => {
+                self.pending_mark_goto = Some(true);
+                VimKeyResult::Consumed(vec![])
+            }
+            '`' => {
+                self.pending_mark_goto = Some(false);
                 VimKeyResult::Consumed(vec![])
             }
             'f' => self.arm_find(FindKind::CharForward),
@@ -695,7 +1287,9 @@ impl VimState {
                     return self.resolve_motion(m);
                 }
                 self.clear_pending();
-                VimKeyResult::Consumed(vec![])
+                VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                    "vim: '{c}' is not a valid motion"
+                ))])
             }
         }
     }
@@ -740,7 +1334,7 @@ impl VimState {
                 return self.resolve_motion(Motion::LineStart);
             }
             let d = c as usize - '0' as usize;
-            self.count = Some(self.count.unwrap_or(0) * 10 + d);
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
             return VimKeyResult::Consumed(vec![]);
         }
 
@@ -787,18 +1381,113 @@ impl VimState {
             }
             'x' => {
                 let count = self.take_count();
-                VimKeyResult::Consumed(vec![VimAction::DeleteChar(count)])
+                let actions = self.with_register(true, VimAction::DeleteChar(count));
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
             }
             'd' => self.arm_operator(Op::Delete),
             'y' => self.arm_operator(Op::Yank),
             'c' => self.arm_operator(Op::Change),
+            '>' => self.arm_operator(Op::Indent),
+            '<' => self.arm_operator(Op::Dedent),
+            'D' | 'C' => {
+                let count = self.take_count();
+                let op = if c == 'D' { Op::Delete } else { Op::Change };
+                let actions = self.with_register(
+                    true,
+                    VimAction::Operate {
+                        op,
+                        target: Target::Motion(Motion::LineEnd),
+                        count,
+                    },
+                );
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
+            }
+            's' => {
+                let count = self.take_count();
+                let actions = self.with_register(true, VimAction::SubstituteChar(count));
+                self.clear_pending();
+                self.mode = VimMode::Insert;
+                VimKeyResult::Consumed(actions)
+            }
+            'S' => {
+                let count = self.take_count();
+                let actions = self.with_register(
+                    true,
+                    VimAction::Operate {
+                        op: Op::Change,
+                        target: Target::Lines,
+                        count,
+                    },
+                );
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
+            }
+            'Y' => {
+                let count = self.take_count();
+                let actions = self.with_register(
+                    true,
+                    VimAction::Operate {
+                        op: Op::Yank,
+                        target: Target::Lines,
+                        count,
+                    },
+                );
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
+            }
+            'r' => {
+                self.pending_replace = true;
+                VimKeyResult::Consumed(vec![])
+            }
+            'J' => {
+                let count = self.take_count();
+                self.clear_pending();
+                VimKeyResult::Consumed(vec![VimAction::JoinLines(count)])
+            }
+            '~' => {
+                let count = self.take_count();
+                self.clear_pending();
+                VimKeyResult::Consumed(vec![VimAction::SwapCaseChar(count)])
+            }
+            '"' => {
+                self.pending_register_pick = true;
+                VimKeyResult::Consumed(vec![])
+            }
+            'm' => {
+                self.pending_mark_set = true;
+                VimKeyResult::Consumed(vec![])
+            }
+            '\'' => {
+                self.pending_mark_goto = Some(true);
+                VimKeyResult::Consumed(vec![])
+            }
+            '`' => {
+                self.pending_mark_goto = Some(false);
+                VimKeyResult::Consumed(vec![])
+            }
+            '*' => {
+                let count = self.take_count();
+                self.clear_pending();
+                VimKeyResult::Consumed(vec![VimAction::SearchWord(SearchDir::Forward, count)])
+            }
+            '#' => {
+                let count = self.take_count();
+                self.clear_pending();
+                VimKeyResult::Consumed(vec![VimAction::SearchWord(SearchDir::Backward, count)])
+            }
             'p' => {
                 let count = self.take_count();
-                VimKeyResult::Consumed(vec![VimAction::Paste(PasteAt::After, count)])
+                let actions = self.with_register(true, VimAction::Paste(PasteAt::After, count));
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
             }
             'P' => {
                 let count = self.take_count();
-                VimKeyResult::Consumed(vec![VimAction::Paste(PasteAt::Before, count)])
+                let actions = self.with_register(true, VimAction::Paste(PasteAt::Before, count));
+                self.clear_pending();
+                VimKeyResult::Consumed(actions)
             }
             'u' => {
                 self.clear_pending();
@@ -836,20 +1525,16 @@ impl VimState {
             }
             'n' => self.repeat_search(false),
             'N' => self.repeat_search(true),
-            '.' | '>' | '<' => {
+            '.' => {
+                let count = self.count;
                 self.clear_pending();
-                let what = if c == '.' {
-                    "Repeat (.)"
-                } else {
-                    "Indent (>> <<)"
-                };
-                VimKeyResult::Consumed(vec![VimAction::Unsupported(what)])
+                VimKeyResult::Consumed(vec![VimAction::Repeat(count)])
             }
             _ => {
-                // Unmapped printable key: swallow so it never lands in the
-                // buffer while in Normal mode.
                 self.clear_pending();
-                VimKeyResult::Consumed(vec![])
+                VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(format!(
+                    "vim: '{c}' is not supported"
+                ))])
             }
         }
     }
@@ -878,7 +1563,10 @@ impl VimState {
         } else {
             self.take_count()
         };
-        let return_mode = if matches!(self.mode, VimMode::Visual | VimMode::VisualLine) {
+        let return_mode = if matches!(
+            self.mode,
+            VimMode::Visual | VimMode::VisualLine | VimMode::VisualBlock
+        ) {
             self.mode
         } else {
             VimMode::Normal
@@ -928,7 +1616,15 @@ pub struct CompiledVimSearch {
 /// (`\<`, `\>`), alternation (`\|`), groups (`\(` `\)`), quantifiers (`\+`,
 /// `\=`, `\?`, `\{n,m}`), and character classes (`[...]`) (#1043).
 pub fn compile_vim_search(pattern: &str) -> Result<CompiledVimSearch, String> {
+    compile_search_with_case(pattern, None)
+}
+
+fn compile_search_with_case(
+    pattern: &str,
+    ignore_case: Option<bool>,
+) -> Result<CompiledVimSearch, String> {
     let (regex_source, case_sensitive) = translate_vim_pattern(pattern)?;
+    let case_sensitive = ignore_case.map_or(case_sensitive, |ignore| !ignore);
     let regex = regex::RegexBuilder::new(&regex_source)
         .case_insensitive(!case_sensitive)
         .size_limit(1 << 20)
@@ -1235,12 +1931,44 @@ fn translate_vim_pattern(pattern: &str) -> Result<(String, bool), String> {
     Ok((out, case_sensitive))
 }
 
+/// Map `(inner, object_char)` to a supported [`TextObject`].
+fn parse_text_object(inner: bool, c: char) -> Option<TextObject> {
+    Some(match (inner, c) {
+        (true, 'w') => TextObject::InnerWord,
+        (false, 'w') => TextObject::AWord,
+        (true, 'W') => TextObject::InnerBigWord,
+        (false, 'W') => TextObject::ABigWord,
+        (true, '"' | '\'' | '`') => TextObject::InnerQuote(c),
+        (false, '"' | '\'' | '`') => TextObject::AQuote(c),
+        (true, '(' | ')' | 'b') => TextObject::InnerBracket('(', ')'),
+        (false, '(' | ')' | 'b') => TextObject::ABracket('(', ')'),
+        (true, '{' | '}' | 'B') => TextObject::InnerBracket('{', '}'),
+        (false, '{' | '}' | 'B') => TextObject::ABracket('{', '}'),
+        (true, '[' | ']') => TextObject::InnerBracket('[', ']'),
+        (false, '[' | ']') => TextObject::ABracket('[', ']'),
+        (true, '<' | '>') => TextObject::InnerBracket('<', '>'),
+        (false, '<' | '>') => TextObject::ABracket('<', '>'),
+        (true, 'p') => TextObject::InnerParagraph,
+        (false, 'p') => TextObject::AParagraph,
+        (true, 's') => TextObject::InnerSentence,
+        (false, 's') => TextObject::ASentence,
+        (true, 't') => TextObject::InnerTag,
+        (false, 't') => TextObject::ATag,
+        _ => return None,
+    })
+}
+
 /// The literal key that doubles an operator into its linewise form.
 fn op_char(op: Op) -> char {
     match op {
         Op::Delete => 'd',
         Op::Yank => 'y',
         Op::Change => 'c',
+        Op::Indent => '>',
+        Op::Dedent => '<',
+        Op::UpperCase => 'U',
+        Op::LowerCase => 'u',
+        Op::ToggleCase => '~',
     }
 }
 
@@ -1257,6 +1985,7 @@ fn simple_motion(c: char) -> Option<Motion> {
         'e' => Motion::WordEnd,
         '$' => Motion::LineEnd,
         '^' => Motion::FirstNonBlank,
+        '%' => Motion::MatchBracket,
         _ => return None,
     })
 }
@@ -1883,23 +2612,203 @@ mod tests {
             v.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             VimKeyResult::PassThrough
         );
-        assert_eq!(v.on_key(ch('z')), VimKeyResult::Consumed(vec![]));
-
-        // #934: unsupported keys name themselves and discard pending counts.
         assert_eq!(
-            last_actions(&mut v, "3."),
-            vec![VimAction::Unsupported("Repeat (.)")]
+            v.on_key(ch('z')),
+            VimKeyResult::Consumed(vec![VimAction::UnsupportedMsg(String::from(
+                "vim: 'z' is not supported"
+            ))])
+        );
+
+        // Counts belong only to the command that follows them.
+        assert_eq!(last_actions(&mut v, "3."), vec![VimAction::Repeat(Some(3))]);
+        assert_eq!(
+            last_actions(&mut v, ">>"),
+            vec![VimAction::Operate {
+                op: Op::Indent,
+                target: Target::Lines,
+                count: 1,
+            }]
         );
         assert_eq!(
-            last_actions(&mut v, ">"),
-            vec![VimAction::Unsupported("Indent (>> <<)")]
+            last_actions(&mut v, "2<<"),
+            vec![VimAction::Operate {
+                op: Op::Dedent,
+                target: Target::Lines,
+                count: 2,
+            }]
+        );
+        assert_eq!(
+            v.on_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            VimKeyResult::Consumed(vec![VimAction::VisualBlock])
         );
         assert_eq!(
             last_actions(&mut v, "j"),
             vec![VimAction::Move(Motion::Down, 1)]
         );
+    }
 
-        // Esc clears pending operator so a subsequent `dd` starts fresh.
+    #[test]
+    fn delimiter_paragraph_tag_and_unsupported_text_objects() {
+        let mut v = enabled();
+        assert_eq!(
+            last_actions(&mut v, "ci\""),
+            vec![VimAction::Operate {
+                op: Op::Change,
+                target: Target::Object(TextObject::InnerQuote('"')),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "da("),
+            vec![VimAction::Operate {
+                op: Op::Delete,
+                target: Target::Object(TextObject::ABracket('(', ')')),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "yiB"),
+            vec![VimAction::Operate {
+                op: Op::Yank,
+                target: Target::Object(TextObject::InnerBracket('{', '}')),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "dap"),
+            vec![VimAction::Operate {
+                op: Op::Delete,
+                target: Target::Object(TextObject::AParagraph),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "cit"),
+            vec![VimAction::Operate {
+                op: Op::Change,
+                target: Target::Object(TextObject::InnerTag),
+                count: 1,
+            }]
+        );
+        // Unsupported text object reports instead of dropping silently.
+        assert_eq!(
+            last_actions(&mut v, "ciz"),
+            vec![VimAction::UnsupportedMsg(String::from(
+                "vim: text object 'iz' is not supported"
+            ))]
+        );
+        assert_eq!(v.mode(), VimMode::Normal);
+    }
+
+    #[test]
+    fn case_operators_registers_marks_and_single_key_edits() {
+        let mut v = enabled();
+        assert_eq!(
+            last_actions(&mut v, "gUiw"),
+            vec![VimAction::Operate {
+                op: Op::UpperCase,
+                target: Target::Object(TextObject::InnerWord),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "guu"),
+            vec![VimAction::Operate {
+                op: Op::LowerCase,
+                target: Target::Lines,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "g~~"),
+            vec![VimAction::Operate {
+                op: Op::ToggleCase,
+                target: Target::Lines,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "\"ayy"),
+            vec![
+                VimAction::UseRegister('a'),
+                VimAction::Operate {
+                    op: Op::Yank,
+                    target: Target::Lines,
+                    count: 1,
+                }
+            ]
+        );
+        assert_eq!(
+            last_actions(&mut v, "\"ap"),
+            vec![
+                VimAction::UseRegister('a'),
+                VimAction::Paste(PasteAt::After, 1),
+            ]
+        );
+        assert_eq!(last_actions(&mut v, "ma"), vec![VimAction::SetMark('a')]);
+        assert_eq!(
+            last_actions(&mut v, "'a"),
+            vec![VimAction::Move(Motion::MarkLine('a'), 1)]
+        );
+        assert_eq!(
+            last_actions(&mut v, "d'a"),
+            vec![VimAction::Operate {
+                op: Op::Delete,
+                target: Target::Motion(Motion::MarkLine('a')),
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            last_actions(&mut v, "3rx"),
+            vec![VimAction::ReplaceChar('x', 3)]
+        );
+        assert_eq!(last_actions(&mut v, "3J"), vec![VimAction::JoinLines(3)]);
+        assert_eq!(
+            last_actions(&mut v, "verx"),
+            vec![VimAction::VisualReplaceChar('x')]
+        );
+        assert_eq!(v.mode(), VimMode::Normal);
+        assert_eq!(
+            last_actions(&mut v, "%"),
+            vec![VimAction::Move(Motion::MatchBracket, 1)]
+        );
+        assert_eq!(
+            last_actions(&mut v, "*"),
+            vec![VimAction::SearchWord(SearchDir::Forward, 1)]
+        );
+        assert_eq!(
+            last_actions(&mut v, "#"),
+            vec![VimAction::SearchWord(SearchDir::Backward, 1)]
+        );
+        assert_eq!(last_actions(&mut v, "gv"), vec![VimAction::ReselectVisual]);
+    }
+
+    #[test]
+    fn ctrl_navigation_and_scroll_chords_owned_in_normal_and_visual() {
+        let mut v = enabled();
+        for (ch_code, expected) in [
+            ('o', VimAction::JumpBack(1)),
+            ('i', VimAction::JumpForward(1)),
+            ('d', VimAction::Scroll(ScrollKind::HalfPageDown, 1)),
+            ('u', VimAction::Scroll(ScrollKind::HalfPageUp, 1)),
+            ('f', VimAction::Scroll(ScrollKind::PageDown, 1)),
+            ('b', VimAction::Scroll(ScrollKind::PageUp, 1)),
+            ('e', VimAction::Scroll(ScrollKind::LineDown, 1)),
+            ('y', VimAction::Scroll(ScrollKind::LineUp, 1)),
+        ] {
+            let ev = KeyEvent::new(KeyCode::Char(ch_code), KeyModifiers::CONTROL);
+            assert!(v.owns_ctrl_key(ev));
+            assert_eq!(v.on_key(ev), VimKeyResult::Consumed(vec![expected]));
+        }
+        // In Insert mode Vim does NOT claim Ctrl chords.
+        v.on_key(ch('i'));
+        assert!(!v.owns_ctrl_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+        assert!(!v.owns_ctrl_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)));
+    }
+
+    #[test]
+    fn esc_in_normal_clears_a_pending_operator() {
+        let mut v = enabled();
         v.on_key(ch('d'));
         assert_eq!(
             v.on_key(key(KeyCode::Esc)),

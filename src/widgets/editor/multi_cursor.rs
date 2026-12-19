@@ -1118,6 +1118,46 @@ impl Editor {
         });
     }
 
+    /// Vim's rectangle includes both endpoint graphemes. Give each row
+    /// the same display cells and keep a tab or wide glyph whole when a
+    /// vertical edge runs through it. A short line gets an empty span.
+    pub(crate) fn vim_block_rows(
+        &self,
+        anchor: (usize, usize),
+        head: (usize, usize),
+    ) -> Vec<EditorSelection> {
+        use unicode_segmentation::UnicodeSegmentation;
+        self.sync_tab_cells();
+        let bounds = |(row, col): (usize, usize)| {
+            let line = &self.lines[row];
+            let left = cells_before(line, col);
+            let right = cells_before(line, self.next_grapheme_col_at(row, col));
+            (left, right.max(left + 1))
+        };
+        let (a, b) = bounds(anchor);
+        let (c, d) = bounds(head);
+        let (left, right) = (a.min(c), b.max(d));
+        (anchor.0.min(head.0)..=anchor.0.max(head.0))
+            .map(|row| {
+                let (mut start, mut end, mut cell) = (0, 0, 0);
+                for glyph in self.lines[row].graphemes(true) {
+                    if cell >= right {
+                        break;
+                    }
+                    cell += cluster_cells_at(glyph, cell);
+                    end += glyph.chars().count();
+                    if cell <= left {
+                        start = end;
+                    }
+                }
+                EditorSelection {
+                    anchor: (row, start),
+                    head: (row, end),
+                }
+            })
+            .collect()
+    }
+
     /// The carets and selections a keyboard column selection compares
     /// against what it left, so any edit or move starts a fresh box.
     pub(super) fn column_box_carets(&self) -> ColumnBoxCarets {

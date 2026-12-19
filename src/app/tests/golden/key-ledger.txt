@@ -4,23 +4,25 @@
 # not pressed | F1 Editor: vim chords | Cmd+N Cmd+g g | N stands for a count
 # not pressed | F1 Editor: vim chords | Super+N Super+y y | N stands for a count
 # not pressed | F1 Editor: vim chords | Cmd+g N g | N stands for a count
-# not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | "{reg} + y/d/c/p/P, p / P | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | / or ? then Enter, * / #, n / N | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | 0 / ^ / $ | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | :w / :q / :wq / :x / :q! / :qa / :N | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | :w / :wa / :e / :q / :wq / :sp / :vs / :bn / :bp / :s / :g / :d / :noh / :set | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | Ctrl+o / i, Ctrl+d / u / f / b / e / y | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | Esc | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | N (digits) | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | d / y / c + motion or object | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | dd / yy / cc | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | d / y / c / > / < / gU / gu / g~ + motion or object | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | dd / yy / cc / >> / << / gUU / guu / g~~ | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | f / t / F / T then char, ; / , | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | gg / G / N G | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | gg / G / N G / % | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | h / j / k / l / arrows | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | i / a / I / A | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | m{a-zA-Z}, '{m} / `{m} / '' | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | o / O | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | p / P | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | u | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | v / V | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | u / Ctrl+r / . | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | v / V / Ctrl+v, o, gv | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Editor: vim mode (Cmd+E) | w / b / e | vim mode's keys (a capital means Shift there); the ledger has no vim context
-# not pressed | F1 Editor: vim mode (Cmd+E) | x | vim mode's keys (a capital means Shift there); the ledger has no vim context
+# not pressed | F1 Editor: vim mode (Cmd+E) | x / r{c} / J / D / C / s / S / Y / ~ | vim mode's keys (a capital means Shift there); the ledger has no vim context
 # not pressed | F1 Explorer | Alt-click / Ctrl-click | a mouse gesture
 # not pressed | F1 Explorer | Drag onto folder | a mouse gesture
 # not pressed | F1 Extensions sidebar | Type | typing, not a chord
