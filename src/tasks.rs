@@ -1594,7 +1594,18 @@ fn pyproject_tasks_on(root: &Path, on_path: &dyn Fn(&str) -> bool) -> Vec<Task> 
         && !poetry_runs
         && (root.join("pdm.lock").exists() || tool("pdm").is_some())
         && on_path("pdm");
-    let (script_prefix, pytest) = if uv_runs {
+    // A manually chosen interpreter takes precedence over auto-detected
+    // tools. Other PDM tasks are runner-specific, not Python entry points.
+    let chosen = crate::python_env::explicit_interpreter(root);
+    let pdm_runs = pdm_runs && chosen.is_none();
+    let (script_prefix, pytest) = if let Some(py) = chosen.as_deref() {
+        let Some((python, bin)) = crate::python_env::quote_path(py)
+            .zip(py.parent().and_then(crate::python_env::quote_path))
+        else {
+            return Vec::new();
+        };
+        (format!("{bin}/"), format!("{python} -m pytest"))
+    } else if uv_runs {
         (String::from("uv run "), String::from("uv run pytest"))
     } else if poetry_runs {
         (
@@ -2767,6 +2778,27 @@ after:
                 "{cmd} missing from {pairs:?}"
             );
         }
+    }
+
+    #[test]
+    fn pyproject_tasks_honor_a_selected_python_before_project_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("pyproject.toml"), POETRY_PYPROJECT).unwrap();
+        let external = root.join("one ' env");
+        venv_python(&external);
+        let py = external.join(".venv/bin/python");
+        crate::python_env::set_workspace_explicit(root, Some(py.clone()));
+        let commands = py_commands(root, true);
+        assert_eq!(
+            shlex::split(&commands[0]).unwrap(),
+            [py.with_file_name("calc").display().to_string()]
+        );
+        assert_eq!(
+            shlex::split(&commands[1]).unwrap(),
+            [py.display().to_string(), "-m".into(), "pytest".into()]
+        );
+        crate::python_env::clear_workspace(root);
     }
 
     /// #1296: `pyproject.toml` picks uv, Poetry, or PDM from lockfiles/tables

@@ -51,6 +51,9 @@ pub(super) async fn worker_loop(
                 return;
             }
             Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
+            Cmd::RestartLanguage { language } => {
+                state.restart_servers_for_language(language).await;
+            }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,

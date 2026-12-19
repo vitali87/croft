@@ -174,10 +174,7 @@ pub(super) fn go_cover_profile(dir: &Path) -> PathBuf {
 pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
     // The terminal will execute this text. Quote off-PATH installations
     // (including Croft's managed uv) and exclude terminal control bytes.
-    let uv = uv
-        .and_then(Path::to_str)
-        .filter(|path| !path.chars().any(char::is_control))
-        .and_then(|path| shlex::try_quote(path).ok());
+    let uv = uv.and_then(crate::python_env::quote_path);
     if root.join("uv.lock").is_file() {
         return format!("{} add --dev pytest-cov", uv.as_deref().unwrap_or("uv"));
     }
@@ -208,11 +205,15 @@ pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
         .expect("venv_python_in uses VENV_NAMES");
     let dir = root.join(venv);
     let python = format!("{venv}/bin/python");
+    install_in_env(&dir, &python, uv.as_deref())
+}
+
+fn install_in_env(dir: &Path, python: &str, uv: Option<&str>) -> String {
     let pip = format!("{python} -m pip install pytest-cov");
     let has_pip = ["bin/pip", "bin/pip3"]
         .iter()
         .any(|name| dir.join(name).is_file());
-    let made_by_uv = std::fs::read_to_string(dir.join("pyvenv.cfg")).is_ok_and(|cfg| {
+    let made_by_uv = crate::python_env::read_small(&dir.join("pyvenv.cfg")).is_ok_and(|cfg| {
         cfg.lines().any(|line| {
             line.split_once('=')
                 .is_some_and(|(key, _)| key.trim() == "uv")
@@ -238,10 +239,29 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
             "cargo-llvm-cov",
             String::from("cargo install cargo-llvm-cov"),
         )),
-        Runner::Pytest => Some((
-            "pytest-cov",
-            pytest_cov_install(root, crate::lsp::install::uv_program().as_deref()),
-        )),
+        Runner::Pytest => {
+            let uv = crate::lsp::install::uv_program();
+            let selected = crate::python_env::explicit_interpreter(root).or_else(|| {
+                crate::python_env::venv_python_in(root)
+                    .is_none()
+                    .then(|| crate::python_env::active_project_python(root))
+                    .flatten()
+            });
+            let line = if let Some(py) = selected {
+                // A manual system Python choice is valid for running tests.
+                // Only offer to install into a real virtual environment.
+                let dir = crate::python_env::env_root_for_python(&py)?;
+                if !dir.join("pyvenv.cfg").is_file() && !dir.join("conda-meta").is_dir() {
+                    return None;
+                }
+                let python = crate::python_env::quote_path(&py)?;
+                let uv = uv.as_deref().and_then(crate::python_env::quote_path);
+                install_in_env(&dir, &python, uv.as_deref())
+            } else {
+                pytest_cov_install(root, uv.as_deref())
+            };
+            Some(("pytest-cov", line))
+        }
         Runner::Vitest => Some((
             "@vitest/coverage-v8",
             if has("pnpm-lock.yaml") {

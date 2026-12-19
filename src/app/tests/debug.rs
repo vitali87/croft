@@ -658,6 +658,116 @@ fn make_venv_of(dir: &Path, venv_name: &str, version: &str) -> PathBuf {
     py
 }
 
+/// #1373: Python: Select Interpreter saves a per-workspace choice that
+/// overrides an in-tree `.venv`, shows the active interpreter in the status
+/// bar on Python files, and opens the picker when that chip is clicked.
+#[cfg(unix)]
+#[test]
+fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let ws = tmp.path().join("oproj");
+    std::fs::create_dir_all(&ws).unwrap();
+    let in_tree_py = make_venv_of(&ws, ".venv", "3.10.1");
+    let external_env = tmp.path().join("oenv");
+    let external_py = make_venv_of(tmp.path(), "oenv", "3.11.7");
+    let script = ws.join("report.py");
+    std::fs::write(&script, "print('hi')\n").unwrap();
+
+    let mut app = App::new(ws.clone()).unwrap();
+    app.config_dir = cfg.clone();
+    app.editor.open_pinned(&script).unwrap();
+    app.sync_open_file_poll_mtime();
+
+    // Before selecting, in-tree `.venv` wins.
+    assert_eq!(super::project_python_for(&ws, &ws), in_tree_py);
+
+    // Run Python: Select Interpreter -> choose "Enter interpreter path…" -> type `/tmp/.../oenv`.
+    app.run_command(Command::SelectPythonInterpreter);
+    let picker = app
+        .list_picker
+        .as_ref()
+        .expect("Select Interpreter opens ListPicker");
+    assert_eq!(picker.purpose, ListPurpose::PythonInterpreter);
+    assert_eq!(picker.rows[0].id, "enter_path");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_some());
+    for c in external_env.display().to_string().chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+
+    // Saved override beats in-tree `.venv` for debug/run and persists to disk.
+    assert_eq!(super::project_python_for(&ws, &ws), external_py);
+    let spec = App::run_spec_for(&script, &ws).unwrap();
+    assert_eq!(spec.program, external_py.to_string_lossy());
+    assert!(cfg.join("python_interpreters.json").is_file());
+
+    // Status bar renders `3.11 (oenv)` on the Python file and clicking it opens the picker.
+    let backend = ratatui::backend::TestBackend::new(160, 40);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let buf = term.backend().buffer();
+    let last_y = buf.area.height - 1;
+    let row: String = (0..buf.area.width)
+        .map(|x| buf[(x, last_y)].symbol())
+        .collect();
+    assert!(
+        row.contains("3.11 (oenv)"),
+        "expected interpreter chip in status bar, got: {row:?}"
+    );
+    let hit = app.status_hits.python_interpreter;
+    assert!(hit.width > 0, "interpreter chip must record a hit area");
+
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: hit.x + 1,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(
+        app.list_picker
+            .as_ref()
+            .is_some_and(|p| p.purpose == ListPurpose::PythonInterpreter),
+        "clicking the interpreter chip opens Python: Select Interpreter"
+    );
+    assert_eq!(
+        crate::notebook_kernel::python_candidates(&ws, None),
+        std::slice::from_ref(&external_py)
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    app.select_python_interpreter(Some(ws.join("missing")));
+    assert_eq!(
+        crate::python_env::explicit_interpreter(&ws),
+        Some(external_py.clone())
+    );
+    crate::python_env::clear_workspace(&ws);
+    app.load_saved_python_interpreter_for_root(&ws);
+    assert_eq!(
+        crate::python_env::explicit_interpreter(&ws),
+        Some(external_py)
+    );
+    app.run_command(Command::SelectPythonInterpreter);
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(super::project_python_for(&ws, &ws), in_tree_py);
+    assert_eq!(
+        crate::python_env::saved_interpreter_for(&cfg.join("python_interpreters.json"), &ws),
+        None
+    );
+
+    crate::python_env::clear_workspace(&ws);
+}
+
 /// #864: `debuggee_python_note` refuses interpreters below debugpy's 3.10
 /// floor, notes 3.10–3.13 with the 3.14 attach floor, stays silent for 3.14+
 /// or unreadable versions, and F5 refuses an under-floor `.venv` before
@@ -4448,42 +4558,65 @@ fn f5_names_a_project_python_older_than_3_14() {
     );
 }
 
-/// #864 against a real debugpy: Debug Test at Cursor runs pytest under
-/// the venv nearest the test file, as F5 and Live Run pick it, not only a
-/// workspace-root `.venv`. The only venv here is `svc/venv`, holding a
-/// stand-in `pytest` module that records `sys.prefix`; the root-only lookup
-/// ran a `python3` without it.
-/// Needs `~/.croft/debug-venv` and a `python3` with `venv`.
-#[test]
-#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
-fn debug_test_at_cursor_runs_pytest_under_the_nearest_venv() {
+/// Run a minimal pytest module against the active file. Put the stop inside
+/// the user's test because debugpy can exclude site-packages under justMyCode.
+fn debug_pytest_prefix(select_external: bool) -> String {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("project");
     let svc = root.join("svc");
     std::fs::create_dir_all(&svc).unwrap();
-    let site = real_venv(&svc.join("venv"));
+    std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+    let local = real_venv(&svc.join("venv"));
+    let external = base.join("shared env");
+    let site = if select_external {
+        real_venv(&external)
+    } else {
+        local
+    };
     let pytest = site.join("pytest");
     std::fs::create_dir_all(&pytest).unwrap();
     std::fs::write(pytest.join("__init__.py"), "").unwrap();
-    let main = pytest.join("__main__.py");
-    std::fs::write(&main, "import sys\nprefix = sys.prefix\nprint(prefix)\n").unwrap();
+    std::fs::write(
+        pytest.join("__main__.py"),
+        "import runpy\nrunpy.run_path('svc/test_app.py')['test_prefix']()\n",
+    )
+    .unwrap();
     let test = svc.join("test_app.py");
-    std::fs::write(&test, "def test_prefix():\n    assert True\n").unwrap();
+    std::fs::write(
+        &test,
+        "def test_prefix():\n    import sys\n    prefix = sys.prefix\n    print(prefix)\n",
+    )
+    .unwrap();
     let mut app = App::new(root.clone()).unwrap();
+    if select_external {
+        crate::python_env::set_workspace_explicit(&root, Some(external.join("bin/python")));
+    }
     app.editor.open(&test).unwrap();
     app.editor.cursor_row = 1;
-    app.editor
-        .breakpoints
-        .entry(main.clone())
-        .or_default()
-        .insert(3);
+    app.editor.breakpoints.entry(test).or_default().insert(4);
     app.debug_test_at_cursor();
     let prefix = debug_until_local(&mut app, "prefix", 90);
     let status = app.status.clone();
     app.debug_stop();
-    let prefix = prefix.unwrap_or_else(|| panic!("no stop in pytest; status {status:?}"));
+    crate::python_env::clear_workspace(&root);
+    prefix.unwrap_or_else(|| panic!("no stop in pytest; status {status:?}"))
+}
+
+/// #864: Debug Test at Cursor finds the venv nearest the test file.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
+fn debug_test_at_cursor_runs_pytest_under_the_nearest_venv() {
+    let prefix = debug_pytest_prefix(false);
     assert!(prefix.contains("svc/venv"), "sys.prefix {prefix}");
+}
+
+/// #1373: a workspace choice overrides the nested venv for Debug Test too.
+#[test]
+#[ignore = "requires ~/.croft/debug-venv (uv + debugpy)"]
+fn debug_test_at_cursor_runs_pytest_under_the_selected_python_interpreter() {
+    let prefix = debug_pytest_prefix(true);
+    assert!(prefix.contains("shared env"), "sys.prefix {prefix}");
 }
 
 /// #250, against a real lldb-dap: a Rust binary that needs a CLI argument

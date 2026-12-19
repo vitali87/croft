@@ -2097,23 +2097,42 @@ impl App {
         } else {
             None
         };
-        let widths: [u16; 6] = [
-            status_cells(pos_str),
-            status_cells(indent_label) + 2,
-            status_cells(encoding_label) + 2,
-            status_cells(eol_label) + 2,
-            status_cells(PILL_CAP_L)
-                + status_cells(lang_glyph_str)
-                + 1
-                + status_cells(lang_label)
-                + status_cells(PILL_CAP_R),
-            agents_seg.as_deref().map_or(0, status_cells),
+        let python_seg =
+            (lang_label == "Python").then_some(self.python_interpreter_status.as_str());
+        #[derive(Clone, Copy)]
+        enum RightSeg {
+            Position,
+            Indent,
+            Encoding,
+            Eol,
+            Python,
+            Language,
+            Agents,
+        }
+        let segs = [
+            Some((RightSeg::Position, status_cells(pos_str))),
+            Some((RightSeg::Indent, status_cells(indent_label) + 2)),
+            Some((RightSeg::Encoding, status_cells(encoding_label) + 2)),
+            Some((RightSeg::Eol, status_cells(eol_label) + 2)),
+            python_seg.map(|py| (RightSeg::Python, status_cells(py))),
+            Some((
+                RightSeg::Language,
+                status_cells(PILL_CAP_L)
+                    + status_cells(lang_glyph_str)
+                    + 1
+                    + status_cells(lang_label)
+                    + status_cells(PILL_CAP_R),
+            )),
+            agents_seg
+                .as_deref()
+                .map(|agents| (RightSeg::Agents, status_cells(agents))),
         ];
-        let seg_count: usize = if agents_seg.is_some() { 6 } else { 5 };
-        // One cell of margin after the last segment, so the language pill's
-        // rounded end does not touch the frame edge.
-        let mut right_total: u16 =
-            widths[..seg_count].iter().sum::<u16>() + (seg_count as u16 - 1) + STATUS_RIGHT_MARGIN;
+        let mut right_total = segs
+            .iter()
+            .flatten()
+            .fold(STATUS_RIGHT_MARGIN.saturating_sub(1), |n, (_, w)| {
+                n.saturating_add(*w).saturating_add(1)
+            });
 
         // Transient status message (e.g. "Saved editor.rs"), no keybinding
         // cheat-sheet — those live in F1 / the Command Palette now.
@@ -2233,7 +2252,7 @@ impl App {
             let hover_style = Style::default().bg(lift).fg(tones.text);
             let mut right = StatusPainter::new(frame.buffer_mut(), right_rect);
             let mut cx = rx;
-            for (i, &w) in widths[..seg_count].iter().enumerate() {
+            for (i, &(seg, w)) in segs.iter().flatten().enumerate() {
                 if i > 0 {
                     right.paint_str(div, zone_div);
                     cx = cx.saturating_add(1);
@@ -2248,8 +2267,8 @@ impl App {
                     .pointer_cell
                     .is_some_and(|(pc, pr)| rect_contains(r, pc, pr));
                 let style = if hovered { hover_style } else { seg_style };
-                match i {
-                    0 if !hovered => {
+                match seg {
+                    RightSeg::Position if !hovered => {
                         // Numbers in the text tone, the words around them dim.
                         let mut run_start = 0;
                         let mut run_digit = false;
@@ -2275,23 +2294,28 @@ impl App {
                             );
                         }
                     }
-                    0 => right.paint_str(pos_str, hover_style),
-                    1 => {
+                    RightSeg::Position => right.paint_str(pos_str, hover_style),
+                    RightSeg::Indent => {
                         right.paint_str(" ", style);
                         right.paint_str(indent_label, style);
                         right.paint_str(" ", style);
                     }
-                    2 => {
+                    RightSeg::Encoding => {
                         right.paint_str(" ", style);
                         right.paint_str(encoding_label, style);
                         right.paint_str(" ", style);
                     }
-                    3 => {
+                    RightSeg::Eol => {
                         right.paint_str(" ", style);
                         right.paint_str(eol_label, style);
                         right.paint_str(" ", style);
                     }
-                    4 => {
+                    RightSeg::Python => {
+                        if let Some(py) = python_seg {
+                            right.paint_str(py, style);
+                        }
+                    }
+                    RightSeg::Language => {
                         // The language pill: lit in the selection tint under
                         // the pointer, so it hovers like the workspace cap reads.
                         let fill = if hovered {
@@ -2312,21 +2336,20 @@ impl App {
                         right.paint_str(lang_label, text_style);
                         right.paint_str(PILL_CAP_R, cap_style);
                     }
-                    5 => {
+                    RightSeg::Agents => {
                         if let Some(ref agents) = agents_seg {
                             right.paint_str(agents, style);
                         }
                     }
-                    _ => {}
                 }
-                match i {
-                    0 => self.status_hits.position = r,
-                    1 => self.status_hits.indent = r,
-                    2 => self.status_hits.encoding = r,
-                    3 => self.status_hits.eol = r,
-                    4 => self.status_hits.language = r,
-                    5 => self.status_hits.agents = r,
-                    _ => {}
+                match seg {
+                    RightSeg::Position => self.status_hits.position = r,
+                    RightSeg::Indent => self.status_hits.indent = r,
+                    RightSeg::Encoding => self.status_hits.encoding = r,
+                    RightSeg::Eol => self.status_hits.eol = r,
+                    RightSeg::Python => self.status_hits.python_interpreter = r,
+                    RightSeg::Language => self.status_hits.language = r,
+                    RightSeg::Agents => self.status_hits.agents = r,
                 }
                 cx = cx.saturating_add(w);
             }

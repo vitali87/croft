@@ -47,6 +47,13 @@ impl LspManager {
         let _ = self.cmd_tx.send(Cmd::RestartServersFor { path });
     }
 
+    /// Restart every running server for `language` (e.g. Python after
+    /// selecting a new interpreter, #1373). Other languages' servers keep
+    /// running undisturbed.
+    pub fn restart_servers_for_language(&self, language: Language) {
+        let _ = self.cmd_tx.send(Cmd::RestartLanguage { language });
+    }
+
     /// Follow an extension added, removed, turned on or off (#1842):
     /// `user_sources` are the installed manifests now and `disabled` the
     /// disable set. Their languages resolve at once, and when that changes
@@ -436,6 +443,26 @@ impl WorkerState {
                 crate::output::OutputLevel::Info,
                 &format!("No language server serves {}", path.display()),
             );
+            return;
+        }
+        for key in keys {
+            self.restart_key(key).await;
+        }
+        self.restarts.restarted.store(true, Ordering::Relaxed);
+    }
+
+    /// Restart every running server whose language family matches `language`
+    /// (#1373), so changing the Python interpreter respawns Python servers
+    /// with the new `VIRTUAL_ENV` and interpreter without restarting other servers.
+    pub(super) async fn restart_servers_for_language(&mut self, language: Language) {
+        let family = language.server_family();
+        let keys: Vec<ClientKey> = self
+            .clients
+            .keys()
+            .filter(|(lang, _)| lang.server_family() == family)
+            .cloned()
+            .collect();
+        if keys.is_empty() {
             return;
         }
         for key in keys {

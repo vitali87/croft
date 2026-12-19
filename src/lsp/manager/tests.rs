@@ -3976,6 +3976,104 @@ fn process_exits(pid: i32) -> bool {
     }
 }
 
+/// #1373: Changing the selected workspace Python interpreter restarts the
+/// Python language servers with the new `VIRTUAL_ENV`, without
+/// restarting servers for other languages.
+#[cfg(unix)]
+#[test]
+fn changing_python_interpreter_restarts_python_servers_with_new_virtual_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let env_a = root.join("env_a");
+    let env_b = root.join("env_b");
+    for env_dir in [&env_a, &env_b] {
+        std::fs::create_dir_all(env_dir.join("bin")).unwrap();
+        std::fs::write(env_dir.join("pyvenv.cfg"), "version = 3.11.0\n").unwrap();
+        let py = env_dir.join("bin").join("python");
+        std::fs::write(&py, "#!/bin/sh\necho 'Python 3.11.0'\n").unwrap();
+        let mut perms = std::fs::metadata(&py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&py, perms).unwrap();
+    }
+    let py_a = env_a.join("bin").join("python");
+    let py_b = env_b.join("bin").join("python");
+
+    let file = root.join("app.py");
+    std::fs::write(&file, "x = 1\n").unwrap();
+    let script = root.join("fake_py_lsp.py");
+    let env_log = root.join("venv.log");
+    std::fs::write(
+        &script,
+        recorder_script("import os, sys\nopen(sys.argv[2], 'a').write(os.environ.get('VIRTUAL_ENV', '') + '\\n')\n"),
+    )
+    .unwrap();
+    let methods_log = root.join("methods.log");
+    let mut registry = ServerRegistry::new();
+    registry.register(
+        Language::PYTHON,
+        ServerConfig {
+            name: "fake-py-env",
+            command: python.display().to_string(),
+            args: vec![
+                script.display().to_string(),
+                methods_log.display().to_string(),
+                env_log.display().to_string(),
+            ],
+            language: Language::PYTHON,
+            initialization_options: None,
+            provision: None,
+        },
+    );
+
+    crate::python_env::set_workspace_explicit(&root, Some(py_a));
+    let restarted = Arc::new(AtomicBool::new(false));
+    let mut state = test_worker(&root, registry);
+    state.restarts = ServerRestarts::reporting_to(restarted.clone());
+
+    let read_lines = |n: usize| -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines: Vec<String> = std::fs::read_to_string(&env_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= n || Instant::now() >= deadline {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    let first = read_lines(1);
+    assert_eq!(first, vec![env_a.display().to_string()]);
+
+    // Switch the workspace interpreter to env_b and restart Python servers.
+    crate::python_env::set_workspace_explicit(&root, Some(py_b));
+    handle.block_on(state.restart_servers_for_language(Language::PYTHON));
+    let both = read_lines(2);
+    assert_eq!(
+        both,
+        vec![env_a.display().to_string(), env_b.display().to_string()],
+        "restarted Python server must inherit the newly selected VIRTUAL_ENV"
+    );
+    assert!(
+        restarted.load(Ordering::Relaxed),
+        "restart signals the app to re-open Python documents"
+    );
+
+    crate::python_env::clear_workspace(&root);
+}
+
 /// #1621: "Restart for This File" does nothing for an unserved file, stops the
 /// file's server and starts a new one (even one croft had given up on), and
 /// leaves the servers of other languages running.

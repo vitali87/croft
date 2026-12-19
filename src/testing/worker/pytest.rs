@@ -20,6 +20,11 @@ pub(super) fn pytest_launch_on(
     path_var: Option<&std::ffi::OsStr>,
 ) -> (PathBuf, &'static [&'static str]) {
     const MODULE: &[&str] = &["-m", "pytest"];
+    // An explicitly selected workspace interpreter always wins, even over an
+    // in-tree `.venv` (#1373).
+    if let Some(py) = crate::python_env::explicit_interpreter(root) {
+        return (py, MODULE);
+    }
     for venv in crate::python_env::VENV_NAMES {
         let bin = root.join(venv).join("bin");
         let python = bin.join("python");
@@ -33,6 +38,13 @@ pub(super) fn pytest_launch_on(
             return (python, MODULE);
         }
     }
+    // Discovered external interpreter (Poetry / Pipenv / Hatch / pyenv / conda)
+    // or user-configured fallback (#1373).
+    if let Some(py) = crate::python_env::discovered_interpreter(root)
+        .or_else(crate::python_env::user_default_interpreter)
+    {
+        return (py, MODULE);
+    }
     let python3 = python3_program(path_var);
     if python_has_pytest(root, &python3) {
         return (python3, MODULE);
@@ -43,14 +55,17 @@ pub(super) fn pytest_launch_on(
     }
 }
 
-/// [`pytest_launch_on`] for a run of the tests in `file`: under the venv
-/// nearest the file when it has pytest, the interpreter Debug Test runs the
-/// same test under (#864, #2810); else the workspace's.
+/// [`pytest_launch_on`] for a run of the tests in `file`: an explicitly
+/// selected workspace interpreter first (#1373), else the venv nearest the
+/// file when it has pytest (#864, #2810), else the workspace's.
 pub(super) fn pytest_launch_for(
     root: &Path,
     file: Option<&Path>,
     path_var: Option<&std::ffi::OsStr>,
 ) -> (PathBuf, &'static [&'static str]) {
+    if let Some(py) = crate::python_env::explicit_interpreter(root) {
+        return (py, &["-m", "pytest"]);
+    }
     let nearest = file
         .and_then(Path::parent)
         .and_then(|dir| crate::python_env::nearest_venv(dir, root));

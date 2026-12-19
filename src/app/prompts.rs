@@ -318,6 +318,11 @@ impl App {
         };
         let purpose = prompt.purpose.clone();
         match purpose {
+            InputPurpose::PythonInterpreterPath => {
+                self.close_input_prompt();
+                let path = self.resolve_entered_python_path(&value);
+                self.select_python_interpreter(Some(path));
+            }
             InputPurpose::GoToLine => {
                 self.close_input_prompt();
                 match parse_line_and_column(&value) {
@@ -1253,6 +1258,22 @@ impl App {
                     self.set_panel_alignment(*al);
                 }
             }
+            ListPurpose::PythonInterpreter => match row.id.as_str() {
+                "enter_path" => {
+                    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+                    self.open_input_prompt(InputPrompt::new(
+                        InputPurpose::PythonInterpreterPath,
+                        "Python: Enter Interpreter Path",
+                        "/path/to/venv/bin/python or /path/to/venv",
+                    ));
+                }
+                "auto" => self.select_python_interpreter(None),
+                _ => {
+                    if let Some(path) = self.pending_python_interpreters.get(index).cloned() {
+                        self.select_python_interpreter(Some(path));
+                    }
+                }
+            },
             ListPurpose::NotebookKernel => self.choose_notebook_kernel(&row.id),
             ListPurpose::NavigatorModel => self.set_navigator_model(&row.id),
             ListPurpose::OpenTab => {

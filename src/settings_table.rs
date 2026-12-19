@@ -185,6 +185,7 @@ pub static SETTINGS: &[Setting] = &[
     user("screen_reader_command").values(Values::OptionalText),
     user("software_cursor_blink"),
     user("codeql_cli_path").values(Values::OptionalText),
+    user("python_interpreter").values(Values::OptionalText),
     user("locale")
         .applies(Applies::NextStart)
         .values(Values::Language),

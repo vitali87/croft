@@ -257,6 +257,9 @@ struct StatusHitAreas {
     indent: Rect,
     encoding: Rect,
     eol: Rect,
+    /// Active Python interpreter chip on Python files (#1373); a click opens
+    /// **Python: Select Interpreter**.
+    python_interpreter: Rect,
     language: Rect,
     /// The agents chip; empty when no agent is seated.
     agents: Rect,
@@ -1672,6 +1675,18 @@ pub struct App {
     /// The `files_encoding` default (#1432) as last applied, for a folder
     /// added to the workspace later.
     files_encoding: Option<crate::file_encoding::Charset>,
+    /// Preformatted so rendering a Python status item never stats a file.
+    python_interpreter_status: String,
+    /// Discovered/selected Python interpreters cached for the primary
+    /// workspace root (#1373).
+    pub(super) python_interpreters: Vec<crate::python_env::PythonInterpreter>,
+    /// Off-UI-thread Python interpreter discovery job for `(root, list)` (#1373).
+    python_interpreter_job:
+        Option<crate::jobs::Job<(PathBuf, Vec<crate::python_env::PythonInterpreter>)>>,
+    /// User-level `python_interpreter` setting as last applied (#1373).
+    python_interpreter_setting: Option<String>,
+    /// Interpreter paths backing the open `ListPurpose::PythonInterpreter` picker.
+    pending_python_interpreters: Vec<PathBuf>,
     /// Tailspin highlighting in rendered log views (#466): the inverse of
     /// the `disable_log_highlight` preference. Pushed into `log_view`'s
     /// default for views opened later and into every open view on toggle.
@@ -4011,6 +4026,11 @@ impl App {
             files_associations: std::collections::BTreeMap::new(),
             files_associations_roots: Vec::new(),
             files_encoding: None,
+            python_interpreter_status: String::from(" python3 "),
+            python_interpreters: Vec::new(),
+            python_interpreter_job: None,
+            python_interpreter_setting: None,
+            pending_python_interpreters: Vec::new(),
             log_highlight: !built.disable_log_highlight,
             secret_redaction: !built.disable_secret_redaction,
             redaction_reveal_until: None,
@@ -4720,6 +4740,10 @@ impl App {
         // The agent review queue as this workspace last left it (#345).
         let root = app.workspace_root().to_path_buf();
         app.watch_project_snippets();
+        app.load_saved_python_interpreter_for_root(&root);
+        if !cfg!(test) {
+            app.kick_python_interpreter_discovery();
+        }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();
         Ok(app)

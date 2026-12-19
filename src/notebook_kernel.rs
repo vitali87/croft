@@ -157,11 +157,22 @@ impl Drop for KernelSession {
 /// (where a project's kernel and its dependencies live), the active venv,
 /// then whatever `python3` is on PATH.
 pub fn python_candidates(workspace: &Path, virtual_env: Option<&Path>) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = crate::python_env::VENV_NAMES
-        .iter()
-        .map(|d| workspace.join(d).join("bin").join("python"))
-        .filter(|p| crate::proc::find::runnable(p))
-        .collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(py) = crate::python_env::explicit_interpreter(workspace) {
+        return vec![py];
+    }
+    // Explicit/discovered workspace interpreter comes first (#1373).
+    if let Some(selected) = crate::python_env::active_project_python(workspace)
+        && crate::proc::find::runnable(&selected)
+    {
+        out.push(selected);
+    }
+    for d in crate::python_env::VENV_NAMES {
+        let p = workspace.join(d).join("bin").join("python");
+        if crate::proc::find::runnable(&p) && !out.contains(&p) {
+            out.push(p);
+        }
+    }
     if let Some(v) = virtual_env {
         let p = v.join("bin").join("python");
         if crate::proc::find::runnable(&p) && !out.contains(&p) {

@@ -2561,10 +2561,18 @@ impl App {
         // every file of a nested new root and decode it in the old encoding.
         for root in self.roots.iter() {
             crate::file_encoding::set_workspace_default(root, None);
+            crate::python_env::clear_workspace(root);
         }
+        self.python_interpreters.clear();
+        self.python_interpreter_status = String::from(" python3 ");
+        self.python_interpreter_job = None;
         self.roots.replace_primary(new_root.clone());
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
+        self.load_saved_python_interpreter_for_root(&new_root);
+        if !cfg!(test) {
+            self.kick_python_interpreter_discovery();
+        }
         // A panel the user never touched — the startup default, one unnamed
         // shell with no input ever typed and no launched program — is swapped
         // for the incoming workspace's saved layout, the same restore startup

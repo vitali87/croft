@@ -1432,6 +1432,33 @@ fn settings_hub_toggle_refuses_workspace_local_symlink_and_fifo() {
 
 // --- Live settings reload, remerge & startup invariant (#466, #2062, #2907)
 
+#[test]
+fn python_interpreter_setting_is_user_only_and_yields_to_local_envs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let layer = crate::config_layers::workspace_config_path(&root);
+    std::fs::create_dir_all(layer.parent().unwrap()).unwrap();
+    let py = make_venv(tmp.path(), "tools");
+    std::fs::write(
+        &layer,
+        serde_json::json!({"python_interpreter": py}).to_string(),
+    )
+    .unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    assert!(app.python_interpreter_setting.is_none());
+    assert!(crate::python_env::active_project_python(&root).is_none());
+    let prefs = crate::prefs::Prefs {
+        python_interpreter: Some(py.display().to_string()),
+        ..Default::default()
+    };
+    app.apply_python_interpreter_setting(&prefs);
+    assert_eq!(crate::python_env::active_project_python(&root), Some(py));
+    let local = make_venv(&root, ".venv");
+    assert_eq!(crate::python_env::active_project_python(&root), Some(local));
+    app.apply_python_interpreter_setting(&crate::prefs::Prefs::default());
+    assert_eq!(crate::python_env::user_default_interpreter(), None);
+}
+
 /// #2062: a workspace `.croft/config.json` applies at startup through the same
 /// merge/apply step (recording provenance and `applied_settings`), reloads live
 /// on save, and live-reloads `format_on_type`.

@@ -602,15 +602,16 @@ fn resolve_server_program(
         .and_then(|program| std::path::absolute(program).ok())
 }
 
-/// The project venv a Python language server analyses against (#1372):
-/// `.venv`, `venv` or `.env` in the workspace root
-/// ([`crate::python_env::venv_dir_in`]), the one Run, Debug and Testing
-/// use. `None` for other languages, or when the project has none.
-fn python_server_venv(config: &ServerConfig, workspace_root: &Path) -> Option<std::path::PathBuf> {
+/// Python language servers analyze against the selected interpreter or
+/// local venv. Keep the exact executable path for the pyright family.
+fn python_server_env(
+    config: &ServerConfig,
+    workspace_root: &Path,
+) -> Option<crate::python_env::PythonLspEnv> {
     if config.language.lsp_id() != "python" {
         return None;
     }
-    crate::python_env::venv_dir_in(workspace_root)
+    crate::python_env::lsp_env_for_root(workspace_root)
 }
 
 /// Environment for a spawned language server:
@@ -642,10 +643,10 @@ fn configure_server_env(
 /// no `workspace/configuration`, so they keep what
 /// `workspace/didChangeConfiguration` sends as their settings. Other
 /// servers get nothing.
-fn venv_settings(config: &ServerConfig, venv: &Path) -> Option<serde_json::Value> {
+fn venv_settings(config: &ServerConfig, python: &Path) -> Option<serde_json::Value> {
     matches!(config.name, "pyright" | "basedpyright").then(|| {
         serde_json::json!({
-            "python": { "pythonPath": venv.join("bin").join("python") }
+            "python": { "pythonPath": python }
         })
     })
 }
@@ -715,10 +716,21 @@ impl LspClient {
                 config.command
             )
         })?;
-        let venv = python_server_venv(config, workspace_root);
+        let python = python_server_env(config, workspace_root);
         let mut command = Command::new(&program);
         command.args(&config.args).current_dir(workspace_root);
-        configure_server_env(&mut command, venv.as_deref(), extra_path);
+        let venv = python.as_ref().and_then(|p| p.virtual_env.as_deref());
+        configure_server_env(&mut command, venv, extra_path);
+        if python.is_some() {
+            if venv.is_none() {
+                command.env_remove("VIRTUAL_ENV");
+            }
+            if let Some(dir) = venv.filter(|v| v.join("conda-meta").is_dir()) {
+                command.env("CONDA_PREFIX", dir);
+            } else {
+                command.env_remove("CONDA_PREFIX");
+            }
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -827,7 +839,10 @@ impl LspClient {
         server
             .notify::<lsp_types::lsp_notification!("initialized")>(InitializedParams {})
             .context("lsp initialized notification")?;
-        if let Some(settings) = venv.as_deref().and_then(|venv| venv_settings(config, venv)) {
+        if let Some(settings) = python
+            .as_ref()
+            .and_then(|p| venv_settings(config, &p.python))
+        {
             server
                 .notify::<lsp_types::lsp_notification!("workspace/didChangeConfiguration")>(
                     lsp_types::DidChangeConfigurationParams { settings },
@@ -2672,6 +2687,12 @@ mod tests {
         }
     }
 
+    /// The virtual environment this server inherits from the active Python
+    /// selection, or none when the server is for another language.
+    fn python_server_venv(config: &ServerConfig, root: &Path) -> Option<std::path::PathBuf> {
+        python_server_env(config, root).and_then(|p| p.virtual_env)
+    }
+
     /// #1372: a Python language server gets the project venv (`.venv`,
     /// `venv`, then `.env`) as `VIRTUAL_ENV` and, for the pyright family, as
     /// `python.pythonPath`; the venv's `bin` never goes on its `PATH`; no
@@ -2762,7 +2783,7 @@ mod tests {
         // `VIRTUAL_ENV` and get no settings.
         for cfg in [ServerConfig::pyright(), ServerConfig::basedpyright()] {
             assert_eq!(
-                venv_settings(&cfg, &dot_venv),
+                venv_settings(&cfg, &dot_venv.join("bin/python")),
                 Some(serde_json::json!({
                     "python": { "pythonPath": dot_venv.join("bin").join("python") }
                 })),

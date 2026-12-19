@@ -633,6 +633,11 @@ pub struct Prefs {
     /// croft downloads. User layers only: it names a program to run.
     #[serde(default)]
     pub codeql_cli_path: Option<String>,
+    /// Default Python interpreter path fallback (#1373), used when no
+    /// per-workspace choice or project venv/environment is found. User layers
+    /// only: it names a program to run.
+    #[serde(default)]
+    pub python_interpreter: Option<String>,
     /// UI language (#621), such as `de` or `es`. Unset, croft follows
     /// `LC_ALL` / `LC_MESSAGES` / `LANG`.
     #[serde(default)]

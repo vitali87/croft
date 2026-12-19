@@ -2916,6 +2916,13 @@ commands! {
         title: "File: Compare Active File with Clipboard",
         hint: "Cmd+K Cmd+C",
     }
+    /// Python: Select Interpreter (#1373): pick the workspace's Python
+    /// interpreter for debugging, tests, notebooks, and Python language servers.
+    SelectPythonInterpreter {
+        id: "python_select_interpreter",
+        title: "Python: Select Interpreter",
+        hint: "Cmd+K Cmd+Shift+P",
+    }
 }
 
 /// The Customize Layout popup as palette commands (#852): the popup itself,
