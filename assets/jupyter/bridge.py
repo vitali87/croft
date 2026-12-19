@@ -9,6 +9,8 @@
 #        {"op": "forget", "ids": ["<cell>", ...]}
 #        {"op": "interrupt"} | {"op": "restart"} | {"op": "shutdown"}
 #   out: {"ev": "ready", "kernel": "python3", "display": "Python 3 (ipykernel)"}
+#        {"ev": "interpreter", "path": "/project/.venv/bin/python"}
+#        {"ev": "needsipykernel"}
 #        {"ev": "output", "id": "<cell>", "output": {...nbformat output...}}
 #        {"ev": "clear", "id": "<cell>"}
 #        {"ev": "update", "id": "<cell>", "index": 0, "output": {...}}
@@ -36,10 +38,17 @@ def emit(obj):
         sys.stdout.flush()
 
 
+native = len(sys.argv) > 3 and sys.argv[3] == "--native-python"
+
 try:
     from jupyter_client.manager import KernelManager
+    if native:
+        from ipykernel.kernelspec import make_ipkernel_cmd
 except Exception as e:  # noqa: BLE001 - report any import failure
-    emit({"ev": "error", "message": f"jupyter_client is not importable: {e}"})
+    if native and isinstance(e, ModuleNotFoundError) and e.name in ("ipykernel", "jupyter_client"):
+        emit({"ev": "needsipykernel"})
+    else:
+        emit({"ev": "error", "message": f"Jupyter could not start on {sys.executable}: {e}"})
     sys.exit(1)
 
 name = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "python3"
@@ -79,6 +88,10 @@ if specs and name.lower() not in {s["name"].lower() for s in specs}:
 
 try:
     km = KernelManager(kernel_name=name)
+    if native:
+        # A user-wide python3 kernelspec can contain the absolute path of
+        # an unrelated interpreter. Pin this session only, never edit it.
+        km.kernel_spec.argv = make_ipkernel_cmd(executable=sys.executable)
     km.start_kernel(cwd=cwd)
     kc = km.client()
     kc.start_channels()
@@ -94,6 +107,8 @@ def ready():
     except Exception:  # noqa: BLE001
         display = name
     emit({"ev": "ready", "kernel": name, "display": display})
+    if native:
+        emit({"ev": "interpreter", "path": sys.executable})
 
 
 # msg_id of an execute request -> [cell id, execution_count, status]. Only

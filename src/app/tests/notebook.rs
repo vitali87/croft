@@ -369,6 +369,99 @@ fn notebook_kernel_picker_handles_missing_declined_installed_and_manual_select()
     );
 }
 
+#[test]
+fn notebook_missing_ipykernel_offers_only_the_current_env_and_keeps_the_cell() {
+    use crate::notebook_kernel::Event;
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+
+    let (tmp, mut app, path, kernel, _) = notebook_with_kernel("python3");
+    let root = tmp.path();
+    let py = make_venv(root, ".venv");
+    std::fs::write(root.join(".venv/pyvenv.cfg"), "version = 3.13\n").unwrap();
+    let before = app.editor.lines.join("\n");
+    let terminals = app.terminals.len();
+    app.run_command(Command::NotebookRunAll);
+    kernel
+        .send(Event::NeedsIpykernel { python: py.clone() })
+        .unwrap();
+    kernel.send(Event::Exited).unwrap();
+    app.poll_notebook_kernels();
+    assert!(!app.notebook_kernels.contains_key(&path));
+    assert_eq!(app.editor.lines.join("\n"), before);
+    assert!(app.editor.notebook_running.is_empty());
+    assert!(!app.editor.dirty);
+    let picker = app.list_picker.as_ref().expect("a setup choice");
+    assert_eq!(picker.purpose, ListPurpose::NotebookSetup);
+    assert!(picker.title.contains("Missing ipykernel"));
+    assert!(picker.title.contains(".venv/bin/python"));
+    assert_eq!(picker.selected_row().unwrap().id, "choose");
+    assert_eq!(picker.rows[1].id, "install");
+    assert!(picker.rows[1].label.contains(py.to_str().unwrap()));
+    assert_eq!(app.terminals.len(), terminals);
+    // Losing the environment after the offer cannot install elsewhere.
+    std::fs::remove_file(py).unwrap();
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("environment changed"));
+    assert!(app.notebook_install.is_none());
+    assert_eq!(app.terminals.len(), terminals);
+}
+
+#[test]
+fn notebook_system_python_only_offers_the_interpreter_picker_and_escape_is_safe() {
+    use crate::notebook_kernel::Event;
+    use crate::widgets::command_palette::Command;
+    use crate::widgets::list_picker::ListPurpose;
+    for keycode in [KeyCode::Esc, KeyCode::Enter] {
+        let (_tmp, mut app, _, kernel, _) = notebook_with_kernel("python3");
+        app.run_command(Command::NotebookRunAll);
+        kernel
+            .send(Event::NeedsIpykernel {
+                python: PathBuf::from("python3"),
+            })
+            .unwrap();
+        app.poll_notebook_kernels();
+        assert!(app.notebook_install.is_none());
+        assert_eq!(app.list_picker.as_ref().unwrap().rows.len(), 1);
+        app.handle_key(key(keycode, KeyModifiers::NONE)).unwrap();
+        if keycode == KeyCode::Esc {
+            assert!(app.list_picker.is_none());
+        } else {
+            assert_eq!(
+                app.list_picker.as_ref().unwrap().purpose,
+                ListPurpose::PythonInterpreter
+            );
+        }
+        assert!(!app.editor.dirty);
+    }
+}
+
+#[test]
+fn notebook_python_restart_resolves_the_interpreter_in_a_new_session() {
+    use crate::notebook_kernel::Event;
+    use crate::widgets::command_palette::Command;
+    let (tmp, mut app, path, kernel, started) = notebook_with_kernel("python3");
+    let py = tmp.path().join(".venv/bin/python");
+    kernel
+        .send(Event::Ready {
+            kernel: "python3".into(),
+            display: "Python".into(),
+        })
+        .unwrap();
+    kernel.send(Event::Interpreter { path: py }).unwrap();
+    app.poll_notebook_kernels();
+    assert_eq!(
+        app.notebook_kernel_chip().as_deref(),
+        Some(" kernel: .venv/bin/python ")
+    );
+    app.run_command(Command::NotebookRestart);
+    assert_eq!(started.borrow().len(), 1);
+    assert!(app.notebook_kernels[&path].interpreter.is_none());
+}
+
 /// #878: a kernel that fails to start leaves saved outputs and count untouched
 /// and is forgotten for the next run; Restart sends `Restart` to a live kernel
 /// and spawns a new kernel once its bridge is gone; and an unexpected bridge
