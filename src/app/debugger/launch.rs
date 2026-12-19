@@ -132,44 +132,70 @@ impl App {
     /// Configs are re-read here so an edited launch.json applies on the next
     /// F5 without reopening the picker.
     pub(in crate::app) fn start_selected_debug(&mut self) {
-        self.launch_with_unsaved_saved(Self::start_selected_debug_now);
+        self.launch_with_unsaved_saved(|app| app.start_selected_target(false));
     }
 
-    pub(in crate::app) fn start_selected_debug_now(&mut self) {
-        if let Some(name) = self.selected_debug_compound.clone() {
+    /// Launch the selected configuration or compound without breakpoints
+    /// (#1404). With no selection, keep Run's active-file terminal path.
+    pub fn debug_run_without_debugging(&mut self) {
+        if !self.debug.sessions.is_empty() {
+            self.status = "Stop the current session before running without debugging".into();
+            return;
+        }
+        if self.selected_debug_config.is_none() && self.selected_debug_compound.is_none() {
+            self.run_active_file();
+            return;
+        }
+        self.launch_with_unsaved_saved(|app| app.start_selected_target(true));
+    }
+
+    /// Re-read the same target for F5 and Run, carrying the mode with the
+    /// launch through input prompts, setup and pre-launch tasks.
+    fn start_selected_target(&mut self, no_debug: bool) {
+        let missing = if let Some(name) = self.selected_debug_compound.clone() {
             let root = self.active_workspace_root();
             self.debug.compounds = crate::dap::configs::discover_compounds(&root);
-            if let Some(compound) = self
+            if let Some(mut compound) = self
                 .debug
                 .compounds
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
             {
+                compound.no_debug = no_debug;
                 self.launch_compound(&compound);
                 return;
             }
             self.selected_debug_compound = None;
-            self.run_debug.selected_config = None;
-            self.status =
-                format!("Debug compound \"{name}\" no longer exists — debugging the active file");
-            self.start_debug_session();
-            return;
-        }
-        if let Some(name) = self.selected_debug_config.clone() {
+            Some(format!("Debug compound \"{name}\" no longer exists"))
+        } else if let Some(name) = self.selected_debug_config.clone() {
             let root = self.active_workspace_root();
             self.debug.configs = crate::dap::configs::discover_configs(&root);
-            if let Some(cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
+            if let Some(mut cfg) = self.debug.configs.iter().find(|c| c.name == name).cloned() {
+                if no_debug && cfg.request == crate::dap::configs::RequestKind::Attach {
+                    self.debug_error(format!(
+                        "Cannot run \"{name}\" without debugging. Use F5 to attach."
+                    ));
+                    return;
+                }
+                cfg.no_debug = no_debug;
                 self.launch_debug_config(&cfg);
                 return;
             }
-            // The selection outlived its config (file edited/deleted): fall
-            // back to zero-config and say so rather than failing silently.
             self.selected_debug_config = None;
+            Some(format!("Debug configuration \"{name}\" no longer exists"))
+        } else {
+            None
+        };
+        if let Some(message) = missing {
             self.run_debug.selected_config = None;
-            self.status = format!(
-                "Debug configuration \"{name}\" no longer exists — debugging the active file"
-            );
+            if no_debug {
+                // The Run button named a particular target. Do not execute
+                // an unrelated active file after the target disappears.
+                self.debug_error(message);
+                return;
+            }
+            self.status = format!("{message} — debugging the active file");
         }
         self.start_debug_session();
     }
@@ -250,13 +276,18 @@ impl App {
             let command = self
                 .task_command_line_in(&task, root.clone())
                 .unwrap_or_else(|_| task.command.clone());
+            let after = if rc.no_debug {
+                "run starts"
+            } else {
+                "debug starts"
+            };
             self.park_launch_behind(
                 task,
                 root,
                 command,
                 PendingLaunchStep::Resolved(Box::new(rc)),
                 "preLaunchTask",
-                "debug starts",
+                after,
             );
             return;
         }
@@ -318,7 +349,11 @@ impl App {
             }
             return;
         }
-        let breakpoints = self.collect_editor_breakpoints();
+        let breakpoints = if rc.no_debug {
+            std::collections::BTreeMap::new()
+        } else {
+            self.collect_editor_breakpoints()
+        };
         let cwd = rc
             .cwd
             .clone()
@@ -539,15 +574,21 @@ impl App {
         };
         match result {
             Ok(session) => {
+                let no_debug = session.no_debug;
                 self.adopt_debug_session(&name, session, slot);
-                let verb = match rc.request {
-                    RequestKind::Launch => "Debugging",
-                    RequestKind::Attach => "Attached:",
+                let verb = match (rc.request, no_debug) {
+                    (RequestKind::Launch, true) => "Running",
+                    (RequestKind::Launch, false) => "Debugging",
+                    (RequestKind::Attach, _) => "Attached:",
                 };
                 self.run_debug.feedback = Some(format!("{verb} {name}"));
                 self.run_debug.feedback_is_error = false;
                 let lead = with_python_note(format!("{verb} {name}"), launch_note.as_deref());
-                self.status = format!("{lead} — F5 continue · F10 step over · Shift+F5 stop");
+                self.status = if no_debug {
+                    format!("{lead} — Shift+F5 stop")
+                } else {
+                    format!("{lead} — F5 continue · F10 step over · Shift+F5 stop")
+                };
                 self.reveal_debug_view();
                 if launch_note.is_some() {
                     self.debug_console_push(lead);

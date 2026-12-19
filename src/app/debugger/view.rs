@@ -379,6 +379,7 @@ impl App {
     pub(in crate::app) fn refresh_debug_panel(&mut self) {
         let (active, status, rows) = self.build_debug_view();
         self.run_debug.debug_active = active;
+        self.run_debug.no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
         self.run_debug.debug_paused = self
             .debug
             .sessions
@@ -887,10 +888,14 @@ impl App {
         );
     }
 
-    /// The Run/Debug panel button action: debug compiled source (build + lldb),
-    /// or run scripts/executables in a terminal — matching the button's verb.
+    /// The Run/Debug panel button action: when a launch.json configuration or
+    /// compound is selected, run it without debugging (#1404); otherwise debug
+    /// compiled source (build + lldb) or run scripts/executables in a terminal —
+    /// matching the button's verb.
     pub(in crate::app) fn run_debug_button_action(&mut self) {
-        if self.run_debug.run_is_debug {
+        if self.selected_debug_compound.is_some() || self.selected_debug_config.is_some() {
+            self.debug_run_without_debugging();
+        } else if self.run_debug.run_is_debug {
             self.debug_start_or_continue();
         } else {
             self.run_active_file();

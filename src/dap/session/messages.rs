@@ -378,10 +378,13 @@ impl DapSession {
                 // Push breakpoints + configurationDone to the connection that
                 // just initialized (parent or child). `active()` already resolves
                 // to the child once it exists, and to the parent before that.
-                self.push_breakpoints();
-                let t = self.active();
-                let _ = t.send(set_exception_breakpoints_request(&self.exception_filters));
-                let _ = t.send(configuration_done_request());
+                // A `noDebug` session skips every breakpoint request (#1404).
+                if !self.no_debug {
+                    self.push_breakpoints();
+                    let t = self.active();
+                    let _ = t.send(set_exception_breakpoints_request(&self.exception_filters));
+                }
+                let _ = self.active().send(configuration_done_request());
                 self.phase = SessionPhase::Running;
             }
             DapEvent::Stopped { thread_id, reason } => {

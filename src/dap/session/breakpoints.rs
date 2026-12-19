@@ -191,6 +191,9 @@ impl DapSession {
     /// Push every stashed breakpoint set to the active connection (called on
     /// `initialized`).
     pub(super) fn push_breakpoints(&mut self) {
+        if self.no_debug {
+            return;
+        }
         let t = self.active();
         for (path, lines) in &self.breakpoints {
             let _ = t.send(set_breakpoints_request(path, lines));
@@ -203,6 +206,9 @@ impl DapSession {
     /// Replace the function breakpoints (#611), resending at once.
     pub fn set_function_breakpoints(&mut self, names: Vec<String>) {
         self.function_breakpoints = names;
+        if self.no_debug {
+            return;
+        }
         if !matches!(self.phase, SessionPhase::Initializing) {
             let _ = self
                 .active()
@@ -213,6 +219,9 @@ impl DapSession {
     /// Run to Cursor (#611): add a one-stop breakpoint at 1-based `line` of
     /// `path` and resume.
     pub fn run_to_cursor(&mut self, path: &Path, line: u32) {
+        if self.no_debug {
+            return;
+        }
         // A second Run to Cursor before the first stopped withdraws the
         // first one's line, or it would stay behind with no gutter mark.
         if let Some((old, _)) = self.run_to.take()
@@ -254,6 +263,9 @@ impl DapSession {
     }
 
     pub(super) fn push_data_breakpoints(&mut self) {
+        if self.no_debug {
+            return;
+        }
         let ids: Vec<String> = self
             .data_breakpoints
             .iter()
@@ -269,6 +281,9 @@ impl DapSession {
         // Kept current so Run to Cursor can restore exactly this set.
         self.breakpoints
             .insert(path.to_path_buf(), breakpoints.to_vec());
+        if self.no_debug {
+            return;
+        }
         // A pending Run to Cursor in this file keeps its line.
         let set = self.with_run_to(path, breakpoints);
         let _ = self.active().send(set_breakpoints_request(path, &set));

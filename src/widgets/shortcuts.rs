@@ -1142,6 +1142,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             ShortcutEntry {
+                keys: "Alt+F5",
+                description: "Run without debugging",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Shift+F5",
                 description: "Stop the debug session",
                 handler: "",

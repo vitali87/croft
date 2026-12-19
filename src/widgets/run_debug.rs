@@ -546,6 +546,8 @@ pub struct RunDebugPanel {
     /// variables) and sets `debug_active`; the panel then renders the tree
     /// instead of the empty-state Run button.
     pub debug_active: bool,
+    /// A selected configuration is running without debugger controls (#1404).
+    pub no_debug: bool,
     /// Remove-`✕` hit cells for Watch rows painted this frame: `(y, x,
     /// index into the app's expressions, expression)`. Cleared at every tree
     /// render. A click follows the expression (#2753): a remove read before
@@ -628,6 +630,7 @@ impl RunDebugPanel {
             selected_config: None,
             last_config_area: Rect::default(),
             debug_active: false,
+            no_debug: false,
             watch_remove_rects: Vec::new(),
             breakpoints: Vec::new(),
             breakpoint_row_rects: Vec::new(),
@@ -1078,6 +1081,9 @@ impl RunDebugPanel {
             let bottom = inner.y + inner.height;
             let mut x = inner.x + 1;
             for control in DebugControl::toolbar(self.debug_paused) {
+                if self.no_debug && !matches!(control, DebugControl::Stop | DebugControl::Restart) {
+                    continue;
+                }
                 if x + 3 > right && x > inner.x + 1 {
                     x = inner.x + 1;
                     y += 1;
@@ -1657,6 +1663,9 @@ impl RunDebugPanel {
     }
 
     pub fn button_label(&self) -> String {
+        if let Some(name) = &self.selected_config {
+            return format!("Run {name}");
+        }
         match self.active_file.as_ref().and_then(|p| p.file_name()) {
             Some(name) => {
                 // Compiled source builds + launches the debugger; scripts and
@@ -1726,7 +1735,8 @@ impl RunDebugPanel {
         const GAP_AFTER_BODY: u16 = 2;
         const BUTTON_H: u16 = 3;
 
-        let show_button = self.active_file.is_none() || self.runnable;
+        let show_button =
+            self.selected_config.is_some() || self.active_file.is_none() || self.runnable;
         let action_h = if show_button {
             BUTTON_H
         } else {
@@ -1816,14 +1826,18 @@ impl RunDebugPanel {
         if y >= inner.y + inner.height {
             return;
         }
-        let body_text = match self.active_file.as_ref() {
-            Some(_) if self.runnable => {
-                "Press the button below to run the active file in a new terminal."
+        let body_text = if self.selected_config.is_some() {
+            "Press the button below to run the selected configuration without debugging, or press F5 to debug it."
+        } else {
+            match self.active_file.as_ref() {
+                Some(_) if self.runnable => {
+                    "Press the button below to run the active file in a new terminal."
+                }
+                Some(_) => {
+                    "This file can't be run or debugged. Open a Python, Rust, C/C++, or script file."
+                }
+                None => "Open a file that can be run or debugged, then press the button below.",
             }
-            Some(_) => {
-                "This file can't be run or debugged. Open a Python, Rust, C/C++, or script file."
-            }
-            None => "Open a file that can be run or debugged, then press the button below.",
         };
         let body_h = BODY_MAX_H.min(inner.y + inner.height - y);
         let body_x_pad = (inner.width / 12).clamp(1, 4);
@@ -2695,6 +2709,28 @@ mod tests {
         let (sy, sx, sidx, ..) = panel.watch_remove_rects[0];
         assert_eq!(sidx, 1);
         assert_eq!(panel.watch_remove_at(sx, sy, &watches), Some(1));
+    }
+
+    #[test]
+    fn button_label_and_visibility_follow_selected_config() {
+        let mut panel = RunDebugPanel::new();
+        panel.set_active_file(Some(PathBuf::from("/work/README.md")));
+        panel.runnable = false;
+        panel.selected_config = Some(String::from("App (dev)"));
+        assert_eq!(panel.button_label(), "Run App (dev)");
+
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 24,
+        };
+        let mut buf = Buffer::empty(area);
+        panel.draw(&ViewCx::default(), area, &mut buf);
+        assert!(
+            panel.last_button_area.width > 0 && panel.last_button_area.height > 0,
+            "selected launch.json config must show the Run button even on a non-runnable file"
+        );
     }
 
     /// Button labels follow active file and debug mode, config row labels track

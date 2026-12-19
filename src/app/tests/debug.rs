@@ -6765,6 +6765,156 @@ fn run_debug_sidebar_open_config_row_and_file_switch_refresh() {
     );
 }
 
+/// A Run request must not attach to a process or execute the wrong file
+/// after the selected configuration is deleted (#1404).
+#[test]
+fn run_without_debugging_refuses_attach_and_stale_selections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"[{"name":"Remote","type":"debugpy","request":"attach","port":12345}]"#,
+    )
+    .unwrap();
+    let mut app = app_with_open_file(&root, "wrong.py", "pass\n");
+    app.selected_debug_config = Some("Remote".into());
+    let previous = app.terminals.len();
+    app.handle_key(key(KeyCode::F(5), KeyModifiers::ALT))
+        .unwrap();
+    assert!(app.status.contains("Use F5 to attach"), "{}", app.status);
+    assert!(app.debug.sessions.is_empty());
+    std::fs::remove_file(root.join(".vscode/launch.json")).unwrap();
+    assert!(run_palette_row_titled(
+        &mut app,
+        "Debug: Run Without Debugging"
+    ));
+    assert!(app.status.contains("no longer exists"), "{}", app.status);
+    assert_eq!(app.terminals.len(), previous);
+    assert!(app.selected_debug_config.is_none());
+    assert!(app.debug.sessions.is_empty());
+}
+
+/// Run Without Debugging keeps Stop and Restart on the toolbar without
+/// offering pause or step commands to a program running freely.
+#[test]
+fn run_without_debugging_toolbar_keeps_restart_and_stop_only() {
+    use crate::widgets::run_debug::DebugControl;
+    let (_tmp, mut app, _, _) = debug_toolbar_app(false);
+    app.debug.sessions.focused_mut().unwrap().no_debug = true;
+    app.refresh_debug_panel();
+    let _term = draw_terminal(&mut app, 120, 32);
+    for control in DebugControl::toolbar(false) {
+        assert_eq!(
+            debug_control_cell(&app, control).is_some(),
+            matches!(control, DebugControl::Stop | DebugControl::Restart)
+        );
+    }
+    app.debug_pause();
+    assert!(app.status.contains("Pause is unavailable"));
+    app.debug_stop();
+}
+
+/// #1404: with a launch.json configuration selected, the Run button's label
+/// and action (and `Debug: Run Without Debugging`) launch the configuration
+/// with `noDebug: true` and its `args`/`env` instead of running the bare
+/// active file; with no configuration selected, the button still runs the
+/// active file; and a terminated `noDebug` session reports "Run ended"
+/// instead of "Program exited without hitting a breakpoint".
+#[test]
+fn run_without_debugging_follows_selected_config_and_falls_back_to_active_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let app_py = root.join("app.py");
+    std::fs::write(&app_py, "print('hi')\n").unwrap();
+    std::fs::create_dir_all(root.join(".vscode")).unwrap();
+    std::fs::write(
+        root.join(".vscode/tasks.json"),
+        r#"{
+            "version": "2.0.0",
+            "tasks": [{ "label": "prep", "type": "shell", "command": "echo prep" }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        r#"{
+            "version": "0.2.0",
+            "configurations": [{
+                "name": "App (dev)",
+                "type": "debugpy",
+                "request": "launch",
+                "program": "${workspaceFolder}/app.py",
+                "args": ["--port", "8000"],
+                "env": { "APP_MODE": "dev" },
+                "preLaunchTask": "prep",
+                "stopOnEntry": true
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open(&app_py).unwrap();
+    app.set_sidebar_view(SidebarView::RunDebug);
+    assert_eq!(app.run_debug.button_label(), "Run app.py");
+
+    // 1) No config selected -> Run button runs the active file in a terminal.
+    let panes_before = app.terminals.len();
+    app.run_debug_button_action();
+    assert!(
+        app.pending_debug_launch.is_none(),
+        "with no config selected, Run must not start a launch.json launch"
+    );
+    assert!(
+        app.terminals.len() > panes_before,
+        "with no config selected, Run must launch the active file in a terminal"
+    );
+
+    // 2) With "App (dev)" selected -> button says "Run App (dev)" and runs the
+    //    config through the launch.json pipeline with `noDebug: true`.
+    app.selected_debug_config = Some(String::from("App (dev)"));
+    app.refresh_run_debug();
+    assert_eq!(app.run_debug.button_label(), "Run App (dev)");
+
+    app.run_debug_button_action();
+    let parked = app
+        .pending_debug_launch
+        .take()
+        .expect("selected config runs through launch_debug_config and parks on preLaunchTask");
+    let crate::app::PendingLaunchStep::Resolved(rc) = parked.step else {
+        panic!("expected PendingLaunchStep::Resolved");
+    };
+    assert!(rc.no_debug, "Run Without Debugging must set no_debug");
+    assert!(
+        !rc.stop_on_entry,
+        "Run Without Debugging must override stopOnEntry"
+    );
+    assert_eq!(rc.args, ["--port", "8000"]);
+    assert_eq!(rc.env.get("APP_MODE").map(String::as_str), Some("dev"));
+    let req = crate::dap::configs::debugpy_request(&rc, std::path::Path::new("/usr/bin/python3"));
+    assert_eq!(req["arguments"]["noDebug"], true);
+    assert_eq!(
+        req["arguments"]["args"],
+        serde_json::json!(["--port", "8000"])
+    );
+    assert_eq!(req["arguments"]["env"]["APP_MODE"], "dev");
+
+    // 3) Terminating a `noDebug` session reports "Run ended" even when editor
+    //    breakpoints are present (never "Program exited without hitting a breakpoint").
+    app.editor
+        .breakpoints
+        .entry(app_py.clone())
+        .or_default()
+        .insert(1);
+    let mut session = stub_emitting(&[r#"{"seq":1,"type":"event","event":"terminated"}"#]);
+    session.no_debug = true;
+    app.debug.sessions.replace_with("App (dev)", session);
+    poll_until(&mut app, |a| a.debug.sessions.is_empty());
+    assert_eq!(app.run_debug.feedback.as_deref(), Some("Run ended"));
+    assert_eq!(app.status, "Run ended");
+}
+
 /// #1031: stopping in another file (Step Into, breakpoint, exception) opens it
 /// (reusing any open tab across groups, otherwise the preview slot), centers
 /// the stopped line, sets the stop arrow, lets the user switch tabs without

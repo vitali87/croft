@@ -1331,7 +1331,8 @@ impl App {
             return Ok(());
         }
         // Debugger chords (VS Code defaults). F5 start/continue, Shift+F5 stop,
-        // Shift+Cmd+F5 restart, Ctrl+F5 attach to a Python process, F9 toggle
+        // Shift+Cmd+F5 restart, Alt+F5 run without debugging,
+        // Ctrl+F5 attach to a Python process, F9 toggle
         // breakpoint, F10 step over, F11/Shift+F11 step in/out. Cmd is SUPER on
         // macOS, Ctrl on Linux/Termux.
         //
@@ -1349,7 +1350,9 @@ impl App {
             let shift = key.modifiers.contains(KeyModifiers::SHIFT);
             let cmd = key.modifiers.contains(KeyModifiers::SUPER)
                 || key.modifiers.contains(KeyModifiers::CONTROL);
-            if shift && cmd {
+            if key.modifiers == KeyModifiers::ALT {
+                self.debug_run_without_debugging();
+            } else if shift && cmd {
                 self.debug_restart();
             } else if key.modifiers.contains(KeyModifiers::CONTROL)
                 && !shift

@@ -130,6 +130,9 @@ pub struct DebugConfig {
     /// the active one: a compound member named with `"folder"` (#1425)
     /// resolves `${workspaceFolder}` against its own folder.
     pub root: Option<PathBuf>,
+    /// Run Without Debugging (#1404): launch with DAP `noDebug: true`,
+    /// without `stopOnEntry` or breakpoints.
+    pub no_debug: bool,
     raw: Map<String, Value>,
 }
 

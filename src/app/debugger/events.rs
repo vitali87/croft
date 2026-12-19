@@ -446,6 +446,7 @@ impl App {
                     .sessions
                     .focused()
                     .and_then(|s| s.launch_error.clone());
+                let was_no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
                 if let Some(mut gone) = self.debug.sessions.remove(ended) {
                     mirror_open_console_lines(
                         &mut gone.console,
@@ -488,14 +489,21 @@ impl App {
                 let had_breakpoints = !self.editor.breakpoints.is_empty();
                 match launch_error {
                     Some(reason) => {
-                        let msg = format!("Could not start debugging: {reason}");
+                        let msg = if was_no_debug {
+                            format!("Could not start running: {reason}")
+                        } else {
+                            format!("Could not start debugging: {reason}")
+                        };
                         self.status = msg.clone();
                         self.run_debug.feedback = Some(msg);
                         self.run_debug.feedback_is_error = true;
                     }
                     None => {
-                        let msg =
-                            debug_end_message(had_breakpoints, self.debug.ever_stopped).to_string();
+                        let msg = if was_no_debug {
+                            String::from("Run ended")
+                        } else {
+                            debug_end_message(had_breakpoints, self.debug.ever_stopped).to_string()
+                        };
                         // The status bar still read "Debugging x — F5
                         // continue · F10 step over" after the end (#867).
                         // stopAll's own explanation above is left standing,

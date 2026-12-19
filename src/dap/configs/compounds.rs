@@ -77,6 +77,9 @@ pub struct Compound {
     /// The answers given for this launch to its members' `${input:…}`
     /// variables (#1424).
     pub answers: BTreeMap<String, String>,
+    /// Run Without Debugging (#1404): propagate `noDebug: true` to every
+    /// member this compound launches.
+    pub no_debug: bool,
 }
 
 /// Parse the `compounds` array of a launch.json body. Sibling key of
@@ -211,6 +214,7 @@ pub fn parse_compounds(text: &str, source: &'static str) -> Vec<Compound> {
                 unsupported_keys,
                 stop_all,
                 answers: BTreeMap::new(),
+                no_debug: false,
             })
         })
         .collect()
@@ -231,7 +235,7 @@ pub fn resolve_compound(
     configs: &[DebugConfig],
     folders: &[(String, PathBuf)],
 ) -> Result<Vec<DebugConfig>, String> {
-    compound
+    let mut members = compound
         .configurations
         .iter()
         .enumerate()
@@ -273,5 +277,17 @@ pub fn resolve_compound(
                     )
                 })
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()?;
+    if compound.no_debug {
+        for member in &mut members {
+            if member.request == RequestKind::Attach {
+                return Err(format!(
+                    "Cannot run \"{}\" without debugging. Member \"{}\" requires attaching.",
+                    compound.name, member.name
+                ));
+            }
+            member.no_debug = true;
+        }
+    }
+    Ok(members)
 }

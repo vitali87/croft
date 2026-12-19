@@ -167,6 +167,9 @@ impl App {
     /// F6: interrupt a running program so it stops at the current line.
     pub fn debug_pause(&mut self) {
         match self.debug.sessions.focused_mut() {
+            Some(session) if session.no_debug => {
+                self.status = "Pause is unavailable while running without debugging".into();
+            }
             Some(session) => {
                 session.pause();
                 self.status = String::from("Pausing");
@@ -176,12 +179,18 @@ impl App {
     }
 
     /// Restart: tear down the current session and relaunch the active file with
-    /// the same breakpoints.
+    /// the same breakpoints (preserving Run Without Debugging when that is how
+    /// the session started, #1404).
     pub fn debug_restart(&mut self) {
+        let no_debug = self.debug.sessions.focused().is_some_and(|s| s.no_debug);
         if !self.debug.sessions.is_empty() {
             self.debug_stop();
         }
-        self.start_selected_debug();
+        if no_debug {
+            self.debug_run_without_debugging();
+        } else {
+            self.start_selected_debug();
+        }
     }
 
     /// Shift+F5 and Debug: Stop Debugging. The user ending the run is when a

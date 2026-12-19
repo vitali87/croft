@@ -298,6 +298,7 @@ Every choice except the side-bar / panel visibility persists across launches in 
 | Command | Chord | Action |
 |---------|-------|--------|
 | Debug: Select and Start Debugging | palette only | Pick a `launch.json` configuration (or "Debug active file") and start it; `F5` and restart then launch that pick. A compound launches every configuration it names |
+| Debug: Run Without Debugging | `Alt`+`F5` (also the Run button for a selected launch configuration) | Run the selected `launch.json` configuration or compound with `noDebug: true` (same program, args, env, `envFile`, `cwd`, `preLaunchTask` and `postDebugTask`, without breakpoints), or run the active file when none is selected |
 | Debug: Add Configuration… | palette only (also the last row of the picker above) | Build a configuration from prompts: debugger (Python, Rust / C / C++, Go, JavaScript / TypeScript), launch or attach, then each field. Added to `.croft/launch.json` and selected for `F5` |
 | Debug: Restart | `Shift`+`Cmd`+`F5` | Restart the active debug session |
 | Debug: Add Conditional Breakpoint | `Shift`+`F9` | Add or edit a conditional breakpoint at the cursor |
@@ -1015,7 +1016,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 "Debug: Add Configuration…" writes a new entry to `.croft/launch.json`. A `.croft/launch.json` with comments or trailing commas is left alone and the entry is shown for you to paste in; a `.vscode/launch.json` is never touched.
 
-Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`.
+Pick a configuration with "Debug: Select and Start Debugging" or the config row under the Run and Debug panel's button. `F5` and restart launch that pick, and an edited launch.json is re-read on the next `F5`. Use "Debug: Run Without Debugging" (`Alt`+`F5`) or the Run button to launch that selection without breakpoints. Restart keeps the current mode. Attach configurations require `F5`.
 
 Every launch (`F5`, restart, a picked configuration or compound, Debug Test, the Run button) first saves the unsaved editors (VS Code's `debug.saveBeforeStart`), without format on save. A file changed on disk since it was opened is not overwritten; the status line names it.
 

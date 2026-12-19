@@ -399,6 +399,7 @@ impl App {
         self.supersede_waiting_launches();
         self.debug.build = None;
         let total = members.len();
+        let all_no_debug = !members.is_empty() && members.iter().all(|m| m.no_debug);
         let mut started = 0usize;
         let mut building: Vec<String> = Vec::new();
         let mut preparing: Vec<String> = Vec::new();
@@ -501,16 +502,17 @@ impl App {
             );
         }
         let started = started + building.len() + preparing.len();
+        let verb = if all_no_debug { "Running" } else { "Debugging" };
         self.run_debug.feedback = Some(if started == total {
-            format!("Debugging compound {compound}: {running}")
+            format!("{verb} compound {compound}: {running}")
         } else if unrun.is_empty() {
-            format!("Debugging compound {compound}: {running} ({started} of {total} started)")
+            format!("{verb} compound {compound}: {running} ({started} of {total} started)")
         } else {
             // Named, not silent: the member is absent because croft would
             // otherwise debug an unbuilt binary, and the user has to know
             // which one to run themselves.
             format!(
-                "Debugging compound {compound}: {running} ({started} of {total}; {} needs its preLaunchTask run first)",
+                "{verb} compound {compound}: {running} ({started} of {total}; {} needs its preLaunchTask run first)",
                 unrun.join(", ")
             )
         });
@@ -522,7 +524,7 @@ impl App {
             .unwrap_or("?")
             .to_string();
         self.status = format!(
-            "Debugging compound {compound} — {started} session(s), showing {focused} · Shift+F5 stops all"
+            "{verb} compound {compound} — {started} session(s), showing {focused} · Shift+F5 stops all"
         );
     }
 

@@ -312,6 +312,9 @@ pub struct DapSession {
     /// The session attached to a process croft did not start, so ending
     /// it must leave that process running.
     attached: bool,
+    /// Run Without Debugging (#1404): launched with DAP `noDebug: true`, so
+    /// no line, function, data or exception breakpoints are pushed.
+    pub no_debug: bool,
     /// Pytest test-debug session (#1397): auto-continue `SystemExit` stops in
     /// pytest's own entry point (`pytest/__main__.py` / `runpy`) instead of
     /// surfacing a second bogus pause after the failing test finishes.
