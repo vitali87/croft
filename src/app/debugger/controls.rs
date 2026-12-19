@@ -197,6 +197,8 @@ impl App {
     /// `postDebugTask` runs (#250); the internal `debug_stop` a relaunch uses
     /// to replace the set is not, so it lives here rather than in there.
     pub(in crate::app) fn debug_stop_by_user(&mut self) {
+        // A later task completion cannot revive a cancelled launch.
+        self.supersede_waiting_launches();
         let was_running = !self.debug.sessions.is_empty();
         self.debug_stop();
         if was_running {

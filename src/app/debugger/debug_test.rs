@@ -105,11 +105,14 @@ impl App {
                     crate::dap::configs::launch_entries(std::iter::once(root.as_path()), launch).0;
                 let test_config = crate::dap::configs::debug_test_config(&configs);
                 if let Some(cfg) = test_config {
+                    let matches_editor = file.is_some() && self.editor.path == file;
                     let ctx = crate::dap::configs::SubstCtx {
                         workspace_folder: root.clone(),
                         file: file.clone(),
                         inputs: cfg.answers.clone(),
                         folders: self.workspace_folders(),
+                        line_number: matches_editor.then_some(self.editor.cursor_row + 1),
+                        selected_text: matches_editor.then(|| self.editor.selection_text()),
                     };
                     match crate::dap::configs::resolve(cfg, &ctx) {
                         Ok(rc) => {

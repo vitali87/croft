@@ -1654,6 +1654,9 @@ impl App {
         // A task's or fenced block's command ended (#856): (pane uid, exit,
         // duration), settled against its "Running …" status after the sweep.
         let mut runs_ended: Vec<(u64, Option<i32>, std::time::Duration)> = Vec::new();
+        // Finished commands and watch cycles for active `dependsOn` chains (#967).
+        let mut chain_finished: Vec<(u64, String, Option<i32>)> = Vec::new();
+        let mut chain_watches: Vec<(u64, usize)> = Vec::new();
         for t in &self.terminals {
             if let Some(text) = t.take_clipboard_store() {
                 copied = Some(text);
@@ -1663,6 +1666,11 @@ impl App {
             t.set_triggers(self.triggers.clone());
             t.set_watch_set(self.watch_set.clone());
             for (cwd, batch) in t.drain_watch_batches() {
+                // Count errors before the asynchronous path resolution.
+                let errors = batch
+                    .diags()
+                    .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
+                    .count();
                 // A watch task's first build settles the launch parked on
                 // it (#1541): it will never exit to do so.
                 if settled_watch.is_none()
@@ -1670,13 +1678,10 @@ impl App {
                     && p.watch
                     && p.pane == t.uid()
                 {
-                    // Counted before the paths resolve: where the files
-                    // are does not change how many errors the build had.
-                    let errors = batch
-                        .diags()
-                        .filter(|d| d.severity == crate::lsp::manager::DiagnosticSeverity::Error)
-                        .count();
                     settled_watch = Some(errors);
+                }
+                if !self.pending_task_chains.is_empty() {
+                    chain_watches.push((t.uid(), errors));
                 }
                 watch_installs.push((t.uid(), cwd, batch));
             }
@@ -1757,6 +1762,9 @@ impl App {
                     {
                         settled_launch = Some(f.exit);
                     }
+                    if !self.pending_task_chains.is_empty() {
+                        chain_finished.push((t.uid(), f.cmd.clone(), f.exit));
+                    }
                 }
                 // The first command the pane finishes after the run was
                 // typed is the run's, as for a block's output capture.
@@ -1821,7 +1829,8 @@ impl App {
             }
         }
         // A shell that exited ends the run it was awaited for (#912).
-        run_settled |= self.settle_exited_terminals();
+        let exited_panes = self.settle_exited_terminals();
+        run_settled |= !exited_panes.is_empty();
         // A pane that closed will never report its run's end.
         let terminals = &self.terminals;
         self.pane_run_statuses
@@ -1895,6 +1904,12 @@ impl App {
         // Batches whose paths resolved off the UI loop (#1065), installed
         // after this tick's own so a newer one retires them first.
         build_changed |= self.drain_resolved_problems();
+        // Advance or abort active `dependsOn` chains after build scans install
+        // the dependency's PROBLEMS rows (#967).
+        if self.settle_task_chains(&chain_finished, &chain_watches, &exited_panes) {
+            run_settled = true;
+            finished = None;
+        }
         // Captures collect silently (iTerm2's model: the panel is the
         // surface, not the status bar), but still trigger a redraw.
         let had_captures = !captured.is_empty()
@@ -1943,8 +1958,8 @@ impl App {
     /// Any other shell pane closes, as VS Code closes a terminal whose shell
     /// exits, except the last, which waits for a key to start a new shell.
     /// A program pane keeps its `[Process exited]` footer, as before.
-    /// Whether any pane's shell exited.
-    pub(super) fn settle_exited_terminals(&mut self) -> bool {
+    /// Returns every `(pane uid, exit code)` whose shell exited this tick.
+    pub(super) fn settle_exited_terminals(&mut self) -> Vec<(u64, Option<i32>)> {
         let exited: Vec<(u64, Option<i32>)> = self
             .terminals
             .iter_mut()
@@ -1956,6 +1971,9 @@ impl App {
                 run.settle(&mut self.status, |label, dur| {
                     pane_run_outcome(label, code, dur)
                 });
+                continue;
+            }
+            if self.pending_task_chains_hold_pane(uid) {
                 continue;
             }
             let Some(idx) = self.terminals.iter().position(|t| t.uid() == uid) else {
@@ -1981,7 +1999,7 @@ impl App {
                 self.status = format!("{exited}; press a key in it to start a new shell");
             }
         }
-        !exited.is_empty()
+        exited
     }
 
     /// The workspace root a path belongs to, for a notification's title and

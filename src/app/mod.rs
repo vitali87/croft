@@ -61,6 +61,7 @@ mod screencast;
 mod search;
 mod settings;
 pub(crate) mod sidebar_dwell;
+mod task_chains;
 mod terminal_panes;
 mod terminal_tools;
 mod tick;
@@ -107,6 +108,7 @@ use screencast::Screencast;
 use search::*;
 use settings::*;
 use sidebar_dwell::{AUTO_HIDE_DWELL, SidebarDwell};
+use task_chains::{PendingChainLaunch, PendingTaskChain};
 use terminal_panes::*;
 #[cfg(test)]
 use terminal_tools::*;
@@ -3282,6 +3284,9 @@ pub struct App {
     /// (non-zero) when the matching command completes. Replaced by a newer
     /// F5, so only one launch can be pending.
     pending_debug_launch: Option<PendingDebugLaunch>,
+    /// Active tasks.json `dependsOn` chains waiting for dependency tasks to
+    /// finish before starting dependent tasks (#967).
+    pending_task_chains: Vec<PendingTaskChain>,
     /// The `${input:…}` values a launch or task is asking for (#1424).
     input_run: Option<InputRun>,
     /// An attach launch waiting for the user to pick its process (#250):
@@ -4562,6 +4567,7 @@ impl App {
             selected_debug_config: None,
             selected_debug_compound: None,
             pending_debug_launch: None,
+            pending_task_chains: Vec::new(),
             input_run: None,
             pending_attach: None,
             pending_test_debug: None,

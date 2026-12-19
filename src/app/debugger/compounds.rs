@@ -235,12 +235,7 @@ impl App {
             .root
             .clone()
             .unwrap_or_else(|| self.active_workspace_root());
-        let ctx = crate::dap::configs::SubstCtx {
-            workspace_folder: root.clone(),
-            file: self.editor.path.clone(),
-            inputs: cfg.answers.clone(),
-            folders: self.workspace_folders(),
-        };
+        let ctx = self.subst_ctx(root.clone(), cfg.answers.clone());
         let mut rc = match crate::dap::configs::resolve(cfg, &ctx) {
             Ok(rc) => rc,
             Err(e) => {
@@ -315,9 +310,6 @@ impl App {
             .map(|m| m.answers.clone())
             .unwrap_or_default();
         let task = with_answers(task, &answers);
-        let command = self
-            .task_command_line_in(&task, root.clone())
-            .unwrap_or_else(|_| task.command.clone());
         let step = PendingLaunchStep::Members(Box::new(CompoundLaunch {
             members,
             compound,
@@ -326,7 +318,6 @@ impl App {
         self.park_launch_behind(
             task,
             root,
-            command,
             step,
             "compound preLaunchTask",
             "its sessions start",
@@ -334,23 +325,38 @@ impl App {
     }
 
     /// Run `task` in `folder` and park `step` until it is done, as its [`PreLaunchWait`]
-    /// says (#250, #1541). `what` names the task in the status ("preLaunchTask",
+    /// says (#250, #1541). When `task` declares `dependsOn` (or is a
+    /// `dependsOn`-only compound task), runs its dependency chain first and
+    /// only launches if every dependency succeeds (#967).
+    /// `what` names the task in the status ("preLaunchTask",
     /// "compound preLaunchTask") and `starts` says what follows it.
     pub(in crate::app) fn park_launch_behind(
         &mut self,
         task: crate::tasks::Task,
         folder: PathBuf,
-        command: String,
         step: PendingLaunchStep,
-        what: &str,
-        starts: &str,
+        what: &'static str,
+        starts: &'static str,
     ) {
-        let task_label = task.label.clone();
-        let wait = PreLaunchWait::of(&task);
-        let Some(pane) = self.run_project_task_in(task, folder) else {
-            // run_project_task already reported why the pane failed.
-            return;
-        };
+        self.start_task_chain_in(
+            task,
+            folder,
+            Some(PendingChainLaunch { step, what, starts }),
+        );
+    }
+
+    /// The dependencies are done. Wait for the command actually typed,
+    /// even if the user switched editors while its dependencies ran.
+    pub(in crate::app) fn park_started_launch(
+        &mut self,
+        task: &crate::tasks::Task,
+        pane: u64,
+        command: String,
+        launch: PendingChainLaunch,
+    ) {
+        let PendingChainLaunch { step, what, starts } = launch;
+        let task_label = &task.label;
+        let wait = PreLaunchWait::of(task);
         if wait == PreLaunchWait::Untracked {
             // VS Code warns that such a task cannot be tracked; waiting for
             // an exit that never comes is the hang this avoids.
@@ -617,13 +623,9 @@ impl App {
             }
         };
         let task = with_answers(task, &member.answers);
-        let command = self
-            .task_command_line_in(&task, root.clone())
-            .unwrap_or_else(|_| task.command.clone());
         self.park_launch_behind(
             task,
             root,
-            command,
             PendingLaunchStep::Member(Box::new(member)),
             "compound preLaunchTask",
             "debug starts",

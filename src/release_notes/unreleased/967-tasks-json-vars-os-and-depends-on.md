@@ -1,0 +1,1 @@
+fix: Tasks in `.vscode/tasks.json` respect platform overrides, expand editor and file variables, and run `dependsOn` prerequisites in order or in parallel. A missing variable or a failed dependency stops the build (#967).
