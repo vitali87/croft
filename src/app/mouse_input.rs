@@ -2563,7 +2563,6 @@ impl App {
                 if self.bottom_panel_tab == BottomPanelTab::Problems
                     && rect_contains(self.problems.last_area, m.column, m.row)
                 {
-                    use crate::widgets::problems::ProblemHit;
                     // The list's scrollbar jumps on a press and follows a
                     // drag (#2848).
                     if rect_contains(self.problems.last_scrollbar, m.column, m.row) {
@@ -2577,26 +2576,10 @@ impl App {
                     if self.problems.click(m.column, m.row) {
                         return;
                     }
-                    match self.problems.hit_at(m.row) {
-                        Some(ProblemHit::Header(path)) => self.problems.toggle_collapse(&path),
-                        Some(ProblemHit::Diagnostic {
-                            path,
-                            line,
-                            col,
-                            col_utf16,
-                        }) => {
-                            // An LSP diagnostic's column is UTF-16; a build
-                            // tool's is already a character column.
-                            let opened = if col_utf16 {
-                                self.open_at_utf16(&path, line, col)
-                            } else {
-                                self.open_at(&path, line as usize, col as usize)
-                            };
-                            if let Err(e) = opened {
-                                self.status = format!("Open failed: {e}");
-                            }
-                        }
-                        None => self.focus_pane(Pane::Terminal),
+                    if let Some(hit) = self.problems.select_at(m.row) {
+                        self.open_problem_hit(hit);
+                    } else {
+                        self.focus_pane(Pane::Terminal);
                     }
                     return;
                 }

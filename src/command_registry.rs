@@ -344,14 +344,22 @@ commands! {
     GoToNextProblem {
         id: "next_problem",
         title: "Go to Next Problem",
-        // No default chord: F8 is the perf toggle here. Bind one in
-        // keybindings.json, or import VS Code's F8 / Shift+F8.
-        hint: "",
+        hint: "F8",
     }
     GoToPrevProblem {
         id: "previous_problem",
         title: "Go to Previous Problem",
-        hint: "",
+        hint: "Shift+F8",
+    }
+    GoToNextProblemInFile {
+        id: "next_problem_in_file",
+        title: "Go to Next Problem in File",
+        hint: "Alt+F8",
+    }
+    GoToPrevProblemInFile {
+        id: "previous_problem_in_file",
+        title: "Go to Previous Problem in File",
+        hint: "Alt+Shift+F8",
     }
     MergeComplete {
         id: "merge_complete",
@@ -1393,12 +1401,17 @@ commands! {
         title: "Developer: Show Memory Usage",
         hint: "",
     }
+    TogglePerfHud {
+        id: "toggle_performance_hud",
+        title: "Developer: Toggle Performance HUD",
+        hint: "",
+    }
     /// Developer: Toggle Screencast Mode: show the keys pressed, the command
     /// each ran and where a click landed, for a recording.
     ToggleScreencastMode {
         id: "toggle_screencast_mode",
         title: "Developer: Toggle Screencast Mode",
-        hint: "Shift+F8",
+        hint: "Ctrl+Shift+F8",
     }
     RunTestAtCursorWithCoverage {
         id: "run_test_at_cursor_with_coverage",
@@ -3148,7 +3161,7 @@ mod tests {
     /// How many palette commands show no chord on this platform: the ratchet
     /// below holds it there or lower. Kill to End of Line has one on macOS
     /// only, which is the difference between the two.
-    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 274 } else { 275 };
+    const WITHOUT_A_CHORD: usize = if cfg!(target_os = "macos") { 273 } else { 274 };
 
     /// Everything has a shortcut (TENETS.md): every row of the table must
     /// state its hint, and the number with none may only fall. A new command

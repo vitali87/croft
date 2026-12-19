@@ -1232,8 +1232,11 @@ impl App {
                 }
             }
             Cmd::GoToNextChange => self.jump_editor_change(true),
-            Cmd::GoToNextProblem => self.go_to_problem(true),
-            Cmd::GoToPrevProblem => self.go_to_problem(false),
+            Cmd::GoToNextProblem => self.go_to_problem(true, false),
+            Cmd::GoToPrevProblem => self.go_to_problem(false, false),
+            Cmd::GoToNextProblemInFile => self.go_to_problem(true, true),
+            Cmd::GoToPrevProblemInFile => self.go_to_problem(false, true),
+            Cmd::TogglePerfHud => self.perf.toggle(),
             Cmd::GoToPrevChange => self.jump_editor_change(false),
             Cmd::MergePrevConflict => {
                 if self.editor.merge.is_some() {

@@ -1541,6 +1541,102 @@ fn seed_build_rows(app: &mut App, rows: &[(&std::path::Path, u32, u32, &str)]) {
     app.rebuild_problems();
 }
 
+#[test]
+fn f8_steps_through_matching_problems_and_alt_keeps_the_walk_in_one_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a.c");
+    let b = tmp.path().join("b.c");
+    std::fs::write(&a, "int a;\nint b;\nint c;\n").unwrap();
+    std::fs::write(&b, "int d;\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    seed_build_rows(
+        &mut app,
+        &[
+            (&a, 0, 1, "first!"),
+            (&a, 1, 2, "skip"),
+            (&a, 2, 3, "last!"),
+            (&b, 0, 4, "elsewhere"),
+        ],
+    );
+    let step = |app: &mut App, mods| app.handle_key(key(KeyCode::F(8), mods)).unwrap();
+    step(&mut app, KeyModifiers::NONE);
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 1));
+    assert!(app.perf.status_span().is_none());
+    step(&mut app, KeyModifiers::ALT | KeyModifiers::SHIFT);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (2, 3));
+    step(&mut app, KeyModifiers::ALT);
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 1));
+    step(&mut app, KeyModifiers::SHIFT);
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    assert!(!app.screencast.is_on());
+    app.problems.push_filter_char('!');
+    step(&mut app, KeyModifiers::ALT);
+    assert!(app.status.contains("No matching problems in this file"));
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    step(&mut app, KeyModifiers::NONE);
+    assert!(
+        app.status.contains("Problem 1/2") && app.status.contains("first"),
+        "{}",
+        app.status
+    );
+    step(&mut app, KeyModifiers::NONE);
+    assert!(
+        app.status.contains("Problem 2/2") && app.status.contains("last"),
+        "{}",
+        app.status
+    );
+    assert_eq!(app.problems.top_diagnostic().unwrap().1.line, 2);
+    app.run_command(crate::widgets::command_palette::Command::TogglePerfHud);
+    assert!(app.perf.status_span().is_some());
+}
+
+#[test]
+fn problems_down_enter_keeps_focus_for_the_next_jump_and_opens_related_utf16_locations() {
+    use crate::lsp::manager::DiagnosticSeverity::Error;
+    use crate::widgets::problems::{ProblemGroup, ProblemRelated};
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("a.rs");
+    let other = tmp.path().join("b.rs");
+    std::fs::write(&source, "first\nsecond\n").unwrap();
+    std::fs::write(&other, "\u{1f600}abc\n").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.set_bottom_panel_tab(BottomPanelTab::Problems);
+    let mut first = problem(0, Error, "first");
+    first.related.push(ProblemRelated {
+        path: other.clone(),
+        rel_path: "b.rs".into(),
+        line: 0,
+        col: 3,
+        message: "defined here".into(),
+    });
+    app.problems.set_groups(vec![ProblemGroup {
+        path: source.clone(),
+        name: "a.rs".into(),
+        rel_dir: String::new(),
+        items: vec![first, problem(1, Error, "second")],
+    }]);
+    draw(&mut app, 110, 29);
+    let jump = |app: &mut App, direction| {
+        app.handle_key(key(direction, KeyModifiers::NONE)).unwrap();
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.focus == Pane::Terminal);
+        assert_eq!(app.bottom_panel_tab, BottomPanelTab::Problems);
+    };
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.editor.cursor_row, 0);
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+    assert_eq!(app.editor.cursor_col, 2);
+    jump(&mut app, KeyCode::Down);
+    assert_eq!(app.editor.path.as_deref(), Some(source.as_path()));
+    assert_eq!(app.editor.cursor_row, 1);
+    jump(&mut app, KeyCode::Up);
+    assert_eq!(app.editor.path.as_deref(), Some(other.as_path()));
+}
+
 /// Next/Previous Problem walk across files and wrap, handle empty lists and
 /// mid-file carets, step past clamped-EOL and shared positions, visit every
 /// entry once around mixed UTF-16/char columns, and skip missing files (or

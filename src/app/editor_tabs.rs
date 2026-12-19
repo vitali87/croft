@@ -206,7 +206,7 @@ impl App {
     /// entry under the caret is skipped, so repeating the command walks the
     /// list. Works from the terminal pane too, which is the point after a
     /// build: the caret jumps into the editor at the message's position.
-    pub(super) fn go_to_problem(&mut self, forward: bool) {
+    pub(super) fn go_to_problem(&mut self, forward: bool, current_file: bool) {
         use crate::lsp::manager::DiagnosticSeverity;
         let here = self.editor.path.clone();
         let cur = (self.editor.cursor_row as u32, self.editor.cursor_col as u32);
@@ -216,22 +216,28 @@ impl App {
         // into characters, so ordering by converted columns reshuffled a
         // file once it opened, and a step from the remembered entry then
         // passed over the rows that had moved ahead of it.
-        for g in self.problems.groups() {
-            for item in &g.items {
-                // Compare in characters, as the caret counts: an LSP column
-                // is UTF-16, and only the open file's text is at hand.
-                let ccol = if item.col_utf16 && here.as_ref() == Some(&g.path) {
-                    self.editor
-                        .utf16_col_to_char_pub(item.line as usize, item.col)
-                        as u32
-                } else {
-                    item.col
-                };
-                list.push((g.path.clone(), item.clone(), ccol));
+        for (g, item) in self.problems.matching_items() {
+            if current_file && here.as_ref() != Some(&g.path) {
+                continue;
             }
+            // Compare in characters, as the caret counts: an LSP column
+            // is UTF-16, and only the open file's text is at hand.
+            let ccol = if item.col_utf16 && here.as_ref() == Some(&g.path) {
+                self.editor
+                    .utf16_col_to_char_pub(item.line as usize, item.col) as u32
+            } else {
+                item.col
+            };
+            list.push((g.path.clone(), item.clone(), ccol));
         }
         if list.is_empty() {
-            self.status = String::from("No problems");
+            self.status = String::from(if current_file {
+                "No matching problems in this file"
+            } else if self.problems.total_count() != 0 {
+                "No problems match the current filter"
+            } else {
+                "No problems"
+            });
             return;
         }
         let key = |e: &(PathBuf, crate::widgets::problems::ProblemItem, u32)| {
@@ -312,6 +318,7 @@ impl App {
                 }
             }
         };
+        self.problems.reveal_problem(&path, &item);
         self.last_problem_jump = Some((
             path.clone(),
             item.line,
