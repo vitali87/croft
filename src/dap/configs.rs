@@ -46,6 +46,7 @@ pub use debug_test::debug_test_config;
 pub use debug_test::with_debug_test_config;
 #[cfg(test)]
 use debug_test::*;
+#[cfg(test)]
 pub use discovery::discover_compounds;
 pub use discovery::discover_configs;
 pub use discovery::discover_configs_all;
@@ -53,6 +54,7 @@ pub use discovery::discover_configs_all;
 pub use discovery::parse_launch_json;
 pub use discovery::workspace_folders;
 use discovery::*;
+pub use discovery::{WORKSPACE_LAUNCH, launch_entries};
 use env_files::*;
 pub use go::delve_remote_address;
 pub use go::delve_request;

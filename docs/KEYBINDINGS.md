@@ -980,6 +980,10 @@ Breakpoint debugging. Adapters by language:
 
 croft reads **debug configurations** from `.vscode/launch.json` (JSONC) and `.croft/launch.json` (same schema, for repos that don't want a `.vscode/` directory; it also accepts a bare configuration array).
 
+Open a `.code-workspace` file to include its `launch.configurations` and `launch.compounds` alongside the entries from every folder. The picker shows the declaring folder or workspace filename. F5 and Run remember that choice when you change editors. Within one folder, `.croft/launch.json` takes precedence over `.vscode/launch.json`.
+
+A workspace-level launch uses the first folder by default. Use `${workspaceFolder:Frontend}` for a folder named `Frontend` in the workspace file. A folder without a name uses its directory name.
+
 Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-node`, `chrome`/`pwa-chrome`, `msedge`/`pwa-msedge`), `request` (`launch`/`attach`), `program`, `module`, `args`, `env`, `envFile`, `cwd`, `preLaunchTask`, `stopOnEntry`, `port` (node and python attach), and `processId` (lldb attach). Every other field passes through to the adapter.
 
 * `preLaunchTask` matches a Tasks: Run Task label. The launch waits for exit 0, or, for an `"isBackground": true` watch task, for its first build to end with no errors.
@@ -998,7 +1002,7 @@ Mapped fields: `name`, `type` (`python`/`debugpy`, `lldb`/`cppdbg`, `node`/`pwa-
 
 **Compounds** (`"compounds": [{ "name": …, "configurations": [...] }]`) are read from the same file and listed in that picker. Selecting one launches every member as its own debug session; "Debug: Switch Session" moves between them.
 
-* Members may be bare names or `{ "folder", "name" }` objects.
+* A member like `{ "folder": "Frontend", "name": "Run web" }` starts the configuration in the named folder. A bare name looks in the declaring file first. In a workspace compound a bare name can also select a unique folder configuration. If several folders share that name, specify the folder.
 
 * A member that fails to start leaves the others running, and `"stopAll": true` stops the rest when one ends.
 

@@ -1154,13 +1154,13 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
 
     // Stopping with no running session does not trigger postDebugTask.
     let (_tmp, mut app) = app_with_cleanup_task();
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app), None);
 
     // User stop runs postDebugTask once and drains the list.
     app.debug.sessions.push("A", stub_member(false));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     app.debug_stop_by_user();
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
     assert!(app.debug.post_tasks.is_empty(), "it runs once, not again");
@@ -1168,7 +1168,7 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
     // Natural session termination runs postDebugTask too.
     let (_tmp, mut app) = app_with_cleanup_task();
     app.debug.sessions.push("A", stub_member(true));
-    app.debug.post_tasks = vec![String::from("cleanup")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("cleanup"))];
     poll_until_shrinks(&mut app, 1);
     assert!(app.debug.sessions.is_empty());
     assert_eq!(last_task_label(&app).as_deref(), Some("cleanup"));
@@ -1177,7 +1177,7 @@ fn debug_pre_and_post_launch_tasks_and_stale_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.debug.sessions.push("out.py", stub_member(true));
-    app.debug.post_tasks = vec![String::from("missing")];
+    app.debug.post_tasks = vec![(app.active_workspace_root(), String::from("missing"))];
     poll_until_shrinks(&mut app, 1);
     assert!(app.debug.sessions.is_empty());
     assert!(

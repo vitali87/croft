@@ -4,6 +4,14 @@
 
 use super::*;
 
+/// The primary root, optional initial editor and explicitly opened file.
+/// An explicit one-folder workspace differs from an ordinary directory.
+type WorkspaceLaunch = (
+    PathBuf,
+    Option<PathBuf>,
+    Option<crate::workspace::WorkspaceFile>,
+);
+
 /// Split the `PATH` argument into the workspace root and the file to open in
 /// the editor. Handing croft a *file* opens it, rooted at the current
 /// directory when that contains it (`croft src/main.rs`, #943) and at its
@@ -13,7 +21,7 @@ use super::*;
 pub(super) fn resolve_workspace(
     path: &Path,
     open_file: Option<PathBuf>,
-) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> {
+) -> Result<WorkspaceLaunch> {
     let cwd = std::env::current_dir().context("reading the current directory")?;
     resolve_workspace_from(path, open_file, &cwd)
 }
@@ -135,7 +143,7 @@ pub(super) fn resolve_workspace_from(
     path: &Path,
     open_file: Option<PathBuf>,
     cwd: &Path,
-) -> Result<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> {
+) -> Result<WorkspaceLaunch> {
     let joined = cwd.join(path);
     let path = match joined.canonicalize() {
         Ok(p) => p,
@@ -146,25 +154,24 @@ pub(super) fn resolve_workspace_from(
             if let Some((parent, name)) = new_file_in_existing_dir(&joined, &e) {
                 let root = file_workspace_root(&parent, cwd);
                 let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
-                return Ok((root, open_file.or(Some(parent.join(name))), Vec::new()));
+                return Ok((root, open_file.or(Some(parent.join(name))), None));
             }
             return Err(e).with_context(|| format!("resolving workspace path {}", path.display()));
         }
     };
     if path.is_dir() {
         let open_file = open_file.map(|f| resolve_open_file(f, &path, cwd));
-        return Ok((path, open_file, Vec::new()));
+        return Ok((path, open_file, None));
     }
     // A VS Code-compatible workspace file (#163): the first folder is the
     // primary root, the rest join as workspace folders — the file defines
     // the set exactly, so the automatic per-primary store is not merged.
     if crate::workspace::is_workspace_file(&path) {
-        let folders = crate::workspace::parse_workspace_file(&path)
+        let workspace = crate::workspace::read_workspace_file(&path)
             .map_err(|e| anyhow::anyhow!("workspace file: {e}"))?;
-        let mut it = folders.into_iter();
-        let primary = it.next().expect("parse guarantees at least one folder");
+        let primary = workspace.folders[0].clone();
         let open_file = open_file.map(|f| resolve_open_file(f, &primary, cwd));
-        return Ok((primary, open_file, it.collect()));
+        return Ok((primary, open_file, Some(workspace)));
     }
     let parent = path
         .parent()
@@ -172,5 +179,5 @@ pub(super) fn resolve_workspace_from(
         .to_path_buf();
     let root = file_workspace_root(&parent, cwd);
     let open_file = open_file.map(|f| resolve_open_file(f, &root, cwd));
-    Ok((root, open_file.or(Some(path)), Vec::new()))
+    Ok((root, open_file.or(Some(path)), None))
 }

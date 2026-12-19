@@ -292,7 +292,7 @@ fn resolve_workspace_handles_directories_files_new_files_and_code_workspaces() {
     // Directory stays the workspace root.
     let (root, open, folders) = resolve_workspace(dir.path(), None).unwrap();
     assert_eq!((root, open), (canon.clone(), None));
-    assert!(folders.is_empty());
+    assert!(folders.is_none());
 
     // Existing file roots at its parent and opens itself, unless `--open-file` overrides it.
     let file = dir.path().join("pitch_deck.tex");
@@ -309,7 +309,7 @@ fn resolve_workspace_handles_directories_files_new_files_and_code_workspaces() {
     let (root, open, folders) =
         resolve_workspace_from(Path::new("notes.md"), None, dir.path()).unwrap();
     assert_eq!((root, open), (canon.clone(), Some(canon.join("notes.md"))));
-    assert!(folders.is_empty());
+    assert!(folders.is_none());
     let (root, open, _) = resolve_workspace(&dir.path().join("todo.txt"), None).unwrap();
     assert_eq!((root, open), (canon.clone(), Some(canon.join("todo.txt"))));
     assert!(!canon.join("notes.md").exists(), "nothing created on disk");
@@ -340,7 +340,21 @@ fn resolve_workspace_handles_directories_files_new_files_and_code_workspaces() {
     let (root, open, folders) = resolve_workspace(&ws_file, None).unwrap();
     assert_eq!(root, a.canonicalize().unwrap(), "first folder is primary");
     assert_eq!(open, None, "a workspace file is not an open-file");
-    assert_eq!(folders, [b.canonicalize().unwrap()]);
+    let definition = folders.unwrap();
+    assert_eq!(definition.path, ws_file.canonicalize().unwrap());
+    assert_eq!(definition.folders, [root, b.canonicalize().unwrap()]);
+
+    // A file with just one folder still owns a launch block, and must
+    // not pick up the primary directory's saved secondary folders.
+    std::fs::write(
+        &ws_file,
+        r#"{"folders":[{"name":"Server","path":"alpha"}],"launch":{"compounds":[]}}"#,
+    )
+    .unwrap();
+    let (primary, _, opened) = resolve_workspace(&ws_file, None).unwrap();
+    let opened = opened.unwrap();
+    assert_eq!(opened.names[&primary], "Server");
+    assert!(opened.launch.unwrap()["compounds"].is_array());
 
     let bad = dir.path().join("bad.code-workspace");
     std::fs::write(&bad, "{ nope").unwrap();

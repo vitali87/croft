@@ -192,6 +192,7 @@ impl App {
     pub(in crate::app) fn forget_workspace_launches(&mut self) {
         self.forget_parked_setup_launches();
         self.selected_debug_config = None;
+        self.debug.selected_origin = None;
         self.selected_debug_compound = None;
         self.run_debug.selected_config = None;
         if self.sidebar_view == SidebarView::RunDebug {

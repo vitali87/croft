@@ -91,6 +91,9 @@ pub(super) struct DebugState {
     /// launch.json configurations discovered for the picker (#250); refreshed
     /// on every picker open so edits are picked up without a restart.
     pub(super) configs: Vec<crate::dap::configs::DebugConfig>,
+    /// F5 and Run re-read the exact file and root chosen in the picker.
+    /// Names alone can refer to different programs in different folders.
+    pub(super) selected_origin: Option<(PathBuf, &'static str)>,
     /// The configuration **Debug: Add Configuration…** is building (#250),
     /// between its steps.
     pub(super) config_draft: Option<crate::dap::configs::ConfigDraft>,
@@ -105,8 +108,9 @@ pub(super) struct DebugState {
     pub(super) stop_all: bool,
     /// The `postDebugTask`s of the configurations launched into the current
     /// run (#250), run once each when the run ends: the user stops it, or
-    /// the last session terminates. A new launch starts a fresh list.
-    pub(super) post_tasks: Vec<String>,
+    /// the last session terminates. Each task stays in its declaring
+    /// folder, even if a second folder has one with the same label.
+    pub(super) post_tasks: Vec<(PathBuf, String)>,
     /// The running compound's name, kept past launch so the report rebuilt
     /// when one member ends can still say which compound is live (#567).
     pub(super) compound: Option<String>,
@@ -163,6 +167,7 @@ impl DebugState {
             temp_note: None,
             sessions: Default::default(),
             configs: Vec::new(),
+            selected_origin: None,
             config_draft: None,
             compounds: Vec::new(),
             stop_all: false,
@@ -247,7 +252,7 @@ pub(super) enum LaunchSlot {
 pub(super) enum InputThen {
     Launch(Box<crate::dap::configs::DebugConfig>),
     Compound(Box<crate::dap::configs::Compound>),
-    Task(Box<crate::tasks::Task>),
+    Task(Box<crate::tasks::Task>, PathBuf),
 }
 
 /// How a launch waits on its `preLaunchTask` (#1541), as VS Code does.

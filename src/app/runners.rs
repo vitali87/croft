@@ -1032,11 +1032,12 @@ impl App {
     /// `refs`, and its file's `inputs` to `defs` (#1424).
     pub(super) fn task_inputs(
         &self,
+        root: &Path,
         label: &str,
         refs: &mut Vec<String>,
         defs: &mut Vec<crate::dap::configs::LaunchInput>,
     ) {
-        let tasks = crate::tasks::discover_tasks(&self.active_workspace_root());
+        let tasks = crate::tasks::discover_tasks(root);
         let Some(task) = tasks.into_iter().find(|t| t.label == label) else {
             return;
         };
@@ -1097,8 +1098,8 @@ impl App {
                     compound.answers = run.answers;
                     self.launch_compound(&compound);
                 }
-                InputThen::Task(task) => {
-                    self.run_project_task(with_answers(*task, &run.answers));
+                InputThen::Task(task, root) => {
+                    self.run_project_task_for_folder(with_answers(*task, &run.answers), root);
                 }
             }
             return;
@@ -1129,7 +1130,7 @@ impl App {
                 self.open_list_picker(picker, "");
             }
             InputKind::Command { command } => {
-                let task = matches!(run.then, InputThen::Task(_));
+                let task = matches!(run.then, InputThen::Task(..));
                 self.input_run = None;
                 let msg = format!(
                     "${{input:{}}} runs the command \"{command}\", which croft cannot run",
@@ -1181,11 +1182,12 @@ impl App {
     /// The line `run_project_task` types for `task`: tasks.json variables
     /// expanded against the active workspace and file. The preLaunchTask
     /// gate matches the pane's finished command against this same line.
+    #[cfg(test)]
     pub(super) fn task_command_line(&self, task: &crate::tasks::Task) -> Result<String, String> {
         self.task_command_line_in(task, self.active_workspace_root())
     }
 
-    /// [`Self::task_command_line`] against the workspace folder `root`: a
+    /// The task command against the workspace folder `root`: a
     /// compound member's preLaunchTask from another folder (#1425) expands
     /// `${workspaceFolder}` to that folder, not the active one.
     pub(super) fn task_command_line_in(
@@ -1208,6 +1210,15 @@ impl App {
     /// correlate the task's FinishedCommand (the preLaunchTask gate, #250);
     /// `None` when no pane could be started (already reported in `status`).
     pub fn run_project_task(&mut self, task: crate::tasks::Task) -> Option<u64> {
+        self.run_project_task_for_folder(task, self.active_workspace_root())
+    }
+
+    /// Keep the declaring folder while asking for task inputs (#1425).
+    pub(super) fn run_project_task_for_folder(
+        &mut self,
+        task: crate::tasks::Task,
+        root: PathBuf,
+    ) -> Option<u64> {
         // Its `${input:…}` values first (#1424); the task runs once they
         // are answered.
         let refs = task.input_refs();
@@ -1222,7 +1233,7 @@ impl App {
                 &refs,
                 &defs,
                 &answers,
-                InputThen::Task(Box::new(task.clone())),
+                InputThen::Task(Box::new(task.clone()), root.clone()),
             ) {
                 Ok(true) => {}
                 Ok(false) => return None,
@@ -1232,7 +1243,6 @@ impl App {
                 }
             }
         }
-        let root = self.active_workspace_root();
         self.run_project_task_in(task, root)
     }
 

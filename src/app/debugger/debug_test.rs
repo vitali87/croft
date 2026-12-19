@@ -96,7 +96,13 @@ impl App {
                     crate::dap::session::pytest_debug_launch_request(&project_py, &root, &name);
                 // A launch.json config for debugging tests (#1398) brings
                 // its env, cwd, args and debugpy settings, as in VS Code.
-                let configs = crate::dap::configs::discover_configs(&root);
+                let workspace = self.workspace_definition();
+                let launch = workspace
+                    .as_ref()
+                    .and_then(|w| w.launch.as_ref())
+                    .map(|launch| (root.as_path(), launch));
+                let configs =
+                    crate::dap::configs::launch_entries(std::iter::once(root.as_path()), launch).0;
                 let test_config = crate::dap::configs::debug_test_config(&configs);
                 if let Some(cfg) = test_config {
                     let ctx = crate::dap::configs::SubstCtx {
