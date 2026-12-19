@@ -12,6 +12,7 @@ pub(in crate::app) fn push_variable_rows(
     rows: &mut Vec<crate::widgets::run_debug::DebugRow>,
     session: &crate::dap::session::DapSession,
     expanded: &std::collections::HashSet<i64>,
+    parent_ref: i64,
     vars: &[crate::dap::session::Variable],
     indent: u8,
 ) {
@@ -23,6 +24,7 @@ pub(in crate::app) fn push_variable_rows(
             indent,
             kind: DebugRowKind::Variable {
                 reference: v.variables_ref,
+                parent_ref,
                 expandable,
                 expanded: is_open,
                 name: v.name.clone(),
@@ -32,7 +34,14 @@ pub(in crate::app) fn push_variable_rows(
             },
         });
         if is_open && let Some(children) = session.variables.get(&v.variables_ref) {
-            push_variable_rows(rows, session, expanded, children, indent.saturating_add(1));
+            push_variable_rows(
+                rows,
+                session,
+                expanded,
+                v.variables_ref,
+                children,
+                indent.saturating_add(1),
+            );
         }
     }
 }
@@ -144,6 +153,17 @@ impl App {
                 }) {
                     self.run_debug.row_cursor = Some(parent);
                     self.run_debug.scroll_row_cursor_into_view();
+                }
+            }
+            KeyCode::F(2) | KeyCode::Enter if matches!(row.kind, DebugRowKind::Variable {expandable, ..} if !expandable || key.code == KeyCode::F(2)) => {
+                if let Some((_, MenuAction::SetDebugVariable { target, value })) = self
+                    .debug_row_menu(idx)
+                    .into_iter()
+                    .find(|(_, action)| matches!(action, MenuAction::SetDebugVariable { .. }))
+                {
+                    self.open_set_debug_variable_prompt(target, value);
+                } else {
+                    self.status = String::from("This debugger cannot change the selected variable");
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => match row.kind {
@@ -402,7 +422,14 @@ impl App {
                 continue;
             }
             if let Some(vars) = session.variables.get(&scope.variables_ref) {
-                push_variable_rows(&mut rows, session, &self.debug.expanded, vars, 2);
+                push_variable_rows(
+                    &mut rows,
+                    session,
+                    &self.debug.expanded,
+                    scope.variables_ref,
+                    vars,
+                    2,
+                );
             }
         }
         rows.push(DebugRow {
@@ -526,6 +553,8 @@ impl App {
         };
         match &row.kind {
             DebugRowKind::Variable {
+                parent_ref,
+                name,
                 value,
                 evaluate_name,
                 ..
@@ -545,6 +574,19 @@ impl App {
                     items.push((
                         String::from("Add to Watch"),
                         MenuAction::AddDebugWatch(expr.clone()),
+                    ));
+                }
+                if let Some(target) =
+                    self.debug.sessions.focused().and_then(|s| {
+                        s.variable_target(*parent_ref, name, evaluate_name.as_deref())
+                    })
+                {
+                    items.push((
+                        String::from("Set Value"),
+                        MenuAction::SetDebugVariable {
+                            target,
+                            value: value.clone(),
+                        },
                     ));
                 }
                 items
@@ -617,6 +659,35 @@ impl App {
             .collect::<Vec<_>>()
             .join("\n");
         self.status = self.copy_where_pasted(&text).status("call stack");
+    }
+
+    /// Re-fetch paused scopes/variables, watches, and inline values after a
+    /// side-effecting REPL evaluation or `setVariable`/`setExpression` (#976).
+    pub(in crate::app) fn refresh_paused_inspection(&mut self) {
+        if let Some(session) = self
+            .debug
+            .sessions
+            .focused_mut()
+            .filter(|s| s.phase == crate::dap::session::SessionPhase::Stopped)
+        {
+            session.refresh_variables(&self.debug.expanded);
+            self.refresh_watches();
+            self.refresh_inline_values();
+        }
+    }
+
+    /// Start editing the adapter's current value, with the text selected.
+    pub(in crate::app) fn open_set_debug_variable_prompt(
+        &mut self,
+        target: crate::dap::session::VariableTarget,
+        value: String,
+    ) {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        let title = format!("Set value for {}", target.name);
+        self.open_input_prompt(
+            InputPrompt::new(InputPurpose::SetDebugVariable(target), title, "new value")
+                .with_value(value),
+        );
     }
 
     /// The Run/Debug panel button action: debug compiled source (build + lldb),

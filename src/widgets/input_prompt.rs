@@ -214,6 +214,9 @@ pub enum InputPurpose {
     /// Add a debugger watch expression (#112): submitting appends it to the
     /// App's watch list and re-evaluates at the current stop.
     AddWatch,
+    /// Set a paused debugger variable's value via DAP `setVariable` /
+    /// `setExpression` (#976).
+    SetDebugVariable(crate::dap::session::VariableTarget),
     /// First-run consent for an extension-contributed viewer (#485 review):
     /// the same gate a sidecar passes, since both spawn a program from a
     /// manifest. Carries the viewer's key and the file, so allowing resumes
