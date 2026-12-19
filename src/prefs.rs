@@ -288,12 +288,11 @@ pub struct Prefs {
     /// because a project may supply its own compiler executable.
     #[serde(default)]
     pub problems_project_scope: String,
-    /// What a gcc/clang-shaped build message counts its column in:
-    /// `display` (screen cells, a tab running to the next multiple of 8;
-    /// gcc 11 and newer), `byte` (clang, older gcc) or `char`. Unrecognised
-    /// or empty reads as `display`. It decides where "Go to Problem" and a
-    /// click in PROBLEMS put the caret on a line with a tab or a non-ASCII
-    /// character.
+    /// Column units for GCC/Clang-style build messages. `auto` (default)
+    /// recognises Clang and older versioned GCC as byte-based. Other
+    /// compilers use display cells with tab stops at 8. Use `byte`, `display`,
+    /// `char` or `utf16` for a compiler hidden by a build wrapper. An explicit
+    /// `-fdiagnostics-column-unit` flag on the command takes precedence.
     #[serde(default)]
     pub build_column_unit: String,
     /// Default whitespace handling for new diff views: `off` (every byte

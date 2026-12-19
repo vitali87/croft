@@ -228,6 +228,7 @@ impl App {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let mut rows = self.matchers.scan_batch(&stdout, label);
             rows.extend(self.matchers.scan_batch(&stderr, label));
+            crate::build_matchers::identify_columns(rows.iter_mut(), label, self.build_column_unit);
             if rows.is_empty() && !out.status.success() {
                 let why = Self::first_meaningful_line(&stderr)
                     .or_else(|| Self::first_meaningful_line(&stdout))
