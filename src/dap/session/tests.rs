@@ -82,9 +82,15 @@ while True:
 /// attach-aware disconnect payloads (#1414, #1519).
 #[test]
 fn start_requests_build_adapter_launch_test_and_disconnect_payloads() {
-    let py = launch_request(Path::new("/w/app.py"), Path::new("/v/bin/python"), false);
+    let py = launch_request(
+        Path::new("/w/scripts/load.py"),
+        Path::new("/v/bin/python"),
+        Path::new("/w"),
+        false,
+    );
     assert_eq!(py["command"], "launch");
-    assert_eq!(py["arguments"]["program"], "/w/app.py");
+    assert_eq!(py["arguments"]["program"], "/w/scripts/load.py");
+    assert_eq!(py["arguments"]["cwd"], "/w");
     assert_eq!(py["arguments"]["python"][0], "/v/bin/python");
     assert_eq!(py["arguments"]["request"], "launch");
     assert_eq!(py["arguments"]["justMyCode"], true, "F5 on the active file");

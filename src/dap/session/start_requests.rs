@@ -276,8 +276,14 @@ pub fn pytest_debug_launch_request(python: &Path, cwd: &Path, name: &str) -> Val
     })
 }
 
-/// Build the `launch` request body for a Python program under `interpreter`.
-pub fn launch_request(program: &Path, interpreter: &Path, stop_on_entry: bool) -> Value {
+/// Start the active Python file in its workspace folder. Omitting `cwd`
+/// would let debugpy start in the script's own directory (#1407).
+pub fn launch_request(
+    program: &Path,
+    interpreter: &Path,
+    cwd: &Path,
+    stop_on_entry: bool,
+) -> Value {
     json!({
         "type": "request",
         "command": "launch",
@@ -285,6 +291,7 @@ pub fn launch_request(program: &Path, interpreter: &Path, stop_on_entry: bool) -
             "request": "launch",
             "program": program.to_string_lossy(),
             "python": [interpreter.to_string_lossy()],
+            "cwd": cwd.to_string_lossy(),
             "console": "internalConsole",
             "stopOnEntry": stop_on_entry,
             // See `pytest_debug_launch_request` (#1519).

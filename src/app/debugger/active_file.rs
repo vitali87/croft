@@ -9,14 +9,9 @@ impl App {
     /// which directory the PTY should `chdir` to. Returns `None` for
     /// extensions we don't know how to run.
     ///
-    /// For Python files the resolver walks from the file's directory up to
-    /// (and including) `workspace_root`, picking the first `.venv/bin/python`,
-    /// `venv/bin/python`, or `.env/bin/python` it finds. The cwd is set to
-    /// the directory that owns the venv so relative imports, `.env` reads,
-    /// and any path-relative work the script does line up with how the user
-    /// would run it from their own shell. With no venv anywhere on the
-    /// path the resolver falls back to the system `python3` and the file's
-    /// own directory.
+    /// Python Run and F5 use the workspace folder that owns the file as
+    /// their working directory (#1407). A nearer virtual environment can
+    /// change the interpreter without changing how relative paths resolve.
     pub(in crate::app) fn run_spec_for(file: &Path, workspace_root: &Path) -> Option<RunSpec> {
         let ext = file
             .extension()
@@ -26,34 +21,14 @@ impl App {
         let file_str = file.to_string_lossy().into_owned();
         let file_dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         if matches!(ext.as_str(), "py" | "pyi" | "pyw") {
-            // An explicit workspace interpreter choice overrides in-tree venvs (#1373).
-            if let Some(py) = crate::python_env::explicit_interpreter(workspace_root) {
-                return Some(RunSpec {
-                    program: py.to_string_lossy().into_owned(),
-                    args: vec![file_str],
-                    cwd: workspace_root.to_path_buf(),
-                });
-            }
-            if let Some((py, venv_dir)) = find_python_venv(&file_dir, workspace_root) {
-                return Some(RunSpec {
-                    program: py.to_string_lossy().into_owned(),
-                    args: vec![file_str],
-                    cwd: venv_dir,
-                });
-            }
-            if let Some(py) = crate::python_env::discovered_interpreter(workspace_root)
-                .or_else(crate::python_env::user_default_interpreter)
-            {
-                return Some(RunSpec {
-                    program: py.to_string_lossy().into_owned(),
-                    args: vec![file_str],
-                    cwd: workspace_root.to_path_buf(),
-                });
-            }
+            // Match F5's interpreter order. Leave PATH lookup to the PTY
+            // when there is no selected, discovered or configured Python.
+            let python = crate::python_env::resolve_python_for(&file_dir, workspace_root, None)
+                .unwrap_or_else(|| PathBuf::from("python3"));
             return Some(RunSpec {
-                program: String::from("python3"),
+                program: python.to_string_lossy().into_owned(),
                 args: vec![file_str],
-                cwd: file_dir,
+                cwd: workspace_root.to_path_buf(),
             });
         }
         let runner: &str = match ext.as_str() {
@@ -136,7 +111,7 @@ impl App {
 
     /// Debug the Python file at `path` under debugpy: the adapter runs from
     /// croft's debug venv, built on a job the first time (#2803), and the
-    /// program under the interpreter Run would use.
+    /// program under the interpreter and in the workspace folder Run would use.
     pub(in crate::app) fn start_python_debug_session(&mut self, path: &Path) {
         let debug_root = self
             .roots
