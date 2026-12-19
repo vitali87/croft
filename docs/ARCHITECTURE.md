@@ -330,6 +330,7 @@ src/
 │   ├── screencast.rs    Screencast Mode (Shift+F8): the keys pressed, the command each ran and the cell a click hit, drawn over the frame for a recording
 │   ├── search.rs        the Search view and Replace All, Search Editor tabs, the find/replace bar (also over diffs and logs), Quick Open, and Switch Header/Source
 │   ├── settings.rs      the Settings editor and hub, live and per-language settings, watching config files, snippets, file associations and encodings, the Keyboard Shortcuts editor and the F1 overlay, the theme picker and profiles
+│   ├── shortcut_capture.rs    Keyboard Shortcuts recording, conflict preview, confirmation and reset
 │   ├── sidebar_dwell.rs side bar auto-hide's grace delay: how long focus must stay away before the side bar collapses
 │   ├── terminal_panes.rs terminal panes: split, layout, collapse, maximize and rail, reorder, profiles, rename, notes, close and undo, saving and restoring the panel, redraw tracking, recordings, bells and exits, labels and pane buttons
 │   ├── terminal_tools.rs typing into terminals (key encoding, broadcast, paste confirm, redaction, timestamps), find, quick select, copy mode, command history and decorations, CAPTURES, links and inline suggestions
@@ -1710,7 +1711,7 @@ Background work that runs off the UI thread and hands back one result, which the
 
 ### keymap.rs
 
-User key bindings from `~/.config/croft/keybindings.json`. It parses chord strings (ctrl/alt/shift/cmd/mod + key) into normalized Chords mapped to palette Command ids.
+User key bindings from `~/.config/croft/keybindings.json`. It maps a normalized `Shortcut` (one chord, or two starting with `mod+k`) to a palette command id. The shortcut recorder checks user bindings and built-in hints before offering to reassign a key. It rechecks the file on Enter and preserves comments and pane-specific overrides when updating the JSONC array.
 
 **User chords are consulted at the top of `handle_key`, ahead of the built-in chords** — only off the terminal, and only for modifier/function-key chords.
 

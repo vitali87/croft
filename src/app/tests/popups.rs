@@ -1268,7 +1268,7 @@ fn message_card_key_ownership_macro_exclusion_and_shortcut_capture() {
         );
         app.shortcut_capture = Some(ShortcutCapture::Confirming {
             cmd: Command::TransformUpper,
-            chord,
+            chord: crate::keymap::Shortcut::single(crate::keymap::Chord::from_event(chord)),
             owners: vec![Command::ToggleLineComment],
         });
         app.show_error_card("Error", "something failed");

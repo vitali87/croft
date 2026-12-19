@@ -158,7 +158,7 @@ Per platform:
 | `Cmd+K` `Shift+H` | Show outgoing calls: everything the function at the caret calls; each entry jumps to its definition |
 | `Cmd+K` `Shift+U` | Show supertypes: the classes, traits or interfaces the type at the caret extends or implements |
 | `Cmd+K` `Shift+D` | Show subtypes: the types that extend or implement the one at the caret |
-| `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor: search every command, choose one and press the new chord; croft writes it to `keybindings.json`. Also in Settings |
+| `Cmd+K` `Cmd+S` | Keyboard Shortcuts editor. Choose a command, press a shortcut, then press Enter to save or Esc to cancel. Also in Settings |
 | `Cmd+K` `Shift+F` | Open the Search sidebar's query and results as a Search Editor tab; `Enter` or `F12` on a result line opens the match |
 | `Cmd+K` `Shift+R` | Search Editor: Rerun: search again with the tab's `# Query:` header |
 | `Cmd+K` `Shift+G` | Toggle inline AI suggestions (off by default). `Tab` accepts the ghost text, `Ctrl+Right` its next word, `Ctrl+Down` its next line, `Esc` dismisses. Uses the `croft pair` model or `ANTHROPIC_API_KEY` |
@@ -239,7 +239,9 @@ Per platform:
 
 * `Cmd+K` `Shift+U` / `Shift+D` need a language server with type hierarchy (clangd, gopls, jdtls and others).
 
-* Keyboard Shortcuts editor: shows each command's shortcut (yours or the default). A change keeps your comments in `keybindings.json` and works at once.
+* The Keyboard Shortcuts editor shows each command's shortcut and which command would lose it. Enter confirms the change and Esc cancels it. Changes take effect immediately and keep your comments in `keybindings.json`.
+* To record a sequence, press Cmd+K (Ctrl+K on Linux), then the second key. For example, `mod+k mod+x` in `keybindings.json` uses the platform modifier for each key.
+* Delete on a `(yours)` row removes the displayed binding and restores any default. Backspace also resets the row when the search box is empty.
 
 * Search Editor uses VS Code's `.code-search` layout; several can stay open at once. Rerun uses the header's flags, includes and excludes too, and runs in the background.
 

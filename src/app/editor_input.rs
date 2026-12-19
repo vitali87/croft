@@ -2630,6 +2630,10 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_paste(&mut self, s: &str) {
+        if self.shortcut_capture.take().is_some() {
+            self.status = String::from("Shortcut unchanged");
+            return;
+        }
         let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());

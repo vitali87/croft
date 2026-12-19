@@ -60,6 +60,7 @@ mod scm;
 mod screencast;
 mod search;
 mod settings;
+mod shortcut_capture;
 pub(crate) mod sidebar_dwell;
 mod terminal_panes;
 mod terminal_tools;
@@ -190,8 +191,7 @@ struct BookmarkTarget {
 }
 
 /// Recording a new shortcut in the Keyboard Shortcuts editor (#612): one
-/// value for both phases, so the second replaces the first and the two can
-/// never be pending at once.
+/// value owns input until a shortcut is confirmed or cancelled.
 #[derive(Clone, Debug)]
 enum ShortcutCapture {
     /// The next keystroke is `cmd`'s new chord, if it comes within
@@ -200,12 +200,16 @@ enum ShortcutCapture {
         cmd: crate::widgets::command_palette::Command,
         since: std::time::Instant,
     },
-    /// The recorded chord is taken (#1482): Enter gives it to `cmd`, taking
-    /// it from every command in `owners` (a built-in chord can be shared by
-    /// several); any other key keeps both shortcuts as they were.
+    /// The leader cannot be assigned by itself.
+    Second {
+        cmd: crate::widgets::command_palette::Command,
+        leader: crate::keymap::Chord,
+        since: std::time::Instant,
+    },
+    /// Confirm even a free shortcut before changing the file.
     Confirming {
         cmd: crate::widgets::command_palette::Command,
-        chord: KeyEvent,
+        chord: crate::keymap::Shortcut,
         owners: Vec<crate::widgets::command_palette::Command>,
     },
 }
