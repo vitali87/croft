@@ -326,6 +326,19 @@ impl App {
             self.ui_hover.clear();
             return;
         }
+        // The Show Thinking window covers the editor: what lies under it is
+        // not hovered, so no tooltip rises through it.
+        if self
+            .thinking_popup
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.ui_hover.clear();
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
+            return;
+        }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
         // swapped pre-baked image only when the hovered icon actually changes,
         // so a pointer drifting within one icon (or anywhere else) costs
