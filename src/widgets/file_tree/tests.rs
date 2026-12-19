@@ -841,6 +841,28 @@ fn git_decorations_and_ignored_dimming_rules() {
     );
 }
 
+/// A symlink to a folder is listed as a folder, so it opens; a link to a file
+/// and a dangling link stay files.
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_folder_is_a_folder() {
+    let (tmp, tree) = fixture();
+    let root = tmp.path();
+    std::os::unix::fs::symlink("src", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("main.rs", root.join("flink")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join("dangling")).unwrap();
+    let is_dir = |n: &str| {
+        tree.read_entries(root)
+            .into_iter()
+            .find(|(p, _)| p.file_name().is_some_and(|f| f == n))
+            .map(|(_, d)| d)
+    };
+    assert_eq!(is_dir("link"), Some(true));
+    assert_eq!(is_dir("flink"), Some(false));
+    assert_eq!(is_dir("dangling"), Some(false));
+    assert_eq!(is_dir("src"), Some(true));
+}
+
 /// #371: while scrubbing, a row absent from the commit's tree dims its
 /// name; present files and folders, the root row, and another root the
 /// listing never covered keep the normal foreground.
@@ -1646,8 +1668,8 @@ fn compact_folders_split_on_refresh_and_survive_collapsed_refresh_and_reveal() {
 }
 
 /// A folder whose only entry is a symlink back to itself does not fold
-/// into a loop: a symlink is listed as itself, never as a folder, so
-/// the chain stops there.
+/// into a loop: a symlink opens as a folder but never folds into its
+/// parent's row, so the chain stops there.
 #[cfg(unix)]
 #[test]
 fn a_symlink_back_to_its_folder_does_not_fold() {

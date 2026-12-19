@@ -14,10 +14,12 @@ impl FileTree {
             .flat_map(|rd| rd.filter_map(Result::ok))
             .map(|e| {
                 let p = e.path();
-                let is_dir = e
-                    .file_type()
-                    .map(|ft| ft.is_dir())
-                    .unwrap_or_else(|_| p.is_dir());
+                // A symlink to a folder is a folder (it opens); a dangling or
+                // file link stays a file.
+                let is_dir = match e.file_type() {
+                    Ok(ft) if !ft.is_symlink() => ft.is_dir(),
+                    _ => p.is_dir(),
+                };
                 (p, is_dir)
             })
             .filter(|(p, _)| !self.exclude.excludes(&self.root, p))
@@ -26,7 +28,7 @@ impl FileTree {
 
     /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
     /// entries of the folder it ends on: from its top folder, fold in each
-    /// folder that is the only entry of the one above. Only a listed row
+    /// folder that is the only entry of the one above (a symlink never folds: it may lead back). Only a listed row
     /// folds (on expand, as VS Code resolves single-child folders), at one
     /// listing per level, what expanding each would have cost. A workspace
     /// root never folds: it heads its section.
@@ -40,6 +42,7 @@ impl FileTree {
         while self.compact_folders
             && self.nodes[idx].depth > 0
             && let [(only, true)] = entries.as_slice()
+            && !only.is_symlink()
         {
             let only = only.clone();
             entries = self.read_entries(&only);
