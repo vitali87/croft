@@ -41,6 +41,7 @@ impl InnerChannel {
         Some(Self {
             stream,
             reader: FrameReader::new(),
+            pending_control_requests: Default::default(),
             dead: false,
             socket: socket.to_path_buf(),
             presence: presence_path(socket),
@@ -67,10 +68,22 @@ impl InnerChannel {
                 }
                 Ok(n) => {
                     for frame in self.reader.push(&buf[..n]) {
-                        if let Frame::Control(Control::Typing { id }) = frame
-                            && typists.last() != Some(&id)
-                        {
-                            typists.push(id);
+                        match frame {
+                            Frame::Control(Control::Typing { id }) => {
+                                if typists.last() != Some(&id) {
+                                    typists.push(id);
+                                }
+                            }
+                            Frame::Control(Control::ControlRequested { id, name }) => {
+                                if !self
+                                    .pending_control_requests
+                                    .iter()
+                                    .any(|(existing, _)| *existing == id)
+                                {
+                                    self.pending_control_requests.push_back((id, name));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -99,6 +112,27 @@ impl InnerChannel {
             Control::Revoke { id }
         };
         let ok = write_frame_blocking(&mut self.stream, &encode_control_frame(&control));
+        self.dead |= !ok;
+        ok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn control_request_queued(&self) -> bool {
+        !self.pending_control_requests.is_empty()
+    }
+
+    /// Offer one request at a time. Leave the rest queued while a picker
+    /// or another dialog is using the keyboard.
+    pub fn next_control_request(&mut self) -> Option<(u64, String)> {
+        self.pending_control_requests.pop_front()
+    }
+
+    /// Notify participant `id` that its write-control request was denied (#1044).
+    pub fn deny_control(&mut self, id: u64) -> bool {
+        let ok = write_frame_blocking(
+            &mut self.stream,
+            &encode_control_frame(&Control::DenyControl { id }),
+        );
         self.dead |= !ok;
         ok
     }

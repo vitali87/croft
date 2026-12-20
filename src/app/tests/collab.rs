@@ -179,6 +179,115 @@ fn session_presence_tracks_participant_carets_and_roster_status() {
     }
 }
 
+/// #1044: when a read-only participant requests write control, the inner croft
+/// surfaces a Grant / Deny picker to the control holder on `poll_session_typing`.
+#[test]
+fn readonly_control_request_opens_grant_deny_picker_for_holder() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ctrl-req.mux.sock");
+    let token = "holder-prompt-token";
+    let sock_srv = socket.clone();
+    let server = std::thread::spawn(move || {
+        crate::session_host::serve_with_token(&sock_srv, None, &[String::from("/bin/cat")], token)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !crate::session::is_alive(&socket) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(crate::session::is_alive(&socket));
+
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.session_channel = crate::session_host::InnerChannel::connect(&socket, token);
+    assert!(app.session_channel.is_some());
+
+    // Connect holder then read-only browser guest.
+    let connect_client = |name: &str| {
+        let mut s = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        s.write_all(&crate::session_host::encode_control_frame(
+            &crate::session_host::Control::Hello {
+                name: name.to_string(),
+                cols: 80,
+                rows: 24,
+                version: String::new(),
+                client_id: String::new(),
+            },
+        ))
+        .unwrap();
+        // Receipt of SelfRole proves that the host has seated this
+        // connection. Never race two greetings on separate client threads.
+        use std::io::Read;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = crate::session_host::FrameReader::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0);
+            if reader.push(&buf[..n]).into_iter().any(|frame| {
+                matches!(
+                    frame,
+                    crate::session_host::Frame::Control(
+                        crate::session_host::Control::SelfRole { .. }
+                    )
+                )
+            }) {
+                break;
+            }
+        }
+        s
+    };
+    let mut owner = connect_client("owner");
+    let mut guest = connect_client("browser");
+
+    // A request must not intercept typing in another dialog or
+    // disappear while that dialog is open.
+    app.open_command_palette();
+    guest
+        .write_all(&crate::session_host::encode_control_frame(
+            &crate::session_host::Control::RequestControl,
+        ))
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !app
+        .session_channel
+        .as_ref()
+        .unwrap()
+        .control_request_queued()
+    {
+        assert!(std::time::Instant::now() < deadline, "request was lost");
+        app.poll_session_typing();
+        assert!(app.list_picker.is_none());
+        assert!(app.command_palette.is_some());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    app.command_palette = None;
+    assert!(app.poll_session_typing());
+    let picker = app
+        .list_picker
+        .as_ref()
+        .expect("control request must open Grant/Deny picker for holder");
+    assert_eq!(
+        picker.purpose,
+        crate::widgets::list_picker::ListPurpose::SessionParticipantAction
+    );
+    assert!(
+        picker.title.contains("browser wants write control"),
+        "{}",
+        picker.title
+    );
+    assert!(picker.rows[0].id.starts_with("deny:"));
+    assert!(picker.rows.iter().any(|r| r.id.starts_with("grant:")));
+    assert_eq!(picker.rows.len(), 2);
+
+    // Clean exit.
+    owner
+        .write_all(&crate::session_host::encode_bytes_frame(&[0x04]))
+        .unwrap();
+    let _ = server.join();
+}
+
 /// Headless end-to-end of the Phase D live wiring (#56, #1379): two Apps on
 /// the same workspace (an owner and a solo guest) connected through a real
 /// relay socket. The guest bootstraps the owner's buffer, edits flow both ways

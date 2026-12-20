@@ -168,6 +168,71 @@ pub(super) fn stdin_readable_within(wait: Duration) -> bool {
     (unsafe { libc::poll(&mut pfd, 1, ms) }) > 0
 }
 
+/// Per-client read-only banner state painted over row 1 for terminal clients
+/// that do not hold write control (#1044).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadOnlyOverlay {
+    Hidden,
+    ReadOnly,
+    Rejected,
+    Pending,
+    Denied,
+}
+
+impl ReadOnlyOverlay {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "",
+            Self::ReadOnly => {
+                " View only · Ctrl+K A / Cmd+K A request control · Ctrl+K Shift+Q detach "
+            }
+            Self::Rejected => " View only (key ignored) — Cmd+K A / Ctrl+K A to request control ",
+            Self::Pending => " View only · Control requested · Waiting for the holder ",
+            Self::Denied => " View only · Request denied · Ctrl+K A or Cmd+K A to ask again ",
+        }
+    }
+
+    fn emphasized(self) -> bool {
+        matches!(self, Self::Rejected | Self::Denied)
+    }
+}
+
+/// ANSI escape sequence painting a one-line read-only badge right-aligned on
+/// row 1 while preserving cursor position and SGR state (`ESC 7` / `ESC 8`).
+/// Empty when `overlay == ReadOnlyOverlay::Hidden` or `cols == 0` (#1044).
+pub(super) fn read_only_overlay_seq(cols: u16, overlay: ReadOnlyOverlay) -> Vec<u8> {
+    if overlay == ReadOnlyOverlay::Hidden || cols == 0 {
+        return Vec::new();
+    }
+    let max_cols = usize::from(cols);
+    let bar_width = max_cols.min(74);
+    let mut text = String::new();
+    let mut used = 0usize;
+    for ch in overlay.label().chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > bar_width {
+            break;
+        }
+        text.push(ch);
+        used += w;
+    }
+    if text.is_empty() {
+        return Vec::new();
+    }
+    // Repaint the entire strip, even when a shorter message replaces
+    // the initial hint. Leave the rest of the shared row untouched.
+    text.extend(std::iter::repeat_n(' ', bar_width - used));
+    let start_col = max_cols - bar_width + 1;
+    let style = if overlay.emphasized() {
+        // Bold dark text on bright amber background for rejected/denied feedback.
+        "1;30;103"
+    } else {
+        // Dark text on amber background for passive view-only indicator.
+        "30;43"
+    };
+    format!("\x1b7\x1b[1;{start_col}H\x1b[{style}m{text}\x1b[0m\x1b8").into_bytes()
+}
+
 /// Pump the attach, reconnecting across host swaps (#238): a HostSwap frame
 /// means the host is re-execing into the updated binary and the socket
 /// stays bound, so the EOF that follows is a handover, not a session end.
@@ -176,9 +241,20 @@ pub(super) fn stdin_readable_within(wait: Duration) -> bool {
 pub(super) fn attach_client_loop(socket: &Path, stream: &mut UnixStream) -> Result<PumpOutcome> {
     let tx = Arc::new(Mutex::new(stream.try_clone().context("cloning socket")?));
     let detaching = Arc::new(AtomicBool::new(false));
+    let read_only = Arc::new(AtomicBool::new(false));
+    let term_cols = Arc::new(std::sync::atomic::AtomicU16::new(
+        crossterm::terminal::size().map_or(80, |(c, _)| c),
+    ));
     let mut first_attach = true;
     loop {
-        match attach_client_pump(stream, &tx, &detaching, first_attach)? {
+        match attach_client_pump(
+            stream,
+            &tx,
+            &detaching,
+            &read_only,
+            &term_cols,
+            first_attach,
+        )? {
             // A detach that raced the swap wins: the stdin forwarder has
             // already stopped, so a successor connection would only hang.
             PumpOutcome::HostSwapped if detaching.load(Ordering::SeqCst) => {
@@ -212,9 +288,54 @@ pub(super) fn reconnect_after_swap(socket: &Path) -> Option<UnixStream> {
     None
 }
 
+/// A PTY read can stop *inside* a character, colour, title or image.
+/// Inserting the banner there would corrupt both streams. Track only
+/// the boundary, never buffer a (potentially huge) graphics payload.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OutputBoundary {
+    #[default]
+    Text,
+    Utf8(u8),
+    Escape,
+    Charset,
+    Csi,
+    StringData,
+}
+
+impl OutputBoundary {
+    fn advance(&mut self, bytes: &[u8]) {
+        use OutputBoundary::*;
+        // ESC resets the state from anywhere. For a full repaint we
+        // usually only need to look at the final cursor movement.
+        let bytes = match memchr::memrchr(0x1b, bytes) {
+            Some(last) => &bytes[last..],
+            None if *self == Text => &bytes[bytes.len().saturating_sub(4)..],
+            None => bytes,
+        };
+        for &byte in bytes {
+            *self = match (*self, byte) {
+                // ST ends a string via Escape followed by '\\'. CAN
+                // and SUB abandon the current control sequence.
+                (_, 0x1b) => Escape,
+                (_, 0x18 | 0x1a) | (StringData, 0x07) => Text,
+                (StringData, _) | (Escape, b']' | b'P' | b'_' | b'^' | b'X') => StringData,
+                (Escape, b'[') => Csi,
+                (Escape | Charset, 0x20..=0x2f) => Charset,
+                (Csi, 0x00..=0x3f) => Csi,
+                (Utf8(n), 0x80..=0xbf) if n > 1 => Utf8(n - 1),
+                (_, 0xc2..=0xdf) => Utf8(1),
+                (_, 0xe0..=0xef) => Utf8(2),
+                (_, 0xf0..=0xf4) => Utf8(3),
+                _ => Text,
+            };
+        }
+    }
+}
+
 /// Writes the session's screen bytes to this client's terminal, removing
 /// underline colours on the way when the terminal cannot read them (#2661).
 pub(super) struct ScreenWriter {
+    boundary: OutputBoundary,
     strip: Option<(crate::color_depth::UnderlineColorFilter, Vec<u8>)>,
 }
 
@@ -229,11 +350,13 @@ impl ScreenWriter {
 
     pub(super) fn new(underline_colors: bool) -> Self {
         Self {
+            boundary: OutputBoundary::default(),
             strip: (!underline_colors).then(Default::default),
         }
     }
 
     pub(super) fn write(&mut self, out: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        self.boundary.advance(bytes);
         match &mut self.strip {
             None => out.write_all(bytes),
             Some((filter, scratch)) => {
@@ -244,15 +367,31 @@ impl ScreenWriter {
         }
         .context("writing to terminal")
     }
+
+    pub(super) fn flush_with_overlay(
+        &self,
+        out: &mut impl Write,
+        cols: u16,
+        overlay: ReadOnlyOverlay,
+    ) -> Result<()> {
+        if overlay != ReadOnlyOverlay::Hidden && self.boundary == OutputBoundary::Text {
+            out.write_all(&read_only_overlay_seq(cols, overlay))
+                .context("writing read-only overlay")?;
+        }
+        out.flush().context("flushing terminal")
+    }
 }
 
 pub(super) fn attach_client_pump(
     stream: &mut UnixStream,
     tx: &Arc<Mutex<UnixStream>>,
     detaching: &Arc<AtomicBool>,
+    read_only: &Arc<AtomicBool>,
+    term_cols: &Arc<std::sync::atomic::AtomicU16>,
     first_attach: bool,
 ) -> Result<PumpOutcome> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+    term_cols.store(cols, Ordering::Relaxed);
     tx.lock()
         .unwrap()
         .write_all(&encode_control_frame(&Control::Hello {
@@ -271,6 +410,7 @@ pub(super) fn attach_client_pump(
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let mut reader = FrameReader::new();
     let mut server_version: Option<String> = None;
+    let mut initial_control: Option<bool> = None;
     {
         let mut buf = [0u8; 65536];
         let phase_deadline = Instant::now() + SERVER_HELLO_DEADLINE;
@@ -290,6 +430,9 @@ pub(super) fn attach_client_pump(
                         match frame {
                             Frame::Control(Control::ServerHello { version }) => {
                                 server_version = Some(version);
+                            }
+                            Frame::Control(Control::SelfRole { control, .. }) => {
+                                initial_control = Some(control);
                             }
                             Frame::Control(Control::Exit { code }) => {
                                 return Ok(PumpOutcome::Exit(code));
@@ -375,6 +518,7 @@ pub(super) fn attach_client_pump(
     if first_attach {
         let tx = Arc::clone(tx);
         let detaching = Arc::clone(detaching);
+        let read_only = Arc::clone(read_only);
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin().lock();
             let mut buf = [0u8; 16384];
@@ -404,17 +548,27 @@ pub(super) fn attach_client_pump(
                         break;
                     }
                     Ok(n) => {
-                        let (bytes, detach) = chord.feed(&buf[..n]);
+                        let ro = read_only.load(Ordering::Relaxed);
+                        let (bytes, action) = chord.feed_with_role(&buf[..n], ro);
                         forward(&bytes);
-                        if detach {
-                            detaching.store(true, Ordering::SeqCst);
-                            let mut stream = tx.lock().unwrap();
-                            let _ = stream.write_all(&encode_control_frame(&Control::Detach));
-                            // Leave without waiting for the host to hang up:
-                            // a wedged host never would. The pump's read sees
-                            // the EOF and reports the detach.
-                            let _ = stream.shutdown(std::net::Shutdown::Both);
-                            break;
+                        match action {
+                            ChordAction::None => {}
+                            ChordAction::RequestControl => {
+                                let _ = tx
+                                    .lock()
+                                    .unwrap()
+                                    .write_all(&encode_control_frame(&Control::RequestControl));
+                            }
+                            ChordAction::Detach => {
+                                detaching.store(true, Ordering::SeqCst);
+                                let mut stream = tx.lock().unwrap();
+                                let _ = stream.write_all(&encode_control_frame(&Control::Detach));
+                                // Leave without waiting for the host to hang up:
+                                // a wedged host never would. The pump's read sees
+                                // the EOF and reports the detach.
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                                break;
+                            }
                         }
                     }
                 }
@@ -428,6 +582,7 @@ pub(super) fn attach_client_pump(
     // ponytail: poll, swap for signal_hook if 200ms ever reads as lag.
     if first_attach {
         let tx = Arc::clone(tx);
+        let term_cols = Arc::clone(term_cols);
         let mut last = (cols, rows);
         std::thread::spawn(move || {
             loop {
@@ -437,6 +592,7 @@ pub(super) fn attach_client_pump(
                 };
                 if size != last {
                     last = size;
+                    term_cols.store(size.0, Ordering::Relaxed);
                     let frame = encode_control_frame(&Control::Resize {
                         cols: size.0,
                         rows: size.1,
@@ -458,10 +614,16 @@ pub(super) fn attach_client_pump(
     // The inner croft draws underline colours for every client (#2661);
     // this client removes them when its own terminal cannot read them.
     let mut screen = ScreenWriter::for_this_terminal();
+    let mut overlay = if initial_control == Some(false) {
+        ReadOnlyOverlay::ReadOnly
+    } else {
+        ReadOnlyOverlay::Hidden
+    };
+    read_only.store(overlay != ReadOnlyOverlay::Hidden, Ordering::Relaxed);
     for bytes in pending.drain(..) {
         screen.write(&mut out, &bytes)?;
     }
-    out.flush().context("flushing terminal")?;
+    screen.flush_with_overlay(&mut out, term_cols.load(Ordering::Relaxed), overlay)?;
     // The connection closing without an Exit frame: this client detached
     // itself, was disconnected, or the host died (#679).
     let closed = || {
@@ -491,9 +653,27 @@ pub(super) fn attach_client_pump(
         };
         for frame in reader.push(&buf[..n]) {
             match frame {
-                Frame::Bytes(bytes) => {
-                    screen.write(&mut out, &bytes)?;
-                    out.flush().context("flushing terminal")?;
+                Frame::Bytes(bytes) => screen.write(&mut out, &bytes)?,
+                Frame::Control(Control::SelfRole { control, .. }) => {
+                    read_only.store(!control, Ordering::Relaxed);
+                    overlay = if control {
+                        ReadOnlyOverlay::Hidden
+                    } else {
+                        ReadOnlyOverlay::ReadOnly
+                    };
+                }
+                Frame::Control(Control::InputRejected) if overlay != ReadOnlyOverlay::Hidden => {
+                    if overlay != ReadOnlyOverlay::Pending {
+                        overlay = ReadOnlyOverlay::Rejected;
+                    }
+                }
+                Frame::Control(Control::ControlRequestPending)
+                    if overlay != ReadOnlyOverlay::Hidden =>
+                {
+                    overlay = ReadOnlyOverlay::Pending;
+                }
+                Frame::Control(Control::ControlDenied) if overlay != ReadOnlyOverlay::Hidden => {
+                    overlay = ReadOnlyOverlay::Denied;
                 }
                 Frame::Control(Control::Exit { code }) => return Ok(PumpOutcome::Exit(code)),
                 // The host is re-execing into an updated binary (#238): the
@@ -516,8 +696,9 @@ pub(super) fn attach_client_pump(
                 }
                 // Other roster changes surface inside the inner croft (which
                 // polls the presence sidecar), not in this thin pump.
-                _ => {}
+                _ => continue,
             }
+            screen.flush_with_overlay(&mut out, term_cols.load(Ordering::Relaxed), overlay)?;
         }
     }
 }

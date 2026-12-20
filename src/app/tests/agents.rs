@@ -111,6 +111,7 @@ fn collab_participant_actions_rows_and_caret_colors() {
         ("grant:3", Some((ParticipantVerb::Grant, 3))),
         ("revoke:0", Some((ParticipantVerb::Revoke, 0))),
         ("kick:12", Some((ParticipantVerb::Kick, 12))),
+        ("deny:5", Some((ParticipantVerb::Deny, 5))),
         ("grant:", None),
         ("promote:1", None),
         ("grant", None),
