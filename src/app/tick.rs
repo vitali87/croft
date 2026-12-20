@@ -372,7 +372,7 @@ fn tick_debugger_and_tests(app: &mut App) -> bool {
     let dap_changed = app.poll_dap() | app.poll_debug_build() | app.poll_debug_setups();
     let tests_changed = app.test_worker.drain(&mut app.testing)
         | app.drain_pending_test_debug()
-        | app.drain_pending_cargo_launch()
+        | app.drain_pending_program_launch()
         | app.say_why_test_runs_ended();
     // One notification per red run (#358), from the latch the panel
     // sets when a run ends, never per test case.

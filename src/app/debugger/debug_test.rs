@@ -172,6 +172,13 @@ impl App {
             Some(crate::testing::worker::Runner::Go) => {
                 self.start_delve_test_session(&root, &name, breakpoints);
             }
+            Some(crate::testing::worker::Runner::Dotnet) => {
+                // No session starts here either (#373).
+                self.disarm_failure_breakpoint();
+                self.status = String::from(
+                    "Debugging .NET tests from the gutter is not wired yet — use the play glyph or a launch.json config",
+                );
+            }
             Some(crate::testing::worker::Runner::Vitest | crate::testing::worker::Runner::Jest) => {
                 // No session will start, so the armed breakpoint has nothing
                 // to be cleaned up by (#373).

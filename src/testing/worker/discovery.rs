@@ -113,6 +113,19 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
                     .collect()
             })
         }
+        // `dotnet test --list-tests` builds and enumerates xUnit/NUnit/MSTest
+        // cases without executing them (#2021).
+        Runner::Dotnet => {
+            let in_list = std::cell::Cell::new(false);
+            let args = crate::testing::dotnet::discover_args();
+            let cmd = dotnet_cmd(root, &args);
+            run_streaming(tx, cmd, |line| {
+                let mut inside = in_list.get();
+                let found = crate::testing::dotnet::parse_list_line(&mut inside, line);
+                in_list.set(inside);
+                found.map(not_run).into_iter().collect()
+            })
+        }
         // Tests are files; listing them needs no CLI, and cannot fail.
         Runner::Codeql => {
             let packs = crate::testing::codeqltest::test_packs(root, &codeql_markers());

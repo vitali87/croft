@@ -89,6 +89,59 @@ pub(crate) fn go_dir_off_path_in(path_var: Option<&OsStr>, homes: &[PathBuf]) ->
     go_in(path_var, homes)?.parent().map(Path::to_path_buf)
 }
 
+/// Where .NET installers put `dotnet` when croft's `PATH` lacks it (#2021):
+/// the official macOS/Linux installer folders, Homebrew, and `$HOME/.dotnet`
+/// (added dynamically in [`dotnet_homes`]).
+const DOTNET_SYSTEM_HOMES: [&str; 4] = [
+    "/usr/local/share/dotnet",
+    "/usr/share/dotnet",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+];
+
+fn dotnet_homes() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = std::env::var_os("DOTNET_ROOT") {
+        dirs.push(PathBuf::from(root));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(home).join(".dotnet"));
+    }
+    dirs.extend(DOTNET_SYSTEM_HOMES.into_iter().map(PathBuf::from));
+    dirs
+}
+
+/// The `dotnet` CLI every .NET feature uses (#2021): the Testing view's
+/// `dotnet test`, `dotnet
+/// build` before debugging, and Run Active File (`dotnet run`).
+pub(crate) fn dotnet() -> Option<PathBuf> {
+    dotnet_in(std::env::var_os("PATH").as_deref(), &dotnet_homes())
+}
+
+/// [`dotnet`] on the `PATH` value `path_var`, then in `homes`.
+pub(crate) fn dotnet_in(path_var: Option<&OsStr>, homes: &[PathBuf]) -> Option<PathBuf> {
+    let on_path = path_var.map(std::env::split_paths).into_iter().flatten();
+    first_in("dotnet", on_path.chain(homes.iter().cloned()))
+}
+
+/// The folder of the `dotnet` [`dotnet`] finds, when croft's own `PATH` does
+/// not reach it: `csharp-ls` invokes MSBuild / `dotnet` itself, so it gets
+/// this folder on its child `PATH` (#2021).
+pub(crate) fn dotnet_dir_off_path() -> Option<PathBuf> {
+    dotnet_dir_off_path_in(std::env::var_os("PATH").as_deref(), &dotnet_homes())
+}
+
+/// [`dotnet_dir_off_path`] on the `PATH` value `path_var`, with `homes`.
+pub(crate) fn dotnet_dir_off_path_in(
+    path_var: Option<&OsStr>,
+    homes: &[PathBuf],
+) -> Option<PathBuf> {
+    if on_path_in("dotnet", path_var).is_some() {
+        return None;
+    }
+    dotnet_in(path_var, homes)?.parent().map(Path::to_path_buf)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -173,5 +226,31 @@ mod tests {
         file(&on_path.join("go"), 0o755);
         assert_eq!(go_dir_off_path_in(Some(&path_var), &homes), None);
         assert_eq!(go_dir_off_path_in(None, &[]), None);
+    }
+
+    /// #2021: `dotnet` is found on PATH first, then in its installer homes,
+    /// and a `dotnet` off PATH is surfaced for child processes such as `csharp-ls`.
+    #[test]
+    fn dotnet_is_found_on_path_then_in_installer_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (on_path, official) = (tmp.path().join("bin"), tmp.path().join("dotnet"));
+        std::fs::create_dir_all(&on_path).unwrap();
+        file(&official.join("dotnet"), 0o755);
+        let path_var = std::env::join_paths([&on_path]).unwrap();
+        let homes = [official.clone()];
+        assert_eq!(
+            dotnet_in(Some(&path_var), &homes),
+            Some(official.join("dotnet"))
+        );
+        assert_eq!(
+            dotnet_dir_off_path_in(Some(&path_var), &homes),
+            Some(official)
+        );
+        file(&on_path.join("dotnet"), 0o755);
+        assert_eq!(
+            dotnet_in(Some(&path_var), &homes),
+            Some(on_path.join("dotnet"))
+        );
+        assert_eq!(dotnet_dir_off_path_in(Some(&path_var), &homes), None);
     }
 }

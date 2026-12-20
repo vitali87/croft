@@ -3283,11 +3283,11 @@ pub struct App {
     /// name rides along for the launch. Drained per tick; a second request
     /// while one is pending is refused with a status line.
     pending_test_debug: Option<PendingTestDebug>,
-    /// CodeLLDB `cargo` launches building their programs on background
+    /// CodeLLDB and .NET launches building their programs on background
     /// threads (#1392): each receiver yields the executable (or the build
     /// error), and its config launches into its slot when it lands. One per
     /// compound member that builds; Stop Debugging drops them all.
-    pending_cargo_launches: Vec<PendingCargoLaunch>,
+    pending_program_launches: Vec<PendingProgramLaunch>,
     /// Debugger watch expressions (#112), in display order. Session-scoped.
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
@@ -4550,7 +4550,7 @@ impl App {
             input_run: None,
             pending_attach: None,
             pending_test_debug: None,
-            pending_cargo_launches: Vec::new(),
+            pending_program_launches: Vec::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
             watch_prev: std::collections::HashMap::new(),

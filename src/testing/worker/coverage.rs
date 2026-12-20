@@ -100,7 +100,7 @@ pub(super) fn coverage_scope_args(runner: Runner, scope: &CoverageScope) -> Vec<
             }
         }
         // Refused before any argv is built (see run_coverage).
-        Runner::Codeql => Vec::new(),
+        Runner::Dotnet | Runner::Codeql => Vec::new(),
     }
 }
 
@@ -159,7 +159,7 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         }
         // A Go cover profile, turned into `report` once the run ends.
         Runner::Go => vec![format!("-coverprofile={}", go_cover_profile(dir).display())],
-        Runner::Codeql => Vec::new(),
+        Runner::Dotnet | Runner::Codeql => Vec::new(),
     }
 }
 
@@ -197,8 +197,8 @@ pub(super) fn coverage_install(runner: Runner, root: &Path) -> Option<(&'static 
                 String::from("npm install -D @vitest/coverage-v8")
             },
         )),
-        // Coverage is built into `go test`; CodeQL has none to install.
-        Runner::Jest | Runner::Go | Runner::Codeql => None,
+        // Coverage is built into `go test`; CodeQL and .NET have no LCOV runner here.
+        Runner::Jest | Runner::Go | Runner::Dotnet | Runner::Codeql => None,
     }
 }
 
@@ -218,7 +218,7 @@ pub(super) fn coverage_tool_present(runner: Runner, root: &Path) -> bool {
                 .iter()
                 .any(|p| dir.join("node_modules/@vitest").join(p).is_dir())
         }),
-        Runner::Jest | Runner::Go | Runner::Codeql => true,
+        Runner::Jest | Runner::Go | Runner::Dotnet | Runner::Codeql => true,
     }
 }
 
@@ -240,10 +240,15 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
         tx.send(TestResponse::Refused);
         return;
     };
-    // A query test has no source lines of its own to cover.
-    if runner == Runner::Codeql {
+    // A query test has no source lines of its own to cover; .NET emits
+    // Cobertura XML via coverlet rather than LCOV.
+    if matches!(runner, Runner::Codeql | Runner::Dotnet) {
+        let label = match runner {
+            Runner::Dotnet => ".NET tests",
+            _ => "CodeQL tests",
+        };
         tx.send(TestResponse::Coverage(Err(CoverageError::Unsupported {
-            runner: "CodeQL tests",
+            runner: label,
         })));
         tx.send(TestResponse::Finished { ok: None });
         return;
@@ -307,7 +312,7 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
         }),
         Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
         Runner::Go => run_go(tx, root, &args),
-        Runner::Codeql => None,
+        Runner::Dotnet | Runner::Codeql => None,
     }
     .unwrap_or(false);
     let lcov = if runner == Runner::Go {

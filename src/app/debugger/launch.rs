@@ -202,7 +202,7 @@ impl App {
         }
         self.supersede_waiting_launches();
         self.debug.build = None;
-        self.pending_cargo_launches.clear();
+        self.pending_program_launches.clear();
         // A new run: the previous run's cleanup is not this one's.
         self.debug.post_tasks.clear();
         // A compound member from another workspace folder resolves, and
@@ -288,12 +288,12 @@ impl App {
     ) {
         use crate::dap::configs::{self, RequestKind};
         use crate::dap::session::AdapterKind;
-        // The picker attaches by pid, which is lldb's attach; debugpy and
-        // js-debug attach by other means, and dropping the key silently would
-        // launch something the config did not ask for.
-        if rc.pick_process && rc.kind != AdapterKind::LldbDap {
+        // The picker attaches by pid, which is lldb's and netcoredbg's attach;
+        // debugpy and js-debug attach by other means, and dropping the key
+        // silently would launch something the config did not ask for.
+        if rc.pick_process && !matches!(rc.kind, AdapterKind::LldbDap | AdapterKind::Netcoredbg) {
             self.debug_error(format!(
-                "config \"{}\": ${{command:pickProcess}} is supported for lldb attach only",
+                "config \"{}\": ${{command:pickProcess}} is supported for lldb and netcoredbg attach only",
                 rc.name
             ));
             return;
@@ -502,6 +502,33 @@ impl App {
                             self.debug_error(format!("{e}"));
                             return;
                         }
+                    }
+                }
+            }
+            AdapterKind::Netcoredbg => {
+                if rc.request == RequestKind::Launch && rc.program.is_none() {
+                    self.debug_error(format!(
+                        "config \"{name}\": a .NET launch needs a \"program\" (path to the built .dll)"
+                    ));
+                    return;
+                }
+                if rc.request == RequestKind::Attach && rc.process_id.is_none() {
+                    self.debug_error(format!(
+                        "config \"{name}\": a .NET attach needs a numeric \"processId\""
+                    ));
+                    return;
+                }
+                match crate::dap::install::netcoredbg_program() {
+                    Ok(adapter) => crate::dap::session::DapSession::launch_with(
+                        &adapter,
+                        &["--interpreter=vscode"],
+                        &cwd,
+                        configs::netcoredbg_request(&rc),
+                        breakpoints,
+                    ),
+                    Err(e) => {
+                        self.debug_error(format!("{e}"));
+                        return;
                     }
                 }
             }

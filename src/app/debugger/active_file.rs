@@ -39,6 +39,23 @@ impl App {
                 cwd: file_dir,
             });
         }
+        if ext == "cs"
+            && let Some(csproj) = crate::dap::configs::find_csproj_for(file, workspace_root)
+        {
+            let dotnet = crate::proc::find::dotnet()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| String::from("dotnet"));
+            let cwd = csproj.parent().unwrap_or(workspace_root).to_path_buf();
+            return Some(RunSpec {
+                program: dotnet,
+                args: vec![
+                    String::from("run"),
+                    String::from("--project"),
+                    csproj.to_string_lossy().into_owned(),
+                ],
+                cwd,
+            });
+        }
         let runner: &str = match ext.as_str() {
             "js" | "mjs" | "cjs" => "node",
             "ts" | "tsx" | "mts" | "cts" => "tsx",
@@ -72,8 +89,7 @@ impl App {
 
 impl App {
     /// Launch a debug session for the active file, choosing the adapter by file
-    /// type. Python (debugpy) is the verified path; other recognised compiled
-    /// languages route to lldb-dap.
+    /// type. The debug-adapter registry selects the language backend.
     pub(in crate::app) fn start_debug_session(&mut self) {
         use crate::dap::session::AdapterKind;
         // Same as every other launch path: a parked older launch must not
@@ -81,6 +97,7 @@ impl App {
         // debugger to be set up (#2803).
         self.supersede_waiting_launches();
         self.debug.build = None;
+        self.pending_program_launches.clear();
         // Zero-config "Debug active file" declares no postDebugTask.
         self.debug.post_tasks.clear();
         let Some(path) = self.editor.path.clone() else {
@@ -97,6 +114,7 @@ impl App {
             Some(AdapterKind::LldbDap) => self.start_lldb_debug_session(&path),
             Some(AdapterKind::JsDebug) => self.start_js_debug_session(&path),
             Some(AdapterKind::Delve) => self.start_delve_debug_session(&path),
+            Some(AdapterKind::Netcoredbg) => self.start_dotnet_debug_session(&path),
             None => {
                 // An executable binary (e.g. a compiled `target/debug/app`) can
                 // be debugged directly by lldb-dap with no build step.
@@ -110,7 +128,7 @@ impl App {
                     ));
                 } else {
                     self.debug_error(format!(
-                        "No debugger for .{ext} files (Python, JS/TS, Rust, C/C++ are supported)"
+                        "No debugger for .{ext} files (Python, JS/TS, Rust, C/C++, Go, C# are supported)"
                     ));
                 }
             }
@@ -276,6 +294,33 @@ impl App {
         // Compiled source: build a debuggable binary off the UI thread
         // (#1359, #997); `poll_debug_build` debugs it once it is built.
         self.begin_debug_build(path);
+    }
+
+    /// Build the nearest `.csproj` for `path` in Debug configuration and launch
+    /// its compiled `.dll` under `netcoredbg --interpreter=vscode` (#2021).
+    pub(in crate::app) fn start_dotnet_debug_session(&mut self, path: &Path) {
+        if let Err(e) = crate::dap::install::netcoredbg_program() {
+            self.debug_error(e.to_string());
+            return;
+        }
+        let debug_root = self
+            .roots
+            .owning_root(path)
+            .unwrap_or_else(|| self.roots.primary())
+            .to_path_buf();
+        let Some(csproj) = crate::dap::configs::find_csproj_for(path, &debug_root) else {
+            self.debug_error(String::from(
+                "No .csproj file found for this C# file — open a .NET project or configure .croft/launch.json",
+            ));
+            return;
+        };
+        let config = crate::dap::configs::dotnet_project_launch(&csproj);
+        self.start_program_build(
+            config,
+            LaunchSlot::Replace,
+            "dotnet build".into(),
+            move || crate::dap::configs::build_dotnet_program(&csproj),
+        );
     }
 
     /// Spawn a fresh PTY at the resolved working directory, seed it with the

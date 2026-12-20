@@ -274,13 +274,13 @@ pub const TABLE: &[Mapping] = &[
         vscode: "ms-dotnettools.csharp",
         croft: "lsp-csharp",
         status: Status::Builtin,
-        note: "C# editing via csharp-ls on PATH.",
+        note: "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg.",
     },
     Mapping {
         vscode: "ms-dotnettools.csdevkit",
         croft: "lsp-csharp",
         status: Status::Builtin,
-        note: "C# editing via csharp-ls on PATH. The project manager is separate.",
+        note: "C# editing via csharp-ls, testing via dotnet test, debugging via netcoredbg. The project manager is separate.",
     },
     Mapping {
         vscode: "redhat.java",
@@ -822,6 +822,8 @@ mod tests {
             ("ms-vscode-remote.remote-containers", "croft devcontainer"),
             ("naumovs.color-highlight", "colour swatches"),
             ("ms-vsliveshare.vsliveshare", "croft attach"),
+            ("ms-dotnettools.csharp", "lsp-csharp"),
+            ("ms-dotnettools.csdevkit", "lsp-csharp"),
         ] {
             let m = lookup(id).unwrap();
             assert_eq!((m.status, m.croft), (Status::Builtin, croft), "{id}");

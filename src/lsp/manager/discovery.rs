@@ -126,11 +126,19 @@ pub(super) fn resolve_config(
         }
         return crate::lsp::install::resolve_managed(config, provision, log_skip);
     }
-    if let Some(resolved) = resolve_path_only(
+    if let Some(mut resolved) = resolve_path_only(
         config,
         is_on_path(&config.command),
         &toolchain_fallback_dirs(),
     ) {
+        // A global .NET tool may be visible to a GUI launch while the SDK
+        // it invokes to load the project is missing from the child PATH.
+        if config.name == "csharp-ls"
+            && let Some(dir) = crate::proc::find::dotnet_dir_off_path()
+            && !resolved.1.contains(&dir)
+        {
+            resolved.1.push(dir);
+        }
         return Some(resolved);
     }
     if log_skip {
@@ -218,6 +226,7 @@ pub(super) fn toolchain_fallback_dirs() -> Vec<PathBuf> {
         let home = PathBuf::from(home);
         dirs.push(home.join(".cargo").join("bin"));
         dirs.push(home.join("go").join("bin"));
+        dirs.push(home.join(".dotnet").join("tools"));
         dirs.push(home.join(".local").join("bin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));

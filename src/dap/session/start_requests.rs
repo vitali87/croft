@@ -47,6 +47,9 @@ pub enum AdapterKind {
     /// delve (`dlv dap` over TCP), launches a Go package or test (#264).
     /// Single-session: breakpoints bind in the one connection, like debugpy.
     Delve,
+    /// netcoredbg (`netcoredbg --interpreter=vscode` over stdio), launches or
+    /// attaches to a .NET / C# assembly (#2021).
+    Netcoredbg,
 }
 
 /// The zero-config delve `launch` for the Go file at `file` (#264): the file's

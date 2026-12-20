@@ -1,0 +1,15 @@
+# Bundled croft extension: .NET debugger (#2021).
+# Launches a .NET project under netcoredbg (`netcoredbg --interpreter=vscode`)
+# over stdio, through the shared DAP session machinery. The launch flow stays
+# native; this manifest declares the file types that route to netcoredbg.
+id = "dap-dotnet"
+name = ".NET Debugger"
+description = "Debug C# and .NET programs with netcoredbg."
+builtin = true
+api_version = 1
+
+[[debug_adapters]]
+id = "dap-dotnet"
+label = "netcoredbg"
+kind = "netcoredbg"
+extensions = ["cs", "csx"]

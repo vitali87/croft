@@ -5038,7 +5038,7 @@ fn cargo_launches_and_bare_launch_config_refusals() {
     // Single CodeLLDB cargo launch queues its build; bare lldb is refused.
     let app = launch("Debug executable 'rc'");
     assert!(
-        !app.pending_cargo_launches.is_empty() && !app.run_debug.feedback_is_error,
+        !app.pending_program_launches.is_empty() && !app.run_debug.feedback_is_error,
         "{}",
         app.status
     );
@@ -5049,7 +5049,7 @@ fn cargo_launches_and_bare_launch_config_refusals() {
         app.status
     );
     let app = launch("BareLldb");
-    assert!(app.pending_cargo_launches.is_empty());
+    assert!(app.pending_program_launches.is_empty());
     assert!(app.run_debug.feedback_is_error);
     assert!(
         app.status.contains("an lldb launch needs a \"program\""),
@@ -5064,11 +5064,11 @@ fn cargo_launches_and_bare_launch_config_refusals() {
         .find(|c| c.name == "Both")
         .unwrap();
     app.launch_compound(&compound);
-    assert_eq!(app.pending_cargo_launches.len(), 2, "{}", app.status);
+    assert_eq!(app.pending_program_launches.len(), 2, "{}", app.status);
     assert!(!app.run_debug.feedback_is_error, "{}", app.status);
     assert!(app.status.contains("building A, B"), "{}", app.status);
     app.debug_stop_by_user();
-    assert!(app.pending_cargo_launches.is_empty());
+    assert!(app.pending_program_launches.is_empty());
 }
 
 /// A CMake project whose `main.cpp` needs its include folder and a second

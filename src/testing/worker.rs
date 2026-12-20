@@ -30,6 +30,7 @@ mod commands;
 mod control;
 mod coverage;
 mod discovery;
+mod dotnet;
 mod go_and_codeql;
 mod handle;
 mod js_args;
@@ -44,6 +45,7 @@ use commands::*;
 pub use coverage::CoverageScope;
 use coverage::*;
 use discovery::*;
+use dotnet::*;
 use go_and_codeql::*;
 use js_args::*;
 use main_loop::*;
@@ -67,6 +69,7 @@ pub enum Runner {
     Vitest,
     Jest,
     Go,
+    Dotnet,
     Codeql,
 }
 
