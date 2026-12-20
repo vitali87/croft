@@ -740,7 +740,7 @@ Running tasks:
 Click a segment to change it:
 
 * **Indentation** opens the Select Indentation menu: Indent Using Spaces / Tabs, change the tab size, or convert the buffer's existing indentation.
-* **Encoding** reopens the file with a different encoding.
+* **Encoding** offers **Reopen with Encoding** for a clean file and **Save with Encoding** to convert the current text, including unsaved edits. Both are also in the Command Palette under **Change File Encoding**.
 * **Line ending** switches LF/CRLF.
 * **Language mode** overrides the language mode.
 

@@ -80,7 +80,7 @@ impl LossySave {
             String::from(
                 "Saving writes them as &#\u{2026}; references: the characters are lost for good.",
             ),
-            String::from("To keep them, take them out, or undo the edits that added them (Cmd+Z)."),
+            String::from("Press U to save as UTF-8 and keep every character."),
         ]
     }
 
@@ -100,7 +100,7 @@ impl LossySave {
         [
             format!("{enc} cannot represent {} in {name}", shown.join(" ")),
             String::from("Saving writes &#\u{2026}; references for good"),
-            String::from("To keep them, remove them or undo"),
+            String::from("U saves as UTF-8 without losing characters"),
         ]
     }
 }
@@ -1522,19 +1522,7 @@ impl App {
             use crate::widgets::editor::SaveOutcome;
             self.editor.save_cleanup = self.save_cleanup;
             match self.editor.save_to_disk_force() {
-                Ok(SaveOutcome::Saved) => {
-                    self.status = self.editor.status.clone();
-                    if let Some(path) = self.editor.path.clone() {
-                        let seats = self.editor.provenance_to_record();
-                        let described = self.editor.bytes_for_disk();
-                        self.record_history_snapshot_of(&path, seats, described);
-                        self.note_saved_file_for_project_check(&path);
-                        self.invalidate_blame_for(&path);
-                        self.refresh_dependencies_if_manifest(&path);
-                    }
-                    self.lsp_notify_saved();
-                    self.reload_config_if_needed();
-                }
+                Ok(SaveOutcome::Saved) => self.after_text_save(),
                 // Overwriting the external change was consented to; mangling
                 // the buffer's characters was not. Route the refusal through
                 // the same prompt-and-rearm as a plain save, keeping the
@@ -1709,26 +1697,112 @@ impl App {
         }
     }
 
+    /// Switch the active buffer's encoding to `enc` and save its current text
+    /// to disk (dirty or clean), keeping unsaved edits intact (#1088).
+    pub(super) fn save_with_encoding(&mut self, enc: &'static encoding_rs::Encoding) {
+        // An override from an earlier Save does not authorize a conversion.
+        self.sudo_save_armed = None;
+        self.force_save_armed = false;
+        self.editor.overwrite_protected_armed = false;
+        self.save_with_encoding_inner(enc, false);
+    }
+
+    fn save_with_encoding_inner(&mut self, enc: &'static encoding_rs::Encoding, force: bool) {
+        use crate::widgets::editor::SaveOutcome;
+        if self.owner_saves_active_file() {
+            self.status =
+                String::from("Only the session owner can change file encoding on a shared file");
+            return;
+        }
+        if self.editor.has_non_text_view() {
+            self.status = String::from("Save with Encoding works on text tabs");
+            return;
+        }
+        let Some(path) = self.editor.path.clone().filter(|_| !self.editor.scratch) else {
+            self.editor.set_encoding(enc);
+            self.open_save_as_prompt();
+            self.status = format!("Encoding set to {} (will apply when saved)", enc.name());
+            return;
+        };
+        match self.editor.save_with_encoding(enc, force) {
+            Ok(SaveOutcome::Saved) => {
+                self.after_text_save();
+                self.status = format!("Saved {} with {}", self.status_path(&path), enc.name());
+            }
+            Ok(SaveOutcome::EncodingLoss) => {
+                let bad = self.editor.unmappable_chars_for(enc);
+                if bad.is_empty() {
+                    self.status = String::from(
+                        "Not saved: buffer contains replacement characters (\u{fffd}) from a lossy decode",
+                    );
+                } else {
+                    let chars: Vec<String> = bad.iter().map(char::to_string).collect();
+                    self.status = format!(
+                        "Not saved: {} cannot represent {} — choose UTF-8 or UTF-16",
+                        enc.name(),
+                        chars.join(" ")
+                    );
+                }
+            }
+            Ok(SaveOutcome::DiskConflict) => {
+                self.status = format!(
+                    "{} changed on disk. Use {} to compare before changing encoding.",
+                    self.status_path(&path),
+                    Self::compare_saved_chord_label()
+                );
+            }
+            Ok(SaveOutcome::WriteProtected) => {
+                self.status = format!(
+                    "{} is write-protected. Use Save As to write a copy.",
+                    self.status_path(&path)
+                );
+            }
+            // A retry via sudo would write the original encoding after rollback.
+            Err(e) => self.status = format!("Could not save as {}: {e}", enc.name()),
+        }
+    }
+
+    /// `U` in the lossy-save modal for an unmappable legacy encoding: convert
+    /// and save the active buffer as UTF-8 instead of losing characters (#1088).
+    pub(super) fn confirm_save_as_utf8(&mut self) {
+        if self
+            .pending_lossy_save
+            .as_ref()
+            .is_none_or(|asked| asked.chars.is_empty())
+        {
+            return;
+        }
+        if !self.take_lossy_save_for_active_tab() {
+            return;
+        }
+        let force = std::mem::take(&mut self.force_save_armed);
+        self.save_with_encoding_inner(encoding_rs::UTF_8, force);
+    }
+
+    /// Run the same post-write hooks for ordinary saves, explicit conflict
+    /// overrides and changes of encoding. Each has committed the active tab.
+    fn after_text_save(&mut self) {
+        self.status = self.editor.status.clone();
+        if let Some(path) = self.editor.path.clone() {
+            let active_buf = self.editor.tab_id;
+            self.auto_format_save_queue
+                .retain(|(id, _)| *id != active_buf);
+            let seats = self.editor.provenance_to_record();
+            let described = self.editor.bytes_for_disk();
+            self.record_history_snapshot_of(&path, seats, described);
+            self.note_saved_file_for_project_check(&path);
+            self.invalidate_blame_for(&path);
+            self.refresh_dependencies_if_manifest(&path);
+        }
+        self.lsp_notify_saved();
+        self.reload_config_if_needed();
+    }
+
     pub(super) fn write_current_to_disk(&mut self) {
         use crate::widgets::editor::SaveOutcome;
         self.editor.save_cleanup = self.save_cleanup;
         match self.editor.save_to_disk() {
-            Ok(SaveOutcome::Saved) => {
-                self.status = self.editor.status.clone();
-                if let Some(path) = self.editor.path.clone() {
-                    let active_buf = self.editor.tab_id;
-                    self.auto_format_save_queue
-                        .retain(|(id, _)| *id != active_buf);
-                    let seats = self.editor.provenance_to_record();
-                    let described = self.editor.bytes_for_disk();
-                    self.record_history_snapshot_of(&path, seats, described);
-                    self.note_saved_file_for_project_check(&path);
-                    self.invalidate_blame_for(&path);
-                    self.refresh_dependencies_if_manifest(&path);
-                }
-                self.lsp_notify_saved();
-                self.reload_config_if_needed();
-            }
+            Ok(SaveOutcome::Saved) => self.after_text_save(),
             Ok(SaveOutcome::DiskConflict) => {
                 self.force_save_armed = true;
                 let name = self
@@ -1870,7 +1944,7 @@ impl App {
         }
         let Some(bytes) = self.editor.prepare_bytes_for_save() else {
             self.status = format!(
-                "Not saved: {} can't hold every character in this file - switch encoding via the status bar",
+                "Not saved: {} cannot hold every character. Use Save with Encoding to convert to UTF-8",
                 self.editor.encoding.name()
             );
             return;
@@ -1973,22 +2047,40 @@ impl App {
     pub(super) fn prompt_encoding_loss(&mut self) {
         let encoding = self.editor.encoding.name();
         self.pending_lossy_save = Some(LossySave {
+            tab_id: self.editor.tab_id,
             path: self.editor.path.clone(),
             encoding,
-            chars: self.editor.unmappable_chars(),
+            // Invalid input bytes cannot be recovered by writing UTF-8.
+            // Give that warning priority even if the user also added text
+            // the old encoding cannot represent.
+            chars: if self.editor.decode_lossy
+                && self.editor.lines.iter().any(|s| s.contains('\u{fffd}'))
+            {
+                Vec::new()
+            } else {
+                self.editor.unmappable_chars()
+            },
         });
         self.status = format!("Not saved: {encoding} cannot hold this file as it is");
+    }
+
+    /// An answer belongs to one tab, including when two splits show the same path.
+    fn take_lossy_save_for_active_tab(&mut self) -> bool {
+        let Some(asked) = self.pending_lossy_save.take() else {
+            return false;
+        };
+        if self.editor.tab_id != asked.tab_id || self.editor.path != asked.path {
+            self.force_save_armed = false;
+            self.status = String::from("Not saved: the file asked about is no longer in front");
+            return false;
+        }
+        true
     }
 
     /// S in the lossy-save modal (#1053): consent to the write it named, for
     /// the tab it asked about, and save.
     pub(super) fn confirm_lossy_save(&mut self) {
-        let Some(asked) = self.pending_lossy_save.take() else {
-            return;
-        };
-        if self.editor.path != asked.path {
-            self.force_save_armed = false;
-            self.status = String::from("Not saved: the file asked about is no longer in front");
+        if !self.take_lossy_save_for_active_tab() {
             return;
         }
         self.editor.lossy_save_armed = true;

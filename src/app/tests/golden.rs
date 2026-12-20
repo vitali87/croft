@@ -1697,6 +1697,7 @@ const CONFIRM_SCENES: [ConfirmScene; 13] = [
         name: "confirm-lossy-save",
         raise: |app, root| {
             app.pending_lossy_save = Some(LossySave {
+                tab_id: app.editor.tab_id,
                 path: Some(root.join("notes.txt")),
                 encoding: "windows-1252",
                 chars: vec!['\u{30a2}'],

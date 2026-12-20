@@ -2425,6 +2425,8 @@ impl App {
             Cmd::IgnoreComment => self.ignore_focused_comment(),
             Cmd::CompareActiveFileWithSaved => self.compare_active_file_with_saved(),
             Cmd::CompareActiveFileWithClipboard => self.compare_active_file_with_clipboard(),
+            Cmd::ReopenWithEncoding => self.open_palette_encoding_menu(false),
+            Cmd::SaveWithEncoding => self.open_palette_encoding_menu(true),
             Cmd::RunTask => self.open_run_task_picker(),
             Cmd::RunBuildTask => self.run_build_task(),
             Cmd::RerunLastTask => self.rerun_last_task(),
