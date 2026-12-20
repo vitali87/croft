@@ -520,8 +520,8 @@ impl App {
                 }
                 match crate::dap::install::netcoredbg_program() {
                     Ok(adapter) => crate::dap::session::DapSession::launch_with(
-                        &adapter,
-                        &["--interpreter=vscode"],
+                        &adapter.to_string_lossy(),
+                        &[String::from("--interpreter=vscode")],
                         &cwd,
                         configs::netcoredbg_request(&rc),
                         breakpoints,
