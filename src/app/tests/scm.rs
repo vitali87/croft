@@ -6427,6 +6427,7 @@ fn a_failed_scm_op_names_the_operation_and_git_s_error_line() {
     append_and_submit_prompt(&mut app, "v1");
     // The optional message (#1582), left blank.
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert_eq!(
         app.status,
         "Create tag failed: fatal: tag 'v1' already exists"
