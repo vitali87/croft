@@ -2241,8 +2241,8 @@ fn ephemeral_host_exits_when_local_window_closes_but_survives_explicit_detach() 
 
 /// #1044: read-only participants learn their role via `SelfRole`, receive
 /// `InputRejected` on actionable keystrokes (not passive mouse-motion/focus
-/// noise), can request write control via `RequestControl` -> inner croft
-/// `ControlRequested` -> `DenyControl`/`Grant`, and get `SelfRole { control: true }`
+/// noise), can request write control via `RequestWrite` -> inner croft
+/// `WriteRequested` -> `DenyWrite`/`Grant`, and get `SelfRole { control: true }`
 /// once granted.
 #[test]
 fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
@@ -2299,13 +2299,12 @@ fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
     );
 
     // Guest requests control -> host notifies inner croft and acks guest as pending.
-    guest.send(&encode_control_frame(&Control::RequestControl));
-    let pending_frames =
-        guest.read_until(|f| matches!(f, Frame::Control(Control::ControlRequestPending)));
+    guest.send(&encode_control_frame(&Control::RequestWrite));
+    let pending_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::RequestPending)));
     assert!(
         pending_frames
             .iter()
-            .any(|f| matches!(f, Frame::Control(Control::ControlRequestPending))),
+            .any(|f| matches!(f, Frame::Control(Control::RequestPending))),
         "guest must receive ControlRequestPending: {pending_frames:?}"
     );
 
@@ -2322,11 +2321,11 @@ fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
 
     // Holder denies -> guest receives ControlDenied.
     assert!(inner.deny_control(guest_id));
-    let denied_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::ControlDenied)));
+    let denied_frames = guest.read_until(|f| matches!(f, Frame::Control(Control::RequestDenied)));
     assert!(
         denied_frames
             .iter()
-            .any(|f| matches!(f, Frame::Control(Control::ControlDenied))),
+            .any(|f| matches!(f, Frame::Control(Control::RequestDenied))),
         "denied guest must receive ControlDenied: {denied_frames:?}"
     );
 
@@ -2358,7 +2357,7 @@ fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
     let _ = server.join();
 }
 
-/// #1044: read-only clients catch `Cmd+K A` and `Ctrl+K A` as `RequestControl`
+/// #1044: read-only clients catch `Cmd+K A` and `Ctrl+K A` as `RequestWrite`
 /// (and `Ctrl+K Shift+Q` as `Detach`), while control holders keep `Cmd+K A`
 /// and `Ctrl+K` untouched; the terminal overlay saves/restores the cursor and
 /// fits narrow terminals cleanly.

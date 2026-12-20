@@ -557,7 +557,7 @@ pub(super) fn attach_client_pump(
                                 let _ = tx
                                     .lock()
                                     .unwrap()
-                                    .write_all(&encode_control_frame(&Control::RequestControl));
+                                    .write_all(&encode_control_frame(&Control::RequestWrite));
                             }
                             ChordAction::Detach => {
                                 detaching.store(true, Ordering::SeqCst);
@@ -667,12 +667,10 @@ pub(super) fn attach_client_pump(
                         overlay = ReadOnlyOverlay::Rejected;
                     }
                 }
-                Frame::Control(Control::ControlRequestPending)
-                    if overlay != ReadOnlyOverlay::Hidden =>
-                {
+                Frame::Control(Control::RequestPending) if overlay != ReadOnlyOverlay::Hidden => {
                     overlay = ReadOnlyOverlay::Pending;
                 }
-                Frame::Control(Control::ControlDenied) if overlay != ReadOnlyOverlay::Hidden => {
+                Frame::Control(Control::RequestDenied) if overlay != ReadOnlyOverlay::Hidden => {
                     overlay = ReadOnlyOverlay::Denied;
                 }
                 Frame::Control(Control::Exit { code }) => return Ok(PumpOutcome::Exit(code)),

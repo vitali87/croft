@@ -74,14 +74,13 @@ impl InnerChannel {
                                     typists.push(id);
                                 }
                             }
-                            Frame::Control(Control::ControlRequested { id, name }) => {
+                            Frame::Control(Control::WriteRequested { id, name })
                                 if !self
                                     .pending_control_requests
                                     .iter()
-                                    .any(|(existing, _)| *existing == id)
-                                {
-                                    self.pending_control_requests.push_back((id, name));
-                                }
+                                    .any(|(existing, _)| *existing == id) =>
+                            {
+                                self.pending_control_requests.push_back((id, name));
                             }
                             _ => {}
                         }
@@ -131,7 +130,7 @@ impl InnerChannel {
     pub fn deny_control(&mut self, id: u64) -> bool {
         let ok = write_frame_blocking(
             &mut self.stream,
-            &encode_control_frame(&Control::DenyControl { id }),
+            &encode_control_frame(&Control::DenyWrite { id }),
         );
         self.dead |= !ok;
         ok

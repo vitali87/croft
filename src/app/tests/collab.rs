@@ -245,7 +245,7 @@ fn readonly_control_request_opens_grant_deny_picker_for_holder() {
     app.open_command_palette();
     guest
         .write_all(&crate::session_host::encode_control_frame(
-            &crate::session_host::Control::RequestControl,
+            &crate::session_host::Control::RequestWrite,
         ))
         .unwrap();
 

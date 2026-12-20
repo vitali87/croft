@@ -145,19 +145,24 @@ pub enum Control {
     InputRejected,
     /// Read-only client to host: ask the current control holder for write
     /// control (or take control immediately when the roster is vacant, #1044).
-    RequestControl,
+    #[serde(rename = "request_control")]
+    RequestWrite,
     /// Host to the requesting client: the control request was forwarded to
     /// the inner croft for the current control holder to grant or deny (#1044).
-    ControlRequestPending,
+    #[serde(rename = "control_request_pending")]
+    RequestPending,
     /// Host to privileged inner channels: read-only participant `id` (`name`)
     /// requested write control (#1044).
-    ControlRequested { id: u64, name: String },
+    #[serde(rename = "control_requested")]
+    WriteRequested { id: u64, name: String },
     /// Control holder or privileged inner channel to host: explicitly deny
     /// participant `id`'s pending write-control request (#1044).
-    DenyControl { id: u64 },
+    #[serde(rename = "deny_control")]
+    DenyWrite { id: u64 },
     /// Host to the requesting client: the holder denied its request for write
     /// control (#1044).
-    ControlDenied,
+    #[serde(rename = "control_denied")]
+    RequestDenied,
 }
 
 /// One attached client as reported in [`Control::Presence`].

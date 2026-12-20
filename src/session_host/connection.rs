@@ -16,7 +16,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 /// client so key-repeat or a paste burst never floods the control stream (#1044).
 const INPUT_REJECTED_COOLDOWN: Duration = Duration::from_millis(1000);
 
-/// Minimum interval between forwarded `RequestControl` notifications from the
+/// Minimum interval between forwarded `RequestWrite` notifications from the
 /// same read-only client so repeated presses cannot spam the holder (#1044).
 const CONTROL_REQUEST_COOLDOWN: Duration = Duration::from_millis(1500);
 
@@ -524,7 +524,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         break 'conn;
                     }
                 }
-                Frame::Control(Control::RequestControl) => {
+                Frame::Control(Control::RequestWrite) => {
                     let Some(id) = my_id else { continue };
                     let snapshot = {
                         let clients = host.clients.lock().unwrap();
@@ -546,14 +546,14 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         .is_none_or(|t| t.elapsed() >= CONTROL_REQUEST_COOLDOWN)
                     {
                         last_control_request = Some(Instant::now());
-                        outbox.push(&encode_control_frame(&Control::ControlRequestPending));
+                        outbox.push(&encode_control_frame(&Control::RequestPending));
                         notify_privileged(
                             host,
-                            &encode_control_frame(&Control::ControlRequested { id, name }),
+                            &encode_control_frame(&Control::WriteRequested { id, name }),
                         );
                     }
                 }
-                Frame::Control(Control::DenyControl { id: target }) => {
+                Frame::Control(Control::DenyWrite { id: target }) => {
                     deny_control_request(host, privileged, my_id, target);
                 }
                 _ => {}
@@ -640,7 +640,7 @@ pub(super) fn deny_control_request(
             .map(|c| Arc::clone(&c.outbox))
     };
     if let Some(outbox) = outbox {
-        outbox.push(&encode_control_frame(&Control::ControlDenied));
+        outbox.push(&encode_control_frame(&Control::RequestDenied));
     }
 }
 
