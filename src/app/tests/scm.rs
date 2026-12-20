@@ -6298,6 +6298,7 @@ fn pick_branch_858(app: &mut App, action: crate::widgets::scm_menu::ScmAction, b
     type_keys(app, branch);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
+    wait_for_git_net(app);
 }
 
 /// #858: Merge and Rebase name conflicts instead of `Auto-merging` / progress
