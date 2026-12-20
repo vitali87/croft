@@ -63,6 +63,7 @@ const BACKGROUND_PASS_CALLS: &[&str] = &[
     "app.poll_collab",
     "crate::startup_trace::mark",
     "app.sync_symbol_views",
+    "app.sync_active_diff_buffer",
     "app.drain_terminal_bells",
     "app.settle_block_captures",
     "app.publish_block_outputs",
