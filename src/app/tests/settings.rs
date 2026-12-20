@@ -2322,11 +2322,11 @@ fn settings_editor_del_resets_layers_and_marks_changed_rows() {
     assert!(line_of("Esc close").contains("Del reset"));
     let changed = lines
         .iter()
-        .find(|l| l.contains("auto save ") && !l.contains("focus") && !l.contains("> auto"))
+        .find(|l| l.contains("Auto save ") && !l.contains("focus"))
         .cloned()
         .unwrap_or_default();
-    assert!(changed.contains("\u{2022} auto save "), "{changed}");
-    assert!(!line_of("auto save on focus change").contains('\u{2022}'));
+    assert!(changed.contains("\u{2022} Auto save "), "{changed}");
+    assert!(!line_of("Auto save on focus change").contains('\u{2022}'));
 
     // 3. Del drops bool and number keys while keeping sibling settings.
     let cfg = tempfile::tempdir().unwrap();
@@ -2556,8 +2556,8 @@ fn settings_editor_value_prompts_validation_and_overlay_render() {
     );
 }
 
-/// #1555: choice settings cycle in place (`locale`, `code_scanning`,
-/// `column_select_mode` even when absent from `config.json`), and invalid
+/// #1555: choice settings open a picker or step with Shift+Enter, even
+/// when absent from `config.json`. Cancel leaves the file alone and invalid
 /// choice values are refused without writing.
 #[test]
 fn settings_editor_choice_fields_and_invalid_values() {
@@ -2568,8 +2568,23 @@ fn settings_editor_choice_fields_and_invalid_values() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert!(app.settings_editor.is_some(), "still in editor");
+    let picker = app.list_picker.as_ref().expect("language choices");
+    assert_eq!(picker.selected_row().unwrap().label, "System language");
+    assert!(!app.popup_takes_the_mouse());
+    assert!(!cfg.path().join("config.json").exists());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.list_picker.is_none());
+    assert_eq!(selected_setting(&app).key, "locale");
+    assert!(!cfg.path().join("config.json").exists());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    type_keys(&mut app, "de");
+    assert_eq!(app.settings_editor.as_ref().unwrap().query, "locale");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     let lang = user_config(cfg.path())["locale"].clone();
-    assert!(lang.is_string(), "{lang}");
+    assert_eq!(lang, "de");
     assert_eq!(selected_setting(&app).value, lang);
 
     let cfg = tempfile::tempdir().unwrap();
@@ -2582,6 +2597,11 @@ fn settings_editor_choice_fields_and_invalid_values() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert!(app.input_prompt.is_none());
+    assert!(app.list_picker.is_some());
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE))
+        .unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         user_config(cfg.path())["code_scanning"],
         serde_json::json!("on")
@@ -2594,7 +2614,7 @@ fn settings_editor_choice_fields_and_invalid_values() {
         .as_mut()
         .unwrap()
         .set_query(String::from("column_select_mode"));
-    app.handle_settings_editor_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_settings_editor_key(key(KeyCode::Enter, KeyModifiers::SHIFT));
     assert_eq!(
         app.column_select_mode,
         crate::prefs::ColumnSelectMode::ShiftAlt,
@@ -2606,6 +2626,51 @@ fn settings_editor_choice_fields_and_invalid_values() {
         text.contains("\"column_select_mode\": \"shift_alt\""),
         "{text}"
     );
+}
+
+/// #1555: Ctrl+, finds the settings that have no quick toggle. All routes
+/// use the editor's typed controls, even when the stored flag is negative.
+#[test]
+fn settings_hub_search_opens_typed_settings_and_positive_toggles() {
+    for (query, expected) in [
+        ("language", "locale"),
+        ("files.exclude", "files_exclude"),
+        ("search.exclude", "search_exclude"),
+        ("scrollback", "terminal_scrollback"),
+        ("save before", "disable_save_before_debug"),
+    ] {
+        let cfg = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+        app.config_dir = cfg.path().to_path_buf();
+        app.run_command(crate::widgets::command_palette::Command::OpenSettings);
+        type_keys(&mut app, query);
+        let row = app.list_picker.as_ref().unwrap().selected_row().unwrap();
+        assert_eq!(row.id, format!("setting:{expected}"), "{query}");
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        match expected {
+            "locale" => assert_eq!(app.list_picker.as_ref().unwrap().title, "Language"),
+            "terminal_scrollback" => assert!(app.input_prompt.is_some()),
+            "disable_save_before_debug" => {
+                assert!(!app.save_before_debug);
+                assert_eq!(user_config(cfg.path())[expected], true);
+                let row = selected_setting(&app);
+                assert_eq!(row.label(&row.value), "Off");
+                app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+                assert!(app.save_before_debug);
+                assert_eq!(user_config(cfg.path())[expected], false);
+            }
+            _ => {
+                assert!(app.settings_editor.is_none());
+                assert_eq!(
+                    app.editor.path.as_deref(),
+                    Some(cfg.path().join("config.json").as_path())
+                );
+            }
+        }
+    }
 }
 
 /// #1555: pressing Enter on a list setting opens the chosen layer's config file

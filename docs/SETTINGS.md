@@ -45,10 +45,20 @@ key by key:
 
 ### The settings editor
 
-The **Preferences: Open Settings** hub is also a searchable settings editor:
+Use **Preferences: Open Settings** (Ctrl+, or Cmd+, on macOS) for quick
+toggles and shortcuts to individual settings. Choose **Browse all settings
+and edit layers** or run **Preferences: Open Settings (UI)** for the full
+editor. Internal state such as the saved layout, extension list and MCP
+permissions stays in its own controls.
 
-- Type to filter.
-- Enter flips a toggle or asks for a value.
+- Search by title, description or JSON key. For example, `files.exclude` and
+  `files_exclude` both find **Exclude files**. The selected row shows its
+  key and description. **On** means the feature is enabled, including for
+  keys such as `disable_bracket_colors`.
+- Enter flips a switch, asks for text or a number, or opens a list of
+  choices. Type to filter the choices, then press Enter to confirm or Esc
+  to cancel. Shift+Enter cycles to the next choice.
+- Lists and objects open the target JSON file at the setting when present.
 - Tab switches which layer the change is written to: your user config or the
   workspace.
 - Del resets the selected setting: it removes the key from that layer's

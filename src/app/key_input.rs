@@ -966,7 +966,10 @@ impl App {
             self.handle_shortcuts_modal_key(key);
             return Ok(());
         }
-        if self.settings_editor.is_some() && self.input_prompt.is_none() {
+        if self.settings_editor.is_some()
+            && self.input_prompt.is_none()
+            && self.list_picker.is_none()
+        {
             self.handle_settings_editor_key(key);
             return Ok(());
         }

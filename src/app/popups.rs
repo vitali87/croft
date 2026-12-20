@@ -185,7 +185,7 @@ impl App {
     }
 
     /// Whether an open pop-up takes every mouse event, as one that handles
-    /// no mouse of its own does (#2674). Settings opens an input prompt over
+    /// no mouse of its own does (#2674). Settings opens an input prompt or a list over
     /// itself to edit a value, and gives it the keys while it is up (see
     /// `handle_key_inner`); it gives it the mouse too, so a click outside the
     /// prompt closes it as anywhere else (#2678 review).
@@ -193,7 +193,8 @@ impl App {
         Popup::ALL.iter().any(|&p| {
             !p.handles_mouse()
                 && p.is_open(self)
-                && !(p == Popup::SettingsEditor && self.input_prompt.is_some())
+                && !(p == Popup::SettingsEditor
+                    && (self.input_prompt.is_some() || self.list_picker.is_some()))
         })
     }
 

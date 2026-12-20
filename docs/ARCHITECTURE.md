@@ -1788,7 +1788,9 @@ Durable user preferences — color theme, Customize Layout chrome, format-on-sav
 
 ### settings_table.rs
 
-What serde cannot say about a setting, one row per key of `Prefs`: its `Scope` (whether a repo-controlled layer may set it), when a change `Applies`, and its `Values` (a fixed list, the shipped themes, the catalog languages, or an optional text or number). The keys a workspace may set, the settings read only at start, the optional settings' kinds and the choice lists used to be four lists beside `Prefs`, each kept by hand, and #2908 was a setting missing from one of them. They are read from this table now.
+The Settings hub and editor share searchable titles, descriptions and JSON keys. Only rows with `Help` appear. Layout and consent records still merge and round-trip through their own controls. A `disable_*` setting presents the positive feature name and inverts the displayed value, leaving the stored flag unchanged (#1555).
+
+What serde cannot say about a setting, one row per key of `Prefs`: its `Scope` (whether a repo-controlled layer may set it), when a change `Applies`, the title and description shown in Settings, and its `Values` (a fixed list, the shipped themes, the catalog languages, or an optional text or number). The keys a workspace may set, the settings read only at start, the optional settings' kinds and the choice lists used to be four lists beside `Prefs`, each kept by hand, and #2908 was a setting missing from one of them. They are read from this table now.
 
 **A setting cannot be added without a row.** A test compares the rows with `Prefs`'s serialized keys, so a new field fails until it says who may set it, when it applies and what it takes. Making a setting `Workspace` is a deliberate review decision, made on its row.
 

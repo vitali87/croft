@@ -1,4 +1,4 @@
-//! Settings editor model (#612): every setting croft has, its effective
+//! Settings editor model (#612): each user-facing setting, its effective
 //! value, which layer set it, and how it is edited in place.
 //!
 //! The rows come from the merged view [`crate::config_layers`] builds, so a
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 pub enum Kind {
     /// Enter flips it.
     Bool,
-    /// Enter steps through these values.
+    /// Enter chooses from these values. Shift+Enter steps through them.
     Choice(Vec<String>),
     /// Enter asks for a number.
     Number,
@@ -30,6 +30,8 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub key: String,
+    pub help: crate::settings_table::Help,
+    pub default: Value,
     pub value: Value,
     pub kind: Kind,
     pub layer: LayerKind,
@@ -80,19 +82,22 @@ fn unset_kind(key: &str) -> Kind {
     }
 }
 
-/// Every top-level setting of `prefs` in key order, with the layer
+/// Every editable setting of `prefs` in key order, with the layer
 /// `provenance` says set it.
 pub fn rows(prefs: &crate::prefs::Prefs, provenance: &BTreeMap<String, LayerKind>) -> Vec<Row> {
-    let Ok(Value::Object(map)) = serde_json::to_value(prefs) else {
+    let Ok(Value::Object(mut map)) = serde_json::to_value(prefs) else {
         return Vec::new();
     };
-    let defaults = match serde_json::to_value(crate::prefs::Prefs::default()) {
+    let mut defaults = match serde_json::to_value(crate::prefs::Prefs::default()) {
         Ok(Value::Object(d)) => d,
         _ => serde_json::Map::new(),
     };
-    let mut out: Vec<Row> = map
-        .into_iter()
-        .map(|(key, value)| {
+    let mut out: Vec<Row> = crate::settings_table::SETTINGS
+        .iter()
+        .filter_map(|setting| {
+            let help = setting.help?;
+            let (key, value) = map.remove_entry(setting.key)?;
+            let default = defaults.remove(setting.key)?;
             let kind = match &value {
                 Value::Bool(_) => Kind::Bool,
                 Value::Number(_) => Kind::Number,
@@ -101,14 +106,15 @@ pub fn rows(prefs: &crate::prefs::Prefs, provenance: &BTreeMap<String, LayerKind
                 _ => Kind::Json,
             };
             let layer = crate::config_layers::layer_of(provenance, &key);
-            let modified = defaults.get(&key) != Some(&value);
-            Row {
+            Some(Row {
                 key,
+                help,
+                modified: default != value,
+                default,
                 value,
                 kind,
                 layer,
-                modified,
-            }
+            })
         })
         .collect();
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -130,22 +136,49 @@ pub fn display(value: &Value) -> String {
     }
 }
 
-/// Whether `row` matches every word of `query` in its key (underscores read
-/// as spaces) or its displayed value, ignoring case.
+impl Row {
+    /// The human label names the feature. A `disable_*` flag therefore
+    /// reads as on when its stored value is false. Editing still uses the
+    /// original key and value.
+    pub fn label(&self, value: &Value) -> String {
+        match value {
+            Value::Bool(b) => {
+                let enabled = *b != self.key.starts_with("disable_");
+                String::from(if enabled { "On" } else { "Off" })
+            }
+            Value::Number(n) if self.key == "terminal_scrollback" && n.as_u64() == Some(0) => {
+                String::from("5000")
+            }
+            Value::Null if self.key == "locale" => String::from("System language"),
+            Value::Null if self.key == "color_depth" => String::from("Terminal default"),
+            _ => display(value),
+        }
+    }
+}
+
+/// Match each word against the title, help, displayed value or JSON key.
+/// Accept familiar spellings such as `files.exclude` and `files exclude`.
 pub fn matches(row: &Row, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
     let hay = format!(
-        "{} {} {}",
+        "{} {} {} {} {} {}",
         row.key,
         row.key.replace('_', " "),
+        row.help.title,
+        row.help.description,
+        row.label(&row.value),
         display(&row.value)
     )
     .to_lowercase();
-    query
-        .split_whitespace()
-        .all(|w| hay.contains(&w.to_lowercase()))
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        hay.contains(&word) || (word.contains('.') && row.key.contains(&word.replace('.', "_")))
+    })
 }
 
-/// The value Enter moves a Bool or Choice row to; `None` for other kinds.
+/// The next Bool or Choice value when stepping, or `None` for other kinds.
 pub fn next_value(row: &Row) -> Option<Value> {
     match (&row.kind, &row.value) {
         (Kind::Bool, Value::Bool(b)) => Some(Value::Bool(!b)),
@@ -347,6 +380,11 @@ mod tests {
     fn row(key: &str, value: Value, kind: Kind) -> Row {
         Row {
             key: key.into(),
+            help: crate::settings_table::Help {
+                title: "",
+                description: "",
+            },
+            default: Value::Null,
             value,
             kind,
             layer: LayerKind::Default,
@@ -354,7 +392,7 @@ mod tests {
         }
     }
 
-    /// #612, #1555, #2908: `rows` lists every setting in key order with its
+    /// #612, #1555, #2908: `rows` lists every editable setting in key order with its
     /// provenance and edit kind, every default-unset (`null`) setting has a
     /// declared non-JSON kind, and objects/lists stay `Kind::Json`.
     #[test]
@@ -366,12 +404,31 @@ mod tests {
         };
         let provenance = BTreeMap::from([(String::from("auto_save"), LayerKind::Workspace)]);
         let all = rows(&prefs, &provenance);
-        let expected = serde_json::to_value(&prefs)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .len();
-        assert_eq!(all.len(), expected, "one row per setting");
+        let keys_to_hide = [
+            "osk_split",
+            "suppress_terminal_warning",
+            "explorer_views",
+            "disabled_extensions",
+            "tour_done",
+            "mcp_consented",
+            "mcp_tool_fingerprints",
+            "layout",
+        ];
+        let values = serde_json::to_value(&prefs).unwrap();
+        for key in values.as_object().unwrap().keys() {
+            assert_eq!(
+                all.iter().any(|row| row.key == *key),
+                !keys_to_hide.contains(&key.as_str()),
+                "{key}"
+            );
+        }
+        for row in &all {
+            assert!(
+                !row.help.title.is_empty() && !row.help.description.is_empty(),
+                "{}",
+                row.key
+            );
+        }
         let keys: Vec<&str> = all.iter().map(|r| r.key.as_str()).collect();
         let mut sorted = keys.clone();
         sorted.sort();
@@ -388,7 +445,15 @@ mod tests {
         );
         assert!(matches!(get("theme").kind, Kind::Choice(ref c) if c.len() > 1));
         assert_eq!(get("files_exclude").kind, Kind::Json);
-        assert_eq!(get("explorer_views").kind, Kind::Json);
+        assert_eq!(get("auto_save").default, json!(false));
+        let blame = get("disable_inline_blame");
+        assert_eq!(blame.label(&blame.value), "On");
+        assert_eq!(blame.label(&json!(true)), "Off");
+        assert!(matches(get("locale"), "language"));
+        assert!(matches(get("files_exclude"), "files.exclude"));
+        assert!(matches(get("search_exclude"), "search.exclude"));
+        assert!(matches(get("disable_save_before_debug"), "save before"));
+        assert!(matches(get("terminal_scrollback"), "lines of output"));
 
         // Default-unset optional settings (#1555, #2908).
         let defaults = rows(&crate::prefs::Prefs::default(), &BTreeMap::new());
