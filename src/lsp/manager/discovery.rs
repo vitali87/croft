@@ -42,23 +42,20 @@ pub(super) fn manifest_names(lang: Language) -> &'static [&'static str] {
     lang.root_markers()
 }
 
-/// [`project_root_within`] with the multi-root bound (#147): the walk stays
-/// inside the workspace root OWNING the file (longest prefix over all
-/// roots), and the fallback is that owning root — so a file under a
-/// secondary root roots its servers there, never at the primary. A file
-/// outside every root keeps the historical primary-root fallback.
-pub(super) fn project_root_for_roots(
+/// The workspace root OWNING `path` (longest prefix over `primary` and
+/// `extra_roots`, #147), so a file under a secondary root anchors its servers
+/// there rather than at the primary. A file outside every root keeps the
+/// historical primary-root fallback.
+pub(super) fn owning_workspace_root<'a>(
     path: &Path,
-    lang: Language,
-    primary: &Path,
-    extra_roots: &[PathBuf],
-) -> PathBuf {
-    let owner = std::iter::once(primary)
+    primary: &'a Path,
+    extra_roots: &'a [PathBuf],
+) -> &'a Path {
+    std::iter::once(primary)
         .chain(extra_roots.iter().map(PathBuf::as_path))
         .filter(|r| path.starts_with(r))
         .max_by_key(|r| r.components().count())
-        .unwrap_or(primary);
-    project_root_within(path, lang, owner)
+        .unwrap_or(primary)
 }
 
 /// The project root a file's language server should be anchored at: the nearest
@@ -254,18 +251,76 @@ pub(super) fn resolve_path_only(
     Some((resolved, extra))
 }
 
+/// Substitute `{node_modules}` placeholders in a server's `args` with a
+/// comma-separated probe list: the project root's `node_modules`, the owning
+/// workspace root's `node_modules` (for hoisted monorepos), and the server's
+/// own install `node_modules` (so `@angular/language-server`'s `ngserver`
+/// finds the project's Angular/TypeScript first and falls back to its bundled
+/// copies, #2276).
+pub(super) fn expand_server_args(config: &mut ServerConfig, root: &Path, workspace_root: &Path) {
+    if !config.args.iter().any(|a| a.contains("{node_modules}")) {
+        return;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    push_unique(root.join("node_modules"));
+    if workspace_root != root {
+        push_unique(workspace_root.join("node_modules"));
+    }
+    if let Some(cmd_path) = command_path(&config.command) {
+        for candidate in
+            std::iter::once(cmd_path.clone()).chain(std::fs::canonicalize(&cmd_path).ok())
+        {
+            if let Some(nm) = candidate
+                .ancestors()
+                .find(|a| a.file_name().is_some_and(|n| n == "node_modules"))
+            {
+                push_unique(nm.to_path_buf());
+                break;
+            }
+        }
+    }
+    let joined = dirs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(",");
+    for arg in &mut config.args {
+        if arg.contains("{node_modules}") {
+            *arg = arg.replace("{node_modules}", &joined);
+        }
+    }
+}
+
 /// [`resolve_config`] for the servers of the project at `root` (#927). A
 /// native server found on PATH or in `~/.cargo/bin` that is a rustup proxy is
 /// only a server when the toolchain `root` selects has the component behind
 /// it. rustup puts a `rust-analyzer` proxy there for every toolchain, but its
 /// default profile installs no `rust-analyzer`, and that proxy only prints
 /// "Unknown binary" and exits, so croft's managed copy serves instead.
+#[cfg(test)]
 pub(super) async fn resolve_for_root(
     config: &ServerConfig,
     root: &Path,
     log_skip: bool,
 ) -> Option<(ServerConfig, Vec<PathBuf>)> {
-    let found = resolve_config(config, log_skip)?;
+    resolve_for_root_in(config, root, root, log_skip).await
+}
+
+/// [`resolve_for_root`] with the owning `workspace_root` for `{node_modules}`
+/// probe expansion in hoisted monorepos (#2276).
+pub(super) async fn resolve_for_root_in(
+    config: &ServerConfig,
+    root: &Path,
+    workspace_root: &Path,
+    log_skip: bool,
+) -> Option<(ServerConfig, Vec<PathBuf>)> {
+    let mut found = resolve_config(config, log_skip)?;
+    expand_server_args(&mut found.0, root, workspace_root);
     let Some(provision @ crate::lsp::install::Provision::Binary { bin, .. }) = &config.provision
     else {
         return Some(found);
@@ -304,7 +359,9 @@ pub(super) async fn resolve_for_root(
             &format!("{}: {msg}", config.name),
         );
     }
-    crate::lsp::install::resolve_managed_instead(config, provision, &why, &fix)
+    let mut managed = crate::lsp::install::resolve_managed_instead(config, provision, &why, &fix)?;
+    expand_server_args(&mut managed.0, root, workspace_root);
+    Some(managed)
 }
 
 /// What [`rustup_lacks`] answered per (server, project root), and when, so

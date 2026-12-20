@@ -146,7 +146,7 @@ impl WorkerState {
                 text: None,
             });
         };
-        let (server_name, client_arc) = match self.pick_server(&path, |c| c.supports_hover).await {
+        let servers = match self.pick_servers(&path, |c| c.supports_hover).await {
             Ok(picked) => picked,
             Err(NoServer::Unsupported | NoServer::Unknown) => return none(),
         };
@@ -154,24 +154,36 @@ impl WorkerState {
             return none();
         };
         let tx = tx.clone();
+        let names: Vec<String> = servers.iter().map(|(n, _)| n.clone()).collect();
         log_file::log(&format!(
-            "hover request id={request_id} server={server_name} path={} line={line} char={character}",
+            "hover request id={request_id} servers={names:?} path={} line={line} char={character}",
             path.display()
         ));
         tokio::spawn(async move {
-            let mut client = client_arc.lock().await.requests();
-            let resp = client.hover(uri, line, character).await;
-            drop(client);
-            let text = match resp {
-                Ok(Some(h)) => hover_text(&h.contents),
-                Ok(None) => None,
-                Err(e) => {
-                    log_file::log(&format!("lsp[{server_name}] hover error: {e}"));
-                    None
-                }
-            };
+            let parts: Vec<String> =
+                futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                    let uri = uri.clone();
+                    async move {
+                        let mut client = client_arc.lock().await.requests();
+                        let resp = client.hover(uri, line, character).await;
+                        drop(client);
+                        match resp {
+                            Ok(Some(h)) => hover_text(&h.contents),
+                            Ok(None) => None,
+                            Err(e) => {
+                                log_file::log(&format!("lsp[{server_name}] hover error: {e}"));
+                                None
+                            }
+                        }
+                    }
+                }))
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+            let text = (!parts.is_empty()).then(|| parts.join("\n\n---\n\n"));
             log_file::log(&format!(
-                "hover response id={request_id} server={server_name} has_text={}",
+                "hover response id={request_id} servers={names:?} has_text={}",
                 text.is_some()
             ));
             let _ = tx.send_to_ui(HoverResult { request_id, text });

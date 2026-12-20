@@ -125,6 +125,21 @@ You can still install distro packages; a PATH copy takes precedence:
 sudo apt install rust-analyzer gopls nodejs npm   # adjust per distro; rust-analyzer optional
 ```
 
+### Angular and Tailwind CSS
+
+Open an Angular template or component under `angular.json`, `.angular-cli.json`
+or a package declaring `@angular/core`. Croft starts `ngserver` with the
+project, workspace and server installation paths for TypeScript and Angular.
+
+Tailwind class completions, hover and colour previews activate under
+`tailwind.config.{js,cjs,mjs,ts,cts,mts}` or a package declaring `tailwindcss`,
+`@tailwindcss/vite`, `@tailwindcss/postcss` or `@tailwindcss/cli`. This includes
+Tailwind 4 projects without a configuration file. Configure your stylesheets
+and content paths as usual.
+
+Both extensions use npm for the server and keep the usual HTML, CSS and
+TypeScript tools available. Disable either extension in Extensions.
+
 ## .NET projects
 
 Install an SDK that can build your project. With a C# source file active,

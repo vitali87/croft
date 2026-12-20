@@ -271,11 +271,11 @@ impl WorkerState {
         let Some(clients) = self.clients.get(&key) else {
             return;
         };
-        let picked = clients
-            .iter()
-            .find(|c| c.supports_completion)
-            .map(|c| (c.name.clone(), c.client.clone()));
-        let Some((server_name, client_arc)) = picked else {
+        let servers = select_clients(clients, |c| c.supports_completion)
+            .into_iter()
+            .map(|c| (c.name.clone(), c.client.clone()))
+            .collect::<Vec<_>>();
+        if servers.is_empty() {
             log_file::log(&format!(
                 "completion request id={request_id} dropped: no client advertises completion_provider for {lang:?}"
             ));
@@ -291,12 +291,16 @@ impl WorkerState {
             return;
         };
         let tx = tx.clone();
-        let path_clone = path.clone();
         log_file::log(&format!(
-            "completion request id={request_id} server={server_name} path={} line={line} char={character} trigger={trigger:?}",
+            "completion request id={request_id} path={} line={line} char={character} trigger={trigger:?}",
             path.display()
         ));
         tokio::spawn(async move {
+            // Each ListedItem keeps its own server for completionItem/resolve.
+            // Keep registry order even when the additional server replies first.
+            let batches = futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
+                let uri = uri.clone();
+                async move {
             let (mut client, resolves) = {
                 let client = client_arc.lock().await;
                 let options = client.capabilities().completion_provider.as_ref();
@@ -341,11 +345,20 @@ impl WorkerState {
                     "completion response id={request_id} server={server_name} sample={sample:?}"
                 ));
             }
+                    (is_incomplete == Some(true), items)
+                }
+            })).await;
+            let mut items = Vec::new();
+            let mut is_incomplete = false;
+            for (incomplete, batch) in batches {
+                is_incomplete |= incomplete;
+                items.extend(batch);
+            }
             let _ = tx.send_to_ui(CompletionResult {
                 request_id,
-                path: path_clone,
+                path,
                 items,
-                is_incomplete: is_incomplete == Some(true),
+                is_incomplete,
             });
         });
     }

@@ -199,10 +199,16 @@ pub const TABLE: &[Mapping] = &[
         note: "no Svelte language server bundled",
     },
     Mapping {
+        vscode: "angular.ng-template",
+        croft: "lsp-angular",
+        status: Status::Builtin,
+        note: "angular-language-server ships built in and activates in Angular projects",
+    },
+    Mapping {
         vscode: "bradlc.vscode-tailwindcss",
-        croft: "",
-        status: Status::None,
-        note: "no Tailwind language server bundled",
+        croft: "lsp-tailwindcss",
+        status: Status::Builtin,
+        note: "tailwindcss-language-server ships built in and activates in Tailwind projects",
     },
     Mapping {
         vscode: "dsznajder.es7-react-js-snippets",
@@ -824,6 +830,8 @@ mod tests {
             ("ms-vsliveshare.vsliveshare", "croft attach"),
             ("ms-dotnettools.csharp", "lsp-csharp"),
             ("ms-dotnettools.csdevkit", "lsp-csharp"),
+            ("angular.ng-template", "lsp-angular"),
+            ("bradlc.vscode-tailwindcss", "lsp-tailwindcss"),
         ] {
             let m = lookup(id).unwrap();
             assert_eq!((m.status, m.croft), (Status::Builtin, croft), "{id}");
