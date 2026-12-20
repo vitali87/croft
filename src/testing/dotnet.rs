@@ -144,10 +144,8 @@ pub fn parse_result_line(line: &str) -> Option<TestCase> {
         (TestStatus::Passed, r)
     } else if let Some(r) = trimmed.strip_prefix("Failed ") {
         (TestStatus::Failed, r)
-    } else if let Some(r) = trimmed.strip_prefix("Skipped ") {
-        (TestStatus::Skipped, r)
     } else {
-        return None;
+        (TestStatus::Skipped, trimmed.strip_prefix("Skipped ")?)
     };
     let name = strip_duration(rest);
     // Reject VSTest summary banners or lines that carry no test identifier.
