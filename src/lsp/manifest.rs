@@ -45,6 +45,12 @@ pub const BUNDLED_MANIFESTS: &[&str] = &[
     include_str!("../../assets/extensions/lsp-cpp/extension.toml"),
     include_str!("../../assets/extensions/lsp-lua/extension.toml"),
     include_str!("../../assets/extensions/lsp-markdown/extension.toml"),
+    include_str!("../../assets/extensions/lsp-java/extension.toml"),
+    include_str!("../../assets/extensions/lsp-ruby/extension.toml"),
+    include_str!("../../assets/extensions/lsp-csharp/extension.toml"),
+    include_str!("../../assets/extensions/lsp-sql/extension.toml"),
+    include_str!("../../assets/extensions/lsp-docker/extension.toml"),
+    include_str!("../../assets/extensions/lsp-makefile/extension.toml"),
     include_str!("../../assets/extensions/dap-python/extension.toml"),
     include_str!("../../assets/extensions/dap-lldb/extension.toml"),
     include_str!("../../assets/extensions/dap-js/extension.toml"),
@@ -405,7 +411,8 @@ pub struct LanguageDecl {
     #[serde(default)]
     pub first_line: Option<String>,
     /// Project-manifest filenames that mark a directory as this language's
-    /// project root (anchors the server at the right sub-project).
+    /// project root (anchors the server at the right sub-project). A
+    /// `*.suffix` marker matches a file directly in that directory.
     #[serde(default)]
     pub root_markers: Vec<String>,
     /// The canonical language id this one shares a managed server with (e.g.

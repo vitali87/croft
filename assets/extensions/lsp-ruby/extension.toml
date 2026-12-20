@@ -1,0 +1,18 @@
+id = "lsp-ruby"
+name = "Ruby (ruby-lsp)"
+description = "Ruby language support via ruby-lsp on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "ruby"
+extensions = ["rb", "rake", "gemspec", "ru"]
+filenames = ["Gemfile", "Rakefile", "Guardfile", "Vagrantfile"]
+root_markers = ["Gemfile"]
+
+[[language_servers]]
+name = "ruby-lsp"
+command = "ruby-lsp"
+args = []
+language = "ruby"
+priority = 0

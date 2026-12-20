@@ -105,6 +105,20 @@ sudo pacman -S poppler              # Arch
 * **`vtsls`** (TypeScript / JavaScript): auto-installed on first use where `node` + `npm` are present.
 * **Python (`ty`, `ruff`):** provisioned via `uv`.
 
+These bundled extensions use a program on your `PATH`. Install it on
+the machine running Croft, including when editing over SSH. If it is missing,
+syntax highlighting still works. Croft names the missing command once per
+session in the status bar and in **Output → Server Provisioning**.
+
+| Files | Server command | Project markers |
+| --- | --- | --- |
+| Java | [`jdtls`](https://github.com/eclipse-jdtls/eclipse.jdt.ls) | `pom.xml`, `build.gradle`, `settings.gradle` and their Gradle Kotlin variants |
+| Ruby, `Gemfile`, `Rakefile` | [`ruby-lsp`](https://github.com/Shopify/ruby-lsp) | `Gemfile` |
+| C# scripts and source | [`csharp-ls`](https://github.com/razzmatazz/csharp-language-server) | `*.csproj`, `*.sln`, `*.slnx`, `global.json`, `Directory.Build.props` |
+| SQL | [`sqls`](https://github.com/sqls-server/sqls) | Workspace root |
+| `Dockerfile`, `Containerfile` and their stage variants | [`docker-langserver --stdio`](https://github.com/rcjsuen/dockerfile-language-server) | Workspace root |
+| Makefiles and `*.mk`, `*.mak` | [`make-ls`](https://github.com/owenrumney/make-ls) | `Makefile`, `makefile`, `GNUmakefile` |
+
 You can still install distro packages; a PATH copy takes precedence:
 
 ```bash

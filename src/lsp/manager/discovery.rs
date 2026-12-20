@@ -74,7 +74,7 @@ pub(super) fn project_root_within(path: &Path, lang: Language, bound: &Path) -> 
             if !d.starts_with(bound) {
                 break;
             }
-            if manifests.iter().any(|m| d.join(m).exists()) {
+            if crate::lsp::languages::has_root_marker(d, manifests) {
                 return d.to_path_buf();
             }
             if d == bound {

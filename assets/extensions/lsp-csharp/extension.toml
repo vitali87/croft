@@ -1,0 +1,17 @@
+id = "lsp-csharp"
+name = "C# (csharp-ls)"
+description = "C# language support via csharp-ls on PATH."
+builtin = true
+api_version = 1
+
+[[languages]]
+id = "csharp"
+extensions = ["cs", "csx"]
+root_markers = ["*.csproj", "*.sln", "*.slnx", "global.json", "Directory.Build.props"]
+
+[[language_servers]]
+name = "csharp-ls"
+command = "csharp-ls"
+args = []
+language = "csharp"
+priority = 0
