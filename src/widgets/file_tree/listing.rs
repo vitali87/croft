@@ -12,6 +12,9 @@ impl FileTree {
             .ok()
             .into_iter()
             .flat_map(|rd| rd.filter_map(Result::ok))
+            // Excluded entries are dropped before any symlink target is
+            // looked up, so a hidden link never costs a `stat`.
+            .filter(|e| !self.exclude.excludes(&self.root, &e.path()))
             .map(|e| {
                 let p = e.path();
                 // A symlink to a folder is a folder (it opens); a dangling or
@@ -22,7 +25,6 @@ impl FileTree {
                 };
                 (p, is_dir)
             })
-            .filter(|(p, _)| !self.exclude.excludes(&self.root, p))
             .collect()
     }
 
