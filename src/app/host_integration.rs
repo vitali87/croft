@@ -1492,6 +1492,46 @@ impl App {
     }
 }
 
+/// Pinentry reads GPG_TTY directly. Stop both mouse reports and event
+/// polling before allowing Git to start, then repaint on the alternate
+/// screen even when the signing program failed or the user cancelled.
+pub(super) fn yield_to_pinentry(
+    app: &mut App,
+    terminal: &mut CroftTerminal,
+    request: crate::git::signing::Request,
+) -> Result<()> {
+    use std::io::Write;
+    if app.kitty_keys {
+        execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags)?;
+    }
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        crossterm::cursor::SetCursorStyle::DefaultUserShape,
+        LeaveAlternateScreen,
+    )?;
+    terminal.show_cursor()?;
+    disable_raw_mode()?;
+    request.grant_and_wait();
+    enable_raw_mode()?;
+    let out = terminal.backend_mut();
+    out.write_all(&takeover_mode_seq())?;
+    if app.kitty_keys {
+        execute!(
+            out,
+            PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
+        )?;
+    }
+    out.flush()?;
+    app.caret_style_sent = (false, false);
+    terminal.clear()?;
+    app.overlays.activity.mark_dirty();
+    app.overlays.welcome.mark_dirty();
+    Ok(())
+}
+
 /// Kitty keyboard-protocol flags croft requests on startup.
 ///
 /// `DISAMBIGUATE_ESCAPE_CODES` is the bit that makes terminals deliver

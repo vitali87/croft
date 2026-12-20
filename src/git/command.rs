@@ -22,7 +22,11 @@ impl Git {
     /// `git`, with nothing asked of it yet. Named through
     /// [`crate::proc::command`], so a test can put a stand-in in its place.
     pub(crate) fn new() -> Self {
-        Self(crate::proc::command("git"))
+        // setsid alone does not stop a curses pinentry opening an
+        // inherited GPG_TTY. Only a granted UI handoff restores it.
+        let mut command = crate::proc::command("git");
+        command.env_remove("GPG_TTY");
+        Self(command)
     }
 
     /// Run as if started in `dir`: `-C dir`.

@@ -25,15 +25,16 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
     let path_str = root
         .to_str()
         .ok_or_else(|| "non-utf8 workspace path".to_string())?;
-    // A hook or signing helper that wants a terminal fails fast with its
-    // own message instead of fighting croft for the screen (#1153).
-    let output = Git::new()
+    // No controlling terminal for hooks (#1153). The signing helper
+    // can get the address of a terminal explicitly yielded by the UI.
+    let args = ["commit", flags, message];
+    let command = Git::new()
         .at(path_str)
-        .args(["commit", flags, message])
+        .args(args)
         .never_prompting()
-        .into_command()
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
+        .into_command();
+    let output =
+        signing::output(root, &args, command).map_err(|e| format!("failed to spawn git: {e}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if output.status.success() {

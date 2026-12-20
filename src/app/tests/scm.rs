@@ -1632,6 +1632,7 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
         })
     );
     app.submit_input_prompt();
+    wait_for_git_net(&mut app);
     assert!(app.input_prompt.is_none());
     assert!(
         crate::git::list_tags(tmp.path())
@@ -1648,6 +1649,7 @@ fn tags_menu_creates_lightweight_and_annotated_pushes_and_deletes_remote() {
     app.dispatch_scm_action(ScmAction::CreateTag);
     append_and_submit_prompt(&mut app, "v1.0");
     append_and_submit_prompt(&mut app, "Release 1.0");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(tmp.path(), &["cat-file", "-t", "v1.0"]), "tag");
     assert_eq!(
         git_stdout(
@@ -1910,6 +1912,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     app.run_command(Command::GitAbortOperation);
     assert!(app.status.contains("No merge"), "{}", app.status);
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert!(app.status.contains("No "), "{}", app.status);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), before);
     assert!(
@@ -1922,6 +1925,7 @@ fn in_progress_merge_cherry_pick_bisect_and_idle_guards() {
     assert!(!git_succeeds(p, &["merge", "feat"]), "merge must conflict");
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), Some(RepoOp::Merge));
     assert!(app.status.contains("Commit"), "{}", app.status);
     app.dispatch_scm_action(ScmAction::AbortOperation);
@@ -1973,6 +1977,7 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     std::fs::write(p.join("f"), "resolved\n").unwrap();
     assert!(git_succeeds(p, &["add", "f"]));
     app.run_command(Command::GitContinueOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(git_stdout(p, &["symbolic-ref", "--short", "HEAD"]), "feat");
     assert_eq!(git_stdout(p, &["log", "--format=%s", "-2"]), "feat\nmain");
@@ -2004,6 +2009,7 @@ fn rebase_continue_skip_and_commit_mid_rebase_finish_on_branch() {
     git_ok(p, &["reset", "-q", "--hard", &orig_feat]);
     assert!(!git_succeeds(p, &["rebase", "main"]));
     app.run_command(Command::GitSkipOperation);
+    wait_for_git_net(&mut app);
     assert_eq!(crate::git::repo_operation(p), None, "{}", app.status);
     assert_eq!(std::fs::read_to_string(p.join("f")).unwrap(), "mainline\n");
 }
@@ -4987,6 +4993,7 @@ fn commit_graph_context_menu_actions_branch_tag_cherry_pick_revert_and_detach() 
     right_click_commit(&mut app, "add feature flag");
     pick_commit_menu(&mut app, None, "Create Tag Here...");
     append_and_submit_prompt(&mut app, "v0.1");
+    wait_for_git_net(&mut app);
     assert_eq!(git_stdout(p, &["rev-parse", "v0.1^{commit}"]), feat_tip);
     assert_eq!(git_stdout(p, &["rev-parse", "HEAD"]), head_before_tag);
 
