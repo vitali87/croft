@@ -208,7 +208,7 @@ pub fn from_first_line(first_line: &str) -> Option<Language> {
 
 /// Whether `name` matches `pattern`, where `*` stands for any run of
 /// characters and everything else matches itself.
-fn wildcard_match(pattern: &str, name: &str) -> bool {
+pub(crate) fn wildcard_match(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == name,
         Some((head, rest)) => {

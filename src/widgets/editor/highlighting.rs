@@ -225,7 +225,9 @@ impl Editor {
     pub(super) fn swatch_decimal_short(&self) -> bool {
         matches!(
             self.lang,
-            Some(LangKind::Css | LangKind::Html | LangKind::Vue | LangKind::Svelte)
+            Some(
+                LangKind::Css | LangKind::Html | LangKind::Vue | LangKind::Svelte | LangKind::Astro
+            )
         )
     }
 

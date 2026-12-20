@@ -569,6 +569,7 @@ fn emit_opt_provision(out: &mut String, p: &Option<ProvisionDecl>) {
 
 fn emit_manifest(out: &mut String, m: &Manifest) {
     out.push_str("    ExtensionManifest {\n");
+    out.push_str("        grammars: Vec::new(),\n");
     out.push_str("        id: ");
     emit_str(out, &m.id);
     out.push_str(",\n        name: ");

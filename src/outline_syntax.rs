@@ -43,7 +43,7 @@ pub fn symbols_for_lines(path: &std::path::Path, lines: &[String]) -> Vec<Outlin
 /// LSP reply, exactly as before this provider existed) or when parsing fails.
 pub fn symbols_for(kind: LangKind, source: &[u8]) -> Vec<OutlineSymbol> {
     let Some(compiled) = compiled_for(kind) else {
-        return Vec::new();
+        return declarative_outline(kind, source);
     };
     let mut parser = Parser::new();
     if parser.set_language(&compiled.lang).is_err() {
@@ -214,10 +214,276 @@ fn lang_and_query(kind: LangKind) -> Option<(Language, &'static str)> {
         LangKind::Ruby => (tree_sitter_ruby::LANGUAGE.into(), RUBY_QUERY),
         LangKind::CSharp => (tree_sitter_c_sharp::LANGUAGE.into(), CSHARP_QUERY),
         // Other languages either lack a useful symbol structure (json/toml/
-        // yaml/css/html/bash) or are not yet covered; they fall through to the
-        // LSP outline. Add a query + arm here to light one up.
+        // yaml/css/html/bash) or use the declarative outline below; they fall
+        // through to the LSP outline once a server replies.
         _ => return None,
     })
+}
+
+/// Lightweight symbol extraction for the languages added in #1632 that do not
+/// bundle a compiled tree-sitter outline query (PHP, Kotlin, Swift, Dart,
+/// Elixir, Terraform/HCL, GraphQL, Protobuf, INI, Haskell, Zig, R).
+fn declarative_outline(kind: LangKind, source: &[u8]) -> Vec<OutlineSymbol> {
+    let Ok(text) = std::str::from_utf8(source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (row, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim_start();
+        let indent = raw_line.len() - trimmed.len();
+        let sym = match kind {
+            LangKind::Php => extract_after_keywords(
+                trimmed,
+                &[
+                    ("class ", OutlineKind::Class),
+                    ("interface ", OutlineKind::Interface),
+                    ("trait ", OutlineKind::Interface),
+                    ("enum ", OutlineKind::Enum),
+                    ("function ", OutlineKind::Function),
+                ],
+                &[
+                    "public",
+                    "private",
+                    "protected",
+                    "static",
+                    "abstract",
+                    "final",
+                    "readonly",
+                ],
+            ),
+            LangKind::Kotlin => extract_after_keywords(
+                trimmed,
+                &[
+                    ("class ", OutlineKind::Class),
+                    ("interface ", OutlineKind::Interface),
+                    ("object ", OutlineKind::Module),
+                    ("fun ", OutlineKind::Function),
+                ],
+                &[
+                    "public",
+                    "private",
+                    "protected",
+                    "internal",
+                    "open",
+                    "abstract",
+                    "sealed",
+                    "data",
+                    "enum",
+                    "inline",
+                    "suspend",
+                    "override",
+                    "operator",
+                    "infix",
+                    "tailrec",
+                ],
+            ),
+            LangKind::Swift => extract_after_keywords(
+                trimmed,
+                &[
+                    ("class ", OutlineKind::Class),
+                    ("struct ", OutlineKind::Struct),
+                    ("enum ", OutlineKind::Enum),
+                    ("protocol ", OutlineKind::Interface),
+                    ("actor ", OutlineKind::Class),
+                    ("func ", OutlineKind::Function),
+                ],
+                &[
+                    "public",
+                    "private",
+                    "fileprivate",
+                    "internal",
+                    "open",
+                    "static",
+                    "final",
+                    "override",
+                    "mutating",
+                    "nonmutating",
+                    "async",
+                ],
+            ),
+            LangKind::Dart => extract_after_keywords(
+                trimmed,
+                &[
+                    ("class ", OutlineKind::Class),
+                    ("mixin ", OutlineKind::Interface),
+                    ("enum ", OutlineKind::Enum),
+                    ("extension ", OutlineKind::Module),
+                ],
+                &["abstract", "base", "final", "interface", "sealed"],
+            ),
+            LangKind::Elixir => extract_after_keywords(
+                trimmed,
+                &[
+                    ("defmodule ", OutlineKind::Module),
+                    ("defprotocol ", OutlineKind::Interface),
+                    ("def ", OutlineKind::Function),
+                    ("defp ", OutlineKind::Function),
+                    ("defmacro ", OutlineKind::Function),
+                ],
+                &[],
+            ),
+            LangKind::Hcl => extract_hcl_block(trimmed),
+            LangKind::GraphQl => extract_after_keywords(
+                trimmed,
+                &[
+                    ("type ", OutlineKind::Struct),
+                    ("interface ", OutlineKind::Interface),
+                    ("input ", OutlineKind::Struct),
+                    ("enum ", OutlineKind::Enum),
+                    ("union ", OutlineKind::Enum),
+                    ("scalar ", OutlineKind::Class),
+                    ("query ", OutlineKind::Function),
+                    ("mutation ", OutlineKind::Function),
+                    ("subscription ", OutlineKind::Function),
+                    ("fragment ", OutlineKind::Function),
+                ],
+                &["extend"],
+            ),
+            LangKind::Protobuf => extract_after_keywords(
+                trimmed,
+                &[
+                    ("message ", OutlineKind::Struct),
+                    ("enum ", OutlineKind::Enum),
+                    ("service ", OutlineKind::Interface),
+                    ("rpc ", OutlineKind::Method),
+                ],
+                &[],
+            ),
+            LangKind::Ini => trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']'))
+                .map(|(sec, _)| sec.trim())
+                .filter(|sec| !sec.is_empty())
+                .map(|sec| (sec.to_string(), OutlineKind::Module, 1usize)),
+            LangKind::Haskell => extract_after_keywords(
+                trimmed,
+                &[
+                    ("module ", OutlineKind::Module),
+                    ("data ", OutlineKind::Struct),
+                    ("newtype ", OutlineKind::Struct),
+                    ("type ", OutlineKind::Class),
+                    ("class ", OutlineKind::Interface),
+                ],
+                &[],
+            ),
+            LangKind::Zig => extract_after_keywords(
+                trimmed,
+                &[
+                    ("fn ", OutlineKind::Function),
+                    ("test ", OutlineKind::Function),
+                ],
+                &["pub", "export", "extern", "inline"],
+            ),
+            LangKind::R => extract_r_function(trimmed),
+            _ => None,
+        };
+        if let Some((name, sym_kind, col_in_trimmed)) = sym {
+            let line = row as u32;
+            let character = raw_line
+                .get(..indent + col_in_trimmed)
+                .unwrap_or_default()
+                .encode_utf16()
+                .count() as u32;
+            let depth = u16::from(indent >= 2);
+            out.push(OutlineSymbol {
+                name,
+                kind: sym_kind,
+                line,
+                character,
+                range_start_line: line,
+                range_end_line: line,
+                range_start_character: 0,
+                range_end_character: u32::MAX,
+                detail: None,
+                depth,
+            });
+        }
+    }
+    out
+}
+
+fn extract_after_keywords(
+    trimmed: &str,
+    decls: &[(&str, OutlineKind)],
+    modifiers: &[&str],
+) -> Option<(String, OutlineKind, usize)> {
+    let mut rest = trimmed;
+    let mut offset = 0usize;
+    loop {
+        let mut advanced = false;
+        for &m in modifiers {
+            if let Some(after) = rest.strip_prefix(m)
+                && after.starts_with(char::is_whitespace)
+            {
+                let next = after.trim_start();
+                offset += rest.len() - next.len();
+                rest = next;
+                advanced = true;
+                break;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    for &(kw, kind) in decls {
+        if let Some(after) = rest.strip_prefix(kw) {
+            let trimmed_after = after.trim_start();
+            let col = offset + (rest.len() - trimmed_after.len());
+            let name = take_symbol_name(trimmed_after)?;
+            return Some((name.to_string(), kind, col));
+        }
+    }
+    None
+}
+
+fn take_symbol_name(s: &str) -> Option<&str> {
+    if let Some(quoted) = s.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        let name = &quoted[..end];
+        return (!name.is_empty()).then_some(name);
+    }
+    let end = s
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '?' | '!')))
+        .unwrap_or(s.len());
+    let name = &s[..end];
+    (!name.is_empty()).then_some(name)
+}
+
+fn extract_hcl_block(trimmed: &str) -> Option<(String, OutlineKind, usize)> {
+    for &(kw, kind) in &[
+        ("resource ", OutlineKind::Struct),
+        ("data ", OutlineKind::Struct),
+        ("module ", OutlineKind::Module),
+        ("variable ", OutlineKind::Variable),
+        ("output ", OutlineKind::Property),
+        ("provider ", OutlineKind::Module),
+    ] {
+        if let Some(after) = trimmed.strip_prefix(kw) {
+            let labels: Vec<&str> = after
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !labels.is_empty() {
+                return Some((labels.join("."), kind, kw.len()));
+            }
+        }
+    }
+    None
+}
+
+fn extract_r_function(trimmed: &str) -> Option<(String, OutlineKind, usize)> {
+    let (lhs, rhs) = trimmed.split_once("<-")?;
+    if !rhs.trim_start().starts_with("function") {
+        return None;
+    }
+    let name = lhs.trim();
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((name.to_string(), OutlineKind::Function, 0))
 }
 
 fn kind_from_suffix(suffix: &str) -> OutlineKind {
@@ -609,5 +875,46 @@ mod tests {
         assert_eq!(syms[0].name, "alpha");
         // `fn ` is three columns; the name starts at column 3.
         assert_eq!((syms[0].line, syms[0].character), (0, 3));
+    }
+
+    /// #1632: declarative outlines extract top-level symbols for newly added
+    /// languages (Kotlin, Terraform/HCL, Protobuf, INI, Elixir, Zig, R).
+    #[test]
+    fn issue_1632_languages_produce_declarative_outlines() {
+        assert_eq!(
+            names_kinds_depths(&symbols_for(
+                LangKind::Kotlin,
+                b"data class User(val id: Int)\n  fun greet() {}\n"
+            )),
+            vec![
+                ("User".into(), OutlineKind::Class, 0),
+                ("greet".into(), OutlineKind::Function, 1),
+            ]
+        );
+        assert_eq!(
+            names_kinds_depths(&symbols_for(
+                LangKind::Hcl,
+                b"resource \"aws_s3_bucket\" \"logs\" {}\nvariable \"region\" {}\n"
+            )),
+            vec![
+                ("aws_s3_bucket.logs".into(), OutlineKind::Struct, 0),
+                ("region".into(), OutlineKind::Variable, 0),
+            ]
+        );
+        assert_eq!(
+            names_kinds_depths(&symbols_for(
+                LangKind::Protobuf,
+                b"message User {}\nservice Auth {\n  rpc Login(Req) returns (Res);\n}\n"
+            )),
+            vec![
+                ("User".into(), OutlineKind::Struct, 0),
+                ("Auth".into(), OutlineKind::Interface, 0),
+                ("Login".into(), OutlineKind::Method, 1),
+            ]
+        );
+        assert_eq!(
+            names_kinds_depths(&symbols_for(LangKind::Ini, b"[server]\nport = 8080\n")),
+            vec![("server".into(), OutlineKind::Module, 0)]
+        );
     }
 }

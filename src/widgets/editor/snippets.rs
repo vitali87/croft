@@ -583,7 +583,9 @@ pub(super) fn emmet_profile_for(
 ) -> Option<crate::emmet::Profile> {
     use crate::emmet::Profile;
     match lang {
-        Some(LangKind::Html | LangKind::Vue | LangKind::Svelte) => Some(Profile::Html),
+        Some(LangKind::Html | LangKind::Vue | LangKind::Svelte | LangKind::Astro) => {
+            Some(Profile::Html)
+        }
         Some(LangKind::Xml) => Some(Profile::Xml),
         Some(LangKind::Tsx) => Some(Profile::Jsx),
         Some(LangKind::JavaScript)

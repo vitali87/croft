@@ -81,11 +81,13 @@ impl App {
     /// set as they are now (#1842): one added, removed or toggled serves its
     /// files, or stops serving them, without a relaunch.
     pub(super) fn reload_lsp_extensions(&mut self) {
+        let user_with_dirs =
+            crate::lsp::manifest::read_extension_sources_with_dirs(&self.extensions_dir());
+        crate::highlight::reload_enabled_grammars(&user_with_dirs, &self.disabled_extensions);
         if self.lsp.manager.is_none() {
             return;
         }
-        let sources = crate::lsp::manifest::read_extension_sources(&self.extensions_dir());
-        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        let sources: Vec<&str> = user_with_dirs.iter().map(|(_, s)| s.as_str()).collect();
         let gone = match self.lsp.manager.as_mut() {
             Some(lsp) => lsp.reload_extensions(&sources, &self.disabled_extensions),
             None => return,

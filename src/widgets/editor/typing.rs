@@ -187,8 +187,10 @@ impl Editor {
         // A Vue or Svelte component's `<script>` and `<style>` blocks are
         // script and CSS, not markup: a `>` there is a comparison, a generic
         // or a child combinator, never the end of a tag.
-        if matches!(self.lang, Some(LangKind::Vue | LangKind::Svelte))
-            && in_sfc_script_or_style(&self.lines, self.cursor_row, byte)
+        if matches!(
+            self.lang,
+            Some(LangKind::Vue | LangKind::Svelte | LangKind::Astro)
+        ) && in_sfc_script_or_style(&self.lines, self.cursor_row, byte)
         {
             return false;
         }
@@ -912,6 +914,7 @@ pub(super) fn lang_auto_closes_tags(lang: Option<LangKind>) -> bool {
                 | LangKind::JavaScript
                 | LangKind::Vue
                 | LangKind::Svelte
+                | LangKind::Astro
         )
     )
 }
@@ -1067,7 +1070,7 @@ pub(super) fn tag_auto_close_name(line: &str, byte: usize, lang: Option<LangKind
     }
     if matches!(
         lang,
-        Some(LangKind::Html | LangKind::Vue | LangKind::Svelte)
+        Some(LangKind::Html | LangKind::Vue | LangKind::Svelte | LangKind::Astro)
     ) && VOID_ELEMENTS.iter().any(|v| v.eq_ignore_ascii_case(name))
     {
         return None;
