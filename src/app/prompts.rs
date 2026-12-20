@@ -921,6 +921,15 @@ impl App {
                 let r = crate::git::delete_tag(&self.scm_root(), &row.id);
                 self.run_scm_op("tag -d", r, "Deleted tag", "Delete tag");
             }
+            ListPurpose::TagRemote(action) => {
+                if self.remote_tag_root.take().as_ref() != Some(&self.scm_root()) {
+                    self.status = String::from(
+                        "Tag operation cancelled: Source Control moved to another repository",
+                    );
+                    return;
+                }
+                self.run_remote_tag_action(action, row.id);
+            }
             ListPurpose::DeleteRemoteTag => {
                 // Deleting from a remote reaches everyone who fetches it,
                 // so it is confirmed first (#1582).
@@ -945,8 +954,9 @@ impl App {
             }
             ListPurpose::PushToRemote => {
                 let remote = row.id.clone();
+                let follow_tags = self.applied_settings.push_follow_tags;
                 self.spawn_scm_op("push", "Pushed", "Push", move |root| {
-                    crate::git::push_to_remote(root, &remote)
+                    crate::git::push_to_remote(root, &remote, follow_tags)
                 });
             }
             ListPurpose::MergeConflict => {

@@ -114,6 +114,7 @@ pub static SETTINGS: &[Setting] = &[
     user("build_column_unit").values(Values::OneOf(&["display", "byte", "char"])),
     user("column_select_mode").values(Values::OneOf(&["vscode", "shift_alt"])),
     user("diff_ignore_whitespace").values(Values::OneOf(&["off", "leading", "all"])),
+    user("push_follow_tags"),
     user("disabled_extensions").applies(Applies::NextStart),
     user("tour_done").applies(Applies::NextStart),
     user("mcp_consented"),

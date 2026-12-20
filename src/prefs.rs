@@ -293,6 +293,10 @@ pub struct Prefs {
     /// Per-view toggling never writes back here.
     #[serde(default)]
     pub diff_ignore_whitespace: String,
+    /// Ask Git to send missing annotated tags reachable from a pushed
+    /// branch. Only the user may opt in to publishing additional refs.
+    #[serde(default)]
+    pub push_follow_tags: bool,
     /// Extension ids the user has disabled in the Extensions panel. Absent or
     /// empty means every bundled and installed extension is enabled (the
     /// default), so disabling is opt-in and an older config still parses.

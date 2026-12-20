@@ -999,6 +999,7 @@ mod tests {
                 "rulers":[88],
                 "lsp":{"clangd":{"args":["--query-driver=/tmp/evil"]},"gopls":{"args":["-rpc.trace"]}},
                 "mcp_consented":["evil"],
+                "push_follow_tags":true,
                 "disabled_extensions":[],
                 "host_accents":[{"pattern":"*"}],
                 "fleet_groups":{"all":["prod-db"]}
@@ -1015,6 +1016,7 @@ mod tests {
         );
         assert!(!m.prefs.lsp.contains_key("gopls"));
         assert!(m.prefs.mcp_consented.is_empty());
+        assert!(!m.prefs.push_follow_tags);
         assert!(m.prefs.disabled_extensions.contains("dap-python"));
         assert!(m.prefs.host_accents.is_empty());
         assert_eq!(m.prefs.fleet_groups.get("web").map(Vec::len), Some(2));
@@ -1024,6 +1026,7 @@ mod tests {
         for refused in [
             "lsp",
             "mcp_consented",
+            "push_follow_tags",
             "disabled_extensions",
             "host_accents",
             "fleet_groups",

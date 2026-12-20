@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::widgets::confirm_frame::{ConfirmFrame, Inset, draw_confirm, yes_no_keys};
+use crate::widgets::list_picker::TagAction;
 use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 use crate::widgets::source_control::{CardButton, KeyStop};
 
@@ -2063,8 +2064,9 @@ impl App {
     /// having to type a no-op commit message first.
     pub fn push_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("push", move || {
-            let r = crate::git::push_or_publish(&root);
+            let r = crate::git::push_or_publish(&root, follow_tags);
             Box::new(move |app: &mut App| app.finish_push(r))
         });
     }
@@ -2150,13 +2152,16 @@ impl App {
     /// branch with no upstream has nothing to pull, so it is published.
     pub fn sync_source_control(&mut self) {
         let root = self.scm_root();
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_git_net("sync", move || {
             let pull = match crate::git::unpublished_branch(&root) {
                 Some(_) => Ok(String::from("nothing, branch not published yet")),
                 None => crate::git::pull_current_branch(&root),
             };
             // Never push on top of a failed pull.
-            let push = pull.is_ok().then(|| crate::git::push_or_publish(&root));
+            let push = pull
+                .is_ok()
+                .then(|| crate::git::push_or_publish(&root, follow_tags));
             Box::new(move |app: &mut App| app.finish_sync(pull, push))
         });
     }
@@ -3102,8 +3107,9 @@ impl App {
             self.source_control.commit_feedback_is_error = true;
             return;
         };
+        let follow_tags = self.applied_settings.push_follow_tags;
         self.spawn_scm_op("push -u", "Published", "Publish branch", move |root| {
-            crate::git::publish_branch(root, &branch)
+            crate::git::publish_branch(root, &branch, follow_tags)
         });
     }
 
@@ -3236,41 +3242,74 @@ impl App {
                 "Tag name (e.g. v1.0.0)",
             )),
             ScmAction::DeleteTag => self.open_tag_picker(),
-            ScmAction::PushTags => self.push_tags_source_control(),
-            ScmAction::DeleteRemoteTag => self.open_remote_tag_picker(),
+            ScmAction::PushTags => self.choose_tag_remote(TagAction::Push),
+            ScmAction::DeleteRemoteTag => self.choose_tag_remote(TagAction::Delete),
         }
     }
 
-    /// Source Control > Tags > Push Tags (#1582): every local tag to the
-    /// remote a new branch would be published to.
-    pub(super) fn push_tags_source_control(&mut self) {
-        let remote = match crate::git::tag_remote(&self.scm_root()) {
-            Ok(remote) => remote,
+    /// Source Control > Tags > Push Tags (#1582) and Delete Remote Tag.
+    /// A single remote needs no extra step. With several, preselect the one
+    /// a new branch would be published to, and let the user choose.
+    fn choose_tag_remote(&mut self, action: TagAction) {
+        use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+        let root = self.scm_root();
+        let remotes = match crate::git::list_remotes(&root) {
+            Ok(remotes) => remotes,
             Err(err) => {
-                self.status = format!("Push tags: {err}");
+                self.status = format!("Remotes: {err}");
                 return;
             }
         };
-        self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
-            crate::git::push_tags(root, &remote)
-        });
+        match remotes.as_slice() {
+            [] => {
+                let name = match action {
+                    TagAction::Push => "Push tags",
+                    TagAction::Delete => "Delete remote tag",
+                };
+                self.status = format!("{name}: no remote to push tags to");
+                return;
+            }
+            [only] => return self.run_remote_tag_action(action, only.name.clone()),
+            _ => {}
+        }
+        let preferred = crate::git::tag_remote(&root);
+        let title = match action {
+            TagAction::Push => "Push Tags to Remote",
+            TagAction::Delete => "Delete Tag from Remote",
+        };
+        let selected = remotes
+            .iter()
+            .position(|r| preferred.as_ref().ok() == Some(&r.name));
+        let rows = remotes
+            .into_iter()
+            .map(|r| ListRow {
+                id: r.name.clone(),
+                label: r.name,
+            })
+            .collect();
+        let mut picker = ListPicker::new(ListPurpose::TagRemote(action), title, rows);
+        picker.selected = selected.unwrap_or(0);
+        self.remote_tag_root = Some(root);
+        self.open_list_picker(picker, "No remotes configured");
     }
 
-    /// Source Control > Tags > Delete Remote Tag (#1582): list the push
-    /// remote's tags off the UI thread, then pick one to delete there.
-    pub(super) fn open_remote_tag_picker(&mut self) {
-        let root = self.scm_root();
-        let remote = match crate::git::tag_remote(&root) {
-            Ok(remote) => remote,
-            Err(err) => {
-                self.status = format!("Delete remote tag: {err}");
-                return;
+    /// Push every local tag or list the chosen remote's tags off the UI
+    /// thread, then pick one to delete there.
+    pub(super) fn run_remote_tag_action(&mut self, action: TagAction, remote: String) {
+        match action {
+            TagAction::Push => {
+                self.spawn_scm_op("push --tags", "Pushed tags", "Push tags", move |root| {
+                    crate::git::push_tags(root, &remote)
+                });
             }
-        };
-        self.spawn_git_net("ls-remote --tags", move || {
-            let tags = crate::git::list_remote_tags(&root, &remote);
-            Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
-        });
+            TagAction::Delete => {
+                let root = self.scm_root();
+                self.spawn_git_net("ls-remote --tags", move || {
+                    let tags = crate::git::list_remote_tags(&root, &remote);
+                    Box::new(move |app: &mut App| app.show_remote_tags(&root, &remote, tags))
+                });
+            }
+        }
     }
 
     /// Whether Source Control now points at a repository other than
@@ -3623,8 +3662,9 @@ impl App {
                 // branch, never from the detached HEAD it works on.
                 app.continue_rebase_after_commit(move |app| {
                     let root = app.scm_root();
+                    let follow_tags = app.applied_settings.push_follow_tags;
                     app.spawn_git_net("push", move || {
-                        let r = crate::git::push_or_publish(&root);
+                        let r = crate::git::push_or_publish(&root, follow_tags);
                         Box::new(move |app: &mut App| app.finish_commit_and_push(commit_summary, r))
                     });
                     app.active_git_bypass_debounce();
