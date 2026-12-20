@@ -156,7 +156,15 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
+  exec) case "$*" in
+    *uname*) echo x86_64 ;;
+    *fail-hook*) exit 23 ;;
+    *--receive-config)
+      [ "$DOCKER_TOP" = fail-sync ] && exit 27
+      export HOME="$HOME/container home"
+      export XDG_CONFIG_HOME="$HOME/custom config"
+      exec "$CROFT_DEVCONTAINER_BINARY" devcontainer --receive-config ;;
+  esac ;;
 esac
 "#,
     )
@@ -177,9 +185,103 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_c
         .env("DOCKER_LOG", tmp.join("docker.log"))
         .env("DOCKER_TOP", top)
         .env_remove("DOCKER_CONTENT_TRUST")
-        .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("CROFT_DEVCONTAINER_BINARY", env!("CARGO_BIN_EXE_croft"))
         .timeout(std::time::Duration::from_secs(30))
         .assert()
+}
+
+/// A fake Docker forwards the batch to a real receiver with a different
+/// HOME and XDG config directory. Run twice to exercise container reuse.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_as_remote_user_and_preserves_container_edits() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    fs::write(
+        home.join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","remoteUser":"dev"}"#,
+    )
+    .unwrap();
+    let host = home.join(".config/croft");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{
+        // Only the appearance should cross.
+        "theme": "light", "mcp_consented": ["private-server"],
+        "suppress_terminal_warning": true,
+        "config_sync_excluded_files": ["matchers.json"],
+    }"#,
+    )
+    .unwrap();
+    fs::write(remote.join("config.json"), "{}").unwrap();
+    fs::write(remote.join("macros.json"), "from image").unwrap();
+    for name in ["keybindings", "snippets", "macros", "matchers", "triggers"] {
+        fs::write(host.join(format!("{name}.json")), "[]\n").unwrap();
+    }
+    run_devcontainer(home, &[], "").success();
+    let read = |name: &str| fs::read_to_string(remote.join(name)).unwrap();
+    assert_eq!(read("config.json"), "{}");
+    let layer: serde_json::Value = serde_json::from_str(&read("config.synced.json")).unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(read("macros.json"), "from image");
+    assert!(!remote.join("matchers.json").exists());
+    for name in ["triggers.json", "keybindings.json", "snippets.json"] {
+        assert_eq!(read(name), "[]\n");
+        assert_eq!(
+            fs::metadata(remote.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(log.contains("exec -i -u dev -w /workspaces/before-the-edit c0ffee000001 /usr/local/bin/croft devcontainer --receive-config"), "{log}");
+    assert!(
+        log.contains("exec -it -e CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+    assert!(!log.contains("private-server"));
+
+    fs::write(remote.join("snippets.json"), "container edit").unwrap();
+    fs::write(host.join("snippets.json"), "host edit").unwrap();
+    fs::write(host.join("keybindings.json"), "[{}]").unwrap();
+    run_devcontainer(home, &[], "").success();
+    assert_eq!(read("snippets.json"), "container edit");
+    assert_eq!(read("keybindings.json"), "[{}]");
+
+    fs::remove_file(remote.join("snippets.json")).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["DevContainer"],"suppress_terminal_warning":true}"#,
+    )
+    .unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config") && !log.contains("DISMISS_TERMINAL_WARNING"));
+    assert!(!remote.join("snippets.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_config_receiver_failure_still_opens_the_workspace() {
+    let tmp = devcontainer_with_a_stale_container();
+    let host = tmp.path().join(".config/croft");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("triggers.json"), "[]").unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "fail-sync").success();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("config sync failed"));
+    let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(log.contains("exec -it"), "{log}");
 }
 
 /// `postAttachCommand` runs inside the mounted workspace before `exec -it` on

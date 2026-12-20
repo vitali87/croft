@@ -424,6 +424,9 @@ pub enum CliCommand {
         /// it. Without it, an edited config keeps the container and says so.
         #[arg(long, default_value_t = false)]
         rebuild: bool,
+        /// Internal. Receive a batch of user settings on stdin as the container user.
+        #[arg(long, hide = true, conflicts_with_all = ["path", "config", "rebuild"])]
+        receive_config: bool,
     },
     // Issue #346.
     /// Route a coding agent's file edits through croft for approval.

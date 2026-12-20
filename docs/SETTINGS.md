@@ -392,6 +392,24 @@ A file without one opens in, first to last:
 `triggers.json`, `matchers.json` and `macros.json` to the remote's
 `~/.config/croft/` on connect, only when their content differs (#262).
 
+### Dev containers
+
+`croft devcontainer` sends the same five files and the filtered
+`config.synced.json` layer on each attach, before `postAttachCommand`.
+The receiver runs as `remoteUser` or the container's default user. It
+writes to that user's croft config directory, respecting `XDG_CONFIG_HOME`.
+A dismissed terminal warning stays dismissed for this terminal session.
+MCP consent, tool fingerprints and the original `config.json` stay on the host.
+
+Existing files that differ on first attach and files edited in the container
+are kept. To accept the host copy, move the container copy aside and
+reattach. Croft checks again on each attach. Deleting a file on the host
+does not delete a container copy.
+
+To opt out, add `"devcontainer"` to `config_sync_excluded_hosts`.
+`config_sync_excluded_files` applies here too. Excluding `config.synced.json`
+also keeps the terminal warning preference local.
+
 ### Theme and editor toggles
 
 Your theme and editor toggles travel too, but `config.json` itself never

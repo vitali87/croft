@@ -377,7 +377,8 @@ pub fn local_source(s: &Syncable, dir: &std::path::Path, out: &std::path::Path) 
         return src.is_file().then_some(src);
     }
     let text = std::fs::read_to_string(&src).ok()?;
-    let doc: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let doc: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&crate::jsonc::strip_jsonc(&text)).ok()?;
     let projected = crate::config_layers::synced_projection(&doc)?;
     let json = serde_json::to_string_pretty(&projected).ok()? + "\n";
     std::fs::create_dir_all(out).ok()?;
@@ -668,7 +669,9 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         std::fs::write(
             &config,
-            r#"{ "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"} }"#,
+            r#"{ // Use the same JSONC syntax as the preferences loader.
+                "theme": "light", "mcp_consented": ["srv"], "mcp_tool_fingerprints": {"srv": "f"},
+            }"#,
         )
         .unwrap();
         let projected = repush_targets_into(std::slice::from_ref(&config), dir.path(), out.path());
