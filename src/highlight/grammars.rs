@@ -1713,7 +1713,7 @@ pub(crate) fn custom_for_filename(path: &Path) -> Option<LangKind> {
                     .zip(names().rev())
                     .all(|(pat, name)| crate::lsp::languages::wildcard_match(pat, name))
         })
-        .map(|(_, id)| LangKind::Custom(*id))
+        .map(|(_, id)| LangKind::Custom(id))
 }
 
 /// Resolve a language id (e.g. `"gleam"`) to a custom extension grammar.

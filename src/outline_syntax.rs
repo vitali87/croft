@@ -887,8 +887,8 @@ mod tests {
                 b"data class User(val id: Int)\n  fun greet() {}\n"
             )),
             vec![
-                ("User".into(), OutlineKind::Class, 0),
-                ("greet".into(), OutlineKind::Function, 1),
+                ("User", OutlineKind::Class, 0),
+                ("greet", OutlineKind::Function, 1),
             ]
         );
         assert_eq!(
@@ -897,8 +897,8 @@ mod tests {
                 b"resource \"aws_s3_bucket\" \"logs\" {}\nvariable \"region\" {}\n"
             )),
             vec![
-                ("aws_s3_bucket.logs".into(), OutlineKind::Struct, 0),
-                ("region".into(), OutlineKind::Variable, 0),
+                ("aws_s3_bucket.logs", OutlineKind::Struct, 0),
+                ("region", OutlineKind::Variable, 0),
             ]
         );
         assert_eq!(
@@ -907,14 +907,14 @@ mod tests {
                 b"message User {}\nservice Auth {\n  rpc Login(Req) returns (Res);\n}\n"
             )),
             vec![
-                ("User".into(), OutlineKind::Struct, 0),
-                ("Auth".into(), OutlineKind::Interface, 0),
-                ("Login".into(), OutlineKind::Method, 1),
+                ("User", OutlineKind::Struct, 0),
+                ("Auth", OutlineKind::Interface, 0),
+                ("Login", OutlineKind::Method, 1),
             ]
         );
         assert_eq!(
             names_kinds_depths(&symbols_for(LangKind::Ini, b"[server]\nport = 8080\n")),
-            vec![("server".into(), OutlineKind::Module, 0)]
+            vec![("server", OutlineKind::Module, 0)]
         );
     }
 }
