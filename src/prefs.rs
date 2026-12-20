@@ -565,6 +565,11 @@ pub struct Prefs {
     /// read by scanning down the list.
     #[serde(default)]
     pub fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per-host timeout in seconds for "Terminal: Fleet Run" (#1040).
+    /// Unset uses croft's default (30 s); `0` removes the deadline (cancel with
+    /// `c` in the Fleet tab). User layers only.
+    #[serde(default)]
+    pub fleet_timeout_secs: Option<u64>,
     /// Whether GitHub code scanning results load by themselves (#577):
     /// `"off"` (default), `"on"` for the current branch and again on every
     /// branch change, or `"prompt"` to say so and wait. User layers only:

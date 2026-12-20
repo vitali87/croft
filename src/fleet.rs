@@ -19,7 +19,32 @@
 //! arbitrarily and painting half the fleet as deviant.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+/// A remote command's exit is known only when its client returned a status.
+/// In particular, output mentioning a timeout or cancellation is just text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostStatus {
+    Running,
+    Exited(i32),
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+impl HostStatus {
+    pub fn label(self) -> String {
+        match self {
+            Self::Running => String::from("running…"),
+            Self::Exited(code) => format!("exit {code}"),
+            Self::Failed => String::from("failed"),
+            Self::TimedOut => String::from("timed out"),
+            Self::Cancelled => String::from("cancelled"),
+        }
+    }
+}
 
 /// What one host returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,8 +52,7 @@ pub struct HostResult {
     pub host: String,
     /// Combined stdout+stderr, as the tile shows it.
     pub output: String,
-    /// `None` when the run timed out or ssh never returned a status.
-    pub exit: Option<i32>,
+    pub status: HostStatus,
     /// Wall-clock time from spawn to exit (or to the deadline).
     pub elapsed: Duration,
 }
@@ -40,7 +64,7 @@ impl HostResult {
     /// output may be perfectly good: the point of the summary is to say
     /// which hosts to look at, and one that errored is one to look at.
     pub fn ok(&self) -> bool {
-        self.exit == Some(0)
+        self.status == HostStatus::Exited(0)
     }
 }
 
@@ -51,8 +75,10 @@ pub struct FleetSummary {
     pub identical: usize,
     /// Hosts that succeeded but returned something else.
     pub differ: usize,
-    /// Hosts that failed or timed out.
+    /// An error is distinct from a deadline or an explicit cancellation.
     pub failed: usize,
+    pub timed_out: usize,
+    pub cancelled: usize,
 }
 
 impl FleetSummary {
@@ -71,6 +97,12 @@ impl FleetSummary {
         }
         if self.failed > 0 {
             parts.push(format!("{} failed", self.failed));
+        }
+        if self.timed_out > 0 {
+            parts.push(format!("{} timed out", self.timed_out));
+        }
+        if self.cancelled > 0 {
+            parts.push(format!("{} cancelled", self.cancelled));
         }
         if parts.is_empty() {
             return String::from("no hosts");
@@ -115,9 +147,15 @@ pub fn summarise(results: &[HostResult], reference: Option<&str>) -> FleetSummar
         identical: 0,
         differ: 0,
         failed: 0,
+        timed_out: 0,
+        cancelled: 0,
     };
     for r in results {
-        if !r.ok() {
+        if r.status == HostStatus::TimedOut {
+            s.timed_out += 1;
+        } else if r.status == HostStatus::Cancelled {
+            s.cancelled += 1;
+        } else if !r.ok() {
             s.failed += 1;
         } else if Some(r.output.as_str()) == reference {
             s.identical += 1;
@@ -133,6 +171,14 @@ pub fn summarise(results: &[HostResult], reference: Option<&str>) -> FleetSummar
 /// `-n` because stdin belongs to croft, not to the remote command: without
 /// it a fleet run reads the terminal the user is typing into, and the hosts
 /// race each other for the keystrokes. Same reason `remote.rs` passes it.
+///
+/// Force a remote terminal so disconnecting hangs up its foreground process
+/// group. Redirect remote stdin explicitly because SSH cannot send EOF to a
+/// terminal. Suppress the normal per-host connection-closed footer, which
+/// would otherwise make two identical outputs look different.
+///
+/// Detached jobs and programs ignoring the hangup may still run. Never
+/// describe an SSH timeout as a confirmed exit of the remote program.
 ///
 /// `BatchMode=yes` so a host that wants a password FAILS rather than hanging
 /// on a prompt nobody can see — a timeout the user waits out is worse than
@@ -151,13 +197,16 @@ pub fn summarise(results: &[HostResult], reference: Option<&str>) -> FleetSummar
 pub fn fleet_ssh_args(host: &str, command: &str) -> Vec<String> {
     vec![
         String::from("-n"),
+        String::from("-tt"),
+        String::from("-o"),
+        String::from("LogLevel=ERROR"),
         String::from("-o"),
         String::from("BatchMode=yes"),
         String::from("-o"),
         String::from("StrictHostKeyChecking=yes"),
         String::from(host),
         String::from("--"),
-        String::from(command),
+        format!("exec </dev/null; {command}"),
     ]
 }
 
@@ -190,23 +239,85 @@ pub fn fleet_ssh_args(host: &str, command: &str) -> Vec<String> {
 /// typed one. That is the property worth keeping: a group is a shorthand for
 /// hosts croft already knows, never a way to name a machine that is not in
 /// `~/.ssh/config`.
+#[cfg(test)]
 pub fn parse_request_with_groups<'a>(
     input: &str,
     known: &'a [String],
     groups: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<(Vec<&'a String>, String), RequestError> {
-    let (spec, command) = split_request(input).ok_or(RequestError::Syntax)?;
+    let (hosts, command, _) = parse_request_with_timeout(input, known, groups)?;
+    Ok((hosts, command))
+}
+
+/// Strip an optional trailing `[timeout]` suffix from a fleet host spec
+/// (`box1, box2 [60s]` → `("box1, box2", Some("60s"))`).
+pub fn strip_timeout_suffix(spec: &str) -> (&str, Option<&str>) {
+    let trimmed = spec.trim();
+    if let Some(without_close) = trimmed.strip_suffix(']')
+        && let Some(open) = without_close.rfind('[')
+    {
+        let hosts = without_close[..open].trim_end();
+        let token = without_close[open + 1..].trim();
+        return (hosts, Some(token));
+    }
+    (trimmed, None)
+}
+
+/// Parse a per-run timeout token inside `[...]` (#1040): `60s`, `2m`, `1h`,
+/// bare seconds (`45`), or `0` / `0s` / `none` / `off` for no deadline.
+fn parse_timeout_token(raw: &str) -> Result<Duration, RequestError> {
+    let tok = raw.trim();
+    if tok.is_empty() {
+        return Err(RequestError::InvalidTimeout(raw.to_string()));
+    }
+    if tok.eq_ignore_ascii_case("none") || tok.eq_ignore_ascii_case("off") {
+        return Ok(Duration::ZERO);
+    }
+    let (digits, mult) = if let Some(n) = tok.strip_suffix(['s', 'S']) {
+        (n, 1u64)
+    } else if let Some(n) = tok.strip_suffix(['m', 'M']) {
+        (n, 60u64)
+    } else if let Some(n) = tok.strip_suffix(['h', 'H']) {
+        (n, 3600u64)
+    } else {
+        (tok, 1u64)
+    };
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| RequestError::InvalidTimeout(raw.to_string()))?;
+    if count == 0 {
+        return Ok(Duration::ZERO);
+    }
+    let secs = count
+        .checked_mul(mult)
+        .filter(|&s| s <= 86_400)
+        .ok_or_else(|| RequestError::InvalidTimeout(raw.to_string()))?;
+    Ok(Duration::from_secs(secs))
+}
+
+/// Like [`parse_request_with_groups`], also parsing an optional per-run
+/// timeout suffix (`box1, box2 [60s]: cmd`, `*[2m]: cmd`, `box1 [0]: cmd`).
+/// The third return value is `None` when no bracketed timeout was written,
+/// and a duration of zero explicitly disables the deadline.
+pub fn parse_request_with_timeout<'a>(
+    input: &str,
+    known: &'a [String],
+    groups: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(Vec<&'a String>, String, Option<Duration>), RequestError> {
+    let (spec_raw, command) = split_request(input).ok_or(RequestError::Syntax)?;
     let command = command.trim();
     if command.is_empty() {
         return Err(RequestError::Syntax);
     }
+    let (spec, timeout_tok) = strip_timeout_suffix(spec_raw);
+    let timeout_override = timeout_tok.map(parse_timeout_token).transpose()?;
     let spec = spec.trim();
     if spec == "*" {
         // Every ssh host: `*` has always meant ~/.ssh/config, and a local
         // shell or container joining it unasked would change what the same
         // request runs on.
         let hosts: Vec<&String> = known.iter().filter(|k| !is_local_target(k)).collect();
-        return Ok((hosts, command.to_string()));
+        return Ok((hosts, command.to_string(), timeout_override));
     }
     let mut hosts = Vec::new();
     for name in spec.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -243,7 +354,7 @@ pub fn parse_request_with_groups<'a>(
     if hosts.is_empty() {
         return Err(RequestError::Syntax);
     }
-    Ok((hosts, command.to_string()))
+    Ok((hosts, command.to_string(), timeout_override))
 }
 
 /// Why a fleet request was refused (#1301).
@@ -255,6 +366,8 @@ pub enum RequestError {
     UnknownHost { name: String, group: Option<String> },
     /// A saved group with no members.
     EmptyGroup(String),
+    /// A bracketed `[timeout]` that could not be parsed (#1040).
+    InvalidTimeout(String),
 }
 
 impl RequestError {
@@ -290,6 +403,9 @@ impl RequestError {
                 msg
             }
             RequestError::EmptyGroup(g) => format!("Fleet run: group \"{g}\" has no hosts"),
+            RequestError::InvalidTimeout(t) => format!(
+                "Fleet run: invalid timeout \"[{t}]\" — use e.g. [60s], [2m], or [0] for no limit"
+            ),
         }
     }
 }
@@ -374,7 +490,7 @@ pub fn local_targets_in(
     groups: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Vec<String> {
     let mut out = vec![String::from("localhost")];
-    let spec = split_request(request).map_or("", |(spec, _)| spec);
+    let spec = split_request(request).map_or("", |(spec, _)| strip_timeout_suffix(spec).0);
     let named = spec
         .split(',')
         .chain(groups.values().flatten().map(String::as_str))
@@ -432,6 +548,18 @@ pub fn differing_lines(reference: &str, output: &str) -> Vec<String> {
     out
 }
 
+/// Short human-readable timeout label (`10s`, `2m`, `300ms`).
+pub fn format_duration_short(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs == 0 && d.subsec_millis() > 0 {
+        format!("{}ms", d.as_millis())
+    } else if secs >= 60 && secs.is_multiple_of(60) && d.subsec_millis() == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Run `command` on every host in parallel, one thread each.
 ///
 /// Parallel because the whole point is comparing a fleet: serially, ten
@@ -442,12 +570,25 @@ pub fn differing_lines(reference: &str, output: &str) -> Vec<String> {
 /// The timeout is enforced by ssh's `ConnectTimeout` plus a wall-clock
 /// deadline on the join, so a host that connects and then hangs is bounded
 /// too — `ConnectTimeout` alone only covers the handshake.
+#[cfg(test)]
 pub fn run_on_hosts(hosts: &[String], command: &str, timeout: Duration) -> Vec<HostResult> {
+    run_on_hosts_stoppable(hosts, command, Some(timeout), None)
+}
+
+/// Run `command` across `hosts` in parallel, with an optional per-host
+/// deadline (`None` = no limit) and an optional cancellation flag (#1040).
+pub fn run_on_hosts_stoppable(
+    hosts: &[String],
+    command: &str,
+    timeout: Option<Duration>,
+    unwanted: Option<Arc<AtomicBool>>,
+) -> Vec<HostResult> {
     let (tx, rx) = std::sync::mpsc::channel();
     for (idx, host) in hosts.iter().enumerate() {
         let tx = tx.clone();
         let host = host.clone();
         let command = command.to_string();
+        let flag = unwanted.clone();
         std::thread::spawn(move || {
             // Keyed by REQUEST INDEX, not host name. Two entries naming the
             // same host would otherwise collide in the collection: the second
@@ -455,29 +596,48 @@ pub fn run_on_hosts(hosts: &[String], command: &str, timeout: Duration) -> Vec<H
             // is filled in as a timeout — so a host that answered fine is
             // reported red and the surviving result is whichever thread was
             // SLOWER. The index makes duplicates independent.
-            let _ = tx.send((idx, run_one(&host, &command, timeout)));
+            let _ = tx.send((idx, run_one_with(&host, &command, timeout, flag.as_deref())));
         });
     }
     drop(tx);
 
-    let deadline = std::time::Instant::now() + timeout + Duration::from_secs(2);
+    let hard_deadline = timeout.and_then(|t| {
+        std::time::Instant::now().checked_add(t.saturating_add(Duration::from_secs(2)))
+    });
+    let mut cancel_deadline: Option<std::time::Instant> = None;
     let mut got: Vec<Option<HostResult>> = (0..hosts.len()).map(|_| None).collect();
     let mut filled = 0usize;
     while filled < hosts.len() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() {
-            break;
+        if unwanted.as_ref().is_some_and(|u| u.load(Ordering::Relaxed)) && cancel_deadline.is_none()
+        {
+            cancel_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
         }
-        match rx.recv_timeout(left) {
+        let deadline = match (hard_deadline, cancel_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let wait = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                left.min(Duration::from_millis(100))
+            }
+            None => Duration::from_millis(100),
+        };
+        match rx.recv_timeout(wait) {
             Ok((idx, r)) => {
                 if got.get(idx).is_some_and(Option::is_none) {
                     got[idx] = Some(r);
                     filled += 1;
                 }
             }
-            Err(_) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    let was_cancelled = unwanted.as_ref().is_some_and(|u| u.load(Ordering::Relaxed));
     // A host that never reported still gets a tile: a fleet view that
     // silently drops one is worse than one showing it red, because the user
     // counts tiles to know the run was complete.
@@ -486,40 +646,47 @@ pub fn run_on_hosts(hosts: &[String], command: &str, timeout: Duration) -> Vec<H
         .map(|(r, h)| {
             r.unwrap_or_else(|| HostResult {
                 host: h.clone(),
-                output: String::from("timed out"),
-                exit: None,
+                output: format_stop_note(was_cancelled, timeout, h != "localhost"),
+                status: if was_cancelled {
+                    HostStatus::Cancelled
+                } else {
+                    HostStatus::TimedOut
+                },
                 elapsed: Duration::ZERO,
             })
         })
         .collect()
 }
 
-/// One host's run, killed if it outlives `timeout`.
-///
-/// The kill is the point rather than tidiness. `ConnectTimeout` bounds the
-/// HANDSHAKE only — measured: a `sleep 30` under a 3-second connect timeout
-/// ran the full thirty seconds — so a host that connects and then hangs
-/// leaves an `ssh` child running after the deadline has already reported it
-/// as timed out. Every subsequent run leaks another, and a command the user
-/// gave up on can still complete minutes later.
-fn run_one(host: &str, command: &str, timeout: Duration) -> HostResult {
+/// One host's run, killed if it outlives `timeout` or is cancelled.
+fn run_one_with(
+    host: &str,
+    command: &str,
+    timeout: Option<Duration>,
+    unwanted: Option<&AtomicBool>,
+) -> HostResult {
     let started = std::time::Instant::now();
-    let mut result = run_one_untimed(host, command, timeout);
+    let mut result = run_one_untimed(host, command, timeout, unwanted);
     result.elapsed = started.elapsed();
     result
 }
 
-fn run_one_untimed(host: &str, command: &str, timeout: Duration) -> HostResult {
+fn run_one_untimed(
+    host: &str,
+    command: &str,
+    timeout: Option<Duration>,
+    unwanted: Option<&AtomicBool>,
+) -> HostResult {
     let (program, mut args) = target_command(host, command);
     if program == "ssh" {
-        let secs = timeout.as_secs().max(1);
+        let secs = timeout.map_or(15, |t| t.as_secs().clamp(1, 30));
         let mut with_timeout = vec![String::from("-o"), format!("ConnectTimeout={secs}")];
         with_timeout.append(&mut args);
         args = with_timeout;
     }
     let mut cmd = crate::proc::command(&program);
     cmd.args(&args);
-    run_killable(cmd, &program, host, timeout)
+    run_killable_with(cmd, &program, host, timeout, unwanted)
 }
 
 /// The most of each of a command's outputs a tile keeps: far past anything
@@ -527,55 +694,9 @@ fn run_one_untimed(host: &str, command: &str, timeout: Duration) -> HostResult {
 /// fill croft's memory before its deadline.
 const OUTPUT_CAP: usize = 1 << 30;
 
-/// Run `cmd` (`program`, for messages) for `host`, collecting stdout and
-/// stderr, and kill it if it outlives `timeout`.
-///
-/// Both outputs are read while the command runs, so one printing more than a
-/// pipe holds (any `journalctl`) still finishes, and the answer comes at its
-/// exit, so a background process it leaves holding a pipe (`nohup srv &`)
-/// cannot hold the tile.
-fn run_killable(
-    mut cmd: std::process::Command,
-    program: &str,
-    host: &str,
-    timeout: Duration,
-) -> HostResult {
-    let result = |output: String, exit: Option<i32>| HostResult {
-        host: host.to_string(),
-        output,
-        exit,
-        elapsed: Duration::ZERO,
-    };
-    let kept = crate::proc::Keep::All { cap: OUTPUT_CAP };
-    let ran = crate::proc::Bounded {
-        stdout: kept,
-        stderr: kept,
-        apart: crate::proc::Apart::No,
-        limit: timeout,
-        retry_busy: false,
-    }
-    .run(&mut cmd);
-    let ran = match ran {
-        Ok(ran) => ran,
-        Err(crate::proc::RunError::Spawn(e)) => {
-            return result(format!("could not run {program}: {e}"), None);
-        }
-        Err(crate::proc::RunError::TimedOut) => return result(String::from("timed out"), None),
-        Err(crate::proc::RunError::TooLong { cap, .. }) => {
-            return result(
-                format!("{program} printed more than {} MiB", cap >> 20),
-                None,
-            );
-        }
-        Err(crate::proc::RunError::Wait(e) | crate::proc::RunError::Pipe(e)) => {
-            return result(format!("could not wait on {program}: {e}"), None);
-        }
-    };
-    // stdout AND stderr: a command that failed usually said why on
-    // stderr, and a tile showing an empty box for a failure tells
-    // the user nothing they can act on.
-    let mut text = ran.stdout.text().trim_end().to_string();
-    let err = ran.stderr.text();
+fn combine_output(stdout: &crate::proc::Kept, stderr: &crate::proc::Kept) -> String {
+    let mut text = stdout.text().trim_end().to_string();
+    let err = stderr.text();
     let err = err.trim_end();
     if !err.is_empty() {
         if !text.is_empty() {
@@ -583,7 +704,114 @@ fn run_killable(
         }
         text.push_str(err);
     }
-    result(text, ran.status.code())
+    text
+}
+
+fn format_stop_note(cancelled: bool, timeout: Option<Duration>, remote: bool) -> String {
+    let lead = if cancelled {
+        String::from("cancelled")
+    } else if let Some(limit) = timeout {
+        format!("timed out after {}", format_duration_short(limit))
+    } else {
+        String::from("timed out")
+    };
+    if remote {
+        format!("{lead} (command may still be running on the host)")
+    } else {
+        lead
+    }
+}
+
+fn append_stop_note(partial: String, note: String) -> String {
+    if partial.is_empty() {
+        note
+    } else {
+        format!("{partial}\n\u{2014} {note}")
+    }
+}
+
+/// Run `cmd` (`program`, for messages) for `host`, collecting stdout and
+/// stderr, and kill it if it outlives `timeout`.
+#[cfg(test)]
+fn run_killable(
+    cmd: std::process::Command,
+    program: &str,
+    host: &str,
+    timeout: Duration,
+) -> HostResult {
+    run_killable_with(cmd, program, host, Some(timeout), None)
+}
+
+/// Run `cmd` (`program`, for messages) for `host`, collecting stdout and
+/// stderr, killing its process group on timeout or cancellation while keeping
+/// whatever output already arrived (#1040).
+fn run_killable_with(
+    mut cmd: std::process::Command,
+    program: &str,
+    host: &str,
+    timeout: Option<Duration>,
+    unwanted: Option<&AtomicBool>,
+) -> HostResult {
+    let result = |output: String, status| HostResult {
+        host: host.to_string(),
+        output: if program == "ssh" && output.contains("\r\n") {
+            output.replace("\r\n", "\n")
+        } else {
+            output
+        },
+        status,
+        elapsed: Duration::ZERO,
+    };
+    let kept = crate::proc::Keep::All { cap: OUTPUT_CAP };
+    let ran = crate::proc::Bounded {
+        stdout: kept,
+        stderr: kept,
+        apart: crate::proc::Apart::Group,
+        limit: timeout.unwrap_or(Duration::MAX),
+        retry_busy: false,
+    }
+    .run_keeping_partial(&mut cmd, unwanted);
+    let remote = program == "ssh" || program == "docker";
+    match ran {
+        Ok(ran) => {
+            // stdout AND stderr: a command that failed usually said why on
+            // stderr, and a tile showing an empty box for a failure tells
+            // the user nothing they can act on.
+            result(
+                combine_output(&ran.stdout, &ran.stderr),
+                ran.status
+                    .code()
+                    .map_or(HostStatus::Failed, HostStatus::Exited),
+            )
+        }
+        Err(crate::proc::BoundedStop::TimedOut { stdout, stderr }) => {
+            let partial = combine_output(&stdout, &stderr);
+            let note = format_stop_note(false, timeout, remote);
+            result(append_stop_note(partial, note), HostStatus::TimedOut)
+        }
+        Err(crate::proc::BoundedStop::Unwanted { stdout, stderr }) => {
+            let partial = combine_output(&stdout, &stderr);
+            let note = format_stop_note(true, timeout, remote);
+            result(append_stop_note(partial, note), HostStatus::Cancelled)
+        }
+        Err(crate::proc::BoundedStop::Error(error)) => match error {
+            crate::proc::RunError::Spawn(e) => {
+                result(format!("could not run {program}: {e}"), HostStatus::Failed)
+            }
+            crate::proc::RunError::TimedOut => result(
+                format_stop_note(false, timeout, remote),
+                HostStatus::TimedOut,
+            ),
+            crate::proc::RunError::TooLong { cap, .. } => result(
+                format!("{program} printed more than {} MiB", cap >> 20),
+                HostStatus::Failed,
+            ),
+            crate::proc::RunError::Wait(e) | crate::proc::RunError::Pipe(e) => result(
+                format!("could not wait on {program}: {e}"),
+                HostStatus::Failed,
+            ),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -612,7 +840,7 @@ mod tests {
         HostResult {
             host: String::from(host),
             output: String::from(out),
-            exit,
+            status: exit.map_or(HostStatus::Failed, HostStatus::Exited),
             elapsed: Duration::ZERO,
         }
     }
@@ -706,7 +934,9 @@ mod tests {
         // spaces or a host-looking word cannot be read as another option.
         let tail: Vec<&String> = args.iter().skip_while(|a| *a != "--").collect();
         assert_eq!(tail.len(), 2, "exactly one command argument: {args:?}");
-        assert_eq!(tail[1], "uname -r");
+        assert_eq!(tail[1], "exec </dev/null; uname -r");
+        assert!(args.iter().any(|a| a == "-tt"));
+        assert!(args.iter().any(|a| a == "LogLevel=ERROR"));
     }
 
     /// The fleet must be explicitly named, `*` targets only ssh hosts, duplicates collapse, and bad requests refuse (#363).
@@ -933,34 +1163,120 @@ mod tests {
         assert_eq!(differing_lines("a\nb\nc\n", "a\nc\n"), ["- b"]);
     }
 
+    #[test]
+    fn cancelled_workers_never_start_a_command_and_invalid_limits_refuse() {
+        let flag = AtomicBool::new(true);
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo should-not-run"]);
+        let stopped = run_killable_with(cmd, "sh", "localhost", None, Some(&flag));
+        assert_eq!(stopped.status, HostStatus::Cancelled);
+        assert_eq!(stopped.output, "cancelled");
+        for bad in ["", "x", "25h", "9999999999999999999h", "-2", "0.5"] {
+            assert!(parse_timeout_token(bad).is_err(), "{bad}");
+        }
+        let request = "docker:db [1h]: echo [2m]";
+        let groups = BTreeMap::new();
+        let known = local_targets_in(request, &groups);
+        let (hosts, command, timeout) =
+            parse_request_with_timeout(request, &known, &groups).unwrap();
+        assert_eq!(hosts[0], "docker:db");
+        assert_eq!(command, "echo [2m]");
+        assert_eq!(timeout, Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn per_run_timeout_syntax_and_cancellation_keep_partial_output() {
+        let known: Vec<String> = ["box1", "box2", "localhost"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let empty = std::collections::BTreeMap::new();
+
+        let (hosts, cmd, timeout) =
+            parse_request_with_timeout("box1, box2 [60s]: apt-get update", &known, &empty)
+                .expect("parsed");
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(cmd, "apt-get update");
+        assert_eq!(timeout, Some(Duration::from_secs(60)));
+
+        let (_, _, mins) =
+            parse_request_with_timeout("* [2m]: docker pull app", &known, &empty).expect("parsed");
+        assert_eq!(mins, Some(Duration::from_secs(120)));
+
+        let (_, _, unlimited) =
+            parse_request_with_timeout("localhost [0]: echo hi", &known, &empty).expect("parsed");
+        assert_eq!(unlimited, Some(Duration::ZERO));
+
+        assert_eq!(
+            parse_request_with_timeout("box1 [nope]: echo hi", &known, &empty),
+            Err(RequestError::InvalidTimeout(String::from("nope")))
+        );
+
+        // Cancelling an in-flight run stops immediately and keeps partial output.
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("printed");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let marker_watch = marker.clone();
+        std::thread::spawn(move || {
+            let limit = std::time::Instant::now() + Duration::from_secs(5);
+            while !marker_watch.exists() && std::time::Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let out = run_on_hosts_stoppable(
+            &[String::from("localhost")],
+            &format!("echo before-cancel; touch '{}'; sleep 30", marker.display()),
+            None,
+            Some(cancel),
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, HostStatus::Cancelled);
+        assert!(
+            out[0].output.contains("before-cancel") && out[0].output.contains("cancelled"),
+            "cancelled run must preserve partial output and note cancel: {:?}",
+            out[0].output
+        );
+
+        // Remote ssh timeout note warns that the remote command may still be running.
+        let note = format_stop_note(false, Some(Duration::from_secs(30)), true);
+        assert!(
+            note.contains("30s") && note.contains("still be running"),
+            "{note}"
+        );
+    }
+
     /// `run_killable` handles background pipe holders, timeouts, spawn failures, and output exceeding a pipe buffer.
     #[test]
     fn run_killable_handles_pipes_timeouts_and_spawn_errors() {
         let mut bg = std::process::Command::new("sh");
         bg.args(["-c", "echo started; sleep 30 &"]);
         let r = run_killable(bg, "sh", "h", Duration::from_secs(20));
-        assert_eq!(r.exit, Some(0));
+        assert_eq!(r.status, HostStatus::Exited(0));
         assert_eq!(r.output, "started");
 
         let mut slow = std::process::Command::new("sh");
         slow.args(["-c", "echo partial; exec sleep 30"]);
         let started = std::time::Instant::now();
         let r = run_killable(slow, "sh", "h", Duration::from_millis(300));
-        assert_eq!(r.output, "timed out");
-        assert_eq!(r.exit, None);
+        assert_eq!(r.output, "partial\n— timed out after 300ms");
+        assert_eq!(r.status, HostStatus::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let missing = std::process::Command::new("/nonexistent/croft-fleet-stand-in");
         let r = run_killable(missing, "ssh", "h", Duration::from_secs(5));
         assert!(r.output.starts_with("could not run ssh: "), "{}", r.output);
-        assert_eq!(r.exit, None);
+        assert_eq!(r.status, HostStatus::Failed);
 
         let mut big = std::process::Command::new("sh");
         big.args(["-c", "head -c 300000 /dev/zero | tr '\\0' x; echo oops >&2"]);
         let r = run_killable(big, "sh", "h", Duration::from_secs(20));
         assert_eq!(
-            r.exit,
-            Some(0),
+            r.status,
+            HostStatus::Exited(0),
             "{}",
             &r.output[r.output.len().saturating_sub(80)..]
         );
@@ -979,7 +1295,7 @@ mod tests {
         );
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].output, "hi");
-        assert_eq!(local[0].exit, Some(0));
+        assert_eq!(local[0].status, HostStatus::Exited(0));
         assert!(local[0].elapsed > Duration::ZERO);
 
         let hosts = [
@@ -1010,7 +1326,7 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|res| res.host == dup[0]));
         assert!(
-            out.iter().all(|res| res.output != "timed out"),
+            out.iter().all(|res| res.status != HostStatus::TimedOut),
             "a duplicate lost its real result: {out:?}"
         );
     }

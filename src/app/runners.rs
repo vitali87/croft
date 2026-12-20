@@ -3,13 +3,10 @@
 
 use super::*;
 
-/// How long one host gets in a fleet run (#363).
-///
-/// A ceiling on the CONNECT and a wall-clock bound on the whole thing: the
-/// issue's criterion is that a host which times out shows red without
-/// delaying the others, and only the second bound delivers that for a host
-/// that connects and then hangs.
-pub(super) const FLEET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Default per-host timeout for a fleet run (#363, #1040). Can be overridden
+/// via `fleet_timeout_secs` in config.json (`0` = no limit) or per-run via
+/// `hosts [60s]: command`.
+pub(super) const FLEET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What "open shell here" types for a fleet target (#363): nothing for
 /// localhost (the pane is already a shell there), `docker exec -it` for a
@@ -1425,8 +1422,13 @@ impl App {
         known.extend(crate::fleet::local_targets_in(command, &self.fleet_groups));
         if no_ssh_hosts
             && !crate::fleet::split_request(command).is_some_and(|(spec, _)| {
-                spec.split(',')
-                    .any(|n| crate::fleet::is_local_target(n.trim()))
+                crate::fleet::strip_timeout_suffix(spec)
+                    .0
+                    .split(',')
+                    .any(|n| {
+                        crate::fleet::is_local_target(n.trim())
+                            || self.fleet_groups.contains_key(n.trim())
+                    })
             })
         {
             self.status = String::from(
@@ -1439,14 +1441,18 @@ impl App {
         // a confirmation saying "run on 5 hosts?" asks them to approve a list
         // they cannot see, which is not consent. `*` is how to say "all of
         // them" deliberately.
-        let (picked, command) =
-            match crate::fleet::parse_request_with_groups(command, &known, &self.fleet_groups) {
+        let (picked, command, timeout_override) =
+            match crate::fleet::parse_request_with_timeout(command, &known, &self.fleet_groups) {
                 Ok(parsed) => parsed,
                 Err(refusal) => {
                     self.status = refusal.message(&known);
                     return;
                 }
             };
+        let limit = timeout_override
+            .or_else(|| self.fleet_timeout_secs.map(std::time::Duration::from_secs))
+            .unwrap_or(FLEET_TIMEOUT);
+        let timeout = (!limit.is_zero()).then_some(limit);
         let hosts: Vec<String> = picked.into_iter().cloned().collect();
         if self.fleet_run.is_some() {
             self.status = String::from("A fleet run is already in flight");
@@ -1457,21 +1463,34 @@ impl App {
             crate::output::OutputLevel::Info,
             &format!("$ {command}   on {}", hosts.join(", ")),
         );
-        // Off the event loop: the run waits on the network for up to
-        // FLEET_TIMEOUT, and blocking the loop for that would freeze the
+        // Off the event loop: the run waits on the network for up to the
+        // chosen timeout, and blocking the loop for that would freeze the
         // editor — the user could not scroll, type, or cancel while their
         // fleet answered. It runs as the `fleet-run` job, collected on a
         // later tick.
         let host_count = hosts.len();
-        let command = command.to_string();
+        let hosts_for_view = hosts.clone();
         self.fleet_command = command.clone();
-        let job = crate::jobs::Job::spawn("fleet-run", crate::jobs::Start::Now, move || {
-            crate::fleet::run_on_hosts(&hosts, &command, FLEET_TIMEOUT)
-        });
+        let job = crate::jobs::Job::spawn_cancellable(
+            "fleet-run",
+            crate::jobs::Start::Now,
+            move |cancel| {
+                crate::fleet::run_on_hosts_stoppable(&hosts, &command, timeout, Some(cancel))
+            },
+        );
         match job {
             Ok(job) => {
                 self.fleet_run = Some(job);
-                self.status = format!("Fleet: running on {host_count} hosts…");
+                self.editor
+                    .open_fleet(crate::widgets::fleet::FleetView::running(
+                        self.fleet_command.clone(),
+                        &hosts_for_view,
+                        timeout,
+                    ));
+                self.focus_pane(Pane::Editor);
+                let noun = if host_count == 1 { "host" } else { "hosts" };
+                self.status =
+                    format!("Fleet: running on {host_count} {noun}\u{2026} (c to cancel)");
             }
             Err(e) => self.status = format!("Could not start the fleet run: {e}"),
         }
@@ -1490,6 +1509,15 @@ impl App {
             // says why this one has no results.
             Some(crate::jobs::Poll::Died) => {
                 self.fleet_run = None;
+                if let Some(view) = self.editor.fleet.as_mut()
+                    && view.running
+                {
+                    view.running = false;
+                    for r in &mut view.results {
+                        r.status = crate::fleet::HostStatus::Failed;
+                        r.output = String::from("the fleet run stopped without results");
+                    }
+                }
                 crate::output::push(
                     crate::output::CHANNEL_FLEET,
                     crate::output::OutputLevel::Error,
@@ -1505,6 +1533,8 @@ impl App {
         let reference = crate::fleet::reference_output(&results).map(String::from);
         for r in &results {
             let mark = match (r.ok(), Some(r.output.as_str()) == reference.as_deref()) {
+                (false, _) if r.status == crate::fleet::HostStatus::TimedOut => "TIMEOUT",
+                (false, _) if r.status == crate::fleet::HostStatus::Cancelled => "CANCELLED",
                 (false, _) => "FAILED",
                 (true, true) => "same",
                 (true, false) => "DIFFERS",
@@ -1545,6 +1575,16 @@ impl App {
             &summary.line(),
         );
         self.status = format!("Fleet: {}", summary.line());
+        if results.iter().any(|r| {
+            r.host != "localhost"
+                && matches!(
+                    r.status,
+                    crate::fleet::HostStatus::TimedOut | crate::fleet::HostStatus::Cancelled
+                )
+        }) {
+            self.status
+                .push_str(" · Check the host before retrying. The command may still be running.");
+        }
         // The tiles (#363); OUTPUT keeps the text record above.
         self.editor
             .open_fleet(crate::widgets::fleet::FleetView::new(
@@ -1566,6 +1606,13 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => view.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => view.move_selection(-cols),
             KeyCode::Down | KeyCode::Char('j') => view.move_selection(cols),
+            KeyCode::Char('c') if view.running && key.modifiers.is_empty() => {
+                if let Some(job) = &self.fleet_run {
+                    job.request_stop();
+                    self.status = String::from("Fleet: cancelling run\u{2026}");
+                }
+            }
+            KeyCode::Char('d' | 'r' | 's') | KeyCode::Enter if view.running => {}
             KeyCode::Char('d') => view.diff_mode = !view.diff_mode,
             KeyCode::Char('r') => {
                 view.toggle_reference();

@@ -1833,6 +1833,7 @@ impl App {
         // Live like every other pref here (#363): editing a group in
         // config.json takes effect on the next fleet run without a restart.
         self.fleet_groups = p.fleet_groups.clone();
+        self.fleet_timeout_secs = p.fleet_timeout_secs;
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
         let was_excluded = std::mem::replace(

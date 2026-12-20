@@ -2289,7 +2289,7 @@ impl App {
                 self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
                     crate::widgets::input_prompt::InputPurpose::FleetCommand,
                     String::from("Fleet run"),
-                    String::from("hosts: command   (or  *: command  for every host)"),
+                    String::from("hosts [60s]: command   (* for all SSH hosts, [0] for no limit)"),
                 ))
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),

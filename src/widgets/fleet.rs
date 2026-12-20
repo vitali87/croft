@@ -3,7 +3,7 @@
 //! 1 failed` summary. In diff mode a tile shows only how its output differs
 //! from the reference: the plurality output, or the tile the user picked.
 
-use crate::fleet::HostResult;
+use crate::fleet::{HostResult, HostStatus};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -17,6 +17,11 @@ const TILE_MIN_WIDTH: u16 = 36;
 pub struct FleetView {
     pub command: String,
     pub results: Vec<HostResult>,
+    /// True while a fleet run is still in flight (#1040): tiles show live
+    /// `running…` placeholders instead of stale results from an earlier run.
+    pub running: bool,
+    /// Per-host deadline for the active run (`None` = no limit).
+    pub timeout: Option<std::time::Duration>,
     /// The tile a user chose as the reference, overriding the plurality.
     pub reference_host: Option<String>,
     pub selected: usize,
@@ -30,10 +35,12 @@ pub struct FleetView {
 /// How a tile's host fared, which picks its dot's colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileState {
+    Running,
     Same,
     Differs,
     Failed,
     TimedOut,
+    Cancelled,
 }
 
 impl FleetView {
@@ -41,9 +48,40 @@ impl FleetView {
         FleetView {
             command,
             results,
+            running: false,
+            timeout: None,
             reference_host: None,
             selected: 0,
             // A comparison is the point of a fleet run; start in it.
+            diff_mode: true,
+            tile_rects: Vec::new(),
+            columns: 1,
+        }
+    }
+
+    /// Placeholder grid shown while a fleet run is in flight (#1040), clearing
+    /// any previous run's stale results and offering `c` to cancel.
+    pub fn running(
+        command: String,
+        hosts: &[String],
+        timeout: Option<std::time::Duration>,
+    ) -> FleetView {
+        let results = hosts
+            .iter()
+            .map(|h| HostResult {
+                host: h.clone(),
+                output: String::from("running\u{2026}"),
+                status: HostStatus::Running,
+                elapsed: std::time::Duration::ZERO,
+            })
+            .collect();
+        FleetView {
+            command,
+            results,
+            running: true,
+            timeout,
+            reference_host: None,
+            selected: 0,
             diff_mode: true,
             tile_rects: Vec::new(),
             columns: 1,
@@ -64,7 +102,11 @@ impl FleetView {
     }
 
     pub fn state(&self, r: &HostResult) -> TileState {
-        if r.exit.is_none() {
+        if self.running {
+            TileState::Running
+        } else if r.status == HostStatus::Cancelled {
+            TileState::Cancelled
+        } else if r.status == HostStatus::TimedOut {
             TileState::TimedOut
         } else if !r.ok() {
             TileState::Failed
@@ -77,18 +119,29 @@ impl FleetView {
 
     /// The summary line over the grid.
     pub fn summary(&self) -> String {
+        if self.running {
+            let limit = match self.timeout {
+                Some(d) => format!("timeout {}", crate::fleet::format_duration_short(d)),
+                None => String::from("no timeout"),
+            };
+            let n = self.results.len();
+            let noun = if n == 1 { "host" } else { "hosts" };
+            return format!("running on {n} {noun}\u{2026} ({limit})");
+        }
         crate::fleet::summarise(&self.results, self.reference()).line()
     }
 
     /// The lines a tile shows: its output, or in diff mode only how it
     /// differs from the reference (`- ` missing, `+ ` extra).
-    pub fn tile_lines(&self, r: &HostResult) -> Vec<String> {
+    fn tile_lines<'a>(&self, r: &'a HostResult) -> std::borrow::Cow<'a, str> {
         match (self.diff_mode, self.reference(), self.state(r)) {
             (true, Some(reference), TileState::Differs) => {
                 crate::fleet::differing_lines(reference, &r.output)
+                    .join("\n")
+                    .into()
             }
-            (true, Some(_), TileState::Same) => vec![String::from("(same as the reference)")],
-            _ => r.output.lines().map(str::to_string).collect(),
+            (true, Some(_), TileState::Same) => "(same as the reference)".into(),
+            _ => r.output.as_str().into(),
         }
     }
 
@@ -120,10 +173,7 @@ impl FleetView {
     pub fn capture(&self) -> String {
         let mut out = format!("$ {}\n{}\n", self.command, self.summary());
         for r in &self.results {
-            let status = match r.exit {
-                Some(code) => format!("exit {code}"),
-                None => String::from("timed out"),
-            };
+            let status = r.status.label();
             out.push_str(&format!(
                 "\n== {} ({status}, {:.1}s)\n{}\n",
                 r.host,
@@ -183,10 +233,15 @@ pub fn render(
         area.width as usize - 2,
         dim,
     );
+    let footer = if view.running {
+        "←→↑↓ select · c cancel · Esc close"
+    } else {
+        "←→↑↓ select · d diff · r reference · Enter shell here · s save · Esc close"
+    };
     buf.set_stringn(
         area.x + 1,
         area.y + area.height - 1,
-        "←→↑↓ select · d diff · r reference · Enter shell here · s save · Esc close",
+        footer,
         area.width as usize - 2,
         dim,
     );
@@ -219,15 +274,19 @@ pub fn render(
         view.tile_rects.push(rect);
         let state = view.state(r);
         let dot = match state {
+            TileState::Running => theme.accent(),
             TileState::Same => theme.git_added(),
             TileState::Differs => theme.ui(Color::Rgb(0xe5, 0xc0, 0x7b)),
-            TileState::Failed | TileState::TimedOut => theme.git_deleted(),
+            TileState::Failed | TileState::TimedOut | TileState::Cancelled => theme.git_deleted(),
         };
         let selected = i == view.selected;
         let border = Style::default()
             .fg(if selected {
                 theme.accent()
-            } else if matches!(state, TileState::Failed | TileState::TimedOut) {
+            } else if matches!(
+                state,
+                TileState::Failed | TileState::TimedOut | TileState::Cancelled
+            ) {
                 theme.git_deleted()
             } else {
                 theme.ui(Color::Rgb(0x3a, 0x41, 0x50))
@@ -238,12 +297,16 @@ pub fn render(
             .border_style(border);
         let inner = block.inner(rect);
         ratatui::widgets::Widget::render(block, rect, buf);
-        let status = match (state, r.exit) {
-            (TileState::TimedOut, _) => String::from("timed out"),
-            (_, Some(code)) if code != 0 => format!("exit {code}"),
-            _ => String::new(),
+        let status = if r.ok() {
+            String::new()
+        } else {
+            r.status.label()
         };
-        let title = format!(" {} {:.1}s {status}", r.host, r.elapsed.as_secs_f64());
+        let title = if state == TileState::Running {
+            format!(" {} {status}", r.host)
+        } else {
+            format!(" {} {:.1}s {status}", r.host, r.elapsed.as_secs_f64())
+        };
         buf.set_string(
             rect.x + 1,
             rect.y,
@@ -257,12 +320,13 @@ pub fn render(
             rect.width.saturating_sub(3) as usize,
             border.add_modifier(Modifier::BOLD),
         );
-        for (k, line) in view
-            .tile_lines(r)
-            .iter()
-            .take(inner.height as usize)
-            .enumerate()
-        {
+        // Wrap long tile lines so errors (e.g. host/port/Connection refused)
+        // never silently chop mid-port at the tile edge (#1040).
+        let inner_w = inner.width as usize;
+        let max_rows = inner.height as usize;
+        let mut wrapped: Vec<(String, Color)> = Vec::new();
+        // One extra row detects clipping without wrapping the entire output.
+        'lines: for line in view.tile_lines(r).lines() {
             let fg = if view.diff_mode && line.starts_with("- ") {
                 theme.git_deleted()
             } else if view.diff_mode && line.starts_with("+ ") {
@@ -270,15 +334,64 @@ pub fn render(
             } else {
                 theme.ui(Color::Rgb(0xcc, 0xcc, 0xcc))
             };
+            for piece in wrap_tile_line(&line, inner_w) {
+                wrapped.push((piece.to_string(), fg));
+                if wrapped.len() > max_rows {
+                    break 'lines;
+                }
+            }
+        }
+        let clipped = wrapped.len() > max_rows;
+        if clipped {
+            wrapped.truncate(max_rows);
+            if let Some((last, _)) = wrapped.last_mut() {
+                *last = add_ellipsis(last, inner_w);
+            }
+        }
+        for (k, (row_text, fg)) in wrapped.into_iter().enumerate() {
             buf.set_stringn(
                 inner.x,
                 inner.y + k as u16,
-                line,
-                inner.width as usize,
+                &row_text,
+                inner_w,
                 Style::default().fg(fg).bg(bg),
             );
         }
     }
+}
+
+/// Wrap `line` into display-width chunks fitting within `width` cells.
+fn wrap_tile_line(line: &str, width: usize) -> impl Iterator<Item = &str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    let mut rest = (width > 0).then_some(line);
+    std::iter::from_fn(move || {
+        let line = rest.take()?;
+        let mut cells = 0;
+        for (i, cluster) in line.grapheme_indices(true) {
+            let cw = cluster.width();
+            if cells + cw > width {
+                if i == 0 {
+                    // A two-cell grapheme cannot fit a one-cell tile.
+                    rest = line.get(cluster.len()..).filter(|s| !s.is_empty());
+                    return Some("…");
+                }
+                rest = Some(&line[i..]);
+                return Some(&line[..i]);
+            }
+            cells += cw;
+        }
+        Some(line)
+    })
+}
+
+/// The last visible row ends in an ellipsis if any rows remain.
+fn add_ellipsis(row: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let first = wrap_tile_line(row, width - 1).next().unwrap_or_default();
+    format!("{first}…")
 }
 
 #[cfg(test)]
@@ -290,7 +403,7 @@ mod tests {
         HostResult {
             host: host.into(),
             output: output.into(),
-            exit,
+            status: exit.map_or(HostStatus::TimedOut, HostStatus::Exited),
             elapsed: Duration::from_millis(200),
         }
     }
@@ -321,10 +434,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            v.tile_lines(&v.results[2].clone()),
+            v.tile_lines(&v.results[2]).lines().collect::<Vec<_>>(),
             ["- 6.8.0-45", "+ 6.8.0-31"]
         );
-        assert_eq!(v.summary(), "2 identical · 1 differ · 1 failed");
+        assert_eq!(v.summary(), "2 identical · 1 differ · 1 timed out");
         // Diff against the first-listed odd host instead.
         v.selected = 2;
         v.toggle_reference();
@@ -336,7 +449,10 @@ mod tests {
             "a second press goes back to the plurality"
         );
         v.diff_mode = false;
-        assert_eq!(v.tile_lines(&v.results[2].clone()), ["6.8.0-31"]);
+        assert_eq!(
+            v.tile_lines(&v.results[2]).lines().collect::<Vec<_>>(),
+            ["6.8.0-31"]
+        );
     }
 
     #[test]
@@ -361,7 +477,10 @@ mod tests {
                     + "\n"
             })
             .collect();
-        assert!(text.contains("2 identical · 1 differ · 1 failed"), "{text}");
+        assert!(
+            text.contains("2 identical · 1 differ · 1 timed out"),
+            "{text}"
+        );
         assert!(text.contains("slow 0.2s timed out"), "{text}");
         assert!(text.contains("+ 6.8.0-31"), "{text}");
         assert_eq!(
@@ -374,10 +493,88 @@ mod tests {
     fn a_capture_holds_every_hosts_full_output() {
         let c = sample().capture();
         assert!(
-            c.starts_with("$ uname -r\n2 identical · 1 differ · 1 failed\n"),
+            c.starts_with("$ uname -r\n2 identical · 1 differ · 1 timed out\n"),
             "{c}"
         );
         assert!(c.contains("== c (exit 0, 0.2s)\n6.8.0-31\n"));
         assert!(c.contains("== slow (timed out, 0.2s)"));
+    }
+
+    #[test]
+    fn wrap_respects_wide_graphemes_and_the_last_visible_cell() {
+        let rows = |s, w| wrap_tile_line(s, w).collect::<Vec<_>>();
+        assert_eq!(rows("ab界e\u{301}", 3), ["ab", "界e\u{301}"]);
+        assert_eq!(rows("a👩‍💻b", 3), ["a👩‍💻", "b"]);
+        assert_eq!(rows("界", 1), ["…"]);
+        assert_eq!(add_ellipsis("abc界", 4), "abc…");
+        assert_eq!(add_ellipsis("hello", 1), "…");
+        assert!(rows("x", 0).is_empty());
+    }
+
+    #[test]
+    fn long_tile_lines_wrap_inside_tile_and_running_view_clears_stale_results() {
+        let err = "ssh: connect to host 127.0.0.1 port 2299: Connection refused";
+        let mut v = FleetView::new(
+            String::from("uptime"),
+            vec![r("deadbox", err, Some(255)), r("okbox", "up", Some(0))],
+        );
+        // 80 wide -> 2 columns -> 40 cols per tile (38 inner cols), narrower than `err`.
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        render(
+            &mut v,
+            area,
+            &mut buf,
+            Color::Black,
+            crate::theme::Theme::default(),
+        );
+        let text: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        // Reconstruct the left tile's inner lines (cols 1..39, rows 3..10) so a
+        // wrap splitting `2299` across the 38-col tile boundary still proves no
+        // characters were truncated.
+        let left_tile_joined: String = (3..10)
+            .map(|y| (1..39).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        assert!(
+            left_tile_joined.contains("2299") && left_tile_joined.contains("Connection refused"),
+            "wrapped tile must keep full port and error text:\n{text}"
+        );
+
+        let mut running = FleetView::running(
+            String::from("sleep 15"),
+            &[String::from("box1"), String::from("box2")],
+            Some(Duration::from_secs(60)),
+        );
+        let mut rbuf = Buffer::empty(area);
+        render(
+            &mut running,
+            area,
+            &mut rbuf,
+            Color::Black,
+            crate::theme::Theme::default(),
+        );
+        let rtext: String = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| rbuf[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(
+            rtext.contains("running on 2 hosts") && rtext.contains("timeout 1m"),
+            "running header should show live status and timeout:\n{rtext}"
+        );
+        assert!(
+            rtext.contains("c cancel"),
+            "running footer should advertise cancel key:\n{rtext}"
+        );
     }
 }

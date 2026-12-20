@@ -169,6 +169,7 @@ pub static SETTINGS: &[Setting] = &[
     user("config_sync_excluded_hosts"),
     user("config_sync_excluded_files"),
     user("fleet_groups"),
+    user("fleet_timeout_secs").values(Values::OptionalNumber),
     // An enum: free text such as `enabled` was saved and then ignored.
     user("code_scanning").values(Values::OneOf(&["off", "on", "prompt"])),
     user("lane_agent").values(Values::OptionalText),

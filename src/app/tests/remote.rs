@@ -748,7 +748,10 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
         |host: &str, output: &str, exit: Option<i32>, ms: u64| crate::fleet::HostResult {
             host: String::from(host),
             output: String::from(output),
-            exit,
+            status: exit.map_or(
+                crate::fleet::HostStatus::TimedOut,
+                crate::fleet::HostStatus::Exited,
+            ),
             elapsed: std::time::Duration::from_millis(ms),
         };
 
@@ -764,7 +767,7 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
     assert!(
         app.status.contains("2 identical")
             && app.status.contains("1 differ")
-            && app.status.contains("1 failed"),
+            && app.status.contains("1 timed out"),
         "the summary must reach the user: {}",
         app.status
     );
@@ -832,7 +835,7 @@ fn fleet_results_diff_output_shell_quoting_and_crash_recovery() {
         "{lines:?}"
     );
     app.run_fleet_command("localhost: echo fleet-again");
-    assert_eq!(app.status, "Fleet: running on 1 hosts…");
+    assert_eq!(app.status, "Fleet: running on 1 host… (c to cancel)");
     assert!(app.fleet_run.is_some(), "the next run started");
 }
 
@@ -1045,9 +1048,13 @@ fn a_fleet_run_opens_tiles_that_save_and_open_a_shell() {
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.run_fleet_command("localhost: echo fleet-ok");
+    assert!(
+        app.editor.fleet.as_ref().is_some_and(|v| v.running),
+        "Fleet tab opens immediately in running state instead of showing stale results"
+    );
     crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "the fleet run", || {
         app.drain_fleet_results();
-        app.editor.fleet.is_some()
+        app.editor.fleet.as_ref().is_some_and(|v| !v.running)
     });
     let view = app.editor.fleet.as_ref().unwrap();
     assert_eq!(view.command, "echo fleet-ok");
@@ -1096,6 +1103,91 @@ fn a_fleet_run_opens_tiles_that_save_and_open_a_shell() {
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert!(app.editor.fleet.is_none());
+}
+
+/// #1040: a command that actually times out still has output, including
+/// stderr. The program's own text cannot turn a timeout into a cancellation.
+#[test]
+fn fleet_timeout_is_distinct_from_failure_and_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.fleet_timeout_secs = Some(0);
+    app.run_fleet_command("localhost [1s]: echo partial; echo cancelled >&2; sleep 12");
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "timeout", || {
+        app.drain_fleet_results()
+    });
+    assert_eq!(app.status, "Fleet: 1 timed out");
+    let view = app.editor.fleet.as_ref().unwrap();
+    let result = &view.results[0];
+    assert_eq!(result.status, crate::fleet::HostStatus::TimedOut);
+    assert_eq!(result.output, "partial\ncancelled\n— timed out after 1s");
+    let report = view.capture();
+    assert!(report.contains("== localhost (timed out,"));
+    assert!(report.contains(&result.output));
+}
+
+/// #1040: Fleet Run supports per-run `[timeout]` overrides, clears stale tiles
+/// immediately on re-run, and lets `c` cancel an in-flight run while keeping
+/// whatever output already arrived.
+#[test]
+fn fleet_run_supports_per_run_timeout_live_running_state_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // First run completes and shows its output.
+    app.fleet_timeout_secs = Some(45);
+    app.run_fleet_command("localhost: echo first-run");
+    assert_eq!(
+        app.editor.fleet.as_ref().unwrap().timeout,
+        Some(std::time::Duration::from_secs(45))
+    );
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "first fleet", || {
+        app.drain_fleet_results();
+        app.editor.fleet.as_ref().is_some_and(|v| !v.running)
+    });
+    assert_eq!(
+        app.editor.fleet.as_ref().unwrap().results[0].output,
+        "first-run"
+    );
+
+    // Re-running with `[0]` (no timeout) immediately clears the stale tile to
+    // a live running view, and pressing `c` cancels it while preserving output.
+    let marker = tmp.path().join("fleet-started");
+    let cmd = format!(
+        "echo started-second; touch '{}'; sleep 30",
+        marker.display()
+    );
+    app.run_fleet_command(&format!("localhost [0]: {cmd}"));
+    {
+        let view = app.editor.fleet.as_ref().unwrap();
+        assert!(view.running, "re-run must replace stale tile with running");
+        assert_eq!(view.timeout, None);
+        assert_eq!(view.command, cmd);
+        assert_ne!(view.results[0].output, "first-run");
+    }
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "fleet marker", || {
+        marker.exists()
+    });
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("cancelling"), "{}", app.status);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "cancelled fleet",
+        || {
+            app.drain_fleet_results();
+            app.editor.fleet.as_ref().is_some_and(|v| !v.running)
+        },
+    );
+    assert_eq!(app.status, "Fleet: 1 cancelled");
+    let capture = app.editor.fleet.as_ref().unwrap().capture();
+    assert!(capture.contains("== localhost (cancelled,"));
+    assert!(!capture.contains("timed out"));
+    let out = &app.editor.fleet.as_ref().unwrap().results[0].output;
+    assert!(
+        out.contains("started-second") && out.contains("cancelled"),
+        "cancelled fleet tile must preserve partial output: {out:?}"
+    );
 }
 
 /// A local croft (no update watcher) never pauses its servers, and the

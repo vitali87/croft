@@ -2233,6 +2233,9 @@ pub struct App {
     /// `fleet_groups` from prefs (#363): named host sets a fleet run can
     /// expand, so a fleet is named once rather than retyped per run.
     fleet_groups: std::collections::BTreeMap<String, Vec<String>>,
+    /// `fleet_timeout_secs` from prefs (#1040): unset uses the 30 s default;
+    /// `Some(0)` disables the per-host timeout.
+    fleet_timeout_secs: Option<u64>,
     /// The `code_scanning` setting (#577).
     code_scanning: crate::sarif::github::CodeScanningMode,
     /// The branch (or detached HEAD) code scanning last looked at, so a
@@ -2556,7 +2559,7 @@ pub struct App {
     /// one whose thread crashed is no longer running (#2568).
     port_poll: Option<crate::jobs::Job<PortPoll>>,
     /// The fleet command in flight (#363), if one is, run off the event
-    /// loop. A fleet run waits on the network for up to `FLEET_TIMEOUT`, and
+    /// loop. A fleet run waits until its deadline or explicit cancellation, and
     /// blocking the loop for that would freeze the editor — the user could
     /// not scroll, type, or cancel while their fleet answered. While it
     /// runs, a second invocation says so rather than starting a competing
@@ -4232,6 +4235,7 @@ impl App {
             remote_offer_disabled: built.disable_remote_offer,
             remote_offer_excluded: built.remote_offer_excluded_hosts.clone(),
             fleet_groups: built.fleet_groups.clone(),
+            fleet_timeout_secs: built.fleet_timeout_secs,
             code_scanning: built.code_scanning,
             code_scan_seen: None,
             code_scan_list: None,
