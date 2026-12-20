@@ -334,7 +334,7 @@ pub fn render(
             } else {
                 theme.ui(Color::Rgb(0xcc, 0xcc, 0xcc))
             };
-            for piece in wrap_tile_line(&line, inner_w) {
+            for piece in wrap_tile_line(line, inner_w) {
                 wrapped.push((piece.to_string(), fg));
                 if wrapped.len() > max_rows {
                     break 'lines;
