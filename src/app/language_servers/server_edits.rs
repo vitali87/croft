@@ -40,10 +40,15 @@ pub(in crate::app) struct PendingEdit {
 #[derive(Clone, PartialEq)]
 struct Contents {
     bytes: Arc<Vec<u8>>,
-    /// Preserve the source's Unix permissions across a move or rollback.
-    /// A new file inherits the normal umask.
+    /// Preserve the source's Unix permissions, group, and extended attributes
+    /// (such as POSIX ACLs) across edits, moves, and rollbacks.
+    /// A brand-new file inherits the normal umask.
     #[cfg(unix)]
     mode: Option<u32>,
+    #[cfg(unix)]
+    gid: Option<u32>,
+    #[cfg(unix)]
+    xattrs: Vec<(std::ffi::CString, Vec<u8>)>,
 }
 
 type Image = Option<Contents>;
@@ -211,6 +216,152 @@ mod unix_fs {
         Ok(Some((cur, os_to_cstr(leaf)?)))
     }
 
+    #[cfg(target_os = "linux")]
+    fn read_xattrs(fd: RawFd) -> std::io::Result<Vec<(CString, Vec<u8>)>> {
+        let len = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+        if len < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTSUP) {
+                return Ok(Vec::new());
+            }
+            return Err(err);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut names = vec![0u8; len as usize];
+        let len = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len()) };
+        if len < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        names.truncate(len as usize);
+        let mut out = Vec::new();
+        for raw_name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let name =
+                CString::new(raw_name).map_err(|_| std::io::Error::other("invalid xattr name"))?;
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) };
+            if size < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut value = vec![0u8; size as usize];
+            let size = unsafe {
+                libc::fgetxattr(fd, name.as_ptr(), value.as_mut_ptr().cast(), value.len())
+            };
+            if size < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            value.truncate(size as usize);
+            out.push((name, value));
+        }
+        Ok(out)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_xattrs(fd: RawFd) -> std::io::Result<Vec<(CString, Vec<u8>)>> {
+        let len = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
+        if len < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTSUP) {
+                return Ok(Vec::new());
+            }
+            return Err(err);
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut names = vec![0u8; len as usize];
+        let len = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
+        if len < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        names.truncate(len as usize);
+        let mut out = Vec::new();
+        for raw_name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+            let name =
+                CString::new(raw_name).map_err(|_| std::io::Error::other("invalid xattr name"))?;
+            let size = unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            if size < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut value = vec![0u8; size as usize];
+            let size = unsafe {
+                libc::fgetxattr(
+                    fd,
+                    name.as_ptr(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                    0,
+                    0,
+                )
+            };
+            if size < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            value.truncate(size as usize);
+            out.push((name, value));
+        }
+        Ok(out)
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn read_xattrs(_fd: RawFd) -> std::io::Result<Vec<(CString, Vec<u8>)>> {
+        Ok(Vec::new())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn apply_xattrs(fd: RawFd, xattrs: &[(CString, Vec<u8>)]) -> std::io::Result<()> {
+        for (name, value) in xattrs {
+            if unsafe { libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0) }
+                != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_xattrs(fd: RawFd, xattrs: &[(CString, Vec<u8>)]) -> std::io::Result<()> {
+        for (name, value) in xattrs {
+            if unsafe {
+                libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0)
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn apply_xattrs(_fd: RawFd, _xattrs: &[(CString, Vec<u8>)]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Apply group, mode, and extended attributes (including POSIX ACLs) onto
+    /// `file` via its open descriptor. Order matters on Linux: `fchmod` updates
+    /// the POSIX ACL mask, so xattrs are restored last.
+    fn apply_unix_metadata(
+        file: &fs::File,
+        mode: Option<u32>,
+        gid: Option<u32>,
+        xattrs: &[(CString, Vec<u8>)],
+    ) -> std::io::Result<()> {
+        let fd = file.as_raw_fd();
+        if let Some(gid) = gid
+            && file.metadata()?.gid() != gid
+            && unsafe { libc::fchown(fd, u32::MAX, gid) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if let Some(mode) = mode
+            && unsafe { libc::fchmod(fd, mode as libc::mode_t) } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        apply_xattrs(fd, xattrs)
+    }
+
     fn read_image_at(dirfd: RawFd, leaf: &CStr, path: &Path) -> Result<Image> {
         let fd = unsafe {
             libc::openat(
@@ -234,10 +385,14 @@ mod unix_fs {
             path.display()
         );
         let mode = meta.permissions().mode() & 0o777;
+        let gid = meta.gid();
+        let xattrs = read_xattrs(file.as_raw_fd())?;
         let bytes = read_regular_text_file(file)?;
         Ok(Some(Contents {
             bytes: Arc::new(bytes),
             mode: Some(mode),
+            gid: Some(gid),
+            xattrs,
         }))
     }
 
@@ -288,8 +443,8 @@ mod unix_fs {
 
     /// Perform create, replace, delete, or rollback strictly relative to the
     /// validated parent directory descriptor. Replacements stage into an
-    /// exclusive temp file with final permissions set via `fchmod` BEFORE
-    /// atomic `renameat`, so neither partial writes nor wider destination
+    /// exclusive temp file with final group, mode, and xattrs/ACLs applied
+    /// BEFORE atomic `renameat`, so neither partial writes nor loosened
     /// permissions are ever published.
     pub(super) fn write_image_in(
         roots: &[PathBuf],
@@ -313,7 +468,9 @@ mod unix_fs {
         );
         match (from, to) {
             (None, Some(content)) => {
-                let create_mode = content.mode.unwrap_or(0o666);
+                let has_explicit_meta =
+                    content.mode.is_some() || content.gid.is_some() || !content.xattrs.is_empty();
+                let create_mode = if has_explicit_meta { 0o600 } else { 0o666 };
                 let new_fd = unsafe {
                     libc::openat(
                         fd,
@@ -333,10 +490,8 @@ mod unix_fs {
                 let write = (|| -> std::io::Result<()> {
                     file.write_all(&content.bytes)?;
                     file.flush()?;
-                    if let Some(mode) = content.mode
-                        && unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
+                    if has_explicit_meta {
+                        apply_unix_metadata(&file, content.mode, content.gid, &content.xattrs)?;
                     }
                     Ok(())
                 })();
@@ -352,15 +507,15 @@ mod unix_fs {
                     .or(existing.mode)
                     .or_else(|| current.as_ref().and_then(|c| c.mode))
                     .unwrap_or(0o644);
+                let target_gid = content
+                    .gid
+                    .or(existing.gid)
+                    .or_else(|| current.as_ref().and_then(|c| c.gid));
                 let (tmp_name, mut tmp_file) = create_temp_at(fd)?;
                 let publish = (|| -> std::io::Result<()> {
                     tmp_file.write_all(&content.bytes)?;
                     tmp_file.flush()?;
-                    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), target_mode as libc::mode_t) }
-                        != 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
+                    apply_unix_metadata(&tmp_file, Some(target_mode), target_gid, &content.xattrs)?;
                     drop(tmp_file);
                     if unsafe { libc::renameat(fd, tmp_name.as_ptr(), fd, leaf.as_ptr()) } != 0 {
                         return Err(std::io::Error::last_os_error());
@@ -609,6 +764,13 @@ impl Plan {
                         bytes: Arc::new(Vec::new()),
                         #[cfg(unix)]
                         mode: staged.as_ref().and_then(|c| c.mode),
+                        #[cfg(unix)]
+                        gid: staged.as_ref().and_then(|c| c.gid),
+                        #[cfg(unix)]
+                        xattrs: staged
+                            .as_ref()
+                            .map(|c| c.xattrs.clone())
+                            .unwrap_or_default(),
                     };
                     *staged = Some(empty);
                 }

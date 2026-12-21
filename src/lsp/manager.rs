@@ -1049,6 +1049,10 @@ struct DocState {
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
+    /// Set after a partial or failed `didOpen`/`didChange` so the next change
+    /// sends full text with a strictly newer version instead of an incremental
+    /// delta against a diverged baseline (#1001).
+    force_full_sync: bool,
 }
 
 impl DocState {

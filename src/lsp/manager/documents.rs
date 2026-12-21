@@ -416,6 +416,7 @@ impl WorkerState {
                 project_root,
                 version: 0,
                 last_text: text,
+                force_full_sync: !all_ok,
             },
         );
     }
@@ -435,8 +436,13 @@ impl WorkerState {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         };
-        let incremental = compute_incremental_change(&doc.last_text, &text);
-        if incremental.is_none() {
+        let force_full = doc.force_full_sync;
+        let incremental = if force_full {
+            None
+        } else {
+            compute_incremental_change(&doc.last_text, &text)
+        };
+        if !force_full && incremental.is_none() {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         }
@@ -461,31 +467,46 @@ impl WorkerState {
                 if let Some(doc) = self.docs.get_mut(&path) {
                     doc.version = version;
                     doc.last_text = text;
+                    doc.force_full_sync = true;
                 }
                 Self::invalidate_doc_sync(&self.capability_support, &path, edit_seq.is_none());
                 return;
             }
         };
         let mut all_ok = true;
+        let mut any_ok = false;
         for (name, client_arc, supports_inc) in arcs {
             let mut client = client_arc.lock().await;
-            let res = if supports_inc && let Some((range, ref delta)) = incremental {
+            let res = if !force_full
+                && supports_inc
+                && let Some((range, ref delta)) = incremental
+            {
                 client.did_change_incremental(uri.clone(), version, range, delta.clone())
             } else {
                 client.did_change_full(uri.clone(), version, text.clone())
             };
-            if let Err(e) = res {
-                all_ok = false;
-                log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
+            match res {
+                Ok(()) => any_ok = true,
+                Err(e) => {
+                    all_ok = false;
+                    log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
+                }
             }
         }
         if all_ok {
             if let Some(doc) = self.docs.get_mut(&path) {
                 doc.version = version;
                 doc.last_text = text;
+                doc.force_full_sync = false;
             }
             Self::mark_doc_synced(&self.capability_support, &path, Some(version), edit_seq);
         } else {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                if any_ok {
+                    doc.version = version;
+                }
+                doc.force_full_sync = true;
+            }
             Self::invalidate_doc_sync(&self.capability_support, &path, edit_seq.is_none());
         }
         let pulls = self
