@@ -482,7 +482,7 @@ src/
     │   ├── undo.rs          undo and redo: snapshots, undo groups and coalescing, the stack limits, and the history a closed tab keeps for when its file is opened again
     │   ├── viewers.rs       files the editor shows rather than edits as text: pictures and SVG, PDF pages, spreadsheet and SQLite grids (including edits, saves and the xlsx write-protection check), archives, hex, logs and gzip, SARIF, and the Markdown and notebook previews
     │   ├── wrap.rs          soft wrap and comment boxes: the rows each line takes on screen, and drawing and clicking the comment boxes shown between lines
-    ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, case/whole-word/regex toggles and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
+    ├── editor_find.rs        VS Code-style inline Find bar (`Cmd+F`) with match highlight, Enter/Shift+Enter walk, independent case/whole-word/regex controls, regex error messages and a Replace row (`Cmd+Opt+F`); Replace All runs through the same `split_for_highlight` as count and paint; the matching itself is `src/find.rs`
     ├── extensions.rs         Extensions sidebar widget: projects bundled and user manifests into a theme-aware list grouped under BUILT-IN/INSTALLED/AVAILABLE, with pill toggles, +Add, trash, a local filter box and clear/refresh; reports clicks back to App, which owns the state
     ├── file_finder.rs   VS Code-style Quick Open (Cmd+P) fuzzy file picker with tiered match ranking (exact filename > prefix > substring > path > subsequence); the index it searches is `src/file_index.rs`
     ├── file_tree.rs          `ignore::WalkBuilder` backed file tree: lazy children, fs-watcher refresh, multi-select, drag-drop, bulk trash, reveal-path, multi-root section rows, sticky scroll and compact folders: what its parts share (`FileTree`, its constructor, and `Node`, the row its fields hold); each part is in a file in `file_tree/` below
@@ -1861,7 +1861,7 @@ A collapsible, language-aware DEPENDENCIES section, offered as a ⋯-menu Explor
 
 ### widgets/editor_find.rs
 
-A VS Code-style inline Find bar (Cmd+F) with an active-match orange highlight, Enter / Shift+Enter to walk matches, and case-sensitive / whole-word / regex toggles. The Replace row (Cmd+Opt+F) adds Tab to switch field, Enter to replace-and-advance, and Cmd+Opt+Enter to replace all in one undo step.
+A VS Code-style inline Find bar (Cmd+F) with an active-match orange highlight, Enter / Shift+Enter to walk matches, and case-sensitive / whole-word / regex toggles. The Replace row (Cmd+Opt+F) adds Tab to switch field, Enter to replace-and-advance, and Cmd+Opt+Enter to replace all in one undo step. Editor Find, terminal Find and the Search sidebar each remember their own modes. The two find bars share chip layout for painting, clicks and tooltips. The Replace row also offers Preserve Case.
 
 **Replace All uses the same enumeration as the display.** It walks matches via the same `split_for_highlight` that the count, paint and navigation use, so it never touches what the bar cannot show, and it recounts afterwards. Code: `replace_all_in_lines_in` in `src/find.rs`, over `split_for_highlight` in the search engine.
 

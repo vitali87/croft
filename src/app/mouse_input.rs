@@ -117,6 +117,18 @@ impl App {
     /// surface's own hit-test, so adding a new tooltipped control is a
     /// one-line change here plus a label in the widget.
     pub(super) fn ui_tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if let Some(label) = self
+            .editor_find
+            .as_ref()
+            .and_then(|f| f.tooltip_at(col, row))
+            .or_else(|| {
+                self.terminal_find
+                    .as_ref()
+                    .and_then(|f| f.tooltip_at(col, row))
+            })
+        {
+            return Some(label);
+        }
         // Layout-control icons at the top-right of the editor strip / welcome.
         let icons = self.layout_icon_areas;
         if rect_contains(icons.toggle_side_bar, col, row) {
@@ -1299,10 +1311,10 @@ impl App {
             && !self.popup_open()
             && self.context_menu.is_none()
         {
-            if self
+            if let Some(hit) = self
                 .editor_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
                 // The bar takes the keys only while the editor has focus, so
                 // a click on it from the terminal or the side bar moves focus
@@ -1310,15 +1322,27 @@ impl App {
                 if self.focus != Pane::Editor {
                     self.focus_pane(Pane::Editor);
                 }
+                match hit {
+                    crate::widgets::editor_find::EditorFindClick::Handled => {}
+                    crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) => {
+                        self.toggle_editor_find_opt(toggle);
+                    }
+                    crate::widgets::editor_find::EditorFindClick::ToggleInSelection => {
+                        self.toggle_editor_find_in_selection();
+                    }
+                }
                 return;
             }
             // The terminal find bar closes whenever the terminal loses
             // focus, so a click on it always comes with focus already there.
-            if self
+            if let Some(hit) = self
                 .terminal_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
+                if let crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) = hit {
+                    self.toggle_terminal_find_opt(toggle);
+                }
                 return;
             }
         }
