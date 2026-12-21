@@ -863,6 +863,33 @@ fn a_symlink_to_a_folder_is_a_folder() {
     assert_eq!(is_dir("src"), Some(true));
 }
 
+/// A name too long for the pane ends in `…` and reports its full name for
+/// the hover popup; a name that fits does neither.
+#[test]
+fn a_clipped_name_ends_in_an_ellipsis_and_reports_its_full_name() {
+    let (_tmp, _second, mut tree) = two_root_fixture();
+    let area = Rect::new(0, 0, 8, 14);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&ViewCx::default(), area, &mut buf);
+    let row_text = |y: u16| {
+        (0..area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+    };
+    let y = tree.last_inner.y
+        + (0..area.height)
+            .find(|&y| row_text(y).contains("Cargo.\u{2026}") || row_text(y).contains('\u{2026}'))
+            .expect("a clipped row")
+        - tree.last_inner.y;
+    assert!(row_text(y).trim_end().ends_with('\u{2026}'));
+    let full = tree.clipped_name_at_y(y).expect("the full name");
+    assert!(full.len() > 4, "{full}");
+    let wide = Rect::new(0, 0, 60, 14);
+    let mut buf = Buffer::empty(wide);
+    tree.draw(&ViewCx::default(), wide, &mut buf);
+    assert!((0..14).all(|y| tree.clipped_name_at_y(y).is_none()));
+}
+
 /// #371: while scrubbing, a row absent from the commit's tree dims its
 /// name; present files and folders, the root row, and another root the
 /// listing never covered keep the normal foreground.

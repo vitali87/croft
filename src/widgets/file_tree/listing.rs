@@ -28,30 +28,59 @@ impl FileTree {
             .collect()
     }
 
-    /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
+    /// Re-derive `node`'s compact chain from disk (#1486) and return the
     /// entries of the folder it ends on: from its top folder, fold in each
     /// folder that is the only entry of the one above (a symlink never folds: it may lead back). Only a listed row
     /// folds (on expand, as VS Code resolves single-child folders), at one
     /// listing per level, what expanding each would have cost. A workspace
     /// root never folds: it heads its section.
-    pub(super) fn fold(&mut self, idx: usize) -> Vec<(PathBuf, bool)> {
-        let node = &mut self.nodes[idx];
+    fn fold_node(&self, node: &mut Node) -> Vec<(PathBuf, bool)> {
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
         }
         node.folded = 0;
-        let mut entries = self.read_entries(&self.nodes[idx].path);
+        let mut entries = self.read_entries(&node.path);
         while self.compact_folders
-            && self.nodes[idx].depth > 0
+            && node.depth > 0
             && let [(only, true)] = entries.as_slice()
             && !only.is_symlink()
         {
             let only = only.clone();
             entries = self.read_entries(&only);
-            let node = &mut self.nodes[idx];
             node.path = only;
             node.folded += 1;
         }
+        entries
+    }
+
+    /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
+    /// entries of the folder it ends on.
+    pub(super) fn fold(&mut self, idx: usize) -> Vec<(PathBuf, bool)> {
+        // Split borrow: `fold_node` reads `self.compact_folders`/`self.exclude`/`self.root`,
+        // while mutating only `self.nodes[idx]`.
+        let mut node = std::mem::replace(
+            &mut self.nodes[idx],
+            Node {
+                path: PathBuf::new(),
+                depth: 0,
+                is_dir: false,
+                expanded: false,
+                loaded: false,
+                folded: 0,
+            },
+        );
+        let entries = self.fold_node(&mut node);
+        self.nodes[idx] = node;
+        entries
+    }
+
+    fn sorted_folded_entries(&self, node: &mut Node) -> Vec<(PathBuf, bool)> {
+        let mut entries = self.fold_node(node);
+        entries.sort_by(|a, b| match (a.1, b.1) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => explorer_name_cmp(&a.0, &b.0),
+        });
         entries
     }
 
@@ -66,53 +95,59 @@ impl FileTree {
             (false, true) => std::cmp::Ordering::Greater,
             _ => explorer_name_cmp(&a.0, &b.0),
         });
-        let new_nodes: Vec<Node> = entries
-            .into_iter()
-            .map(|(p, is_dir)| Node {
+        let insert_at = idx + 1;
+        self.nodes.splice(
+            insert_at..insert_at,
+            entries.into_iter().map(|(p, is_dir)| Node {
                 path: p,
                 depth,
                 is_dir,
                 expanded: false,
                 loaded: false,
                 folded: 0,
-            })
-            .collect();
-        let insert_at = idx + 1;
-        for (i, n) in new_nodes.into_iter().enumerate() {
-            self.nodes.insert(insert_at + i, n);
-        }
+            }),
+        );
         self.nodes[idx].loaded = true;
     }
 
-    /// Reload row `idx`'s children, re-expanding those in `expanded_paths`
-    /// and re-folding the collapsed compact rows whose top folder is in
-    /// `folded_tops` (#1486), so a refresh leaves both as they were.
-    pub(super) fn load_children_preserving_expansion(
-        &mut self,
-        idx: usize,
+    /// Recursively collect children into `out`, re-expanding those in
+    /// `expanded_paths` and re-folding the collapsed compact rows whose top
+    /// folder is in `folded_tops` (#1486), so callers can splice the entire
+    /// refreshed subtree into `self.nodes` in a single O(N + K) move.
+    fn collect_children_preserving_expansion(
+        &self,
+        entries: Vec<(PathBuf, bool)>,
+        child_depth: usize,
         expanded_paths: &BTreeSet<PathBuf>,
         folded_tops: &BTreeSet<PathBuf>,
+        out: &mut Vec<Node>,
     ) {
-        self.load_children(idx);
-        let child_depth = self.nodes[idx].depth + 1;
-        let mut child = idx + 1;
-        while child < self.nodes.len() {
-            if self.nodes[child].depth < child_depth {
-                break;
-            }
-            if self.nodes[child].depth > child_depth {
-                child += 1;
-                continue;
-            }
-            if self.nodes[child].is_dir && expanded_paths.contains(&self.nodes[child].path) {
-                self.nodes[child].expanded = true;
-                self.load_children_preserving_expansion(child, expanded_paths, folded_tops);
-            } else if folded_tops.contains(&self.nodes[child].path) {
-                self.fold(child);
-            }
-            child += 1;
-            while child < self.nodes.len() && self.nodes[child].depth > child_depth {
-                child += 1;
+        for (path, is_dir) in entries {
+            let mut node = Node {
+                path,
+                depth: child_depth,
+                is_dir,
+                expanded: false,
+                loaded: false,
+                folded: 0,
+            };
+            if node.is_dir && expanded_paths.contains(&node.path) {
+                node.expanded = true;
+                let sub = self.sorted_folded_entries(&mut node);
+                node.loaded = true;
+                out.push(node);
+                self.collect_children_preserving_expansion(
+                    sub,
+                    child_depth + 1,
+                    expanded_paths,
+                    folded_tops,
+                    out,
+                );
+            } else {
+                if folded_tops.contains(&node.path) {
+                    self.fold_node(&mut node);
+                }
+                out.push(node);
             }
         }
     }
@@ -165,14 +200,31 @@ impl FileTree {
             .filter_map(|n| n.shown_paths().last().map(Path::to_path_buf))
             .collect();
         let selected_path = self.selected_path().map(Path::to_path_buf);
-        self.nodes.drain((idx + 1)..end);
-        self.nodes[idx].loaded = false;
         if self.nodes[idx].expanded {
-            self.load_children_preserving_expansion(idx, &expanded_paths, &folded_tops);
-        } else if self.nodes[idx].folded > 0 {
-            // A collapsed compact row checks its chain too, so an entry
-            // added to a folder it folds in splits it now.
-            self.fold(idx);
+            let mut entries = self.fold(idx);
+            entries.sort_by(|a, b| match (a.1, b.1) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => explorer_name_cmp(&a.0, &b.0),
+            });
+            self.nodes[idx].loaded = true;
+            let mut subtree = Vec::with_capacity(entries.len());
+            self.collect_children_preserving_expansion(
+                entries,
+                depth + 1,
+                &expanded_paths,
+                &folded_tops,
+                &mut subtree,
+            );
+            self.nodes.splice((idx + 1)..end, subtree);
+        } else {
+            self.nodes.drain((idx + 1)..end);
+            self.nodes[idx].loaded = false;
+            if self.nodes[idx].folded > 0 {
+                // A collapsed compact row checks its chain too, so an entry
+                // added to a folder it folds in splits it now.
+                self.fold(idx);
+            }
         }
         if let Some(path) = selected_path
             && let Some(new_idx) = self.row_of(&path)
@@ -438,20 +490,19 @@ pub(super) fn explorer_name_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
 /// their bytes (`A` before `a`), so the order is total and stable.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    let (mut x, mut y) = (a, b);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        match (x.chars().next(), y.chars().next()) {
             (None, None) => return a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut run = String::new();
-                    while let Some(c) = it.next_if(char::is_ascii_digit) {
-                        run.push(c);
-                    }
+                fn take<'s>(s: &mut &'s str) -> &'s str {
+                    let len = s.bytes().take_while(u8::is_ascii_digit).count();
+                    let (run, rest) = s.split_at(len);
+                    *s = rest;
                     run
-                };
+                }
                 let (m, n) = (take(&mut x), take(&mut y));
                 // By value without parsing, so a 30-digit run can't
                 // overflow: fewer significant digits is smaller.
@@ -462,12 +513,16 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 }
             }
             (Some(c), Some(d)) => {
-                let by_text = c.to_lowercase().cmp(d.to_lowercase());
+                let by_text = if c.is_ascii() && d.is_ascii() {
+                    c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase())
+                } else {
+                    c.to_lowercase().cmp(d.to_lowercase())
+                };
                 if by_text != Ordering::Equal {
                     return by_text;
                 }
-                x.next();
-                y.next();
+                x = &x[c.len_utf8()..];
+                y = &y[d.len_utf8()..];
             }
         }
     }

@@ -496,6 +496,7 @@ pub struct LspManager {
     /// The servers registered per language once the disable set is
     /// applied (#1511), so the app can tell whether a server is in play.
     registered_servers: HashMap<Language, Vec<&'static str>>,
+    server_languages: HashMap<Language, Language>,
     /// Monotonic stamp handed to each semantic-token request. `seq`
     /// identifies CONTENT, not a request: `sync_lsp` and a server-driven
     /// refresh can have two full requests in flight at the same seq, and the
@@ -620,6 +621,7 @@ impl LspManager {
         crate::lsp::languages::reload_with_user_sources(&user_refs);
         let registry = ServerRegistry::with_user_extensions_filtered(&user_refs, disabled);
         let registered_servers = registered_servers_of(&registry);
+        let server_languages = registry.server_languages();
 
         let runtime: Arc<StdMutex<Option<LspRuntime>>> = Arc::new(StdMutex::new(None));
         let runtime_dropped = Arc::new(AtomicBool::new(false));
@@ -660,6 +662,7 @@ impl LspManager {
 
         Ok(Self {
             registered_servers,
+            server_languages,
             semantic_generation: std::sync::atomic::AtomicU64::new(0),
             cmd_tx,
             replies,
@@ -693,6 +696,10 @@ impl LspManager {
         id
     }
 
+    fn server_language(&self, lang: Language) -> Language {
+        self.server_languages.get(&lang).copied().unwrap_or(lang)
+    }
+
     /// What the servers for `lang` reported in the per-language capability
     /// map `pick` names. `None` means no server has reported yet.
     fn language_supports(
@@ -700,9 +707,8 @@ impl LspManager {
         lang: Language,
         pick: fn(&LangCapabilitySupport) -> &HashMap<Language, bool>,
     ) -> Option<bool> {
-        pick(&*self.capability_support.lock().ok()?)
-            .get(&lang)
-            .copied()
+        let support = self.capability_support.lock().ok()?;
+        pick(&support).get(&self.server_language(lang)).copied()
     }
 }
 
@@ -937,7 +943,7 @@ impl ManagedClient {
 /// Servers are keyed by language AND the file's project root, not language
 /// alone. A monorepo has one `.venv` (and `pyproject.toml`) per sub-project, so
 /// a single server rooted at croft's workspace root can't resolve any of them.
-/// Following Zed's model, croft runs a server instance per (language, project
+/// Following Zed's model, croft runs a server instance per (configured language family, project
 /// root); each is rooted at the project so basedpyright/rust-analyzer/gopls
 /// auto-detect that project's environment.
 type ClientKey = (Language, PathBuf);
@@ -1008,11 +1014,20 @@ struct ServerRestarts {
 
 struct DocState {
     language: Language,
+    /// The canonical server-family language under which this document's client
+    /// set lives in `WorkerState::clients` (#1061).
+    server_language: Language,
     project_root: PathBuf,
     version: i32,
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
+}
+
+impl DocState {
+    fn client_key(&self) -> ClientKey {
+        (self.server_language, self.project_root.clone())
+    }
 }
 
 /// The reply channels the worker sends results back on, bundled so

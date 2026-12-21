@@ -3,6 +3,29 @@
 
 use super::*;
 
+impl SearchToggle {
+    /// Apply a mode to the options owned by this particular search surface.
+    pub fn flip(self, opts: &mut SearchOpts) -> bool {
+        let flag = match self {
+            Self::CaseSensitive => &mut opts.case_sensitive,
+            Self::WholeWord => &mut opts.whole_word,
+            Self::UseRegex => &mut opts.use_regex,
+            Self::PreserveCase => &mut opts.preserve_case,
+        };
+        *flag = !*flag;
+        *flag
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CaseSensitive => "Match Case",
+            Self::WholeWord => "Match Whole Word",
+            Self::UseRegex => "Use Regular Expression",
+            Self::PreserveCase => "Preserve Case",
+        }
+    }
+}
+
 impl SearchPanel {
     /// Clear the search like VS Code's "Clear Search Results": empty the query
     /// (and the replace text typed against it) and drop every hit, resetting
@@ -212,20 +235,33 @@ impl SearchPanel {
     /// row's `AB`), from a click or `Alt+C` / `Alt+W` / `Alt+R` / `Alt+P`
     /// (#860, #1612). Returns the new state.
     pub fn toggle_opt(&mut self, toggle: SearchToggle) -> bool {
-        let flag = match toggle {
-            SearchToggle::CaseSensitive => &mut self.opts.case_sensitive,
-            SearchToggle::WholeWord => &mut self.opts.whole_word,
-            SearchToggle::UseRegex => &mut self.opts.use_regex,
-            SearchToggle::PreserveCase => &mut self.opts.preserve_case,
-        };
-        *flag = !*flag;
-        *flag
+        toggle.flip(&mut self.opts)
     }
 
     /// `(results, files)` for the header: every occurrence counts, two on
     /// one line being two results, as in VS Code and the Replace All
     /// confirmation (#860).
     pub fn result_counts(&self) -> (usize, usize) {
+        let hits_len = self.hits.len();
+        if hits_len == 0 {
+            return (0, 0);
+        }
+        let hits_ptr = self.hits.as_ptr() as usize;
+        let first_matches = self.hits[0].matches;
+        let last_matches = self.hits[hits_len - 1].matches;
+        let first_path = self.hits[0].path.as_path();
+        let last_path = self.hits[hits_len - 1].path.as_path();
+        if let Some(c) = self.counts_cache.borrow().as_ref()
+            && c.revision == self.hits_revision
+            && c.hits_len == hits_len
+            && c.hits_ptr == hits_ptr
+            && c.first_matches == first_matches
+            && c.last_matches == last_matches
+            && c.first_path.as_deref() == Some(first_path)
+            && c.last_path.as_deref() == Some(last_path)
+        {
+            return c.counts;
+        }
         let results = self.hits.iter().map(|h| h.matches).sum();
         // Drawn on every render, so a path is hashed once per run of hits
         // rather than once per hit: a file's hits arrive together, and one
@@ -243,6 +279,17 @@ impl SearchPanel {
             .map(|h| &h.path)
             .collect::<HashSet<_>>()
             .len();
-        (results, files)
+        let counts = (results, files);
+        *self.counts_cache.borrow_mut() = Some(ResultCountsCache {
+            revision: self.hits_revision,
+            hits_len,
+            hits_ptr,
+            first_matches,
+            last_matches,
+            first_path: Some(first_path.to_path_buf()),
+            last_path: Some(last_path.to_path_buf()),
+            counts,
+        });
+        counts
     }
 }
