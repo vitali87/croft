@@ -164,7 +164,7 @@ impl Editor {
             .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..])));
         let bytes = lines.heap_bytes();
         Snapshot {
-            lines: std::sync::Arc::new(lines),
+            lines,
             bytes,
             final_newline: self.final_newline,
             cursor_row: self.cursor_row,
