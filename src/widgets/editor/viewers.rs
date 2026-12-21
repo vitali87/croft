@@ -2268,6 +2268,33 @@ impl Editor {
         }
     }
 
+    /// Restored xlsx formulas queued for save alongside [`Self::sheet_backup`],
+    /// so hot exit and update relaunch keep formula definitions and attributes
+    /// instead of saving them back as literal strings.
+    pub fn sheet_formula_backup(&self) -> Vec<crate::sheet::SheetFormulaEdit> {
+        let Some(view) = self.sheet.as_ref() else {
+            return Vec::new();
+        };
+        if view.kind != crate::sheet::SheetKind::Xlsx {
+            return Vec::new();
+        }
+        let pending = self.sheet_pending_cell();
+        view.cell_edits
+            .iter()
+            .filter(|&&(s, r, c)| pending.is_none_or(|p| (p.0, p.1, p.2) != (s, r, c)))
+            .filter_map(|&(s, r, c)| {
+                let data = view.sheets.get(s)?;
+                let formula = data.formulas.get(&(r, c))?;
+                Some((
+                    data.name.clone(),
+                    r + data.origin.0 as usize,
+                    c + data.origin.1 as usize,
+                    formula.clone(),
+                ))
+            })
+            .collect()
+    }
+
     /// Put a grid's backed-up edits (#1593) over the file just opened in
     /// it, as unsaved edits: a CSV/TSV's text re-read into the grid, an
     /// xlsx's cells set again and queued for its save. Returns the xlsx
@@ -2278,6 +2305,18 @@ impl Editor {
         &mut self,
         text: Option<&str>,
         cells: &[SheetCellEdit],
+        workbook_coordinates: bool,
+    ) -> Vec<SheetCellEdit> {
+        self.restore_sheet_edits_with_formulas(text, cells, &[], workbook_coordinates)
+    }
+
+    /// Like [`Self::restore_sheet_edits`], also restoring any queued xlsx
+    /// [`crate::sheet::SavedFormula`] metadata attached to recovered cells.
+    pub fn restore_sheet_edits_with_formulas(
+        &mut self,
+        text: Option<&str>,
+        cells: &[SheetCellEdit],
+        formulas: &[crate::sheet::SheetFormulaEdit],
         workbook_coordinates: bool,
     ) -> Vec<SheetCellEdit> {
         let Some(view) = self.sheet.as_mut() else {
@@ -2300,7 +2339,7 @@ impl Editor {
             }
             (crate::sheet::SheetKind::Xlsx, _) if !cells.is_empty() => {
                 for cell in cells {
-                    let (name, r, c, value) = cell;
+                    let (name, orig_r, orig_c, value) = cell;
                     let Some((s, r, c)) = view.sheets.iter().enumerate().find_map(|(s, data)| {
                         if data.name != *name {
                             return None;
@@ -2310,10 +2349,10 @@ impl Editor {
                         } else {
                             data.value_origin?
                         };
-                        let r = r
+                        let r = orig_r
                             .checked_add(old.0 as usize)?
                             .checked_sub(data.origin.0 as usize)?;
-                        let c = c
+                        let c = orig_c
                             .checked_add(old.1 as usize)?
                             .checked_sub(data.origin.1 as usize)?;
                         (r < data.rows.len() && c < data.col_widths.len()).then_some((s, r, c))
@@ -2322,6 +2361,12 @@ impl Editor {
                         continue;
                     };
                     view.sheets[s].set_cell(r, c, value.clone());
+                    if let Some((_, _, _, saved)) = formulas
+                        .iter()
+                        .find(|(fnm, fr, fc, _)| fnm == name && fr == orig_r && fc == orig_c)
+                    {
+                        view.sheets[s].formulas.insert((r, c), saved.clone());
+                    }
                     if !view.cell_edits.contains(&(s, r, c)) {
                         view.cell_edits.push((s, r, c));
                     }

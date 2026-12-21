@@ -22,6 +22,10 @@ pub struct OpenTabState {
     /// its edits as `unsaved_text` instead, the text its save would write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheet_cells: Vec<crate::sheet::SheetCellEdit>,
+    /// Restored xlsx formulas queued for save alongside `sheet_cells`, so hot
+    /// exit and update relaunch keep formula definitions across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheet_formulas: Vec<crate::sheet::SheetFormulaEdit>,
     /// Cell offsets include the worksheet origin (row zero is Excel row 2
     /// since row 1 is the header). Old saves were relative to the value range.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -114,6 +118,7 @@ impl SessionState {
             tab.dirty = false;
             tab.unsaved_text = None;
             tab.sheet_cells.clear();
+            tab.sheet_formulas.clear();
         }
         self.active_tab = active
             .and_then(|p| self.tabs.iter().position(|t| t.path.as_ref() == Some(&p)))
@@ -337,6 +342,7 @@ mod tests {
                     dirty: false,
                     unsaved_text: None,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
                 OpenTabState {
@@ -348,6 +354,7 @@ mod tests {
                     dirty: true,
                     unsaved_text: Some(String::from("edited\nbody")),
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 },
             ],

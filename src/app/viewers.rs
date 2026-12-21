@@ -1629,6 +1629,7 @@ pub(super) fn seed_log_highlight_default_at_startup(on: bool) {
 pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenTabState> {
     let path = ed.path.clone()?;
     let (unsaved_text, sheet_cells) = ed.sheet_backup()?;
+    let sheet_formulas = ed.sheet_formula_backup();
     Some(crate::session_state::OpenTabState {
         path: Some(path),
         cursor_row: 0,
@@ -1639,5 +1640,6 @@ pub(super) fn sheet_tab_state(ed: &Editor) -> Option<crate::session_state::OpenT
         unsaved_text,
         workbook_coordinates: !sheet_cells.is_empty(),
         sheet_cells,
+        sheet_formulas,
     })
 }

@@ -151,7 +151,7 @@ pub struct SheetGridLayout {
 /// Formula definition captured from an overwritten `<f>` element so undoing
 /// across a confirmed formula overwrite restores the original formula cell
 /// rather than a cached number or plain inline string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SavedFormula {
     /// Preserved `<f>` attributes (`t="array"`, `ref="..."`, `ca="1"`, etc.),
     /// with shared-formula `t="shared"`, `si`, and shared `ref` stripped once
@@ -160,6 +160,10 @@ pub struct SavedFormula {
     /// Formula text without leading `=` (empty for `<f t="dataTable" .../>`).
     pub text: String,
 }
+
+/// Restored xlsx formula queued for save alongside a [`SheetCellEdit`] in hot
+/// exit or update relaunch backups: `(sheet name, row, col, saved_formula)`.
+pub type SheetFormulaEdit = (String, usize, usize, SavedFormula);
 
 impl SavedFormula {
     pub(crate) fn byte_len(&self) -> usize {
@@ -2089,9 +2093,25 @@ fn append_xml_ref(out: &mut String, r: &quick_xml::events::BytesRef<'_>) {
     }
 }
 
-/// Shift relative A1 cell references inside an Excel formula by `(d_col, d_row)`
-/// while leaving string literals, quoted sheet names, function names, sheet
-/// prefixes (`S1!`), and `$`-pinned components untouched.
+fn parse_col_letters(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 3 {
+        return None;
+    }
+    let mut col: u32 = 0;
+    for b in s.bytes() {
+        let up = b.to_ascii_uppercase();
+        if !up.is_ascii_uppercase() {
+            return None;
+        }
+        col = col.checked_mul(26)?.checked_add((up - b'A') as u32 + 1)?;
+    }
+    (1..=16_384).contains(&col).then_some(col)
+}
+
+/// Shift relative A1 cell references, whole-column ranges (`A:B`), and
+/// whole-row ranges (`1:2`) inside an Excel formula by `(d_col, d_row)` while
+/// leaving string literals, quoted sheet names, function names, sheet prefixes
+/// (`S1!`), and `$`-pinned components untouched.
 fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
     if d_col == 0 && d_row == 0 {
         return formula.to_string();
@@ -2183,6 +2203,115 @@ fn shift_excel_formula(formula: &str, d_col: i64, d_row: i64) -> String {
                         }
                         i = j;
                         continue;
+                    }
+                } else if !row_abs && bytes[col_end] == b':' && (i == 0 || bytes[i - 1] != b':') {
+                    let mut k = col_end + 1;
+                    let col2_abs = k < len && bytes[k] == b'$';
+                    if col2_abs {
+                        k += 1;
+                    }
+                    let col2_start = k;
+                    while k < len && bytes[k].is_ascii_alphabetic() && k - col2_start < 3 {
+                        k += 1;
+                    }
+                    let col2_end = k;
+                    let right_ok = col2_end > col2_start
+                        && (k == len || (!is_ident_right(bytes[k]) && bytes[k] != b':'));
+                    if right_ok
+                        && let Some(col1) = parse_col_letters(&formula[col_start..col_end])
+                        && let Some(col2) = parse_col_letters(&formula[col2_start..col2_end])
+                    {
+                        let new_col1 = if col_abs {
+                            col1 as i64
+                        } else {
+                            col1 as i64 + d_col
+                        };
+                        let new_col2 = if col2_abs {
+                            col2 as i64
+                        } else {
+                            col2 as i64 + d_col
+                        };
+                        if (1..=16_384).contains(&new_col1) && (1..=16_384).contains(&new_col2) {
+                            if col_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&column_letters(new_col1 as u32));
+                            out.push(':');
+                            if col2_abs {
+                                out.push('$');
+                            }
+                            out.push_str(&column_letters(new_col2 as u32));
+                        } else {
+                            out.push_str("#REF!");
+                        }
+                        i = k;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (b == b'$' || (b'1'..=b'9').contains(&b))
+            && (i == 0 || (!is_ident_left(bytes[i - 1]) && bytes[i - 1] != b':'))
+        {
+            let mut j = i;
+            let row1_abs = bytes[j] == b'$';
+            if row1_abs {
+                j += 1;
+            }
+            let row1_start = j;
+            if j < len && (b'1'..=b'9').contains(&bytes[j]) {
+                while j < len && bytes[j].is_ascii_digit() && j - row1_start < 7 {
+                    j += 1;
+                }
+                let row1_end = j;
+                if j < len && bytes[j] == b':' {
+                    let mut k = j + 1;
+                    let row2_abs = k < len && bytes[k] == b'$';
+                    if row2_abs {
+                        k += 1;
+                    }
+                    let row2_start = k;
+                    if k < len && (b'1'..=b'9').contains(&bytes[k]) {
+                        while k < len && bytes[k].is_ascii_digit() && k - row2_start < 7 {
+                            k += 1;
+                        }
+                        let row2_end = k;
+                        let right_ok = k == len || (!is_ident_right(bytes[k]) && bytes[k] != b':');
+                        if right_ok
+                            && let Ok(row1) = formula[row1_start..row1_end].parse::<u32>()
+                            && let Ok(row2) = formula[row2_start..row2_end].parse::<u32>()
+                            && (1..=1_048_576).contains(&row1)
+                            && (1..=1_048_576).contains(&row2)
+                        {
+                            let new_row1 = if row1_abs {
+                                row1 as i64
+                            } else {
+                                row1 as i64 + d_row
+                            };
+                            let new_row2 = if row2_abs {
+                                row2 as i64
+                            } else {
+                                row2 as i64 + d_row
+                            };
+                            if (1..=1_048_576).contains(&new_row1)
+                                && (1..=1_048_576).contains(&new_row2)
+                            {
+                                if row1_abs {
+                                    out.push('$');
+                                }
+                                out.push_str(&new_row1.to_string());
+                                out.push(':');
+                                if row2_abs {
+                                    out.push('$');
+                                }
+                                out.push_str(&new_row2.to_string());
+                            } else {
+                                out.push_str("#REF!");
+                            }
+                            i = k;
+                            continue;
+                        }
                     }
                 }
             }
@@ -5855,6 +5984,67 @@ pub(crate) mod tests {
         assert!(
             out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
             "A4 dependent formula was not materialized accurately:\n{out}"
+        );
+    }
+
+    /// Expanding a shared formula shifts whole-column (`A:A`, `$A:B`) and
+    /// whole-row (`1:1`, `$1:2`) ranges while leaving 3D sheet prefixes
+    /// (`AB:CD!A1`) intact and clamping out-of-bounds shifts to `#REF!`.
+    #[test]
+    fn shift_excel_formula_handles_whole_column_and_whole_row_ranges() {
+        assert_eq!(shift_excel_formula("SUM(A:A)", 1, 0), "SUM(B:B)");
+        assert_eq!(shift_excel_formula("SUM($A:B)", 2, 3), "SUM($A:D)");
+        assert_eq!(
+            shift_excel_formula("SUM(Sheet1!A:$B)", 1, 0),
+            "SUM(Sheet1!B:$B)"
+        );
+        assert_eq!(shift_excel_formula("SUM(AB:CD!A1)", 1, 1), "SUM(AB:CD!B2)");
+        assert_eq!(shift_excel_formula("SUM(A:B)", -1, 0), "SUM(#REF!)");
+
+        assert_eq!(shift_excel_formula("SUM(1:1)", 0, 2), "SUM(3:3)");
+        assert_eq!(shift_excel_formula("SUM($1:2)", 1, 3), "SUM($1:5)");
+        assert_eq!(
+            shift_excel_formula("SUM(Sheet1!1:$2)", 0, 1),
+            "SUM(Sheet1!2:$2)"
+        );
+        assert_eq!(shift_excel_formula("SUM(1:2)", 0, -1), "SUM(#REF!)");
+
+        let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1"><f t="shared" ref="A1:B1" si="0">SUM(A:A)</f><v>1</v></c>
+      <c r="B1"><f t="shared" si="0"/><v>2</v></c>
+    </row>
+    <row r="2">
+      <c r="A2"><f t="shared" ref="A2:A3" si="1">SUM(1:1)</f><v>3</v></c>
+    </row>
+    <row r="3">
+      <c r="A3"><f t="shared" si="1"/><v>4</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        let edits = BTreeMap::from([
+            (
+                1u32,
+                BTreeMap::from([(1u32, XlsxCellValue::Literal("99".to_string()))]),
+            ),
+            (
+                2u32,
+                BTreeMap::from([(1u32, XlsxCellValue::Literal("88".to_string()))]),
+            ),
+        ]);
+        let patch =
+            patch_worksheet_xml(sheet_xml, "Sheet1", edits, true, &mut FormulaBudget::new())
+                .unwrap();
+        let out = String::from_utf8(patch.xml).unwrap();
+        assert!(
+            out.contains(r#"<c r="B1"><f>SUM(B:B)</f><v>2</v></c>"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"<c r="A3"><f>SUM(2:2)</f><v>4</v></c>"#),
+            "{out}"
         );
     }
 }
