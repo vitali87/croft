@@ -2719,3 +2719,28 @@ fn settings_editor_list_settings_open_chosen_layer_at_key() {
     );
     assert_eq!(app.editor.cursor_row, 3);
 }
+
+/// Non-NotFound read errors (such as invalid UTF-8) must abort `write_setting`
+/// without overwriting or truncating the existing configuration file.
+#[test]
+fn write_setting_preserves_file_on_read_error() {
+    let cfg = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = cfg.path().join("config.json");
+    let invalid_utf8 = b"{\n  \"theme\": \"dark\",\n  \"note\": \"\xff\"\n}\n";
+    std::fs::write(&cfg_path, invalid_utf8).unwrap();
+
+    let mut app = settings_editor_app(cfg.path(), tmp.path());
+    app.write_setting("save_before_debug", serde_json::json!("all"));
+
+    assert_eq!(
+        std::fs::read(&cfg_path).unwrap(),
+        invalid_utf8,
+        "existing config bytes must be preserved on read error"
+    );
+    assert!(
+        app.status.contains("config.json"),
+        "status must report the failed config read: {}",
+        app.status
+    );
+}

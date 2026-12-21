@@ -826,7 +826,14 @@ impl App {
             self.status = e;
             return;
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::set_key(&text, key, value) {
             Ok(t) => t,
             Err(e) => {
@@ -930,7 +937,14 @@ impl App {
             ),
             _ => (self.user_settings_dir().join("config.json"), "user"),
         };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.status = format!("{}: {e}", path.display());
+                return;
+            }
+        };
         let new = match crate::settings_editor::remove_key(
             &text,
             key,
