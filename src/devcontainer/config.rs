@@ -124,6 +124,8 @@ pub(crate) fn receive() -> Result<()> {
     install_into(&base_dir, &profiled_dir, &host_key, &cache, &files)
 }
 
+/// Test shorthand for [`install_into`] using a single base config directory
+/// and the default `HOST` key.
 #[cfg(test)]
 fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result<()> {
     install_into(dir, dir, HOST, cache, files)
