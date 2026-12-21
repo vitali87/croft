@@ -261,7 +261,8 @@ fn serve_openai_only(
     std::sync::Arc<Mutex<Vec<String>>>,
     std::thread::JoinHandle<()>,
 ) {
-    let (base_url, paths, _bodies, server) = serve_openai_only_recording(deltas.to_vec(), connections);
+    let (base_url, paths, _bodies, server) =
+        serve_openai_only_recording(deltas.to_vec(), connections);
     (base_url, paths, server)
 }
 
