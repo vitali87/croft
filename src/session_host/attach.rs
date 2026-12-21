@@ -299,35 +299,120 @@ enum OutputBoundary {
     Escape,
     Charset,
     Csi,
+    /// OSC (`ESC ] ... BEL` or `ESC ] ... ESC \`).
+    Osc,
+    /// Non-OSC control string (`ESC P`, `ESC _`, `ESC ^`, `ESC X`), ended by ST (`ESC \`).
     StringData,
+    /// Matching `tmux;` right after `ESC P` (`0..5` matched bytes).
+    DcsTmuxPrefix(u8),
+    /// Inside `ESC P tmux; ... ESC \`, where inner ESCs are doubled (`ESC ESC`)
+    /// and inner BEL (`0x07`) does not close the outer DCS.
+    TmuxPassthrough,
+    /// Saw one `ESC` inside `TmuxPassthrough`: a second `ESC` stays inside
+    /// passthrough while `\\` terminates the outer DCS.
+    TmuxPassthroughEsc,
 }
 
 impl OutputBoundary {
     fn advance(&mut self, bytes: &[u8]) {
         use OutputBoundary::*;
-        // ESC resets the state from anywhere. For a full repaint we
-        // usually only need to look at the final cursor movement.
-        let bytes = match memchr::memrchr(0x1b, bytes) {
-            Some(last) => &bytes[last..],
-            None if *self == Text => &bytes[bytes.len().saturating_sub(4)..],
-            None => bytes,
-        };
-        for &byte in bytes {
-            *self = match (*self, byte) {
-                // ST ends a string via Escape followed by '\\'. CAN
-                // and SUB abandon the current control sequence.
-                (_, 0x1b) => Escape,
-                (_, 0x18 | 0x1a) | (StringData, 0x07) => Text,
-                (StringData, _) | (Escape, b']' | b'P' | b'_' | b'^' | b'X') => StringData,
-                (Escape, b'[') => Csi,
-                (Escape | Charset, 0x20..=0x2f) => Charset,
-                (Csi, 0x00..=0x3f) => Csi,
-                (Utf8(n), 0x80..=0xbf) if n > 1 => Utf8(n - 1),
-                (_, 0xc2..=0xdf) => Utf8(1),
-                (_, 0xe0..=0xef) => Utf8(2),
-                (_, 0xf0..=0xf4) => Utf8(3),
-                _ => Text,
-            };
+        const TMUX_PREFIX: &[u8; 5] = b"tmux;";
+
+        let mut i = 0;
+        while i < bytes.len() {
+            match *self {
+                Text => match memchr::memchr(0x1b, &bytes[i..]) {
+                    Some(off) => {
+                        i += off + 1;
+                        *self = Escape;
+                    }
+                    None => {
+                        let tail = i.max(bytes.len().saturating_sub(4));
+                        for &byte in &bytes[tail..] {
+                            *self = Self::step_utf8(*self, byte);
+                        }
+                        return;
+                    }
+                },
+                TmuxPassthrough => match memchr::memchr3(0x1b, 0x18, 0x1a, &bytes[i..]) {
+                    Some(off) => {
+                        i += off;
+                        *self = if bytes[i] == 0x1b {
+                            TmuxPassthroughEsc
+                        } else {
+                            Text
+                        };
+                        i += 1;
+                    }
+                    None => return,
+                },
+                StringData => match memchr::memchr3(0x1b, 0x18, 0x1a, &bytes[i..]) {
+                    Some(off) => {
+                        i += off;
+                        *self = if bytes[i] == 0x1b { Escape } else { Text };
+                        i += 1;
+                    }
+                    None => return,
+                },
+                Osc => {
+                    let a = memchr::memchr2(0x1b, 0x07, &bytes[i..]);
+                    let b = memchr::memchr2(0x18, 0x1a, &bytes[i..]);
+                    let next = match (a, b) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, y) => x.or(y),
+                    };
+                    match next {
+                        Some(off) => {
+                            i += off;
+                            *self = if bytes[i] == 0x1b { Escape } else { Text };
+                            i += 1;
+                        }
+                        None => return,
+                    }
+                }
+                _ => {
+                    let byte = bytes[i];
+                    i += 1;
+                    *self = match (*self, byte) {
+                        (TmuxPassthroughEsc, 0x1b) => TmuxPassthrough,
+                        (TmuxPassthroughEsc, b'\\' | 0x18 | 0x1a) => Text,
+                        (TmuxPassthroughEsc, _) => TmuxPassthrough,
+                        (DcsTmuxPrefix(n), b) if b == TMUX_PREFIX[n as usize] => {
+                            if n + 1 == TMUX_PREFIX.len() as u8 {
+                                TmuxPassthrough
+                            } else {
+                                DcsTmuxPrefix(n + 1)
+                            }
+                        }
+                        (DcsTmuxPrefix(_), 0x1b) => Escape,
+                        (DcsTmuxPrefix(_), 0x18 | 0x1a) => Text,
+                        (DcsTmuxPrefix(_), _) => StringData,
+                        // ST ends a string via Escape followed by '\\'. CAN
+                        // and SUB abandon the current control sequence.
+                        (_, 0x1b) => Escape,
+                        (_, 0x18 | 0x1a) => Text,
+                        (Escape, b']') => Osc,
+                        (Escape, b'P') => DcsTmuxPrefix(0),
+                        (Escape, b'_' | b'^' | b'X') => StringData,
+                        (Escape, b'[') => Csi,
+                        (Escape | Charset, 0x20..=0x2f) => Charset,
+                        (Csi, 0x00..=0x3f) => Csi,
+                        (Utf8(_), b) => Self::step_utf8(*self, b),
+                        _ => Text,
+                    };
+                }
+            }
+        }
+    }
+
+    fn step_utf8(state: Self, byte: u8) -> Self {
+        use OutputBoundary::*;
+        match (state, byte) {
+            (Utf8(n), 0x80..=0xbf) if n > 1 => Utf8(n - 1),
+            (_, 0xc2..=0xdf) => Utf8(1),
+            (_, 0xe0..=0xef) => Utf8(2),
+            (_, 0xf0..=0xf4) => Utf8(3),
+            _ => Text,
         }
     }
 }

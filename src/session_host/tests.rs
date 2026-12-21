@@ -2398,7 +2398,10 @@ fn readonly_chords_and_overlay_behave_per_role() {
 
 #[test]
 fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
-    for sample in [
+    let tmux_iterm2 =
+        crate::iterm2_inline::tmux_passthrough_wrap("\x1b]1337;File=inline=1:DATA\x07");
+    let tmux_kitty = crate::iterm2_inline::tmux_passthrough_wrap("\x1b_Ga=t;payload\x1b\\");
+    let samples = [
         "🐚",
         "é",
         "東",
@@ -2408,8 +2411,16 @@ fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
         "\x1b]8;;link\x1b\\",
         "\x1b_Ga=t;payload\x1b\\",
         "\x1bPqimage\x1b\\",
-    ] {
-        let prefix = b"\x1b[1;2Hrepaint\x1b[0m";
+        "\x1bPqdata\x07more\x1b\\",
+        "\x1bP\x1b\\",
+        "\x1bPtm_other\x1b\\",
+        tmux_iterm2.as_str(),
+        tmux_kitty.as_str(),
+    ];
+    let prefix = b"\x1b[1;2Hrepaint\x1b[0m";
+    let banner = read_only_overlay_seq(80, ReadOnlyOverlay::ReadOnly);
+
+    for sample in samples {
         let mut out = Vec::new();
         let mut screen = ScreenWriter::new(true);
         screen.write(&mut out, prefix).unwrap();
@@ -2419,11 +2430,31 @@ fn observer_banner_never_interrupts_a_split_glyph_or_control_sequence() {
                 .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
                 .unwrap();
         }
-        let banner = read_only_overlay_seq(80, ReadOnlyOverlay::ReadOnly);
         assert_eq!(
             out,
             [prefix.as_slice(), sample.as_bytes(), &banner].concat(),
-            "{sample:?}"
+            "byte-by-byte {sample:?}"
         );
+
+        // Also test every two-chunk split (catches fast-path skips over ESC P tmux;).
+        let raw = sample.as_bytes();
+        for split in 1..raw.len() {
+            let mut out = Vec::new();
+            let mut screen = ScreenWriter::new(true);
+            screen.write(&mut out, prefix).unwrap();
+            screen.write(&mut out, &raw[..split]).unwrap();
+            screen
+                .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
+                .unwrap();
+            screen.write(&mut out, &raw[split..]).unwrap();
+            screen
+                .flush_with_overlay(&mut out, 80, ReadOnlyOverlay::ReadOnly)
+                .unwrap();
+            assert_eq!(
+                out,
+                [prefix.as_slice(), raw, &banner].concat(),
+                "split={split} sample={sample:?}"
+            );
+        }
     }
 }
