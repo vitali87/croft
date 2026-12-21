@@ -236,7 +236,7 @@ impl App {
         // New File, Rename and the other single-line prompts take it at the
         // caret, as the find bar does.
         if let Some(prompt) = self.prompt.as_mut() {
-            prompt.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &text));
+            prompt.insert(&text);
             return true;
         }
         // The confirms answered after it, then a right-click menu, which
@@ -423,6 +423,9 @@ impl App {
         // navigation scrolls the preview and every other key is swallowed
         // (no invisible edits). Cmd+Shift+V above flips back to the source.
         if self.editor.markdown_preview.is_some() {
+            if self.preview_link_key(key) {
+                return;
+            }
             // Copy Path / Copy Relative Path first: their chords are
             // Cmd+Opt+C and Cmd+Opt+Shift+C, which the looser copy-key
             // predicate below also matches. They are meaningful while a

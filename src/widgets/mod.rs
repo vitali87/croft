@@ -33,6 +33,7 @@ pub mod output;
 pub mod picker_colours;
 pub mod picker_query;
 pub mod picker_rows;
+mod popup_docs;
 pub mod ports;
 pub mod pr_review;
 pub mod problems;

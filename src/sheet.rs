@@ -4136,9 +4136,9 @@ pub(crate) mod tests {
     fn xlsx_edits_write_back_preserving_untouched_formulas() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("book.xlsx");
-        // Build the fixture through umya itself: headers on row 1, data
+        // Build a minimal valid OOXML workbook fixture: headers on row 1, data
         // below, one formula cell.
-        let mut book = umya_spreadsheet::new_file();
+        let mut book = super::test_xlsx::new_file();
         let ws = book.sheet_mut(0).unwrap();
         ws.cell_mut((1, 1)).set_value("name");
         ws.cell_mut((2, 1)).set_value("qty");
@@ -4146,7 +4146,7 @@ pub(crate) mod tests {
         ws.cell_mut((2, 2)).set_value_number(3);
         ws.cell_mut((1, 3)).set_value("pears");
         ws.cell_mut((2, 3)).set_formula("SUM(B2)");
-        umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+        super::test_xlsx::write(&book, &p).unwrap();
 
         let mut view = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         let data = &mut view.sheets[0];
@@ -4163,11 +4163,11 @@ pub(crate) mod tests {
             "skip keys are sheet-qualified (#194 review)"
         );
 
-        // calamine re-read sees the new number; umya re-read still holds
+        // calamine re-read sees the new number; XML re-read still holds
         // the formula.
         let again = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(again.sheets[0].cell(0, 1), "99");
-        let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        let book2 = super::test_xlsx::read(&p).unwrap();
         let ws2 = book2.sheet_by_name("Sheet1").unwrap();
         assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
 
@@ -4187,7 +4187,7 @@ pub(crate) mod tests {
             "typed bool re-reads as bool"
         );
         assert_eq!(again.sheets[0].cell(1, 1), "false");
-        let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        let book3 = super::test_xlsx::read(&p).unwrap();
         let ws3 = book3.sheet_by_name("Sheet1").unwrap();
         assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     }
@@ -4202,7 +4202,7 @@ pub(crate) mod tests {
         use std::io::Read as _;
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("budget.xlsx");
-        let mut book = umya_spreadsheet::new_file();
+        let mut book = super::test_xlsx::new_file();
         let ws = book.sheet_mut(0).unwrap();
         ws.set_name("Budget");
         ws.cell_mut((1, 2)).set_value("Item");
@@ -4215,7 +4215,7 @@ pub(crate) mod tests {
         ws.cell_mut((2, 5))
             .set_formula("SUM(B3:B4)")
             .set_formula_result_number(6050.5);
-        umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+        super::test_xlsx::write(&book, &p).unwrap();
 
         let mut view = super::open_sheet_with_kind(&p, super::SheetKind::Xlsx).unwrap();
         assert_eq!(view.sheets[0].cell(2, 1), "6050.5");
@@ -4240,8 +4240,8 @@ pub(crate) mod tests {
             "xl/workbook.xml must carry fullCalcOnLoad=\"1\": {wb_xml}"
         );
 
-        // 2) Formula stays intact in umya, with its stale cached result cleared.
-        let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        // 2) Formula stays intact in worksheet XML, with its stale cached result cleared.
+        let book2 = super::test_xlsx::read(&p).unwrap();
         let ws2 = book2.sheet_by_name("Budget").unwrap();
         let total = ws2.cell((2u32, 5u32)).unwrap();
         assert!(total.is_formula(), "formula must be preserved");
@@ -4658,11 +4658,11 @@ pub(crate) mod tests {
             assert!(!ct.contains("calcChain"), "content types cleaned: {ct}");
             assert!(ct.contains("/xl/worksheets/sheet1.xml"), "{ct}");
         }
-        // Workbook still opens cleanly in both calamine and umya.
+        // Workbook still opens cleanly in both calamine and raw OOXML reader.
         let reopened = open_sheet_with_kind(&p, SheetKind::Xlsx).unwrap();
         assert_eq!(reopened.sheets[0].cell(0, 0), "7");
         assert_eq!(reopened.sheets[0].cell(0, 1), "14");
-        let book = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+        let book = super::test_xlsx::read(&p).unwrap();
         assert_eq!(
             book.sheet_by_name("Sheet1")
                 .unwrap()
@@ -5573,5 +5573,457 @@ pub(crate) mod tests {
             out.contains(r#"<c><f>B4*2</f><v>20</v></c>"#),
             "A4 dependent formula was not materialized accurately:\n{out}"
         );
+    }
+}
+
+/// Lightweight OOXML `.xlsx` test fixture builder and inspector backed by the
+/// crate's existing `zip` + `quick-xml` dependencies, replacing the heavy
+/// `umya-spreadsheet` dev-dependency (~140 transitive crates/features).
+#[cfg(test)]
+pub(crate) mod test_xlsx {
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::path::Path;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct Cell {
+        value: String,
+        is_number: bool,
+        formula: Option<String>,
+    }
+
+    impl Cell {
+        pub(crate) fn set_value(&mut self, v: impl Into<String>) -> &mut Self {
+            self.value = v.into();
+            self.is_number = false;
+            self.formula = None;
+            self
+        }
+
+        pub(crate) fn set_value_number(&mut self, v: impl ToString) -> &mut Self {
+            self.value = v.to_string();
+            self.is_number = true;
+            self.formula = None;
+            self
+        }
+
+        pub(crate) fn set_formula(&mut self, f: impl Into<String>) -> &mut Self {
+            self.formula = Some(f.into());
+            self.is_number = false;
+            self
+        }
+
+        pub(crate) fn set_formula_result_number(&mut self, v: impl ToString) -> &mut Self {
+            self.value = v.to_string();
+            self.is_number = true;
+            self
+        }
+
+        pub(crate) fn set_formula_result_default(&mut self, v: impl Into<String>) -> &mut Self {
+            self.value = v.into();
+            self.is_number = false;
+            self
+        }
+
+        pub(crate) fn is_formula(&self) -> bool {
+            self.formula.is_some()
+        }
+
+        pub(crate) fn formula(&self) -> &str {
+            self.formula.as_deref().unwrap_or("")
+        }
+
+        pub(crate) fn value(&self) -> &str {
+            &self.value
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Sheet {
+        name: String,
+        /// Keyed by `(row, col)` 1-based so rows and columns emit in sorted order.
+        cells: BTreeMap<(u32, u32), Cell>,
+    }
+
+    impl Sheet {
+        pub(crate) fn set_name(&mut self, name: impl Into<String>) {
+            self.name = name.into();
+        }
+
+        pub(crate) fn cell_mut(&mut self, (col, row): (u32, u32)) -> &mut Cell {
+            self.cells.entry((row, col)).or_default()
+        }
+
+        pub(crate) fn cell(&self, (col, row): (u32, u32)) -> Option<&Cell> {
+            self.cells.get(&(row, col))
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct Workbook {
+        sheets: Vec<Sheet>,
+    }
+
+    impl Workbook {
+        pub(crate) fn sheet(&self, idx: usize) -> Option<&Sheet> {
+            self.sheets.get(idx)
+        }
+
+        pub(crate) fn sheet_mut(&mut self, idx: usize) -> Option<&mut Sheet> {
+            self.sheets.get_mut(idx)
+        }
+
+        pub(crate) fn sheet_by_name(&self, name: &str) -> Option<&Sheet> {
+            self.sheets.iter().find(|s| s.name == name)
+        }
+    }
+
+    pub(crate) fn new_file() -> Workbook {
+        Workbook {
+            sheets: vec![Sheet {
+                name: String::from("Sheet1"),
+                cells: BTreeMap::new(),
+            }],
+        }
+    }
+
+    fn col_letters(mut col: u32) -> String {
+        let mut out = Vec::new();
+        while col > 0 {
+            let rem = (col - 1) % 26;
+            out.push((b'A' + rem as u8) as char);
+            col = (col - 1) / 26;
+        }
+        out.into_iter().rev().collect()
+    }
+
+    fn parse_cell_ref(r: &str) -> Option<(u32, u32)> {
+        let split = r.find(|c: char| c.is_ascii_digit())?;
+        let mut col = 0u32;
+        for b in r[..split].bytes() {
+            let c = b.to_ascii_uppercase();
+            if !c.is_ascii_uppercase() {
+                return None;
+            }
+            col = col.checked_mul(26)?.checked_add(u32::from(c - b'A') + 1)?;
+        }
+        let row: u32 = r[split..].parse().ok()?;
+        Some((col, row))
+    }
+
+    fn xml_escape(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    pub(crate) fn write(book: &Workbook, path: &Path) -> Result<(), String> {
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut z = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        let mut ct = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#,
+        );
+        for i in 1..=book.sheets.len() {
+            ct.push_str(&format!(
+                "\n  <Override PartName=\"/xl/worksheets/sheet{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+            ));
+        }
+        ct.push_str("\n</Types>");
+        z.start_file("[Content_Types].xml", opts)
+            .map_err(|e| e.to_string())?;
+        z.write_all(ct.as_bytes()).map_err(|e| e.to_string())?;
+
+        z.start_file("_rels/.rels", opts)
+            .map_err(|e| e.to_string())?;
+        z.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut wb = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>"#,
+        );
+        let mut rels = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+        );
+        for (idx, s) in book.sheets.iter().enumerate() {
+            let n = idx + 1;
+            wb.push_str(&format!(
+                "\n    <sheet name=\"{}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>",
+                xml_escape(&s.name)
+            ));
+            rels.push_str(&format!(
+                "\n  <Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"
+            ));
+        }
+        wb.push_str("\n  </sheets>\n</workbook>");
+        rels.push_str("\n</Relationships>");
+
+        z.start_file("xl/workbook.xml", opts)
+            .map_err(|e| e.to_string())?;
+        z.write_all(wb.as_bytes()).map_err(|e| e.to_string())?;
+        z.start_file("xl/_rels/workbook.xml.rels", opts)
+            .map_err(|e| e.to_string())?;
+        z.write_all(rels.as_bytes()).map_err(|e| e.to_string())?;
+
+        for (idx, sheet) in book.sheets.iter().enumerate() {
+            let n = idx + 1;
+            let mut xml = String::from(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>"#,
+            );
+            let mut rows: BTreeMap<u32, Vec<(u32, &Cell)>> = BTreeMap::new();
+            for (&(row, col), cell) in &sheet.cells {
+                rows.entry(row).or_default().push((col, cell));
+            }
+            for (row, cells) in rows {
+                xml.push_str(&format!("\n    <row r=\"{row}\">"));
+                for (col, cell) in cells {
+                    let coord = format!("{}{row}", col_letters(col));
+                    if let Some(f) = &cell.formula {
+                        xml.push_str(&format!("<c r=\"{coord}\"><f>{}</f>", xml_escape(f)));
+                        if !cell.value.is_empty() {
+                            xml.push_str(&format!("<v>{}</v>", xml_escape(&cell.value)));
+                        }
+                        xml.push_str("</c>");
+                    } else if cell.is_number {
+                        xml.push_str(&format!(
+                            "<c r=\"{coord}\"><v>{}</v></c>",
+                            xml_escape(&cell.value)
+                        ));
+                    } else {
+                        xml.push_str(&format!(
+                            "<c r=\"{coord}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
+                            xml_escape(&cell.value)
+                        ));
+                    }
+                }
+                xml.push_str("</row>");
+            }
+            xml.push_str("\n  </sheetData>\n</worksheet>");
+            z.start_file(format!("xl/worksheets/sheet{n}.xml"), opts)
+                .map_err(|e| e.to_string())?;
+            z.write_all(xml.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        z.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn read(path: &Path) -> Result<Workbook, String> {
+        use quick_xml::events::Event;
+
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+
+        // 1. Optional shared strings table
+        let mut shared_strings = Vec::new();
+        if let Ok(mut f) = archive.by_name("xl/sharedStrings.xml") {
+            let mut s = String::new();
+            f.read_to_string(&mut s).map_err(|e| e.to_string())?;
+            let mut reader = quick_xml::Reader::from_str(&s);
+            let mut in_si = false;
+            let mut in_t = false;
+            let mut cur = String::new();
+            loop {
+                match reader.read_event() {
+                    Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                        b"si" => {
+                            in_si = true;
+                            cur.clear();
+                        }
+                        b"t" if in_si => in_t = true,
+                        _ => {}
+                    },
+                    Ok(Event::Text(e)) if in_t => {
+                        if let Ok(decoded) = e.decode() {
+                            cur.push_str(&decoded);
+                        }
+                    }
+                    Ok(Event::GeneralRef(e)) if in_t => {
+                        super::append_xml_ref(&mut cur, &e);
+                    }
+                    Ok(Event::End(e)) => match e.local_name().as_ref() {
+                        b"t" => in_t = false,
+                        b"si" => {
+                            in_si = false;
+                            shared_strings.push(std::mem::take(&mut cur));
+                        }
+                        _ => {}
+                    },
+                    Ok(Event::Eof) => break,
+                    Err(e) => return Err(e.to_string()),
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Map sheet names to worksheet zip paths using sheet.rs's own resolver
+        let sheet_paths =
+            super::resolve_xlsx_sheet_paths(&mut archive).map_err(|e| e.to_string())?;
+        // Preserve workbook sheet order from xl/workbook.xml
+        let mut wb_xml = String::new();
+        archive
+            .by_name("xl/workbook.xml")
+            .map_err(|e| e.to_string())?
+            .read_to_string(&mut wb_xml)
+            .map_err(|e| e.to_string())?;
+        let mut ordered_names = Vec::new();
+        {
+            let mut reader = quick_xml::Reader::from_str(&wb_xml);
+            loop {
+                match reader.read_event() {
+                    Ok(Event::Empty(e)) | Ok(Event::Start(e))
+                        if e.local_name().as_ref() == b"sheet" =>
+                    {
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"name"
+                                && let Ok(v) = attr.normalized_value(super::NORMALIZE_XML_VERSION)
+                            {
+                                ordered_names.push(v.into_owned());
+                            }
+                        }
+                    }
+                    Ok(Event::Eof) => break,
+                    Err(e) => return Err(e.to_string()),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut sheets = Vec::new();
+        for name in ordered_names {
+            let Some(ws_path) = sheet_paths.get(&name) else {
+                continue;
+            };
+            let mut ws_xml = String::new();
+            archive
+                .by_name(ws_path)
+                .map_err(|e| e.to_string())?
+                .read_to_string(&mut ws_xml)
+                .map_err(|e| e.to_string())?;
+
+            let mut cells = BTreeMap::new();
+            let mut reader = quick_xml::Reader::from_str(&ws_xml);
+            let mut cur_coord: Option<(u32, u32)> = None;
+            let mut cur_type = String::new();
+            let mut cur_cell = Cell::default();
+            let mut in_f = false;
+            let mut in_v = false;
+            let mut in_t = false;
+            let mut buf_f = String::new();
+            let mut buf_v = String::new();
+
+            loop {
+                match reader.read_event() {
+                    Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                        b"c" => {
+                            cur_coord = None;
+                            cur_type.clear();
+                            cur_cell = Cell::default();
+                            buf_f.clear();
+                            buf_v.clear();
+                            for attr in e.attributes().flatten() {
+                                match attr.key.local_name().as_ref() {
+                                    b"r" => {
+                                        if let Ok(v) =
+                                            attr.normalized_value(super::NORMALIZE_XML_VERSION)
+                                        {
+                                            cur_coord = parse_cell_ref(&v);
+                                        }
+                                    }
+                                    b"t" => {
+                                        if let Ok(v) =
+                                            attr.normalized_value(super::NORMALIZE_XML_VERSION)
+                                        {
+                                            cur_type = v.into_owned();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        b"f" if cur_coord.is_some() => {
+                            in_f = true;
+                            buf_f.clear();
+                        }
+                        b"v" if cur_coord.is_some() => {
+                            in_v = true;
+                            buf_v.clear();
+                        }
+                        b"t" if cur_coord.is_some() => in_t = true,
+                        _ => {}
+                    },
+                    Ok(Event::Empty(e)) => {
+                        if e.local_name().as_ref() == b"f" && cur_coord.is_some() {
+                            cur_cell.formula = Some(String::new());
+                        }
+                    }
+                    Ok(Event::Text(e)) => {
+                        if let Ok(decoded) = e.decode() {
+                            if in_f {
+                                buf_f.push_str(&decoded);
+                            } else if in_v || in_t {
+                                buf_v.push_str(&decoded);
+                            }
+                        }
+                    }
+                    Ok(Event::GeneralRef(e)) => {
+                        if in_f {
+                            super::append_xml_ref(&mut buf_f, &e);
+                        } else if in_v || in_t {
+                            super::append_xml_ref(&mut buf_v, &e);
+                        }
+                    }
+                    Ok(Event::End(e)) => match e.local_name().as_ref() {
+                        b"f" => {
+                            in_f = false;
+                            cur_cell.formula = Some(std::mem::take(&mut buf_f));
+                        }
+                        b"v" => in_v = false,
+                        b"t" => in_t = false,
+                        b"c" => {
+                            if let Some((col, row)) = cur_coord.take() {
+                                cur_cell.value = match cur_type.as_str() {
+                                    "s" => buf_v
+                                        .trim()
+                                        .parse::<usize>()
+                                        .ok()
+                                        .and_then(|i| shared_strings.get(i))
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    "b" => match buf_v.trim() {
+                                        "1" | "true" | "TRUE" => String::from("true"),
+                                        _ => String::from("false"),
+                                    },
+                                    _ => std::mem::take(&mut buf_v),
+                                };
+                                cells.insert((row, col), std::mem::take(&mut cur_cell));
+                            }
+                        }
+                        _ => {}
+                    },
+                    Ok(Event::Eof) => break,
+                    Err(e) => return Err(e.to_string()),
+                    _ => {}
+                }
+            }
+            sheets.push(Sheet { name, cells });
+        }
+
+        Ok(Workbook { sheets })
     }
 }

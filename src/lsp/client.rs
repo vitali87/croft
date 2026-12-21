@@ -213,21 +213,26 @@ impl ClientState {
             // yaml-language-server requests several sections at startup.
             .request::<lsp_types::request::WorkspaceConfiguration, _>(|this, params| {
                 let current = this.configuration.lock().unwrap_or_else(|e| e.into_inner());
-                let values = params.items.into_iter()
+                let values = params
+                    .items
+                    .into_iter()
                     .map(|item| settings::resolve_section(&current, item.section.as_deref()))
                     .collect();
                 std::future::ready(Ok(values))
             })
             .request::<settings::SchemaContent, _>(|this, params| {
                 let schema = (this.name == settings::JSON_SERVER)
-                    .then(|| settings::builtin(&params)).flatten();
+                    .then(|| settings::builtin(&params))
+                    .flatten();
                 async move {
-                    let fail = |reason| async_lsp::ResponseError::new(
-                        async_lsp::ErrorCode::REQUEST_FAILED, reason,
-                    );
-                    let name = schema.ok_or_else(|| fail(String::from("Unknown built-in schema")))?;
+                    let fail = |reason| {
+                        async_lsp::ResponseError::new(async_lsp::ErrorCode::REQUEST_FAILED, reason)
+                    };
+                    let name =
+                        schema.ok_or_else(|| fail(String::from("Unknown built-in schema")))?;
                     tokio::task::spawn_blocking(move || settings::fetch_schema(name))
-                        .await.map_err(|e| fail(e.to_string()))?
+                        .await
+                        .map_err(|e| fail(e.to_string()))?
                         .map_err(|e| fail(e.to_string()))
                 }
             })
@@ -242,7 +247,9 @@ impl ClientState {
                     "lsp[{}] registerCapability watched_files={stored}",
                     this.name
                 ));
-                let configuration = params.registrations.iter()
+                let configuration = params
+                    .registrations
+                    .iter()
                     .any(|r| r.method == "workspace/didChangeConfiguration");
                 std::future::ready(match stored || configuration {
                     true => Ok(()),
@@ -2333,7 +2340,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
             );
-            futures::executor::block_on(request(&mut router, method, serde_json::Value::Null))
+            block_on(request(&mut router, method, serde_json::Value::Null))
                 .unwrap_or_else(|e| panic!("{method} should be acknowledged: {e:?}"));
             for (idx, flag) in flags.iter().enumerate() {
                 assert_eq!(
@@ -2373,7 +2380,7 @@ mod tests {
         ] {
             notify(&mut router, method, json!({}));
         }
-        let value = futures::executor::block_on(request(
+        let value = block_on(request(
             &mut router,
             "workspace/workspaceFolders",
             serde_json::Value::Null,
@@ -2440,7 +2447,7 @@ mod tests {
         assert_eq!(titles, ["Update", "Ignore"]);
         reply.send(Some(actions[0].clone())).unwrap();
         assert_eq!(
-            futures::executor::block_on(answer).expect("answered"),
+            block_on(answer).expect("answered"),
             json!({ "title": "Update" })
         );
 
@@ -2451,7 +2458,7 @@ mod tests {
         );
         drop(rx.try_recv().expect("question forwarded"));
         assert_eq!(
-            futures::executor::block_on(dismissed).expect("answered"),
+            block_on(dismissed).expect("answered"),
             serde_json::Value::Null
         );
 
@@ -2478,7 +2485,7 @@ mod tests {
             other => panic!("expected ShowDocument, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "success": true })
         );
 
@@ -2505,7 +2512,7 @@ mod tests {
             other => panic!("expected ShowDocument, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "success": false })
         );
     }
@@ -2537,7 +2544,7 @@ mod tests {
             other => panic!("expected ApplyEdit, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "applied": true })
         );
 
@@ -2552,7 +2559,7 @@ mod tests {
             }
             other => panic!("expected ApplyEdit, got {other:?}"),
         }
-        let val = futures::executor::block_on(reply).expect("answered");
+        let val = block_on(reply).expect("answered");
         assert_eq!(val["applied"], json!(false));
         assert_eq!(val["failureReason"], json!("outside workspace"));
 
@@ -2562,8 +2569,15 @@ mod tests {
             json!({ "edit": { "changes": {} } }),
         );
         drop(rx.try_recv().expect("forwarded"));
-        let val = futures::executor::block_on(reply).expect("answered");
+        let val = block_on(reply).expect("answered");
         assert_eq!(val["applied"], json!(false));
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build test tokio runtime")
+            .block_on(fut)
     }
 
     fn server_on_path(cmd: &str) -> bool {

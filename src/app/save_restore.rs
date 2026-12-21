@@ -949,7 +949,11 @@ impl App {
         if self.auto_save_on_focus_change && focus_changed {
             changed = self.sweep_auto_save(false);
         }
-        if self.auto_save {
+        if self.auto_save
+            && !self
+                .auto_save_retry_at
+                .is_some_and(|at| std::time::Instant::now() < at)
+        {
             changed |= self.sweep_auto_save(true);
         }
         changed
@@ -1159,6 +1163,7 @@ impl App {
         // tab's OWN encoding, which need not be the active tab's.
         let mut lossy: Vec<String> = Vec::new();
         let mut lossy_paths: Vec<PathBuf> = Vec::new();
+        let mut had_error = false;
         let cleanup = self.save_cleanup;
         let mut sweep = |editors: &mut [crate::widgets::editor::Editor], skip: Option<usize>| {
             for (i, e) in editors
@@ -1231,13 +1236,22 @@ impl App {
                             ));
                         }
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        had_error = true;
+                    }
                 }
             }
         };
         sweep(&mut self.editor.editors, keep_focused);
         for group in self.editor_layout.inactive_groups_mut() {
             sweep(&mut group.editors, None);
+        }
+        if automatic {
+            if had_error {
+                self.auto_save_retry_at = Some(std::time::Instant::now() + Self::AUTO_SAVE_DELAY);
+            } else if !skip_active {
+                self.auto_save_retry_at = None;
+            }
         }
         if !saved_paths.is_empty() {
             self.sync_symbol_views();
@@ -2334,6 +2348,68 @@ impl App {
             .max()
     }
 
+    /// Earliest instant at which `afterDelay` auto-save becomes due for any
+    /// eligible dirty buffer across every split, or `None` when none is armed.
+    pub(super) fn next_auto_save_deadline(&self) -> Option<std::time::Instant> {
+        if !self.auto_save {
+            return None;
+        }
+        let guest = self.is_collab_guest();
+        let root = &self.tree.root;
+        let pending_format = self.save_after_format.as_deref();
+        let queued_format = &self.auto_format_save_queue;
+        let earliest = self
+            .editor_layout
+            .all_groups(&self.editor)
+            .flat_map(|g| g.editors.iter())
+            .filter(|e| {
+                e.dirty
+                    && e.path.is_some()
+                    && !e.scratch
+                    && !e.has_non_text_view()
+                    && !e.disk_conflict
+                    && !e.deleted_on_disk()
+                    && !e.encoding_loss
+                    && !e.write_protected
+                    && !e.merge.as_ref().is_some_and(|m| m.unresolved_count() > 0)
+                    && !(guest
+                        && e.path
+                            .as_ref()
+                            .is_some_and(|p| collab_file_key(root, p).is_some()))
+                    && pending_format != e.path.as_deref()
+                    && !queued_format
+                        .iter()
+                        .any(|(id, p, _)| *id == e.tab_id || e.path.as_ref() == Some(p))
+            })
+            .filter_map(|e| e.last_edit_at.map(|t| t + Self::AUTO_SAVE_DELAY))
+            .min()?;
+        Some(
+            self.auto_save_retry_at
+                .map_or(earliest, |retry| earliest.max(retry)),
+        )
+    }
+
+    /// Instant at which [`Self::tick_hot_exit`] next needs to run to write,
+    /// retry, or clean up a crash-recovery backup, or `None` when backups are
+    /// disabled or already up to date.
+    pub(super) fn next_hot_exit_deadline(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        self.hot_exit_dir.as_ref()?;
+        let stamp = self.unsaved_stamp();
+        if stamp == self.hot_exit_written && self.hot_exit_consumed.is_empty() {
+            return None;
+        }
+        // The backup waits for both the newest edit and any retry delay.
+        Some(
+            self.newest_unsaved_edit()
+                .map(|edit| edit + Self::HOT_EXIT_DELAY)
+                .max(self.hot_exit_retry_at)
+                .unwrap_or(now),
+        )
+    }
+
     /// This croft's hot-exit backup file for its workspace, when it keeps
     /// backups at all.
     pub(super) fn hot_exit_path(&self) -> Option<PathBuf> {
@@ -2925,6 +3001,7 @@ impl App {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::SaveAs,
             target_dir,
             error: None,

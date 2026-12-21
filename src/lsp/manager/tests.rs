@@ -805,6 +805,13 @@ fn a_rustup_proxy_without_the_component_is_not_the_server_croft_starts() {
 #[test]
 fn client_capabilities_advertise_required_protocol_features() {
     let caps = build_client_capabilities();
+    assert_eq!(
+        caps.text_document
+            .as_ref()
+            .and_then(|d| d.hover.as_ref())
+            .and_then(|h| h.content_format.as_deref()),
+        Some(&[MarkupKind::Markdown, MarkupKind::PlainText][..])
+    );
 
     // window: workDoneProgress, showDocument, showMessage.messageActionItem (#1599)
     let window = caps.window.expect("window capabilities must be set");
@@ -1242,7 +1249,11 @@ fn completion_item_preserves_documentation_and_label_details() {
         let item: lsp_types::CompletionItem = serde_json::from_value(raw).unwrap();
         let ours = into_item(item);
         assert_eq!(ours.detail.as_deref(), expected_detail, "{label} detail");
-        assert_eq!(ours.documentation.as_deref(), expected_doc, "{label} doc");
+        assert_eq!(
+            ours.documentation.as_ref().map(|d| d.value.as_str()),
+            expected_doc,
+            "{label} doc"
+        );
     }
 }
 
@@ -1435,7 +1446,15 @@ fn hover_text_normalises_all_contents_variants() {
                 language: "rust".into(),
                 value: "fn foo()".into(),
             })),
-            Some("fn foo()"),
+            Some("```rust\nfn foo()\n```"),
+        ),
+        (
+            "literal embedded fence",
+            HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
+                language: "md".into(),
+                value: "```".into(),
+            })),
+            Some("````md\n```\n````"),
         ),
         (
             "scalar plain string",
@@ -1452,7 +1471,7 @@ fn hover_text_normalises_all_contents_variants() {
                     value: "line two".into(),
                 }),
             ]),
-            Some("line one\n\nline two"),
+            Some("line one\n\n```rust\nline two\n```"),
         ),
         (
             "blank markup is None",
@@ -1465,7 +1484,11 @@ fn hover_text_normalises_all_contents_variants() {
         ("empty array is None", HoverContents::Array(vec![]), None),
     ];
     for (label, contents, expected) in cases {
-        assert_eq!(hover_text(&contents).as_deref(), expected, "{label}");
+        assert_eq!(
+            hover_text(&contents).as_ref().map(|m| m.value.as_str()),
+            expected,
+            "{label}"
+        );
     }
 }
 
@@ -4668,7 +4691,7 @@ fn manager_requests_against_python_lsp() {
     assert_eq!(hover_res.request_id, hover_id);
     let hover = hover_res.text.expect("hover text for the greet call");
     assert!(
-        hover.contains("greet"),
+        hover.value.contains("greet"),
         "hover over the greet call should name the function, got: {hover:?}"
     );
 
@@ -5794,4 +5817,64 @@ fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
         &ops[1],
         WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
     ));
+}
+
+#[test]
+fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    let capability_support = manager.capability_support.clone();
+
+    // 1. UI queues sequence-aware edit (epoch 1), then queues a sequence-less
+    //    approval proposal check (epoch 2) before epoch 1 finishes on the worker.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    manager.change_doc(path.clone(), String::from("proposal\n"));
+
+    let cmd1 = rx.try_recv().expect("epoch 1 queued");
+    let (seq1, epoch1) = match cmd1 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq1, Some(5));
+    let cmd2 = rx.try_recv().expect("epoch 2 queued");
+    let (seq2, epoch2) = match cmd2 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq2, None);
+    assert!(epoch2 > epoch1);
+
+    // 2. Epoch 1 completes on the worker while epoch 2 is still queued/sending.
+    //    The hold must remain active so proposal-based edits cannot apply.
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(1), seq1, epoch1);
+    assert!(
+        manager.has_pending_doc_sync(&path, 5),
+        "older sequence-aware completion must not clear a newer untracked proposal hold"
+    );
+    assert!(
+        !manager.document_version_matches(&path, 1, 5),
+        "document_version_matches must remain false while the proposal hold is active"
+    );
+
+    // 3. After the proposal closes, a newer sequence-aware sync (epoch 3)
+    //    completes and restores correspondence.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    let cmd3 = rx.try_recv().expect("epoch 3 queued");
+    let (seq3, epoch3) = match cmd3 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert!(epoch3 > epoch2);
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
+    assert!(!manager.has_pending_doc_sync(&path, 5));
+    assert!(manager.document_version_matches(&path, 3, 5));
 }
