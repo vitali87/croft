@@ -4841,9 +4841,24 @@ impl App {
     }
 
     fn sync_open_file_poll_mtime(&mut self) {
+        self.sync_open_file_poll_mtime_with_pending(crate::startup_gate::first_frame_pending());
+    }
+
+    pub(super) fn sync_open_file_poll_mtime_with_pending(&mut self, first_frame_pending: bool) {
         let paths = self.polled_open_file_paths();
         self.fs_watch.sync_open_file_mtime(&paths);
+        if !first_frame_pending {
+            let ec_paths = self.polled_editorconfig_paths();
+            self.fs_watch.ensure_editorconfig_baseline(&ec_paths);
+        }
         self.sync_run_debug_if_file_changed();
+    }
+
+    pub(super) fn sync_editorconfig_poll_mtimes(&mut self) {
+        if !crate::startup_gate::first_frame_pending() {
+            let ec_paths = self.polled_editorconfig_paths();
+            self.fs_watch.sync_editorconfig_mtimes(&ec_paths);
+        }
     }
 
     /// The repository toplevel owning the workspace, from the git worker's
