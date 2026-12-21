@@ -341,6 +341,28 @@ fn devcontainer_syncs_selected_host_profile_and_honors_its_exclusions() {
         "{log}"
     );
 
+    // When the container user also has an active profile selected, profiled
+    // files install into that profile directory while shared files stay in the
+    // base container config dir.
+    let container_prof = remote.join("profiles/cprof");
+    fs::create_dir_all(&container_prof).unwrap();
+    fs::write(remote.join("profile"), "cprof\n").unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys-v2\n").unwrap();
+    run_devcontainer(home, &[], "").success();
+    let prof_layer: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(container_prof.join("config.synced.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(container_prof.join("keybindings.json")).unwrap(),
+        "work-keys-v2\n"
+    );
+    assert!(
+        !container_prof.join("triggers.json").exists(),
+        "shared triggers.json belongs in the base container config dir"
+    );
+
     // Workspace `.croft/profile` selecting an opt-out profile disables sync.
     fs::write(
         optout.join("config.json"),

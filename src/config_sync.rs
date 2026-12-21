@@ -491,19 +491,43 @@ pub fn repush_targets(changed: &[PathBuf], dir: &std::path::Path) -> Vec<(Syncab
     repush_targets_into(changed, dir, &projection_dir())
 }
 
-/// [`repush_targets`] with the projection written under `out`.
+/// [`repush_targets`] with the projection written under `out`. When `dir` is
+/// the base config directory, profiled sources (`config.json`,
+/// `keybindings.json`, `snippets.json`) validate against the active profile
+/// directory so mid-session profile edits re-push (#1209).
 fn repush_targets_into(
     changed: &[PathBuf],
     dir: &std::path::Path,
     out: &std::path::Path,
 ) -> Vec<(Syncable, PathBuf)> {
+    let profile_dir = (dir == crate::paths::config_dir()).then(|| {
+        crate::profiles::file("config.json")
+            .parent()
+            .map_or_else(crate::paths::config_dir, std::path::Path::to_path_buf)
+    });
+    repush_targets_for_dirs(changed, dir, profile_dir.as_deref(), out)
+}
+
+fn repush_targets_for_dirs(
+    changed: &[PathBuf],
+    dir: &std::path::Path,
+    profile_dir: Option<&std::path::Path>,
+    out: &std::path::Path,
+) -> Vec<(Syncable, PathBuf)> {
     changed
         .iter()
-        .filter(|p| p.parent() == Some(dir) && p.is_file())
         .filter_map(|p| {
             let name = p.file_name()?.to_str()?;
             let s = SYNCABLE.iter().find(|s| s.source == name)?;
-            Some((*s, local_source(s, dir, out)?))
+            let expected_dir = if crate::profiles::PROFILED_FILES.contains(&s.source) {
+                profile_dir.unwrap_or(dir)
+            } else {
+                dir
+            };
+            if p.parent() != Some(expected_dir) || !p.is_file() {
+                return None;
+            }
+            Some((*s, local_source(s, expected_dir, out)?))
         })
         .collect()
 }
@@ -758,6 +782,49 @@ mod tests {
                 "{label}: should push nothing"
             );
         }
+    }
+
+    /// #1209 review fix: when a profile is active, live re-push accepts
+    /// profiled sources from the profile directory and shared sources from the
+    /// base config directory while rejecting stale base-dir profiled files.
+    #[test]
+    fn repush_targets_accepts_profiled_files_and_shared_files() {
+        let base = tempfile::tempdir().unwrap();
+        let profile = base.path().join("profiles/work");
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+
+        let prof_cfg = profile.join("config.json");
+        let prof_keys = profile.join("keybindings.json");
+        let base_keys = base.path().join("keybindings.json");
+        let shared_triggers = base.path().join("triggers.json");
+        std::fs::write(&prof_cfg, r#"{"theme":"light"}"#).unwrap();
+        std::fs::write(&prof_keys, "[1]\n").unwrap();
+        std::fs::write(&base_keys, "[0]\n").unwrap();
+        std::fs::write(&shared_triggers, "[]\n").unwrap();
+
+        let got = repush_targets_for_dirs(
+            &[
+                prof_cfg,
+                prof_keys.clone(),
+                base_keys,
+                shared_triggers.clone(),
+            ],
+            base.path(),
+            Some(&profile),
+            out.path(),
+        );
+        let names: Vec<&str> = got.iter().map(|(s, _)| s.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                crate::config_layers::SYNCED_CONFIG_NAME,
+                "keybindings.json",
+                "triggers.json"
+            ]
+        );
+        assert_eq!(got[1].1, prof_keys);
+        assert_eq!(got[2].1, shared_triggers);
     }
 
     /// #262: host exclusions match case-insensitively and file exclusions split

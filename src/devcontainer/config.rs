@@ -5,13 +5,15 @@
 
 use super::{CONTAINER_BINARY, DevContainer, exec_args, step};
 use crate::config_sync::{self, Plan, SyncState};
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
+use std::time::Duration;
 
 const HOST: &str = "devcontainer";
+/// Bound the config-sync helper so a wedged container receiver never stalls
+/// interactive attach indefinitely (#1209).
+const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DISMISS_ENV: &str = "CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING";
 
 /// Read only host preferences for the selected profile. A project cannot opt
@@ -67,38 +69,76 @@ fn send(dc: &DevContainer, container: &str, files: &BTreeMap<&str, String>) -> R
     let mut args = exec_args(dc, container, &argv, false);
     args.insert(1, "-i".into());
     let bytes = serde_json::to_vec(files)?;
-    let mut child = crate::proc::command("docker")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    // EOF tells the receiver the batch is complete. Reap it even when the
-    // pipe closes early, e.g. an older CROFT_DEVCONTAINER_BINARY.
-    let sent = child
-        .stdin
-        .take()
-        .context("opening config pipe")?
-        .write_all(&bytes);
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("container receiver exited with {status}");
+    let mut cmd = crate::proc::command("docker");
+    cmd.args(&args);
+    let ran = crate::proc::Bounded {
+        stdout: crate::proc::Keep::Nothing,
+        stderr: crate::proc::Keep::Tail(4096),
+        apart: crate::proc::Apart::Group,
+        limit: SYNC_TIMEOUT,
+        retry_busy: false,
     }
-    sent.context("sending config")
+    .run_fed(&mut cmd, &bytes)
+    .map_err(|e| match e {
+        crate::proc::RunError::TimedOut => anyhow::anyhow!(
+            "container receiver timed out after {}s",
+            SYNC_TIMEOUT.as_secs()
+        ),
+        crate::proc::RunError::Spawn(err)
+        | crate::proc::RunError::Wait(err)
+        | crate::proc::RunError::Pipe(err) => anyhow::Error::new(err),
+        crate::proc::RunError::TooLong { .. } => anyhow::anyhow!("container receiver output limit"),
+    })?;
+    if !ran.status.success() {
+        bail!("container receiver exited with {}", ran.status);
+    }
+    if !ran.took_input {
+        bail!("sending config: receiver closed stdin before reading the full payload");
+    }
+    Ok(())
 }
 
 pub(crate) fn receive() -> Result<()> {
     let files: BTreeMap<String, String> = serde_json::from_reader(std::io::stdin().lock())?;
-    let dir = crate::paths::config_dir();
+    let base_dir = crate::paths::config_dir();
     let cache = crate::paths::croft_cache_dir().join("devcontainer-sync.json");
-    if !dir.is_absolute() || !cache.is_absolute() {
+    if !base_dir.is_absolute() || !cache.is_absolute() {
         bail!("no absolute config or cache directory for the container user");
     }
-    install(&dir, &cache, &files)
+    // Resolve the container's active profile (workspace `.croft/profile` from
+    // `docker exec -w`, falling back to `<config>/profile`) so profiled files
+    // (`config.synced.json`, `keybindings.json`, `snippets.json`) land where
+    // the container editor actually reads them.
+    let profile = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::profiles::activate_for_workspace(&cwd))
+        .or_else(|| crate::profiles::activate_for_workspace(&base_dir));
+    let profiled_dir = match profile.as_deref() {
+        Some(name) => crate::profiles::profiles_dir().join(name),
+        None => base_dir.clone(),
+    };
+    let host_key = match profile.as_deref() {
+        Some(name) => format!("{HOST}:{name}"),
+        None => HOST.to_string(),
+    };
+    install_into(&base_dir, &profiled_dir, &host_key, &cache, &files)
+}
+
+#[cfg(test)]
+fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    install_into(dir, dir, HOST, cache, files)
 }
 
 /// Only constant allowlisted names ever reach the filesystem. Keep the
 /// baseline in the container user's cache. Losing it turns a different
 /// existing file into a conflict, so clearing the cache cannot erase an edit.
-fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+fn install_into(
+    base_dir: &Path,
+    profiled_dir: &Path,
+    host_key: &str,
+    cache: &Path,
+    files: &BTreeMap<String, String>,
+) -> Result<()> {
     if let Some(parent) = cache.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -110,7 +150,12 @@ fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result
         let Some(text) = files.get(name) else {
             continue;
         };
-        let path = dir.join(name);
+        let target_dir = if crate::profiles::PROFILED_FILES.contains(&entry.source) {
+            profiled_dir
+        } else {
+            base_dir
+        };
+        let path = target_dir.join(name);
         if name == crate::config_layers::SYNCED_CONFIG_NAME {
             // The raw host config is never a valid payload, even if a
             // sender accidentally puts it under the projected filename.
@@ -123,8 +168,8 @@ fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result
                 continue;
             }
         }
-        match install_one(&path, text, state.file(HOST, name)) {
-            Ok(Some(hash)) => state.file_mut(HOST, name).pushed = Some(hash),
+        match install_one(&path, text, state.file(host_key, name)) {
+            Ok(Some(hash)) => state.file_mut(host_key, name).pushed = Some(hash),
             Ok(None) => step(&format!("keeping edited container file {name}")),
             Err(e) => step(&format!("skipping {name} ({e:#})")),
         }
