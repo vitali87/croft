@@ -1289,9 +1289,11 @@ enum PromptKind {
 struct Prompt {
     label: String,
     buffer: String,
-    /// Caret as a char index into `buffer`; `usize::MAX` is the end, which is
-    /// where every prompt opens (read it through [`Prompt::caret`]).
+    /// Caret as a char index into `buffer`. `usize::MAX` is the end.
     caret: usize,
+    /// The other end of a selection, also in chars. A rename opens with
+    /// its name selected, ready for typing or pasting a replacement.
+    anchor: Option<usize>,
     kind: PromptKind,
     target_dir: PathBuf,
     error: Option<String>,
@@ -3069,10 +3071,16 @@ pub struct App {
     overlays: OverlayManager,
     /// VS Code-style Cmd+F in-editor find overlay. None when closed.
     pub editor_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`, `AB`) owned by the editor find bar,
+    /// kept separate from the Search sidebar so workspace regex mode never
+    /// silently breaks in-file Ctrl+F (#947).
+    pub editor_find_opts: crate::search::SearchOpts,
     /// Cmd+F find-in-terminal overlay: searches the active pane's grid +
     /// scrollback (like iTerm2 / Ghostty scrollback search). Reuses the
     /// editor find widget; the replace row is never shown. None when closed.
     pub terminal_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`) owned by the terminal find bar (#947).
+    pub terminal_find_opts: crate::search::SearchOpts,
     /// The pane index `terminal_find` opened on. Find is bound to that pane
     /// like quick-select and copy mode: a gesture that activates a sibling
     /// closes it (per-frame invariant in `sync_focus_flags`), so its
@@ -4450,7 +4458,9 @@ impl App {
                 overlays
             },
             editor_find: None,
+            editor_find_opts: crate::search::SearchOpts::default(),
             terminal_find: None,
+            terminal_find_opts: crate::search::SearchOpts::default(),
             terminal_find_pane: 0,
             terminal_find_match: None,
             terminal_quick_select: None,

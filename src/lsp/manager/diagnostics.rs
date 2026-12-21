@@ -314,7 +314,7 @@ impl WorkerState {
             let Ok(uri) = Url::from_file_path(path) else {
                 continue;
             };
-            let key: ClientKey = (doc.language, doc.project_root.clone());
+            let key: ClientKey = doc.client_key();
             let pulls = self
                 .clients
                 .get(&key)

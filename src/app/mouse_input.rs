@@ -117,6 +117,18 @@ impl App {
     /// surface's own hit-test, so adding a new tooltipped control is a
     /// one-line change here plus a label in the widget.
     pub(super) fn ui_tooltip_at(&self, col: u16, row: u16) -> Option<&'static str> {
+        if let Some(label) = self
+            .editor_find
+            .as_ref()
+            .and_then(|f| f.tooltip_at(col, row))
+            .or_else(|| {
+                self.terminal_find
+                    .as_ref()
+                    .and_then(|f| f.tooltip_at(col, row))
+            })
+        {
+            return Some(label);
+        }
         // Layout-control icons at the top-right of the editor strip / welcome.
         let icons = self.layout_icon_areas;
         if rect_contains(icons.toggle_side_bar, col, row) {
@@ -664,21 +676,19 @@ impl App {
             // Diagnostic on top, type info below (VS Code PR #166560). Either
             // side may be empty; an all-empty compose hides the popup.
             let anchor = self.hover.anchor.unwrap_or((0, 0));
-            // The server's part is about a symbol in this file's language,
-            // which a `surfaces` card lays out as path, signature and docs.
-            let lang = self.editor.language();
-            let symbol = result.text.is_some();
-            self.hover.popup =
-                compose_hover(self.hover.diagnostic.as_deref(), result.text.as_deref()).map(
-                    |text| {
-                        let popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
-                        if symbol {
-                            popup.about_symbol(lang)
-                        } else {
-                            popup
-                        }
-                    },
-                );
+            let body = result.text.as_ref();
+            self.hover.popup = compose_hover(
+                self.hover.diagnostic.as_deref(),
+                body.map(|doc| doc.value.as_str()),
+            )
+            .map(|text| {
+                let mut popup = crate::widgets::hover_popup::HoverPopup::new(text, anchor);
+                popup.theme = self.theme;
+                match body {
+                    Some(doc) => popup.about_symbol(self.editor.language(), doc),
+                    None => popup,
+                }
+            });
             if self.hover.popup.is_none() && self.hover.at_caret.as_ref() == Some(&self.status) {
                 self.status = String::from(NO_HOVER_AT_CARET);
             }
@@ -1167,6 +1177,9 @@ impl App {
             Bar::SourceControl => {
                 self.source_control.scroll_to_bar_y(row);
             }
+            Bar::RunDebug => {
+                self.run_debug.scroll_to_bar_y(row);
+            }
             Bar::Testing => {
                 self.testing.scroll_to_bar_y(row);
             }
@@ -1298,10 +1311,10 @@ impl App {
             && !self.popup_open()
             && self.context_menu.is_none()
         {
-            if self
+            if let Some(hit) = self
                 .editor_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
                 // The bar takes the keys only while the editor has focus, so
                 // a click on it from the terminal or the side bar moves focus
@@ -1309,15 +1322,27 @@ impl App {
                 if self.focus != Pane::Editor {
                     self.focus_pane(Pane::Editor);
                 }
+                match hit {
+                    crate::widgets::editor_find::EditorFindClick::Handled => {}
+                    crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) => {
+                        self.toggle_editor_find_opt(toggle);
+                    }
+                    crate::widgets::editor_find::EditorFindClick::ToggleInSelection => {
+                        self.toggle_editor_find_in_selection();
+                    }
+                }
                 return;
             }
             // The terminal find bar closes whenever the terminal loses
             // focus, so a click on it always comes with focus already there.
-            if self
+            if let Some(hit) = self
                 .terminal_find
                 .as_mut()
-                .is_some_and(|f| f.click_at(m.column, m.row))
+                .and_then(|f| f.click_at(m.column, m.row))
             {
+                if let crate::widgets::editor_find::EditorFindClick::ToggleOpt(toggle) = hit {
+                    self.toggle_terminal_find_opt(toggle);
+                }
                 return;
             }
         }
@@ -2127,6 +2152,7 @@ impl App {
             // browser's status bar does.
             if in_editor
                 && let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.links.focused.is_none()
                 && let Some(i) = md.link_at(m.column, m.row)
             {
                 self.status = format!("{} (click to follow)", md.links.links[i].dest);
@@ -2999,6 +3025,13 @@ impl App {
                 }
                 if in_tree && self.sidebar_view == SidebarView::RunDebug {
                     self.focus_pane(Pane::Tree);
+                    if self.run_debug.debug_active
+                        && rect_contains(self.run_debug.last_scrollbar, m.column, m.row)
+                    {
+                        self.run_debug.scroll_to_bar_y(m.row);
+                        self.gesture = Some(Gesture::Scrollbar(Bar::RunDebug));
+                        return;
+                    }
                     if let Some((index, remove)) = self.run_debug.breakpoint_at(m.column, m.row) {
                         self.breakpoint_list_click(index, remove);
                         return;
@@ -3883,7 +3916,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_down(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(3),
                         SidebarView::Extensions => self.extensions.scroll_down(3),
                         SidebarView::Testing => self.testing.scroll_down(3),
                         SidebarView::CodeQL => self.codeql.scroll_down(3),
@@ -3959,7 +3992,7 @@ impl App {
                             }
                         }
                         SidebarView::Search => self.search.scroll_up(3),
-                        SidebarView::RunDebug => {}
+                        SidebarView::RunDebug => self.run_debug.scroll_by(-3),
                         SidebarView::Extensions => self.extensions.scroll_up(3),
                         SidebarView::Testing => self.testing.scroll_up(3),
                         SidebarView::CodeQL => self.codeql.scroll_up(3),
