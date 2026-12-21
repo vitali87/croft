@@ -770,7 +770,13 @@ impl App {
                 continue;
             }
             match hit {
-                Some((path, line)) => self.go_to_definition(path, line, 0),
+                Some((path, line)) => {
+                    self.go_to_definition(path, line, 0);
+                    if let Some(reason) = self.testing.failure_reason(&name) {
+                        self.status =
+                            format!("Failed {}: {reason}", crate::testing::leaf_name(&name));
+                    }
+                }
                 None => self.status = format!("No source found for test {name}"),
             }
             changed = true;
