@@ -10,6 +10,7 @@ use super::*;
 /// parent otherwise, so `croft pitch_deck.tex` works and the macOS launcher
 /// can pass a double-clicked document straight through. An explicit
 /// `--open-file` always wins.
+#[cfg(test)]
 pub(super) fn resolve_workspace(
     path: &Path,
     open_file: Option<PathBuf>,
@@ -18,11 +19,71 @@ pub(super) fn resolve_workspace(
     resolve_workspace_from(path, open_file, &cwd)
 }
 
+/// Split `file:line[:col]` for an explicit `--open-file` against `cwd` when
+/// absolute or against the already-resolved workspace `root` when relative.
+fn split_open_file_location(
+    file: PathBuf,
+    root: &Path,
+    cwd: &Path,
+) -> (PathBuf, Option<(usize, usize)>) {
+    let split = if !file.as_os_str().as_encoded_bytes().contains(&b':') {
+        None
+    } else if file.is_absolute() {
+        crate::view_ipc::split_location(cwd, &file)
+    } else {
+        crate::view_ipc::split_location(root, &file)
+    };
+    match split {
+        Some((file, at)) => (file, Some(at)),
+        None => (file, None),
+    }
+}
+
+/// Resolved launch target returned by [`resolve_launch_workspace`].
+pub(super) struct LaunchWorkspace {
+    pub root: PathBuf,
+    pub open_file: Option<PathBuf>,
+    pub folders: Vec<PathBuf>,
+    pub open_at: Option<(usize, usize)>,
+}
+
+/// Resolve the workspace root, initial file, extra workspace folders, and any
+/// `file:line[:col]` caret position in a single pass (#1606, #1035), reusing
+/// the resolved root for relative `--open-file` locations instead of repeating
+/// workspace `canonicalize()` before the first frame.
+pub(super) fn resolve_launch_workspace(
+    path: &Path,
+    open_file: Option<PathBuf>,
+    cwd: &Path,
+) -> Result<LaunchWorkspace> {
+    let (path, path_at) = match crate::view_ipc::split_location(cwd, path) {
+        Some((file, at)) => (file, Some(at)),
+        None => (path.to_path_buf(), None),
+    };
+    let (root, path_file, folders) = resolve_workspace_from(&path, None, cwd)?;
+    let Some(file) = open_file else {
+        return Ok(LaunchWorkspace {
+            root,
+            open_file: path_file,
+            folders,
+            open_at: path_at,
+        });
+    };
+    let (file, open_at) = split_open_file_location(file, &root, cwd);
+    Ok(LaunchWorkspace {
+        open_file: Some(resolve_open_file(file, &root)),
+        root,
+        folders,
+        open_at,
+    })
+}
+
 /// `croft file:line[:col]` and `--open-file file:line[:col]` (#1606): the
 /// `PATH` and `--open-file` arguments with a location suffix taken off, and
 /// the 0-based (line, column) for the caret in the file that opens. An
 /// explicit `--open-file` wins, its location with it. Look for a relative
 /// file only in the workspace, including when deciding if a colon is literal.
+#[cfg(test)]
 pub(super) fn split_launch_location(
     path: &Path,
     open_file: Option<PathBuf>,
@@ -52,6 +113,7 @@ pub(super) fn split_launch_location(
 /// resolved as [`resolve_workspace_from`] does: the directory itself, a
 /// `.code-workspace` file's primary folder, or the workspace root resolved
 /// for a file argument. `None` when there is none to search.
+#[cfg(test)]
 pub(super) fn launch_root(path: &Path, cwd: &Path) -> Option<PathBuf> {
     resolve_workspace_from(path, None, cwd)
         .ok()

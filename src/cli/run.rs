@@ -635,12 +635,14 @@ impl Cli {
             Some(CliCommand::Status) => crate::cloud::auth::status(),
             Some(CliCommand::Daemon) => crate::cloud::daemon::run(),
             None => {
-                let path = self
-                    .path
-                    .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
                 let cwd = std::env::current_dir().context("reading the current directory")?;
-                let (path, open_file, open_at) = split_launch_location(&path, self.open_file, &cwd);
-                let (path, open_file, folders) = resolve_workspace(&path, open_file)?;
+                let path = self.path.unwrap_or_else(|| cwd.clone());
+                let LaunchWorkspace {
+                    root: path,
+                    open_file,
+                    folders,
+                    open_at,
+                } = resolve_launch_workspace(&path, self.open_file, &cwd)?;
                 if !self.inner_hosted
                     && open_at.is_none()
                     && folders.is_empty()

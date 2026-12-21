@@ -453,6 +453,35 @@ fn split_launch_location_parses_file_line_col_and_preserves_literal_paths() {
     );
     let (_, open, _) = resolve_workspace_from(Path::new("nope.txt:9"), None, &root).unwrap();
     assert_eq!(open, Some(root.join("nope.txt:9")));
+
+    // Single-pass launch resolution matches the split + resolve semantics.
+    let launch =
+        resolve_launch_workspace(&proj, Some(PathBuf::from("src/main.rs:1:4")), &root).unwrap();
+    assert_eq!(
+        (
+            launch.root,
+            launch.open_file,
+            launch.folders,
+            launch.open_at
+        ),
+        (
+            proj.clone(),
+            Some(proj.join("src/main.rs")),
+            Vec::new(),
+            Some((0, 3))
+        )
+    );
+    let launch =
+        resolve_launch_workspace(&ws_file, Some(PathBuf::from("src/main.rs:10")), &root).unwrap();
+    assert_eq!(
+        (launch.root, launch.open_file, launch.open_at),
+        (proj.clone(), Some(proj.join("src/main.rs:10")), None)
+    );
+    let launch = resolve_launch_workspace(Path::new("big.txt:150"), None, &root).unwrap();
+    assert_eq!(
+        (launch.root, launch.open_file, launch.open_at),
+        (root.clone(), Some(root.join("big.txt")), Some((149, 0)))
+    );
     assert!(resolve_workspace_from(Path::new("nope/x.txt:9"), None, &root).is_err());
 }
 
