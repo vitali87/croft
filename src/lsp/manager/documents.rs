@@ -94,26 +94,144 @@ fn advance_position(start: Position, slice: &str) -> Position {
 }
 
 impl LspManager {
-    /// Version actually sent over the wire, for a versioned workspace edit.
-    pub fn document_version(&self, path: &Path) -> Option<i32> {
-        self.capability_support
-            .lock()
-            .ok()?
-            .document_versions
-            .get(path)
-            .copied()
+    /// Whether the wire version actually sent for `path` equals `expected` and
+    /// represents the editor's current `edit_seq`, with no newer change queued
+    /// for the worker (#1001).
+    pub fn document_version_matches(&self, path: &Path, expected: i32, edit_seq: u64) -> bool {
+        let Ok(support) = self.capability_support.lock() else {
+            return false;
+        };
+        let Some(&state) = support.document_versions.get(path) else {
+            return false;
+        };
+        if state.untracked_epoch.is_some() || state.wire_version != Some(expected) {
+            return false;
+        }
+        if state.queued_seq.is_some_and(|queued| queued != edit_seq) {
+            return false;
+        }
+        state.synced_seq == Some(edit_seq)
+    }
+
+    /// True when the UI has queued an `open_doc_seq` or `change_doc_seq` for
+    /// `path` that the LSP worker has not yet synced at `edit_seq`, or when a
+    /// sequence-less replacement (such as an approval proposal check) holds
+    /// the document on the server (#1001).
+    pub fn has_pending_doc_sync(&self, path: &Path, edit_seq: u64) -> bool {
+        let Ok(support) = self.capability_support.lock() else {
+            return false;
+        };
+        let Some(&state) = support.document_versions.get(path) else {
+            return false;
+        };
+        state.untracked_epoch.is_some()
+            || state
+                .queued_seq
+                .is_some_and(|queued| queued != edit_seq || state.synced_seq != Some(edit_seq))
+    }
+
+    /// Test hook: seed the wire version and synced/queued edit sequences for
+    /// `path` to exercise in-flight `ChangeDoc` races deterministically.
+    #[cfg(test)]
+    pub fn seed_document_sync_for_test(
+        &self,
+        path: PathBuf,
+        wire_version: Option<i32>,
+        synced_seq: Option<u64>,
+        queued_seq: Option<u64>,
+    ) {
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.document_versions.insert(
+                path,
+                DocumentSyncState {
+                    wire_version,
+                    synced_seq,
+                    queued_seq,
+                    queue_epoch: 0,
+                    untracked_epoch: None,
+                },
+            );
+        }
     }
 
     pub fn open_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
-        let _ = self.cmd_tx.send(Cmd::OpenDoc { path, text });
+        let mut epoch = 0;
+        if let Ok(mut support) = self.capability_support.lock() {
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            epoch = state.queue_epoch;
+            state.synced_seq = None;
+            state.untracked_epoch = Some(epoch);
+        }
+        let _ = self.cmd_tx.send(Cmd::OpenDoc {
+            path,
+            text,
+            edit_seq: None,
+            epoch,
+        });
+    }
+
+    /// Open `path` at editor sequence `edit_seq`, recording it as queued
+    /// synchronously so stale server edits cannot slip in before the worker
+    /// processes the open (#1001).
+    pub fn open_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
+        #[cfg(test)]
+        self.record_synced_text(&path, &text);
+        let mut epoch = 0;
+        if let Ok(mut support) = self.capability_support.lock() {
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            epoch = state.queue_epoch;
+            state.queued_seq = Some(edit_seq);
+        }
+        let _ = self.cmd_tx.send(Cmd::OpenDoc {
+            path,
+            text,
+            edit_seq: Some(edit_seq),
+            epoch,
+        });
     }
 
     pub fn change_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
-        let _ = self.cmd_tx.send(Cmd::ChangeDoc { path, text });
+        let mut epoch = 0;
+        if let Ok(mut support) = self.capability_support.lock() {
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            epoch = state.queue_epoch;
+            state.synced_seq = None;
+            state.untracked_epoch = Some(epoch);
+        }
+        let _ = self.cmd_tx.send(Cmd::ChangeDoc {
+            path,
+            text,
+            edit_seq: None,
+            epoch,
+        });
+    }
+
+    /// Queue a document change at editor sequence `edit_seq`, marking it
+    /// pending immediately so a `workspace/applyEdit` for the older wire
+    /// version is refused while this change is still in the channel (#1001).
+    pub fn change_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
+        #[cfg(test)]
+        self.record_synced_text(&path, &text);
+        let mut epoch = 0;
+        if let Ok(mut support) = self.capability_support.lock() {
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            epoch = state.queue_epoch;
+            state.queued_seq = Some(edit_seq);
+        }
+        let _ = self.cmd_tx.send(Cmd::ChangeDoc {
+            path,
+            text,
+            edit_seq: Some(edit_seq),
+            epoch,
+        });
     }
 
     /// Notify the servers a document was written to disk. rust-analyzer only
@@ -128,6 +246,13 @@ impl LspManager {
     }
 
     pub fn close_doc(&self, path: PathBuf) {
+        if let Ok(mut support) = self.capability_support.lock()
+            && let Some(state) = support.document_versions.get_mut(&path)
+        {
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            state.queued_seq = None;
+            state.untracked_epoch = None;
+        }
         let _ = self.cmd_tx.send(Cmd::CloseDoc { path });
     }
 
@@ -153,15 +278,77 @@ impl LspManager {
 }
 
 impl WorkerState {
+    pub(super) fn mark_doc_synced(
+        capability_support: &CapabilitySupport,
+        path: &Path,
+        wire_version: Option<i32>,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    ) {
+        if let Ok(mut support) = capability_support.lock() {
+            let state = support
+                .document_versions
+                .entry(path.to_path_buf())
+                .or_default();
+            if let Some(version) = wire_version {
+                state.wire_version = Some(version);
+            }
+            let held_by_newer_untracked = state.untracked_epoch.is_some_and(|held| epoch <= held);
+            match edit_seq {
+                Some(seq) => {
+                    if !held_by_newer_untracked {
+                        state.synced_seq = Some(seq);
+                        state.untracked_epoch = None;
+                    }
+                }
+                None => {
+                    state.synced_seq = None;
+                    state.untracked_epoch =
+                        Some(state.untracked_epoch.map_or(epoch, |prev| prev.max(epoch)));
+                }
+            }
+        }
+    }
+
+    fn invalidate_doc_sync(
+        capability_support: &CapabilitySupport,
+        path: &Path,
+        untracked_epoch: Option<u64>,
+    ) {
+        if let Ok(mut support) = capability_support.lock() {
+            let state = support
+                .document_versions
+                .entry(path.to_path_buf())
+                .or_default();
+            state.synced_seq = None;
+            if let Some(epoch) = untracked_epoch {
+                state.untracked_epoch =
+                    Some(state.untracked_epoch.map_or(epoch, |prev| prev.max(epoch)));
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn open_doc(&mut self, path: PathBuf, text: String) {
+        self.open_doc_with_seq(path, text, None, 0).await;
+    }
+
+    pub(super) async fn open_doc_with_seq(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    ) {
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
         // would break the protocol, so it goes out as a full-text change.
         if self.docs.contains_key(&path) {
-            self.change_doc(path, text).await;
+            self.change_doc_with_seq(path, text, edit_seq, epoch).await;
             return;
         }
         let Some(lang) = path_to_language(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
         let project_root =
@@ -171,18 +358,22 @@ impl WorkerState {
         self.offer_eslint(lang, &project_root, &path);
         let clients = self.ensure_clients(lang, &project_root).await;
         if clients.is_empty() {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         }
         let Ok(uri) = Url::from_file_path(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
         let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = clients
             .iter()
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
+        let mut all_ok = true;
         for (name, client_arc) in arcs {
             let mut client = client_arc.lock().await;
             if let Err(e) = client.did_open(uri.clone(), lang.lsp_id(), 0, text.clone()) {
+                all_ok = false;
                 log_file::log(&format!("lsp[{name}] did_open failed: {e}"));
             }
         }
@@ -220,10 +411,18 @@ impl WorkerState {
         if let Ok(mut support) = self.capability_support.lock() {
             support.document_servers.insert(path.clone(), reporting);
             support.document_clients.insert(path.clone(), open_on);
-            support.document_versions.insert(path.clone(), 0);
             support
                 .document_roots
                 .insert(path.clone(), project_root.clone());
+        }
+        if all_ok {
+            Self::mark_doc_synced(&self.capability_support, &path, Some(0), edit_seq, epoch);
+        } else {
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
         }
         self.docs.insert(
             path,
@@ -233,29 +432,49 @@ impl WorkerState {
                 project_root,
                 version: 0,
                 last_text: text,
+                force_full_sync: !all_ok,
             },
         );
     }
 
+    #[cfg(test)]
     pub(super) async fn change_doc(&mut self, path: PathBuf, text: String) {
-        let Some(doc) = self.docs.get_mut(&path) else {
+        self.change_doc_with_seq(path, text, None, 0).await;
+    }
+
+    pub(super) async fn change_doc_with_seq(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    ) {
+        let Some(doc) = self.docs.get(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
-        let incremental = compute_incremental_change(&doc.last_text, &text);
-        if incremental.is_none() {
+        let force_full = doc.force_full_sync;
+        let incremental = if force_full {
+            None
+        } else {
+            compute_incremental_change(&doc.last_text, &text)
+        };
+        if !force_full && incremental.is_none() {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         }
-        doc.version += 1;
-        let version = doc.version;
-        if let Ok(mut support) = self.capability_support.lock() {
-            support.document_versions.insert(path.clone(), version);
-        }
+        let version = doc.version + 1;
         let key: ClientKey = doc.client_key();
         let Ok(uri) = Url::from_file_path(&path) else {
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
             return;
         };
         let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> = match self.clients.get(&key) {
-            Some(cs) => cs
+            Some(cs) if !cs.is_empty() => cs
                 .iter()
                 .map(|c| {
                     (
@@ -265,24 +484,65 @@ impl WorkerState {
                     )
                 })
                 .collect(),
-            None => {
-                doc.last_text = text;
+            _ => {
+                if let Some(doc) = self.docs.get_mut(&path) {
+                    doc.version = version;
+                    doc.last_text = text;
+                    doc.force_full_sync = true;
+                }
+                Self::invalidate_doc_sync(
+                    &self.capability_support,
+                    &path,
+                    edit_seq.is_none().then_some(epoch),
+                );
                 return;
             }
         };
+        let mut all_ok = true;
+        let mut any_ok = false;
         for (name, client_arc, supports_inc) in arcs {
             let mut client = client_arc.lock().await;
-            let res = if supports_inc && let Some((range, ref delta)) = incremental {
+            let res = if !force_full
+                && supports_inc
+                && let Some((range, ref delta)) = incremental
+            {
                 client.did_change_incremental(uri.clone(), version, range, delta.clone())
             } else {
                 client.did_change_full(uri.clone(), version, text.clone())
             };
-            if let Err(e) = res {
-                log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
+            match res {
+                Ok(()) => any_ok = true,
+                Err(e) => {
+                    all_ok = false;
+                    log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
+                }
             }
         }
-        if let Some(doc) = self.docs.get_mut(&path) {
-            doc.last_text = text;
+        if all_ok {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                doc.version = version;
+                doc.last_text = text;
+                doc.force_full_sync = false;
+            }
+            Self::mark_doc_synced(
+                &self.capability_support,
+                &path,
+                Some(version),
+                edit_seq,
+                epoch,
+            );
+        } else {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                if any_ok {
+                    doc.version = version;
+                }
+                doc.force_full_sync = true;
+            }
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
         }
         let pulls = self
             .clients
@@ -345,7 +605,14 @@ impl WorkerState {
             support.document_servers.remove(&path);
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
-            support.document_versions.remove(&path);
+            if let Some(state) = support.document_versions.get_mut(&path) {
+                if state.queued_seq.is_none() && state.untracked_epoch.is_none() {
+                    support.document_versions.remove(&path);
+                } else {
+                    state.wire_version = None;
+                    state.synced_seq = None;
+                }
+            }
         }
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
