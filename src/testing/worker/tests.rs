@@ -1533,6 +1533,12 @@ fn pytest_selected_interpreter_drives_nested_tests_and_coverage_offers() {
     assert!(words.contains(&external.display().to_string()));
     assert_eq!(words.last().unwrap(), "pytest-cov");
     assert!(!install.contains("uv add"));
+    // A newly selected environment may still need pytest itself (#973).
+    std::fs::remove_file(external.with_file_name("pytest")).unwrap();
+    let install = refresh_coverage_install("pytest-cov", &root).unwrap();
+    let words = shlex::split(&install).unwrap();
+    assert!(words.contains(&external.display().to_string()));
+    assert!(install.ends_with(" pytest pytest-cov"));
     crate::python_env::clear_workspace(&root);
 }
 

@@ -445,10 +445,21 @@ impl App {
         }
     }
 
+    /// Recompute the pending coverage install command against the active test
+    /// root so a retry picks up a `.venv` created by an earlier attempt (#973).
+    pub(super) fn resolve_coverage_install(&mut self) -> Option<(&'static str, String)> {
+        let (tool, stored) = self.coverage_install.clone()?;
+        let command =
+            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root)
+                .unwrap_or(stored);
+        self.coverage_install = Some((tool, command.clone()));
+        Some((tool, command))
+    }
+
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
-        let Some((tool, command)) = self.coverage_install.clone() else {
+        let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
