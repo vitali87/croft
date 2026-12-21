@@ -361,9 +361,6 @@ impl TestingPanel {
                 self.run_first_failed = Some(case.name.clone());
             }
         }
-        if case.status != TestStatus::Running {
-            self.failures.remove(&case.name);
-        }
         let (passed, failed, skipped) = &mut self.run_tally;
         match case.status {
             TestStatus::Passed => *passed += 1,
@@ -389,14 +386,23 @@ impl TestingPanel {
                 // mark, which `start_single` paints through this same call.
                 // Blocking it froze a fixed test on its old red row, hid the
                 // fact that a run had started, and then discarded the pass.
-                let downgrade = self.activity == Activity::Running
-                    && self.cases[i].status == TestStatus::Failed
+                let already_failed_in_run = self.activity == Activity::Running
+                    && self.cases[i].status == TestStatus::Failed;
+                let downgrade = already_failed_in_run
                     && !matches!(case.status, TestStatus::Failed | TestStatus::Running);
                 if !downgrade {
+                    if case.status != TestStatus::Running && !already_failed_in_run {
+                        self.failures.remove(&case.name);
+                    }
                     self.cases[i].status = case.status;
                 }
             }
-            Err(i) => self.cases.insert(i, case),
+            Err(i) => {
+                if case.status != TestStatus::Running {
+                    self.failures.remove(&case.name);
+                }
+                self.cases.insert(i, case);
+            }
         }
     }
 
@@ -2089,5 +2095,51 @@ mod tests {
             "failed row shows inline reason:\n{}",
             lines.join("\n")
         );
+    }
+
+    /// A second harness reporting pass or skip for the same test name during
+    /// the same run must keep both the Failed status and its recorded failure
+    /// details, while a later passing rerun clears them.
+    #[test]
+    fn rejected_same_run_downgrade_preserves_failure_details() {
+        let mut p = TestingPanel::new();
+        p.on_busy_started(Activity::Running);
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Failed,
+        });
+        p.set_failure(
+            "tests::shared".into(),
+            crate::testing::failure_site::Failure {
+                reason: "assertion failed: left != right".into(),
+                site: None,
+            },
+        );
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Passed,
+        });
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Skipped,
+        });
+        assert_eq!(
+            p.failure_reason("tests::shared"),
+            Some("assertion failed: left != right"),
+            "rejected same-run pass/skip must preserve cached failure details"
+        );
+        p.on_finished(Some(false));
+        assert_eq!(
+            p.failure_reason("tests::shared"),
+            Some("assertion failed: left != right")
+        );
+
+        // A later passing rerun clears the failure once accepted.
+        p.start_single("tests::shared");
+        p.apply_case(TestCase {
+            name: "tests::shared".into(),
+            status: TestStatus::Passed,
+        });
+        assert_eq!(p.failure_reason("tests::shared"), None);
     }
 }
