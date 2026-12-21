@@ -55,10 +55,24 @@ impl App {
         col: u16,
         row: u16,
     ) -> Option<std::borrow::Cow<'static, str>> {
-        self.search_result_hint_at(col, row)
+        self.tree_name_hint_at(col, row)
             .map(Into::into)
+            .or_else(|| self.search_result_hint_at(col, row).map(Into::into))
             .or_else(|| self.problem_row_hint_at(col, row).map(Into::into))
             .or_else(|| self.ui_tooltip_at(col, row).map(Into::into))
+    }
+
+    /// The full name of the Explorer row under `(col, row)` when the tree cut
+    /// it short with `…`.
+    pub(super) fn tree_name_hint_at(&self, col: u16, row: u16) -> Option<String> {
+        if !(self.show_tree
+            && self.sidebar_view == SidebarView::Explorer
+            && rect_contains(self.tree.last_inner, col, row)
+            && !rect_contains(self.tree.last_scrollbar, col, row))
+        {
+            return None;
+        }
+        self.tree.clipped_name_at_y(row)
     }
 
     /// Full message, source/code, and location for the PROBLEMS diagnostic row
@@ -324,6 +338,19 @@ impl App {
             .is_some_and(|p| rect_contains(p.last_area, col, row))
         {
             self.ui_hover.clear();
+            return;
+        }
+        // The Show Thinking window covers the editor: what lies under it is
+        // not hovered, so no tooltip rises through it.
+        if self
+            .thinking_popup
+            .as_ref()
+            .is_some_and(|p| rect_contains(p.last_area, col, row))
+        {
+            self.hover.dwell.clear();
+            self.ui_hover.clear();
+            self.hover.popup = None;
+            self.hover.diagnostic = None;
             return;
         }
         // Activity-bar hover: brighten the icon under the pointer. Re-emit the
