@@ -335,8 +335,121 @@ pub fn display_chord(config: &str) -> String {
         .join("+")
 }
 
+/// Built-in commands routed by `App::handle_cmd_k_chord` for a `Cmd+K` /
+/// `Ctrl+K` leader sequence (#938). Keeps conflict confirmation aligned with
+/// the aliases the router actually accepts (for example `Cmd+K T` and
+/// `Cmd+K Cmd+T` both open Color Theme, and `Cmd+K 0` / `Cmd+K Cmd+0` both
+/// run Fold All).
+fn builtin_cmd_k_owners(key: Chord) -> Vec<Command> {
+    let plain = !key.mods.contains(KeyModifiers::ALT);
+    let shifted = key.mods.contains(KeyModifiers::SHIFT);
+    let cmd_held = key.mods.contains(KeyModifiers::SUPER)
+        || (!cfg!(target_os = "macos") && key.mods.contains(KeyModifiers::CONTROL));
+    let ctrl_or_super = key
+        .mods
+        .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('n') if plain && !shifted => vec![Command::NoteAdd],
+        KeyCode::Char('c') if shifted && plain => vec![Command::GitShowCommitActions],
+        KeyCode::Char('s') if shifted && plain => Vec::new(),
+        KeyCode::Char('s') if cmd_held && !shifted => vec![Command::OpenKeyboardShortcuts],
+        KeyCode::Char('f') if shifted && plain => vec![Command::OpenSearchEditor],
+        KeyCode::Char('r') if shifted && plain => vec![Command::RerunSearchEditor],
+        KeyCode::Char('g') if shifted && plain => vec![Command::ToggleInlineSuggestions],
+        KeyCode::Char('e') if shifted && plain => vec![Command::RunCodeLens],
+        KeyCode::Char('j') if shifted && plain && !cmd_held => vec![Command::OpenUserMenu],
+        KeyCode::Char('u') if shifted && plain => vec![Command::ShowSupertypes],
+        KeyCode::Char('d') if shifted && plain => vec![Command::ShowSubtypes],
+        KeyCode::Char('t') if shifted && plain => Vec::new(),
+        KeyCode::Char('m') if plain && cmd_held => vec![Command::ViewBookmarks],
+        KeyCode::Char('b') if shifted && plain => vec![Command::ViewAllBookmarks],
+        KeyCode::Char('w') if shifted && plain => vec![Command::ReopenClosedEditor],
+        KeyCode::Char('n') if shifted && plain => Vec::new(),
+        KeyCode::Char('t') if plain => vec![Command::ColorTheme],
+        KeyCode::Char('a') if shifted && plain => vec![Command::GitShowSourceControlActions],
+        KeyCode::Char('a') if plain => vec![Command::SessionParticipants],
+        KeyCode::Char('l') if plain && !shifted && !cmd_held => vec![Command::DropToLocal],
+        KeyCode::Char('x') if shifted && plain => vec![Command::CloseOtherEditors],
+        KeyCode::Char('x') if plain => vec![Command::CollabCancelStream],
+        KeyCode::Char('q') if cmd_held => vec![Command::GoToLastEditLocation],
+        KeyCode::Char('q') if shifted && plain => vec![Command::SessionDetach],
+        KeyCode::Char('q') if plain => vec![Command::AskNavigator],
+        KeyCode::Char('y') if plain => vec![Command::YieldToNavigator],
+        KeyCode::Char('\\' | '|') if shifted => vec![Command::SplitEditorInGroup],
+        KeyCode::Char('\\') if plain => vec![Command::SplitEditorUp],
+        KeyCode::Left if shifted && plain && !cmd_held => vec![Command::MoveEditorToLeftGroup],
+        KeyCode::Right if shifted && plain && !cmd_held => vec![Command::MoveEditorToRightGroup],
+        KeyCode::Up if shifted && plain && !cmd_held => vec![Command::MoveEditorToAboveGroup],
+        KeyCode::Down if shifted && plain && !cmd_held => vec![Command::MoveEditorToBelowGroup],
+        KeyCode::Up if !plain && !shifted => vec![Command::SplitEditorUp],
+        KeyCode::Down if !plain && !shifted => vec![Command::SplitEditorDown],
+        KeyCode::Left if !plain && !shifted => vec![Command::SplitEditorLeft],
+        KeyCode::Right if !plain && !shifted => vec![Command::SplitEditor],
+        KeyCode::Right if plain => vec![Command::CloseEditorsToTheRight],
+        KeyCode::Char('s') if plain => Vec::new(),
+        KeyCode::Char('c') if plain && cmd_held && !shifted => {
+            vec![Command::CompareActiveFileWithClipboard]
+        }
+        KeyCode::Char('c') if plain => Vec::new(),
+        KeyCode::Char('w') if plain => vec![Command::CloseAllEditors],
+        KeyCode::Char('u') if plain => vec![Command::CloseSavedEditors],
+        KeyCode::Char('e') if plain => vec![Command::RevealActiveFileInExplorer],
+        KeyCode::Char('h') if shifted && plain => vec![Command::ShowOutgoingCalls],
+        KeyCode::Char('g') if plain => Vec::new(),
+        KeyCode::Char('h') if plain => vec![Command::ShowIncomingCalls],
+        KeyCode::Char('v') if shifted && plain => vec![Command::OpenAsSymbolTab],
+        KeyCode::Char('p') if shifted && plain => vec![Command::KeepEditor],
+        KeyCode::Char('p') if plain => vec![Command::PinEditor, Command::UnpinEditor],
+        KeyCode::Char('o') if shifted => vec![Command::MoveEditorToNewWindow],
+        KeyCode::Char('o') if plain => vec![Command::CopyEditorToNewWindow],
+        KeyCode::Char('z') if plain => vec![Command::ToggleZenMode],
+        KeyCode::Char('v') if plain => {
+            vec![Command::ToggleLiveRun, Command::OpenMarkdownPreviewToSide]
+        }
+        KeyCode::Char('f') if plain && ctrl_or_super => vec![Command::FormatSelection],
+        KeyCode::Char('f') if plain => vec![Command::ToggleFormatOnSave],
+        KeyCode::Char('k') if shifted && plain && !cmd_held => {
+            vec![Command::ToggleMultiCursorPersist]
+        }
+        KeyCode::Char('k') if plain => vec![Command::TerminalClear],
+        KeyCode::Char('r') if plain => vec![Command::TerminalRename],
+        KeyCode::Char('m') if shifted && plain && !cmd_held => vec![Command::ToggleMinimapSide],
+        KeyCode::Char('m') if plain => Vec::new(),
+        KeyCode::Char('[') if plain => vec![Command::CollapseTerminalPane],
+        KeyCode::Char(']') if plain => vec![Command::RestoreTerminalPanes],
+        KeyCode::Char('d') if plain && cmd_held && !shifted => {
+            vec![Command::CompareActiveFileWithSaved]
+        }
+        KeyCode::Char('d') if plain => vec![Command::TerminalOpenScrollback],
+        KeyCode::Char('b') if plain => vec![Command::ShowTesting],
+        KeyCode::Char('i') if plain && cmd_held && !shifted => vec![Command::ShowHover],
+        KeyCode::Char('i') if shifted && plain => Vec::new(),
+        KeyCode::Char('i') if plain => Vec::new(),
+        KeyCode::Enter if shifted => vec![Command::DebugTestAtCursor],
+        KeyCode::Enter => vec![Command::RunTestAtCursor],
+        KeyCode::Char('0') if plain => vec![Command::FoldAll],
+        KeyCode::Char('j') if plain => vec![Command::UnfoldAll],
+        KeyCode::Char('l') if shifted && plain => vec![Command::NewWorktreeLane],
+        KeyCode::Char('l') if plain => vec![Command::ToggleFold],
+        KeyCode::Char('/') if plain => vec![Command::FoldAllComments],
+        KeyCode::Char('8') if plain => vec![Command::FoldAllRegions],
+        KeyCode::Char('9') if plain => vec![Command::UnfoldAllRegions],
+        KeyCode::Char('1') if plain => vec![Command::FoldLevel1],
+        KeyCode::Char('2') if plain => vec![Command::FoldLevel2],
+        KeyCode::Char('3') if plain => vec![Command::FoldLevel3],
+        KeyCode::Char('4') if plain => vec![Command::FoldLevel4],
+        KeyCode::Char('5') if plain => vec![Command::FoldLevel5],
+        KeyCode::Char('6') if plain => vec![Command::FoldLevel6],
+        KeyCode::Char('7') if plain => vec![Command::FoldLevel7],
+        _ => Vec::new(),
+    }
+}
+
 /// The built-in commands whose own shortcut is `chord` (#1482).
 pub fn builtin_commands_on(chord: Shortcut) -> Vec<Command> {
+    if chord.leader.is_some_and(Chord::is_leader) {
+        return builtin_cmd_k_owners(chord.key);
+    }
     crate::command_registry::ALL_COMMANDS
         .iter()
         .copied()
@@ -1610,6 +1723,56 @@ mod tests {
                 builtin_commands_on(Shortcut::parse(save).unwrap()).contains(&Command::SaveFile)
             );
         }
+        // Every advertised Cmd+K / Ctrl+K built-in hint must be recognized,
+        // along with router-accepted aliases like `mod+k t` for Color Theme.
+        for &cmd in crate::command_registry::ALL_COMMANDS {
+            if let Some(hint) = Shortcut::hint(cmd.keybinding_hint())
+                && hint.leader.is_some()
+            {
+                assert!(
+                    builtin_commands_on(hint).contains(&cmd),
+                    "{cmd:?} ({}) must match builtin_commands_on({hint:?})",
+                    cmd.keybinding_hint()
+                );
+            }
+        }
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k t")).unwrap()),
+            [Command::ColorTheme]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k {prefix}+t")).unwrap()),
+            [Command::ColorTheme]
+        );
+        assert!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k shift+t")).unwrap())
+                .is_empty()
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k 0")).unwrap()),
+            [Command::FoldAll]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k \\")).unwrap()),
+            [Command::SplitEditorUp]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k j")).unwrap()),
+            [Command::UnfoldAll]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k shift+j")).unwrap()),
+            [Command::OpenUserMenu]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k l")).unwrap()),
+            [Command::DropToLocal]
+        );
+        assert_eq!(
+            builtin_commands_on(Shortcut::parse(&format!("{prefix}+k {prefix}+l")).unwrap()),
+            [Command::ToggleFold]
+        );
+        assert!(builtin_commands_on(Shortcut::parse(&format!("{prefix}+k s")).unwrap()).is_empty());
         assert!(Shortcut::parse("ctrl+j ctrl+q").is_none());
         let source = r#"// [my shortcuts]
 [
