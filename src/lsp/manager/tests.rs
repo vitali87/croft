@@ -5713,3 +5713,63 @@ fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
         WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
     ));
 }
+
+#[test]
+fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    let capability_support = manager.capability_support.clone();
+
+    // 1. UI queues sequence-aware edit (epoch 1), then queues a sequence-less
+    //    approval proposal check (epoch 2) before epoch 1 finishes on the worker.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    manager.change_doc(path.clone(), String::from("proposal\n"));
+
+    let cmd1 = rx.try_recv().expect("epoch 1 queued");
+    let (seq1, epoch1) = match cmd1 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq1, Some(5));
+    let cmd2 = rx.try_recv().expect("epoch 2 queued");
+    let (seq2, epoch2) = match cmd2 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq2, None);
+    assert!(epoch2 > epoch1);
+
+    // 2. Epoch 1 completes on the worker while epoch 2 is still queued/sending.
+    //    The hold must remain active so proposal-based edits cannot apply.
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(1), seq1, epoch1);
+    assert!(
+        manager.has_pending_doc_sync(&path, 5),
+        "older sequence-aware completion must not clear a newer untracked proposal hold"
+    );
+    assert!(
+        !manager.document_version_matches(&path, 1, 5),
+        "document_version_matches must remain false while the proposal hold is active"
+    );
+
+    // 3. After the proposal closes, a newer sequence-aware sync (epoch 3)
+    //    completes and restores correspondence.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    let cmd3 = rx.try_recv().expect("epoch 3 queued");
+    let (seq3, epoch3) = match cmd3 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert!(epoch3 > epoch2);
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
+    assert!(!manager.has_pending_doc_sync(&path, 5));
+    assert!(manager.document_version_matches(&path, 3, 5));
+}

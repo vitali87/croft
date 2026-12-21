@@ -403,6 +403,44 @@ mod unix_fs {
         read_image_at(dirfd.as_raw_fd(), &leaf, path)
     }
 
+    /// Verify the opened staging directory descriptor is a directory owned by
+    /// the current effective UID with no group/other permissions (`0o700`,
+    /// ignoring inherited `S_ISGID`), preventing a swap race in a writable
+    /// non-sticky parent directory between `mkdirat` and `openat`.
+    fn validate_stage_dir(dir_fd: RawFd) -> std::io::Result<()> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_fd, &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let owner_ok = st.st_uid == unsafe { libc::geteuid() };
+        let mode_ok = (st.st_mode & 0o777) == 0o700;
+        if !is_dir || !owner_ok || !mode_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "staging directory owner or permissions changed",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn validate_stage_dir_rejects_non_private_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = std::fs::File::open(&stage).unwrap();
+        assert_eq!(
+            validate_stage_dir(f.as_raw_fd()).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_stage_dir(f.as_raw_fd()).is_ok());
+    }
+
     struct PrivateStage {
         parent_fd: RawFd,
         dir_name: CString,
@@ -445,6 +483,7 @@ mod unix_fs {
                     return Err(err);
                 }
                 let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+                validate_stage_dir(dir_fd.as_raw_fd())?;
                 let file_fd = unsafe {
                     libc::openat(
                         dir_fd.as_raw_fd(),

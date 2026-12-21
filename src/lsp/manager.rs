@@ -182,6 +182,7 @@ enum Cmd {
         path: PathBuf,
         text: String,
         edit_seq: Option<u64>,
+        epoch: u64,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -261,6 +262,7 @@ enum Cmd {
         path: PathBuf,
         text: String,
         edit_seq: Option<u64>,
+        epoch: u64,
     },
     SaveDoc {
         path: PathBuf,
@@ -463,9 +465,13 @@ pub(super) struct DocumentSyncState {
     pub(super) wire_version: Option<i32>,
     pub(super) synced_seq: Option<u64>,
     pub(super) queued_seq: Option<u64>,
-    /// True when sequence-less `open_doc` / `change_doc` (such as an approval
-    /// proposal check) replaced the server's text without an editor `edit_seq`.
-    pub(super) untracked: bool,
+    /// Monotonically increasing queue epoch for open/change commands on this
+    /// path so older worker completions never clear a newer hold (#1001).
+    pub(super) queue_epoch: u64,
+    /// Queue epoch of the latest sequence-less `open_doc` / `change_doc` (such
+    /// as an approval proposal check) that replaced the server's text without
+    /// an editor `edit_seq`.
+    pub(super) untracked_epoch: Option<u64>,
 }
 
 /// Per-language support for the optional, capability-gated navigation methods,
