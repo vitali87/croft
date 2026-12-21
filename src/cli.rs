@@ -34,6 +34,7 @@ use terminal_setup::*;
 use theme_import::*;
 pub use typos::misspelled_subcommand;
 use version::*;
+pub(crate) use version::{git_hash, git_hash_full};
 use vscode_import::*;
 use workspace::*;
 

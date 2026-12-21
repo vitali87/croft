@@ -3122,7 +3122,17 @@ fn full_screen_resize_handles_eviction_and_ris_reset() {
 /// original pane has closed.
 #[test]
 fn capture_jump_reveals_folded_pane_and_falls_back_when_pane_closed() {
-    let (_tmp, mut app, _term) = app_with_terminal_panes(3);
+    let (tmp, mut app, mut term) = app_with_terminal_panes(3);
+    // Silent child so no live shell prompt lands on the cursor row and shifts
+    // `feed_bytes_for_test` output off column 0, where `find_captured_line`
+    // matches by prefix (#1450).
+    app.terminals[1] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from("exec sleep 60")],
+        tmp.path(),
+    )
+    .unwrap();
+    term.draw(|f| app.render(f)).unwrap();
     let pid = app.terminals[1]
         .shell_pid()
         .expect("a real shell to key on");
@@ -4335,6 +4345,34 @@ fn quick_select_handles_wrapped_urls_redaction_and_pane_switch() {
     assert!(
         !app.terminals[0].has_hints_for_test(),
         "sibling pane must not inherit the old pane's hint labels"
+    );
+}
+
+/// #947: terminal find bar owns its own Aa / ab / .* toggles too, independent
+/// of the Search sidebar, and flips them with Alt+C / Alt+W / Alt+R and clicks.
+#[test]
+fn terminal_find_bar_mode_toggles_are_independent_of_sidebar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.search.opts.use_regex = true;
+    app.focus_pane(Pane::Terminal);
+    app.open_terminal_find();
+    assert!(
+        !app.terminal_find.as_ref().unwrap().opts.use_regex,
+        "terminal find must not silently inherit sidebar regex mode"
+    );
+    app.terminal_find_set_query(String::from("err("));
+    app.handle_terminal_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    let st = app.terminal_find.as_mut().unwrap();
+    assert!(st.opts.use_regex);
+    assert_eq!(
+        st.query, "err(",
+        "Alt+R must not type 'r' into terminal find"
+    );
+    assert!(
+        st.query_error()
+            .is_some_and(|e| e.starts_with("Invalid regex:")),
+        "terminal find should also expose invalid regex errors"
     );
 }
 
