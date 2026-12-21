@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const HOST: &str = "devcontainer";
 pub(crate) const DISMISS_ENV: &str = "CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING";
@@ -65,7 +65,7 @@ fn send(dc: &DevContainer, container: &str, files: &BTreeMap<&str, String>) -> R
     let mut args = exec_args(dc, container, &argv, false);
     args.insert(1, "-i".into());
     let bytes = serde_json::to_vec(files)?;
-    let mut child = Command::new("docker")
+    let mut child = crate::proc::command("docker")
         .args(&args)
         .stdin(Stdio::piped())
         .spawn()?;
