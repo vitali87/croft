@@ -1393,6 +1393,99 @@ fn opening_a_dirty_file_in_another_group_shares_the_unsaved_buffer() {
     assert!(left.dirty);
 }
 
+/// #1020 review fixes: undoing back to a clean snapshot restores provenance in
+/// sibling splits, `reopen_with_encoding` invalidates sibling undo history so
+/// old decodings cannot be undone back in, and moving a dirty merge editor over
+/// a plain-text sibling with identical lines stays a `Clash` instead of dropping
+/// merge state.
+#[test]
+fn split_sync_handles_clean_provenance_reopen_encoding_and_merge_clash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("sample.txt");
+    // Latin-1 bytes: "café"
+    std::fs::write(&f, b"caf\xe9\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.format_on_save = false;
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+
+    // 1. Edit in right pane (attributing line 0 to Navigator), sync to sibling,
+    // then undo back to clean: sibling must also drop the undone attribution.
+    app.editor.cursor_row = 0;
+    app.editor.cursor_col = 0;
+    app.editor
+        .insert_str_as("X", crate::provenance::Seat::Navigator);
+    app.sync_symbol_views();
+    assert!(app.editor.dirty);
+    let sibling_seat_dirty = app
+        .editor_layout
+        .inactive_groups()
+        .next()
+        .unwrap()
+        .provenance
+        .seat(0)
+        .cloned();
+    assert_eq!(sibling_seat_dirty, Some(crate::provenance::Seat::Navigator));
+    app.editor.undo();
+    app.sync_symbol_views();
+    assert!(!app.editor.dirty);
+    let sibling_after_undo = app.editor_layout.inactive_groups().next().unwrap();
+    assert!(!sibling_after_undo.dirty);
+    assert_eq!(
+        sibling_after_undo.provenance.seat(0),
+        None,
+        "sibling provenance must mirror clean undo state"
+    );
+
+    // 2. Reopen with WINDOWS_1252 in right pane after an edit/undo cycle so
+    // both panes have history; sibling's stacks must clear on sync.
+    type_keys(&mut app, "Y");
+    app.editor.undo();
+    app.sync_symbol_views();
+    app.editor
+        .reopen_with_encoding(encoding_rs::WINDOWS_1252)
+        .unwrap();
+    app.sync_symbol_views();
+    assert_eq!(app.editor.lines[0], "caf\u{00e9}");
+    app.focus_editor_group(true);
+    assert_eq!(app.editor.lines[0], "caf\u{00e9}");
+    assert!(
+        !app.editor.undo(),
+        "sibling undo must not resurrect pre-reopen decoding"
+    );
+    app.sync_symbol_views();
+    assert_eq!(app.editor.lines[0], "caf\u{00e9}");
+
+    // 3. A dirty merge editor with the same text as a plain-text sibling must
+    // still report Clash (never Twin), preserving merge-specific state.
+    let conflict = tmp.path().join("conflict.txt");
+    std::fs::write(&conflict, "").unwrap();
+    let mut plain_group = crate::widgets::editor::EditorTabs::default();
+    plain_group.open_pinned(&conflict).unwrap();
+    plain_group.editors[0].dirty = true;
+
+    let mut merge_ed = crate::widgets::editor::Editor::new();
+    merge_ed.open(&conflict).unwrap();
+    merge_ed.dirty = true;
+    let (mut merge_view, _) = crate::merge_editor::MergeView::new(
+        vec![String::from("a")],
+        vec![],
+        vec![String::from("a")],
+        false,
+    );
+    merge_view.deleted = Some(crate::merge_editor::CheckSide::Current);
+    merge_ed.merge = Some(merge_view);
+    assert!(merge_ed.same_document(&plain_group.editors[0]));
+    assert!(matches!(
+        plain_group.landing_for(&merge_ed),
+        crate::widgets::editor::MoveLanding::Clash(0)
+    ));
+}
+
 /// #843, #1635: focusing left/right without a split is a no-op; opening a
 /// preview in a split replaces the duplicate in place; group focus swaps
 /// symmetrically without recording a Go Back location; closing the last tab

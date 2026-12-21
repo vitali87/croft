@@ -987,7 +987,7 @@ impl EditorTabs {
                 // exact same unsaved content and collapse cleanly onto the
                 // target tab instead of reporting a conflict.
                 let twin = &self.editors[idx];
-                if moved.same_document(twin) {
+                if moved.split_text() && twin.split_text() && moved.same_document(twin) {
                     MoveLanding::Twin(idx)
                 } else {
                     MoveLanding::Clash(idx)
