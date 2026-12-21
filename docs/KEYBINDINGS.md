@@ -737,6 +737,7 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 * Switch Header/Source looks beside the file, across an `include/` ↔ `src/` split, then for the same-named file elsewhere that shares the most folders.
 
 * Markdown preview renders headings, emphasis, lists, quotes, tables, links and fenced code with syntax colours. It opens at the part of the document the source showed and returns there.
+* In the preview, `Tab` and `Shift+Tab` highlight the next or previous link and show the target in the status bar. `Enter` follows the link. `Esc` clears the highlight.
 
 * With source and preview side by side, the other pane follows as you scroll and type (`Cmd+K` `V` sets that up). A preview stays a preview when the file changes on disk.
 
