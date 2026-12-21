@@ -600,12 +600,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.ruzstd]
 opt-level = 3
-[profile.release.package.zstd]
-opt-level = 3
-[profile.release.package.zstd-safe]
-opt-level = 3
-[profile.release.package.zstd-sys]
-opt-level = 3
 [profile.release.package.smallvec]
 opt-level = 3
 [profile.release.package.bytes]
