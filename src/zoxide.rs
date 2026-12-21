@@ -404,11 +404,32 @@ fn pending_init_block(shell: &str, existing: &str) -> Option<String> {
     Some(init_block(shell))
 }
 
+/// Replace an older croft-managed hook block in `existing` with the current
+/// [`init_block`], keeping everything outside the markers untouched (#926).
+/// Returns `None` when no croft-managed block is present (preserving
+/// user-written hooks) or when the managed block is already up to date.
+fn updated_managed_init_rc(shell: &str, existing: &str) -> Option<String> {
+    let start = existing.find(INIT_MARKER_START)?;
+    let rest = &existing[start..];
+    let end = start + rest.find(INIT_MARKER_END)? + INIT_MARKER_END.len();
+    let desired = init_block(shell);
+    let desired = desired.trim();
+    if &existing[start..end] == desired {
+        return None;
+    }
+    Some(format!(
+        "{}{desired}{}",
+        &existing[..start],
+        &existing[end..]
+    ))
+}
+
 /// Wire zoxide's shell hook into the host's shell rc so the terminal `j`
 /// command and the Cmd+Z popup share one database. Best-effort and
-/// idempotent: resolves `$SHELL`/`$HOME`, skips unsupported shells, and
-/// appends only when no `zoxide init` line is already present. Returns the
-/// rc file (`~/.bashrc`) when it appended the block, so the user is told.
+/// idempotent: resolves `$SHELL`/`$HOME`, skips unsupported shells, updates
+/// an older croft-managed block in place, and otherwise appends only when no
+/// `zoxide init` line is already present. Returns the rc file (`~/.bashrc`)
+/// when it wrote the block, so the user is told.
 fn ensure_shell_init() -> Option<String> {
     let Ok(shell_path) = std::env::var("SHELL") else {
         log_file::log("zoxide: $SHELL unset, skipping shell-init wiring");
@@ -426,6 +447,20 @@ fn ensure_shell_init() -> Option<String> {
     };
     let rc = PathBuf::from(home).join(rc_file_name(shell));
     let existing = std::fs::read_to_string(&rc).unwrap_or_default();
+    if let Some(updated) = updated_managed_init_rc(shell, &existing) {
+        match std::fs::write(&rc, updated.as_bytes()) {
+            Ok(()) => {
+                log_file::log(&format!(
+                    "zoxide: updated managed `{ZOXIDE_CMD}` shell init in {rc:?}"
+                ));
+                return rc_hint(Some(&shell_path));
+            }
+            Err(e) => log_file::log(&format!(
+                "zoxide: failed to update managed init in {rc:?}: {e}"
+            )),
+        }
+        return None;
+    }
     let block = pending_init_block(shell, &existing)?;
     match std::fs::OpenOptions::new()
         .create(true)
@@ -672,6 +707,25 @@ mod tests {
             pending_init_block("bash", &bash),
             None,
             "croft's own block must suppress a second append"
+        );
+
+        let legacy = format!(
+            "alias ll='ls -la'\n\n{INIT_MARKER_START}\nexport PATH=\"$HOME/.local/bin:$PATH\"\neval \"$(zoxide init bash --cmd {ZOXIDE_CMD})\"\n{INIT_MARKER_END}\nexport KEEP=1\n"
+        );
+        let upgraded = updated_managed_init_rc("bash", &legacy)
+            .expect("legacy croft-managed hook must be upgraded in place");
+        assert!(upgraded.starts_with("alias ll='ls -la'\n\n"));
+        assert!(upgraded.ends_with("\nexport KEEP=1\n"));
+        assert!(upgraded.contains(r#"export PATH="$HOME/.croft/bin:$PATH""#));
+        assert_eq!(
+            updated_managed_init_rc("bash", &upgraded),
+            None,
+            "upgraded managed hook must be idempotent"
+        );
+        assert_eq!(
+            updated_managed_init_rc("zsh", "eval \"$(zoxide init zsh --cmd j)\"\n"),
+            None,
+            "user-written zoxide hooks must remain untouched"
         );
     }
 
