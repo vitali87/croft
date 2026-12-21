@@ -404,7 +404,10 @@ impl WorkerState {
                     if doc.client_key() == key {
                         support.document_servers.remove(path);
                         support.document_clients.remove(path);
-                        support.document_versions.remove(path);
+                        if let Some(state) = support.document_versions.get_mut(path) {
+                            state.wire_version = None;
+                            state.synced_seq = None;
+                        }
                     }
                 }
             }
@@ -511,7 +514,10 @@ impl WorkerState {
                 if doc.client_key() == *key {
                     support.document_servers.remove(path);
                     support.document_clients.remove(path);
-                    support.document_versions.remove(path);
+                    if let Some(state) = support.document_versions.get_mut(path) {
+                        state.wire_version = None;
+                        state.synced_seq = None;
+                    }
                 }
             }
             support.completion_triggers.remove(key);

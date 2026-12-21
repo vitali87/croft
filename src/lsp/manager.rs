@@ -188,6 +188,8 @@ enum Cmd {
     OpenDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -266,6 +268,8 @@ enum Cmd {
     ChangeDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     SaveDoc {
         path: PathBuf,
@@ -460,6 +464,24 @@ struct RunningServerEntry {
     exited: Arc<AtomicBool>,
 }
 
+/// Per-document wire version and editor edit-sequence tracking (#1001):
+/// `queued_seq` is recorded on the UI thread before enqueueing `OpenDoc` /
+/// `ChangeDoc`, while `wire_version` and `synced_seq` are updated by the
+/// worker once the corresponding change has actually been sent.
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct DocumentSyncState {
+    pub(super) wire_version: Option<i32>,
+    pub(super) synced_seq: Option<u64>,
+    pub(super) queued_seq: Option<u64>,
+    /// Monotonically increasing queue epoch for open/change commands on this
+    /// path so older worker completions never clear a newer hold (#1001).
+    pub(super) queue_epoch: u64,
+    /// Queue epoch of the latest sequence-less `open_doc` / `change_doc` (such
+    /// as an approval proposal check) that replaced the server's text without
+    /// an editor `edit_seq`.
+    pub(super) untracked_epoch: Option<u64>,
+}
+
 /// Per-language support for the optional, capability-gated navigation methods,
 /// published by the worker once a server has spawned and read synchronously by
 /// the app at menu-build time. The app only shows "Go to Declaration" /
@@ -491,8 +513,8 @@ struct LangCapabilitySupport {
     /// The project root each open document's servers run at (#929), so a
     /// file's typed triggers are those of the server that answers it.
     document_roots: HashMap<PathBuf, PathBuf>,
-    /// The wire version, independent of the editor undo sequence (#1001).
-    document_versions: HashMap<PathBuf, i32>,
+    /// The wire version and editor edit sequence sent for each open document (#1001).
+    document_versions: HashMap<PathBuf, DocumentSyncState>,
     /// The servers reporting on each open document, by name (#851): the
     /// built-in Markdown lint stands down for a file only while rumdl
     /// reports on it. A document the app never opened here (one shown only
@@ -1051,6 +1073,10 @@ struct DocState {
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
+    /// Set after a partial or failed `didOpen`/`didChange` so the next change
+    /// sends full text with a strictly newer version instead of an incremental
+    /// delta against a diverged baseline (#1001).
+    force_full_sync: bool,
 }
 
 impl DocState {
