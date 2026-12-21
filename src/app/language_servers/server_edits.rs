@@ -55,6 +55,10 @@ type Image = Option<Contents>;
 
 #[derive(Default)]
 struct Plan {
+    /// Validated workspace root directory descriptors pinned before filesystem
+    /// operations so a concurrent swap of a root or ancestor cannot redirect
+    /// traversal outside the workspace (#1001).
+    pinned_roots: PinnedRoots,
     /// Before and after images also provide a guarded rollback on I/O failure.
     disk: BTreeMap<PathBuf, (Image, Image)>,
     buffers: Vec<(PathBuf, Vec<TextSpanEdit>)>,
@@ -151,20 +155,65 @@ mod unix_fs {
         }
     }
 
-    /// Walk `path` from a canonical workspace root using `O_DIRECTORY | O_NOFOLLOW`
-    /// descriptors at every component so a concurrent symlink swap on any parent
-    /// directory cannot redirect creation, replacement, deletion, or rollback
-    /// outside the workspace (#1001).
+    /// Validated workspace root directory descriptors pinned before filesystem
+    /// operations by walking each canonical root component-by-component from `/`
+    /// with `O_DIRECTORY | O_NOFOLLOW`, so a subsequent swap of a root or any
+    /// ancestor cannot redirect `open_parent_dir` outside the workspace (#1001).
+    #[derive(Default)]
+    pub(super) struct PinnedRoots(Vec<(PathBuf, OwnedFd)>);
+
+    impl PinnedRoots {
+        pub(super) fn open(roots: &[PathBuf]) -> Result<Self> {
+            let mut pinned = Vec::with_capacity(roots.len());
+            for root in roots {
+                ensure!(
+                    root.is_absolute(),
+                    "workspace root is not absolute: {}",
+                    root.display()
+                );
+                let slash = unsafe {
+                    libc::open(
+                        c"/".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if slash < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let mut cur = unsafe { OwnedFd::from_raw_fd(slash) };
+                for comp in root.components() {
+                    match comp {
+                        std::path::Component::RootDir => {}
+                        std::path::Component::Normal(part) => {
+                            let part_c = os_to_cstr(part)?;
+                            cur = open_dir_at(cur.as_raw_fd(), &part_c).with_context(|| {
+                                format!("pinning workspace root {}", root.display())
+                            })?;
+                        }
+                        _ => bail!("non-canonical workspace root: {}", root.display()),
+                    }
+                }
+                pinned.push((root.clone(), cur));
+            }
+            Ok(Self(pinned))
+        }
+    }
+
+    /// Walk `path` from a pinned canonical workspace root descriptor using
+    /// `O_DIRECTORY | O_NOFOLLOW` at every component so a concurrent symlink
+    /// swap on the root, any ancestor, or any parent directory cannot redirect
+    /// creation, replacement, deletion, or rollback outside the workspace (#1001).
     fn open_parent_dir(
-        roots: &[PathBuf],
+        roots: &PinnedRoots,
         path: &Path,
         create_parents: bool,
     ) -> Result<Option<(OwnedFd, CString)>> {
-        let (root, rel) = roots
+        let (root_fd, rel) = roots
+            .0
             .iter()
-            .find_map(|root| {
+            .find_map(|(root, fd)| {
                 let rel = path.strip_prefix(root).ok()?;
-                (!rel.as_os_str().is_empty()).then_some((root, rel))
+                (!rel.as_os_str().is_empty()).then_some((fd, rel))
             })
             .with_context(|| format!("refused edit outside workspace: {}", path.display()))?;
         let mut parts = Vec::new();
@@ -182,17 +231,7 @@ mod unix_fs {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("invalid workspace path: {}", path.display());
         };
-        let root_c = os_to_cstr(root.as_os_str())?;
-        let root_fd = unsafe {
-            libc::open(
-                root_c.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if root_fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let mut cur = unsafe { OwnedFd::from_raw_fd(root_fd) };
+        let mut cur = root_fd.try_clone()?;
         for parent in parents {
             let part_c = os_to_cstr(parent)?;
             cur = match open_dir_at(cur.as_raw_fd(), &part_c) {
@@ -396,7 +435,7 @@ mod unix_fs {
         }))
     }
 
-    pub(super) fn image_in(roots: &[PathBuf], path: &Path) -> Result<Image> {
+    pub(super) fn image_in(roots: &PinnedRoots, path: &Path) -> Result<Image> {
         let Some((dirfd, leaf)) = open_parent_dir(roots, path, false)? else {
             return Ok(None);
         };
@@ -565,7 +604,7 @@ mod unix_fs {
     /// `linkat`), so neither partial writes nor pre-ACL permissions are ever
     /// reachable by other users.
     pub(super) fn write_image_in(
-        roots: &[PathBuf],
+        roots: &PinnedRoots,
         path: &Path,
         from: &Image,
         to: &Image,
@@ -650,13 +689,59 @@ mod unix_fs {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    #[test]
+    fn pinned_roots_prevent_redirect_when_root_directory_is_swapped_for_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let workspace = base.join("ws");
+        let moved = base.join("ws-moved");
+        let outside = base.join("outside");
+        fs::create_dir(&workspace).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let pinned = PinnedRoots::open(std::slice::from_ref(&workspace)).unwrap();
+
+        // Swap the workspace root pathname to a symlink pointing outside.
+        fs::rename(&workspace, &moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &workspace).unwrap();
+
+        let content = Some(Contents {
+            bytes: Arc::new(b"pinned\n".to_vec()),
+            mode: None,
+            gid: None,
+            xattrs: Vec::new(),
+        });
+        write_image_in(&pinned, &workspace.join("sub/file.txt"), &None, &content).unwrap();
+
+        assert!(
+            !outside.join("sub/file.txt").exists(),
+            "pinned root fd must never follow a swapped root symlink"
+        );
+        assert_eq!(
+            fs::read_to_string(moved.join("sub/file.txt")).unwrap(),
+            "pinned\n"
+        );
+    }
 }
 
 #[cfg(unix)]
-use unix_fs::{image_in, write_image_in};
+use unix_fs::{PinnedRoots, image_in, write_image_in};
 
 #[cfg(not(unix))]
-fn image_in(_roots: &[PathBuf], path: &Path) -> Result<Image> {
+#[derive(Default)]
+struct PinnedRoots;
+
+#[cfg(not(unix))]
+impl PinnedRoots {
+    fn open(_roots: &[PathBuf]) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
+#[cfg(not(unix))]
+fn image_in(_roots: &PinnedRoots, path: &Path) -> Result<Image> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -674,7 +759,7 @@ fn image_in(_roots: &[PathBuf], path: &Path) -> Result<Image> {
 }
 
 #[cfg(not(unix))]
-fn write_image_in(roots: &[PathBuf], path: &Path, from: &Image, to: &Image) -> Result<()> {
+fn write_image_in(roots: &PinnedRoots, path: &Path, from: &Image, to: &Image) -> Result<()> {
     ensure!(
         image_in(roots, path)?.as_ref().map(|c| &c.bytes) == from.as_ref().map(|c| &c.bytes),
         "{} changed on disk",
@@ -695,8 +780,15 @@ fn write_image_in(roots: &[PathBuf], path: &Path, from: &Image, to: &Image) -> R
         }
         (Some(old), Some(content)) => {
             if let Err(err) = crate::prefs::replace_file_contents(path, &content.bytes) {
-                if err.touched {
-                    let _ = crate::prefs::replace_file_contents(path, &old.bytes);
+                if err.touched
+                    && let Err(recovery_err) = crate::prefs::replace_file_contents(path, &old.bytes)
+                {
+                    bail!(
+                        "failed to update {}: {}; recovery also failed: {}",
+                        path.display(),
+                        err.error,
+                        recovery_err.error
+                    );
                 }
                 return Err(err.error.into());
             }
@@ -744,7 +836,7 @@ fn validate(lines: &[String], trailing_newline_row: bool, edits: &[TextSpanEdit]
 impl Plan {
     /// The staged contents after all operations seen so far. File operations
     /// on an open document need the Explorer's save/close flow.
-    fn stage(&mut self, app: &App, roots: &[PathBuf], path: &Path) -> Result<&mut Image> {
+    fn stage(&mut self, app: &App, path: &Path) -> Result<&mut Image> {
         ensure!(
             app.buffer_group(path).is_none(),
             "close {} before changing it on disk",
@@ -757,7 +849,7 @@ impl Plan {
         let entry = match self.disk.entry(path.to_path_buf()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
-                let before = image_in(roots, path)?;
+                let before = image_in(&self.pinned_roots, path)?;
                 e.insert((before.clone(), before))
             }
         };
@@ -773,7 +865,9 @@ impl Plan {
             return Ok(Self::default());
         }
         let roots = app.edit_roots();
+        let pinned_roots = PinnedRoots::open(&roots)?;
         let mut plan = Self {
+            pinned_roots,
             baseline: app.edit_seqs_in_every_group(),
             ..Self::default()
         };
@@ -831,7 +925,7 @@ impl Plan {
                         validate(&ed.lines, ed.sends_final_newline(), &edits)?;
                         plan.buffers.push((path, edits));
                     } else {
-                        let target = plan.stage(app, &roots, &path)?;
+                        let target = plan.stage(app, &path)?;
                         let content = target.as_mut().context("file to edit does not exist")?;
                         let bytes = &content.bytes;
                         ensure!(
@@ -862,7 +956,7 @@ impl Plan {
                     {
                         continue;
                     }
-                    let exists = plan.stage(app, &roots, &path)?.is_some();
+                    let exists = plan.stage(app, &path)?.is_some();
                     if exists && !overwrite {
                         if ignore_if_exists {
                             continue;
@@ -873,7 +967,7 @@ impl Plan {
                         plan.confirm
                             .push(format!("overwrite {}", app.status_path(&path)));
                     }
-                    let staged = plan.stage(app, &roots, &path)?;
+                    let staged = plan.stage(app, &path)?;
                     let empty = Contents {
                         bytes: Arc::new(Vec::new()),
                         #[cfg(unix)]
@@ -900,10 +994,10 @@ impl Plan {
                         continue;
                     }
                     let source = plan
-                        .stage(app, &roots, &old)?
+                        .stage(app, &old)?
                         .clone()
                         .context("file to rename does not exist")?;
-                    let exists = plan.stage(app, &roots, &new)?.is_some();
+                    let exists = plan.stage(app, &new)?.is_some();
                     if exists && !overwrite {
                         if ignore_if_exists {
                             continue;
@@ -916,8 +1010,8 @@ impl Plan {
                         app.status_path(&new),
                         if exists { " (overwrite)" } else { "" }
                     ));
-                    *plan.stage(app, &roots, &old)? = None;
-                    *plan.stage(app, &roots, &new)? = Some(source);
+                    *plan.stage(app, &old)? = None;
+                    *plan.stage(app, &new)? = Some(source);
                     plan.moved.push((old, new));
                 }
                 WorkspaceEditOp::DeleteFile {
@@ -926,7 +1020,7 @@ impl Plan {
                     ..
                 } => {
                     let path = checked_path(&roots, &path)?;
-                    if plan.stage(app, &roots, &path)?.take().is_none() {
+                    if plan.stage(app, &path)?.take().is_none() {
                         if ignore_if_not_exists {
                             continue;
                         }
@@ -960,7 +1054,7 @@ impl Plan {
                 !app.is_collab_guest()
                     && checked_path(&roots, path)? == *path
                     && app.buffer_group(path).is_none()
-                    && &image_in(&roots, path)? == before,
+                    && &image_in(&self.pinned_roots, path)? == before,
                 "file changed while waiting: {}",
                 app.status_path(path)
             );
@@ -973,12 +1067,12 @@ impl Plan {
         for (i, (path, (before, after))) in writes.iter().copied().enumerate() {
             let result = (|| -> Result<()> {
                 ensure!(checked_path(&roots, path)? == *path, "redirected file");
-                write_image_in(&roots, path, before, after)
+                write_image_in(&self.pinned_roots, path, before, after)
             })();
             if let Err(e) = result {
                 let mut rollback = Vec::new();
                 for (p, (old, new)) in writes[..i].iter().copied().rev() {
-                    if write_image_in(&roots, p, new, old).is_err() {
+                    if write_image_in(&self.pinned_roots, p, new, old).is_err() {
                         rollback.push(app.status_path(p));
                     }
                 }
