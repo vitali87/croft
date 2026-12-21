@@ -519,8 +519,9 @@ impl List {
             md.push_str("<!-- -->\n\n");
         }
         // Advancing a parent level restarts deeper levels of the same list.
-        self.counters
-            .retain(|&(id, d), _| !(id == item.id && d > depth));
+        for d in (depth + 1)..=8 {
+            self.counters.remove(&(item.id, d));
+        }
         let marker = if item.ordered {
             let next = self
                 .counters
