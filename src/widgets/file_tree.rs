@@ -182,6 +182,9 @@ pub struct FileTree {
     /// wheel step, or a key or click that opened or closed a folder, read in
     /// the same burst has already moved the rows under it.
     drawn: DrawnRows<PathBuf>,
+    /// Paths whose name the last frame cut short with `…`; their hover
+    /// shows the full name.
+    clipped: Vec<PathBuf>,
     pub last_area: Rect,
     pub last_scrollbar: Rect,
     /// The sticky band painted this frame, one pinned ancestor per line from
@@ -236,6 +239,7 @@ impl FileTree {
             root_badges: Arc::default(),
             last_inner: Rect::default(),
             drawn: DrawnRows::default(),
+            clipped: Vec::new(),
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             sticky: DrawnRows::default(),

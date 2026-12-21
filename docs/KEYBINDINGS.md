@@ -888,7 +888,7 @@ CSV, TSV and xlsx grids are editable; in xlsx, a formula cell needs a second Cmd
 | Wheel down / up over the grid | Pan three rows |
 | `Tab` / `Shift+Tab` | Switch worksheet (multi-sheet workbooks) or table (SQLite databases, which browse read-only through this grid) |
 
-* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. An xlsx formula cell is held back separately; the `Cmd+S` after its refusal replaces the formula. TSV is never quoted.
+* `Cmd+S` in a sheet: after an external change it refuses once and the next `Cmd+S` overwrites. To replace your own read-only xlsx, press Save again when prompted. This preserves the permissions. Save All cannot confirm. An xlsx formula cell is held back separately; the `Cmd+S` after its refusal replaces the formula. TSV is never quoted.
 
 * xlsx edits preserve styles, widths and untouched formulas. A changed or added CSV row is quoted as the file is: every field, every field but numbers, or only cells that need it.
 

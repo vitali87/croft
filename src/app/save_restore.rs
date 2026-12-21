@@ -1442,7 +1442,12 @@ impl App {
                         "{name} changed on disk since you opened it - press {save} again to overwrite"
                     );
                 }
-                Ok(_) => unreachable!("sheet_save reports Saved or DiskConflict"),
+                Ok(SaveOutcome::WriteProtected) if direct_save => self.prompt_write_protected(),
+                Ok(SaveOutcome::WriteProtected) => {
+                    self.status =
+                        String::from("Workbook is write-protected. Save it separately to confirm.");
+                }
+                Ok(SaveOutcome::EncodingLoss) => unreachable!("sheet saves do not transcode text"),
                 Err(e) => self.status = format!("Save failed: {e}"),
             }
             return;
@@ -1760,6 +1765,15 @@ impl App {
             .as_deref()
             .map(|p| self.status_path(p))
             .unwrap_or_default();
+        if self.editor.sheet.is_some() {
+            // Save As is text-only. The workbook writer preserves the mode
+            // on its replacement without making the source writable.
+            let save = Self::save_chord_label();
+            self.status = format!(
+                "{name} is write-protected - press {save} again to overwrite and keep it read-only"
+            );
+            return;
+        }
         self.status = format!(
             "{name} is write-protected - press Cmd+S again to overwrite it (its permissions are put back after), or use File: Save As…"
         );
