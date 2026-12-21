@@ -2411,6 +2411,10 @@ pub struct App {
     /// [`App::AUTO_SAVE_DELAY`] so a disk error leaves `next_idle_wait` bounded
     /// rather than spinning on an expired edit deadline.
     auto_save_retry_at: Option<std::time::Instant>,
+    /// When a watched test rerun blocked by an unavailable runner may probe
+    /// for a runner again, keeping `next_idle_wait` off a 0 ms spin without
+    /// discarding the queued rerun.
+    test_watch_runner_retry_at: Option<std::time::Instant>,
     /// Backups of crofts that are gone whose text this croft restored
     /// (#862). Removed once its own backup holds that text, so a write that
     /// fails never leaves the text in memory only.
@@ -4302,6 +4306,7 @@ impl App {
             hot_exit_written: None,
             hot_exit_retry_at: None,
             auto_save_retry_at: None,
+            test_watch_runner_retry_at: None,
             hot_exit_consumed: Vec::new(),
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
@@ -6193,7 +6198,9 @@ impl App {
             && !self.testing.is_busy()
             && let Some(due) = self.testing.watch.due_at()
         {
-            cap(due);
+            cap(self
+                .test_watch_runner_retry_at
+                .map_or(due, |retry| due.max(retry)));
         }
         if self.agent_ledger_store.is_some()
             && self.agent_ledger.generation() != self.agent_ledger_saved.0

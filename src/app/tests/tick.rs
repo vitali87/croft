@@ -777,7 +777,30 @@ fn next_idle_wait_does_not_spin_on_blocked_watch_or_failed_auto_save() {
         std::time::Duration::ZERO,
         "expired watch rerun must fire immediately once the runner is free"
     );
+    // 1b. Unavailable test runner: with no recognized runner in the workspace,
+    //     tick_test_watch retains the queued rerun and backs off next_idle_wait
+    //     so the main loop does not spin at 0 ms re-probing runner manifests.
+    assert!(!app.tick_test_watch());
+    assert!(
+        app.testing.watch.due_at().is_some(),
+        "unavailable runner must retain the queued watch rerun"
+    );
+    let retry = app
+        .test_watch_runner_retry_at
+        .expect("unavailable runner must schedule a retry backoff");
+    assert!(
+        retry.saturating_duration_since(std::time::Instant::now())
+            >= std::time::Duration::from_millis(100),
+        "unavailable runner retry must be backed off into the future"
+    );
+    let watch_wait = app.next_idle_wait(0);
+    assert!(
+        watch_wait >= std::time::Duration::from_millis(64),
+        "unavailable runner must not spin idle wait at 0 ms (got {watch_wait:?})"
+    );
     app.testing.watch.clear();
+    assert!(!app.tick_test_watch());
+    assert!(app.test_watch_runner_retry_at.is_none());
 
     // 2. Failed auto-save backoff: point the buffer's path under a regular file
     //    so `create_dir_all` returns `Err(ENOTDIR)` without latching conflict
