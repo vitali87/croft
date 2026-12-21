@@ -1,4 +1,4 @@
-//! Outbound HTTP setup shared by every ureq 2 request croft makes (#872):
+//! Outbound HTTP setup shared by croft’s ureq clients (#872, #1033):
 //! which proxy a request goes through and which certificate authorities it
 //! trusts, decided in one place so a download works wherever curl does.
 //!
@@ -616,9 +616,40 @@ fn size_label(max: u64) -> String {
     }
 }
 
+/// The TLS handshake can fail during the first socket read. In that
+/// case ureq wraps the same certificate error in an I/O error (#1033).
+pub(crate) fn certificate_error(error: &ureq::Error) -> Option<&rustls::CertificateError> {
+    let tls = match error {
+        ureq::Error::Rustls(error) => error,
+        ureq::Error::Io(io) => io.get_ref()?.downcast_ref::<rustls::Error>()?,
+        _ => return None,
+    };
+    match tls {
+        rustls::Error::InvalidCertificate(reason) => Some(reason),
+        _ => None,
+    }
+}
+
 /// Short error category without ever echoing the request URL (used when the
 /// URL may hold substituted credentials or tokens).
 pub fn error_kind(err: &ureq::Error) -> String {
+    // Only static descriptions. Certificate subjects, resolved URLs
+    // and substituted credentials must never land in the status line.
+    if let Some(reason) = certificate_error(err) {
+        use rustls::CertificateError::*;
+        return String::from(match reason {
+            UnknownIssuer => {
+                "TLS certificate issuer is not trusted. Check the system CA store or SSL_CERT_FILE."
+            }
+            Expired | ExpiredContext { .. } => "TLS certificate expired",
+            NotValidYet | NotValidYetContext { .. } => "TLS certificate is not yet valid",
+            NotValidForName | NotValidForNameContext { .. } => {
+                "TLS certificate does not match the requested host"
+            }
+            Revoked => "TLS certificate revoked",
+            _ => "TLS certificate rejected",
+        });
+    }
     match err {
         ureq::Error::StatusCode(code) => format!("HTTP {code}"),
         ureq::Error::Http(_) => String::from("Invalid HTTP request"),
@@ -835,6 +866,12 @@ pub(crate) mod tests {
     /// the platform store but not among the Mozilla roots. Answers every
     /// request with `ok`; returns its base URL.
     pub(crate) fn https_server() -> String {
+        https_reply("ok")
+    }
+
+    /// Serve a model, event stream or webhook response using the same
+    /// self-signed certificate. Consume POST data before closing the socket.
+    pub(crate) fn https_reply(body: &'static str) -> String {
         let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/testdata");
         let config = crate::web::tls::load(&here.join("cert.pem"), &here.join("key.pem")).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -850,13 +887,81 @@ pub(crate) mod tests {
                     while !head.ends_with(b"\r\n\r\n") && plain.read(&mut b).unwrap_or(0) == 1 {
                         head.push(b[0]);
                     }
-                    let reply =
-                        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                    let length = String::from_utf8_lossy(&head)
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<u64>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    let _ = std::io::copy(
+                        &mut Read::by_ref(&mut plain).take(length),
+                        &mut std::io::sink(),
+                    );
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = plain.write_all(reply.as_bytes());
                 });
             }
         });
         format!("https://127.0.0.1:{port}/")
+    }
+
+    /// Run this one test with a private HOME and trust store. The shared
+    /// TLS config is initialized once per process. Mutating the parent
+    /// environment would affect unrelated requests in concurrent tests.
+    pub(crate) fn with_test_ca(check: impl FnOnce()) {
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        if std::env::var("CROFT_TLS_TEST").as_deref() == Ok(test) {
+            check();
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let cert = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/testdata/cert.pem");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",test])
+            .env_clear()
+            .env("CROFT_TLS_TEST",test)
+            .env("HOME",home.path())
+            .env("SSL_CERT_FILE",cert)
+            // Loopback must stay direct even with a configured proxy.
+            .env("HTTPS_PROXY","http://127.0.0.1:1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn test_issuer_failure_in_http_files_does_not_echo_substituted_urls() {
+        let request = crate::http_file::ResolvedRequest {
+            method: "GET".into(),
+            url: format!("{}private?token=sensitive", https_server()),
+            headers: vec![],
+            body: None,
+        };
+        let reason = crate::http_file::send(&request, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            reason.contains("issuer") && reason.contains("SSL_CERT_FILE"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("127.0.0.1")
+                && !reason.contains("private")
+                && !reason.contains("sensitive")
+        );
+        let revoked = ureq::Error::Rustls(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Revoked,
+        ));
+        assert_eq!(error_kind(&revoked), "TLS certificate revoked");
     }
 
     #[test]

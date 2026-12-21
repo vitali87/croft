@@ -311,6 +311,10 @@ impl App {
     /// starts: a decorated Python `def` or `class` starts at `@route(...)`,
     /// which names nothing and could be pinned over the `class` line (#940).
     pub(in crate::app) fn build_sticky_lines(&self) -> Vec<u32> {
+        let top = self.editor.scroll as u32;
+        if top == 0 {
+            return Vec::new();
+        }
         let Some(path) = self.editor.path.as_deref() else {
             return Vec::new();
         };
@@ -320,7 +324,6 @@ impl App {
         if self.outline.path() != Some(path) {
             return Vec::new();
         }
-        let top = self.editor.scroll as u32;
         let symbols = self.outline.symbols();
         breadcrumb_symbol_chain(symbols, top, 0)
             .into_iter()
@@ -329,6 +332,99 @@ impl App {
             .take(STICKY_SCROLL_MAX)
             .collect()
     }
+
+    /// Refresh `self.editor.breadcrumbs` and `self.editor.sticky_lines` only
+    /// when their inputs (active tab, path, owning root, view mode, outline
+    /// revision, caret/scroll) changed, avoiding per-frame path/symbol
+    /// allocations and O(symbols) scans (#2062).
+    pub(in crate::app) fn sync_breadcrumbs_and_sticky(&mut self) {
+        let tab_id = self.editor.tab_id;
+        let non_text = self.editor.has_non_text_view();
+        let (line, col) = match self.scrub.view.as_ref() {
+            Some(v) => (v.cursor_row as u32, v.cursor_col as u32),
+            None => (self.editor.cursor_row as u32, self.editor.cursor_col as u32),
+        };
+        let outline_rev = {
+            let path = self.editor.path.as_deref();
+            if path.is_some() && self.outline.path() == path {
+                Some(self.outline.revision())
+            } else {
+                None
+            }
+        };
+        let bc_fresh = {
+            let path = self.editor.path.as_deref();
+            let owning_root = path.and_then(|p| self.roots.owning_root(p));
+            self.breadcrumbs_cache.as_ref().is_some_and(|k| {
+                k.tab_id == tab_id
+                    && k.path.as_deref() == path
+                    && k.owning_root.as_deref() == owning_root
+                    && k.non_text == non_text
+                    && k.outline_rev == outline_rev
+                    && k.line == line
+                    && k.col == col
+            })
+        };
+        if !bc_fresh {
+            let owning_root = self
+                .editor
+                .path
+                .as_deref()
+                .and_then(|p| self.roots.owning_root(p))
+                .map(Path::to_path_buf);
+            self.breadcrumbs_cache = Some(BreadcrumbCacheKey {
+                tab_id,
+                path: self.editor.path.clone(),
+                owning_root,
+                non_text,
+                outline_rev,
+                line,
+                col,
+            });
+            self.editor.breadcrumbs = self.build_breadcrumbs();
+        }
+        let scroll = self.editor.scroll as u32;
+        let st_fresh = {
+            let path = self.editor.path.as_deref();
+            self.sticky_cache.as_ref().is_some_and(|k| {
+                k.tab_id == tab_id
+                    && k.path.as_deref() == path
+                    && k.non_text == non_text
+                    && k.outline_rev == outline_rev
+                    && k.scroll == scroll
+            })
+        };
+        if !st_fresh {
+            self.sticky_cache = Some(StickyCacheKey {
+                tab_id,
+                path: self.editor.path.clone(),
+                non_text,
+                outline_rev,
+                scroll,
+            });
+            self.editor.sticky_lines = self.build_sticky_lines();
+        }
+    }
+}
+
+/// Inputs from which `EditorTabs::breadcrumbs` was last computed (#2062).
+pub(in crate::app) struct BreadcrumbCacheKey {
+    tab_id: u64,
+    path: Option<PathBuf>,
+    owning_root: Option<PathBuf>,
+    non_text: bool,
+    outline_rev: Option<u64>,
+    line: u32,
+    col: u32,
+}
+
+/// Inputs from which `Editor::sticky_lines` was last computed (#2062).
+pub(in crate::app) struct StickyCacheKey {
+    tab_id: u64,
+    path: Option<PathBuf>,
+    non_text: bool,
+    outline_rev: Option<u64>,
+    scroll: u32,
 }
 
 /// The breadcrumb scope chain for the caret at (`line`, `col`): the indices

@@ -653,11 +653,49 @@ impl Editor {
         // CRLF and bare CR are line breaks too: only `\n` was, so a paste
         // from Windows text (or a terminal sending CR) left a raw `\r` inside
         // lines, which a save then wrote as `\r\r\n`.
-        for c in text.chars() {
-            if c == '\n' {
-                self.insert_newline_raw();
+        if !text.is_empty() {
+            let grew = self.lines.is_empty();
+            if grew {
+                self.lines.push(String::new());
+            }
+            let row = self.cursor_row.min(self.lines.len() - 1);
+            let byte = self.byte_index(row, self.cursor_col);
+            if !text.contains('\n') {
+                self.lines[row].insert_str(byte, text);
+                self.cursor_col += if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.chars().count()
+                };
+                if grew {
+                    self.mark_buffer_changed();
+                } else {
+                    self.mark_single_line_changed(row);
+                }
             } else {
-                self.insert_char_raw(c);
+                let tail = self.lines[row].split_off(byte);
+                let mut pieces = text.split('\n');
+                let first = pieces.next().unwrap_or("");
+                self.lines[row].push_str(first);
+                let mut extra: Vec<String> = pieces.map(String::from).collect();
+                let last_len = extra
+                    .last()
+                    .map(|s| {
+                        if s.is_ascii() {
+                            s.len()
+                        } else {
+                            s.chars().count()
+                        }
+                    })
+                    .unwrap_or(0);
+                if let Some(last) = extra.last_mut() {
+                    last.push_str(&tail);
+                }
+                let added_lines = extra.len();
+                self.lines.splice(row + 1..row + 1, extra);
+                self.cursor_row = row + added_lines;
+                self.cursor_col = last_len;
+                self.mark_buffer_changed();
             }
         }
         match closer_span {

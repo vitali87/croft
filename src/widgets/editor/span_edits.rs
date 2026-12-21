@@ -242,7 +242,7 @@ impl Editor {
         if self
             .undo_stack
             .last()
-            .is_some_and(|s| s.lines == self.lines[..])
+            .is_some_and(|s| *s.lines == self.lines[..])
         {
             self.undo_stack.pop();
         }

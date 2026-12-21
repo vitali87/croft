@@ -855,6 +855,52 @@ fn sheet_save_commits_in_progress_cell_and_handles_unedited_or_cancelled() {
     assert!(app.editor.sheet.as_ref().unwrap().editing.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn xlsx_write_protection_requires_direct_consent_for_the_current_edits() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_tmp, path, mut app) = prices_xlsx_app();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
+    type_into_sheet(&mut app, "15");
+    app.save();
+    assert!(app.status.contains("write-protected"), "{}", app.status);
+    assert!(app.status.contains(App::save_chord_label()));
+    assert!(app.editor.write_protected && app.editor.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    // Save All cannot grant or use consent, even on the active tab.
+    for _ in 0..2 {
+        app.save_all();
+        assert!(app.status.contains("write-protected"), "{}", app.status);
+        assert!(!app.editor.overwrite_protected_armed);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    app.save();
+    assert!(app.editor.overwrite_protected_armed);
+    type_into_sheet(&mut app, "18");
+    app.save();
+    assert!(app.status.contains("write-protected"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    app.save();
+    assert!(!app.editor.dirty && !app.editor.overwrite_protected_armed);
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    type_into_sheet(&mut app, "21");
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+    app.handle_sheet_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("write-protected"));
+    assert_eq!(xlsx_value(&path, 2, 2), "18");
+}
+
 #[test]
 fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
     let dir = tempfile::tempdir().unwrap();
@@ -902,7 +948,7 @@ fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
 fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("book.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("name");
     ws.cell_mut((2u32, 1u32)).set_value("qty");
@@ -911,7 +957,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     ws.cell_mut((2u32, 3u32))
         .set_formula("SUM(B2)")
         .set_formula_result_default("3");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
@@ -929,7 +975,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
         .unwrap();
     assert!(app.editor.dirty, "formula held back: {}", app.status);
     assert!(app.status.contains("formula"), "{}", app.status);
-    let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book2 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws2 = book2.sheet_by_name("Sheet1").unwrap();
     assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
     assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
@@ -938,7 +984,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
     assert!(!app.editor.dirty, "everything saved: {}", app.status);
-    let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book3 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws3 = book3.sheet_by_name("Sheet1").unwrap();
     assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
@@ -1619,6 +1665,116 @@ fn preview_links_follow_on_click_and_ctrl_click() {
         shown.contains("Usage notes") && !shown.contains("See the"),
         "{shown}"
     );
+}
+
+/// Keyboard focus follows document order, including backwards wrap, and
+/// Enter goes through the same file, anchor and scheme checks as a click.
+#[test]
+fn preview_links_tab_backtab_escape_and_enter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let code = tmp.path().join("hello world.rs");
+    std::fs::write(&code, "a\nb\nc\nd\n").unwrap();
+    let filler = "Some text.\n\n".repeat(44);
+    std::fs::write(&doc,format!(
+        "[Open **code**](hello%20world.rs#L3) [Usage](#usage-notes) [Unsafe](file:///private)\n\n{filler}## Usage notes\n"
+    )).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 120, 25);
+    let press = |app: &mut App, code| app.handle_key(key(code, KeyModifiers::NONE)).unwrap();
+    let focus = |app: &App| app.editor.markdown_preview.as_ref().unwrap().links.focused;
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    assert!(app.status.contains("hello%20world.rs#L3"));
+    app.handle_key(key(KeyCode::BackTab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Enter);
+    assert!(app.status.contains("Refused"), "{}", app.status);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    assert_eq!(focus(&app), None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::SHIFT))
+        .unwrap();
+    assert_eq!(focus(&app), Some(2));
+    press(&mut app, KeyCode::Tab);
+    assert_eq!(focus(&app), Some(0));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(focus(&app), None);
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    assert!(app.status.contains("#usage-notes"));
+    press(&mut app, KeyCode::Enter);
+    draw(&mut app, 120, 25);
+    let md = app.editor.markdown_preview.as_ref().unwrap();
+    assert!(md.scroll > 0 && md.rows.concat().concat().contains("Usage notes"));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.path.as_ref(), Some(&code));
+    assert_eq!(app.editor.cursor_row, 2);
+}
+
+/// A link low in a single wrapped paragraph is scrolled into view and
+/// highlighted as a whole. A rebuild cannot give its index to a new URL.
+#[test]
+fn preview_link_keyboard_focus_reveals_wrapped_text_and_expires_on_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("README.md");
+    let text = format!(
+        "{}[guide](https://example.org/manual)\n\n{}",
+        "long paragraph ".repeat(250),
+        "more\n\n".repeat(50)
+    );
+    std::fs::write(&doc, &text).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&doc).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.toggle_markdown_preview();
+    draw(&mut app, 108, 26);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("https://example.org/manual"),
+        "{}",
+        app.status
+    );
+    for width in [108, 140] {
+        let buf = draw_buffer(&mut app, width, 26);
+        let md = app.editor.markdown_preview.as_ref().unwrap();
+        let (x, y) = md
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, cells)| Some((cells.concat().find("guide")?, y)))
+            .expect("focused link on screen");
+        let x = md.last_area.x + x as u16;
+        let y = md.last_area.y + y as u16;
+        assert_eq!(md.link_at(x, y), Some(0));
+        let bg = crate::widgets::hover::hover_bg(app.theme);
+        assert!((x..x + 5).all(|col| buf[(col, y)].bg == bg));
+    }
+    app.editor
+        .rebuild_markdown_preview_from("[another](else.md)", None);
+    assert!(
+        app.editor
+            .markdown_preview
+            .as_ref()
+            .unwrap()
+            .links
+            .focused
+            .is_none()
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.path.as_ref(), Some(&doc));
+    app.editor.rebuild_markdown_preview_from("No links", None);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.status.contains("No links"), "{}", app.status);
 }
 
 /// #1939: the preview link under the pointer lifts to the hover background,
@@ -3524,7 +3680,7 @@ tool = "now"
 fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("totals.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("Total");
     ws.cell_mut((2u32, 1u32))
@@ -3538,7 +3694,7 @@ fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     ws.cell_mut((2u32, 4u32))
         .set_formula("B2*2")
         .set_formula_result_default("4");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();

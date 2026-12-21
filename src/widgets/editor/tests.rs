@@ -292,6 +292,45 @@ fn snippet_repeated_stops_mirror_live_and_shift_later_stops() {
     (e.cursor_row, e.cursor_col) = (0, 5);
     e.expand_snippet(" -> $TM_CURRENT_WORD", 0);
     assert_eq!(e.lines[0], "total -> total");
+
+    // 6. Clearing adjacent mirror placeholders (`${1:x}$1 ${2:next}`) keeps
+    // both logical occurrences alive for subsequent typing and Tab navigation.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    assert_eq!(e.lines[0], "xx next");
+    assert!(e.has_multi_cursor());
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.has_multi_cursor(), "coincident mirror caret preserved");
+    // Extra backspace at empty start stays a no-op and keeps both occurrences.
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    for c in "ab".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "abab next");
+    assert!(e.snippet_next(), "Tab still advances to $2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "next");
+
+    // Backspace then immediate Tab (leaving $1 empty) also reaches $2.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+
+    // Initially empty adjacent mirrors (`$1$1 ${2:next}`) mirror typing and Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("$1$1 ${2:next}", 0);
+    assert!(e.has_multi_cursor());
+    for c in "hi".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "hihi next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
 }
 
 #[test]
@@ -5386,7 +5425,7 @@ fn a_zero_width_tagged_hint_is_still_marked() {
             true,
         )],
     );
-    assert!(e.diagnostic_tag_spans[0].is_empty());
+    assert!(e.diagnostic_tag_spans.get(&0).is_none_or(Vec::is_empty));
     assert_eq!(e.diagnostic_spans_for_test()[0].len(), 1);
 }
 
@@ -5405,10 +5444,13 @@ fn a_multi_line_unnecessary_hint_fades_every_line_it_covers() {
         )],
     );
     assert!(e.diagnostic_spans_for_test().iter().all(|l| l.is_empty()));
-    let tagged: Vec<_> = e
-        .diagnostic_tag_spans
-        .iter()
-        .map(|l| l.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>())
+    let tagged: Vec<_> = (0..e.lines.len())
+        .map(|row| {
+            e.diagnostic_tag_spans
+                .get(&row)
+                .map(|l| l.iter().map(|&(s, e, _)| (s, e)).collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
         .collect();
     assert_eq!(tagged, vec![vec![], vec![(0, 13)], vec![(0, 7)]]);
 }
@@ -10448,7 +10490,10 @@ fn final_newline_save_document_text_eof_diagnostic_and_formatter_edit() {
         tmp.path().to_path_buf(),
         vec![diag(1, 0, 1, 0, DiagnosticSeverity::Error)],
     );
-    assert_eq!(d.diagnostic_spans[0], [(11, 12, DiagnosticSeverity::Error)]);
+    assert_eq!(
+        d.diagnostic_spans_for_test()[0],
+        [(11, 12, DiagnosticSeverity::Error)]
+    );
     assert_eq!(d.diagnostics_at(0, 11, Path::new("/tmp")).len(), 1);
 
     // Formatter span edit up to EOF keeps one newline, removing it works and undoes.
@@ -12905,6 +12950,61 @@ fn render_diff_in(
     ratatui::widgets::Widget::render(&mut t.editors[idx], area, &mut buf);
     let ed = &t.editors[idx];
     (buf, ed.last_inner, (ed.diff_prev_arrow, ed.diff_next_arrow))
+}
+
+/// #964: rendering a raw commit diff paints real hunk line numbers (122, not
+/// 12) in both gutters and paints commit / `diff --git` / `@@` metadata rows
+/// once as unnumbered banners instead of numbered duplicated file lines.
+#[test]
+fn render_diff_paints_real_hunk_line_numbers_and_unnumbered_banners() {
+    let raw = concat!(
+        "commit 1234567\n",
+        "Author: Alice\n",
+        "diff --git a/handlers.py b/handlers.py\n",
+        "@@ -119,4 +119,4 @@\n",
+        " def f41():\n",
+        "     x = 1\n",
+        " \n",
+        "-    return 41\n",
+        "+    return 41 * 2\n",
+    );
+    let mut ed = Editor::new();
+    ed.diff = Some(
+        crate::widgets::diff::DiffData::build_side_by_side_from_git_text(
+            PathBuf::from("handlers.py @ 1234567"),
+            raw,
+        ),
+    );
+    let area = Rect::new(0, 0, 100, 14);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
+    let inner = ed.last_inner;
+    let body_top = inner.y + 1;
+
+    // Row 0 of body: `commit 1234567` — unnumbered, not duplicated on right.
+    let commit_row = row_text(&buf, body_top, inner.x, inner.right());
+    assert_eq!(
+        commit_row.matches("commit 1234567").count(),
+        1,
+        "commit metadata must paint once as a banner, not twice: {commit_row:?}"
+    );
+    assert!(
+        !commit_row.trim_start().starts_with('1'),
+        "commit metadata must have no line number: {commit_row:?}"
+    );
+
+    // Row 2 of body: `diff --git` — unnumbered, not duplicated.
+    let file_row = row_text(&buf, body_top + 2, inner.x, inner.right());
+    assert_eq!(file_row.matches("diff --git").count(), 1, "{file_row:?}");
+    assert!(!file_row.trim_start().starts_with('3'), "{file_row:?}");
+
+    // Row 7 of body: changed line 122 (`return 41` -> `return 41 * 2`).
+    let changed_row = row_text(&buf, body_top + 7, inner.x, inner.right());
+    assert_eq!(
+        changed_row.matches("122").count(),
+        2,
+        "line 122 must appear in both left and right gutters: {changed_row:?}"
+    );
 }
 
 /// Croft Loch diff presentation (chrome header & hover arrows, soft row/intraline
@@ -18812,6 +18912,59 @@ fn server_fold_spans_replace_the_heuristics_until_the_buffer_moves() {
     assert_eq!(e.fold_range(4), None, "no indentation fallthrough");
     e.lines.push(String::from("tail"));
     assert_eq!(e.fold_range(0), Some((0, 2)), "stale spans ignored");
+}
+
+/// Moving adjacent collapsed LSP fold regions down and back up keeps `lsp_folds`
+/// sorted so binary-search lookups (`fold_range`, `is_foldable`, `fold_kind_at`)
+/// and `hidden_ranges` continue to find both regions.
+#[test]
+fn moving_collapsed_lsp_fold_regions_preserves_sorted_lookup_and_collapse() {
+    use crate::lsp::manager::{FoldRangeKind, FoldingRangeItem};
+    let mut e = editor_with("a0\n  a1\n  a2\nb0\n  b1\n  b2");
+    e.set_lsp_folds(vec![
+        FoldingRangeItem {
+            start_line: 0,
+            end_line: 2,
+            kind: FoldRangeKind::Region,
+        },
+        FoldingRangeItem {
+            start_line: 3,
+            end_line: 5,
+            kind: FoldRangeKind::Imports,
+        },
+    ]);
+    e.toggle_fold(0);
+    e.toggle_fold(3);
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(2));
+    assert!(e.is_line_hidden(4) && e.is_line_hidden(5));
+
+    // Move collapsed region (0..=2) down past collapsed region (3..=5).
+    e.cursor_row = 0;
+    e.move_lines_down();
+    assert_eq!(e.lines[0], "b0");
+    assert_eq!(e.lines[3], "a0");
+    assert_eq!(e.fold_range(0), Some((0, 2)));
+    assert_eq!(e.fold_range(3), Some((3, 5)));
+    assert!(e.is_foldable(0) && e.is_foldable(3));
+    assert_eq!(e.fold_kind_at(0), Some(FoldRangeKind::Imports));
+    assert_eq!(e.fold_kind_at(3), Some(FoldRangeKind::Region));
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(2));
+    assert!(e.is_line_hidden(4) && e.is_line_hidden(5));
+
+    // Moving back up takes the whole collapsed `a0..a2` region, not just `a0`.
+    e.move_lines_up();
+    assert_eq!(e.lines, vec!["a0", "  a1", "  a2", "b0", "  b1", "  b2"]);
+    assert_eq!(e.fold_range(0), Some((0, 2)));
+    assert_eq!(e.fold_range(3), Some((3, 5)));
+    assert!(e.is_line_hidden(1) && e.is_line_hidden(4));
+
+    // Also verify bounded ASCII prefix in `char_at` on mixed ASCII + Unicode line.
+    let mixed = editor_with("fn f() { /* café 🚀 */ }");
+    assert_eq!(mixed.char_at(0, 0), Some('f'));
+    assert_eq!(mixed.char_at(0, 7), Some('{'));
+    assert_eq!(mixed.char_at(0, 15), Some('é'));
+    assert_eq!(mixed.char_at(0, 17), Some('🚀'));
+    assert_eq!(mixed.char_at(0, 99), None);
 }
 
 /// Fold toggling (header & interior body snap), fold_all/unfold_all, rendered
