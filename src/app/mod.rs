@@ -1496,6 +1496,9 @@ struct RunningStatus {
 
 pub struct App {
     pub tree: FileTree,
+    /// Off-thread `fs::metadata` probe for Explorer symlinks (#985) so a link
+    /// pointing to a slow or hung mount never stalls startup or the UI thread.
+    tree_symlink_rx: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>>,
     pub search: SearchPanel,
     pub remote: RemotePanel,
     pub source_control: SourceControlPanel,
@@ -3802,7 +3805,8 @@ impl App {
         // and is safe even while another croft session is live: only processes
         // reparented to init are touched. See `crate::dap::reaper`.
         crate::dap::reaper::reap_orphaned_js_debug_async(std::time::Duration::ZERO);
-        let tree = FileTree::new(root.clone());
+        let tree = FileTree::new_deferred_symlinks(root.clone());
+        let tree_symlink_rx = Self::spawn_tree_symlink_probe(tree.take_pending_symlinks());
         let search = SearchPanel::new(root.clone());
         let remote = RemotePanel::new();
         let source_control = SourceControlPanel::new();
@@ -3976,6 +3980,7 @@ impl App {
         let terminal_restore_respawns = session.is_remote;
         let mut app = Self {
             tree,
+            tree_symlink_rx,
             search,
             remote,
             source_control,

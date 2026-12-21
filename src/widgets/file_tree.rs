@@ -50,6 +50,8 @@ use sticky::*;
 /// Link state captured while listing a folder, so redraw has no disk I/O.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkState {
+    /// Target metadata is still being resolved off the UI thread (#985).
+    Pending,
     Linked,
     Broken,
 }
@@ -224,10 +226,29 @@ pub struct FileTree {
     /// Dependencies). `Rect::default()` (zero width) when the panel is too
     /// narrow to paint it.
     pub header_views_btn: Rect,
+    /// When true, `read_entries` never blocks on `std::fs::metadata` for
+    /// symlinks; instead it queues their paths for a background probe so a
+    /// link to a slow or hung mount cannot stall startup or the UI thread
+    /// (#985).
+    defer_symlinks: bool,
+    pending_symlinks: std::cell::RefCell<BTreeSet<PathBuf>>,
+    symlink_cache: HashMap<PathBuf, (bool, LinkState)>,
 }
 
 impl FileTree {
     pub fn new(root: PathBuf) -> Self {
+        Self::new_inner(root, false)
+    }
+
+    /// Construct an Explorer tree whose symlink target checks are deferred off
+    /// the UI thread (#985). Callers drain queued links with
+    /// [`Self::take_pending_symlinks`] and apply results via
+    /// [`Self::apply_symlink_targets`].
+    pub fn new_deferred_symlinks(root: PathBuf) -> Self {
+        Self::new_inner(root, true)
+    }
+
+    fn new_inner(root: PathBuf, defer_symlinks: bool) -> Self {
         let mut tree = Self {
             root: root.clone(),
             root_paths_cache: vec![root.clone()],
@@ -265,6 +286,9 @@ impl FileTree {
             header_refresh_btn: Rect::default(),
             header_collapse_btn: Rect::default(),
             header_views_btn: Rect::default(),
+            defer_symlinks,
+            pending_symlinks: std::cell::RefCell::new(BTreeSet::new()),
+            symlink_cache: HashMap::new(),
         };
         tree.load_children(0);
         tree

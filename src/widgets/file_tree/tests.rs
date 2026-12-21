@@ -2060,3 +2060,71 @@ fn explorer_lists_symlinked_dirs_as_expandable_marks_links_and_survives_cycles()
         "broken symlink row must show link indicator: {rendered}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn deferred_symlinks_resolve_off_startup_and_resort_promoted_dirs() {
+    use std::os::unix::fs::symlink;
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("alpha.txt"), "a\n").unwrap();
+    symlink(&shared, root.join("z_shared")).unwrap();
+    symlink(root.join("alpha.txt"), root.join("b_link.txt")).unwrap();
+    symlink(outer.path().join("missing"), root.join("c_broken.txt")).unwrap();
+
+    let mut tree = FileTree::new_deferred_symlinks(root.clone());
+    let pending = tree.take_pending_symlinks();
+    assert_eq!(pending.len(), 3);
+    assert!(!tree.has_pending_symlinks());
+
+    // Before background results land, symlink rows are marked Pending and not dirs.
+    let shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    assert!(!tree.nodes[shared_pos].is_dir);
+    assert_eq!(tree.nodes[shared_pos].symlink, Some(LinkState::Pending));
+
+    // Keep selection on `alpha.txt` across the promotion re-sort.
+    let alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    tree.select(alpha_pos);
+
+    let resolved: Vec<(PathBuf, Option<bool>)> = pending
+        .into_iter()
+        .map(|p| (p.clone(), std::fs::metadata(&p).ok().map(|m| m.is_dir())))
+        .collect();
+    assert!(tree.apply_symlink_targets(&resolved));
+
+    // `z_shared` is promoted to a directory and sorted ahead of `alpha.txt`,
+    // while selection follows `alpha.txt`.
+    let new_shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    let new_alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    assert!(tree.nodes[new_shared_pos].is_dir);
+    assert_eq!(tree.nodes[new_shared_pos].symlink, Some(LinkState::Linked));
+    assert!(new_shared_pos < new_alpha_pos);
+    assert_eq!(tree.selected_path(), Some(root.join("alpha.txt").as_path()));
+
+    let broken_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("c_broken.txt"))
+        .unwrap();
+    assert!(!tree.nodes[broken_pos].is_dir);
+    assert_eq!(tree.nodes[broken_pos].symlink, Some(LinkState::Broken));
+}
