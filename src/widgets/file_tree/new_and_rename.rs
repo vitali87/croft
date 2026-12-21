@@ -132,6 +132,68 @@ pub fn create_file_in(root: &Path, parent: &Path, name: &str) -> std::io::Result
     Ok(target)
 }
 
+/// Atomically move `from` to `to` without replacing an existing entry (#969).
+/// Used for ordinary renames and nested moves so a concurrent writer creating
+/// `to` after [`rename_target`] cannot be overwritten.
+pub(super) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from_c = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| invalid("path cannot contain NUL"))?;
+        let to_c = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| invalid("path cannot contain NUL"))?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                from_c.as_ptr(),
+                libc::AT_FDCWD,
+                to_c.as_ptr(),
+                libc::RENAME_NOREPLACE as libc::c_uint,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let unsupported = matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+        );
+        if !unsupported {
+            return Err(if err.kind() == std::io::ErrorKind::AlreadyExists {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", to.display()),
+                )
+            } else {
+                err
+            });
+        }
+    }
+    if !std::fs::symlink_metadata(from)?.is_dir() {
+        std::fs::hard_link(from, to)?;
+        if let Err(err) = std::fs::remove_file(from) {
+            let _ = std::fs::remove_file(to);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(to) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already exists", to.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(from, to),
+        Err(e) => Err(e),
+    }
+}
+
 /// Rename the entry at `old_path` to a relative path within `root`. Validates
 /// `new_name` via `validate_new_name`, refuses to overwrite an existing
 /// entry, and returns the new absolute path on success. A no-op rename
@@ -140,8 +202,18 @@ pub fn create_file_in(root: &Path, parent: &Path, name: &str) -> std::io::Result
 pub fn rename_in(root: &Path, old_path: &Path, new_name: &str) -> std::io::Result<PathBuf> {
     let target = rename_target(root, old_path, new_name)?;
     if target != old_path {
+        let parent = old_path
+            .parent()
+            .ok_or_else(|| invalid("missing source folder"))?;
+        let leaf = new_name.trim().rsplit('/').next().unwrap_or_default();
+        let case_only =
+            target.parent() == Some(parent) && is_case_only_respelling(parent, old_path, leaf);
         std::fs::create_dir_all(target.parent().expect("validated relative path"))?;
-        std::fs::rename(old_path, &target)?;
+        if case_only {
+            std::fs::rename(old_path, &target)?;
+        } else {
+            rename_noreplace(old_path, &target)?;
+        }
     }
     Ok(target)
 }
