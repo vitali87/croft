@@ -3122,7 +3122,17 @@ fn full_screen_resize_handles_eviction_and_ris_reset() {
 /// original pane has closed.
 #[test]
 fn capture_jump_reveals_folded_pane_and_falls_back_when_pane_closed() {
-    let (_tmp, mut app, _term) = app_with_terminal_panes(3);
+    let (tmp, mut app, mut term) = app_with_terminal_panes(3);
+    // Silent child so no live shell prompt lands on the cursor row and shifts
+    // `feed_bytes_for_test` output off column 0, where `find_captured_line`
+    // matches by prefix (#1450).
+    app.terminals[1] = crate::widgets::terminal::PtyTerminal::new_running(
+        "/bin/sh",
+        &[String::from("-c"), String::from("exec sleep 60")],
+        tmp.path(),
+    )
+    .unwrap();
+    term.draw(|f| app.render(f)).unwrap();
     let pid = app.terminals[1]
         .shell_pid()
         .expect("a real shell to key on");
