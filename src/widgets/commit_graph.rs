@@ -300,7 +300,7 @@ impl CommitGraphPanel {
             cx.theme,
             !self.collapsed,
             "COMMITS",
-            Vec::new(),
+            &[],
             // With the keys but no row to pick, the header shows them.
             crate::widgets::hover::contains(header_row, cx.pointer)
                 || (self.has_keys && (self.collapsed || self.rows.is_empty())),

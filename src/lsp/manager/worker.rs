@@ -58,7 +58,13 @@ pub(super) async fn worker_loop(
                 path,
                 text,
                 language,
-            } => state.open_doc_with_language(path, text, language).await,
+                edit_seq,
+                epoch,
+            } => {
+                state
+                    .open_doc_with_seq(path, text, language, edit_seq, epoch)
+                    .await
+            }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::AllowEslint { project, lang } => {
                 state.enable_eslint(project, lang).await;
@@ -226,7 +232,12 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
-            Cmd::ChangeDoc { path, text } => state.change_doc(path, text).await,
+            Cmd::ChangeDoc {
+                path,
+                text,
+                edit_seq,
+                epoch,
+            } => state.change_doc_with_seq(path, text, edit_seq, epoch).await,
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => state.close_doc(path).await,
             Cmd::RequestCompletion {

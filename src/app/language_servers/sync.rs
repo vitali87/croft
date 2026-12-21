@@ -244,7 +244,7 @@ impl App {
         ) in to_send
         {
             if is_open {
-                lsp.open_doc_with_language(path.clone(), text, manual.then_some(lang));
+                lsp.open_doc_with_language(path.clone(), text, manual.then_some(lang), Some(seq));
                 // Paint the visible lines first: ty answers a viewport range
                 // query in tens of ms even on a cold workspace, so on-screen
                 // code colours immediately while the full request fills in the
@@ -273,7 +273,7 @@ impl App {
                 lsp.request_folding_ranges(path.clone(), seq);
                 lsp.request_document_colors(path.clone(), seq);
             } else {
-                lsp.change_doc(path.clone(), text);
+                lsp.change_doc_seq(path.clone(), text, seq);
                 #[cfg(not(test))]
                 {
                     // Debounce heavy whole-document decoration requests during
