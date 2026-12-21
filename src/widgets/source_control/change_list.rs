@@ -158,9 +158,12 @@ impl SourceControlPanel {
     /// cut it short with `…`.
     pub fn clipped_path_at_y(&self, y: u16) -> Option<String> {
         let idx = self.entry_at_y(y)?;
-        self.clipped
-            .contains(&idx)
-            .then(|| self.entries[idx].path.trim_end_matches('/').to_string())
+        if !self.clipped.contains(&idx) {
+            return None;
+        }
+        self.entries
+            .get(idx)
+            .map(|e| e.path.trim_end_matches('/').to_string())
     }
 
     pub fn entry_at_y(&self, y: u16) -> Option<usize> {

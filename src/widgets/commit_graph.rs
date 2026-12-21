@@ -108,6 +108,7 @@ impl CommitGraphPanel {
         // the history (a reset, a rebase) leaves nothing picked.
         self.selected =
             picked.and_then(|hash| self.rows.iter().position(|r| r.commit.hash == hash));
+        self.clipped.clear();
     }
 
     /// The history row of the commit the keyboard or a click picked.
@@ -180,6 +181,7 @@ impl CommitGraphPanel {
 
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.clipped.clear();
         self.loaded = false;
         self.scroll = 0;
         self.selected = None;
@@ -246,9 +248,10 @@ impl CommitGraphPanel {
     /// cut its row short with `…`.
     pub fn clipped_subject_at_y(&self, y: u16) -> Option<String> {
         let i = self.row_index_at(y)?;
-        self.clipped
-            .contains(&i)
-            .then(|| self.rows[i].commit.summary.clone())
+        if !self.clipped.contains(&i) {
+            return None;
+        }
+        self.rows.get(i).map(|r| r.commit.summary.clone())
     }
 
     /// Map a click row to the commit it lands on.
@@ -545,6 +548,8 @@ mod tests {
             Some(long.summary.as_str())
         );
         assert_eq!(p.clipped_subject_at_y(3), None);
+        p.clear();
+        assert_eq!(p.clipped_subject_at_y(2), None);
     }
 
     #[test]
