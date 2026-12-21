@@ -3289,6 +3289,120 @@ fn workspace_apply_edit_accepts_final_newline_eof_row_and_rejects_stale_queued_c
     );
     assert_eq!(fresh.try_recv(), Ok(Ok(())));
     assert_eq!(app.editor.document_text(), "x = 3;\n");
+
+    // Sequence-less replacement (e.g. sync_approval_check sending proposal
+    // text via change_doc) invalidates editor correspondence so both
+    // versioned and unversioned edits are refused until sequence-aware sync.
+    let current_seq = app.editor.edit_seq;
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(2), Some(current_seq), Some(current_seq));
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .change_doc(path.clone(), String::from("let temp = 2;\n"));
+    for ver in [json!(2), json!(null)] {
+        let mut held = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "y"
+                }]
+            }]),
+        );
+        assert!(
+            held.try_recv().unwrap().is_err(),
+            "edit with version={ver} must be refused while sequence-less change_doc holds the doc"
+        );
+        assert_eq!(app.editor.document_text(), "x = 3;\n");
+    }
+}
+
+#[test]
+fn rename_response_with_file_rename_applies_text_and_resource_operations() {
+    use serde_json::json;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let foo = root.join("foo.rs");
+    let bar = root.join("bar.rs");
+    std::fs::write(&foo, "pub fn hi() {}\n").unwrap();
+    let mut app = app_with_open_file(&root, "lib.rs", "mod foo;\n");
+    let lib = root.join("lib.rs");
+    let baseline = app.edit_seqs_in_every_group();
+    let edit: lsp_types::WorkspaceEdit = serde_json::from_value(json!({
+        "documentChanges": [
+            {
+                "textDocument": {"uri": lsp_types::Url::from_file_path(&lib).unwrap(), "version": null},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}},
+                    "newText": "bar"
+                }]
+            },
+            {
+                "kind": "rename",
+                "oldUri": lsp_types::Url::from_file_path(&foo).unwrap(),
+                "newUri": lsp_types::Url::from_file_path(&bar).unwrap()
+            }
+        ]
+    }))
+    .unwrap();
+    let ops = crate::lsp::manager::parse_workspace_edit_ops(&edit);
+    app.submit_server_edit(
+        String::from("rust-analyzer"),
+        Some(String::from("Rename")),
+        ops,
+        crate::app::language_servers::EditOrigin::Rename { baseline },
+    );
+    // Confirm the file rename in the picker.
+    let picker = app.list_picker.as_mut().expect("file rename confirmation");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert!(!foo.exists(), "old module file should be moved");
+    assert_eq!(std::fs::read_to_string(&bar).unwrap(), "pub fn hi() {}\n");
+    assert_eq!(app.editor.document_text(), "mod bar;\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_rename_overwrite_preserves_source_permissions_and_avoids_partial_writes() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let secret = root.join("secret.txt");
+    let public = root.join("public.txt");
+    std::fs::write(&secret, "top-secret\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&public, "old-public\n").unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    let mut rx = server_file_changes(
+        &mut app,
+        json!([{
+            "kind": "rename",
+            "oldUri": lsp_types::Url::from_file_path(&secret).unwrap(),
+            "newUri": lsp_types::Url::from_file_path(&public).unwrap(),
+            "options": {"overwrite": true}
+        }]),
+    );
+    let picker = app.list_picker.as_mut().expect("rename overwrite prompt");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert!(!secret.exists());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "top-secret\n");
+    let mode = std::fs::metadata(&public).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "overwritten destination must keep 0600 source permissions, got {mode:o}"
+    );
 }
 
 #[cfg(unix)]

@@ -463,6 +463,9 @@ pub(super) struct DocumentSyncState {
     pub(super) wire_version: Option<i32>,
     pub(super) synced_seq: Option<u64>,
     pub(super) queued_seq: Option<u64>,
+    /// True when sequence-less `open_doc` / `change_doc` (such as an approval
+    /// proposal check) replaced the server's text without an editor `edit_seq`.
+    pub(super) untracked: bool,
 }
 
 /// Per-language support for the optional, capability-gated navigation methods,
