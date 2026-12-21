@@ -153,6 +153,14 @@ impl App {
         }
 
         if let Ok(ops) = item.edits {
+            // A non-primary split holds its document on the server at the
+            // sentinel sequence used by send_format_target_text. Its own
+            // editor sequence was checked above, including after resolve.
+            let sent_seq = if self.format_request_held_path.as_ref() == Some(&save.path) {
+                u64::MAX
+            } else {
+                save.seq
+            };
             let mut spans = Vec::new();
             let mut valid = true;
             for op in ops {
@@ -162,12 +170,9 @@ impl App {
                         version,
                         edits,
                     } if paths_match(&path, &save.path)
-                        && version.is_none_or(|v| {
-                            self.lsp
-                                .manager
-                                .as_ref()
-                                .and_then(|lsp| lsp.document_version(&save.path))
-                                == Some(v)
+                        && self.lsp.manager.as_ref().is_some_and(|lsp| match version {
+                            Some(v) => lsp.document_version_matches(&save.path, v, sent_seq),
+                            None => !lsp.has_pending_doc_sync(&save.path, sent_seq),
                         }) =>
                     {
                         spans.extend(edits)
@@ -188,7 +193,10 @@ impl App {
                 && !spans.is_empty()
                 && self
                     .find_open_tab_for_format(&save.path, target)
-                    .is_some_and(|tab| super::server_edits::validate(&tab.lines, &spans).is_ok())
+                    .is_some_and(|tab| {
+                        super::server_edits::validate(&tab.lines, tab.sends_final_newline(), &spans)
+                            .is_ok()
+                    })
             {
                 self.apply_format_edits_to_open_tab(&save.path, target, &spans);
             }
