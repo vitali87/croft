@@ -255,6 +255,10 @@ fn run_bridge(
     let _ = reader.join();
 }
 
+/// Bound the work done between input polls, even when a kernel is
+/// producing output faster than the UI can draw it (#971).
+const MAX_EVENTS_PER_TICK: usize = 2048;
+
 /// A notebook's kernel, the cells it still owes answers for, and events
 /// that arrived while the notebook was not the active tab.
 pub struct NotebookRun {
@@ -264,6 +268,10 @@ pub struct NotebookRun {
     /// can still be updated from a later cell (#1475).
     finished: Vec<(String, CellRef)>,
     backlog: Vec<Event>,
+    /// Only reused while the same tab still holds the exact revision
+    /// produced by the last batch. Undo, raw edits and reopen invalidate it.
+    parsed: Option<((u64, u64), Value)>,
+    last_stream: Option<std::time::Instant>,
     /// The kernel's display name, once it is up.
     pub kernel: Option<String>,
     /// Set when the notebook's kernel is not installed: the cells sent so
@@ -282,6 +290,8 @@ impl NotebookRun {
             pending: Vec::new(),
             finished: Vec::new(),
             backlog: Vec::new(),
+            parsed: None,
+            last_stream: None,
             kernel: None,
             choice: None,
             ended: false,
@@ -330,6 +340,8 @@ impl NotebookRun {
         self.kernel = None;
         self.choice = None;
         self.backlog.clear();
+        self.parsed = None;
+        self.last_stream = None;
         for (id, cell) in &self.pending {
             self.session.send(Request::Execute {
                 id: id.clone(),
@@ -356,18 +368,63 @@ impl NotebookRun {
         self.pending.iter().map(|(_, c)| c.index).collect()
     }
 
-    /// Take what the kernel has said since the last call.
+    /// Take a bounded batch from the bridge. Let adjacent stream packets
+    /// accumulate briefly to avoid an undo snapshot per print. A full batch,
+    /// completion, clear or other control event never waits for this timer.
     pub fn collect(&mut self) -> bool {
-        let fresh = self.session.try_events();
-        let any = !fresh.is_empty() || !self.backlog.is_empty();
-        self.backlog.extend(fresh);
-        any
+        let room = MAX_EVENTS_PER_TICK.saturating_sub(self.backlog.len());
+        self.backlog
+            .extend(self.session.events.try_iter().take(room));
+        if self.backlog.is_empty() {
+            return false;
+        }
+        let streams = self.backlog.iter().all(|event| {
+            matches!(event, Event::Output { output, .. } if output["output_type"] == "stream")
+        });
+        if streams
+            && self.backlog.len() < MAX_EVENTS_PER_TICK
+            && self
+                .last_stream
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100))
+        {
+            return false;
+        }
+        self.last_stream = streams.then(std::time::Instant::now);
+        true
     }
 
-    /// Fold the collected events into the notebook's `text`. Returns the
-    /// new text when a cell changed, and lines worth showing the user.
-    pub fn fold(&mut self, text: &str) -> (Option<String>, Vec<String>) {
-        let mut doc = text.to_string();
+    /// Take the last parsed document if the editor still has its exact
+    /// contents. Invalid JSON discards output edits, but lifecycle messages
+    /// still settle pending runs just as they did before batching.
+    pub fn document(&mut self, revision: (u64, u64), load: impl FnOnce() -> String) -> Value {
+        if let Some((saved, doc)) = self.parsed.take()
+            && saved == revision
+        {
+            return doc;
+        }
+        serde_json::from_str(&load()).unwrap_or(Value::Null)
+    }
+
+    /// The editor text is always current. Release the extra copy once the
+    /// last queued cell has completed.
+    pub fn remember(&mut self, revision: (u64, u64), doc: Value) {
+        if !self.pending.is_empty() && !doc.is_null() {
+            self.parsed = Some((revision, doc));
+        }
+    }
+
+    /// Clear the old outputs of Run All in one edit.
+    pub fn begin_cells(doc: &mut Value, cells: &[CellRef]) -> bool {
+        let mut changed = false;
+        for cell in cells {
+            changed |= apply_value(doc, cell, CellEdit::Begin);
+        }
+        changed
+    }
+
+    /// Fold a batch into a single parsed notebook. No serialization while
+    /// walking the events, including Run All and display updates (#971).
+    pub fn fold_into(&mut self, doc: &mut Value) -> (bool, Vec<String>) {
         let mut changed = false;
         let mut notes = Vec::new();
         for event in std::mem::take(&mut self.backlog) {
@@ -384,10 +441,7 @@ impl NotebookRun {
                         // start now and their old outputs go now: a kernel
                         // that never starts leaves them as they were (#878).
                         for (_, cell) in &self.pending {
-                            if let Some(next) = apply(&doc, cell, CellEdit::Begin) {
-                                doc = next;
-                                changed = true;
-                            }
+                            changed |= apply_value(doc, cell, CellEdit::Begin);
                         }
                     }
                     notes.push(format!("Kernel ready: {display}"));
@@ -430,17 +484,13 @@ impl NotebookRun {
                 Event::Output { id, output } => (id, CellEdit::Output(output)),
                 Event::Clear { id } => (id, CellEdit::Clear),
                 Event::Update { id, index, output } => {
-                    let cell = self
+                    if let Some((_, cell)) = self
                         .pending
                         .iter()
                         .chain(&self.finished)
                         .find(|(p, _)| *p == id)
-                        .map(|(_, c)| c.clone());
-                    if let Some(next) =
-                        cell.and_then(|cell| apply(&doc, &cell, CellEdit::Replace(index, output)))
                     {
-                        doc = next;
-                        changed = true;
+                        changed |= apply_value(doc, cell, CellEdit::Replace(index, output));
                     }
                     continue;
                 }
@@ -453,20 +503,24 @@ impl NotebookRun {
             let Some(pos) = self.pending.iter().position(|(p, _)| *p == id) else {
                 continue;
             };
-            let cell = if matches!(edit, CellEdit::Done(_)) {
+            let done = matches!(edit, CellEdit::Done(_));
+            changed |= apply_value(doc, &self.pending[pos].1, edit);
+            if done {
                 let (id, cell) = self.pending.remove(pos);
                 self.forget_finished(&cell);
-                self.finished.push((id, cell.clone()));
-                cell
-            } else {
-                self.pending[pos].1.clone()
-            };
-            if let Some(next) = apply(&doc, &cell, edit) {
-                doc = next;
-                changed = true;
+                self.finished.push((id, cell));
             }
         }
-        (changed.then_some(doc), notes)
+        (changed, notes)
+    }
+
+    /// Fold a batch in a text fixture, returning the replacement text
+    /// only if the kernel changed the document.
+    #[cfg(test)]
+    fn fold(&mut self, text: &str) -> (Option<String>, Vec<String>) {
+        let mut doc = serde_json::from_str(text).unwrap_or(Value::Null);
+        let (changed, notes) = self.fold_into(&mut doc);
+        (changed.then(|| render(&doc)), notes)
     }
 }
 
@@ -640,18 +694,52 @@ pub enum CellEdit {
     Done(Option<u64>),
 }
 
-/// `doc_text` with `edit` applied to `cell`, or `None` when the cell can no
-/// longer be found (deleted mid-run) or the buffer is not valid JSON.
-pub fn apply(doc_text: &str, cell: &CellRef, edit: CellEdit) -> Option<String> {
-    let mut doc: Value = serde_json::from_str(doc_text).ok()?;
-    let cells = doc.get_mut("cells")?.as_array_mut()?;
+/// Append `incoming` stream text onto a coalesced nbformat `text` line array,
+/// joining partial lines that did not end with `\n` (#971).
+fn append_stream_text(dest: &mut Value, incoming: &str) {
+    if !dest.is_array() {
+        let existing = joined(dest);
+        *dest = lines_of(&existing);
+    }
+    let Some(arr) = dest.as_array_mut() else {
+        return;
+    };
+    if incoming.is_empty() {
+        return;
+    }
+    let mut chunks = incoming.split_inclusive('\n');
+    if let Some(first) = chunks.next() {
+        if let Some(Value::String(last)) = arr.last_mut()
+            && !last.ends_with('\n')
+        {
+            last.push_str(first);
+        } else {
+            arr.push(Value::String(first.to_string()));
+        }
+    }
+    for chunk in chunks {
+        arr.push(Value::String(chunk.to_string()));
+    }
+}
+
+/// Apply `edit` in place to an already-parsed notebook [`Value`] (#971).
+/// Returns `true` when the target code cell was found and updated.
+fn apply_value(doc: &mut Value, cell: &CellRef, edit: CellEdit) -> bool {
+    let Some(cells) = doc.get_mut("cells").and_then(Value::as_array_mut) else {
+        return false;
+    };
     let at = match &cell.cell_id {
-        Some(id) => cells.iter().position(|c| c["id"] == id.as_str())?,
+        Some(id) => match cells.iter().position(|c| c["id"] == id.as_str()) {
+            Some(pos) => pos,
+            None => return false,
+        },
         None => cell.index,
     };
-    let target = cells.get_mut(at)?.as_object_mut()?;
+    let Some(target) = cells.get_mut(at).and_then(Value::as_object_mut) else {
+        return false;
+    };
     if target.get("cell_type").and_then(Value::as_str) != Some("code") {
-        return None;
+        return false;
     }
     let outputs = target
         .entry("outputs")
@@ -663,16 +751,33 @@ pub fn apply(doc_text: &str, cell: &CellRef, edit: CellEdit) -> Option<String> {
         }
         CellEdit::Output(output) => {
             if let Some(list) = outputs.as_array_mut() {
-                list.push(stored(output));
+                if output["output_type"] == "stream"
+                    && let Some(name) = output["name"].as_str()
+                    && let Some(last) = list.last_mut()
+                    && last["output_type"] == "stream"
+                    && last["name"] == name
+                {
+                    let text = &output["text"];
+                    if let Some(chunk) = text.as_str() {
+                        append_stream_text(&mut last["text"], chunk);
+                    } else {
+                        append_stream_text(&mut last["text"], &joined(text));
+                    }
+                } else {
+                    list.push(stored(output));
+                }
             }
         }
         CellEdit::Replace(index, output) => {
             // Only the display's data and metadata change, as in Jupyter:
             // an `execute_result` keeps its type and execution count.
-            let slot = outputs
+            let Some(slot) = outputs
                 .as_array_mut()
                 .and_then(|list| list.get_mut(index))
-                .and_then(Value::as_object_mut)?;
+                .and_then(Value::as_object_mut)
+            else {
+                return false;
+            };
             let mut output = stored(output);
             for field in ["data", "metadata"] {
                 slot.insert(field.into(), output[field].take());
@@ -686,12 +791,20 @@ pub fn apply(doc_text: &str, cell: &CellRef, edit: CellEdit) -> Option<String> {
             );
         }
     }
-    Some(render(&doc))
+    true
+}
+
+/// `doc_text` with `edit` applied to `cell`, or `None` when the cell can no
+/// longer be found (deleted mid-run) or the buffer is not valid JSON.
+#[cfg(test)]
+pub fn apply(doc_text: &str, cell: &CellRef, edit: CellEdit) -> Option<String> {
+    let mut doc: Value = serde_json::from_str(doc_text).ok()?;
+    apply_value(&mut doc, cell, edit).then(|| render(&doc))
 }
 
 /// One-space indentation, sorted keys and a trailing newline: nbformat's
 /// own layout, so a notebook Jupyter wrote keeps its shape.
-fn render(doc: &Value) -> String {
+pub fn render(doc: &Value) -> String {
     let mut out = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
     let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
@@ -925,7 +1038,7 @@ mod tests {
         ));
     }
 
-    /// `NotebookRun::fold` writes outputs, settles restarts, keeps cells on missing kernels, and marks failed or exited kernels ended (#878, #1377).
+    /// `NotebookRun::fold_into` writes outputs, settles restarts, keeps cells on missing kernels, and marks failed or exited kernels ended (#878, #1377).
     #[test]
     fn notebook_run_lifecycle_fold_restart_and_errors() {
         let ready = || Event::Ready {
@@ -1523,5 +1636,114 @@ class KernelManager:
             "{events:?}"
         );
         assert_eq!(done_status(&events, "a").as_deref(), Some("ok"));
+    }
+
+    /// #971: thousands of streamed `print(..., flush=True)` outputs coalesce
+    /// into a single stream entry in one parse/serialize pass (keeping
+    /// `update_display_data` indices aligned and avoiding O(n²) re-parsing).
+    #[test]
+    fn streamed_outputs_coalesce_in_place_and_keep_display_indices_aligned() {
+        let mut run = run_without_kernel();
+        let cell = code_cell(NB, 1).unwrap();
+        let doc = apply(NB, &cell, CellEdit::Begin).unwrap();
+        run.execute(cell);
+        let id = run.pending[0].0.clone();
+
+        // Simulate 2,000 stdout stream chunks (including partial lines without
+        // trailing `\n`), followed by stderr, followed by an updatable display.
+        let mut events = Vec::with_capacity(2_005);
+        for i in 0..2_000 {
+            let text = if i % 2 == 0 {
+                format!("{i}:")
+            } else {
+                String::from("ok\n")
+            };
+            events.push(Event::Output {
+                id: id.clone(),
+                output: serde_json::json!({
+                    "output_type": "stream",
+                    "name": "stdout",
+                    "text": text,
+                }),
+            });
+        }
+        events.push(Event::Output {
+            id: id.clone(),
+            output: serde_json::json!({
+                "output_type": "stream",
+                "name": "stderr",
+                "text": "warn\n",
+            }),
+        });
+        events.push(Event::Output {
+            id: id.clone(),
+            output: display("step 0"),
+        });
+
+        // First tick. The application will save this state to the buffer,
+        // then keep the parsed copy while the revision is current.
+        run.backlog = events;
+        let mut mid = run.document((9, 0), || doc);
+        assert!(run.fold_into(&mut mid).0);
+        let cached_outputs = mid["cells"][1]["outputs"].as_array().unwrap();
+        assert_eq!(
+            cached_outputs.len(),
+            3,
+            "stdout coalesced into 1 entry + stderr + display: {cached_outputs:?}"
+        );
+        assert_eq!(cached_outputs[0]["text"].as_array().unwrap().len(), 1_000);
+        assert_eq!(cached_outputs[0]["text"][0], "0:ok\n");
+        assert_eq!(cached_outputs[0]["text"][999], "1998:ok\n");
+
+        run.remember((9, 1), mid);
+        // Tick 2 updates the display at its coalesced index.
+        run.backlog = vec![
+            Event::Update {
+                id: id.clone(),
+                index: 2,
+                output: display("step 100"),
+            },
+            Event::Done {
+                id,
+                execution_count: Some(1),
+                status: "ok".into(),
+            },
+        ];
+        let mut parsed = run.document((9, 1), || panic!("reparsed an unchanged notebook"));
+        assert!(run.fold_into(&mut parsed).0);
+        let outs = parsed["cells"][1]["outputs"].as_array().unwrap();
+        assert_eq!(outs.len(), 3);
+        assert_eq!(outs[2]["data"]["text/plain"][0], "step 100");
+        assert_eq!(parsed["cells"][1]["execution_count"], 1);
+    }
+
+    /// #971 + #1475: bridge keeps `display_id` output indices aligned with
+    /// croft's coalesced stream entries so `update_display_data` after many
+    /// `print` calls still replaces the right output.
+    #[test]
+    fn bridge_display_index_matches_coalesced_stream_outputs() {
+        if !crate::lsp::manager::is_on_path("python3") {
+            eprintln!("SKIPPED: python3 not on PATH");
+            return;
+        }
+        let s1 = serde_json::json!(["stream", {"name": "stdout", "text": "a\n"}]);
+        let s2 = serde_json::json!(["stream", {"name": "stdout", "text": "b\n"}]);
+        let s3 = serde_json::json!(["stream", {"name": "stdout", "text": "c\n"}]);
+        let a = emitting(
+            "a",
+            &[
+                s1,
+                s2,
+                s3,
+                iopub("display_data", "0%", Some("bar")),
+                iopub("update_display_data", "100%", Some("bar")),
+            ],
+        );
+        let (events, _) = bridge_against_fake(&[&a], false);
+        assert_eq!(
+            updates(&events),
+            vec![("a".into(), 1, "100%".into())],
+            "three consecutive stdout streams coalesce to index 0, so display lands at index 1: {events:?}"
+        );
     }
 }

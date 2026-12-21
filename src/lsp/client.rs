@@ -2265,7 +2265,7 @@ mod tests {
                 Vec::new(),
                 Default::default(),
             );
-            futures::executor::block_on(request(&mut router, method, serde_json::Value::Null))
+            block_on(request(&mut router, method, serde_json::Value::Null))
                 .unwrap_or_else(|e| panic!("{method} should be acknowledged: {e:?}"));
             for (idx, flag) in flags.iter().enumerate() {
                 assert_eq!(
@@ -2304,7 +2304,7 @@ mod tests {
         ] {
             notify(&mut router, method, json!({}));
         }
-        let value = futures::executor::block_on(request(
+        let value = block_on(request(
             &mut router,
             "workspace/workspaceFolders",
             serde_json::Value::Null,
@@ -2371,7 +2371,7 @@ mod tests {
         assert_eq!(titles, ["Update", "Ignore"]);
         reply.send(Some(actions[0].clone())).unwrap();
         assert_eq!(
-            futures::executor::block_on(answer).expect("answered"),
+            block_on(answer).expect("answered"),
             json!({ "title": "Update" })
         );
 
@@ -2382,7 +2382,7 @@ mod tests {
         );
         drop(rx.try_recv().expect("question forwarded"));
         assert_eq!(
-            futures::executor::block_on(dismissed).expect("answered"),
+            block_on(dismissed).expect("answered"),
             serde_json::Value::Null
         );
 
@@ -2409,7 +2409,7 @@ mod tests {
             other => panic!("expected ShowDocument, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "success": true })
         );
 
@@ -2436,7 +2436,7 @@ mod tests {
             other => panic!("expected ShowDocument, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "success": false })
         );
     }
@@ -2468,7 +2468,7 @@ mod tests {
             other => panic!("expected ApplyEdit, got {other:?}"),
         }
         assert_eq!(
-            futures::executor::block_on(reply).expect("answered"),
+            block_on(reply).expect("answered"),
             json!({ "applied": true })
         );
 
@@ -2483,7 +2483,7 @@ mod tests {
             }
             other => panic!("expected ApplyEdit, got {other:?}"),
         }
-        let val = futures::executor::block_on(reply).expect("answered");
+        let val = block_on(reply).expect("answered");
         assert_eq!(val["applied"], json!(false));
         assert_eq!(val["failureReason"], json!("outside workspace"));
 
@@ -2493,8 +2493,15 @@ mod tests {
             json!({ "edit": { "changes": {} } }),
         );
         drop(rx.try_recv().expect("forwarded"));
-        let val = futures::executor::block_on(reply).expect("answered");
+        let val = block_on(reply).expect("answered");
         assert_eq!(val["applied"], json!(false));
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build test tokio runtime")
+            .block_on(fut)
     }
 
     fn server_on_path(cmd: &str) -> bool {

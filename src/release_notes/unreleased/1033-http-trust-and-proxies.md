@@ -1,0 +1,1 @@
+fix: Apply the shared certificate store, `SSL_CERT_FILE` and proxy settings to model discovery, streaming, inline completions and webhooks. HTTP requests now explain certificate failures without exposing substituted URLs (#1033).

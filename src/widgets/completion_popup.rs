@@ -9,7 +9,7 @@ use ratatui::{
 };
 
 use crate::lsp::CompletionItem;
-use crate::widgets::surface;
+use crate::widgets::{popup_docs, surface};
 
 const MAX_VISIBLE_ITEMS: usize = 10;
 const MIN_WIDTH: u16 = 24;
@@ -45,25 +45,11 @@ fn fit(s: &str, max: u16) -> String {
     out
 }
 
-/// Documentation as the lines the details pane shows: Markdown's code
-/// fences dropped (their contents kept), trailing space trimmed, and runs
-/// of blank lines folded to one.
-fn doc_lines(doc: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for line in doc.lines() {
-        if line.trim_start().starts_with("```") {
-            continue;
-        }
-        let line = line.trim_end();
-        if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
-            continue;
-        }
-        out.push(line.to_string());
-    }
-    while out.last().is_some_and(|l| l.is_empty()) {
-        out.pop();
-    }
-    out
+/// Only parse the selected item. A list can contain thousands of items.
+struct Details {
+    item: usize,
+    theme: crate::theme::Theme,
+    rows: Vec<popup_docs::Row>,
 }
 
 pub struct CompletionPopup {
@@ -76,6 +62,7 @@ pub struct CompletionPopup {
     /// Black theme: gradient border + muted dark-teal selection instead of the
     /// legacy bright-blue. Set by the app before render from `popup_gradient`.
     pub theme: crate::theme::Theme,
+    docs: std::cell::RefCell<Option<Details>>,
 }
 
 impl CompletionPopup {
@@ -94,6 +81,7 @@ impl CompletionPopup {
             path,
             request_id,
             theme: crate::theme::Theme::default(),
+            docs: Default::default(),
         }
     }
 
@@ -220,28 +208,47 @@ impl CompletionPopup {
     /// What the details pane says about the selected item (#1527): its
     /// full detail (the signature a row may have cut), then its
     /// documentation. Empty when the item carries neither.
-    pub fn details_lines(&self) -> Vec<String> {
-        let Some(item) = self.selected_item() else {
+    fn details_lines(&self, inner_w: u16) -> Vec<Line<'static>> {
+        let Some(&index) = self.visible_indices().get(self.selected) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let item = &self.items[index];
+        let mut cache = self.docs.borrow_mut();
+        if let Some(c) = cache.as_ref()
+            && c.item == index
+            && c.theme == self.theme
+        {
+            return c.rows.iter().map(|r| r.line(self.theme, inner_w)).collect();
+        }
+        let mut rows = Vec::new();
         if let Some(detail) = item.detail.as_deref().map(str::trim)
             && !detail.is_empty()
         {
-            out.push(detail.to_string());
+            let style = match crate::theme::tones(self.theme) {
+                Some(t) => Style::default().fg(t.strong()),
+                None => Style::default()
+                    .fg(self.theme.ui(Color::Rgb(0xd0, 0xd6, 0xe0)))
+                    .add_modifier(Modifier::BOLD),
+            };
+            rows.push(popup_docs::Row::Body(Line::styled(
+                detail.to_string(),
+                style,
+            )));
         }
-        let doc = item
-            .documentation
-            .as_deref()
-            .map(doc_lines)
-            .unwrap_or_default();
-        if !doc.is_empty() {
-            if !out.is_empty() {
-                out.push(String::new());
+        if let Some(doc) = &item.documentation {
+            let body = popup_docs::parse(doc, self.theme, None);
+            if !rows.is_empty() && !body.is_empty() {
+                rows.push(popup_docs::Row::Rule);
             }
-            out.extend(doc);
+            rows.extend(body);
         }
-        out
+        let lines = rows.iter().map(|r| r.line(self.theme, inner_w)).collect();
+        *cache = Some(Details {
+            item: index,
+            theme: self.theme,
+            rows,
+        });
+        lines
     }
 
     /// Where the details pane goes beside the list drawn at `list`, as VS
@@ -249,17 +256,21 @@ impl CompletionPopup {
     /// or above the list; `None` when the selected item has nothing to show
     /// or there is no room.
     pub fn details_area_for(&self, list: Rect, viewport: Rect) -> Option<Rect> {
-        let lines = self.details_lines();
+        let lines = self.details_lines(1);
         if lines.is_empty() || list.width == 0 {
             return None;
         }
-        let content = lines.iter().map(|l| cells(l)).max().unwrap_or(0);
+        let content =
+            u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0)).unwrap_or(u16::MAX);
         let want = content
             .saturating_add(2)
             .clamp(DETAILS_MIN_WIDTH, DETAILS_MAX_WIDTH);
         let rows_at = |width: u16| -> u16 {
             let inner = width.saturating_sub(2).max(1);
-            let rows: u16 = lines.iter().map(|l| cells(l).div_ceil(inner).max(1)).sum();
+            let rows = ratatui::widgets::Paragraph::new(lines.clone())
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .line_count(inner);
+            let rows = u16::try_from(rows).unwrap_or(u16::MAX);
             rows.clamp(1, DETAILS_MAX_LINES).saturating_add(2)
         };
         let right_room = viewport.right().saturating_sub(list.right());
@@ -364,26 +375,7 @@ impl Widget for CompletionDetails<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let theme = self.popup.theme;
         let tones = crate::theme::tones(theme);
-        let mut lines: Vec<Line> = Vec::new();
-        for (i, l) in self.popup.details_lines().into_iter().enumerate() {
-            // The first line is the signature when the item has one.
-            let signature = i == 0
-                && self
-                    .popup
-                    .selected_item()
-                    .is_some_and(|it| it.detail.is_some());
-            // A `surfaces` theme ranks the two by ink, not weight: the
-            // signature strong, the docs in the hover's prose ink.
-            let style = match (tones, signature) {
-                (Some(t), true) => Style::default().fg(t.strong()),
-                (Some(t), false) => Style::default().fg(crate::widgets::hover_popup::prose_ink(t)),
-                (None, true) => Style::default()
-                    .fg(theme.ui(Color::Rgb(0xd0, 0xd6, 0xe0)))
-                    .add_modifier(Modifier::BOLD),
-                (None, false) => Style::default().fg(theme.ui(Color::Rgb(0xb0, 0xb8, 0xc8))),
-            };
-            lines.push(Line::from(Span::styled(l, style)));
-        }
+        let lines = self.popup.details_lines(area.width.saturating_sub(2));
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.ui(Color::Rgb(0x4e, 0x9a, 0xff))))
@@ -651,7 +643,10 @@ mod tests {
         CompletionItem {
             label: label.to_string(),
             detail: Some(detail.to_string()),
-            documentation: Some(doc.to_string()),
+            documentation: Some(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value: doc.to_string(),
+            }),
             ..Default::default()
         }
     }
@@ -920,17 +915,11 @@ mod tests {
     /// items show the selected entry's docs beside the list as selection moves.
     #[test]
     fn details_pane_renders_selected_docs_and_omits_empty_items() {
-        assert_eq!(
-            doc_lines("A.\n\n\n\n```py\nx = 1\n```\n\n"),
-            ["A.", "", "x = 1"]
-        );
-        assert!(doc_lines("").is_empty());
-
         let bare = popup(vec![item("alpha"), item("beta")], "");
         let bare_list = bare.area_for(VIEW);
         assert_eq!(bare_list.width, MIN_WIDTH);
         assert_eq!(bare.details_area_for(bare_list, VIEW), None);
-        assert!(bare.details_lines().is_empty());
+        assert!(bare.details_lines(1).is_empty());
 
         let mut p = popup(
             vec![
@@ -949,7 +938,10 @@ mod tests {
         assert_eq!(details.x, list.right(), "beside the list, to its right");
         assert_eq!(details.y, list.y);
         assert!(text.contains("leading and trailing"), "{text}");
-        assert!(text.contains("# Examples"), "{text}");
+        assert!(
+            text.contains("Examples") && !text.contains("# Examples"),
+            "{text}"
+        );
         assert!(!text.contains("```"), "{text}");
 
         p.move_down();
