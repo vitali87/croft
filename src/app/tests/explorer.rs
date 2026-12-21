@@ -456,6 +456,47 @@ fn explorer_context_menu_and_actions_cover_copy_find_terminal_side_and_linux_fol
     );
 }
 
+/// #1028 review fix: `open_file_to_side` never opens a stale disk copy beside
+/// an unsaved buffer — it focuses the live dirty tab when it is the only tab,
+/// and moves the live dirty tab into the side split when another tab remains.
+#[test]
+fn open_file_to_side_preserves_unsaved_buffer_without_opening_stale_disk_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("a.rs");
+    let b = root.join("b.rs");
+    std::fs::write(&a, "saved_a\n").unwrap();
+    std::fs::write(&b, "saved_b\n").unwrap();
+
+    let mut app = App::new(root).unwrap();
+    app.auto_save = false;
+    app.auto_save_on_focus_change = false;
+    app.editor.open_pinned(&a).unwrap();
+    app.editor.insert_str("UNSAVED ");
+    assert!(app.editor.dirty);
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+
+    // Sole tab in unsplit editor: focuses the existing dirty tab without
+    // opening a stale disk copy beside it.
+    app.open_file_to_side(a.clone());
+    assert!(!app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+
+    // With another tab open in the group, opening the dirty file to the side
+    // moves the live dirty buffer into the new split while keeping b.rs on the left.
+    app.editor.open_pinned(&b).unwrap();
+    assert_eq!(app.editor.path.as_deref(), Some(b.as_path()));
+    app.open_file_to_side(a.clone());
+    assert!(app.editor_layout.is_split());
+    assert_eq!(app.editor.path.as_deref(), Some(a.as_path()));
+    assert_eq!(app.editor.lines[0], "UNSAVED saved_a");
+    assert!(app.editor.dirty);
+    let left = app.editor_layout.inactive_groups().next().unwrap();
+    assert_eq!(left.path.as_deref(), Some(b.as_path()));
+}
+
 /// #1028: Explorer keyboard chords copy absolute/relative paths (single and
 /// multi-selection) and open Find in Folder.
 #[test]

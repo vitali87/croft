@@ -1977,9 +1977,75 @@ impl App {
         self.return_focus_for_closed_edit_waits();
     }
 
+    /// Locate an open dirty plain-text buffer tab matching `path` across all
+    /// editor groups, returning `(group_dfs_index, tab_index)`.
+    fn find_dirty_buffer_tab(&self, path: &Path) -> Option<(usize, usize)> {
+        let active_dfs = self.editor_layout.active_dfs_index();
+        if let Some(tab) = self.editor.find_buffer_tab(path)
+            && self.editor.editors[tab].dirty
+        {
+            return Some((active_dfs, tab));
+        }
+        for dfs in 0..self.editor_layout.leaf_count() {
+            if dfs == active_dfs {
+                continue;
+            }
+            if let Some(group) = self.editor_layout.group_ref_at_dfs(dfs)
+                && let Some(tab) = group.find_buffer_tab(path)
+                && group.editors[tab].dirty
+            {
+                return Some((dfs, tab));
+            }
+        }
+        None
+    }
+
     /// Open `path` in an adjacent editor group, creating a right-hand split if
     /// the editor is currently unsplit (VS Code's "Open to the Side", #1028).
+    /// When `path` already has an unsaved buffer open, moves or focuses that
+    /// live buffer instead of loading a stale disk copy beside it.
     pub(super) fn open_file_to_side(&mut self, path: PathBuf) {
+        if let Some((dirty_dfs, dirty_tab)) = self.find_dirty_buffer_tab(&path) {
+            if self.editor_layout.is_split() {
+                let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
+                let target = self
+                    .editor_layout
+                    .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
+                    .or_else(|| {
+                        self.editor_layout
+                            .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
+                    })
+                    .unwrap_or_else(|| {
+                        let active = self.editor_layout.active_dfs_index();
+                        let count = self.editor_layout.leaf_count();
+                        (active + 1) % count
+                    });
+                let active_dfs = self.editor_layout.active_dfs_index();
+                if active_dfs != dirty_dfs {
+                    let current = std::mem::take(&mut self.editor);
+                    self.editor = self.editor_layout.refocus_to_dfs(current, dirty_dfs);
+                }
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if dirty_dfs != target && self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(Some(target), editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            } else {
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(None, editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            }
+            self.sync_run_debug_if_file_changed();
+            self.sync_open_file_poll_mtime();
+            self.status = self.editor.status.clone();
+            return;
+        }
         if self.editor_layout.is_split() {
             let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
             let target = self
