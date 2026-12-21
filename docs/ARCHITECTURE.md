@@ -432,13 +432,13 @@ src/
 │   │   ├── navigation.rs        going to code: definition, declaration, type definition, implementation, references, and the call and type hierarchies
 │   │   ├── rename.rs            renaming: rename and prepare rename, and the edits servers make when files are renamed
 │   │   ├── semantic_tokens.rs   semantic tokens: whole-document and range requests, the server's legend, and turning its token stream into the editor's batches
-│   │   ├── servers.rs           running the servers: starting the ones a file needs, pre-warming the workspace, restarting a server that died, swapping in a new registry, and which server serves a document
+│   │   ├── servers.rs           running the servers: sharing one client set per matching language family and project root, pre-warming the workspace, restarting a server that died, swapping in a new registry, and which server serves a document
 │   │   ├── symbols.rs           symbols: a document's outline, and workspace symbol search
 │   │   ├── tests.rs             the language-server manager's own tests
 │   │   ├── text_ranges.rs       ranges a server reports around the caret: occurrences of the symbol, linked editing ranges, and the selection ranges that expand and shrink a selection
 │   │   ├── worker.rs            the worker loop: the manager's thread that takes each command and routes it to the servers
 │   ├── manifest.rs           declarative `extension.toml` loader for the extension system: parses a manifest's `[[languages]]`, `[[language_servers]]`, `[[themes]]`, `[[debug_adapters]]`, `[[test_runners]]`, `[[mcp_servers]]`, `[[commands]]` and `[[viewers]]` blocks
-│   ├── registry.rs      ServerRegistry (language -> ordered servers); built from the bundled manifests in assets/extensions/* plus user-installed extensions, instead of hardcoding configs
+│   ├── registry.rs      ServerRegistry (language -> ordered servers), sharing a family only when all server configurations agree; built from the bundled manifests in assets/extensions/* plus user-installed extensions, instead of hardcoding configs
 │   ├── runtime.rs       Tokio runtime owned by the LSP manager
 │   ├── semantic_cache.rs content-keyed disk cache of semantic-token batches at `~/.croft/sem-cache`; a batch is applied or stored only while its `seq` still matches the live buffer, so a stale reply is never decoded over rewritten lines
 │   ├── trace.rs         raw JSON-RPC trace tee (OUTPUT panel RPC toggle): TraceRead/TraceWrite wrap a server's stdio and, only while tracing is enabled, reassemble Content-Length frames each way into the server's "<name> (trace)" channel (Zed's RPC-messages equivalent)

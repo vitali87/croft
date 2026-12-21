@@ -233,7 +233,9 @@ fn recorder_script(prefix: &str) -> String {
 log = open(sys.argv[1], "a")
 while (msg := read_msg()) is not None:
     method = msg.get("method", "")
-    if method == "textDocument/didSave":
+    if method == "textDocument/didOpen" and globals().get("LOG_LANGUAGE_ID"):
+        log.write(method + " " + msg["params"]["textDocument"]["languageId"] + "\n")
+    elif method == "textDocument/didSave":
         log.write(method + " " + json.dumps(msg["params"].get("text")) + "\n")
     else:
         log.write(method + "\n")
@@ -4903,7 +4905,8 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
     let text = "export const App = () => <div />;\n";
     std::fs::write(&file, text).expect("write app.tsx");
     let script = root.join("fake_lsp.py");
-    std::fs::write(&script, recorder_script("")).expect("write fake server");
+    std::fs::write(&script, recorder_script("LOG_LANGUAGE_ID = True\n"))
+        .expect("write fake server");
     let running_log = root.join("running.log");
     let sibling_log = root.join("sibling.log");
     let sibling_bin = root.join("fake-sibling-bin");
@@ -4939,7 +4942,7 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
         );
     }
     let mut state = late_install_worker(&root, registry);
-    let key: ClientKey = (Language::TSX, root.clone());
+    let key: ClientKey = (Language::TYPESCRIPT, root.clone());
     let runtime = LspRuntime::new().expect("runtime");
     let handle = runtime.handle().clone();
 
@@ -4958,14 +4961,10 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
         vec!["fake-running", "fake-sibling"],
         "the server must start on the typescriptreact root too"
     );
-    assert!(
-        !state
-            .clients
-            .contains_key(&(Language::TYPESCRIPT, root.clone())),
-        "no typescript file is open, so no typescript root starts"
-    );
+    assert_eq!(state.clients.len(), 1, "both languages use the family root");
     crate::test_budget::await_spawned(Duration::from_secs(5), "sibling didOpen", || {
-        std::fs::read_to_string(&sibling_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+        std::fs::read_to_string(&sibling_log)
+            .is_ok_and(|s| s.contains("textDocument/didOpen typescriptreact"))
     });
     let running = std::fs::read_to_string(&running_log).unwrap_or_default();
     assert_eq!(
@@ -5444,4 +5443,174 @@ fn semantic_tokens_delta_support_and_edit_splicing() {
         ),
         None
     );
+}
+
+/// #1061: TypeScript, TSX, JavaScript, and JSX belong to the `typescript`
+/// server family and share one server instance per project root
+/// during both prewarm and document opens/edits, while still sending each
+/// file's exact `languageId` (`typescript`, `typescriptreact`, `javascript`,
+/// `javascriptreact`) and sharing capabilities + restart/retire semantics.
+#[cfg(unix)]
+#[test]
+fn ts_js_family_shares_one_server_instance_across_prewarm_open_change_and_restart() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    std::fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
+    let ts_file = root.join("util.ts");
+    let tsx_file = root.join("Widget.tsx");
+    let js_file = root.join("app.js");
+    let jsx_file = root.join("View.jsx");
+    std::fs::write(&ts_file, "export const A = 1;\n").unwrap();
+    std::fs::write(&tsx_file, "import { A } from './util';\n").unwrap();
+    std::fs::write(&js_file, "export const B = 2;\n").unwrap();
+    std::fs::write(&jsx_file, "export const C = <div/>;\n").unwrap();
+
+    let script = root.join("fake_vtsls.py");
+    std::fs::write(
+        &script,
+        recorder_script(
+            r#"import os, sys
+open(sys.argv[2], "a").write(str(os.getpid()) + "\n")
+LOG_LANGUAGE_ID = True
+CAPABILITIES = {"completionProvider": {"triggerCharacters": ["."]}, "referencesProvider": True}
+"#,
+        ),
+    )
+    .expect("write fake server");
+    let log_path = root.join("vtsls.log");
+    let pids_path = root.join("vtsls.pids");
+
+    let mut registry = ServerRegistry::new();
+    for lang in [
+        Language::TYPESCRIPT,
+        Language::TSX,
+        Language::JAVASCRIPT,
+        Language::JSX,
+    ] {
+        registry.register(
+            lang,
+            ServerConfig {
+                name: "vtsls",
+                command: python.display().to_string(),
+                args: vec![
+                    script.display().to_string(),
+                    log_path.display().to_string(),
+                    pids_path.display().to_string(),
+                ],
+                language: Language::TYPESCRIPT,
+                initialization_options: None,
+                provision: None,
+            },
+        );
+    }
+    let mut state = late_install_worker(&root, registry);
+    let capability_support = state.capability_support.clone();
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Prewarm with tsconfig.json spawns ONE server, not four.
+    handle.block_on(state.prewarm_root(root.clone()));
+    assert_eq!(
+        state.clients.len(),
+        1,
+        "prewarm must hold one shared client slot for the TS/JS family"
+    );
+    assert!(
+        state
+            .clients
+            .contains_key(&(Language::TYPESCRIPT, root.clone()))
+    );
+
+    // 2. Open .ts, edit it (unsaved), then open .tsx, .js, .jsx: ALL go to the
+    //    exact same server process, each with its real languageId.
+    handle.block_on(state.open_doc(ts_file.clone(), String::from("export const A = 1;\n")));
+    handle.block_on(state.change_doc(
+        ts_file.clone(),
+        String::from("export const A = 1;\nexport const TAX = 0.2;\n"),
+    ));
+    handle.block_on(state.open_doc(
+        tsx_file.clone(),
+        String::from("import { TAX } from './util';\n"),
+    ));
+    handle.block_on(state.open_doc(js_file.clone(), String::from("export const B = 2;\n")));
+    handle.block_on(state.open_doc(jsx_file.clone(), String::from("export const C = <div/>;\n")));
+
+    let pids = logged_pids(&root, "vtsls", 1);
+    assert_eq!(
+        pids.len(),
+        1,
+        "opening .ts/.tsx/.js/.jsx must reuse the single shared server process: {pids:?}"
+    );
+    assert_eq!(state.clients.len(), 1);
+
+    crate::test_budget::await_spawned(
+        Duration::from_secs(10),
+        "four didOpen and an unsaved change",
+        || {
+            std::fs::read_to_string(&log_path).is_ok_and(|s| {
+                s.matches("textDocument/didOpen ").count() >= 4
+                    && s.contains("textDocument/didChange")
+            })
+        },
+    );
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    for id in [
+        "typescript",
+        "typescriptreact",
+        "javascript",
+        "javascriptreact",
+    ] {
+        assert_eq!(
+            logged
+                .matches(&format!("textDocument/didOpen {id}\n"))
+                .count(),
+            1,
+            "{logged}"
+        );
+    }
+
+    // Capabilities published once under the family key cover sibling lookups.
+    {
+        let support = capability_support.lock().unwrap();
+        assert_eq!(support.references.get(&Language::TYPESCRIPT), Some(&true));
+        assert_eq!(
+            support
+                .completion_triggers
+                .get(&(Language::TYPESCRIPT, root.clone()))
+                .map(String::as_str),
+            Some(".")
+        );
+    }
+
+    let mut manager = LspManager::new(root.clone()).unwrap();
+    manager.capability_support = capability_support;
+    for file in [&ts_file, &tsx_file, &js_file, &jsx_file] {
+        assert_eq!(manager.completion_triggers(file).as_deref(), Some("."));
+    }
+    assert_eq!(
+        manager.language_supports(Language::TSX, |s| &s.references),
+        Some(true)
+    );
+
+    // 3. Restarting for Widget.tsx restarts the shared server and drops all
+    //    four family docs cleanly.
+    handle.block_on(state.restart_servers_for(&tsx_file));
+    let pids_after = logged_pids(&root, "vtsls", 2);
+    assert_eq!(pids_after.len(), 2, "restart spawns one replacement server");
+    assert!(process_exits(pids_after[0]), "old shared server exited");
+    assert!(state.docs.is_empty(), "all family docs cleared for reopen");
+
+    // An independent project still gets a separate server.
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("tsconfig.json"), "{}").unwrap();
+    handle.block_on(state.prewarm_root(other.clone()));
+    assert_eq!(state.clients.len(), 2);
+    assert!(state.clients.contains_key(&(Language::TYPESCRIPT, other)));
+    assert_eq!(logged_pids(&root, "vtsls", 3).len(), 3);
+    handle.block_on(state.shutdown_all());
 }
