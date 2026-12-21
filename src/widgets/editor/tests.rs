@@ -12679,6 +12679,61 @@ fn render_diff_in(
     (buf, ed.last_inner, (ed.diff_prev_arrow, ed.diff_next_arrow))
 }
 
+/// #964: rendering a raw commit diff paints real hunk line numbers (122, not
+/// 12) in both gutters and paints commit / `diff --git` / `@@` metadata rows
+/// once as unnumbered banners instead of numbered duplicated file lines.
+#[test]
+fn render_diff_paints_real_hunk_line_numbers_and_unnumbered_banners() {
+    let raw = concat!(
+        "commit 1234567\n",
+        "Author: Alice\n",
+        "diff --git a/handlers.py b/handlers.py\n",
+        "@@ -119,4 +119,4 @@\n",
+        " def f41():\n",
+        "     x = 1\n",
+        " \n",
+        "-    return 41\n",
+        "+    return 41 * 2\n",
+    );
+    let mut ed = Editor::new();
+    ed.diff = Some(
+        crate::widgets::diff::DiffData::build_side_by_side_from_git_text(
+            PathBuf::from("handlers.py @ 1234567"),
+            raw,
+        ),
+    );
+    let area = Rect::new(0, 0, 100, 14);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(&mut ed, area, &mut buf);
+    let inner = ed.last_inner;
+    let body_top = inner.y + 1;
+
+    // Row 0 of body: `commit 1234567` — unnumbered, not duplicated on right.
+    let commit_row = row_text(&buf, body_top, inner.x, inner.right());
+    assert_eq!(
+        commit_row.matches("commit 1234567").count(),
+        1,
+        "commit metadata must paint once as a banner, not twice: {commit_row:?}"
+    );
+    assert!(
+        !commit_row.trim_start().starts_with('1'),
+        "commit metadata must have no line number: {commit_row:?}"
+    );
+
+    // Row 2 of body: `diff --git` — unnumbered, not duplicated.
+    let file_row = row_text(&buf, body_top + 2, inner.x, inner.right());
+    assert_eq!(file_row.matches("diff --git").count(), 1, "{file_row:?}");
+    assert!(!file_row.trim_start().starts_with('3'), "{file_row:?}");
+
+    // Row 7 of body: changed line 122 (`return 41` -> `return 41 * 2`).
+    let changed_row = row_text(&buf, body_top + 7, inner.x, inner.right());
+    assert_eq!(
+        changed_row.matches("122").count(),
+        2,
+        "line 122 must appear in both left and right gutters: {changed_row:?}"
+    );
+}
+
 /// Croft Loch diff presentation (chrome header & hover arrows, soft row/intraline
 /// tints, contrast ratios, hatched filler, footer keycaps, deleted-file view)
 /// alongside boxed-theme bands and saturated rows.
