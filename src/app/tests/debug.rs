@@ -5393,6 +5393,85 @@ fn app_with_debug_rows(root: &Path) -> App {
     app
 }
 
+/// Scrolling a tall VARIABLES tree works with either the prompt or the
+/// rows focused. A rebuild must not snap the viewport back (#962).
+#[test]
+fn debug_tree_wheel_paging_drag_and_collapse() {
+    use crate::widgets::run_debug::DebugRowKind;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_debug_rows(tmp.path());
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    let rows = app.run_debug.debug_rows.clone();
+    let mut expanded = rows.clone();
+    expanded.splice(
+        5..5,
+        (0..80).map(|i| {
+            let mut row = rows[4].clone();
+            if let DebugRowKind::Variable { name, .. } = &mut row.kind {
+                *name = format!("key_{i:02}");
+            }
+            row
+        }),
+    );
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    let bar = app.run_debug.last_scrollbar;
+    assert_eq!(bar.width, 1);
+    let page = app.run_debug.last_debug_rows_shown;
+    assert_eq!(page, usize::from(bar.height));
+    assert!(page > 5 && page < 40);
+    let x = bar.x - 8;
+    let y = bar.y + 4;
+    app.run_debug.repl_input = "invoice".into();
+    press_in_run_debug(&mut app, KeyCode::PageDown);
+    assert_eq!(app.run_debug.debug_scroll, page);
+    assert_eq!(app.run_debug.row_cursor, None);
+    press_in_run_debug(&mut app, KeyCode::PageUp);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.repl_input, "invoice");
+
+    app.run_debug.put_row_cursor(4);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, 3);
+    assert_eq!(app.run_debug.debug_row_at(y), Some(4), "last frame");
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    app.run_debug.replace_rows(expanded.clone());
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 6);
+    assert_eq!(app.run_debug.row_cursor, Some(6));
+    assert_eq!(app.run_debug.debug_row_at(y), Some(10));
+
+    let end = bar.y + bar.height - 1;
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), bar.x, end));
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_row_at(end), Some(expanded.len() - 1));
+    assert_eq!(app.run_debug.debug_row_at(end + 1), None);
+    app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x, bar.y));
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x, bar.y));
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.watch_exprs, ["a + b"]);
+
+    press_in_run_debug(&mut app, KeyCode::End);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page);
+    wheel(&mut app, MouseEventKind::ScrollUp, x, y);
+    assert_eq!(app.run_debug.debug_scroll, expanded.len() - page - 3);
+    draw(&mut app, 120, 48);
+    assert_eq!(
+        app.run_debug.debug_scroll + app.run_debug.last_debug_rows_shown,
+        expanded.len()
+    );
+    app.run_debug.replace_rows(rows);
+    draw(&mut app, 120, 40);
+    assert_eq!(app.run_debug.debug_scroll, 0);
+    assert_eq!(app.run_debug.last_scrollbar, Rect::default());
+    assert_eq!(app.run_debug.repl_input, "invoice");
+}
+
 /// #2748: debug rows skip section headers on navigation, hand keys back on
 /// Esc/typing/Backspace/prompt-click without deleting watches, and Delete
 /// removes the selected watch or breakpoint.
