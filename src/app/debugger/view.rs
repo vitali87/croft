@@ -47,7 +47,7 @@ pub(in crate::app) fn push_variable_rows(
                 expanded,
                 v.variables_ref,
                 ancestors,
-                indent + 1,
+                indent.saturating_add(1),
             );
         }
     }
