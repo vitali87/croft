@@ -1207,7 +1207,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
     assert!(!app.editor.dirty, "restored formula saved: {}", app.status);
-    let book4 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book4 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws4 = book4.sheet_by_name("Sheet1").unwrap();
     let restored = ws4.cell((2u32, 3u32)).unwrap();
     assert!(restored.is_formula(), "cell must be a formula again");
@@ -1227,7 +1227,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
     assert!(!app.editor.dirty);
-    let book5 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book5 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws5 = book5.sheet_by_name("Sheet1").unwrap();
     assert!(!ws5.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws5.cell((2u32, 3u32)).unwrap().value(), "8");
@@ -1285,7 +1285,7 @@ fn xlsx_undo_across_saved_overwrite_restores_uncached_and_shared_formulas() {
     app.save();
     assert!(!app.editor.dirty, "{}", app.status);
 
-    let overwritten = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let overwritten = crate::sheet::test_xlsx::read(&path).unwrap();
     let ws = overwritten.sheet_by_name("Report").unwrap();
     assert!(!ws.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws.cell((2u32, 3u32)).unwrap().value(), "99");
@@ -1299,7 +1299,7 @@ fn xlsx_undo_across_saved_overwrite_restores_uncached_and_shared_formulas() {
     app.save();
     assert!(!app.editor.dirty, "{}", app.status);
 
-    let restored = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let restored = crate::sheet::test_xlsx::read(&path).unwrap();
     let ws = restored.sheet_by_name("Report").unwrap();
     let b3 = ws.cell((2u32, 3u32)).unwrap();
     assert!(b3.is_formula(), "shared dependent must be restored as <f>");

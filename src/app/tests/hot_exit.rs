@@ -1874,7 +1874,7 @@ fn hot_exit_preserves_restored_xlsx_formula_after_undo_of_confirmed_overwrite() 
     assert!(tab_for(&hot, &path).dirty);
     hot.save();
     assert!(!hot.editor.dirty, "{}", hot.status);
-    let wb = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let wb = crate::sheet::test_xlsx::read(&path).unwrap();
     let ws = wb.sheet_by_name("Report").unwrap();
     let b2 = ws.cell((2u32, 2u32)).unwrap();
     assert!(b2.is_formula(), "hot-exit recovery must restore <f>");
@@ -1895,7 +1895,7 @@ fn hot_exit_preserves_restored_xlsx_formula_after_undo_of_confirmed_overwrite() 
     assert!(tab_for(&relaunch, &path).dirty);
     relaunch.save();
     assert!(!relaunch.editor.dirty, "{}", relaunch.status);
-    let wb2 = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let wb2 = crate::sheet::test_xlsx::read(&path).unwrap();
     let ws2 = wb2.sheet_by_name("Report").unwrap();
     let b2_relaunch = ws2.cell((2u32, 2u32)).unwrap();
     assert!(
