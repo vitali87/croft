@@ -948,7 +948,7 @@ fn xlsx_save_all_never_confirms_the_active_manual_workbook() {
 fn xlsx_grid_editing_click_commit_and_formula_consent() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("book.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("name");
     ws.cell_mut((2u32, 1u32)).set_value("qty");
@@ -957,7 +957,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     ws.cell_mut((2u32, 3u32))
         .set_formula("SUM(B2)")
         .set_formula_result_default("3");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
@@ -975,7 +975,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
         .unwrap();
     assert!(app.editor.dirty, "formula held back: {}", app.status);
     assert!(app.status.contains("formula"), "{}", app.status);
-    let book2 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book2 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws2 = book2.sheet_by_name("Sheet1").unwrap();
     assert_eq!(ws2.cell((2u32, 2u32)).unwrap().value(), "42");
     assert!(ws2.cell((2u32, 3u32)).unwrap().is_formula());
@@ -984,7 +984,7 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
         .unwrap();
     assert!(!app.editor.dirty, "everything saved: {}", app.status);
-    let book3 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let book3 = crate::sheet::test_xlsx::read(&p).unwrap();
     let ws3 = book3.sheet_by_name("Sheet1").unwrap();
     assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
@@ -3680,7 +3680,7 @@ tool = "now"
 fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("totals.xlsx");
-    let mut book = umya_spreadsheet::new_file();
+    let mut book = crate::sheet::test_xlsx::new_file();
     let ws = book.sheet_mut(0).unwrap();
     ws.cell_mut((1u32, 1u32)).set_value("Total");
     ws.cell_mut((2u32, 1u32))
@@ -3694,7 +3694,7 @@ fn an_xlsx_save_shows_formulas_in_place_of_stale_totals_header_row_included() {
     ws.cell_mut((2u32, 4u32))
         .set_formula("B2*2")
         .set_formula_result_default("4");
-    umya_spreadsheet::writer::xlsx::write(&book, &p).unwrap();
+    crate::sheet::test_xlsx::write(&book, &p).unwrap();
 
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.editor.open(&p).unwrap();
