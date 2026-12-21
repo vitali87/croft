@@ -1574,7 +1574,7 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
     let write_res = (|| -> std::io::Result<()> {
         if let Some(perms) = orig_perms {
-            let _ = file.set_permissions(perms);
+            file.set_permissions(perms)?;
         }
         file.write_all(bytes)?;
         file.flush()?;

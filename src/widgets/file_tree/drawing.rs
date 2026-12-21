@@ -28,6 +28,19 @@ impl<'a> RowPainter<'a> {
         }
     }
 
+    /// [`Self::put`] for a name: when it doesn't fit, the last visible cell
+    /// becomes `…`. Returns whether the name was clipped.
+    fn put_name(&mut self, text: &str, style: Style) -> bool {
+        let clipped =
+            self.remaining > 0 && unicode_width::UnicodeWidthStr::width(text) > self.remaining;
+        self.put(text, style);
+        if clipped && self.x > 0 {
+            let x = self.x - 1;
+            self.buf.set_string(x, self.y, "\u{2026}", style);
+        }
+        clipped
+    }
+
     fn put(&mut self, text: &str, style: Style) {
         if self.remaining == 0 || text.is_empty() {
             return;
@@ -258,6 +271,7 @@ impl FileTree {
         // root badge and note counts all in the muted ink.
         let mark_fg = tones.map_or_else(|| cx.theme.ui(Color::Gray), |t| t.muted());
         let drop_bg = cx.theme.ui(Color::Rgb(0x2c, 0x60, 0x2e));
+        let mut clipped: Vec<PathBuf> = Vec::new();
         for (row, idx) in (scroll_pos..end).enumerate() {
             let node = &self.nodes[idx];
             let is_selected = idx == self.selected;
@@ -395,7 +409,9 @@ impl FileTree {
                 } else {
                     Style::default().fg(name_fg).add_modifier(Modifier::BOLD)
                 };
-                painter.put(&name, base);
+                if painter.put_name(&name, base) {
+                    clipped.push(node.path.clone());
+                }
                 // A collapsed folder hiding an unreviewed agent write shows a
                 // dimmer copy of the file dot (#345), so the lane's changes
                 // stay findable without expanding every folder. Only while
@@ -424,7 +440,9 @@ impl FileTree {
                 let icon_style = Style::default().fg(cx.theme.icon_fg(icon.color));
                 painter.put_char(icon.glyph, icon_style);
                 painter.put(" ", icon_style);
-                painter.put(&name, Style::default().fg(name_fg));
+                if painter.put_name(&name, Style::default().fg(name_fg)) {
+                    clipped.push(node.path.clone());
+                }
                 // The agent-lane dot (#345), AFTER the name rather than
                 // before it: a leading marker would shift every name in the
                 // tree by a column as writes land, so the eye loses the
@@ -463,6 +481,7 @@ impl FileTree {
                 );
             }
         }
+        self.clipped = clipped;
         // Explorer header toolbar: New File / New Folder / Refresh / Collapse
         // Folders, right-aligned on the root folder row (the "croft" header),
         // mirroring VS Code's view actions, which live on the workspace-folder
