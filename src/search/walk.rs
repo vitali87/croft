@@ -308,7 +308,26 @@ pub fn line_may_match(line: &str, needle: &str, opts: SearchOpts) -> bool {
     if pat.len() > hay.len() {
         return false;
     }
-    hay.windows(pat.len()).any(|w| w.eq_ignore_ascii_case(pat))
+    let first_lo = pat[0].to_ascii_lowercase();
+    let first_hi = pat[0].to_ascii_uppercase();
+    let limit = hay.len() - pat.len() + 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, &hay[pos..limit])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &hay[pos..limit])
+        };
+        let Some(rel) = rel else {
+            return false;
+        };
+        let abs = pos + rel;
+        if hay[abs..abs + pat.len()].eq_ignore_ascii_case(pat) {
+            return true;
+        }
+        pos = abs + 1;
+    }
+    false
 }
 
 /// Per-text search helper. Wraps `grep-searcher` so the matching logic is

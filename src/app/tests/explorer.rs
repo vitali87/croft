@@ -3781,6 +3781,96 @@ fn type_into_prompt(app: &mut App, text: &str) {
     }
 }
 
+/// #1123: Explorer Rename selects a file stem or an entire folder name.
+/// A paste with no printable text leaves the initial selection intact.
+#[test]
+fn explorer_rename_selects_the_stem_and_accepts_a_whole_name_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir(root.join("api.v2")).unwrap();
+    for file in ["main.test.rs", ".env", ".env.local", "数据.txt", "LICENSE"] {
+        std::fs::write(root.join(file), "original").unwrap();
+    }
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    for (old, expected) in [
+        ("main.test.rs", "new.rs"),
+        (".env", "new"),
+        (".env.local", "new.local"),
+        ("数据.txt", "new.txt"),
+        ("LICENSE", "new"),
+        ("api.v2", "new"),
+    ] {
+        app.open_rename_prompt(root.join(old));
+        app.handle_paste("\r\n");
+        type_into_prompt(&mut app, "new");
+        assert_eq!(app.prompt.as_ref().unwrap().buffer, expected, "{old}");
+    }
+    let path = root.join("main.test.rs");
+    app.open_rename_prompt(path.clone());
+    let prompt = app.prompt.as_ref().unwrap();
+    let line = app.prompt_field_line(prompt, 36, Color::Yellow);
+    let selected: String = line
+        .spans
+        .iter()
+        .filter(|span| {
+            span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg != Some(Color::Yellow)
+        })
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert_eq!(selected, "main.test");
+    app.handle_paste("名\n前");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "名前.rs");
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.clipboard_reader = || Some("next.md".into());
+    app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "next.md");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("next.md")).unwrap(),
+        "original"
+    );
+}
+
+/// Selection uses grapheme boundaries even when its anchor is on the right.
+/// Navigation collapses to the requested edge and deletion removes only the
+/// selected text (#1123).
+#[test]
+fn small_prompt_selection_walks_copies_cuts_and_deletes_whole_clusters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let press = |app: &mut App, code, mods| app.handle_key(key(code, mods)).unwrap();
+    let value = |app: &App| app.prompt.as_ref().unwrap().buffer.clone();
+    let shift = KeyModifiers::SHIFT;
+    let ctrl = KeyModifiers::CONTROL;
+    new_file_prompt(&mut app, tmp.path());
+    app.handle_paste("Café e\u{301}👍🏽");
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Left, shift);
+    press(&mut app, KeyCode::Char('c'), ctrl);
+    assert_eq!(crate::clipboard::last_copy().as_deref(), Some("e\u{301}👍🏽"));
+    press(&mut app, KeyCode::Char('x'), ctrl);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Home, shift);
+    press(&mut app, KeyCode::Right, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "name");
+    assert_eq!(value(&app), "Café name");
+    press(&mut app, KeyCode::Left, shift | ctrl);
+    press(&mut app, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(value(&app), "Café ");
+    press(&mut app, KeyCode::Char('a'), KeyModifiers::SUPER);
+    press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+    type_into_prompt(&mut app, "x");
+    assert_eq!(value(&app), "xCafé ");
+    press(&mut app, KeyCode::End, shift);
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(value(&app), "x");
+}
+
 /// Explorer New File prompt: caret movement/deletion, word navigation/deletion,
 /// bracketed paste and Ctrl+V paste at caret, and overlay paste isolation
 /// (Quick Open and shortcuts modal over the prompt).

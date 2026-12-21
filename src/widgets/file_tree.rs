@@ -129,6 +129,10 @@ impl Node {
 pub struct FileTree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
+    /// Cached workspace root paths (depth-0 rows in display order). Kept in
+    /// sync by `new`, `set_root`, `add_root`, and `remove_root` so
+    /// `root_paths()` / `is_root_path()` are O(#roots) instead of O(#nodes).
+    root_paths_cache: Vec<PathBuf>,
     /// Lazily populated cache of canonicalized paths for workspace roots
     /// (`depth == 0`). Stays empty at startup (zero blocking `canonicalize()`
     /// before the first frame) and fills on the first `resolve_dir_with` miss
@@ -190,6 +194,9 @@ pub struct FileTree {
     /// wheel step, or a key or click that opened or closed a folder, read in
     /// the same burst has already moved the rows under it.
     drawn: DrawnRows<PathBuf>,
+    /// Paths whose name the last frame cut short with `…`; their hover
+    /// shows the full name.
+    clipped: Vec<PathBuf>,
     pub last_area: Rect,
     pub last_scrollbar: Rect,
     /// The sticky band painted this frame, one pinned ancestor per line from
@@ -223,6 +230,7 @@ impl FileTree {
     pub fn new(root: PathBuf) -> Self {
         let mut tree = Self {
             root: root.clone(),
+            root_paths_cache: vec![root.clone()],
             nodes: vec![Node {
                 path: root,
                 depth: 0,
@@ -245,6 +253,7 @@ impl FileTree {
             root_badges: Arc::default(),
             last_inner: Rect::default(),
             drawn: DrawnRows::default(),
+            clipped: Vec::new(),
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             sticky: DrawnRows::default(),
