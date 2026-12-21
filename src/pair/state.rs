@@ -80,9 +80,10 @@ impl PairState {
         self.last_seen.insert(file.to_string(), content.to_string())
     }
 
-    /// Gate edits for the next turn without staging a file (a read-only ask).
-    pub(crate) fn set_comment_only(&mut self, on: bool) {
-        self.comment_only = on;
+    /// Gate edits for the next turn without staging a file (a read-only ask),
+    /// returning the previous flag so a failed send can restore it.
+    pub(crate) fn set_comment_only(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.comment_only, on)
     }
 
     /// [`Self::begin_turn`] plus everything needed to undo it: the caller

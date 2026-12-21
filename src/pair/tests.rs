@@ -2054,6 +2054,44 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         "consumed: the seat is idle again"
     );
     drop(host);
+    // External selection turns must arm the same pending gate until poll()
+    // consumes TurnDone so a subsequent workspace turn cannot steal its origin.
+    let (cmd, _) = fake_claude_cmd(&harness, "stream");
+    let mut host =
+        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
+    let state = host.state_for_tests().expect("pilot state");
+    host.send_external_selection_turn("/usr/include/x.h", (0, 0), "explain", "hello world")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.lock().unwrap().turn_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the external turn never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.is_busy(),
+        "external turn must stay busy until poll() consumes TurnDone"
+    );
+    assert!(
+        host.send_yield_turn("demo.txt", "hello world").is_err(),
+        "a workspace turn must be refused before external TurnDone is consumed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if host
+            .poll()
+            .iter()
+            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "external TurnDone never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!settle(&false, || host.is_busy()), "external turn consumed");
+    drop(host);
 }
 
 /// A turn cannot be sent while one is still streaming: the host rejects

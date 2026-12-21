@@ -355,7 +355,7 @@ impl PairHost {
         if !self.drain_rollback(|| lock_briefly(&p.state)) {
             anyhow::bail!("the navigator is mid-turn; wait for it to finish");
         }
-        {
+        let prior_comment_only = {
             let Some(mut st) = lock_briefly(&p.state) else {
                 anyhow::bail!("the navigator is mid-turn; wait for it to finish");
             };
@@ -364,10 +364,19 @@ impl PairHost {
             }
             // Edits are host-gated off for this turn; the next staged turn
             // resets the flag.
-            st.set_comment_only(true);
-        }
+            st.set_comment_only(true)
+        };
         let body = compose_external_selection_turn(path, range, instruction, content);
-        write_user_turn(&p.state, &p.sink, body)
+        let sent = write_user_turn(&p.state, &p.sink, body);
+        if sent.is_ok() {
+            // Keep the busy gate armed until poll() consumes TurnDone,
+            // matching commit_or_unstage and send_task.
+            self.turn_pending
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if let Some(mut st) = lock_briefly(&p.state) {
+            st.set_comment_only(prior_comment_only);
+        }
+        sent
     }
 
     /// Yield turn: the driver hands the navigator the floor. Comment-only,
