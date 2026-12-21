@@ -2878,6 +2878,7 @@ impl App {
             label: String::from("Save As"),
             buffer,
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::SaveAs,
             target_dir,
             error: None,

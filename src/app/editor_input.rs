@@ -236,7 +236,7 @@ impl App {
         // New File, Rename and the other single-line prompts take it at the
         // caret, as the find bar does.
         if let Some(prompt) = self.prompt.as_mut() {
-            prompt.edit(|t, at| crate::widgets::line_edit::insert_at(t, at, &text));
+            prompt.insert(&text);
             return true;
         }
         // The confirms answered after it, then a right-click menu, which

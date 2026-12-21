@@ -2559,6 +2559,7 @@ fn start_rename_symbol_defers_prompt_and_esc_disarms_prepare_request() {
         label: String::from("Rename Symbol 'value'"),
         buffer: String::from("value"),
         caret: usize::MAX,
+        anchor: None,
         kind: PromptKind::RenameSymbol {
             path,
             row: 1,
@@ -2628,6 +2629,15 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "\"Preparing rename…\" goes once the prompt opens"
     );
 
+    // #1123: the first paste replaces the placeholder in the popup. The
+    // editor behind the prompt must be byte-for-byte untouched.
+    let before = (app.editor.lines.clone(), app.editor.edit_seq);
+    app.handle_paste("new_\nname");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "new_name");
+    assert_eq!(app.editor.lines, before.0);
+    assert_eq!(app.editor.edit_seq, before.1);
+    assert!(!app.editor.dirty);
+
     // No placeholder: the validated range's own text.
     arm(&mut app);
     assert!(app.apply_prepare_rename_verdict(verdict(Some(((1, 8, 1, 13), None)), None, false)));
@@ -2636,6 +2646,13 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "value",
         "the range text pre-fills when no placeholder is offered"
     );
+
+    for ch in "amount".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "amount");
+    assert_eq!(app.editor.edit_seq, before.1);
 
     // The server refused the position.
     arm(&mut app);
@@ -2661,6 +2678,10 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "value"
     );
     assert_eq!(app.status, "", "and when the fallback prompt opens");
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "");
+    assert_eq!(app.editor.edit_seq, before.1);
 
     // A status something else set after F2 is not the verdict's to clear.
     arm(&mut app);
