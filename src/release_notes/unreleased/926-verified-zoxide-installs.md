@@ -1,1 +1,0 @@
-fix: Verify a pinned zoxide release before installing it to `~/.croft/bin/zoxide` from the Explorer jump popup. A failed install leaves shell files alone and the popup remembers the reason until you retry. Termux still uses `pkg` (#926).
