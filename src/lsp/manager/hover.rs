@@ -15,7 +15,7 @@ pub struct RustAnalyzerResult {
 #[derive(Debug)]
 pub struct HoverResult {
     pub request_id: u64,
-    pub text: Option<String>,
+    pub text: Option<lsp_types::MarkupContent>,
 }
 
 impl LspManager {
@@ -179,26 +179,51 @@ impl WorkerState {
     }
 }
 
-pub(super) fn marked_string_text(m: &MarkedString) -> &str {
+/// A legacy MarkedString is Markdown, except for the typed form which
+/// describes a literal code block. Make its fence longer than any run in
+/// the payload so examples containing backticks stay inside the block.
+fn marked_string_text(m: &MarkedString) -> String {
     match m {
-        MarkedString::String(s) => s,
-        MarkedString::LanguageString(ls) => &ls.value,
+        MarkedString::String(s) => s.clone(),
+        MarkedString::LanguageString(ls) if ls.value.trim().is_empty() => String::new(),
+        MarkedString::LanguageString(ls) => {
+            let longest = ls
+                .value
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat((longest + 1).max(3));
+            let tag = ls
+                .language
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .replace('`', "");
+            format!("{fence}{tag}\n{}\n{fence}", ls.value.trim_end_matches('\n'))
+        }
     }
 }
 
-pub(super) fn hover_text(contents: &HoverContents) -> Option<String> {
-    let text = match contents {
-        HoverContents::Scalar(m) => marked_string_text(m).to_string(),
-        HoverContents::Markup(mc) => mc.value.clone(),
-        HoverContents::Array(items) => items
-            .iter()
-            .map(marked_string_text)
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+pub(super) fn hover_text(contents: &HoverContents) -> Option<lsp_types::MarkupContent> {
+    let (kind, text) = match contents {
+        HoverContents::Scalar(m) => (MarkupKind::Markdown, marked_string_text(m)),
+        HoverContents::Markup(mc) => (mc.kind.clone(), mc.value.clone()),
+        HoverContents::Array(items) => (
+            MarkupKind::Markdown,
+            items
+                .iter()
+                .map(marked_string_text)
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
     };
-    let text = text.trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    let value = text.trim_end().trim_start_matches(['\r', '\n']);
+    (!value.trim().is_empty()).then(|| lsp_types::MarkupContent {
+        kind,
+        value: value.to_string(),
+    })
 }
 
 /// Hover capability (`boolean | HoverOptions`), same bare-`false` rule.
