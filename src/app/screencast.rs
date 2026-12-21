@@ -261,6 +261,17 @@ impl Screencast {
         changed
     }
 
+    /// Earliest instant at which an active keystroke chip or click highlight
+    /// expires, so the main loop bounds its idle sleep accordingly.
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        let input = self.last_input.map(|at| at + LINGER);
+        let click = self.click.map(|(_, _, at)| at + CLICK_LIT_FOR);
+        match (input, click) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// The overlay's row as text, for tests: the chips that fit `width`.
     #[cfg(test)]
     pub(super) fn row_text(&self, width: u16) -> String {

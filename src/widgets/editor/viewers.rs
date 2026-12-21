@@ -2912,9 +2912,31 @@ impl Editor {
     /// a notebook - the tab stays plain text.
     pub fn build_notebook_preview(&mut self) -> bool {
         let text = self.lines.join("\n");
-        if !crate::notebook::looks_like_notebook(&text) {
+        let Some(doc) = crate::notebook::parse(&text) else {
             return false;
+        };
+        self.show_notebook(&doc, text.contains("image/"))
+    }
+
+    /// One undoable edit per kernel batch. The text is current for Save,
+    /// reopening as JSON and undo, and the preview reuses the parsed value.
+    pub(crate) fn apply_notebook_outputs(&mut self, doc: &serde_json::Value, running: Vec<usize>) {
+        let text = crate::notebook_kernel::render(doc);
+        self.notebook_running = running;
+        self.replace_all_lines(text.split('\n').map(str::to_string).collect());
+        if let Some(scroll) = self
+            .markdown_preview
+            .as_ref()
+            .filter(|md| md.notebook)
+            .map(|md| md.scroll)
+            && self.show_notebook(doc, text.contains("image/"))
+            && let Some(md) = self.markdown_preview.as_mut()
+        {
+            md.scroll = scroll;
         }
+    }
+
+    fn show_notebook(&mut self, doc: &serde_json::Value, has_images: bool) -> bool {
         let base = self
             .path
             .as_ref()
@@ -2922,13 +2944,13 @@ impl Editor {
         // Only allocate a scratch directory if the notebook actually references
         // image outputs or image attachments; code/text-only notebooks never
         // touch the temp directory on session restore.
-        let scratch = if text.contains("image/") {
+        let scratch = if has_images {
             crate::paths::notebook_outputs_scratch_dir().ok()
         } else {
             None
         };
-        let Some((lines, images, runnables)) = crate::notebook::render(
-            &text,
+        let Some((lines, images, runnables)) = crate::notebook::render_value(
+            doc,
             self.theme,
             &mut self.registry,
             base.as_deref(),
@@ -3000,6 +3022,7 @@ impl Editor {
         let Some(md) = self.markdown_preview.as_mut() else {
             return false;
         };
+        md.links.focused = None;
         md.scroll = md.scroll.saturating_add_signed(delta as i16);
         true
     }
@@ -3391,11 +3414,16 @@ impl Editor {
         {
             md.scroll = row.min(usize::from(max_scroll)) as u16;
         }
+        md.reveal_focused_link(text_area, max_scroll);
         md.last_area = text_area;
         // The link under the pointer lifts like a hovered row (#1939), so it
         // reads as clickable before the click. Asked after the frame's
         // scroll, area and wrap are settled, so the hit-test sees this frame.
-        match self.pointer.and_then(|(col, row)| md.link_at(col, row)) {
+        match md
+            .links
+            .focused
+            .or_else(|| self.pointer.and_then(|(col, row)| md.link_at(col, row)))
+        {
             Some(i) => {
                 let bg = crate::widgets::hover::hover_bg(self.theme);
                 let (lines, skip) = md.view_with_hovered_link(i, bg, text_area.height);

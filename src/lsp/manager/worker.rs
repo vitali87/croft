@@ -50,7 +50,12 @@ pub(super) async fn worker_loop(
                 let _ = done.send(());
                 return;
             }
-            Cmd::OpenDoc { path, text } => state.open_doc(path, text).await,
+            Cmd::OpenDoc {
+                path,
+                text,
+                edit_seq,
+                epoch,
+            } => state.open_doc_with_seq(path, text, edit_seq, epoch).await,
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
@@ -184,7 +189,12 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
-            Cmd::ChangeDoc { path, text } => state.change_doc(path, text).await,
+            Cmd::ChangeDoc {
+                path,
+                text,
+                edit_seq,
+                epoch,
+            } => state.change_doc_with_seq(path, text, edit_seq, epoch).await,
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => state.close_doc(path).await,
             Cmd::RequestCompletion {

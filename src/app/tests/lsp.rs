@@ -115,7 +115,10 @@ fn answer_hover(app: &App, request_id: u64, text: &str) {
         .unwrap()
         .push_hover_for_test(crate::lsp::manager::HoverResult {
             request_id,
-            text: Some(String::from(text)),
+            text: Some(lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::PlainText,
+                value: text.to_string(),
+            }),
         });
 }
 
@@ -2556,6 +2559,7 @@ fn start_rename_symbol_defers_prompt_and_esc_disarms_prepare_request() {
         label: String::from("Rename Symbol 'value'"),
         buffer: String::from("value"),
         caret: usize::MAX,
+        anchor: None,
         kind: PromptKind::RenameSymbol {
             path,
             row: 1,
@@ -2625,6 +2629,15 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "\"Preparing rename…\" goes once the prompt opens"
     );
 
+    // #1123: the first paste replaces the placeholder in the popup. The
+    // editor behind the prompt must be byte-for-byte untouched.
+    let before = (app.editor.lines.clone(), app.editor.edit_seq);
+    app.handle_paste("new_\nname");
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "new_name");
+    assert_eq!(app.editor.lines, before.0);
+    assert_eq!(app.editor.edit_seq, before.1);
+    assert!(!app.editor.dirty);
+
     // No placeholder: the validated range's own text.
     arm(&mut app);
     assert!(app.apply_prepare_rename_verdict(verdict(Some(((1, 8, 1, 13), None)), None, false)));
@@ -2633,6 +2646,13 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "value",
         "the range text pre-fills when no placeholder is offered"
     );
+
+    for ch in "amount".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "amount");
+    assert_eq!(app.editor.edit_seq, before.1);
 
     // The server refused the position.
     arm(&mut app);
@@ -2658,6 +2678,10 @@ fn a_prepare_rename_verdict_routes_to_the_prompt_status_or_fallback() {
         "value"
     );
     assert_eq!(app.status, "", "and when the fallback prompt opens");
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.prompt.as_ref().unwrap().buffer, "");
+    assert_eq!(app.editor.edit_seq, before.1);
 
     // A status something else set after F2 is not the verdict's to clear.
     arm(&mut app);
@@ -3186,6 +3210,223 @@ fn malformed_ranges_stale_versions_and_open_file_deletes_leave_the_whole_batch_u
         assert!(!create.exists() && !app.editor.dirty);
         assert_eq!(app.editor.lines[0], "let total = 1;");
     }
+}
+
+/// #1001: whole-file edits ending at `(ed.lines.len(), 0)` must validate on a
+/// newline-terminated open buffer (matching `document_text()`), while a
+/// non-zero column on that virtual row or a file without a final newline is
+/// still rejected.
+#[test]
+fn workspace_apply_edit_accepts_final_newline_eof_row_and_rejects_stale_queued_changes() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(&root, "cart.ts", "x = 1;\n");
+    let path = root.join("cart.ts");
+    let uri = lsp_types::Url::from_file_path(&path).unwrap();
+
+    // Non-zero column on the empty trailing-newline row is still out of range.
+    let mut bad_col = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 1}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert!(bad_col.try_recv().unwrap().is_err());
+    assert_eq!(app.editor.document_text(), "x = 1;\n");
+
+    // Replacing (0, 0)..(1, 0) covers the whole newline-terminated document.
+    let mut whole_file = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert_eq!(whole_file.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 2;\n");
+
+    // Simulate `sync_lsp()` queuing `ChangeDoc` for the current `edit_seq`
+    // while the LSP worker still reports the older wire version/sequence.
+    let manager = crate::lsp::LspManager::new(root.clone()).unwrap();
+    let current_seq = app.editor.edit_seq;
+    let older_seq = current_seq.saturating_sub(1);
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    manager.seed_document_sync_for_test(path.clone(), Some(0), Some(older_seq), Some(current_seq));
+    app.lsp.manager = Some(manager);
+
+    // Both versioned (for the older wire version 0) and unversioned edits must
+    // be refused while the newer edit_seq is still queued.
+    for ver in [json!(0), json!(null)] {
+        let mut stale = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                    "newText": "9"
+                }]
+            }]),
+        );
+        assert!(
+            stale.try_recv().unwrap().is_err(),
+            "stale edit with version={ver} must be rejected while newer ChangeDoc is queued"
+        );
+        assert_eq!(app.editor.document_text(), "x = 2;\n");
+    }
+
+    // Once the worker catches up to `current_seq` at wire version 1, only
+    // version 1 (not version 0) is accepted.
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(1), Some(current_seq), Some(current_seq));
+    let mut old_ver = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 0},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "9"
+            }]
+        }]),
+    );
+    assert!(old_ver.try_recv().unwrap().is_err());
+
+    let mut fresh = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 1},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "3"
+            }]
+        }]),
+    );
+    assert_eq!(fresh.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 3;\n");
+
+    // Sequence-less replacement (e.g. sync_approval_check sending proposal
+    // text via change_doc) invalidates editor correspondence so both
+    // versioned and unversioned edits are refused until sequence-aware sync.
+    let current_seq = app.editor.edit_seq;
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(2), Some(current_seq), Some(current_seq));
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .change_doc(path.clone(), String::from("let temp = 2;\n"));
+    for ver in [json!(2), json!(null)] {
+        let mut held = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+                    "newText": "y"
+                }]
+            }]),
+        );
+        assert!(
+            held.try_recv().unwrap().is_err(),
+            "edit with version={ver} must be refused while sequence-less change_doc holds the doc"
+        );
+        assert_eq!(app.editor.document_text(), "x = 3;\n");
+    }
+}
+
+#[test]
+fn rename_response_with_file_rename_applies_text_and_resource_operations() {
+    use serde_json::json;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let foo = root.join("foo.rs");
+    let bar = root.join("bar.rs");
+    std::fs::write(&foo, "pub fn hi() {}\n").unwrap();
+    let mut app = app_with_open_file(&root, "lib.rs", "mod foo;\n");
+    let lib = root.join("lib.rs");
+    let baseline = app.edit_seqs_in_every_group();
+    let edit: lsp_types::WorkspaceEdit = serde_json::from_value(json!({
+        "documentChanges": [
+            {
+                "textDocument": {"uri": lsp_types::Url::from_file_path(&lib).unwrap(), "version": null},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 7}},
+                    "newText": "bar"
+                }]
+            },
+            {
+                "kind": "rename",
+                "oldUri": lsp_types::Url::from_file_path(&foo).unwrap(),
+                "newUri": lsp_types::Url::from_file_path(&bar).unwrap()
+            }
+        ]
+    }))
+    .unwrap();
+    let ops = crate::lsp::manager::parse_workspace_edit_ops(&edit);
+    app.submit_server_edit(
+        String::from("rust-analyzer"),
+        Some(String::from("Rename")),
+        ops,
+        crate::app::language_servers::EditOrigin::Rename { baseline },
+    );
+    // Confirm the file rename in the picker.
+    let picker = app.list_picker.as_mut().expect("file rename confirmation");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert!(!foo.exists(), "old module file should be moved");
+    assert_eq!(std::fs::read_to_string(&bar).unwrap(), "pub fn hi() {}\n");
+    assert_eq!(app.editor.document_text(), "mod bar;\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_rename_overwrite_preserves_source_permissions_and_avoids_partial_writes() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let secret = root.join("secret.txt");
+    let public = root.join("public.txt");
+    std::fs::write(&secret, "top-secret\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&public, "old-public\n").unwrap();
+    std::fs::set_permissions(&public, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    let mut rx = server_file_changes(
+        &mut app,
+        json!([{
+            "kind": "rename",
+            "oldUri": lsp_types::Url::from_file_path(&secret).unwrap(),
+            "newUri": lsp_types::Url::from_file_path(&public).unwrap(),
+            "options": {"overwrite": true}
+        }]),
+    );
+    let picker = app.list_picker.as_mut().expect("rename overwrite prompt");
+    picker.selected = 1;
+    app.confirm_list_picker();
+    assert_eq!(rx.try_recv(), Ok(Ok(())));
+    assert!(!secret.exists());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "top-secret\n");
+    let mode = std::fs::metadata(&public).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "overwritten destination must keep 0600 source permissions, got {mode:o}"
+    );
 }
 
 #[cfg(unix)]

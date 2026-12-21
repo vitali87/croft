@@ -80,6 +80,10 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                 will_save_wait_until: Some(false),
                 did_save: Some(true),
             }),
+            hover: Some(lsp_types::HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+            }),
             completion: Some(CompletionClientCapabilities {
                 dynamic_registration: Some(false),
                 context_support: Some(true),
