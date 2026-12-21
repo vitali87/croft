@@ -15,7 +15,7 @@ pub struct RustAnalyzerResult {
 #[derive(Debug)]
 pub struct HoverResult {
     pub request_id: u64,
-    pub text: Option<String>,
+    pub text: Option<lsp_types::MarkupContent>,
 }
 
 impl LspManager {
@@ -160,7 +160,7 @@ impl WorkerState {
             path.display()
         ));
         tokio::spawn(async move {
-            let parts: Vec<String> =
+            let parts: Vec<lsp_types::MarkupContent> =
                 futures::future::join_all(servers.into_iter().map(|(server_name, client_arc)| {
                     let uri = uri.clone();
                     async move {
@@ -181,7 +181,7 @@ impl WorkerState {
                 .into_iter()
                 .flatten()
                 .collect();
-            let text = (!parts.is_empty()).then(|| parts.join("\n\n---\n\n"));
+            let text = combine_hover(parts);
             log_file::log(&format!(
                 "hover response id={request_id} servers={names:?} has_text={}",
                 text.is_some()
@@ -191,26 +191,82 @@ impl WorkerState {
     }
 }
 
-pub(super) fn marked_string_text(m: &MarkedString) -> &str {
+/// Retain a single server's markup. When a second server contributes
+/// Markdown, fence literal text so it cannot turn into links or formatting.
+fn combine_hover(mut parts: Vec<lsp_types::MarkupContent>) -> Option<lsp_types::MarkupContent> {
+    if parts.len() < 2 {
+        return parts.pop();
+    }
+    let markdown = parts.iter().any(|part| part.kind == MarkupKind::Markdown);
+    let value = parts
+        .into_iter()
+        .map(|part| {
+            if markdown && part.kind == MarkupKind::PlainText {
+                marked_string_text(&MarkedString::LanguageString(lsp_types::LanguageString {
+                    language: String::from("text"),
+                    value: part.value,
+                }))
+            } else {
+                part.value
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n");
+    Some(lsp_types::MarkupContent {
+        kind: if markdown {
+            MarkupKind::Markdown
+        } else {
+            MarkupKind::PlainText
+        },
+        value,
+    })
+}
+
+/// A legacy MarkedString is Markdown, except for the typed form which
+/// describes a literal code block. Make its fence longer than any run in
+/// the payload so examples containing backticks stay inside the block.
+fn marked_string_text(m: &MarkedString) -> String {
     match m {
-        MarkedString::String(s) => s,
-        MarkedString::LanguageString(ls) => &ls.value,
+        MarkedString::String(s) => s.clone(),
+        MarkedString::LanguageString(ls) if ls.value.trim().is_empty() => String::new(),
+        MarkedString::LanguageString(ls) => {
+            let longest = ls
+                .value
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat((longest + 1).max(3));
+            let tag = ls
+                .language
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .replace('`', "");
+            format!("{fence}{tag}\n{}\n{fence}", ls.value.trim_end_matches('\n'))
+        }
     }
 }
 
-pub(super) fn hover_text(contents: &HoverContents) -> Option<String> {
-    let text = match contents {
-        HoverContents::Scalar(m) => marked_string_text(m).to_string(),
-        HoverContents::Markup(mc) => mc.value.clone(),
-        HoverContents::Array(items) => items
-            .iter()
-            .map(marked_string_text)
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+pub(super) fn hover_text(contents: &HoverContents) -> Option<lsp_types::MarkupContent> {
+    let (kind, text) = match contents {
+        HoverContents::Scalar(m) => (MarkupKind::Markdown, marked_string_text(m)),
+        HoverContents::Markup(mc) => (mc.kind.clone(), mc.value.clone()),
+        HoverContents::Array(items) => (
+            MarkupKind::Markdown,
+            items
+                .iter()
+                .map(marked_string_text)
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
     };
-    let text = text.trim().to_string();
-    if text.is_empty() { None } else { Some(text) }
+    let value = text.trim_end().trim_start_matches(['\r', '\n']);
+    (!value.trim().is_empty()).then(|| lsp_types::MarkupContent {
+        kind,
+        value: value.to_string(),
+    })
 }
 
 /// Hover capability (`boolean | HoverOptions`), same bare-`false` rule.
@@ -219,5 +275,45 @@ pub(super) fn hover_supported(cap: &Option<HoverProviderCapability>) -> bool {
         Some(HoverProviderCapability::Simple(b)) => *b,
         Some(HoverProviderCapability::Options(_)) => true,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::MarkupContent;
+
+    fn plain(text: &str) -> MarkupContent {
+        MarkupContent {
+            kind: MarkupKind::PlainText,
+            value: text.into(),
+        }
+    }
+
+    #[test]
+    fn literal_hovers_remain_plain_text() {
+        assert!(combine_hover(Vec::new()).is_none());
+        assert_eq!(
+            combine_hover(vec![plain("*literal*")]),
+            Some(plain("*literal*"))
+        );
+        assert_eq!(
+            combine_hover(vec![plain("a"), plain("**b**")]),
+            Some(plain("a\n\n---\n\n**b**"))
+        );
+    }
+
+    #[test]
+    fn mixed_hover_protects_literal_text_and_preserves_server_order() {
+        let markdown = MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: "**docs**".into(),
+        };
+        let result = combine_hover(vec![plain("*literal* ```"), markdown]).unwrap();
+        assert_eq!(result.kind, MarkupKind::Markdown);
+        assert_eq!(
+            result.value,
+            "````text\n*literal* ```\n````\n\n---\n\n**docs**"
+        );
     }
 }

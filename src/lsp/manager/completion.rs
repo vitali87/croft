@@ -26,7 +26,7 @@ pub struct CompletionItem {
     pub additional_edits: Vec<TextSpanEdit>,
     /// The item's documentation, Markdown or plain text as the server sent
     /// it, for the popup's details pane (#1527).
-    pub documentation: Option<String>,
+    pub documentation: Option<lsp_types::MarkupContent>,
     /// The item as the server listed it, `data` and all, when the server
     /// resolves items lazily and the list left its imports out (#928):
     /// vtsls sends an auto-import only from `completionItem/resolve`, which
@@ -550,8 +550,11 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         .map(text_edit_to_span)
         .collect();
     let documentation = item.documentation.map(|d| match d {
-        lsp_types::Documentation::String(s) => s,
-        lsp_types::Documentation::MarkupContent(m) => m.value,
+        lsp_types::Documentation::String(value) => lsp_types::MarkupContent {
+            kind: MarkupKind::PlainText,
+            value,
+        },
+        lsp_types::Documentation::MarkupContent(m) => m,
     });
     // A server that puts the signature only in `labelDetails` (#1527)
     // still gets it shown: its `detail` (the suffix after the label, often

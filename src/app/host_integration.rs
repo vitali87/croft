@@ -566,7 +566,7 @@ impl App {
         }
         self.drift_probe = Some(crate::update_watch::DriftProbe::start(
             String::from(env!("CARGO_MANIFEST_DIR")),
-            String::from(env!("CROFT_GIT_HASH_FULL")),
+            String::from(crate::cli::git_hash_full()),
         ));
     }
 
@@ -684,7 +684,7 @@ impl App {
         };
         self.status = format!(
             "This croft was built at {}, but its repo is now at {current} - press {UPDATE_CROFT_CHORD} to rebuild & reinstall in the background",
-            env!("CROFT_GIT_HASH"),
+            crate::cli::git_hash(),
         );
         self.local_drift = Some(current);
         true

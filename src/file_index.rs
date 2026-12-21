@@ -24,6 +24,75 @@ pub struct FileEntry {
     /// non-boundary whenever an earlier component's lowercase changed
     /// byte length (#148 review).
     pub filename_start_lower: usize,
+    /// 64-bit character-presence bitmask over `rel_lower` (non-whitespace
+    /// bytes). Quick Open checks `(entry.char_mask & needle_mask) == needle_mask`
+    /// before touching `rel_lower`, rejecting most non-matching paths in one
+    /// bitwise test without dereferencing heap strings.
+    pub char_mask: u64,
+}
+
+/// Lookup table mapping ASCII bytes (after lowercasing) to bit positions in
+/// `FileEntry::char_mask`. Whitespace maps to `0` so multi-term queries (where
+/// spaces separate terms rather than matching path characters) stay sound.
+const CHAR_MASK_LUT: [u64; 128] = {
+    let mut lut = [0u64; 128];
+    let mut b = 0usize;
+    while b < 128 {
+        let bit: i32 = match b as u8 {
+            b'a'..=b'z' => (b - b'a' as usize) as i32,
+            b'A'..=b'Z' => (b - b'A' as usize) as i32,
+            b'0'..=b'9' => (26 + (b - b'0' as usize)) as i32,
+            b'/' => 36,
+            b'.' => 37,
+            b'_' => 38,
+            b'-' => 39,
+            b'+' => 40,
+            b'@' => 41,
+            b'#' => 42,
+            b'$' => 43,
+            b'~' => 44,
+            b'(' => 45,
+            b')' => 46,
+            b'[' => 47,
+            b']' => 48,
+            b'{' => 49,
+            b'}' => 50,
+            b':' => 51,
+            b';' => 52,
+            b'=' => 53,
+            b',' => 54,
+            b'!' => 55,
+            b'%' => 56,
+            b'&' => 57,
+            b'\'' => 58,
+            b'^' => 59,
+            b'`' => 60,
+            b'\\' => 61,
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => -1,
+            _ => 62,
+        };
+        if bit >= 0 {
+            lut[b] = 1u64 << (bit as u32);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// Compute the 64-bit non-whitespace character-presence mask for `s`.
+/// Non-ASCII bytes set bit 63 conservatively so Unicode paths and queries
+/// never suffer false negatives.
+#[inline]
+pub fn ascii_char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        if b < 128 {
+            mask |= CHAR_MASK_LUT[b as usize];
+        } else {
+            mask |= 1u64 << 63;
+        }
+    }
+    mask
 }
 
 /// Directory names that are vendored / generated / VCS-internal and
@@ -311,6 +380,7 @@ pub fn build_multi_file_index(roots: &[PathBuf]) -> Vec<FileEntry> {
             e.rel_lower = e.rel.to_lowercase();
             e.filename_start = e.rel.rfind('/').map(|i| i + 1).unwrap_or(0);
             e.filename_start_lower = e.rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+            e.char_mask = ascii_char_mask(&e.rel_lower);
             out.push(e);
         }
     }
@@ -415,12 +485,14 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
             } else {
                 rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0)
             };
+            let char_mask = ascii_char_mask(&rel_lower);
             collector.local.push(FileEntry {
                 path,
                 rel,
                 rel_lower,
                 filename_start,
                 filename_start_lower,
+                char_mask,
             });
             WalkState::Continue
         })
@@ -771,5 +843,63 @@ mod tests {
             assert!(!has_noise_path_run(Path::new(p), proj), "{p}");
             assert!(!is_path_under_noise_dir(Path::new(p)), "{p}");
         }
+    }
+
+    /// `ascii_char_mask` rejects non-matching paths in one bitwise check while
+    /// never rejecting a valid subsequence, multi-term, or Unicode match.
+    #[test]
+    fn ascii_char_mask_has_no_false_negatives() {
+        let path_mask = ascii_char_mask("src/widgets/editor_v2-beta.rs");
+        for matching in [
+            "ed",
+            "editor.rs",
+            "widgets editor",
+            "v2-beta",
+            "src/v2",
+            "s_2.r",
+        ] {
+            let nm = ascii_char_mask(matching);
+            assert_eq!(
+                path_mask & nm,
+                nm,
+                "mask must accept matching query {matching:?}"
+            );
+        }
+        let miss = ascii_char_mask("xyz");
+        assert_ne!(path_mask & miss, miss, "unrelated letters should reject");
+
+        let uni_mask = ascii_char_mask("src/café/naïve.rs");
+        let uni_query = ascii_char_mask("café rs");
+        assert_eq!(uni_mask & uni_query, uni_query);
+    }
+
+    /// Multi-root indexing prepends `<root>/` to `rel`/`rel_lower` and must
+    /// recompute `char_mask` so root-qualified Quick Open queries match.
+    #[test]
+    fn multi_root_index_recomputes_char_mask_for_root_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha = tmp.path().join("alpha");
+        let beta = tmp.path().join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(alpha.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(beta.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let entries = build_multi_file_index(&[alpha, beta]);
+        assert_eq!(entries.len(), 2);
+        for e in &entries {
+            assert_eq!(
+                e.char_mask,
+                ascii_char_mask(&e.rel_lower),
+                "stale char_mask on multi-root entry {:?}",
+                e.rel
+            );
+        }
+        let alpha_query = ascii_char_mask("alpha/main.rs");
+        let alpha_entry = entries
+            .iter()
+            .find(|e| e.rel == "alpha/main.rs")
+            .expect("alpha/main.rs entry");
+        assert_eq!(alpha_entry.char_mask & alpha_query, alpha_query);
     }
 }

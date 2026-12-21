@@ -13,7 +13,11 @@ impl Editor {
         if let Some((kind, tree, lines)) = self.cached_syntax_tree()
             && self.queue_highlight_pass(
                 kind,
-                HighlightInput::Restyle { tree, lines },
+                HighlightInput::Restyle {
+                    tree,
+                    lines,
+                    protected: None,
+                },
                 self.highlight_window,
             )
         {
@@ -144,6 +148,7 @@ impl Editor {
             HighlightInput::Restyle {
                 tree,
                 lines: packed,
+                protected: Some(std::sync::Arc::clone(&self.protected_ranges)),
             },
             Some((new_lo, new_hi)),
         );
@@ -168,13 +173,18 @@ impl Editor {
     pub(super) fn recompute_highlights_within(&mut self, wait: Option<std::time::Duration>) {
         self.highlight_requests = self.highlight_requests.wrapping_add(1);
         self.protected_current = false;
+        let single_row_hint = match std::mem::replace(&mut self.carry_hint, CarryHint::None) {
+            CarryHint::Single(row) => Some(row),
+            CarryHint::None | CarryHint::Many => None,
+        };
         match self.lang {
             Some(kind) => {
-                carry_highlights(
-                    std::sync::Arc::make_mut(&mut self.highlight_base),
+                carry_highlights_base(
+                    &mut self.highlight_base,
                     &mut self.highlights,
-                    &mut self.bracket_colors,
+                    Some(&mut self.bracket_colors),
                     &self.lines,
+                    single_row_hint,
                 );
                 // A pass for another language colors nothing this buffer shows.
                 if self
@@ -192,11 +202,11 @@ impl Editor {
             }
             None => {
                 self.highlight_job = None;
-                self.highlight_base = std::sync::Arc::new(PackedLines::default());
+                self.highlight_base = CarryBase::default();
                 self.syntax_tree = None;
                 self.highlight_window = None;
                 self.highlights = self.plain_log_highlights();
-                self.protected_ranges.clear();
+                self.protected_ranges = std::sync::Arc::new(Vec::new());
                 // No grammar means no string/comment knowledge; brackets in
                 // plain text still colorize (VS Code does the same) — unless
                 // the buffer is big enough that the per-edit scan would make
@@ -209,13 +219,20 @@ impl Editor {
                 };
             }
         }
-        let total_bytes: usize = self.lines.iter().map(String::len).sum();
-        self.color_swatches = if total_bytes > COLOR_SWATCH_SCAN_MAX_BYTES {
+        let over_swatch_limit = self
+            .lines
+            .iter()
+            .try_fold(0usize, |acc, l| {
+                let next = acc + l.len();
+                (next <= COLOR_SWATCH_SCAN_MAX_BYTES).then_some(next)
+            })
+            .is_none();
+        self.color_swatches = if over_swatch_limit {
             Vec::new()
         } else {
             scan_color_swatches(&self.lines, self.swatch_decimal_short())
         };
-        self.recompute_semantic_overlay();
+        self.recompute_semantic_overlay(single_row_hint);
         self.recompute_diagnostic_spans();
         self.recompute_inlay_spans();
     }
@@ -409,13 +426,20 @@ impl Editor {
                     );
                     self.queue_highlight_pass(
                         kind,
-                        HighlightInput::Restyle { tree, lines },
+                        HighlightInput::Restyle {
+                            tree,
+                            lines,
+                            protected: Some(std::sync::Arc::clone(&self.protected_ranges)),
+                        },
                         Some(window),
                     );
                     return false;
                 }
             }
             self.highlights = pass.spans;
+            if pass.window.is_some() && !pass.brackets.is_empty() {
+                self.bracket_colors = pass.brackets;
+            }
             self.highlight_window = pass.window;
             self.highlight_generation = self.highlight_generation.wrapping_add(1);
             return true;
@@ -428,19 +452,20 @@ impl Editor {
         self.protected_ranges = if self.protected_current {
             pass.protected
         } else {
-            Vec::new()
+            std::sync::Arc::new(Vec::new())
         };
-        self.highlight_base = std::sync::Arc::clone(&pass.lines);
+        self.highlight_base = CarryBase::from_arc(std::sync::Arc::clone(&pass.lines));
         self.syntax_tree = pass
             .tree
             .map(|tree| (pass.kind, tree, std::sync::Arc::clone(&pass.lines)));
         self.highlight_window = pass.window;
         if !self.protected_current {
-            carry_highlights(
-                std::sync::Arc::make_mut(&mut self.highlight_base),
+            carry_highlights_base(
+                &mut self.highlight_base,
                 &mut self.highlights,
-                &mut self.bracket_colors,
+                Some(&mut self.bracket_colors),
                 &self.lines,
+                None,
             );
         }
         self.highlight_generation = self.highlight_generation.wrapping_add(1);
@@ -597,11 +622,111 @@ pub(super) fn scan_bracket_colors<S: AsRef<str>>(
 
 /// Large-file thresholds above which syntax highlighting materializes only a
 /// viewport window (`±HIGHLIGHT_WINDOW_MARGIN` lines around `scroll`), cutting
-/// scroll-time query work and `HiSpan` storage outside the viewport.
+/// query time, bracket scanning, and `HiSpan` storage from O(file) to O(viewport).
 pub(super) const HIGHLIGHT_WINDOW_MIN_LINES: usize = 4_000;
 pub(super) const HIGHLIGHT_WINDOW_MIN_BYTES: usize = 256 * 1024;
 pub(super) const HIGHLIGHT_WINDOW_MARGIN: usize = 400;
 pub(super) const HIGHLIGHT_WINDOW_REQUERY_EDGE: usize = 80;
+
+/// Scan bracket colors only within `range` of `lines` (for windowed large-file
+/// highlighting), keeping `out.len() == lines.len()` with zero allocations for
+/// lines outside the window.
+///
+/// Seeds the enclosing bracket stack by scanning bytes before `range.start`
+/// while skipping document-wide `protected` (string/comment) ranges, so nested
+/// bracket colors and unexpected-closer detection inside `range` match a full
+/// [`scan_bracket_colors`] pass identically.
+pub(super) fn scan_bracket_colors_window(
+    lines: &PackedLines,
+    range: std::ops::Range<usize>,
+    protected: &[(usize, usize)],
+) -> BracketColors {
+    let mut out = vec![Vec::new(); lines.len()];
+    let lo = range.start.min(lines.len());
+    let hi = range.end.min(lines.len()).max(lo);
+    if lo >= hi {
+        return out;
+    }
+    let mut stack: Vec<char> = Vec::new();
+    let bytes = lines.as_str().as_bytes();
+    let start_byte = lines.line_start(lo).min(bytes.len());
+    let mut pi = 0usize;
+    if start_byte > 0 {
+        let mut b = 0usize;
+        while b < start_byte {
+            while pi < protected.len() && protected[pi].1 <= b {
+                pi += 1;
+            }
+            if pi < protected.len() && protected[pi].0 <= b {
+                b = protected[pi].1.min(start_byte);
+                continue;
+            }
+            let stop = if pi < protected.len() {
+                protected[pi].0.min(start_byte)
+            } else {
+                start_byte
+            };
+            // All six bracket tokens are ASCII (< 0x80), so scanning raw UTF-8
+            // bytes cannot alias any multibyte code point and avoids char
+            // decoding before the viewport window.
+            for &ch in &bytes[b..stop] {
+                match ch {
+                    b'(' | b'[' | b'{' => stack.push(ch as char),
+                    b')' if stack.last() == Some(&'(') => {
+                        stack.pop();
+                    }
+                    b']' if stack.last() == Some(&'[') => {
+                        stack.pop();
+                    }
+                    b'}' if stack.last() == Some(&'{') => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            b = stop;
+        }
+        while pi < protected.len() && protected[pi].1 <= start_byte {
+            pi += 1;
+        }
+    }
+    let mut abs = start_byte;
+    for (li, out_line) in out.iter_mut().enumerate().take(hi).skip(lo) {
+        let line = lines.get(li).unwrap_or("");
+        for (ci, ch) in line.chars().enumerate() {
+            let b = abs;
+            abs += ch.len_utf8();
+            while pi < protected.len() && protected[pi].1 <= b {
+                pi += 1;
+            }
+            if pi < protected.len() && protected[pi].0 <= b {
+                continue;
+            }
+            match ch {
+                '(' | '[' | '{' => {
+                    out_line.push((bracket_col(ci), (stack.len() % BRACKET_COLOR_CYCLE) as u8));
+                    stack.push(ch);
+                }
+                ')' | ']' | '}' => {
+                    let want = match ch {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if stack.last() == Some(&want) {
+                        stack.pop();
+                        out_line.push((bracket_col(ci), (stack.len() % BRACKET_COLOR_CYCLE) as u8));
+                    } else {
+                        out_line.push((bracket_col(ci), UNEXPECTED_BRACKET));
+                    }
+                }
+                _ => {}
+            }
+        }
+        abs += 1;
+    }
+    out
+}
 
 /// How long an edit waits for its background syntax pass before painting
 /// with the spans carried through it (#850). Half a 60 Hz frame: a pass that
@@ -640,6 +765,11 @@ enum HighlightInput {
     Restyle {
         tree: std::sync::Arc<tree_sitter::Tree>,
         lines: std::sync::Arc<PackedLines>,
+        /// Document-wide protected ranges when scrolling a windowed large file
+        /// so bracket colors in the new viewport are seeded accurately; `None`
+        /// for pure theme restyles where `bracket_colors` already cover the
+        /// active window.
+        protected: Option<std::sync::Arc<Vec<(usize, usize)>>>,
     },
 }
 
@@ -707,9 +837,18 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
                                 task.window,
                                 Some(&task.cancel),
                             ),
-                            HighlightInput::Restyle { tree, lines } => {
-                                run_cached_styles(task.kind, tree, lines, task.window, &task.cancel)
-                            }
+                            HighlightInput::Restyle {
+                                tree,
+                                lines,
+                                protected,
+                            } => run_cached_styles(
+                                task.kind,
+                                tree,
+                                lines,
+                                task.window,
+                                protected,
+                                &task.cancel,
+                            ),
                         };
                         if let Some(pass) = pass {
                             let _ = task.tx.send(pass);
@@ -733,13 +872,15 @@ fn enqueue_highlight_task(task: HighlightTask) -> bool {
     true
 }
 
-/// A cached query affects only colours. Whole-document bracket nesting and
-/// protected ranges remain valid and stay in the editor.
+/// Re-query styles over `window` from a retained tree. On viewport scrolls of a
+/// windowed large file (`protected.is_some()`), also compute seeded bracket
+/// colors for the new window without blocking the UI thread.
 fn run_cached_styles(
     kind: LangKind,
     tree: std::sync::Arc<tree_sitter::Tree>,
     lines: std::sync::Arc<PackedLines>,
     window: Option<(usize, usize)>,
+    protected: Option<std::sync::Arc<Vec<(usize, usize)>>>,
     cancel: &std::sync::atomic::AtomicUsize,
 ) -> Option<HighlightPass> {
     let started = std::time::Instant::now();
@@ -758,6 +899,13 @@ fn run_cached_styles(
         viewport,
         Some(cancel),
     )?;
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let brackets = match (window, protected.as_deref()) {
+        (Some((lo, hi)), Some(prot)) => scan_bracket_colors_window(&lines, lo..hi, prot),
+        _ => Vec::new(),
+    };
     Some(HighlightPass {
         kind,
         styles_only: true,
@@ -765,8 +913,8 @@ fn run_cached_styles(
         tree: Some(tree),
         window,
         spans,
-        brackets: Vec::new(),
-        protected: Vec::new(),
+        brackets,
+        protected: std::sync::Arc::new(Vec::new()),
         cost: started.elapsed(),
     })
 }
@@ -840,14 +988,24 @@ fn run_highlight_pass_cancel(
             let b1 = line_starts.get(hi).copied().unwrap_or(text.len());
             b0..b1
         });
-        let (spans, protected) = crate::highlight::highlight_tree_with_protected(
+        let (spans, mut protected) = crate::highlight::highlight_tree_with_protected(
             kind,
             &parsed,
             text.as_bytes(),
             &line_starts,
-            byte_win.map(crate::highlight::HighlightWindow::Document),
+            byte_win
+                .clone()
+                .map(crate::highlight::HighlightWindow::Viewport),
             cancel,
         )?;
+        if byte_win.is_some() {
+            protected = crate::highlight::protected_ranges_for_tree(
+                kind,
+                &parsed,
+                text.as_bytes(),
+                cancel,
+            )?;
+        }
         (Some(std::sync::Arc::new(parsed)), eff_win, spans, protected)
     } else {
         let (spans, protected) = crate::highlight::highlight_text_with_protected_cancel(
@@ -899,9 +1057,12 @@ fn run_highlight_pass_cancel(
             PackedLines::from(&lines[..])
         }
     };
-    // Start at the first line so an opener above the viewport still
-    // determines the depth and colour of each visible closing bracket.
-    let mut brackets = scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected);
+    // For windowed large files, scan only the materialized viewport window
+    // while seeding the enclosing bracket stack from bytes before `lo`.
+    let mut brackets = match effective_window {
+        Some((lo, hi)) => scan_bracket_colors_window(&lines, lo..hi, &protected),
+        None => scan_bracket_colors(&lines.iter().collect::<Vec<_>>(), &protected),
+    };
     // The result lives as long as the tab (#1707): trim only vectors that
     // actually have noticeable spare capacity to avoid thousands of no-op
     // reallocs on huge files.
@@ -923,7 +1084,7 @@ fn run_highlight_pass_cancel(
         window: effective_window,
         spans,
         brackets,
-        protected,
+        protected: std::sync::Arc::new(protected),
         cost: started.elapsed(),
     })
 }
@@ -934,25 +1095,54 @@ fn run_highlight_pass_cancel(
 /// diff only means fewer lines keep their colors until the pass lands.
 pub(super) const CARRY_DIFF_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
-/// Carry syntax spans and bracket colours computed for `base` over to
+/// Carry syntax spans and optional bracket colours computed for `base` over to
 /// `lines`, the same buffer after some edits (#850), and make `base` match
-/// `lines`. A line diff pairs old lines with new: an unchanged line keeps its
-/// colors, a changed one carries what the change left alone (see
-/// [`carry_changed_lines`]), and an inserted one has none until the next
-/// pass. Every offset stays inside its line and on a char boundary. False
-/// when `base` already matches `lines`.
-pub(super) fn carry_highlights(
-    base: &mut PackedLines,
+/// `lines`. Uses [`CarryBase`] so single-line edits update a sparse override
+/// instead of cloning or memmoving megabytes of packed text, and uses
+/// `single_row_hint` when known to skip the O(file) prefix/suffix scan.
+pub(super) fn carry_highlights_base(
+    base: &mut CarryBase,
     spans: &mut Vec<Vec<HiSpan>>,
-    brackets: &mut BracketColors,
+    mut brackets: Option<&mut BracketColors>,
     lines: &[String],
+    single_row_hint: Option<usize>,
 ) -> bool {
     use similar::DiffOp;
-    if spans.len() != base.len() || brackets.len() != base.len() {
+    let brackets_mismatch = brackets.as_ref().is_some_and(|b| b.len() != base.len());
+    if spans.len() != base.len() || brackets_mismatch {
         // Not computed for `base`, so there is nothing sound to carry.
         *spans = vec![Vec::new(); lines.len()];
-        *brackets = vec![Vec::new(); lines.len()];
-        *base = PackedLines::from(lines);
+        if let Some(b) = brackets.as_deref_mut() {
+            *b = vec![Vec::new(); lines.len()];
+        }
+        *base = CarryBase::from_packed(PackedLines::from(lines));
+        return true;
+    }
+    // O(1) single-line edit fast path when `mark_single_line_changed` proved
+    // only `row` changed since the previous carry.
+    if let Some(row) = single_row_hint
+        && base.len() == lines.len()
+        && row < lines.len()
+    {
+        let old_line = base.get(row).unwrap_or("");
+        let new_line = lines[row].as_str();
+        if old_line == new_line {
+            return false;
+        }
+        let empty_br: [Vec<(u32, u8)>; 1] = [Vec::new()];
+        let old_br: &[Vec<(u32, u8)>] = match brackets.as_deref() {
+            Some(b) => &b[row..row + 1],
+            None => &empty_br,
+        };
+        let (mut s, mut b) =
+            carry_changed_lines(&[old_line], &[new_line], &spans[row..row + 1], old_br);
+        if let Some(sp) = s.pop() {
+            spans[row] = sp;
+        }
+        if let (Some(dst), Some(br)) = (brackets.as_deref_mut(), b.pop()) {
+            dst[row] = br;
+        }
+        base.set_line(row, new_line);
         return true;
     }
     let prefix = base
@@ -977,24 +1167,25 @@ pub(super) fn carry_highlights(
     if old_end == prefix + 1 && new_end == prefix + 1 {
         let old_line = base.get(prefix).unwrap_or("");
         let new_line = lines[prefix].as_str();
-        let (mut s, mut b) = carry_changed_lines(
-            &[old_line],
-            &[new_line],
-            &spans[prefix..prefix + 1],
-            &brackets[prefix..prefix + 1],
-        );
+        let empty_br: [Vec<(u32, u8)>; 1] = [Vec::new()];
+        let old_br: &[Vec<(u32, u8)>] = match brackets.as_deref() {
+            Some(b) => &b[prefix..prefix + 1],
+            None => &empty_br,
+        };
+        let (mut s, mut b) =
+            carry_changed_lines(&[old_line], &[new_line], &spans[prefix..prefix + 1], old_br);
         if let Some(sp) = s.pop() {
             spans[prefix] = sp;
         }
-        if let Some(br) = b.pop() {
-            brackets[prefix] = br;
+        if let (Some(dst), Some(br)) = (brackets.as_deref_mut(), b.pop()) {
+            dst[prefix] = br;
         }
-        base.splice(prefix..prefix + 1, &[new_line]);
+        base.set_line(prefix, new_line);
         return true;
     }
     let old: Vec<&str> = base.lines_in(prefix..old_end).collect();
     let new: Vec<&str> = lines[prefix..new_end].iter().map(String::as_str).collect();
-    let (old_spans, old_brackets) = (&spans[prefix..old_end], &brackets[prefix..old_end]);
+    let old_spans = &spans[prefix..old_end];
     let ops = similar::capture_diff_slices_deadline(
         similar::Algorithm::Myers,
         &old,
@@ -1002,18 +1193,31 @@ pub(super) fn carry_highlights(
         Some(std::time::Instant::now() + CARRY_DIFF_BUDGET),
     );
     let mut mid_spans = Vec::with_capacity(new.len());
-    let mut mid_brackets = Vec::with_capacity(new.len());
+    let mut mid_brackets = brackets.as_ref().map(|_| Vec::with_capacity(new.len()));
+    let empty_br_slice: Vec<Vec<(u32, u8)>> = if brackets.is_none() {
+        vec![Vec::new(); old.len()]
+    } else {
+        Vec::new()
+    };
+    let old_brackets: &[Vec<(u32, u8)>] = match brackets.as_deref() {
+        Some(b) => &b[prefix..old_end],
+        None => &empty_br_slice,
+    };
     for op in ops {
         match op {
             DiffOp::Equal { old_index, len, .. } => {
                 let kept = old_index..old_index + len;
                 mid_spans.extend_from_slice(&old_spans[kept.clone()]);
-                mid_brackets.extend_from_slice(&old_brackets[kept]);
+                if let Some(mb) = mid_brackets.as_mut() {
+                    mb.extend_from_slice(&old_brackets[kept]);
+                }
             }
             DiffOp::Delete { .. } => {}
             DiffOp::Insert { new_len, .. } => {
                 mid_spans.extend(std::iter::repeat_n(Vec::new(), new_len));
-                mid_brackets.extend(std::iter::repeat_n(Vec::new(), new_len));
+                if let Some(mb) = mid_brackets.as_mut() {
+                    mb.extend(std::iter::repeat_n(Vec::new(), new_len));
+                }
             }
             DiffOp::Replace {
                 old_index,
@@ -1038,16 +1242,40 @@ pub(super) fn carry_highlights(
                         &old_brackets[oi..oi + ol],
                     );
                     mid_spans.extend(s);
-                    mid_brackets.extend(b);
+                    if let Some(mb) = mid_brackets.as_mut() {
+                        mb.extend(b);
+                    }
                 }
             }
         }
     }
     debug_assert_eq!(mid_spans.len(), new.len());
     spans.splice(prefix..old_end, mid_spans);
-    brackets.splice(prefix..old_end, mid_brackets);
+    if let (Some(dst), Some(mb)) = (brackets, mid_brackets) {
+        dst.splice(prefix..old_end, mb);
+    }
     base.splice(prefix..old_end, &new);
     true
+}
+
+/// Carry syntax spans and bracket colours computed for `base` over to
+/// `lines`, the same buffer after some edits (#850), and make `base` match
+/// `lines`. A line diff pairs old lines with new: an unchanged line keeps its
+/// colors, a changed one carries what the change left alone (see
+/// [`carry_changed_lines`]), and an inserted one has none until the next
+/// pass. Every offset stays inside its line and on a char boundary. False
+/// when `base` already matches `lines`.
+#[cfg(test)]
+pub(super) fn carry_highlights(
+    base: &mut PackedLines,
+    spans: &mut Vec<Vec<HiSpan>>,
+    brackets: &mut BracketColors,
+    lines: &[String],
+) -> bool {
+    let mut wrapped = CarryBase::from_packed(std::mem::take(base));
+    let changed = carry_highlights_base(&mut wrapped, spans, Some(brackets), lines, None);
+    *base = PackedLines::from_iter(wrapped.iter());
+    changed
 }
 
 /// One changed stretch of [`carry_highlights`]: `old` became `new`, whole

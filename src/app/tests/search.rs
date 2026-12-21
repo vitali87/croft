@@ -1115,6 +1115,169 @@ fn editor_find_seeding_reselection_and_paste() {
     assert_eq!(find_query(&app), "needle");
 }
 
+/// #947: the in-file Find/Replace bar owns its own Aa / ab / .* / AB toggles,
+/// flips them with Alt+C / Alt+W / Alt+R / Alt+P (or clicks) without typing
+/// letters into the active field, stays independent of the Search sidebar's
+/// regex toggle, and surfaces invalid regex errors instead of "No results".
+#[test]
+fn editor_find_bar_mode_toggles_chips_shortcuts_and_regex_error() {
+    use crate::widgets::editor_find::render_editor_find;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = "\
+def get_user_name(uid): pass
+def get_user_email(uid): pass
+def report(uid):
+    print(get_user_name(uid), get_user_email(uid))
+";
+    let mut app = app_with_open_file(tmp.path(), "users.py", src);
+    // Sidebar regex mode must NOT bleed into Ctrl+F / Ctrl+Alt+F.
+    app.search.opts.use_regex = true;
+    app.focus_pane(Pane::Editor);
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+
+    // Literal `print(` works even though the Search sidebar has regex on.
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("print("));
+    assert!(
+        !app.editor_find.as_ref().unwrap().opts.use_regex,
+        "editor find must not silently inherit the Search sidebar's regex flag"
+    );
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 1);
+
+    // Turning regex on with Alt+R turns `print(` into an invalid regex and the
+    // bar renders the regex error in its title instead of "No results".
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(st.query, "print(", "Alt+R must not type 'r' into query");
+        assert_eq!(st.match_count, 0);
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+        let r = st.last_rect;
+        let title_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y)].symbol().to_string())
+            .collect();
+        assert!(
+            title_row.contains("Invalid regex:"),
+            "invalid regex should show an error title, got: {title_row:?}"
+        );
+        assert!(
+            !title_row.contains("No results"),
+            "invalid regex must not be reported as No results: {title_row:?}"
+        );
+        let query_row: String = (r.x..r.x + r.width)
+            .map(|x| buf[(x, r.y + 1)].symbol().to_string())
+            .collect();
+        assert!(
+            query_row.contains("Aa") && query_row.contains("ab") && query_row.contains(".*"),
+            "query row must render Aa / ab / .* mode chips, got: {query_row:?}"
+        );
+    }
+
+    // Repro: open Replace, enter regex query + `$1` replacement, press Alt+R
+    // from the Replace field without typing 'r', and Replace All expands `$1`.
+    app.close_editor_find();
+    // Reset editor find regex to off to start from literal mode as in repro.
+    app.editor_find_opts.use_regex = false;
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 3); // on space -> empty seed
+    app.open_editor_replace();
+    for c in r"get_(user_\w+)".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_editor_find_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    for c in "fetch_$1".chars() {
+        app.handle_editor_find_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.editor_find.as_ref().unwrap().match_count, 0);
+    app.handle_editor_find_key(key(KeyCode::Char('r'), KeyModifiers::ALT));
+    {
+        let st = app.editor_find.as_ref().unwrap();
+        assert!(st.opts.use_regex);
+        assert_eq!(
+            st.replace, "fetch_$1",
+            "Alt+R in Replace must not insert 'r'"
+        );
+        assert_eq!(st.match_count, 4);
+    }
+    app.editor_find_replace_all();
+    assert_eq!(app.editor.lines[0], "def fetch_user_name(uid): pass");
+    assert_eq!(
+        app.editor.lines[3],
+        "    print(fetch_user_name(uid), fetch_user_email(uid))"
+    );
+
+    // Clicking the rendered Aa / ab / .* / AB chips flips each flag and
+    // tooltips match, without clobbering a selected query.
+    let area = Rect::new(0, 0, 60, 10);
+    let mut buf = Buffer::empty(area);
+    {
+        let st = app.editor_find.as_mut().unwrap();
+        st.query = String::from("FETCH");
+        st.query_selected = true;
+        render_editor_find(st, area, &mut buf, crate::theme::Theme::BLACK);
+    }
+    let chips = app.editor_find.as_ref().unwrap().chip_layout();
+    let case_x = chips.case_x.expect("Aa chip");
+    let word_x = chips.word_x.expect("ab chip");
+    let regex_x = chips.regex_x.expect(".* chip");
+    let preserve_x = chips.preserve_x.expect("AB chip");
+    let replace_y = chips.replace_y.expect("replace row");
+    assert_eq!(
+        app.ui_tooltip_at(case_x, chips.query_y),
+        Some("Match Case (Alt+C)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(word_x, chips.query_y),
+        Some("Match Whole Word (Alt+W)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(regex_x, chips.query_y),
+        Some("Use Regular Expression (Alt+R)")
+    );
+    assert_eq!(
+        app.ui_tooltip_at(preserve_x, replace_y),
+        Some("Preserve Case (Alt+P)")
+    );
+    // Click Aa, ab, .*, and AB.
+    for (x, y) in [
+        (case_x, chips.query_y),
+        (word_x, chips.query_y),
+        (regex_x, chips.query_y),
+        (preserve_x, replace_y),
+    ] {
+        app.handle_mouse(mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x,
+            y,
+        ));
+    }
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(st.opts.case_sensitive);
+    assert!(st.opts.whole_word);
+    assert!(!st.opts.use_regex, "clicking .* toggled regex back off");
+    assert!(st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH", "chip clicks must not clear the query");
+    assert!(
+        st.query_selected,
+        "chip clicks must not drop query selection"
+    );
+    // Alt+C / Alt+W / Alt+P work from keyboard too without wiping selection.
+    app.handle_editor_find_key(key(KeyCode::Char('c'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('w'), KeyModifiers::ALT));
+    app.handle_editor_find_key(key(KeyCode::Char('p'), KeyModifiers::ALT));
+    let st = app.editor_find.as_ref().unwrap();
+    assert!(!st.opts.case_sensitive);
+    assert!(!st.opts.whole_word);
+    assert!(!st.opts.preserve_case);
+    assert_eq!(st.query, "FETCH");
+    assert!(st.query_selected);
+}
+
 /// #1729: the Find bar's Replace field keeps its own caret, setting a longer
 /// whole query places the caret at its end, and clicking the bar sets the caret
 /// and focuses the editor when clicked from another pane.
