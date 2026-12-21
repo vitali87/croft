@@ -1295,6 +1295,43 @@ fn nested_paths_refuse_outside_symlinks_and_existing_dangling_destinations() {
     assert!(old.is_file());
 }
 
+/// #969: the final move step must refuse to overwrite an existing destination
+/// atomically even if another writer creates the destination after preflight.
+#[test]
+fn rename_noreplace_refuses_to_overwrite_existing_entries() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    let src = root.join("src.txt");
+    let dst_dir = root.join("pkg");
+    fs::create_dir(&dst_dir).unwrap();
+    let dst = dst_dir.join("new.txt");
+    fs::write(&src, "from-croft").unwrap();
+    fs::write(&dst, "from-other-process").unwrap();
+
+    let err = rename_noreplace(&src, &dst).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&src).unwrap(), "from-croft");
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "from-other-process");
+
+    let moved = dst_dir.join("moved.txt");
+    rename_noreplace(&src, &moved).unwrap();
+    assert!(!src.exists());
+    assert_eq!(fs::read_to_string(&moved).unwrap(), "from-croft");
+
+    let src_dir = root.join("dir_a");
+    let existing_dir = root.join("dir_b");
+    fs::create_dir(&src_dir).unwrap();
+    fs::create_dir(&existing_dir).unwrap();
+    fs::write(src_dir.join("a.txt"), "a").unwrap();
+    fs::write(existing_dir.join("b.txt"), "b").unwrap();
+
+    let err = rename_noreplace(&src_dir, &existing_dir).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(src_dir.join("a.txt")).unwrap(), "a");
+    assert_eq!(fs::read_to_string(existing_dir.join("b.txt")).unwrap(), "b");
+}
+
 /// `rename_in` renames files and folders, treats same-name as a no-op, rejects
 /// clashes with existing files or hard links (`AlreadyExists`), and rejects
 /// invalid names before touching disk.

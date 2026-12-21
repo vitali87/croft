@@ -1671,10 +1671,7 @@ impl App {
             PromptKind::Create(create_kind) => {
                 let name = prompt.buffer.trim().to_string();
                 let target_dir = prompt.target_dir.clone();
-                let root = self
-                    .roots
-                    .owning_root(&target_dir)
-                    .unwrap_or(self.workspace_root());
+                let root = self.roots.owning_root(&target_dir).unwrap_or(&target_dir);
                 let result = match create_kind {
                     CreateKind::File => {
                         crate::widgets::file_tree::create_file_in(root, &target_dir, &name)
@@ -1727,10 +1724,7 @@ impl App {
                 let parent = prompt.target_dir.clone();
                 // Validate now, while the prompt can still show the error;
                 // the rename itself may wait on the servers' edit (#610).
-                let root = self
-                    .roots
-                    .owning_root(&old_path)
-                    .unwrap_or(self.workspace_root());
+                let root = self.roots.owning_root(&old_path).unwrap_or(&parent);
                 match crate::widgets::file_tree::rename_target(root, &old_path, &new_name) {
                     Ok(target) => {
                         self.prompt = None;

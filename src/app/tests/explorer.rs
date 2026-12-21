@@ -3658,6 +3658,38 @@ fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
     );
 }
 
+/// #969: creating beside an open file outside the workspace uses that file's
+/// parent directory as the boundary instead of the unrelated workspace root.
+#[test]
+fn create_prompt_allows_siblings_beside_outside_workspace_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let outside_file = outside_dir.join("note.txt");
+    std::fs::write(&outside_file, "hi\n").unwrap();
+
+    let (mut app, _hist) = app_with_history(ws.path());
+    app.editor.open_pinned(&outside_file).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let target_dir = app.palette_create_target_dir();
+    assert_eq!(target_dir, outside_dir);
+
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "sibling.txt");
+    app.commit_prompt();
+    assert!(app.prompt.is_none());
+    let created = outside_dir.join("sibling.txt");
+    assert!(created.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(created.as_path()));
+
+    // Escaping above the outside target directory is still refused.
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "../escape.txt");
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+}
+
 #[test]
 fn explorer_undo_and_redo_rename_via_ctrl_z_and_keeps_dirty_tab() {
     let tmp = tempfile::tempdir().unwrap();
