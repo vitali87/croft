@@ -357,6 +357,7 @@ impl Cli {
                 max_tokens,
                 reasoning,
                 timeout,
+                sampler,
                 off,
                 repl,
             }) => {
@@ -452,6 +453,13 @@ impl Cli {
                             .then(|| current.as_ref().and_then(|r| r.context))
                             .flatten()
                     });
+                macro_rules! recorded {
+                    ($field:ident) => {
+                        inherit
+                            .then(|| current.as_ref().and_then(|r| r.tuning.$field))
+                            .flatten()
+                    };
+                }
                 let tuning = crate::session::PairTuning {
                     api: api
                         .or(listed.as_ref().and_then(|p| p.tuning.api.clone()))
@@ -481,6 +489,31 @@ impl Cli {
                                 .then(|| current.as_ref().and_then(|r| r.tuning.timeout))
                                 .flatten()
                         }),
+                    // Flag, else the server's entry, else the recorded value.
+                    temperature: sampler
+                        .temperature
+                        .or(listed.as_ref().and_then(|p| p.tuning.temperature))
+                        .or_else(|| recorded!(temperature)),
+                    top_p: sampler
+                        .top_p
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_p))
+                        .or_else(|| recorded!(top_p)),
+                    top_k: sampler
+                        .top_k
+                        .or(listed.as_ref().and_then(|p| p.tuning.top_k))
+                        .or_else(|| recorded!(top_k)),
+                    seed: sampler
+                        .seed
+                        .or(listed.as_ref().and_then(|p| p.tuning.seed))
+                        .or_else(|| recorded!(seed)),
+                    presence_penalty: sampler
+                        .presence_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.presence_penalty))
+                        .or_else(|| recorded!(presence_penalty)),
+                    frequency_penalty: sampler
+                        .frequency_penalty
+                        .or(listed.as_ref().and_then(|p| p.tuning.frequency_penalty))
+                        .or_else(|| recorded!(frequency_penalty)),
                 };
                 let provider = provider.or(recorded);
                 let (provider, base_url) = resolve_pair_provider(provider, base_url)?;

@@ -1289,9 +1289,11 @@ enum PromptKind {
 struct Prompt {
     label: String,
     buffer: String,
-    /// Caret as a char index into `buffer`; `usize::MAX` is the end, which is
-    /// where every prompt opens (read it through [`Prompt::caret`]).
+    /// Caret as a char index into `buffer`. `usize::MAX` is the end.
     caret: usize,
+    /// The other end of a selection, also in chars. A rename opens with
+    /// its name selected, ready for typing or pasting a replacement.
+    anchor: Option<usize>,
     kind: PromptKind,
     target_dir: PathBuf,
     error: Option<String>,
@@ -1545,6 +1547,10 @@ pub struct App {
     /// The Explorer's OUTLINE section, stacked below the file tree: the active
     /// editor's `documentSymbol` tree. See [`OutlinePanel`].
     pub outline: OutlinePanel,
+    /// Cached keys for the active editor's breadcrumbs and sticky-scroll
+    /// headers so steady-state frames skip rebuilding them (#2062).
+    breadcrumbs_cache: Option<language_servers::BreadcrumbCacheKey>,
+    sticky_cache: Option<language_servers::StickyCacheKey>,
     /// The Explorer's TIMELINE section: the active file's git history, fetched
     /// off-thread via [`crate::git::file_history`]. See [`TimelinePanel`].
     pub timeline: TimelinePanel,
@@ -2405,6 +2411,14 @@ pub struct App {
     /// is retried every [`App::HOT_EXIT_DELAY`], not every frame. `None`
     /// once a write lands.
     hot_exit_retry_at: Option<std::time::Instant>,
+    /// When a failed `afterDelay` auto-save may be tried again: backs off by
+    /// [`App::AUTO_SAVE_DELAY`] so a disk error leaves `next_idle_wait` bounded
+    /// rather than spinning on an expired edit deadline.
+    auto_save_retry_at: Option<std::time::Instant>,
+    /// When a watched test rerun blocked by an unavailable runner may probe
+    /// for a runner again, keeping `next_idle_wait` off a 0 ms spin without
+    /// discarding the queued rerun.
+    test_watch_runner_retry_at: Option<std::time::Instant>,
     /// Backups of crofts that are gone whose text this croft restored
     /// (#862). Removed once its own backup holds that text, so a write that
     /// fails never leaves the text in memory only.
@@ -3071,10 +3085,16 @@ pub struct App {
     overlays: OverlayManager,
     /// VS Code-style Cmd+F in-editor find overlay. None when closed.
     pub editor_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`, `AB`) owned by the editor find bar,
+    /// kept separate from the Search sidebar so workspace regex mode never
+    /// silently breaks in-file Ctrl+F (#947).
+    pub editor_find_opts: crate::search::SearchOpts,
     /// Cmd+F find-in-terminal overlay: searches the active pane's grid +
     /// scrollback (like iTerm2 / Ghostty scrollback search). Reuses the
     /// editor find widget; the replace row is never shown. None when closed.
     pub terminal_find: Option<crate::widgets::editor_find::EditorFind>,
+    /// Mode toggles (`Aa`, `ab`, `.*`) owned by the terminal find bar (#947).
+    pub terminal_find_opts: crate::search::SearchOpts,
     /// The pane index `terminal_find` opened on. Find is bound to that pane
     /// like quick-select and copy mode: a gesture that activates a sibling
     /// closes it (per-frame invariant in `sync_focus_flags`), so its
@@ -4124,6 +4144,8 @@ impl App {
             voice_ready: None,
             editor,
             editor_layout: editor_layout::EditorLayout::single(),
+            breadcrumbs_cache: None,
+            sticky_cache: None,
             force_save_armed: false,
             sudo_save_armed: None,
             pending_sudo_saves: Vec::new(),
@@ -4294,6 +4316,8 @@ impl App {
             hot_exit_dir: data_dir.as_deref().map(|dir| dir.join("hot-exit")),
             hot_exit_written: None,
             hot_exit_retry_at: None,
+            auto_save_retry_at: None,
+            test_watch_runner_retry_at: None,
             hot_exit_consumed: Vec::new(),
             hot_exit_unremoved: Vec::new(),
             exit_notes: Vec::new(),
@@ -4453,7 +4477,9 @@ impl App {
                 overlays
             },
             editor_find: None,
+            editor_find_opts: crate::search::SearchOpts::default(),
             terminal_find: None,
+            terminal_find_opts: crate::search::SearchOpts::default(),
             terminal_find_pane: 0,
             terminal_find_match: None,
             terminal_quick_select: None,
@@ -6156,21 +6182,60 @@ impl App {
 
     /// Compute the maximum time `idle_wait::poll` may sleep before servicing
     /// periodic timers. When quiescent (no spinners, recent edits, hover dwells,
-    /// or non-notifying jobs) keep a one-second ceiling. SIGWINCH can be
-    /// queued by crossterm without making stdin or the wake pipe readable.
-    fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
+    /// armed timers, or non-notifying jobs) keep a one-second ceiling. SIGWINCH
+    /// can be queued by crossterm without making stdin or the wake pipe readable.
+    pub(super) fn next_idle_wait(&self, spinner_phase: u128) -> Duration {
         let now = std::time::Instant::now();
-        let mut deadline = self.redaction_reveal_until;
-        if self.hot_exit_dir.is_some()
-            && (self.unsaved_stamp() != self.hot_exit_written || !self.hot_exit_consumed.is_empty())
+        let mut deadline: Option<std::time::Instant> = None;
+        let mut cap = |at: std::time::Instant| {
+            deadline = Some(deadline.map_or(at, |cur| cur.min(at)));
+        };
+        if let Some(until) = self.redaction_reveal_until {
+            cap(until);
+        }
+        if let Some(due) = self.next_hot_exit_deadline(now) {
+            cap(due);
+        }
+        if let Some(due) = self.next_auto_save_deadline() {
+            cap(due);
+        }
+        if let Some(until) = self.zen_hint_until {
+            cap(until);
+        }
+        if let Some(leader) = &self.cmd_k_leader {
+            cap(leader.at + CMD_K_LEADER_TIMEOUT);
+        }
+        if let Some((until, _)) = &self.cmd_k_miss_note {
+            cap(*until);
+        }
+        if let Some(until) = self.screencast.next_expiry() {
+            cap(until);
+        }
+        if let Some(toast) = &self.port_toast {
+            cap(toast.shown_at + PORT_TOAST_TTL);
+        }
+        if self.testing.watch.scope().is_some()
+            && !self.testing.is_busy()
+            && let Some(due) = self.testing.watch.due_at()
         {
-            // The backup waits for both the newest edit and any retry delay.
-            let backup = self
-                .newest_unsaved_edit()
-                .map(|edit| edit + Self::HOT_EXIT_DELAY)
-                .max(self.hot_exit_retry_at)
-                .unwrap_or(now);
-            deadline = Some(deadline.map_or(backup, |at| at.min(backup)));
+            cap(self
+                .test_watch_runner_retry_at
+                .map_or(due, |retry| due.max(retry)));
+        }
+        if self.agent_ledger_store.is_some()
+            && self.agent_ledger.generation() != self.agent_ledger_saved.0
+        {
+            cap(self.agent_ledger_saved.1 + Duration::from_secs(1));
+        }
+        if self.pair.proactive_navigator_enabled
+            && self.pair.host.as_ref().is_some_and(|h| !h.is_busy())
+            && self.editor.comment_focus.is_none()
+            && self.input_prompt.is_none()
+            && let (Some(edited), Some(path)) =
+                (self.editor.last_edit_at, self.editor.path.as_ref())
+            && self.pair.proactive_scanned.get(path) != Some(&self.editor.edit_seq)
+        {
+            cap(edited + PROACTIVE_PAUSE);
         }
         let remaining = deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(now));
         let fast = Duration::from_millis(64);
@@ -6184,6 +6249,17 @@ impl App {
             || self.minimap.glow_deferred
             || self.hover.dwell.is_armed()
             || self.tab_hover.is_armed()
+            || self.ui_hover.is_armed()
+            || self.sidebar_dwell.armed()
+            || self.ws_symbols_pending.is_some()
+            || self.pending_file_move.is_some()
+            || (self.occ_observed.is_some()
+                && self.occurrences_request.is_none()
+                && now.saturating_duration_since(self.occ_observed_at) < Duration::from_millis(250))
+            || (self.linked_observed.is_some()
+                && !self.linked_asked
+                && now.saturating_duration_since(self.linked_observed_at)
+                    < Duration::from_millis(250))
             || self.blame_in_flight.is_some()
             || self.blame_hover.is_some()
             || self.git_net_job.is_some()
@@ -6196,11 +6272,16 @@ impl App {
             || self.install_session.is_some()
             || self.connect_dialog.is_some()
             || self.update_watch.is_some()
+            || self.inline_job.is_some()
+            || self
+                .zoxide_jump
+                .as_ref()
+                .is_some_and(|j| j.install_state == crate::zoxide::InstallState::Running)
             || self.testing.is_busy()
             || self
                 .editor
                 .last_edit_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
         {
             return fast.min(remaining);
         }

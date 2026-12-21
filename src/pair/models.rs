@@ -165,23 +165,23 @@ pub(crate) fn parse(body: &str) -> Vec<ModelInfo> {
 /// `GET <base>/v1/models`, with the turn's credentials and session header.
 pub(crate) fn fetch(base_url: &str) -> Result<Vec<ModelInfo>, String> {
     use super::local::{auth_for, endpoint_url, session_id, wants_session_header};
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(10)))
-        .max_redirects(0)
+    let url = endpoint_url(base_url, "/v1/models");
+    let agent = crate::net::builder(&url)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirects(0)
         .http_status_as_error(false)
-        .build()
-        .new_agent();
+        .build();
     let token = super::providers::token_for(base_url);
     let (_, bearer) = auth_for(base_url, token.as_deref());
-    let mut get = agent.get(endpoint_url(base_url, "/v1/models"));
+    let mut get = agent.get(&url);
     if let Some(bearer) = &bearer {
         get = get.header("authorization", bearer);
     }
     if wants_session_header(base_url) {
         get = get.header("x-opencode-session", session_id());
     }
-    let mut resp = get.call().map_err(|e| e.to_string())?;
+    let mut resp = get.call().map_err(|e| crate::net::error_kind(&e))?;
     let status = resp.status().as_u16();
     let body = resp
         .body_mut()

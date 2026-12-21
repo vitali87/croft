@@ -86,7 +86,7 @@ pub struct MarkdownPreview {
     /// preview opens or a split's source pane scrolls, and resolved once the
     /// wrap width is known.
     pub scroll_to_source: Option<usize>,
-    /// What a click or Ctrl+click can follow (#931).
+    /// Targets for clicks and keyboard navigation (#931).
     pub links: MdLinks,
     /// Open Preview to the Side (#1605): the `(edit_seq, undo_step_id)` of
     /// the source pane this view was last built from, when it shows another
@@ -123,6 +123,72 @@ impl MarkdownPreview {
             .partition_point(|&r| r <= top)
             .saturating_sub(1);
         source_line_for_built(&self.source_map, built)
+    }
+
+    /// Walk rendered links in document order and wrap in either direction.
+    /// Skip empty labels and destinations. A drag selects text, whereas
+    /// Tab focuses one complete link, including its styled spans.
+    pub fn focus_link(&mut self, backward: bool) -> Option<&str> {
+        let links = &self.links.links;
+        let n = links.len();
+        let start = self
+            .links
+            .focused
+            .unwrap_or(if backward { 0 } else { n.saturating_sub(1) });
+        let i = (1..=n)
+            .map(|offset| {
+                if backward {
+                    (start + n - offset) % n
+                } else {
+                    (start + offset) % n
+                }
+            })
+            .find(|&i| !links[i].dest.trim().is_empty() && !links[i].spans.is_empty())?;
+        self.selection = None;
+        self.dragging = false;
+        self.scroll_to_source = None;
+        self.links.focused = Some(i);
+        self.links.reveal = true;
+        Some(&links[i].dest)
+    }
+
+    /// Use the same wrapping as the preview to reveal a link late in a
+    /// long paragraph. Counting the prefix through the first word also
+    /// handles an entire word moved onto the next row by the wrapper.
+    pub fn reveal_focused_link(&mut self, area: Rect, max_scroll: u16) {
+        if area.is_empty() || (!self.links.reveal && self.last_area == area) {
+            return;
+        }
+        self.links.reveal = false;
+        let Some(&(line, span)) = self
+            .links
+            .focused
+            .and_then(|i| self.links.links.get(i))
+            .and_then(|link| link.spans.first())
+        else {
+            return;
+        };
+        let Some(&top) = self.row_of_line.get(line) else {
+            return;
+        };
+        let Some(mut prefix) = self.lines.get(line).cloned() else {
+            return;
+        };
+        prefix.spans.truncate(span + 1);
+        if let Some(last) = prefix.spans.last_mut()
+            && let Some(end) = last.content.find(char::is_whitespace)
+        {
+            last.content.to_mut().truncate(end);
+        }
+        let within = Paragraph::new(prefix)
+            .wrap(Wrap { trim: false })
+            .line_count(area.width);
+        let row = top.saturating_add(within.saturating_sub(1));
+        let height = usize::from(area.height);
+        let scroll = usize::from(self.scroll);
+        if row < scroll || row >= scroll + height {
+            self.scroll = row.saturating_sub(height / 2).min(usize::from(max_scroll)) as u16;
+        }
     }
 
     /// The link painted at screen `(col, row)` (#931), as an index into
@@ -1100,6 +1166,10 @@ pub struct MdLink {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MdLinks {
     pub links: Vec<MdLink>,
+    /// Keyboard focus belongs to these rendered spans. Rebuilding the
+    /// preview drops it so Enter cannot open a different link at this index.
+    pub focused: Option<usize>,
+    reveal: bool,
     /// Each heading's GitHub-style slug and SOURCE line, so a `#slug` link
     /// scrolls through the scroll-sync map like any source line.
     pub headings: Vec<(String, usize)>,
