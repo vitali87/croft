@@ -246,9 +246,11 @@ impl Editor {
         self.write_protected = src.write_protected;
         self.lossy_save_armed = false;
         self.overwrite_protected_armed = false;
-        self.provenance.clone_from(&src.provenance);
-        if !src.dirty && src.provenance.attributed() == 0 {
-            self.provenance_synced_seq = None;
+        if src.dirty || self.split_revision.is_some() {
+            self.provenance.clone_from(&src.provenance);
+            if !src.dirty && src.provenance.attributed() == 0 {
+                self.provenance_synced_seq = None;
+            }
         }
         self.mark_split_current();
     }
