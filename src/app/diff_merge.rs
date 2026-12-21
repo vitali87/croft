@@ -607,6 +607,10 @@ impl App {
         };
         let mode = diff.ws_mode.next();
         diff.set_whitespace_mode(mode);
+        let active_idx = diff.active_find_index();
+        if self.editor_find.is_some() {
+            self.diff_find_apply(active_idx.unwrap_or(0));
+        }
         self.status = format!("Diff: ignore whitespace {}", mode.label());
     }
 

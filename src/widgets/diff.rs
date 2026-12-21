@@ -1682,6 +1682,35 @@ impl DiffData {
         )
     }
 
+    fn match_source_key(&self, m: DiffMatch) -> Option<(DiffSide, usize, usize, usize)> {
+        let row = self.display_rows().get(m.row)?;
+        let line_idx = match (m.side, row) {
+            (
+                DiffSide::Left,
+                DiffRow::Equal { left, .. }
+                | DiffRow::Removed { left }
+                | DiffRow::Replaced { left, .. },
+            ) => *left,
+            (
+                DiffSide::Right,
+                DiffRow::Equal { right, .. }
+                | DiffRow::Added { right }
+                | DiffRow::Replaced { right, .. },
+            ) => *right,
+            _ => return None,
+        };
+        Some((m.side, line_idx, m.col_chars, m.len_chars))
+    }
+
+    /// Zero-based index of `self.find.active` in `find_matches`, if present.
+    pub fn active_find_index(&self) -> Option<usize> {
+        let active = self.find.active?;
+        let needle = self.find.needle.as_deref()?;
+        self.find_matches(needle, self.find.opts)
+            .iter()
+            .position(|&m| m == active)
+    }
+
     /// Switch whitespace mode, recomputing the display alignment (#1014).
     /// [`Self::rows`] is never touched, so staging stays byte-exact.
     pub fn set_whitespace_mode(&mut self, mode: DiffWhitespace) {
@@ -1689,6 +1718,7 @@ impl DiffData {
     }
 
     fn set_whitespace_with_budget(&mut self, mode: DiffWhitespace, budget: std::time::Duration) {
+        let prev_active_key = self.find.active.and_then(|m| self.match_source_key(m));
         self.ws_mode = mode;
         self.display_rows = Self::normalised_rows(
             &self.rows,
@@ -1715,7 +1745,13 @@ impl DiffData {
         self.selection = None;
         if let Some(needle) = self.find.needle.clone() {
             let hits = self.find_matches(&needle, self.find.opts);
-            self.find.active = hits.first().copied();
+            self.find.active = prev_active_key
+                .and_then(|key| {
+                    hits.iter()
+                        .copied()
+                        .find(|&h| self.match_source_key(h) == Some(key))
+                })
+                .or_else(|| hits.first().copied());
         }
     }
 

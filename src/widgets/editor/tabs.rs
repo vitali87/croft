@@ -1656,6 +1656,17 @@ pub(super) struct TabStripState {
     /// When and which way the wheel last moved the strip, so a touchpad's
     /// flood of events moves it a tab at a time rather than all at once.
     wheel_at: Option<(std::time::Instant, isize)>,
+    /// Inputs from which `cached_labels`, `cached_label_widths`, and
+    /// `cached_icons` were built (#2062). Compared in place against the live
+    /// tabs each frame so steady-state renders do zero allocations.
+    title_inputs: Vec<TabTitleInputs>,
+    cached_pinned: Vec<bool>,
+    cached_surfaces: bool,
+    cached_labels: Vec<String>,
+    cached_label_widths: Vec<u16>,
+    cached_icons: Vec<crate::icons::Icon>,
+    /// Reusable per-tab cell-width scratch buffer for strip layout.
+    widths_scratch: Vec<usize>,
 }
 
 /// Cells the "all open tabs" button takes at the right end of a crowded strip.
@@ -1711,6 +1722,8 @@ pub(super) struct SurfaceTab<'a> {
     x: u16,
     y: u16,
     label: &'a str,
+    label_width: u16,
+    icon: &'a crate::icons::Icon,
     /// Where the label starts, after the pad, the icon and its gap.
     label_x: u16,
     /// The close / pin / dirty-dot cell, the tab's close hit target.
@@ -1742,6 +1755,8 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
         x,
         y,
         label,
+        label_width,
+        icon,
         label_x,
         close_x,
         ed,
@@ -1768,17 +1783,17 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
     }
     // The icon in its own colour on the active or hovered tab, eased most
     // of the way into the tab's fill on the others.
-    let icon = tab_icon(ed);
     let icon_fg = match (theme.icon_fg(icon.color), bg) {
         (Color::Rgb(r, g, b), Color::Rgb(br, bgc, bb)) if !(is_active || tab_hovered) => {
             crate::gradient::rgb_color(crate::gradient::lerp_rgb((r, g, b), (br, bgc, bb), 0.45))
         }
         (c, _) => c,
     };
+    let mut icon_utf8 = [0u8; 4];
     buf.set_string(
         x + 1,
         y,
-        icon.glyph.to_string(),
+        icon.glyph.encode_utf8(&mut icon_utf8),
         Style::default().fg(icon_fg).bg(bg),
     );
     let mut style = Style::default().fg(label_fg).bg(bg);
@@ -1787,8 +1802,7 @@ pub(super) fn paint_surface_tab(buf: &mut Buffer, tab: SurfaceTab<'_>) {
     }
     buf.set_string(label_x, y, label, style);
     if is_active && has_keyboard {
-        let width = Span::raw(label).width() as u16;
-        for ux in label_x..label_x + width {
+        for ux in label_x..label_x + label_width {
             let cell = &mut buf[(ux, y)];
             cell.modifier.insert(Modifier::UNDERLINED);
             cell.underline_color = t.accent();
@@ -1902,23 +1916,58 @@ impl Widget for &mut EditorTabs {
         // tab of the group with the keyboard wears the accent, as an
         // underline. Every other theme keeps ` {label} {close} `.
         let tones = crate::theme::tones(theme);
+        let surfaces = tones.is_some();
         let group_focused = self.editors[active].focused;
         let has_keyboard = group_focused && !self.editors[active].overlay_has_keyboard;
-        let icon_w: u16 = if tones.is_some() { 2 } else { 0 };
-        let display_labels: Vec<String> = disambiguated_tab_labels(&self.editors)
-            .into_iter()
-            .zip(&self.editors)
-            .map(|(label, ed)| {
-                // The menus, status line and screen reader keep the `● `
-                // prefix (`tab_display_label`); only the strip drops it, and
-                // only where the close slot shows the dot instead: a pinned
-                // tab's slot holds the pin, so its label keeps the prefix.
-                match label.strip_prefix("\u{25cf} ") {
-                    Some(rest) if tones.is_some() && ed.dirty && !ed.pinned => rest.to_string(),
-                    _ => label,
-                }
-            })
-            .collect();
+        let icon_w: u16 = if surfaces { 2 } else { 0 };
+        let labels_fresh = self.tab_strip.cached_surfaces == surfaces
+            && self.tab_strip.title_inputs.len() == self.editors.len()
+            && self.tab_strip.cached_pinned.len() == self.editors.len()
+            && self
+                .tab_strip
+                .title_inputs
+                .iter()
+                .zip(&self.tab_strip.cached_pinned)
+                .zip(&self.editors)
+                .all(|((inp, &pinned), ed)| *inp == TabTitle::of(ed) && pinned == ed.pinned);
+        if !labels_fresh {
+            self.tab_strip.cached_surfaces = surfaces;
+            self.tab_strip.title_inputs.clear();
+            self.tab_strip.title_inputs.extend(
+                self.editors
+                    .iter()
+                    .map(|ed| TabTitleInputs::from(TabTitle::of(ed))),
+            );
+            self.tab_strip.cached_pinned.clear();
+            self.tab_strip
+                .cached_pinned
+                .extend(self.editors.iter().map(|ed| ed.pinned));
+            self.tab_strip.cached_labels = disambiguated_tab_labels(&self.editors)
+                .into_iter()
+                .zip(&self.editors)
+                .map(|(label, ed)| {
+                    // The menus, status line and screen reader keep the `● `
+                    // prefix (`tab_display_label`); only the strip drops it, and
+                    // only where the close slot shows the dot instead: a pinned
+                    // tab's slot holds the pin, so its label keeps the prefix.
+                    match label.strip_prefix("\u{25cf} ") {
+                        Some(rest) if surfaces && ed.dirty && !ed.pinned => rest.to_string(),
+                        _ => label,
+                    }
+                })
+                .collect();
+            self.tab_strip.cached_label_widths.clear();
+            self.tab_strip.cached_label_widths.extend(
+                self.tab_strip
+                    .cached_labels
+                    .iter()
+                    .map(|l| unicode_width::UnicodeWidthStr::width(l.as_str()) as u16),
+            );
+            self.tab_strip.cached_icons.clear();
+            self.tab_strip
+                .cached_icons
+                .extend(self.editors.iter().map(tab_icon));
+        }
         // Tabs never run under what the app paints at the strip's right end,
         // and the strip scrolls by tab when they do not all fit.
         let mut strip_right = strip.x
@@ -1926,22 +1975,26 @@ impl Widget for &mut EditorTabs {
                 .width
                 .saturating_sub(self.tab_strip.reserved_right.min(strip.width));
         let avail_full = usize::from(strip_right.saturating_sub(strip.x));
-        let widths: Vec<usize> = display_labels
-            .iter()
-            .map(|l| {
-                // Display CELLS, not chars (#168 review): a CJK file or
-                // directory name is double-width, and a char count shifted
-                // the close button and hit ranges left of the painted text.
-                // A pad either side, the close cell and a gap, plus the icon
-                // and its gap on a `surfaces` theme.
-                usize::from(Span::raw(l.as_str()).width() as u16) + 4 + usize::from(icon_w)
-            })
-            .collect();
-        let n = widths.len();
+        // Display CELLS, not chars (#168 review): a CJK file or
+        // directory name is double-width, and a char count shifted
+        // the close button and hit ranges left of the painted text.
+        // A pad either side, the close cell and a gap, plus the icon
+        // and its gap on a `surfaces` theme.
+        let extra_w = 4 + usize::from(icon_w);
+        self.tab_strip.widths_scratch.clear();
+        self.tab_strip.widths_scratch.extend(
+            self.tab_strip
+                .cached_label_widths
+                .iter()
+                .map(|&w| usize::from(w) + extra_w),
+        );
+        let n = self.tab_strip.widths_scratch.len();
         // Tabs that do not all fit get an "all open tabs" button in the last
         // cells of the tab area, so the hidden ones stay reachable.
         self.tab_strip.list_button = Rect::default();
-        if widths.iter().sum::<usize>() > avail_full && avail_full > usize::from(TAB_LIST_W) {
+        if self.tab_strip.widths_scratch.iter().sum::<usize>() > avail_full
+            && avail_full > usize::from(TAB_LIST_W)
+        {
             strip_right -= TAB_LIST_W;
             self.tab_strip.list_button = Rect {
                 x: strip_right,
@@ -1971,6 +2024,7 @@ impl Widget for &mut EditorTabs {
         // Last scroll that still fills the strip: past it the tail would leave
         // blank room on the right while earlier tabs stay hidden.
         let max_scroll = {
+            let widths = &self.tab_strip.widths_scratch;
             let mut first = n.saturating_sub(1);
             let mut used = widths.get(first).copied().unwrap_or(0);
             while first > 0 && used + widths[first - 1] <= avail {
@@ -1986,7 +2040,10 @@ impl Widget for &mut EditorTabs {
             } else {
                 // Scroll right just far enough that the active tab fits whole.
                 while self.tab_strip.scroll < active
-                    && widths[self.tab_strip.scroll..=active].iter().sum::<usize>() > avail
+                    && self.tab_strip.widths_scratch[self.tab_strip.scroll..=active]
+                        .iter()
+                        .sum::<usize>()
+                        > avail
                 {
                     self.tab_strip.scroll += 1;
                 }
@@ -1996,9 +2053,9 @@ impl Widget for &mut EditorTabs {
         let mut cursor_x = strip.x;
         let mut hidden_rest = false;
         for (i, ed) in self.editors.iter().enumerate() {
-            let label_text = display_labels[i].clone();
-            let label_chars = Span::raw(label_text.as_str()).width() as u16;
-            let width = widths[i] as u16;
+            let label_text = self.tab_strip.cached_labels[i].as_str();
+            let label_chars = self.tab_strip.cached_label_widths[i];
+            let width = self.tab_strip.widths_scratch[i] as u16;
             if i < self.tab_strip.scroll
                 || hidden_rest
                 || usize::from(cursor_x.saturating_add(width)) > usize::from(strip_right)
@@ -2033,7 +2090,9 @@ impl Widget for &mut EditorTabs {
                     SurfaceTab {
                         x: cursor_x,
                         y: strip.y,
-                        label: &label_text,
+                        label: label_text,
+                        label_width: label_chars,
+                        icon: &self.tab_strip.cached_icons[i],
                         label_x,
                         close_x,
                         ed,
@@ -2077,8 +2136,11 @@ impl Widget for &mut EditorTabs {
             // unpins) and the close cross otherwise (clicking it closes).
             let close_glyph = if ed.pinned { "\u{f08d}" } else { "\u{2715}" };
             // Layout: " " + label + " " + ✕/pin + " "
-            let padded = format!(" {label_text} {close_glyph} ");
-            buf.set_string(cursor_x, strip.y, &padded, style);
+            buf.set_string(cursor_x, strip.y, " ", style);
+            buf.set_string(label_x, strip.y, label_text, style);
+            buf.set_string(close_x - 1, strip.y, " ", style);
+            buf.set_string(close_x, strip.y, close_glyph, style);
+            buf.set_string(close_x + 1, strip.y, " ", style);
             // Overpaint the close/pin cell with its hover pill so the user sees
             // exactly which glyph their click will land on.
             if on_close {
@@ -2141,7 +2203,8 @@ impl Widget for &mut EditorTabs {
                     && x + 2 < max_x
                 {
                     let icon_style = Style::default().fg(theme.icon_fg(color)).bg(bg);
-                    buf.set_string(x, crumb_y, glyph.to_string(), icon_style);
+                    let mut utf8 = [0u8; 4];
+                    buf.set_string(x, crumb_y, glyph.encode_utf8(&mut utf8), icon_style);
                     x += 2;
                 }
                 let avail = (max_x - x) as usize;
