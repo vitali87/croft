@@ -734,54 +734,57 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
     // Unicode scalar without cutting through a trailing SGR escape.
     let mut visible = Vec::new();
     let mut pending_cr = false;
+    // Escape sequences arriving after `\r` before any visible replacement
+    // text: keep the rewind pending until replacement text arrives so a
+    // trailing color reset like `done\r\x1b[0m\n` preserves both `done` and
+    // the reset, while `a\r\x1b[32mb` applies the color change to `b`.
+    let mut pending_esc = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\n' => {
                 pending_cr = false;
                 out.push_str(&line);
+                out.push_str(&pending_esc);
                 out.push('\n');
                 line.clear();
                 visible.clear();
+                pending_esc.clear();
             }
             '\r' => {
                 pending_cr = true;
             }
             '\x08' => {
-                if pending_cr {
-                    line.clear();
-                    visible.clear();
-                    pending_cr = false;
-                } else if let Some(at) = visible.pop() {
+                if !pending_cr && let Some(at) = visible.pop() {
                     line.remove(at);
                 }
             }
             '\u{1b}' => {
-                if pending_cr {
-                    line.clear();
-                    visible.clear();
-                    pending_cr = false;
-                }
-                line.push(c);
+                let target = if pending_cr {
+                    &mut pending_esc
+                } else {
+                    &mut line
+                };
+                target.push(c);
                 match chars.peek() {
                     Some('[') => {
-                        line.push(chars.next().unwrap());
+                        target.push(chars.next().unwrap());
                         for ec in chars.by_ref() {
-                            line.push(ec);
+                            target.push(ec);
                             if ('@'..='~').contains(&ec) {
                                 break;
                             }
                         }
                     }
                     Some(']') => {
-                        line.push(chars.next().unwrap());
+                        target.push(chars.next().unwrap());
                         while let Some(ec) = chars.next() {
-                            line.push(ec);
+                            target.push(ec);
                             if ec == '\u{07}' {
                                 break;
                             }
                             if ec == '\u{1b}' && chars.peek() == Some(&'\\') {
-                                line.push(chars.next().unwrap());
+                                target.push(chars.next().unwrap());
                                 break;
                             }
                         }
@@ -793,6 +796,8 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
                 if pending_cr {
                     line.clear();
                     visible.clear();
+                    line.push_str(&pending_esc);
+                    pending_esc.clear();
                     pending_cr = false;
                 }
                 if backspaces {
@@ -806,6 +811,7 @@ pub fn collapse_stream_text(text: &str, final_flush: bool) -> std::borrow::Cow<'
     if pending_cr && !final_flush {
         out.push('\r');
     }
+    out.push_str(&pending_esc);
     std::borrow::Cow::Owned(out)
 }
 
@@ -1984,6 +1990,26 @@ class KernelManager:
         assert_eq!(
             collapse_stream_text("\x1b[32mab\x1b[0m\x08c", true),
             "\x1b[32ma\x1b[0mc"
+        );
+        assert_eq!(
+            collapse_stream_text("done\r\x1b[0m\n", true),
+            "done\x1b[0m\n"
+        );
+        assert_eq!(
+            collapse_stream_text("\x1b[32mresult\r\x1b[0m", true),
+            "\x1b[32mresult\x1b[0m"
+        );
+        assert_eq!(
+            collapse_stream_text("\x1b[32mstep 1\r\x1b[33mstep 2\n", true),
+            "\x1b[33mstep 2\n"
+        );
+        assert_eq!(
+            collapse_stream_text("done\r\x1b[0m", false),
+            "done\r\x1b[0m"
+        );
+        assert_eq!(
+            collapse_stream_text("old\r\x1b[31mnew\x08!\n", true),
+            "\x1b[31mne!\n"
         );
     }
 
