@@ -493,27 +493,6 @@ fn stream_turn_with(
     deadline: std::time::Instant,
     ceiling: u64,
 ) {
-    // ureq 3 here, not the tree-wide ureq 2: version 3's phased timeouts
-    // check the remaining budget before EVERY socket operation, so the
-    // per-request global timeout below enforces the turn deadline at the
-    // socket layer. A read can neither outlive the deadline nor keep the
-    // socket alive after it: the cut drops the response, which closes the
-    // connection. Version 2's only knob was a fixed per-read timeout, which
-    // parked a blocked read (plus a helper thread and the socket) for up to
-    // that timeout past the deadline on a peer that just went silent.
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
-        // Never follow redirects: the x-api-key header would be replayed to
-        // the redirect target, so a loopback endpoint answering 302 could
-        // bounce the credential to an arbitrary host (and a 301 would
-        // downgrade the POST to GET anyway). With 0 the 3xx comes back as a
-        // plain response and is refused below.
-        .max_redirects(0)
-        // Non-2xx arrives as a response, not an error: the error BODY
-        // carries the fix ("model 'x' not found, try pulling it first").
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
     // What the endpoint's model list says about this model (wire, its own base
     // URL, output room, whether it trains on requests); nothing when the
     // endpoint has no list. A pinned wire or reply cap still wins.
@@ -548,6 +527,15 @@ fn stream_turn_with(
     }
     let configured = base_url;
     let base_url = plan.base_url.as_str();
+    let endpoint = crate::inline_complete::safe_endpoint(base_url);
+    // The chosen wire can have a different base from discovery. Select
+    // the proxy for the actual endpoint, before sending credentials.
+    // Keep the per-request turn deadline below and surface error bodies.
+    let agent = crate::net::builder(base_url)
+        .timeout_connect(Duration::from_secs(5))
+        .redirects(0)
+        .http_status_as_error(false)
+        .build();
     // The model's own room and any explicit cap, never above what a small
     // declared window kept for the answer.
     let max_tok = plan.max_tokens.min(ceiling);
@@ -655,7 +643,7 @@ fn stream_turn_with(
                         state,
                         turn_tx,
                         true,
-                        format!("local endpoint {base_url}: {}", status_detail(404, &body)),
+                        format!("local endpoint {endpoint}: {}", status_detail(404, &body)),
                     );
                     return;
                 }
@@ -676,7 +664,7 @@ fn stream_turn_with(
                 state,
                 turn_tx,
                 true,
-                format!("local endpoint {base_url}: {}", error_detail(&e)),
+                format!("local endpoint {endpoint}: {}", error_detail(&e)),
             );
             return;
         }
@@ -692,7 +680,7 @@ fn stream_turn_with(
             state,
             turn_tx,
             true,
-            format!("local endpoint {base_url}: redirect refused (status {status})"),
+            format!("local endpoint {endpoint}: redirect refused (status {status})"),
         );
         return;
     }
@@ -704,7 +692,7 @@ fn stream_turn_with(
             turn_tx,
             true,
             format!(
-                "local endpoint {base_url}: {}",
+                "local endpoint {endpoint}: {}",
                 status_detail(status, &body)
             ),
         );
@@ -900,7 +888,7 @@ fn stream_turn_with(
                 state,
                 turn_tx,
                 true,
-                format!("local endpoint {base_url}: {reason}"),
+                format!("local endpoint {endpoint}: {reason}"),
             );
         }
         None => {
@@ -924,6 +912,7 @@ const RETRY_PAUSES: [Duration; 3] = [
 fn should_retry(result: &Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> bool {
     match result {
         Ok(r) => matches!(r.status().as_u16(), 429 | 502 | 503 | 504 | 529),
+        Err(e) if crate::net::certificate_error(e).is_some() => false,
         Err(ureq::Error::Timeout(_)) => false,
         Err(ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound) => true,
         Err(_) => false,
@@ -1067,7 +1056,8 @@ fn ceiling_msg() -> String {
 fn error_detail(e: &ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(ureq::Timeout::Global | ureq::Timeout::PerCall) => ceiling_msg(),
-        other => other.to_string(),
+        ureq::Error::Timeout(_) => e.to_string(),
+        other => crate::net::error_kind(other),
     }
 }
 

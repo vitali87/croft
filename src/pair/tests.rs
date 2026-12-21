@@ -1172,6 +1172,37 @@ fn the_credential_never_rides_cleartext_to_a_remote_host() {
     }
 }
 
+#[test]
+fn model_list_and_turn_trust_the_test_ca() {
+    crate::net::tests::with_test_ca(|| {
+        let url = crate::net::tests::https_reply(r#"{"data":[{"id":"fixture"}]}"#);
+        let list = super::models::fetch(&url).unwrap();
+        assert_eq!(list[0].id, "fixture");
+
+        let base = crate::net::tests::https_reply(
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        super::models::remember_failure_for_test(&base);
+        let harness = OwnerHarness::start("fixture");
+        let (state, stop, pump) = pumped_state(&harness);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut messages = vec![json!({"role":"user","content":"test"})];
+        local::stream_turn(
+            &base,
+            "fixture",
+            PAIR_SYSTEM_PROMPT,
+            &mut messages,
+            &state,
+            &tx,
+        );
+        stop.store(true, Ordering::Relaxed);
+        pump.join().unwrap();
+        let end = rx.try_recv().unwrap();
+        assert!(!end.is_error);
+        assert_eq!(messages[1]["content"], "hello");
+    });
+}
+
 /// Offline slice of the local backend: one canned `/v1/messages` SSE turn
 /// streams a fenced edit through the real fence machine into the owner's
 /// replica, announces StreamState active BEFORE the first edit and inactive
