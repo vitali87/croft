@@ -762,6 +762,62 @@ print(acct.reads, acct.gets, acct.amount, rest, x)
         assert!(!r.notes.contains_key(&26));
     }
 
+    /// Unpacking into the same list records the pre-store unpacked elements,
+    /// and writes inside an Enum body never pollute class member tracking.
+    #[test]
+    fn live_run_snapshots_mutated_unpacking_and_keeps_enum_namespaces_clean() {
+        if !has_python3() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"from enum import Enum
+
+values = [10, 20]
+values[1], values[0] = values
+
+store = {}
+class Mode(Enum):
+    A = 1
+    store['x'] = int('2')
+    ONE = []
+    ONE[:] = list([1])
+
+class Rec:
+    def __init__(self):
+        self.inner = 0
+        self.outer = 0
+    @property
+    def x(self):
+        raise AssertionError("getter must not run")
+    @x.setter
+    def x(self, v):
+        if v > 1:
+            self.inner = v - 1
+            self.x = v - 1
+        self.outer = v
+
+rec = Rec()
+rec.x = int('2')
+print(values, store['x'], Mode.A.value, Mode.ONE.value, rec.inner, rec.outer)
+"#;
+        let r = run(&Job {
+            path: dir.path().join("edge_cases.py"),
+            lines: script.lines().map(String::from).collect(),
+            python: PathBuf::from("python3"),
+        })
+        .unwrap();
+        assert!(
+            !r.notes.values().flatten().any(|(_, k)| *k == Kind::Error),
+            "unexpected error: {}",
+            r.summary
+        );
+        assert_eq!(r.stdout, "[20, 10] 2 1 [1] 1 2\n", "{}", r.summary);
+        assert_eq!(r.notes[&3][0].0, "values[1] = 10  values[0] = 20");
+        assert_eq!(r.notes[&8][0].0, "store['x'] = 2");
+        assert_eq!(r.notes[&10][0].0, "ONE[:] = [1]");
+        assert_eq!(r.notes[&27][0].0, "rec.x = 2");
+    }
+
     /// A script that floods stderr past the pipe's buffer still reports.
     #[test]
     fn a_script_that_floods_stderr_still_reports() {
