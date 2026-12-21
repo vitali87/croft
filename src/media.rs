@@ -783,11 +783,22 @@ fn stream_metadata(path: &Path, unwanted: &AtomicBool) -> Option<Vec<u8>> {
         apart: crate::proc::Apart::No,
         limit: std::time::Duration::from_secs(2),
         retry_busy: false,
-    }.run_unless(
-        std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", INPUT_FORMATS,
-                "-of", "json", "-show_entries", "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels:stream_tags=language:stream_disposition=attached_pic",
-                "-i"])
+    }
+    .run_unless(
+        crate::proc::command("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                INPUT_FORMATS,
+                "-of",
+                "json",
+                "-show_entries",
+                "format=duration,bit_rate:stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels:stream_tags=language:stream_disposition=attached_pic",
+                "-i",
+            ])
             .arg(path),
         unwanted,
     )?.ok()?;
