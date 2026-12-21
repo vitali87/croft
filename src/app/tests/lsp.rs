@@ -3188,6 +3188,109 @@ fn malformed_ranges_stale_versions_and_open_file_deletes_leave_the_whole_batch_u
     }
 }
 
+/// #1001: whole-file edits ending at `(ed.lines.len(), 0)` must validate on a
+/// newline-terminated open buffer (matching `document_text()`), while a
+/// non-zero column on that virtual row or a file without a final newline is
+/// still rejected.
+#[test]
+fn workspace_apply_edit_accepts_final_newline_eof_row_and_rejects_stale_queued_changes() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut app = app_with_open_file(&root, "cart.ts", "x = 1;\n");
+    let path = root.join("cart.ts");
+    let uri = lsp_types::Url::from_file_path(&path).unwrap();
+
+    // Non-zero column on the empty trailing-newline row is still out of range.
+    let mut bad_col = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 1}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert!(bad_col.try_recv().unwrap().is_err());
+    assert_eq!(app.editor.document_text(), "x = 1;\n");
+
+    // Replacing (0, 0)..(1, 0) covers the whole newline-terminated document.
+    let mut whole_file = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": null},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                "newText": "x = 2;\n"
+            }]
+        }]),
+    );
+    assert_eq!(whole_file.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 2;\n");
+
+    // Simulate `sync_lsp()` queuing `ChangeDoc` for the current `edit_seq`
+    // while the LSP worker still reports the older wire version/sequence.
+    let manager = crate::lsp::LspManager::new(root.clone()).unwrap();
+    let current_seq = app.editor.edit_seq;
+    let older_seq = current_seq.saturating_sub(1);
+    app.lsp.last_seen.insert(path.clone(), current_seq);
+    manager.seed_document_sync_for_test(path.clone(), Some(0), Some(older_seq), Some(current_seq));
+    app.lsp.manager = Some(manager);
+
+    // Both versioned (for the older wire version 0) and unversioned edits must
+    // be refused while the newer edit_seq is still queued.
+    for ver in [json!(0), json!(null)] {
+        let mut stale = server_file_changes(
+            &mut app,
+            json!([{
+                "textDocument": {"uri": uri, "version": ver},
+                "edits": [{
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                    "newText": "9"
+                }]
+            }]),
+        );
+        assert!(
+            stale.try_recv().unwrap().is_err(),
+            "stale edit with version={ver} must be rejected while newer ChangeDoc is queued"
+        );
+        assert_eq!(app.editor.document_text(), "x = 2;\n");
+    }
+
+    // Once the worker catches up to `current_seq` at wire version 1, only
+    // version 1 (not version 0) is accepted.
+    app.lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .seed_document_sync_for_test(path.clone(), Some(1), Some(current_seq), Some(current_seq));
+    let mut old_ver = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 0},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "9"
+            }]
+        }]),
+    );
+    assert!(old_ver.try_recv().unwrap().is_err());
+
+    let mut fresh = server_file_changes(
+        &mut app,
+        json!([{
+            "textDocument": {"uri": uri, "version": 1},
+            "edits": [{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}},
+                "newText": "3"
+            }]
+        }]),
+    );
+    assert_eq!(fresh.try_recv(), Ok(Ok(())));
+    assert_eq!(app.editor.document_text(), "x = 3;\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn workspace_operations_refuse_symlinks_dangling_links_and_outside_hard_links() {

@@ -180,12 +180,16 @@ fn write_image(path: &Path, from: &Image, to: &Image) -> Result<()> {
 
 /// Reject malformed positions before the normal span editor can clamp or
 /// skip one and leave the rest of a refactoring applied.
-fn validate(lines: &[String], edits: &[TextSpanEdit]) -> Result<()> {
+fn validate(lines: &[String], trailing_newline_row: bool, edits: &[TextSpanEdit]) -> Result<()> {
     let mut ranges = Vec::with_capacity(edits.len());
     for e in edits {
         ensure!(e.start <= e.end, "backwards edit range");
         for (row, col) in [e.start, e.end] {
-            let line = lines.get(row).context("edit line out of range")?;
+            let line = match lines.get(row) {
+                Some(line) => line.as_str(),
+                None if trailing_newline_row && row == lines.len() => "",
+                None => bail!("edit line out of range"),
+            };
             let mut offset = 0;
             for c in line.chars() {
                 if offset >= col {
@@ -272,12 +276,16 @@ impl Plan {
                         );
                         if let Some(v) = version {
                             ensure!(
-                                app.lsp
-                                    .manager
-                                    .as_ref()
-                                    .and_then(|lsp| lsp.document_version(&path))
-                                    == Some(v),
+                                app.lsp.manager.as_ref().is_some_and(|lsp| {
+                                    lsp.document_version_matches(&path, v, ed.edit_seq)
+                                }),
                                 "{} has a different version",
+                                app.status_path(&path)
+                            );
+                        } else if let Some(lsp) = app.lsp.manager.as_ref() {
+                            ensure!(
+                                !lsp.has_pending_doc_sync(&path, ed.edit_seq),
+                                "{} has unreported changes",
                                 app.status_path(&path)
                             );
                         }
@@ -285,7 +293,7 @@ impl Plan {
                             !plan.buffers.iter().any(|(p, _)| p == &path),
                             "multiple changes for one open document"
                         );
-                        validate(&ed.lines, &edits)?;
+                        validate(&ed.lines, ed.sends_final_newline(), &edits)?;
                         plan.buffers.push((path, edits));
                     } else {
                         let target = plan.stage(app, &path)?;
@@ -298,7 +306,7 @@ impl Plan {
                         let text = std::str::from_utf8(bytes)?;
                         ensure!(!text.contains('\0'), "binary file in text edit");
                         let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-                        validate(&lines, &edits)?;
+                        validate(&lines, false, &edits)?;
                         crate::text_edit::apply_span_edits_to_lines(&mut lines, &edits);
                         content.bytes = Arc::new(lines.join("\n").into_bytes());
                     }

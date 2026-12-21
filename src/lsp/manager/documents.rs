@@ -94,26 +94,122 @@ fn advance_position(start: Position, slice: &str) -> Position {
 }
 
 impl LspManager {
-    /// Version actually sent over the wire, for a versioned workspace edit.
-    pub fn document_version(&self, path: &Path) -> Option<i32> {
-        self.capability_support
-            .lock()
-            .ok()?
-            .document_versions
-            .get(path)
-            .copied()
+    /// Whether the wire version actually sent for `path` equals `expected` and
+    /// represents the editor's current `edit_seq`, with no newer change queued
+    /// for the worker (#1001).
+    pub fn document_version_matches(&self, path: &Path, expected: i32, edit_seq: u64) -> bool {
+        let Ok(support) = self.capability_support.lock() else {
+            return false;
+        };
+        let Some(&state) = support.document_versions.get(path) else {
+            return false;
+        };
+        if state.wire_version != Some(expected) {
+            return false;
+        }
+        if state.queued_seq.is_some_and(|queued| queued != edit_seq) {
+            return false;
+        }
+        match state.synced_seq {
+            Some(synced) => synced == edit_seq,
+            None => state.queued_seq.is_none(),
+        }
+    }
+
+    /// True when the UI has queued an `open_doc_seq` or `change_doc_seq` for
+    /// `path` that the LSP worker has not yet synced at `edit_seq` (#1001).
+    pub fn has_pending_doc_sync(&self, path: &Path, edit_seq: u64) -> bool {
+        let Ok(support) = self.capability_support.lock() else {
+            return false;
+        };
+        let Some(&state) = support.document_versions.get(path) else {
+            return false;
+        };
+        state
+            .queued_seq
+            .is_some_and(|queued| queued != edit_seq || state.synced_seq != Some(edit_seq))
+    }
+
+    /// Test hook: seed the wire version and synced/queued edit sequences for
+    /// `path` to exercise in-flight `ChangeDoc` races deterministically.
+    #[cfg(test)]
+    pub fn seed_document_sync_for_test(
+        &self,
+        path: PathBuf,
+        wire_version: Option<i32>,
+        synced_seq: Option<u64>,
+        queued_seq: Option<u64>,
+    ) {
+        if let Ok(mut support) = self.capability_support.lock() {
+            support.document_versions.insert(
+                path,
+                DocumentSyncState {
+                    wire_version,
+                    synced_seq,
+                    queued_seq,
+                },
+            );
+        }
     }
 
     pub fn open_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
-        let _ = self.cmd_tx.send(Cmd::OpenDoc { path, text });
+        let _ = self.cmd_tx.send(Cmd::OpenDoc {
+            path,
+            text,
+            edit_seq: None,
+        });
+    }
+
+    /// Open `path` at editor sequence `edit_seq`, recording it as queued
+    /// synchronously so stale server edits cannot slip in before the worker
+    /// processes the open (#1001).
+    pub fn open_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
+        #[cfg(test)]
+        self.record_synced_text(&path, &text);
+        if let Ok(mut support) = self.capability_support.lock() {
+            support
+                .document_versions
+                .entry(path.clone())
+                .or_default()
+                .queued_seq = Some(edit_seq);
+        }
+        let _ = self.cmd_tx.send(Cmd::OpenDoc {
+            path,
+            text,
+            edit_seq: Some(edit_seq),
+        });
     }
 
     pub fn change_doc(&self, path: PathBuf, text: String) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
-        let _ = self.cmd_tx.send(Cmd::ChangeDoc { path, text });
+        let _ = self.cmd_tx.send(Cmd::ChangeDoc {
+            path,
+            text,
+            edit_seq: None,
+        });
+    }
+
+    /// Queue a document change at editor sequence `edit_seq`, marking it
+    /// pending immediately so a `workspace/applyEdit` for the older wire
+    /// version is refused while this change is still in the channel (#1001).
+    pub fn change_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
+        #[cfg(test)]
+        self.record_synced_text(&path, &text);
+        if let Ok(mut support) = self.capability_support.lock() {
+            support
+                .document_versions
+                .entry(path.clone())
+                .or_default()
+                .queued_seq = Some(edit_seq);
+        }
+        let _ = self.cmd_tx.send(Cmd::ChangeDoc {
+            path,
+            text,
+            edit_seq: Some(edit_seq),
+        });
     }
 
     /// Notify the servers a document was written to disk. rust-analyzer only
@@ -128,6 +224,11 @@ impl LspManager {
     }
 
     pub fn close_doc(&self, path: PathBuf) {
+        if let Ok(mut support) = self.capability_support.lock()
+            && let Some(state) = support.document_versions.get_mut(&path)
+        {
+            state.queued_seq = None;
+        }
         let _ = self.cmd_tx.send(Cmd::CloseDoc { path });
     }
 
@@ -153,24 +254,57 @@ impl LspManager {
 }
 
 impl WorkerState {
+    fn mark_doc_synced(
+        capability_support: &CapabilitySupport,
+        path: &Path,
+        wire_version: Option<i32>,
+        edit_seq: Option<u64>,
+    ) {
+        if let Ok(mut support) = capability_support.lock() {
+            let state = support
+                .document_versions
+                .entry(path.to_path_buf())
+                .or_default();
+            if let Some(version) = wire_version {
+                state.wire_version = Some(version);
+            }
+            if let Some(seq) = edit_seq {
+                state.synced_seq = Some(seq);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) async fn open_doc(&mut self, path: PathBuf, text: String) {
+        self.open_doc_with_seq(path, text, None).await;
+    }
+
+    pub(super) async fn open_doc_with_seq(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        edit_seq: Option<u64>,
+    ) {
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
         // would break the protocol, so it goes out as a full-text change.
         if self.docs.contains_key(&path) {
-            self.change_doc(path, text).await;
+            self.change_doc_with_seq(path, text, edit_seq).await;
             return;
         }
         let Some(lang) = path_to_language(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         };
         let project_root =
             project_root_for_roots(&path, lang, &self.workspace_root, &self.extra_roots);
         let clients = self.ensure_clients(lang, &project_root).await;
         if clients.is_empty() {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         }
         let Ok(uri) = Url::from_file_path(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         };
         let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = clients
@@ -217,7 +351,9 @@ impl WorkerState {
         if let Ok(mut support) = self.capability_support.lock() {
             support.document_servers.insert(path.clone(), reporting);
             support.document_clients.insert(path.clone(), open_on);
-            support.document_versions.insert(path.clone(), 0);
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.wire_version = Some(0);
+            state.synced_seq = edit_seq;
             support
                 .document_roots
                 .insert(path.clone(), project_root.clone());
@@ -234,19 +370,29 @@ impl WorkerState {
         );
     }
 
+    #[cfg(test)]
     pub(super) async fn change_doc(&mut self, path: PathBuf, text: String) {
+        self.change_doc_with_seq(path, text, None).await;
+    }
+
+    pub(super) async fn change_doc_with_seq(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        edit_seq: Option<u64>,
+    ) {
         let Some(doc) = self.docs.get_mut(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         };
         let incremental = compute_incremental_change(&doc.last_text, &text);
         if incremental.is_none() {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq);
             return;
         }
         doc.version += 1;
         let version = doc.version;
-        if let Ok(mut support) = self.capability_support.lock() {
-            support.document_versions.insert(path.clone(), version);
-        }
+        Self::mark_doc_synced(&self.capability_support, &path, Some(version), edit_seq);
         let key: ClientKey = doc.client_key();
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
@@ -342,7 +488,14 @@ impl WorkerState {
             support.document_servers.remove(&path);
             support.document_clients.remove(&path);
             support.document_roots.remove(&path);
-            support.document_versions.remove(&path);
+            if let Some(state) = support.document_versions.get_mut(&path) {
+                if state.queued_seq.is_none() {
+                    support.document_versions.remove(&path);
+                } else {
+                    state.wire_version = None;
+                    state.synced_seq = None;
+                }
+            }
         }
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
