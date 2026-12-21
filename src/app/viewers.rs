@@ -990,12 +990,13 @@ impl App {
                 return;
             }
             KeyCode::Delete if editable && row_count > 0 => {
-                let (r, c) = (data.cur_row, data.cur_col);
-                data.set_cell(r, c, String::new());
-                if !sheet.cell_edits.contains(&(current, r, c)) {
-                    sheet.cell_edits.push((current, r, c));
-                }
-                sheet.dirty = true;
+                // Clearing a cell changes the edit set too. Discard consent
+                // for an earlier save just as typing a replacement does.
+                sheet.editing = Some(crate::sheet::CellEdit {
+                    value: String::new(),
+                    cursor: 0,
+                });
+                sheet.commit_edit();
                 self.editor.mark_dirty();
                 return;
             }
