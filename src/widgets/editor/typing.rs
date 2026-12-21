@@ -659,7 +659,7 @@ impl Editor {
             let row = self.cursor_row.min(self.lines.len() - 1);
             let byte = self.byte_index(row, self.cursor_col);
             if !text.contains('\n') {
-                self.lines[row].insert_str(byte, &text);
+                self.lines[row].insert_str(byte, text);
                 self.cursor_col += if text.is_ascii() {
                     text.len()
                 } else {
