@@ -96,8 +96,13 @@ pub fn rows(prefs: &crate::prefs::Prefs, provenance: &BTreeMap<String, LayerKind
         .iter()
         .filter_map(|setting| {
             let help = setting.help?;
-            let (key, value) = map.remove_entry(setting.key)?;
-            let default = defaults.remove(setting.key)?;
+            let key = setting.key.to_string();
+            // Map settings (`languages`, `lsp`) use `skip_serializing_if = "BTreeMap::is_empty"`,
+            // so their empty defaults are omitted from serialized `Prefs`.
+            let default = defaults
+                .remove(setting.key)
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            let value = map.remove(setting.key).unwrap_or_else(|| default.clone());
             let kind = match &value {
                 Value::Bool(_) => Kind::Bool,
                 Value::Number(_) => Kind::Number,
@@ -445,6 +450,33 @@ mod tests {
         );
         assert!(matches!(get("theme").kind, Kind::Choice(ref c) if c.len() > 1));
         assert_eq!(get("files_exclude").kind, Kind::Json);
+        assert_eq!(get("languages").kind, Kind::Json);
+        assert_eq!(get("languages").default, json!({}));
+        assert_eq!(get("languages").value, json!({}));
+        assert!(!get("languages").modified);
+        assert_eq!(get("lsp").kind, Kind::Json);
+        assert_eq!(get("lsp").default, json!({}));
+        assert!(!get("lsp").modified);
+        let mut with_maps = crate::prefs::Prefs::default();
+        with_maps.languages.insert(
+            String::from("rust"),
+            crate::prefs::LanguagePrefs {
+                format_on_save: Some(true),
+                ..Default::default()
+            },
+        );
+        with_maps.lsp.insert(
+            String::from("rust-analyzer"),
+            crate::prefs::LspServerPrefs::default(),
+        );
+        let map_rows = rows(&with_maps, &BTreeMap::new());
+        let lang_row = map_rows.iter().find(|r| r.key == "languages").unwrap();
+        assert_eq!(lang_row.kind, Kind::Json);
+        assert!(lang_row.modified);
+        assert_eq!(lang_row.value["rust"]["format_on_save"], json!(true));
+        let lsp_row = map_rows.iter().find(|r| r.key == "lsp").unwrap();
+        assert_eq!(lsp_row.kind, Kind::Json);
+        assert!(lsp_row.modified);
         assert_eq!(get("auto_save").default, json!(false));
         let blame = get("disable_inline_blame");
         assert_eq!(blame.label(&blame.value), "On");

@@ -3146,7 +3146,11 @@ impl App {
                 .unwrap_or_else(|| String::from("Enter to confirm, Escape to cancel"));
             return Some(said(&p.title, &[tr(&p.placeholder)], &[tr(&hint)]));
         }
-        if let Some(ed) = &self.settings_editor {
+        // A choice picker opened from the Settings editor sits on top of it;
+        // let `a11y_snapshot` speak the picker instead of the setting behind it.
+        if self.list_picker.is_none()
+            && let Some(ed) = &self.settings_editor
+        {
             let target = if ed.target == crate::config_layers::LayerKind::Workspace {
                 tr("Settings, writing to workspace")
             } else {
