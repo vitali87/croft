@@ -1257,19 +1257,39 @@ fn env_or_empty(key: &str) -> String {
     std::env::var(key).unwrap_or_default()
 }
 
+const CC_ENV_KEYS: &[&str] = &[
+    "CC",
+    "CFLAGS",
+    "AR",
+    "ARFLAGS",
+    "CRATE_CC_NO_DEFAULTS",
+    "HOST_CC",
+    "HOST_CFLAGS",
+    "HOST_AR",
+    "HOST_ARFLAGS",
+    "HOST_CRATE_CC_NO_DEFAULTS",
+    "TARGET_CC",
+    "TARGET_CFLAGS",
+    "TARGET_AR",
+    "TARGET_ARFLAGS",
+    "TARGET_CRATE_CC_NO_DEFAULTS",
+    "MACOSX_DEPLOYMENT_TARGET",
+    "IPHONEOS_DEPLOYMENT_TARGET",
+    "TVOS_DEPLOYMENT_TARGET",
+    "WATCHOS_DEPLOYMENT_TARGET",
+    "XROS_DEPLOYMENT_TARGET",
+    "ANDROID_NDK_HOME",
+    "CARGO_VENDOR_DIR",
+];
+
+const CC_TARGET_PREFIXES: &[&str] = &["CC", "CFLAGS", "AR", "ARFLAGS", "CRATE_CC_NO_DEFAULTS"];
+
 fn emit_cc_env_rerun_watches(target: &str) {
     let target_us = target.replace('-', "_");
-    for key in [
-        "CC",
-        "CFLAGS",
-        "AR",
-        "ARFLAGS",
-        "CRATE_CC_NO_DEFAULTS",
-        "CARGO_VENDOR_DIR",
-    ] {
+    for key in CC_ENV_KEYS {
         println!("cargo:rerun-if-env-changed={key}");
     }
-    for prefix in ["CC", "CFLAGS", "AR", "ARFLAGS"] {
+    for prefix in CC_TARGET_PREFIXES {
         println!("cargo:rerun-if-env-changed={prefix}_{target}");
         println!("cargo:rerun-if-env-changed={prefix}_{target_us}");
     }
@@ -1278,26 +1298,16 @@ fn emit_cc_env_rerun_watches(target: &str) {
 fn cc_env_fingerprint(target: &str) -> String {
     let target_us = target.replace('-', "_");
     let mut s = String::new();
-    for key in [
-        "TARGET",
-        "HOST",
-        "PROFILE",
-        "OPT_LEVEL",
-        "DEBUG",
-        "CC",
-        "CFLAGS",
-        "AR",
-        "ARFLAGS",
-        "CRATE_CC_NO_DEFAULTS",
-        "CARGO_VENDOR_DIR",
-        "ANDROID_NDK_HOME",
-    ] {
+    for key in ["TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG"]
+        .into_iter()
+        .chain(CC_ENV_KEYS.iter().copied())
+    {
         s.push_str(key);
         s.push('=');
         s.push_str(&env_or_empty(key));
         s.push('\n');
     }
-    for prefix in ["CC", "CFLAGS", "AR", "ARFLAGS"] {
+    for prefix in CC_TARGET_PREFIXES {
         for suffix in [target, target_us.as_str()] {
             let k = format!("{prefix}_{suffix}");
             s.push_str(&k);
@@ -1555,7 +1565,7 @@ pub fn build_grammars_and_cold_pager(manifest_dir: &Path, out_dir: &Path) {
     let build_ts_hash = fnv1a_file(&manifest_dir.join("build_ts_pack.rs"));
     let pager_c_hash = fnv1a_file(&pager_c);
 
-    let mut ts_stamp = format!("ts-pack-v3\nbuild_ts={build_ts_hash:016x}\n{env_fp}");
+    let mut ts_stamp = format!("ts-pack-v4\nbuild_ts={build_ts_hash:016x}\n{env_fp}");
     for spec in specs {
         let ver = versions
             .get(spec.crate_name)
@@ -1570,7 +1580,7 @@ pub fn build_grammars_and_cold_pager(manifest_dir: &Path, out_dir: &Path) {
         .get("zstd-sys")
         .expect("zstd-sys present in Cargo.lock");
     let pager_stamp = format!(
-        "cold-pager-v3\nbuild_ts={build_ts_hash:016x}\npager_c={pager_c_hash:016x}\nzstd-sys={zstd_ver}\n{env_fp}"
+        "cold-pager-v4\nbuild_ts={build_ts_hash:016x}\npager_c={pager_c_hash:016x}\nzstd-sys={zstd_ver}\n{env_fp}"
     );
 
     let blobs_dir = out_dir.join("ts_blobs");
@@ -1595,6 +1605,16 @@ pub fn build_grammars_and_cold_pager(manifest_dir: &Path, out_dir: &Path) {
         }
         println!("cargo:rustc-link-lib=static=croft_cold_pager");
         return;
+    }
+
+    // Invalidate prior completion stamps before mutating any native output so
+    // an interrupted rebuild can never let an earlier stamp authorize a mixed
+    // set of blobs, generated Rust, or static archives if inputs later revert.
+    if !ts_cached {
+        let _ = fs::remove_file(&ts_stamp_path);
+    }
+    if !pager_cached {
+        let _ = fs::remove_file(&pager_stamp_path);
     }
 
     let opt_level = env_or_empty("OPT_LEVEL");

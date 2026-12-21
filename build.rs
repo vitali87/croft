@@ -98,8 +98,8 @@ fn main() {
         println!("cargo:rerun-if-changed={root}/.git");
         return;
     };
-    let dirty_paths = git_dirty_paths(&root);
-    let suffix = if dirty_paths.as_ref().is_some_and(|p| !p.is_empty()) {
+    let dirty = git_dirty_state(&root);
+    let suffix = if dirty.as_ref().is_some_and(|d| d.is_dirty) {
         "-dirty"
     } else {
         ""
@@ -112,13 +112,22 @@ fn main() {
     println!("cargo:rustc-env=CROFT_GIT_HASH={}{suffix}", info.short);
     println!("cargo:rustc-env=CROFT_GIT_HASH_FULL={}{suffix}", info.full);
     emit_build_time();
-    watch_provenance_inputs(&root, &info.git_paths, dirty_paths.as_deref());
+    watch_provenance_inputs(
+        &root,
+        &info.git_paths,
+        dirty.as_ref().map(|d| d.witness_paths.as_slice()),
+    );
 }
 
 struct GitProvenance {
     short: String,
     full: String,
     git_paths: Vec<String>,
+}
+
+struct GitDirty {
+    is_dirty: bool,
+    witness_paths: Vec<String>,
 }
 
 /// Query toplevel, HEAD (short and full), and watched git metadata paths in a
@@ -162,8 +171,10 @@ fn query_git_provenance(dir: &str) -> Option<GitProvenance> {
     })
 }
 
-/// Return the worktree-relative dirty paths reported by `git status --porcelain -z`.
-fn git_dirty_paths(root: &str) -> Option<Vec<String>> {
+/// Return whether the worktree is dirty and any UTF-8 witness paths reported
+/// by `git status --porcelain -z`. Non-UTF-8 paths still mark `is_dirty = true`
+/// even when they cannot be emitted as UTF-8 rerun-if-changed witnesses.
+fn git_dirty_state(root: &str) -> Option<GitDirty> {
     let out = std::process::Command::new("git")
         .arg("--no-optional-locks")
         .arg("-C")
@@ -178,7 +189,8 @@ fn git_dirty_paths(root: &str) -> Option<Vec<String>> {
     if !out.status.success() {
         return None;
     }
-    let mut paths = Vec::new();
+    let is_dirty = !out.stdout.is_empty();
+    let mut witness_paths = Vec::new();
     let mut iter = out.stdout.split(|&b| b == 0);
     while let Some(entry) = iter.next() {
         if entry.len() < 4 {
@@ -189,7 +201,7 @@ fn git_dirty_paths(root: &str) -> Option<Vec<String>> {
         if let Ok(path) = std::str::from_utf8(&entry[3..])
             && !path.is_empty()
         {
-            paths.push(path.to_string());
+            witness_paths.push(path.to_string());
         }
         // Renames/copies emit an extra NUL-terminated original path right after.
         if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C'))
@@ -197,10 +209,13 @@ fn git_dirty_paths(root: &str) -> Option<Vec<String>> {
             && let Ok(path) = std::str::from_utf8(orig)
             && !path.is_empty()
         {
-            paths.push(path.to_string());
+            witness_paths.push(path.to_string());
         }
     }
-    Some(paths)
+    Some(GitDirty {
+        is_dirty,
+        witness_paths,
+    })
 }
 
 fn emit_build_time() {
