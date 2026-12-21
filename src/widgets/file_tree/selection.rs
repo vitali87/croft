@@ -4,6 +4,15 @@
 use super::*;
 
 impl FileTree {
+    /// The full name of the row at screen row `y` when the last frame cut it
+    /// short with `…`.
+    pub fn clipped_name_at_y(&self, y: u16) -> Option<String> {
+        let node = &self.nodes[self.node_at_y(y)?];
+        self.clipped
+            .contains(&node.path)
+            .then(|| node.label_cow().into_owned())
+    }
+
     /// The node a pointer at screen row `y` meets: the one the last frame
     /// drew there (#2751), which the screen shows until the next one, where
     /// it is now. None once it is gone, as when its folder closed, and on a
