@@ -2833,6 +2833,68 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
     app.dispatch_menu_action(action, root);
 }
 
+/// #1405 review fix: clicking or activating the already-selected thread in a
+/// paused multithreaded session is a no-op and must not wipe watch references
+/// or Console Results, while switching to another thread still clears them.
+#[test]
+fn reselecting_current_thread_preserves_watch_and_console_result_handles() {
+    use crate::dap::session::{DapEvent, SessionPhase};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    session.threads = vec![(1, String::from("Main")), (2, String::from("Worker"))];
+    app.debug.sessions.replace_with("d.py", session);
+    app.watch_exprs = vec![String::from("data")];
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data"),
+        result: String::from("{'k': 1}"),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("obj"),
+        result: String::from("[1, 2]"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let thread1_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 1, .. }))
+        .expect("thread 1 row");
+    app.debug_panel_click(thread1_idx);
+    app.refresh_debug_panel();
+    assert_eq!(app.watch_refs.get("data"), Some(&7));
+    assert_eq!(app.debug.repl_results.len(), 1);
+    assert_eq!(app.debug.repl_results[0].variables_ref, 11);
+
+    let thread2_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 2, .. }))
+        .expect("thread 2 row");
+    app.debug_panel_click(thread2_idx);
+    assert!(app.watch_refs.is_empty());
+    assert!(app.debug.repl_results.is_empty());
+    assert_eq!(
+        app.debug.sessions.focused().unwrap().stopped_thread,
+        Some(2)
+    );
+}
+
 /// #1405: an `evaluate` response with `variablesReference: 7` on a watch
 /// produces an expandable watch row with a chevron; expanding it sends
 /// `variables` for reference 7 and renders its children under the watch row;
