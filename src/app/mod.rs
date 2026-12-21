@@ -2568,6 +2568,11 @@ pub struct App {
     fleet_run: Option<crate::jobs::Job<Vec<crate::fleet::HostResult>>>,
     /// The command the fleet run in flight is running, for its tab (#363).
     fleet_command: String,
+    /// Hosts targeted by the fleet run in flight, so reopening a closed
+    /// running tab preserves its grid and cancellation path (#1040).
+    fleet_hosts: Vec<String>,
+    /// Per-host timeout of the fleet run in flight (`None` = no limit).
+    fleet_timeout: Option<std::time::Duration>,
     /// When the terminal panes' labels were last looked up.
     last_label_refresh: std::time::Instant,
     /// The pane-label lookup in flight, if one is: each pane's foreground
@@ -4342,6 +4347,8 @@ impl App {
             port_poll: None,
             fleet_run: None,
             fleet_command: String::new(),
+            fleet_hosts: Vec::new(),
+            fleet_timeout: None,
             last_label_refresh: std::time::Instant::now(),
             label_pass: None,
             panel_hits: PanelHitAreas::default(),

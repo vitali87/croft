@@ -1455,7 +1455,7 @@ impl App {
         let timeout = (!limit.is_zero()).then_some(limit);
         let hosts: Vec<String> = picked.into_iter().cloned().collect();
         if self.fleet_run.is_some() {
-            self.status = String::from("A fleet run is already in flight");
+            self.reopen_running_fleet();
             return;
         }
         crate::output::push(
@@ -1481,6 +1481,8 @@ impl App {
         match job {
             Ok(job) => {
                 self.fleet_run = Some(job);
+                self.fleet_hosts = hosts_for_view.clone();
+                self.fleet_timeout = timeout;
                 self.editor
                     .open_fleet(crate::widgets::fleet::FleetView::running(
                         self.fleet_command.clone(),
@@ -1496,6 +1498,24 @@ impl App {
         }
     }
 
+    /// Reopen and focus the live Fleet tab when a run is already in flight so
+    /// closing the tab never strands an active run without its `c` cancel path
+    /// (#1040).
+    pub(super) fn reopen_running_fleet(&mut self) -> bool {
+        if self.fleet_run.is_none() {
+            return false;
+        }
+        self.editor
+            .open_fleet(crate::widgets::fleet::FleetView::running(
+                self.fleet_command.clone(),
+                &self.fleet_hosts,
+                self.fleet_timeout,
+            ));
+        self.focus_pane(Pane::Editor);
+        self.status = String::from("A fleet run is already in flight (c to cancel)");
+        true
+    }
+
     /// Report a finished fleet run, if one arrived (#363).
     ///
     /// Drained on the tick like the other background results. Returns
@@ -1509,6 +1529,8 @@ impl App {
             // says why this one has no results.
             Some(crate::jobs::Poll::Died) => {
                 self.fleet_run = None;
+                self.fleet_hosts.clear();
+                self.fleet_timeout = None;
                 if let Some(view) = self.editor.fleet.as_mut()
                     && view.running
                 {
@@ -1527,6 +1549,8 @@ impl App {
             }
             Some(crate::jobs::Poll::Done(results)) => {
                 self.fleet_run = None;
+                self.fleet_hosts.clear();
+                self.fleet_timeout = None;
                 results
             }
         };
@@ -1624,8 +1648,15 @@ impl App {
             KeyCode::Char('s') => self.save_fleet_capture(),
             KeyCode::Enter => self.open_fleet_shell(),
             KeyCode::Esc | KeyCode::Char('q') => {
+                let still_running = self.fleet_run.is_some();
                 self.editor.close_active();
-                self.status = String::from("Closed the fleet results");
+                self.status = if still_running {
+                    String::from(
+                        "Closed the fleet tab (run still in flight — run Terminal: Fleet Run to reopen or cancel)",
+                    )
+                } else {
+                    String::from("Closed the fleet results")
+                };
             }
             _ => {}
         }

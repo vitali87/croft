@@ -1190,6 +1190,64 @@ fn fleet_run_supports_per_run_timeout_live_running_state_and_cancel() {
     );
 }
 
+/// #1040 review fix: closing a running Fleet tab via Esc/q or normal tab close
+/// must never strand the active run without a way to reopen and cancel it.
+#[test]
+fn closing_running_fleet_tab_still_allows_reopening_and_cancelling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let marker = tmp.path().join("fleet-reopen-started");
+    let cmd = format!(
+        "echo started-reopen; touch '{}'; sleep 30",
+        marker.display()
+    );
+    app.run_fleet_command(&format!("localhost [0]: {cmd}"));
+    crate::test_budget::await_spawned(std::time::Duration::from_secs(10), "fleet marker", || {
+        marker.exists()
+    });
+
+    // Closing with Esc hides the tab while telling the user how to reopen it.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.fleet.is_none());
+    assert!(app.fleet_run.is_some());
+    assert!(app.status.contains("Terminal: Fleet Run"), "{}", app.status);
+
+    // Invoking Terminal: Fleet Run reopens the running tab immediately instead
+    // of opening a dead-end prompt.
+    app.run_command(crate::command_registry::Command::FleetRun);
+    assert!(app.input_prompt.is_none());
+    let view = app.editor.fleet.as_ref().unwrap();
+    assert!(view.running);
+    assert_eq!(view.command, cmd);
+    assert_eq!(view.timeout, None);
+    assert!(app.status.contains("c to cancel"), "{}", app.status);
+
+    // Normal tab close followed by direct run_fleet_command also reopens it.
+    app.editor.close_active();
+    assert!(app.editor.fleet.is_none());
+    app.run_fleet_command("localhost: echo blocked");
+    assert!(app.editor.fleet.as_ref().is_some_and(|v| v.running));
+
+    // Pressing `c` on the reopened tab cancels the in-flight run cleanly.
+    app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        .unwrap();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(10),
+        "cancelled reopened fleet",
+        || {
+            app.drain_fleet_results();
+            app.fleet_run.is_none()
+        },
+    );
+    assert_eq!(app.status, "Fleet: 1 cancelled");
+    let out = &app.editor.fleet.as_ref().unwrap().results[0].output;
+    assert!(
+        out.contains("started-reopen") && out.contains("cancelled"),
+        "cancelled fleet tile must preserve partial output: {out:?}"
+    );
+}
+
 /// A local croft (no update watcher) never pauses its servers, and the
 /// marker is read at most once a second.
 #[test]

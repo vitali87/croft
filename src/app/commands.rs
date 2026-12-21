@@ -2286,11 +2286,15 @@ impl App {
             }
             Cmd::ToggleSessionRecording => self.toggle_session_recording(),
             Cmd::FleetRun => {
-                self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
-                    crate::widgets::input_prompt::InputPurpose::FleetCommand,
-                    String::from("Fleet run"),
-                    String::from("hosts [60s]: command   (* for all SSH hosts, [0] for no limit)"),
-                ))
+                if !self.reopen_running_fleet() {
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::new(
+                        crate::widgets::input_prompt::InputPurpose::FleetCommand,
+                        String::from("Fleet run"),
+                        String::from(
+                            "hosts [60s]: command   (* for all SSH hosts, [0] for no limit)",
+                        ),
+                    ));
+                }
             }
             Cmd::NewWorktreeLane => self.open_new_lane_prompt(),
             Cmd::ReviewPullRequest => {
