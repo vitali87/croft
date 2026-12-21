@@ -3295,17 +3295,16 @@ impl App {
                     self.status = String::from("Workspace roots cannot be renamed");
                     return false;
                 }
-                match crate::widgets::file_tree::rename_in(&parent, &old, &new_name) {
+                let root = self.roots.owning_root(&old).unwrap_or(&parent);
+                match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
                         self.status = format!("Renamed to {}", self.status_path(&new_path));
-                        if let Some(idx) = self.tree.index_of_dir(&parent) {
+                        if new_path.parent() != Some(&parent)
+                            && let Some(idx) = self.tree.index_of_dir(&parent)
+                        {
                             self.tree.refresh_children(idx);
-                            if let Some(new_idx) =
-                                self.tree.nodes.iter().position(|n| n.path == new_path)
-                            {
-                                self.tree.select(new_idx);
-                            }
                         }
+                        self.tree.refresh_and_reveal(&new_path);
                         self.rename_open_path_everywhere(&old, &new_path);
                         self.rename_review_boxes_path(&old, &new_path);
                         crate::history::move_path(&self.history_root, &old, &new_path);
