@@ -823,10 +823,8 @@ pub(super) fn render_diff(
     // line-number gutter on its left and a 1-cell sign column showing
     // -, +, or space.
     let half = inner.width / 2;
-    let left_max = diff.left_lines.len();
-    let right_max = diff.right_lines.len();
-    let l_gutter = (left_max + 1).to_string().len() as u16 + 1;
-    let r_gutter = (right_max + 1).to_string().len() as u16 + 1;
+    let l_gutter = diff.left_gutter_width();
+    let r_gutter = diff.right_gutter_width();
     // Per-column layout: gutter + sign + content.
     let l_x = inner.x;
     let l_sign_x = l_x + l_gutter;
@@ -944,6 +942,64 @@ pub(super) fn render_diff(
         // Paint what the ignore-whitespace toggle says; staging reads the real
         // rows independently (see DiffData::display_rows).
         let row = diff.display_rows()[row_idx];
+        // Unnumbered metadata / file-header / hunk-header rows in raw git
+        // patch diffs paint once full-width without line numbers or a center
+        // seam, so commit preambles and `diff --git` / `@@` headers read as
+        // structure rather than duplicated file lines (#964).
+        if diff.is_meta_row(row_idx)
+            && let DiffRow::Equal { left, .. } = row
+        {
+            let text = diff.left_lines[left].as_str();
+            let is_file_hdr = text.starts_with("diff --git")
+                || text.starts_with("diff --cc ")
+                || text.starts_with("diff --combined ");
+            let is_hunk_hdr = text.starts_with("@@");
+            let banner_bg = if is_file_hdr || is_hunk_hdr {
+                tones.map_or_else(|| theme.ui(Color::Rgb(0x1b, 0x22, 0x30)), |t| t.chrome())
+            } else {
+                bg
+            };
+            let banner_fg = if is_file_hdr {
+                tones.map_or_else(|| theme.ui(Color::Rgb(0x88, 0xc0, 0xd0)), |t| t.strong())
+            } else if is_hunk_hdr {
+                tones.map_or_else(|| theme.ui(Color::Rgb(0x7c, 0xa8, 0xd6)), |t| t.accent())
+            } else {
+                equal_fg
+            };
+            let mut banner_style = Style::default().fg(banner_fg).bg(banner_bg);
+            if is_file_hdr {
+                banner_style = banner_style.add_modifier(Modifier::BOLD);
+            }
+            for x in inner.x..inner.x + inner.width {
+                buf[(x, y)].set_symbol(" ").set_style(banner_style);
+            }
+            let banner_w = inner.right().saturating_sub(l_text_x);
+            if banner_w > 0 {
+                let padded = clip_pad_cells(text, diff.scroll_x, banner_w as usize);
+                buf.set_string(l_text_x, y, &padded, banner_style);
+                if let Some(needle) = find_needle.as_deref() {
+                    use crate::widgets::diff::DiffSide;
+                    let active = find_active
+                        .filter(|a| a.row == row_idx && a.side == DiffSide::Left)
+                        .map(|a| (a.col_chars, a.len_chars));
+                    paint_search_highlight(
+                        buf,
+                        l_text_x,
+                        y,
+                        banner_w,
+                        text,
+                        needle,
+                        find_opts,
+                        &RowCells::of_line(text, diff.scroll_x),
+                        active,
+                        None,
+                        None,
+                        theme,
+                    );
+                }
+            }
+            continue;
+        }
         let (l_cell_bg, l_sign, l_text) = match row {
             DiffRow::Equal { left, .. } => (
                 bg,
@@ -990,7 +1046,8 @@ pub(super) fn render_diff(
         };
         let l_changed = l_cell_bg == removed_bg;
         let l_label = l_left_idx
-            .map(|i| format!("{:>width$} ", i + 1, width = l_gutter as usize - 1))
+            .and_then(|i| diff.left_line_number(i))
+            .map(|n| format!("{:>width$} ", n, width = l_gutter as usize - 1))
             .unwrap_or_else(|| " ".repeat(l_gutter as usize));
         buf.set_string(
             l_x,
@@ -1083,7 +1140,8 @@ pub(super) fn render_diff(
         };
         let r_changed = r_cell_bg == added_bg;
         let r_label = r_right_idx
-            .map(|i| format!("{:>width$} ", i + 1, width = r_gutter as usize - 1))
+            .and_then(|i| diff.right_line_number(i))
+            .map(|n| format!("{:>width$} ", n, width = r_gutter as usize - 1))
             .unwrap_or_else(|| " ".repeat(r_gutter as usize));
         buf.set_string(
             r_x,
@@ -1351,6 +1409,14 @@ pub(super) fn paint_diff_selection_band(
         if y >= body_top + body_height {
             break;
         }
+        let (text_x, text_w) = if diff.is_meta_row(row_idx) {
+            (
+                l_text_x,
+                r_text_x.saturating_add(r_text_w).saturating_sub(l_text_x),
+            )
+        } else {
+            (text_x, text_w)
+        };
         let (cs, ce) = if start.0 == stop.0 {
             (start.1, stop.1)
         } else if row_idx == start.0 {
@@ -1409,8 +1475,8 @@ pub fn diff_hit_test(
     if half < 8 {
         return None;
     }
-    let l_gutter = (diff.left_lines.len() + 1).to_string().len() as u16 + 1;
-    let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+    let l_gutter = diff.left_gutter_width();
+    let r_gutter = diff.right_gutter_width();
     let l_x = last_inner.x;
     let l_sign_x = l_x + l_gutter;
     let l_text_x = l_sign_x + 2;
@@ -1427,7 +1493,13 @@ pub fn diff_hit_test(
         return None;
     }
 
-    let (side, text_x, text_w) = if col < seam_x {
+    let (side, text_x, text_w) = if diff.is_meta_row(row_idx) {
+        (
+            DiffSide::Left,
+            l_text_x,
+            last_inner.right().saturating_sub(l_text_x),
+        )
+    } else if col < seam_x {
         (DiffSide::Left, l_text_x, l_text_w)
     } else if col > seam_x {
         (DiffSide::Right, r_text_x, r_text_w)
@@ -1817,8 +1889,8 @@ impl Editor {
         if half < 8 {
             return None;
         }
-        let l_gutter = (diff.left_lines.len() + 1).to_string().len() as u16 + 1;
-        let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+        let l_gutter = diff.left_gutter_width();
+        let r_gutter = diff.right_gutter_width();
         let (text_x, text_w) = match side {
             DiffSide::Left => (
                 inner.x + l_gutter + 2,
