@@ -1292,6 +1292,29 @@ impl Editor {
     pub(super) fn open_media_preview(&mut self, path: &Path) -> Result<()> {
         let (info, needs_full_probe) = crate::media::probe_deferred(path, true)
             .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    /// Like [`Self::open_media_preview`], building the initial card from bytes
+    /// already read by the opener so content-sniffed files never reopen or
+    /// reread disk before the first frame (#1590).
+    pub(super) fn open_media_preview_from_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        file_len: u64,
+    ) -> Result<()> {
+        let (info, needs_full_probe) = crate::media::probe_bytes(bytes, file_len)
+            .ok_or_else(|| anyhow::anyhow!("no recognisable media header"))?;
+        self.install_media_preview(path, info, needs_full_probe)
+    }
+
+    fn install_media_preview(
+        &mut self,
+        path: &Path,
+        info: crate::media::MediaInfo,
+        needs_full_probe: bool,
+    ) -> Result<()> {
         let (md_text, scratch) = Self::media_card_markdown(path, &info);
         let width = self.preview_table_width();
         let (lines, images, has_tables) = crate::markdown::render_markdown_with_images_at_width(

@@ -122,6 +122,17 @@ pub fn probe(path: &Path) -> Option<MediaInfo> {
     probe_deferred(path, false).map(|(info, _)| info)
 }
 
+/// Build an initial media card purely from bytes the caller has already read,
+/// doing zero disk I/O before croft's first frame (#1590). Returns
+/// `(info, needs_full_probe)` where `needs_full_probe` asks the post-frame
+/// worker to run [`probe`] when the provided slice is shorter than the full
+/// header window or a container deferred extra seeks.
+pub fn probe_bytes(head: &[u8], file_len: u64) -> Option<(MediaInfo, bool)> {
+    let truncated = (head.len() as u64) < file_len.min(HEAD_BYTES as u64);
+    let (info, deferred) = probe_head(head, None, file_len, true)?;
+    Some((info, deferred || truncated))
+}
+
 /// Like [`probe`], optionally deferring any extra seek/read beyond `HEAD_BYTES`
 /// (such as an MP3 whose embedded ID3v2 cover art pushes the first MPEG frame
 /// past 512 KiB) so launch-path opens never add blocking disk I/O before
@@ -131,13 +142,22 @@ pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, b
     let mut head = vec![0u8; len.min(HEAD_BYTES as u64) as usize];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
+    probe_head(&head, Some(&mut f), len, defer_extra_io)
+}
+
+fn probe_head(
+    head: &[u8],
+    file: Option<&mut std::fs::File>,
+    len: u64,
+    defer_extra_io: bool,
+) -> Option<(MediaInfo, bool)> {
     if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-        return parse_wav(&head, len).map(|info| (info, false));
+        return parse_wav(head, len).map(|info| (info, false));
     }
     if head.starts_with(b"fLaC") {
-        return parse_flac(&head).map(|info| (info, false));
+        return parse_flac(head).map(|info| (info, false));
     }
-    if let Some((format, codec)) = other_container(&head) {
+    if let Some((format, codec)) = other_container(head) {
         return Some((
             MediaInfo {
                 format: format.into(),
@@ -147,10 +167,10 @@ pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, b
             false,
         ));
     }
-    if head.starts_with(b"ID3") || parse_mpeg_frame_header(&head, 0).is_some() {
-        return parse_mp3(&head, &mut f, len, defer_extra_io);
+    if head.starts_with(b"ID3") || parse_mpeg_frame_header(head, 0).is_some() {
+        return parse_mp3(head, file, len, defer_extra_io);
     }
-    if is_movie(&head) {
+    if is_movie(head) {
         let mut info = MediaInfo {
             format: match head.get(8..12) {
                 Some(b"qt  ") => "QuickTime (MOV)",
@@ -162,8 +182,8 @@ pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, b
             ..Default::default()
         };
         let mut reader = Mp4Reader {
-            head: &head,
-            file: (!defer_extra_io).then_some(&mut f),
+            head,
+            file: if defer_extra_io { None } else { file },
             deferred: false,
             seeks_left: 256,
         };
@@ -405,7 +425,7 @@ fn synchsafe32(b: &[u8], i: usize) -> Option<u32> {
 
 fn parse_mp3(
     head: &[u8],
-    file: &mut std::fs::File,
+    file: Option<&mut std::fs::File>,
     file_len: u64,
     defer_extra_io: bool,
 ) -> Option<(MediaInfo, bool)> {
@@ -481,10 +501,7 @@ fn parse_mp3(
     let (scan_buf, scan_base): (&[u8], u64) = if (id3_end as usize) < head.len() {
         (&head[id3_end as usize..], id3_end)
     } else if id3_end < file_len {
-        if defer_extra_io {
-            deferred = true;
-            (&[], id3_end)
-        } else {
+        if let Some(file) = file.filter(|_| !defer_extra_io) {
             let want = AUDIO_WINDOW.min((file_len - id3_end) as usize);
             sought_buf.resize(want, 0);
             if file.seek(SeekFrom::Start(id3_end)).is_ok()
@@ -494,6 +511,9 @@ fn parse_mp3(
             } else {
                 (&[], id3_end)
             }
+        } else {
+            deferred = true;
+            (&[], id3_end)
         }
     } else {
         (&[], id3_end)
@@ -1015,45 +1035,51 @@ fn poster_frame(path: &Path, scratch: &Path, unwanted: &AtomicBool) -> Option<st
     // opening a path on disk (`-y <path>` follows symlinks), and croft writes
     // the file itself with O_CREAT|O_EXCL (mode 0600) inside the verified
     // 0700 scratch directory.
-    let ran = crate::proc::Bounded {
-        stdout: crate::proc::Keep::All {
-            cap: MAX_POSTER_BYTES,
-        },
-        stderr: crate::proc::Keep::Nothing,
-        apart: crate::proc::Apart::No,
-        limit: POSTER_LIMIT,
-        retry_busy: false,
+    let mut png = Vec::new();
+    for seek in ["1", "0"] {
+        let ran = crate::proc::Bounded {
+            stdout: crate::proc::Keep::All {
+                cap: MAX_POSTER_BYTES,
+            },
+            stderr: crate::proc::Keep::Nothing,
+            apart: crate::proc::Apart::No,
+            limit: POSTER_LIMIT,
+            retry_busy: false,
+        }
+        .run_unless(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-loglevel",
+                    "quiet",
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    INPUT_FORMATS,
+                    "-ss",
+                    seek,
+                    "-i",
+                ])
+                .arg(path)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ]),
+            unwanted,
+        )?
+        .ok()?;
+        if !ran.status.success() {
+            return None;
+        }
+        png = ran.stdout.into_bytes();
+        if png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            break;
+        }
     }
-    .run_unless(
-        std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "quiet",
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                INPUT_FORMATS,
-                "-ss",
-                "1",
-                "-i",
-            ])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "pipe:1",
-            ]),
-        unwanted,
-    )?
-    .ok()?;
-    if !ran.status.success() {
-        return None;
-    }
-    let png = ran.stdout.into_bytes();
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -1586,5 +1612,27 @@ mod tests {
         let sym_scratch = tmp.path().join("sym-scratch");
         std::os::unix::fs::symlink(&real_dir, &sym_scratch).unwrap();
         assert!(poster_frame(&clip, &sym_scratch, &AtomicBool::new(false)).is_none());
+    }
+
+    #[test]
+    fn probe_bytes_uses_already_read_slice_and_defers_full_probe_when_truncated() {
+        let avi_head = b"RIFF\0\0\0\0AVI ";
+        let (info, more) = probe_bytes(avi_head, 64 << 20).expect("large AVI head");
+        assert_eq!(info.format, "AVI");
+        assert!(more, "truncated head of a large file must defer full probe");
+
+        let (info, more) = probe_bytes(avi_head, avi_head.len() as u64).expect("complete AVI");
+        assert_eq!(info.format, "AVI");
+        assert!(!more, "complete bytes need no reread before ffprobe/poster");
+
+        let mp4 = [FTYP, &mp4_movie()].concat();
+        let (info, more) = probe_bytes(&mp4, mp4.len() as u64).expect("complete MP4");
+        assert_eq!(info.width, Some(640));
+        assert_eq!(info.height, Some(480));
+        assert!(!more);
+
+        let (info, more) = probe_bytes(FTYP, 1024 * 1024).expect("truncated MP4 head");
+        assert_eq!(info.format, "MP4/MOV container");
+        assert!(more, "truncated MP4 head must defer full probe");
     }
 }

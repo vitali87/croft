@@ -383,7 +383,9 @@ impl Editor {
             let head = read_file_head(path)?;
             if !self.force_text
                 && crate::media::has_media_magic(&head)
-                && self.open_media_preview(path).is_ok()
+                && self
+                    .open_media_preview_from_bytes(path, &head, meta.len())
+                    .is_ok()
             {
                 return Ok(());
             }
@@ -434,7 +436,9 @@ impl Editor {
         let bytes = std::fs::read(path)?;
         if !self.force_text
             && crate::media::has_media_magic(&bytes)
-            && self.open_media_preview(path).is_ok()
+            && self
+                .open_media_preview_from_bytes(path, &bytes, bytes.len() as u64)
+                .is_ok()
         {
             return Ok(());
         }
