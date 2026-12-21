@@ -611,7 +611,7 @@ impl Editor {
         // property exists to fix.
         self.editorconfig = editorconfig;
         self.eol = self.effective_eol();
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll_sub = 0;
         self.path = Some(path.to_path_buf());
@@ -726,7 +726,7 @@ impl Editor {
         // batch triggered by the seq bump arrives.
         self.semantic_data = Vec::new();
         self.semantic_overlay = Vec::new();
-        self.semantic_base = PackedLines::default();
+        self.semantic_base = CarryBase::default();
         self.semantic_is_full = false;
         // Same for inlay hints: anchors measured against another file's text
         // must never splice into this one.
@@ -736,7 +736,7 @@ impl Editor {
         self.doc_links_path = None;
         self.color_infos = Vec::new();
         self.color_path = None;
-        self.inlay_spans = Vec::new();
+        self.inlay_spans.clear();
         self.recompute_highlights();
         // Notebooks auto-open rendered (#180): the JSON stays one
         // Reopen-as-Text away, and force_text keeps that choice sticky.
@@ -931,7 +931,7 @@ impl Editor {
         // OLD encoding, silently discarding the re-decode.
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll = 0;
         self.scroll_sub = 0;
@@ -1193,7 +1193,7 @@ impl Editor {
         if self.has_non_text_view() || self.encoding != encoding {
             return;
         }
-        if before.lines == self.lines[..] {
+        if *before.lines == self.lines[..] {
             // Only the stamp moved (`touch`, a formatter with nothing to
             // do): no step that undoes to the same text.
             self.undo_stack = undo;
