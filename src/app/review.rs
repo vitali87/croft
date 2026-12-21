@@ -368,6 +368,7 @@ impl App {
             label: format!("Note on line {}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::StickyNote,
             target_dir: self.tree.root.clone(),
             error: None,
@@ -494,6 +495,7 @@ impl App {
             label: format!("Comment on {rel}:{}", self.editor.cursor_row + 1),
             buffer: String::new(),
             caret: usize::MAX,
+            anchor: None,
             kind: PromptKind::ReviewComment,
             // Carries the repo-relative path, so the comment lands on the
             // file it was asked about.

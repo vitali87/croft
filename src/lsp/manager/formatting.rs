@@ -64,11 +64,10 @@ impl LspManager {
     /// or when none carries the provider. The app consults this before
     /// firing, so nothing is ever sent unadvertised.
     pub fn language_on_type_triggers(&self, lang: crate::lsp::Language) -> Option<String> {
-        self.capability_support
-            .lock()
-            .ok()?
+        let support = self.capability_support.lock().ok()?;
+        support
             .on_type_triggers
-            .get(&lang)
+            .get(&self.server_language(lang))
             .cloned()
     }
 
@@ -130,12 +129,11 @@ impl WorkerState {
             answer_unsupported(tx, request_id, path);
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
+        let key = doc.client_key();
         // Re-probe so a formatter installed since the file opened is picked up
         // without reopening (mirrors `request_rename`).
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             answer_unsupported(tx, request_id, path);
             return;
         };
@@ -212,10 +210,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         let picked = clients

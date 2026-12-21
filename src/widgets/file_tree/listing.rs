@@ -17,6 +17,7 @@ pub(super) fn list_directory(
     root: &Path,
     dir: &Path,
     exclude: &crate::search::PathFilter,
+    defer_links_for: Option<&FileTree>,
 ) -> std::io::Result<Vec<DirEntryInfo>> {
     Ok(std::fs::read_dir(dir)?
         .filter_map(Result::ok)
@@ -26,10 +27,21 @@ pub(super) fn list_directory(
                 return None;
             }
             let (is_dir, symlink) = match e.file_type() {
-                Ok(ft) if ft.is_symlink() => match std::fs::metadata(&path) {
-                    Ok(meta) => (meta.is_dir(), Some(LinkState::Linked)),
-                    Err(_) => (false, Some(LinkState::Broken)),
-                },
+                Ok(ft) if ft.is_symlink() => {
+                    let (is_dir, state) = if let Some(tree) = defer_links_for {
+                        tree.pending_symlinks.borrow_mut().insert(path.clone());
+                        tree.symlink_cache
+                            .get(&path)
+                            .copied()
+                            .unwrap_or((false, LinkState::Pending))
+                    } else {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) => (meta.is_dir(), LinkState::Linked),
+                            Err(_) => (false, LinkState::Broken),
+                        }
+                    };
+                    (is_dir, Some(state))
+                }
                 Ok(ft) => (ft.is_dir(), None),
                 Err(_) => (path.is_dir(), None),
             };
@@ -66,38 +78,228 @@ pub(super) fn child_nodes(mut entries: Vec<DirEntryInfo>, depth: usize) -> Vec<N
 impl FileTree {
     /// The entries the Explorer lists in `dir`, unsorted, each with whether
     /// it is a folder (following symlinks so a symlinked folder expands like
-    /// any directory instead of opening as a file, #985).
+    /// any directory instead of opening as a file, #985). When
+    /// `defer_symlinks` is set (on startup / UI thread), symlinks are queued
+    /// for off-thread target probing instead of blocking on `fs::metadata`.
     pub(super) fn read_entries(&self, dir: &Path) -> Vec<DirEntryInfo> {
-        list_directory(&self.root, dir, &self.exclude).unwrap_or_default()
+        list_directory(
+            &self.root,
+            dir,
+            &self.exclude,
+            self.defer_symlinks.then_some(self),
+        )
+        .unwrap_or_default()
     }
 
-    /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
+    /// Whether any symlinks listed in deferred mode are waiting for an
+    /// off-thread `fs::metadata` probe (#985).
+    pub fn has_pending_symlinks(&self) -> bool {
+        !self.pending_symlinks.borrow().is_empty()
+    }
+
+    /// Drain all queued symlink paths waiting for off-thread target probing.
+    pub fn take_pending_symlinks(&self) -> Vec<PathBuf> {
+        let mut pending = self.pending_symlinks.borrow_mut();
+        std::mem::take(&mut *pending).into_iter().collect()
+    }
+
+    /// Resolve a single `LinkState::Pending` row on demand when the user
+    /// explicitly activates or expands it before the background probe returns.
+    pub(super) fn resolve_pending_symlink(&mut self, idx: usize) {
+        if idx >= self.nodes.len() || self.nodes[idx].symlink != Some(LinkState::Pending) {
+            return;
+        }
+        let path = self.nodes[idx].path.clone();
+        let target_is_dir = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+        let _ = self.apply_symlink_targets(&[(path, target_is_dir)]);
+    }
+
+    /// Apply off-thread symlink target probe results (`Some(true)` = dir,
+    /// `Some(false)` = non-dir, `None` = broken), updating rows and restoring
+    /// directories-first sort order while preserving selection (#985).
+    pub fn apply_symlink_targets(&mut self, resolved: &[(PathBuf, Option<bool>)]) -> bool {
+        if resolved.is_empty() {
+            return false;
+        }
+        let mut by_path: HashMap<&Path, (bool, LinkState)> = HashMap::with_capacity(resolved.len());
+        for (path, target_is_dir) in resolved {
+            let entry = match target_is_dir {
+                Some(is_dir) => (*is_dir, LinkState::Linked),
+                None => (false, LinkState::Broken),
+            };
+            self.symlink_cache.insert(path.clone(), entry);
+            by_path.insert(path.as_path(), entry);
+        }
+
+        let mut changed = false;
+        let mut collapse_indices: Vec<usize> = Vec::new();
+        let mut resort_parents: BTreeSet<usize> = BTreeSet::new();
+
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].symlink.is_none() {
+                continue;
+            }
+            let Some(&(is_dir, state)) = by_path.get(self.nodes[i].path.as_path()) else {
+                continue;
+            };
+            let was_dir = self.nodes[i].is_dir;
+            if was_dir == is_dir && self.nodes[i].symlink == Some(state) {
+                continue;
+            }
+            if was_dir && !is_dir && self.nodes[i].expanded {
+                collapse_indices.push(i);
+            }
+            self.nodes[i].is_dir = is_dir;
+            self.nodes[i].symlink = Some(state);
+            if !is_dir {
+                self.nodes[i].expanded = false;
+                self.nodes[i].loaded = false;
+            }
+            changed = true;
+            if was_dir != is_dir && self.nodes[i].depth > 0 {
+                let parent_depth = self.nodes[i].depth - 1;
+                if let Some(parent_idx) =
+                    (0..i).rev().find(|&p| self.nodes[p].depth == parent_depth)
+                {
+                    resort_parents.insert(parent_idx);
+                }
+            }
+        }
+
+        // Collapse in reverse order so earlier indices stay valid.
+        for idx in collapse_indices.into_iter().rev() {
+            let depth = self.nodes[idx].depth;
+            let mut end = idx + 1;
+            while end < self.nodes.len() && self.nodes[end].depth > depth {
+                end += 1;
+            }
+            if end > idx + 1 {
+                self.nodes.drain((idx + 1)..end);
+            }
+            // Recompute parent set later if a collapse shifted indices.
+        }
+
+        if !resort_parents.is_empty() {
+            let selected_path = self.selected_path().map(Path::to_path_buf);
+            // Collect parent paths first in case collapses shifted indices,
+            // then sort each parent's immediate child subtrees.
+            let parent_paths: Vec<PathBuf> = self
+                .nodes
+                .iter()
+                .filter(|n| n.is_dir && n.expanded)
+                .map(|n| n.path.clone())
+                .collect();
+            for parent_path in parent_paths {
+                let Some(parent_idx) = self
+                    .nodes
+                    .iter()
+                    .position(|n| n.is_dir && n.expanded && n.path == parent_path)
+                else {
+                    continue;
+                };
+                self.resort_direct_children(parent_idx);
+            }
+            if let Some(path) = selected_path
+                && let Some(pos) = self.nodes.iter().position(|n| n.path == path)
+            {
+                self.selected = pos;
+            } else if !self.nodes.is_empty() && self.selected >= self.nodes.len() {
+                self.selected = self.nodes.len() - 1;
+            }
+        }
+
+        changed
+    }
+
+    /// Re-sort the direct child subtrees of the expanded folder at `parent_idx`
+    /// in Explorer order (directories first, then natural name order) while
+    /// keeping each expanded child's nested rows attached to it.
+    fn resort_direct_children(&mut self, parent_idx: usize) {
+        let parent_depth = self.nodes[parent_idx].depth;
+        let child_depth = parent_depth + 1;
+        let mut end = parent_idx + 1;
+        while end < self.nodes.len() && self.nodes[end].depth > parent_depth {
+            end += 1;
+        }
+        if end <= parent_idx + 2 {
+            return;
+        }
+        let slice: Vec<Node> = self.nodes.drain((parent_idx + 1)..end).collect();
+        let mut groups: Vec<Vec<Node>> = Vec::new();
+        for node in slice {
+            if node.depth == child_depth || groups.is_empty() {
+                groups.push(vec![node]);
+            } else if let Some(last) = groups.last_mut() {
+                last.push(node);
+            }
+        }
+        groups.sort_by(|a, b| match (a[0].is_dir, b[0].is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => explorer_name_cmp(&a[0].path, &b[0].path),
+        });
+        let flat: Vec<Node> = groups.into_iter().flatten().collect();
+        self.nodes.splice((parent_idx + 1)..(parent_idx + 1), flat);
+    }
+
+    /// Re-derive `node`'s compact chain from disk (#1486) and return the
     /// entries of the folder it ends on: from its top folder, fold in each
     /// folder that is the only entry of the one above. Only a listed row
     /// folds (on expand, as VS Code resolves single-child folders), at one
     /// listing per level, what expanding each would have cost. A workspace
-    /// root never folds. Stop on both sides of a symlink, keeping the link's
-    /// name and badge visible and never folding a cycle (#985).
-    pub(super) fn fold(&mut self, idx: usize) -> Vec<DirEntryInfo> {
-        let node = &mut self.nodes[idx];
+    /// root never folds: it heads its section. Stop on both sides of a
+    /// symlink, keeping the link's name and badge visible and never folding a
+    /// cycle (#985).
+    fn fold_node(&self, node: &mut Node) -> Vec<DirEntryInfo> {
         if let Some(top) = node.path.ancestors().nth(node.folded) {
             node.path = top.to_path_buf();
         }
         node.folded = 0;
-        let mut entries = self.read_entries(&self.nodes[idx].path);
+        let mut entries = self.read_entries(&node.path);
         while self.compact_folders
-            && self.nodes[idx].depth > 0
+            && node.depth > 0
+            && node.symlink.is_none()
             && entries.len() == 1
             && entries[0].is_dir
-            && self.nodes[idx].symlink.is_none()
             && entries[0].symlink.is_none()
         {
             let only = entries[0].path.clone();
             entries = self.read_entries(&only);
-            let node = &mut self.nodes[idx];
             node.path = only;
             node.folded += 1;
         }
+        entries
+    }
+
+    /// Re-derive row `idx`'s compact chain from disk (#1486) and return the
+    /// entries of the folder it ends on.
+    pub(super) fn fold(&mut self, idx: usize) -> Vec<DirEntryInfo> {
+        // Split borrow: `fold_node` reads `self.compact_folders`/`self.exclude`/`self.root`,
+        // while mutating only `self.nodes[idx]`.
+        let mut node = std::mem::replace(
+            &mut self.nodes[idx],
+            Node {
+                path: PathBuf::new(),
+                depth: 0,
+                is_dir: false,
+                symlink: None,
+                expanded: false,
+                loaded: false,
+                folded: 0,
+            },
+        );
+        let entries = self.fold_node(&mut node);
+        self.nodes[idx] = node;
+        entries
+    }
+
+    fn sorted_folded_entries(&self, node: &mut Node) -> Vec<DirEntryInfo> {
+        let mut entries = self.fold_node(node);
+        entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => explorer_name_cmp(&a.path, &b.path),
+        });
         entries
     }
 
@@ -108,41 +310,49 @@ impl FileTree {
         let depth = self.nodes[idx].depth + 1;
         let new_nodes = child_nodes(self.fold(idx), depth);
         let insert_at = idx + 1;
-        for (i, n) in new_nodes.into_iter().enumerate() {
-            self.nodes.insert(insert_at + i, n);
-        }
+        self.nodes.splice(insert_at..insert_at, new_nodes);
         self.nodes[idx].loaded = true;
     }
 
-    /// Reload row `idx`'s children, re-expanding those in `expanded_paths`
-    /// and re-folding the collapsed compact rows whose top folder is in
-    /// `folded_tops` (#1486), so a refresh leaves both as they were.
-    pub(super) fn load_children_preserving_expansion(
-        &mut self,
-        idx: usize,
+    /// Recursively collect children into `out`, re-expanding those in
+    /// `expanded_paths` and re-folding the collapsed compact rows whose top
+    /// folder is in `folded_tops` (#1486), so callers can splice the entire
+    /// refreshed subtree into `self.nodes` in a single O(N + K) move.
+    fn collect_children_preserving_expansion(
+        &self,
+        entries: Vec<DirEntryInfo>,
+        child_depth: usize,
         expanded_paths: &BTreeSet<PathBuf>,
         folded_tops: &BTreeSet<PathBuf>,
+        out: &mut Vec<Node>,
     ) {
-        self.load_children(idx);
-        let child_depth = self.nodes[idx].depth + 1;
-        let mut child = idx + 1;
-        while child < self.nodes.len() {
-            if self.nodes[child].depth < child_depth {
-                break;
-            }
-            if self.nodes[child].depth > child_depth {
-                child += 1;
-                continue;
-            }
-            if self.nodes[child].is_dir && expanded_paths.contains(&self.nodes[child].path) {
-                self.nodes[child].expanded = true;
-                self.load_children_preserving_expansion(child, expanded_paths, folded_tops);
-            } else if folded_tops.contains(&self.nodes[child].path) {
-                self.fold(child);
-            }
-            child += 1;
-            while child < self.nodes.len() && self.nodes[child].depth > child_depth {
-                child += 1;
+        for e in entries {
+            let mut node = Node {
+                path: e.path,
+                depth: child_depth,
+                is_dir: e.is_dir,
+                symlink: e.symlink,
+                expanded: false,
+                loaded: false,
+                folded: 0,
+            };
+            if node.is_dir && expanded_paths.contains(&node.path) {
+                node.expanded = true;
+                let sub = self.sorted_folded_entries(&mut node);
+                node.loaded = true;
+                out.push(node);
+                self.collect_children_preserving_expansion(
+                    sub,
+                    child_depth + 1,
+                    expanded_paths,
+                    folded_tops,
+                    out,
+                );
+            } else {
+                if folded_tops.contains(&node.path) {
+                    self.fold_node(&mut node);
+                }
+                out.push(node);
             }
         }
     }
@@ -195,14 +405,31 @@ impl FileTree {
             .filter_map(|n| n.shown_paths().last().map(Path::to_path_buf))
             .collect();
         let selected_path = self.selected_path().map(Path::to_path_buf);
-        self.nodes.drain((idx + 1)..end);
-        self.nodes[idx].loaded = false;
         if self.nodes[idx].expanded {
-            self.load_children_preserving_expansion(idx, &expanded_paths, &folded_tops);
-        } else if self.nodes[idx].folded > 0 {
-            // A collapsed compact row checks its chain too, so an entry
-            // added to a folder it folds in splits it now.
-            self.fold(idx);
+            let mut entries = self.fold(idx);
+            entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => explorer_name_cmp(&a.path, &b.path),
+            });
+            self.nodes[idx].loaded = true;
+            let mut subtree = Vec::with_capacity(entries.len());
+            self.collect_children_preserving_expansion(
+                entries,
+                depth + 1,
+                &expanded_paths,
+                &folded_tops,
+                &mut subtree,
+            );
+            self.nodes.splice((idx + 1)..end, subtree);
+        } else {
+            self.nodes.drain((idx + 1)..end);
+            self.nodes[idx].loaded = false;
+            if self.nodes[idx].folded > 0 {
+                // A collapsed compact row checks its chain too, so an entry
+                // added to a folder it folds in splits it now.
+                self.fold(idx);
+            }
         }
         if let Some(path) = selected_path
             && let Some(new_idx) = self.row_of(&path)
@@ -442,6 +669,11 @@ pub fn affected_dir_for_event(
         .canonicalize()
         .unwrap_or_else(|_| event_path.to_path_buf());
     if !canon_event.starts_with(canon_root) {
+        if (event_path != root && event_path.starts_with(root))
+            || (event_path != canon_root && event_path.starts_with(canon_root))
+        {
+            return event_path.parent().map(Path::to_path_buf);
+        }
         return None;
     }
     if canon_event == canon_root {
@@ -468,20 +700,19 @@ pub(super) fn explorer_name_cmp(a: &Path, b: &Path) -> std::cmp::Ordering {
 /// their bytes (`A` before `a`), so the order is total and stable.
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    let (mut x, mut y) = (a, b);
     loop {
-        match (x.peek().copied(), y.peek().copied()) {
+        match (x.chars().next(), y.chars().next()) {
             (None, None) => return a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut run = String::new();
-                    while let Some(c) = it.next_if(char::is_ascii_digit) {
-                        run.push(c);
-                    }
+                fn take<'s>(s: &mut &'s str) -> &'s str {
+                    let len = s.bytes().take_while(u8::is_ascii_digit).count();
+                    let (run, rest) = s.split_at(len);
+                    *s = rest;
                     run
-                };
+                }
                 let (m, n) = (take(&mut x), take(&mut y));
                 // By value without parsing, so a 30-digit run can't
                 // overflow: fewer significant digits is smaller.
@@ -492,12 +723,16 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 }
             }
             (Some(c), Some(d)) => {
-                let by_text = c.to_lowercase().cmp(d.to_lowercase());
+                let by_text = if c.is_ascii() && d.is_ascii() {
+                    c.to_ascii_lowercase().cmp(&d.to_ascii_lowercase())
+                } else {
+                    c.to_lowercase().cmp(d.to_lowercase())
+                };
                 if by_text != Ordering::Equal {
                     return by_text;
                 }
-                x.next();
-                y.next();
+                x = &x[c.len_utf8()..];
+                y = &y[d.len_utf8()..];
             }
         }
     }

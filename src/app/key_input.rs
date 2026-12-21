@@ -734,6 +734,12 @@ impl App {
         } else {
             key
         };
+        let key = latin_for_layout(
+            key,
+            self.cmd_k_leader
+                .as_ref()
+                .is_some_and(|leader| leader.at.elapsed() <= CMD_K_LEADER_TIMEOUT),
+        );
         self.editor.sync_occurrence_word_sel();
 
         // A key press means the status message has been seen: the right-hand
@@ -3721,6 +3727,44 @@ pub(super) fn jump_to_tab_index(key: KeyEvent) -> Option<usize> {
         return None;
     }
     Some((d - 1) as usize)
+}
+
+/// The Latin key under a Russian (ЙЦУКЕН) letter: the same physical key on
+/// the US layout.
+fn latin_under_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let lower = c.to_lowercase().next()?;
+    let at = RU.chars().position(|r| r == lower)?;
+    let latin = EN.chars().nth(at)?;
+    Some(if c != lower {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    })
+}
+
+/// `key` as the US layout would have sent it, for a Russian layout that sends
+/// the Cyrillic letter even with Ctrl, Alt or Cmd held, so `Ctrl+л` is
+/// `Ctrl+k`. A bare letter is left alone (it is text) unless it answers a
+/// `Cmd+K` leader, whose second key is a command key whatever the layout.
+pub(super) fn latin_for_layout(key: KeyEvent, second_of_chord: bool) -> KeyEvent {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    let held = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if !(held || second_of_chord) {
+        return key;
+    }
+    match latin_under_russian(c) {
+        Some(latin) => KeyEvent {
+            code: KeyCode::Char(latin),
+            ..key
+        },
+        None => key,
+    }
 }
 
 /// `key` as VS Code means it on a terminal without the kitty keyboard

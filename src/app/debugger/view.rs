@@ -65,6 +65,8 @@ impl App {
                 KeyCode::Right => self.run_debug.move_repl_caret(|t, c| {
                     crate::widgets::line_edit::caret_right(t, c, key_walks_by_word(key))
                 }),
+                KeyCode::PageUp => self.run_debug.scroll_by(-self.run_debug.row_page()),
+                KeyCode::PageDown => self.run_debug.scroll_by(self.run_debug.row_page()),
                 KeyCode::Home => self.run_debug.move_repl_caret(|_, _| 0),
                 KeyCode::End => self
                     .run_debug
@@ -286,10 +288,6 @@ impl App {
         if active {
             self.run_debug.debug_status = status;
             self.run_debug.replace_rows(rows);
-            let max_scroll = self.run_debug.debug_rows.len().saturating_sub(1);
-            if self.run_debug.debug_scroll > max_scroll {
-                self.run_debug.debug_scroll = max_scroll;
-            }
             // Show the console tail (most recent output / REPL lines).
             let n = self.debug.console.len();
             self.run_debug.console_tail = self.debug.console[n.saturating_sub(50)..].to_vec();

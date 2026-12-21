@@ -175,7 +175,8 @@ impl WorkerState {
         }
         // Pull-mode servers report only when asked (#866); ask at once, since
         // nothing is typed yet to debounce.
-        let key: ClientKey = (lang, project_root.clone());
+        let key: ClientKey = self.client_key(lang, &project_root);
+        let server_language = key.0;
         let pulls = self
             .clients
             .get(&key)
@@ -214,6 +215,7 @@ impl WorkerState {
             path,
             DocState {
                 language: lang,
+                server_language,
                 project_root,
                 version: 0,
                 last_text: text,
@@ -231,7 +233,7 @@ impl WorkerState {
         }
         doc.version += 1;
         let version = doc.version;
-        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let key: ClientKey = doc.client_key();
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
@@ -277,7 +279,7 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let key: ClientKey = doc.client_key();
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
@@ -330,7 +332,7 @@ impl WorkerState {
         let Ok(uri) = Url::from_file_path(&path) else {
             return;
         };
-        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let key: ClientKey = doc.client_key();
         let arcs: Vec<(String, Arc<TokioMutex<LspClient>>)> = match self.clients.get(&key) {
             Some(cs) => cs
                 .iter()
@@ -394,7 +396,7 @@ impl WorkerState {
                         !self
                             .docs
                             .get(path)
-                            .is_some_and(|d| d.language == *lang && d.project_root == *root)
+                            .is_some_and(|d| d.server_language == *lang && d.project_root == *root)
                     })
                     .cloned()
                     .collect(),
