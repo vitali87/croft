@@ -403,49 +403,128 @@ mod unix_fs {
         read_image_at(dirfd.as_raw_fd(), &leaf, path)
     }
 
-    fn create_temp_at(dirfd: RawFd) -> std::io::Result<(CString, fs::File)> {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..16 {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-            let name = CString::new(format!(
-                ".croft-lsp-{}-{seq}-{nonce:08x}",
-                std::process::id()
+    struct PrivateStage {
+        parent_fd: RawFd,
+        dir_name: CString,
+        dir_fd: OwnedFd,
+        payload_linked: bool,
+    }
+
+    const STAGE_PAYLOAD: &CStr = c"payload";
+
+    impl PrivateStage {
+        fn create(parent_fd: RawFd) -> std::io::Result<(Self, fs::File)> {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            for _ in 0..16 {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos());
+                let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir_name = CString::new(format!(
+                    ".croft-lsp-{}-{seq}-{nonce:08x}",
+                    std::process::id()
+                ))
+                .expect("ASCII temp name has no NUL");
+                if unsafe { libc::mkdirat(parent_fd, dir_name.as_ptr(), 0o700) } != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                let raw_dir = unsafe {
+                    libc::openat(
+                        parent_fd,
+                        dir_name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw_dir < 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::unlinkat(parent_fd, dir_name.as_ptr(), libc::AT_REMOVEDIR) };
+                    return Err(err);
+                }
+                let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir) };
+                let file_fd = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        STAGE_PAYLOAD.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                if file_fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    drop(dir_fd);
+                    unsafe { libc::unlinkat(parent_fd, dir_name.as_ptr(), libc::AT_REMOVEDIR) };
+                    return Err(err);
+                }
+                let stage = Self {
+                    parent_fd,
+                    dir_name,
+                    dir_fd,
+                    payload_linked: true,
+                };
+                return Ok((stage, unsafe { fs::File::from_raw_fd(file_fd) }));
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temporary staging directory",
             ))
-            .expect("ASCII temp name has no NUL");
-            let fd = unsafe {
-                libc::openat(
-                    dirfd,
-                    name.as_ptr(),
-                    libc::O_WRONLY
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
-                )
-            };
-            if fd >= 0 {
-                return Ok((name, unsafe { fs::File::from_raw_fd(fd) }));
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(err);
-            }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not allocate temporary file",
-        ))
+
+        fn publish_replace(&mut self, leaf: &CStr) -> std::io::Result<()> {
+            if unsafe {
+                libc::renameat(
+                    self.dir_fd.as_raw_fd(),
+                    STAGE_PAYLOAD.as_ptr(),
+                    self.parent_fd,
+                    leaf.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            self.payload_linked = false;
+            Ok(())
+        }
+
+        fn publish_create_exclusive(&mut self, leaf: &CStr) -> std::io::Result<()> {
+            if unsafe {
+                libc::linkat(
+                    self.dir_fd.as_raw_fd(),
+                    STAGE_PAYLOAD.as_ptr(),
+                    self.parent_fd,
+                    leaf.as_ptr(),
+                    0,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for PrivateStage {
+        fn drop(&mut self) {
+            if self.payload_linked {
+                unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), STAGE_PAYLOAD.as_ptr(), 0) };
+            }
+            unsafe { libc::unlinkat(self.parent_fd, self.dir_name.as_ptr(), libc::AT_REMOVEDIR) };
+        }
     }
 
     /// Perform create, replace, delete, or rollback strictly relative to the
-    /// validated parent directory descriptor. Replacements stage into an
-    /// exclusive temp file with final group, mode, and xattrs/ACLs applied
-    /// BEFORE atomic `renameat`, so neither partial writes nor loosened
-    /// permissions are ever published.
+    /// validated parent directory descriptor. Replacements and metadata-bearing
+    /// creates stage inside a private `0700` directory with final group, mode,
+    /// and xattrs/ACLs applied BEFORE atomic publication (`renameat` /
+    /// `linkat`), so neither partial writes nor pre-ACL permissions are ever
+    /// reachable by other users.
     pub(super) fn write_image_in(
         roots: &[PathBuf],
         path: &Path,
@@ -470,35 +549,40 @@ mod unix_fs {
             (None, Some(content)) => {
                 let has_explicit_meta =
                     content.mode.is_some() || content.gid.is_some() || !content.xattrs.is_empty();
-                let create_mode = if has_explicit_meta { 0o600 } else { 0o666 };
-                let new_fd = unsafe {
-                    libc::openat(
-                        fd,
-                        leaf.as_ptr(),
-                        libc::O_WRONLY
-                            | libc::O_CREAT
-                            | libc::O_EXCL
-                            | libc::O_NOFOLLOW
-                            | libc::O_CLOEXEC,
-                        create_mode as libc::c_uint,
-                    )
-                };
-                if new_fd < 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                let mut file = unsafe { fs::File::from_raw_fd(new_fd) };
-                let write = (|| -> std::io::Result<()> {
-                    file.write_all(&content.bytes)?;
-                    file.flush()?;
-                    if has_explicit_meta {
-                        apply_unix_metadata(&file, content.mode, content.gid, &content.xattrs)?;
+                if has_explicit_meta {
+                    let (mut stage, mut tmp_file) = PrivateStage::create(fd)?;
+                    tmp_file.write_all(&content.bytes)?;
+                    tmp_file.flush()?;
+                    apply_unix_metadata(&tmp_file, content.mode, content.gid, &content.xattrs)?;
+                    drop(tmp_file);
+                    stage.publish_create_exclusive(&leaf)?;
+                } else {
+                    let new_fd = unsafe {
+                        libc::openat(
+                            fd,
+                            leaf.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o666 as libc::c_uint,
+                        )
+                    };
+                    if new_fd < 0 {
+                        return Err(std::io::Error::last_os_error().into());
                     }
-                    Ok(())
-                })();
-                if let Err(e) = write {
-                    drop(file);
-                    unsafe { libc::unlinkat(fd, leaf.as_ptr(), 0) };
-                    return Err(e.into());
+                    let mut file = unsafe { fs::File::from_raw_fd(new_fd) };
+                    let write = (|| -> std::io::Result<()> {
+                        file.write_all(&content.bytes)?;
+                        file.flush()?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write {
+                        drop(file);
+                        unsafe { libc::unlinkat(fd, leaf.as_ptr(), 0) };
+                        return Err(e.into());
+                    }
                 }
             }
             (Some(existing), Some(content)) => {
@@ -511,21 +595,12 @@ mod unix_fs {
                     .gid
                     .or(existing.gid)
                     .or_else(|| current.as_ref().and_then(|c| c.gid));
-                let (tmp_name, mut tmp_file) = create_temp_at(fd)?;
-                let publish = (|| -> std::io::Result<()> {
-                    tmp_file.write_all(&content.bytes)?;
-                    tmp_file.flush()?;
-                    apply_unix_metadata(&tmp_file, Some(target_mode), target_gid, &content.xattrs)?;
-                    drop(tmp_file);
-                    if unsafe { libc::renameat(fd, tmp_name.as_ptr(), fd, leaf.as_ptr()) } != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = publish {
-                    unsafe { libc::unlinkat(fd, tmp_name.as_ptr(), 0) };
-                    return Err(e.into());
-                }
+                let (mut stage, mut tmp_file) = PrivateStage::create(fd)?;
+                tmp_file.write_all(&content.bytes)?;
+                tmp_file.flush()?;
+                apply_unix_metadata(&tmp_file, Some(target_mode), target_gid, &content.xattrs)?;
+                drop(tmp_file);
+                stage.publish_replace(&leaf)?;
             }
             (Some(_), None) => {
                 if unsafe { libc::unlinkat(fd, leaf.as_ptr(), 0) } != 0 {
