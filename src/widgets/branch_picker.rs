@@ -151,14 +151,26 @@ impl BranchPicker {
     /// The currently-highlighted *existing* branch ref (`track` for remote
     /// branches such as `origin/release`, otherwise `checkout_name`). `None`
     /// when the highlight is on the synthetic "create" row or no branches match.
-    /// Used by the merge / rebase / delete / create-from purposes, which only
-    /// ever act on an existing ref (#988).
+    /// Used for display, accessibility, and local branch deletion (#988).
     pub fn selected_existing_branch(&self) -> Option<String> {
         match self.rows().get(self.selected)? {
             Row::Existing(i) => self
                 .branches
                 .get(*i)
                 .map(|b| b.track.as_ref().unwrap_or(&b.checkout_name).clone()),
+            Row::Create(_) => None,
+        }
+    }
+
+    /// Fully qualified Git ref (`refs/heads/<name>` or `refs/remotes/<ref>`)
+    /// for the currently-highlighted existing branch, so Merge, Rebase, and
+    /// Create Branch From never resolve to a same-named tag (#988).
+    pub fn selected_existing_ref(&self) -> Option<String> {
+        match self.rows().get(self.selected)? {
+            Row::Existing(i) => self.branches.get(*i).map(|b| match &b.track {
+                Some(remote_ref) => format!("refs/remotes/{remote_ref}"),
+                None => format!("refs/heads/{}", b.checkout_name),
+            }),
             Row::Create(_) => None,
         }
     }

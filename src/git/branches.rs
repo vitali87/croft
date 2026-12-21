@@ -251,13 +251,55 @@ pub fn local_branch_tip(root: &Path, name: &str) -> Option<String> {
     .ok()
 }
 
-/// Force-delete a local branch (`git branch -D <name>`) after the user
-/// confirms dropping unmerged commits (#988).
+/// Force-delete a local branch atomically conditional on its confirmed `tip`
+/// (`git update-ref -d refs/heads/<name> <tip>`) after verifying it is not
+/// checked out in the current repo or any linked worktree (#988).
 pub fn force_delete_branch(root: &Path, name: &str, tip: &str) -> Result<String, String> {
-    if local_branch_tip(root, name).as_deref() != Some(tip) {
+    if tip.is_empty() || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("branch '{name}' changed while confirming deletion"));
     }
-    run_mutation(root, &["branch", "-D", "--", name])
+    let full_ref = format!("refs/heads/{name}");
+    let worktrees =
+        run_git(root, &["worktree", "list", "--porcelain", "-z"]).map_err(|e| e.to_string())?;
+    let mut current_wt: Option<&str> = None;
+    for entry in worktrees.split('\0') {
+        if let Some(wt) = entry.strip_prefix("worktree ") {
+            current_wt = Some(wt);
+        } else if let Some(branch) = entry.strip_prefix("branch ") {
+            if branch == full_ref {
+                let where_used = current_wt.unwrap_or("another worktree");
+                return Err(format!(
+                    "cannot delete branch '{name}' used by worktree at '{where_used}'"
+                ));
+            }
+        } else if entry.is_empty() {
+            current_wt = None;
+        }
+    }
+    match run_mutation_with_env(
+        root,
+        &["update-ref", "-d", &full_ref, tip],
+        &[ENGLISH_MESSAGES],
+    ) {
+        Ok(_) => {
+            // Remove branch tracking config as `git branch -D` does; ignore
+            // exit status when no `branch.<name>` section exists.
+            let _ = run_mutation(
+                root,
+                &["config", "--remove-section", &format!("branch.{name}")],
+            );
+            let short_tip = &tip[..tip.len().min(7)];
+            Ok(format!("Deleted branch {name} (was {short_tip})."))
+        }
+        Err(err)
+            if err.contains("but expected")
+                || err.contains("unable to resolve reference")
+                || err.contains("is missing") =>
+        {
+            Err(format!("branch '{name}' changed while confirming deletion"))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether a `git branch -d` error indicates the branch still has unmerged

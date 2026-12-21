@@ -2686,6 +2686,63 @@ fn branch_lifecycle_default_create_checkout_rename_and_delete() {
     );
 }
 
+/// #988: `force_delete_branch` refuses branches checked out in another
+/// worktree, refuses stale tips atomically, and deletes both ref and config
+/// when the confirmed tip still matches.
+#[test]
+fn force_delete_branch_checks_worktrees_and_tip_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let p = tmp.path();
+    init_repo_with_commit(p);
+
+    create_branch(p, "unmerged").unwrap();
+    std::fs::write(p.join("wip.txt"), "one\n").unwrap();
+    git_in(p, &["add", "wip.txt"]);
+    git_in(p, &["commit", "-m", "wip one"]);
+    let old_tip = local_branch_tip(p, "unmerged").unwrap();
+    git_in(p, &["config", "branch.unmerged.description", "temp"]);
+    checkout_branch(p, "main").unwrap();
+
+    // Checked out in a linked worktree: must be refused.
+    let wt_dir = TempDir::new().unwrap();
+    let wt = wt_dir.path().join("wt");
+    git_in(p, &["worktree", "add", wt.to_str().unwrap(), "unmerged"]);
+    let err = force_delete_branch(p, "unmerged", &old_tip).unwrap_err();
+    assert!(err.contains("worktree"), "{err}");
+    assert_eq!(
+        local_branch_tip(p, "unmerged").as_deref(),
+        Some(old_tip.as_str())
+    );
+
+    // Advance the branch inside the worktree, then detach/remove the worktree.
+    std::fs::write(wt.join("wip.txt"), "two\n").unwrap();
+    git_in(&wt, &["add", "wip.txt"]);
+    git_in(&wt, &["commit", "-m", "wip two"]);
+    let new_tip = local_branch_tip(p, "unmerged").unwrap();
+    assert_ne!(old_tip, new_tip);
+    git_in(p, &["worktree", "remove", wt.to_str().unwrap()]);
+
+    // Stale confirmed tip: rejected atomically without deleting the branch.
+    let err = force_delete_branch(p, "unmerged", &old_tip).unwrap_err();
+    assert!(err.contains("changed while confirming"), "{err}");
+    assert_eq!(
+        local_branch_tip(p, "unmerged").as_deref(),
+        Some(new_tip.as_str())
+    );
+
+    // Matching tip: deletes ref and cleans up branch.<name> config.
+    force_delete_branch(p, "unmerged", &new_tip).unwrap();
+    assert_eq!(local_branch_tip(p, "unmerged"), None);
+    assert!(
+        crate::test_git::test_git(p)
+            .args(["config", "--get", "branch.unmerged.description"])
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+    );
+}
+
 /// #1582: local tags create annotated (with message) or lightweight (empty or
 /// missing message), list, and delete cleanly.
 #[test]

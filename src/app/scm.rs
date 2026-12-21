@@ -3414,7 +3414,7 @@ impl App {
                 }
             }
             BranchPurpose::CreateFrom => {
-                let Some(base) = picker.selected_existing_branch() else {
+                let Some(base) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
@@ -3453,19 +3453,19 @@ impl App {
                 self.run_scm_op("branch -d", r, "Deleted branch", "Delete branch");
             }
             BranchPurpose::Merge => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::merge_branch(&self.scm_root(), &name);
+                let r = crate::git::merge_branch(&self.scm_root(), &branch_ref);
                 self.run_scm_op("merge", r, "Merged", "Merge");
             }
             BranchPurpose::Rebase => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::rebase_branch(&self.scm_root(), &name);
+                let r = crate::git::rebase_branch(&self.scm_root(), &branch_ref);
                 self.run_scm_op("rebase", r, "Rebased", "Rebase");
             }
         }

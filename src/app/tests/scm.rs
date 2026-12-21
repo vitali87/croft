@@ -7613,6 +7613,45 @@ fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
     );
 }
 
+/// Selecting a local branch that shares its name with a tag passes
+/// `refs/heads/<name>` so Merge, Rebase, and Create Branch From act on the
+/// branch rather than resolving to the tag (#988).
+#[test]
+fn branch_picker_disambiguates_branch_from_same_named_tag() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, _) = repo_with_seed("base\n");
+    let repo = tmp.path();
+    git_ok(repo, &["tag", "release"]);
+    git_ok(repo, &["switch", "-c", "release"]);
+    std::fs::write(repo.join("release.txt"), "from branch\n").unwrap();
+    git_ok(repo, &["add", "release.txt"]);
+    git_ok(repo, &["commit", "-m", "release branch commit"]);
+    let branch_tip = git_ok(repo, &["rev-parse", "refs/heads/release"]);
+    git_ok(repo, &["switch", "main"]);
+
+    let mut app = App::new(repo.to_path_buf()).unwrap();
+    app.dispatch_scm_action(ScmAction::Merge);
+    let picker = app.branch_picker.as_mut().unwrap();
+    for ch in "release".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(
+        picker.selected_existing_branch().as_deref(),
+        Some("release")
+    );
+    assert_eq!(
+        picker.selected_existing_ref().as_deref(),
+        Some("refs/heads/release")
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("release.txt")).unwrap(),
+        "from branch\n"
+    );
+    assert_eq!(git_ok(repo, &["rev-parse", "HEAD"]), branch_tip);
+}
+
 /// A modified file whose tab has unsaved edits, opened from Source Control
 /// (#1572): `seed.txt` is `a = 2` on disk against `a = 1` at HEAD, and its
 /// open tab reads `# a = 2`.
