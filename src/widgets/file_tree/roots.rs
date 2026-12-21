@@ -10,6 +10,7 @@ pub(crate) struct RootListing {
     pub canonical: PathBuf,
     pub modified: Option<std::time::SystemTime>,
     children: Vec<Node>,
+    link_targets: HashMap<PathBuf, (bool, LinkState)>,
 }
 
 impl RootListing {
@@ -27,8 +28,19 @@ impl RootListing {
             path
         };
         let modified = std::fs::metadata(&path)?.modified().ok();
-        let entries = listing::list_directory(primary.unwrap_or(&path), &path, exclude)?;
+        let entries = listing::list_directory(primary.unwrap_or(&path), &path, exclude, None)?;
+        // A refresh can arrive before the next asynchronous probe. Keep the
+        // worker's known link types visible until that probe completes.
+        let link_targets = entries
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .symlink
+                    .map(|state| (entry.path.clone(), (entry.is_dir, state)))
+            })
+            .collect();
         Ok(Self {
+            link_targets,
             path,
             canonical,
             modified,
@@ -36,8 +48,12 @@ impl RootListing {
         })
     }
 
-    fn append_to(self, nodes: &mut Vec<Node>) {
-        nodes.push(Node {
+    fn append_to(self, tree: &mut FileTree) {
+        tree.root_paths_cache.push(self.path.clone());
+        if tree.defer_symlinks {
+            tree.symlink_cache.extend(self.link_targets);
+        }
+        tree.nodes.push(Node {
             path: self.path,
             depth: 0,
             is_dir: true,
@@ -46,7 +62,7 @@ impl RootListing {
             symlink: None,
             folded: 0,
         });
-        nodes.extend(self.children);
+        tree.nodes.extend(self.children);
     }
 }
 
@@ -61,7 +77,10 @@ impl FileTree {
             .insert(listing.path.clone(), listing.canonical.clone());
         self.root = listing.path.clone();
         self.nodes.clear();
-        listing.append_to(&mut self.nodes);
+        self.root_paths_cache.clear();
+        self.pending_symlinks.get_mut().clear();
+        self.symlink_cache.clear();
+        listing.append_to(self);
         self.selected = 0;
         self.scroll = 0;
         self.anchor = 0;
@@ -97,7 +116,7 @@ impl FileTree {
             self.canon_roots
                 .get_mut()
                 .insert(listing.path.clone(), listing.canonical.clone());
-            listing.append_to(&mut self.nodes);
+            listing.append_to(self);
         }
     }
 
@@ -131,6 +150,7 @@ impl FileTree {
             .map(|off| start + 1 + off)
             .unwrap_or(self.nodes.len());
         self.nodes.drain(start..end);
+        self.root_paths_cache.retain(|r| r != path);
         self.canon_roots.borrow_mut().remove(path);
         // Prune marks by VISIBILITY, not path prefix: a nested workspace
         // root keeps its own depth-0 section when an ancestor root is
@@ -145,10 +165,7 @@ impl FileTree {
     /// Every workspace root in display order: the depth-0 section rows.
     /// The first is always the primary root.
     pub fn root_paths(&self) -> impl Iterator<Item = &Path> {
-        self.nodes
-            .iter()
-            .filter(|n| n.depth == 0)
-            .map(|n| n.path.as_path())
+        self.root_paths_cache.iter().map(PathBuf::as_path)
     }
 
     /// The root owning `path`, by longest prefix over the tree's own root

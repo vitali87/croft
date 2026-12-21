@@ -103,15 +103,19 @@ requests = queue.Queue()
 # Updatable displays (#1475): cell id -> outputs it holds since its run began
 # or was cleared, and display_id -> [(cell id, output index)] of each output
 # a `display(..., display_id=...)` made, so an `update_display_data` from any
-# cell can replace them in place. croft stores one output per output event,
-# so the counts index its list.
+# cell can replace them in place. Consecutive `stream` events with the same
+# `name` coalesce into one output entry on the croft side (#971), so
+# `last_stream` tracks the trailing stream name per cell to keep `counts`
+# aligned with croft's output list.
 counts = {}
+last_stream = {}
 displays = {}
 
 
 def forget_outputs(cell_ids):
     for cell_id in cell_ids:
         counts.pop(cell_id, None)
+        last_stream.pop(cell_id, None)
     for display_id in list(displays):
         spots = [s for s in displays[display_id] if s[0] not in cell_ids]
         if spots:
@@ -181,11 +185,18 @@ def on_iopub(msg):
         if out is not None:
             if kind == "error":
                 cell[2] = "error"
-            index = counts.get(cell[0], 0)
-            counts[cell[0]] = index + 1
-            display_id = c.get("transient", {}).get("display_id")
-            if display_id and kind in ("display_data", "execute_result"):
-                displays.setdefault(display_id, []).append((cell[0], index))
+            if kind == "stream":
+                stream_name = c.get("name", "stdout")
+                if last_stream.get(cell[0]) != stream_name:
+                    counts[cell[0]] = counts.get(cell[0], 0) + 1
+                    last_stream[cell[0]] = stream_name
+            else:
+                last_stream.pop(cell[0], None)
+                index = counts.get(cell[0], 0)
+                counts[cell[0]] = index + 1
+                display_id = c.get("transient", {}).get("display_id")
+                if display_id and kind in ("display_data", "execute_result"):
+                    displays.setdefault(display_id, []).append((cell[0], index))
             emit({"ev": "output", "id": cell[0], "output": out})
 
 
@@ -195,6 +206,7 @@ def settle_lost_cells():
     # they show In [*] for good.
     lost = list(cells.values())
     cells.clear()
+    last_stream.clear()
     for cell in lost:
         emit({"ev": "done", "id": cell[0], "execution_count": cell[1], "status": "error"})
 

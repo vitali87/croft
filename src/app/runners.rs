@@ -502,19 +502,35 @@ impl App {
             changed = true;
         }
         if self.testing.watch.scope().is_none() {
+            self.test_watch_runner_retry_at = None;
             return changed;
         }
         // Only a due rerun needs the runner looked up: that lookup reads the
         // runner manifests, and this runs on every pass of the main loop
         // while a watch is on (#1841).
         let now = std::time::Instant::now();
-        if self.testing.watch.due_at().is_none_or(|due| now < due) {
+        let Some(due) = self.testing.watch.due_at() else {
+            self.test_watch_runner_retry_at = None;
+            return changed;
+        };
+        if now < due {
             return changed;
         }
-        let busy = self.testing.is_busy()
-            || crate::testing::worker::runner_for(&self.extensions_dir(), &self.active_test_root)
-                .is_none();
-        let Some(scope) = self.testing.watch.take_due(now, busy) else {
+        if self.testing.is_busy()
+            || self
+                .test_watch_runner_retry_at
+                .is_some_and(|retry| now < retry)
+        {
+            return changed;
+        }
+        if crate::testing::worker::runner_for(&self.extensions_dir(), &self.active_test_root)
+            .is_none()
+        {
+            self.test_watch_runner_retry_at = Some(now + Duration::from_secs(1));
+            return changed;
+        }
+        self.test_watch_runner_retry_at = None;
+        let Some(scope) = self.testing.watch.take_due(now, false) else {
             return changed;
         };
         match scope {
@@ -1958,10 +1974,10 @@ impl App {
     /// Send `cells` to the active notebook's kernel, starting it on the
     /// first run. Each cell's old outputs are cleared in one edit, so what
     /// the file shows is always this run's: now when the kernel is up,
-    /// else once it is (`NotebookRun::fold`), so a kernel that fails to
+    /// else once it is (`NotebookRun::fold_into`), so a kernel that fails to
     /// start leaves the notebook as it was (#878).
     pub(super) fn run_notebook_cells(&mut self, cells: Vec<crate::notebook_kernel::CellRef>) {
-        use crate::notebook_kernel::{CellEdit, NotebookRun, apply, kernel_name};
+        use crate::notebook_kernel::{NotebookRun, kernel_name};
         let Some(path) = self.editor.path.clone() else {
             return;
         };
@@ -1969,9 +1985,9 @@ impl App {
             self.status = String::from("No code cells to run");
             return;
         }
-        let mut text = self.editor.lines.join("\n");
         let starting = !self.notebook_kernels.contains_key(&path);
         if starting {
+            let text = self.editor.lines.join("\n");
             let session = self.start_kernel_session(&path, &kernel_name(&text));
             self.notebook_kernels
                 .insert(path.clone(), NotebookRun::new(session));
@@ -1979,19 +1995,24 @@ impl App {
         let Some(run) = self.notebook_kernels.get_mut(&path) else {
             return;
         };
-        let up = run.kernel.is_some();
+        let cleared = if run.kernel.is_some() {
+            let mut doc = run.document((self.editor.tab_id, self.editor.edit_seq), || {
+                self.editor.lines.join("\n")
+            });
+            NotebookRun::begin_cells(&mut doc, &cells).then_some(doc)
+        } else {
+            None
+        };
         for cell in cells {
-            if up && let Some(next) = apply(&text, &cell, CellEdit::Begin) {
-                text = next;
-            }
             run.execute(cell);
         }
-        let running = run.running_indices();
-        if up {
+        if let Some(doc) = cleared {
             self.editor
-                .replace_all_lines(text.split('\n').map(str::to_string).collect());
+                .apply_notebook_outputs(&doc, run.running_indices());
+            run.remember((self.editor.tab_id, self.editor.edit_seq), doc);
+        } else {
+            self.editor.set_notebook_running(run.running_indices());
         }
-        self.editor.set_notebook_running(running);
         if starting {
             self.status = String::from("Starting kernel…");
         }
@@ -2004,16 +2025,20 @@ impl App {
         let mut choice = None;
         let mut failed = None;
         for (path, run) in self.notebook_kernels.iter_mut() {
-            if !run.collect() || self.editor.path.as_ref() != Some(path) {
+            if self.editor.path.as_ref() != Some(path) || !run.collect() {
                 continue;
             }
-            let text = self.editor.lines.join("\n");
-            let (next, notes) = run.fold(&text);
-            if let Some(next) = next {
+            let mut doc = run.document((self.editor.tab_id, self.editor.edit_seq), || {
+                self.editor.lines.join("\n")
+            });
+            let (edited, notes) = run.fold_into(&mut doc);
+            if edited {
                 self.editor
-                    .replace_all_lines(next.split('\n').map(str::to_string).collect());
+                    .apply_notebook_outputs(&doc, run.running_indices());
+            } else {
+                self.editor.set_notebook_running(run.running_indices());
             }
-            self.editor.set_notebook_running(run.running_indices());
+            run.remember((self.editor.tab_id, self.editor.edit_seq), doc);
             if let Some(note) = notes.last() {
                 self.status = note.clone();
             }

@@ -1,4 +1,5 @@
 use crate::widgets::drawn_rows::follow;
+use crate::widgets::scrollbar;
 use crate::widgets::surface::put_clipped;
 use crate::widgets::view_cx::ViewCx;
 use ratatui::{
@@ -558,6 +559,8 @@ pub struct RunDebugPanel {
     /// against it: the screen shows it until the next frame, while a key or
     /// wheel step read in the same burst has already moved `debug_scroll`.
     pub last_debug_scroll: usize,
+    /// The tree's scrollbar lane, empty while the rows fit (#962).
+    pub last_scrollbar: Rect,
     /// The rows those were, when a rebuild has replaced them since (#2751):
     /// a click read before the next frame follows the row it was drawn on to
     /// where the rebuild put it, as the keyboard does, since a click on a
@@ -613,6 +616,7 @@ impl RunDebugPanel {
             last_debug_row_y0: 0,
             last_debug_rows_shown: 0,
             last_debug_scroll: 0,
+            last_scrollbar: Rect::default(),
             replaced_debug_rows: None,
             console_tail: Vec::new(),
             repl_input: String::new(),
@@ -828,6 +832,10 @@ impl RunDebugPanel {
             self.cursor_row_from(0, true)
         };
         self.row_cursor = row;
+        if !last {
+            // Keep the leading CALL STACK heading when going Home.
+            self.debug_scroll = 0;
+        }
         self.scroll_row_cursor_into_view();
         row.is_some()
     }
@@ -866,6 +874,43 @@ impl RunDebugPanel {
     /// How many rows one PageUp / PageDown moves: the rows drawn last frame.
     pub fn row_page(&self) -> isize {
         self.last_debug_rows_shown.max(1) as isize
+    }
+
+    /// Scroll the tree independently of the console. If the keyboard was
+    /// on a row, keep it on the nearest visible non-header. Otherwise the
+    /// next rebuild would scroll straight back to the old cursor (#962).
+    fn scroll_to(&mut self, target: usize) {
+        let shown = self.last_debug_rows_shown;
+        if !self.debug_active || shown == 0 {
+            return;
+        }
+        let start = target.min(self.debug_rows.len().saturating_sub(shown));
+        self.debug_scroll = start;
+        let end = (start + shown).min(self.debug_rows.len());
+        if let Some(at) = self.row_cursor {
+            if at < start {
+                self.row_cursor = (start..end).find(|&i| self.takes_cursor(i));
+            } else if at >= end {
+                self.row_cursor = (start..end).rev().find(|&i| self.takes_cursor(i));
+            }
+        }
+    }
+
+    /// Mouse wheel and PageUp / PageDown from the prompt.
+    pub fn scroll_by(&mut self, rows: isize) {
+        self.scroll_to(self.debug_scroll.saturating_add_signed(rows));
+    }
+
+    /// A click or drag in the scrollbar lane, limited to complete pages.
+    pub fn scroll_to_bar_y(&mut self, y: u16) {
+        if let Some(bar) = scrollbar::vertical_metrics(
+            self.last_scrollbar,
+            self.debug_rows.len(),
+            self.last_debug_rows_shown,
+            self.debug_scroll,
+        ) {
+            self.scroll_to(scrollbar::scroll_for_y(bar, y));
+        }
     }
 
     /// Scroll so the cursor row is among the rows drawn.
@@ -1059,20 +1104,34 @@ impl RunDebugPanel {
         let console_h = console_rows.len() as u16;
         let rows_bottom = bottom.saturating_sub(input_h + console_h);
         let rows_area_h = rows_bottom.saturating_sub(y) as usize;
+        // A resize, arriving console output or a collapsed subtree can
+        // change the last page without any navigation (#962).
         self.last_debug_row_y0 = y;
+        self.last_debug_rows_shown = rows_area_h.min(self.debug_rows.len());
+        self.debug_scroll = self
+            .debug_scroll
+            .min(self.debug_rows.len().saturating_sub(rows_area_h));
+        self.scroll_row_cursor_into_view();
         self.last_debug_scroll = self.debug_scroll;
         self.replaced_debug_rows = None;
 
-        let mut shown = 0usize;
+        let bar = scrollbar::vertical_metrics(
+            Rect::new(right - 1, y, u16::from(inner.width > 1), rows_area_h as u16),
+            self.debug_rows.len(),
+            rows_area_h,
+            self.debug_scroll,
+        );
         // Breakpoint rows paint after the loop: `put_breakpoint` needs
         // `&mut self` while the loop holds `debug_rows`.
         let mut breakpoint_rows: Vec<(usize, u16, u16, u16)> = Vec::new();
-        for row in self
+        for (shown, row) in self
             .debug_rows
             .iter()
             .skip(self.debug_scroll)
             .take(rows_area_h)
+            .enumerate()
         {
+            let right = right - u16::from(bar.is_some());
             let row_y = y + shown as u16;
             match &row.kind {
                 DebugRowKind::Header { title } => {
@@ -1327,12 +1386,10 @@ impl RunDebugPanel {
                     );
                 }
             }
-            shown += 1;
         }
         for (index, x, row_y, right) in breakpoint_rows {
             self.put_breakpoint(cx, buf, index, x, row_y, right);
         }
-        self.last_debug_rows_shown = shown;
         // The keyboard's row (#2748), lit as Source Control lights its list's
         // while the panel has focus.
         if cx.focused
@@ -1347,6 +1404,11 @@ impl RunDebugPanel {
                 },
                 Style::default().bg(cx.theme.ui(DBG_CURSOR_BG)),
             );
+        }
+
+        if let Some(bar) = bar {
+            self.last_scrollbar = bar.area;
+            scrollbar::render_vertical_on_chrome(buf, bar, cx.focused, cx.theme);
         }
 
         // Bottom-up: the input field is the last row, the "DEBUG CONSOLE" label
@@ -1518,6 +1580,7 @@ impl RunDebugPanel {
         self.last_config_area = Rect::default();
         self.last_icon_cell = None;
         self.last_debug_rows_shown = 0;
+        self.last_scrollbar = Rect::default();
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -2468,7 +2531,9 @@ mod tests {
         );
 
         // #113: scrolling past the first watch keeps the first visible row's true index.
-        panel.debug_scroll = 2;
+        let area = Rect::new(0, 0, 44, 9);
+        panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
+        panel.scroll_by(2);
         panel.draw(&ViewCx::default(), area, &mut Buffer::empty(area));
         let (sy, sx, sidx, ..) = panel.watch_remove_rects[0];
         assert_eq!(sidx, 1);
