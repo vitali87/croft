@@ -4413,3 +4413,45 @@ fn a_read_that_began_before_a_write_settled_does_not_undo_it() {
         );
     });
 }
+
+/// #1088 review fix: running Save with Encoding while an earlier save is
+/// waiting on an LSP or Prettier format reply cancels the matching format
+/// request and deferred save before converting, so no late reply or deadline
+/// rewrites the converted file.
+#[test]
+fn save_with_encoding_cancels_pending_format_on_save_without_rewriting_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, "caf\u{00e9}\n").unwrap();
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&f).unwrap();
+    app.focus_pane(Pane::Editor);
+    let tab_id = app.editor.tab_id;
+
+    // Arm a deferred format-on-save with an in-flight LSP request id and a
+    // Prettier job holding the exact pre-conversion text.
+    app.arm_deferred_save_for(f.clone(), Some(tab_id), false);
+    app.format_request_id = Some(42);
+    app.format_request_seq = Some(app.editor.edit_seq);
+    app.format_request_buffer = Some(tab_id);
+    app.format_request_held_path = Some(f.clone());
+    app.prettier_job = Some(crate::prettier::Job::spawn(
+        tmp.path().join("fake-prettier"),
+        f.clone(),
+        app.editor.document_text(),
+    ));
+    app.prettier_job_buffer = Some(tab_id);
+
+    app.save_with_encoding(encoding_rs::WINDOWS_1252);
+
+    assert_eq!(std::fs::read(&f).unwrap(), b"caf\xe9\n");
+    assert!(app.save_after_format.is_none());
+    assert!(app.format_request_id.is_none());
+    assert!(app.prettier_job.is_none());
+    assert!(app.format_save_deadline.is_none());
+    assert!(!app.drain_prettier_format());
+    assert!(!app.drain_lsp_format_at(std::time::Instant::now() + FORMAT_ON_SAVE_TIMEOUT * 2));
+    assert_eq!(std::fs::read(&f).unwrap(), b"caf\xe9\n");
+    assert_eq!(app.editor.lines[0], "caf\u{00e9}");
+}

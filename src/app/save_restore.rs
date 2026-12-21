@@ -1707,6 +1707,42 @@ impl App {
         self.save_with_encoding_inner(enc, false);
     }
 
+    /// Cancel any in-flight format request and deferred save targeting
+    /// `(path, buffer_id)` without running an ordinary save (#1088). Prevents
+    /// a stale LSP or Prettier reply from rewriting and re-saving a buffer
+    /// after Save with Encoding converts it. Returns true if an active
+    /// deferred save slot was freed.
+    fn cancel_pending_format_save_for(&mut self, path: &Path, buffer_id: u64) -> bool {
+        self.auto_format_save_queue
+            .retain(|(id, p)| *id != buffer_id && p != path);
+        let matches_pending = self.pending_format_save_matches(path, Some(buffer_id));
+        if matches_pending {
+            self.abandon_format_request();
+            self.prettier_job = None;
+            self.prettier_job_buffer = None;
+            self.save_after_format = None;
+            self.save_after_format_buffer = None;
+            self.save_after_format_auto = false;
+            self.format_save_deadline = None;
+            self.scm_after_format_save = None;
+        } else {
+            if self.format_request_id.is_some()
+                && (self.format_request_buffer == Some(buffer_id)
+                    || (self.format_request_buffer.is_none()
+                        && self.format_request_held_path.as_deref() == Some(path)))
+            {
+                self.abandon_format_request();
+            }
+            if self.prettier_job.as_ref().is_some_and(|j| {
+                j.path == path && self.prettier_job_buffer.is_none_or(|b| b == buffer_id)
+            }) {
+                self.prettier_job = None;
+                self.prettier_job_buffer = None;
+            }
+        }
+        matches_pending
+    }
+
     fn save_with_encoding_inner(&mut self, enc: &'static encoding_rs::Encoding, force: bool) {
         use crate::widgets::editor::SaveOutcome;
         if self.owner_saves_active_file() {
@@ -1724,9 +1760,14 @@ impl App {
             self.status = format!("Encoding set to {} (will apply when saved)", enc.name());
             return;
         };
+        let active_buf = self.editor.tab_id;
         match self.editor.save_with_encoding(enc, force) {
             Ok(SaveOutcome::Saved) => {
+                let freed_slot = self.cancel_pending_format_save_for(&path, active_buf);
                 self.after_text_save();
+                if freed_slot && self.save_after_format.is_none() {
+                    self.start_next_auto_format_save();
+                }
                 self.status = format!("Saved {} with {}", self.status_path(&path), enc.name());
             }
             Ok(SaveOutcome::EncodingLoss) => {
@@ -1759,6 +1800,9 @@ impl App {
             }
             // A retry via sudo would write the original encoding after rollback.
             Err(e) => self.status = format!("Could not save as {}: {e}", enc.name()),
+        }
+        if self.save_after_format.is_none() {
+            self.start_next_auto_format_save();
         }
     }
 
