@@ -192,7 +192,7 @@ impl Editor {
     /// server answers for the new edit seq.
     pub(super) fn recompute_inlay_spans(&mut self) {
         // Hint cells change the display width of their lines.
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
         let same_file = self.inlay_path.as_deref() == self.path.as_deref();
         let colors_same_file = self.color_path.as_deref() == self.path.as_deref();
         let hints_live = same_file && !self.inlay_hints.is_empty();
@@ -201,18 +201,21 @@ impl Editor {
             && self.step_path.as_deref() == self.path.as_deref()
             && !self.step_marks.is_empty();
         if !hints_live && !colors_live && !steps_live {
-            self.inlay_spans = Vec::new();
+            self.inlay_spans.clear();
             return;
         }
-        let mut spans: Vec<Vec<(usize, String, Option<Color>)>> =
-            vec![Vec::new(); self.lines.len()];
+        self.inlay_spans.clear();
         if hints_live {
             for h in &self.inlay_hints {
                 let Some(text) = self.lines.get(h.line as usize) else {
                     continue;
                 };
                 let col = utf16_to_char_col(text, h.character).min(text.chars().count());
-                spans[h.line as usize].push((col, h.label.clone(), None));
+                self.inlay_spans.entry(h.line as usize).or_default().push((
+                    col,
+                    h.label.clone(),
+                    None,
+                ));
             }
         }
         // Document-color swatches (#254): a one-cell `■` virtual span
@@ -223,7 +226,7 @@ impl Editor {
                     continue;
                 };
                 let col = utf16_to_char_col(text, c.character).min(text.chars().count());
-                spans[c.line as usize].push((
+                self.inlay_spans.entry(c.line as usize).or_default().push((
                     col,
                     String::from("\u{25a0}"),
                     Some(Color::Rgb(c.red, c.green, c.blue)),
@@ -236,17 +239,16 @@ impl Editor {
                 let Some(text) = self.lines.get(*line) else {
                     continue;
                 };
-                spans[*line].push((
+                self.inlay_spans.entry(*line).or_default().push((
                     text.chars().count(),
                     format!("  \u{25c2} {label}"),
                     Some(STEP_MARK_COLOR),
                 ));
             }
         }
-        for line in &mut spans {
+        for line in self.inlay_spans.values_mut() {
             line.sort_by_key(|(c, _, _)| *c);
         }
-        self.inlay_spans = spans;
     }
 
     /// Show the selected SARIF result's analysis steps that lie in `path`
@@ -268,7 +270,10 @@ impl Editor {
         if self.wrap_enabled() {
             return &[];
         }
-        self.inlay_spans.get(line).map(Vec::as_slice).unwrap_or(&[])
+        self.inlay_spans
+            .get(&line)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     #[cfg(test)]
@@ -333,8 +338,17 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn diagnostic_spans_for_test(
         &self,
-    ) -> &[Vec<(usize, usize, crate::lsp::manager::DiagnosticSeverity)>] {
-        &self.diagnostic_spans
+    ) -> Vec<Vec<(usize, usize, crate::lsp::manager::DiagnosticSeverity)>> {
+        if self.diagnostic_spans.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![Vec::new(); self.lines.len()];
+        for (&row, spans) in &self.diagnostic_spans {
+            if let Some(slot) = out.get_mut(row) {
+                *slot = spans.clone();
+            }
+        }
+        out
     }
 
     /// A diagnostic position as a row of this buffer (#911): the final
@@ -364,29 +378,21 @@ impl Editor {
         use crate::lsp::manager::DiagnosticSeverity;
         let same_file = self.diagnostics_path.as_deref() == self.path.as_deref();
         if !same_file || self.diagnostics.is_empty() {
-            self.diagnostic_spans = Vec::new();
-            self.diagnostic_tag_spans = Vec::new();
+            self.diagnostic_spans.clear();
+            self.diagnostic_tag_spans.clear();
             return;
         }
-        let mut spans: Vec<Vec<(usize, usize, DiagnosticSeverity)>> =
-            vec![Vec::new(); self.lines.len()];
-        let mut tag_spans: Vec<Vec<(usize, usize, crate::lsp::manager::DiagnosticTags)>> =
-            vec![Vec::new(); self.lines.len()];
+        self.diagnostic_spans.clear();
+        self.diagnostic_tag_spans.clear();
         for d in &self.diagnostics {
             let hint = d.severity == DiagnosticSeverity::Hint;
             let (start_line, start_char) = self.diagnostic_row(d.start_line, d.start_char);
             let (end_line, end_char) = self.diagnostic_row(d.end_line, d.end_char);
-            // Zip bounds the walk to the buffer, replacing the per-line
-            // `lines.get` check a stale diagnostic range would otherwise need.
-            for (line, ((text, line_spans), line_tags)) in self
-                .lines
-                .iter()
-                .zip(spans.iter_mut())
-                .zip(tag_spans.iter_mut())
-                .enumerate()
-                .take(end_line + 1)
-                .skip(start_line)
-            {
+            let last = end_line.min(self.lines.len().saturating_sub(1));
+            for line in start_line..=last {
+                let Some(text) = self.lines.get(line) else {
+                    break;
+                };
                 let line_chars = text.chars().count();
                 let from = if line == start_line {
                     utf16_to_char_col(text, start_char)
@@ -410,7 +416,10 @@ impl Editor {
                     to
                 };
                 if d.tags.any() && tag_to > from {
-                    line_tags.push((from, tag_to, d.tags));
+                    self.diagnostic_tag_spans
+                        .entry(line)
+                        .or_default()
+                        .push((from, tag_to, d.tags));
                 }
                 if hint && d.tags.any() && (!point || tag_to > from) {
                     continue;
@@ -419,15 +428,20 @@ impl Editor {
                 let to = to.max(from + 1);
                 if hint {
                     if line == start_line {
-                        line_spans.push((from, to.min(from + 2), d.severity));
+                        self.diagnostic_spans.entry(line).or_default().push((
+                            from,
+                            to.min(from + 2),
+                            d.severity,
+                        ));
                     }
                     continue;
                 }
-                line_spans.push((from, to, d.severity));
+                self.diagnostic_spans
+                    .entry(line)
+                    .or_default()
+                    .push((from, to, d.severity));
             }
         }
-        self.diagnostic_spans = spans;
-        self.diagnostic_tag_spans = tag_spans;
     }
 
     /// Decode the semantic-token batch just received against the current
@@ -447,12 +461,12 @@ impl Editor {
         let same_file = self.semantic_path.as_deref() == self.path.as_deref();
         let Some(legend) = self.semantic_legend.as_ref().filter(|_| same_file) else {
             self.semantic_overlay = Vec::new();
-            self.semantic_base = PackedLines::default();
+            self.semantic_base = CarryBase::default();
             return;
         };
         if self.semantic_data.is_empty() {
             self.semantic_overlay = Vec::new();
-            self.semantic_base = PackedLines::default();
+            self.semantic_base = CarryBase::default();
             return;
         }
         let text = self.lines.join("\n");
@@ -462,12 +476,16 @@ impl Editor {
             decode_semantic_tokens(&self.semantic_data, legend, bytes, &line_starts);
         self.semantic_exact = true;
         if defer_carry {
-            self.semantic_base = PackedLines::default();
-            self.semantic_carry_brackets = Vec::new();
+            self.semantic_base = CarryBase::default();
             self.semantic_carry_pending = Some(self.edit_seq);
         } else {
-            self.semantic_base = PackedLines::from(&self.lines[..]);
-            self.semantic_carry_brackets = vec![Vec::new(); self.lines.len()];
+            // Reuse the joined `text` directly instead of joining all lines a
+            // second time into a separate `PackedLines`.
+            self.semantic_base = if embedded_line_lens(&self.lines).is_none() {
+                CarryBase::from_packed(PackedLines::from_joined(text))
+            } else {
+                CarryBase::from_packed(PackedLines::from(&self.lines[..]))
+            };
         }
     }
 
@@ -484,8 +502,7 @@ impl Editor {
         }
         self.semantic_carry_pending = None;
         if seq == self.edit_seq {
-            self.semantic_base = PackedLines::from(&self.lines[..]);
-            self.semantic_carry_brackets = vec![Vec::new(); self.lines.len()];
+            self.semantic_base = CarryBase::from_packed(PackedLines::from(&self.lines[..]));
         } else {
             self.semantic_overlay = Vec::new();
             self.semantic_exact = false;
@@ -508,7 +525,7 @@ impl Editor {
             self.decode_semantic_overlay_deferring(self.semantic_carry_pending.is_some());
         } else {
             self.semantic_overlay = Vec::new();
-            self.semantic_base = PackedLines::default();
+            self.semantic_base = CarryBase::default();
             self.semantic_carry_pending = None;
             self.semantic_exact = false;
         }
@@ -517,7 +534,7 @@ impl Editor {
     /// After an edit: move the overlay with the text it was decoded for. Lines
     /// the edit touched keep the tokens of their unchanged stretches, new
     /// text has none (the syntax colours show) until the server answers.
-    pub(super) fn recompute_semantic_overlay(&mut self) {
+    pub(super) fn recompute_semantic_overlay(&mut self, single_row_hint: Option<usize>) {
         if let Some(seq) = self.semantic_carry_pending {
             // Decoded in the first frame, with no copy of the text to carry
             // from: unchanged since, it stays; edited, it is dropped.
@@ -534,15 +551,16 @@ impl Editor {
         if self.semantic_path.as_deref() != self.path.as_deref() {
             // Saved under another name: the batch is another file's.
             self.semantic_overlay = Vec::new();
-            self.semantic_base = PackedLines::default();
+            self.semantic_base = CarryBase::default();
             self.semantic_exact = false;
             return;
         }
-        if carry_highlights(
+        if carry_highlights_base(
             &mut self.semantic_base,
             &mut self.semantic_overlay,
-            &mut self.semantic_carry_brackets,
+            None,
             &self.lines,
+            single_row_hint,
         ) {
             self.semantic_exact = false;
         }

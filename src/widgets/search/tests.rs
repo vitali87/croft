@@ -1055,6 +1055,20 @@ fn replace_all_deduplicates_aliases_respects_dirty_targets_and_skips_escaping_li
     assert_eq!(fs::read_to_string(&target).unwrap(), "redder\n");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "red\n");
     assert!(alias.is_symlink());
+
+    // Retargeting a previously searched alias into `.git/` before confirmation
+    // must be rejected so Replace All never rewrites VCS metadata.
+    write(&target, "blue\n");
+    let git_dir = root.join(".git");
+    fs::create_dir(&git_dir).unwrap();
+    let git_cfg = git_dir.join("config");
+    write(&git_cfg, "red\n");
+    fs::remove_file(&alias).unwrap();
+    symlink(&git_cfg, &alias).unwrap();
+    let vcs_report = panel.replace_all_skipping(&HashSet::new());
+    assert_eq!(vcs_report.replaced, 0);
+    assert_eq!(vcs_report.failed, std::slice::from_ref(&alias));
+    assert_eq!(fs::read_to_string(&git_cfg).unwrap(), "red\n");
 }
 
 /// #860: result rows drop leading context (plainly, without `…`, and whole
@@ -1107,6 +1121,33 @@ fn result_row_trims_leading_context_only_when_match_overflows() {
     assert!(
         row.contains("notememo"),
         "match and replacement both show: {row:?}"
+    );
+}
+
+#[test]
+fn multiline_preview_uses_the_recorded_span_and_keeps_crlf_on_one_row() {
+    let tmp = TempDir::new().unwrap();
+    write(
+        &tmp.path().join("a.txt"),
+        "unrelated long prefix before foo\r\nbar\r\n",
+    );
+    let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.opts.use_regex = true;
+    panel.query = r"(foo)\r?\n(bar)".into();
+    panel.run_query();
+    panel.replace_open = true;
+    panel.replace = "$2-$1".into();
+    let buf = draw_rect(&mut panel, &ViewCx::default(), 40, 16);
+    let row = result_row(&buf, "a.txt:1-2:");
+    assert!(row.contains("foo↵barbar-foo"), "{row:?}");
+
+    let span = panel.hits[0].multiline.as_mut().unwrap();
+    span.clipped = true;
+    let buf = draw_rect(&mut panel, &ViewCx::default(), 40, 16);
+    let row = result_row(&buf, "a.txt:1-2:");
+    assert!(
+        row.contains("foo↵bar") && !row.contains("bar-foo"),
+        "{row:?}"
     );
 }
 

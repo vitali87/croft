@@ -98,6 +98,8 @@ impl SearchPanel {
                 report.skipped.push((*open).clone());
             } else if !roots.iter().any(|root| target.starts_with(root)) {
                 report.outside.push(hit.path.clone());
+            } else if crate::search::path_in_vcs_store(&target) {
+                report.failed.push(hit.path.clone());
             } else {
                 eligible.push(target);
             }

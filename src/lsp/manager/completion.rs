@@ -26,7 +26,7 @@ pub struct CompletionItem {
     pub additional_edits: Vec<TextSpanEdit>,
     /// The item's documentation, Markdown or plain text as the server sent
     /// it, for the popup's details pane (#1527).
-    pub documentation: Option<String>,
+    pub documentation: Option<lsp_types::MarkupContent>,
     /// The item as the server listed it, `data` and all, when the server
     /// resolves items lazily and the list left its imports out (#928):
     /// vtsls sends an auto-import only from `completionItem/resolve`, which
@@ -180,10 +180,11 @@ impl LspManager {
             return false;
         };
         self.capability_support.lock().is_ok_and(|support| {
-            support
-                .document_roots
-                .get(path)
-                .is_some_and(|root| support.inline_completion.contains(&(lang, root.clone())))
+            support.document_roots.get(path).is_some_and(|root| {
+                support
+                    .inline_completion
+                    .contains(&(self.server_language(lang), root.clone()))
+            })
         })
     }
 
@@ -199,7 +200,9 @@ impl LspManager {
             support
                 .document_roots
                 .insert(path.to_path_buf(), root.clone());
-            support.inline_completion.insert((lang, root));
+            support
+                .inline_completion
+                .insert((self.server_language(lang), root));
         }
     }
 
@@ -212,7 +215,10 @@ impl LspManager {
         let lang = path_to_language(path)?;
         let support = self.capability_support.lock().ok()?;
         let root = support.document_roots.get(path)?.clone();
-        support.completion_triggers.get(&(lang, root)).cloned()
+        support
+            .completion_triggers
+            .get(&(self.server_language(lang), root))
+            .cloned()
     }
 
     /// Test hook: `path` is open at its directory, whose completion server
@@ -229,7 +235,7 @@ impl LspManager {
                 .insert(path.to_path_buf(), root.clone());
             support
                 .completion_triggers
-                .insert((lang, root), triggers.to_string());
+                .insert((self.server_language(lang), root), triggers.to_string());
         }
     }
 }
@@ -248,12 +254,12 @@ impl WorkerState {
             return;
         };
         let lang = doc.language;
-        let root = doc.project_root.clone();
+        let key = doc.client_key();
         // Re-probe so a server installed since the file was opened (e.g. the
         // managed vtsls finishing its lazy background install) is picked up
         // without reopening the file. Cheap once the list is non-empty.
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         let picked = clients
@@ -349,7 +355,7 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let key: ClientKey = (doc.language, doc.project_root.clone());
+        let key = doc.client_key();
         let Some(client_arc) = self
             .clients
             .get(&key)
@@ -395,10 +401,9 @@ impl WorkerState {
         let Some(doc) = self.docs.get(&path) else {
             return;
         };
-        let lang = doc.language;
-        let root = doc.project_root.clone();
-        self.ensure_clients(lang, &root).await;
-        let Some(clients) = self.clients.get(&(lang, root)) else {
+        let key = doc.client_key();
+        self.ensure_clients(key.0, &key.1).await;
+        let Some(clients) = self.clients.get(&key) else {
             return;
         };
         // Every server that advertises the capability, in registration order.
@@ -411,6 +416,7 @@ impl WorkerState {
             .map(|c| (c.name.clone(), c.client.clone()))
             .collect();
         if candidates.is_empty() {
+            let lang = key.0;
             log_file::log(&format!(
                 "signatureHelp request id={request_id} dropped: no client advertises signature_help_provider for {lang:?}"
             ));
@@ -522,8 +528,11 @@ pub(super) fn into_item(item: lsp_types::CompletionItem) -> CompletionItem {
         .map(text_edit_to_span)
         .collect();
     let documentation = item.documentation.map(|d| match d {
-        lsp_types::Documentation::String(s) => s,
-        lsp_types::Documentation::MarkupContent(m) => m.value,
+        lsp_types::Documentation::String(value) => lsp_types::MarkupContent {
+            kind: MarkupKind::PlainText,
+            value,
+        },
+        lsp_types::Documentation::MarkupContent(m) => m,
     });
     // A server that puts the signature only in `labelDetails` (#1527)
     // still gets it shown: its `detail` (the suffix after the label, often

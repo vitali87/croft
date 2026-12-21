@@ -6,6 +6,7 @@
 //! [fastflow]
 //! base_url = "http://127.0.0.1:52625/v1"
 //! timeout = 3600
+//! temperature = 0        # sampler fields are sent only when written here
 //!
 //! [opencode]
 //! base_url = "https://opencode.ai/inference/go/v1"
@@ -38,6 +39,18 @@ struct Entry {
     timeout: Option<u64>,
     #[serde(default)]
     context: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    presence_penalty: Option<f64>,
+    #[serde(default)]
+    frequency_penalty: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +121,12 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Provider>, String> {
                 max_tokens: entry.max_tokens,
                 reasoning: entry.reasoning,
                 timeout: entry.timeout,
+                temperature: entry.temperature,
+                top_p: entry.top_p,
+                top_k: entry.top_k,
+                seed: entry.seed,
+                presence_penalty: entry.presence_penalty,
+                frequency_penalty: entry.frequency_penalty,
             },
         });
     }
@@ -259,6 +278,25 @@ key_env = "OPENCODE_API_KEY"
 max_tokens = 16384
 api = "openai"
 "#;
+
+    /// Sampler fields are read from an entry and absent ones stay unset (so
+    /// nothing is sent by default).
+    #[test]
+    fn sampler_fields_are_read_per_server_and_default_to_unset() {
+        let list = parse(
+            "[ffl]\nbase_url = \"http://h/v1\"\ntemperature = 0\ntop_k = 1\nseed = 3\n\
+             presence_penalty = 1.5\n[plain]\nbase_url = \"http://p/v1\"\n",
+        )
+        .unwrap();
+        let t = &list[0].tuning;
+        assert_eq!(
+            (t.temperature, t.top_k, t.seed),
+            (Some(0.0), Some(1), Some(3))
+        );
+        assert_eq!(t.presence_penalty, Some(1.5));
+        assert!(t.top_p.is_none() && t.frequency_penalty.is_none());
+        assert_eq!(list[1].tuning, PairTuning::default());
+    }
 
     #[test]
     fn the_list_parses_with_limits_and_a_key_name() {

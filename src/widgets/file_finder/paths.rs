@@ -185,6 +185,7 @@ fn fs_entry(path: PathBuf, is_dir: bool, tilde_style: bool) -> ScoredResult {
         entry: FileEntry {
             path,
             rel,
+            char_mask: crate::file_index::ascii_char_mask(&rel_lower),
             rel_lower,
             filename_start,
             filename_start_lower,
