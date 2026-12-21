@@ -247,7 +247,7 @@ impl TimelinePanel {
             cx.theme,
             !self.collapsed,
             &crate::i18n::tr("TIMELINE"),
-            Vec::new(),
+            &[],
             crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;

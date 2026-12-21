@@ -405,12 +405,7 @@ impl App {
     pub(super) fn toggle_search_opt(&mut self, toggle: crate::widgets::search::SearchToggle) {
         use crate::widgets::search::SearchToggle;
         let on = self.search.toggle_opt(toggle);
-        let name = match toggle {
-            SearchToggle::CaseSensitive => "Match Case",
-            SearchToggle::WholeWord => "Match Whole Word",
-            SearchToggle::UseRegex => "Use Regular Expression",
-            SearchToggle::PreserveCase => "Preserve Case",
-        };
+        let name = toggle.name();
         self.status = format!("Search: {name} {}", if on { "on" } else { "off" });
         // Preserve Case shapes replacements only: the hits stay as they are.
         if toggle != SearchToggle::PreserveCase {
@@ -1140,7 +1135,7 @@ impl App {
             self.reselect_editor_find();
             return;
         }
-        let opts = self.search.opts;
+        let opts = self.editor_find_opts;
         if self.editor.diff.is_some() {
             let initial = self
                 .editor
@@ -1225,7 +1220,8 @@ impl App {
                     tab.find_range = None;
                 }
             }
-            self.editor.set_search_highlight(None, self.search.opts);
+            self.editor
+                .set_search_highlight(None, self.editor_find_opts);
             if let Some(diff) = self.editor.diff.as_mut() {
                 diff.find.needle = None;
                 diff.find.active = None;
@@ -1244,7 +1240,7 @@ impl App {
         let half = inner.width / 2;
         let text_cols = match self.editor.diff.as_ref() {
             Some(diff) => {
-                let r_gutter = (diff.right_lines.len() + 1).to_string().len() as u16 + 1;
+                let r_gutter = diff.right_gutter_width();
                 inner
                     .width
                     .saturating_sub(half + 1)
@@ -1645,8 +1641,34 @@ impl App {
         self.editor_find_recount();
     }
 
+    /// Flip one of the editor find bar's mode toggles (`Aa`, `ab`, `.*`, `AB`),
+    /// from a chip click or `Alt+C` / `Alt+W` / `Alt+R` / `Alt+P`, and re-run
+    /// the active surface's match search under it (#947).
+    pub(super) fn toggle_editor_find_opt(&mut self, toggle: crate::widgets::search::SearchToggle) {
+        use crate::widgets::search::SearchToggle;
+        let Some(state) = self.editor_find.as_mut() else {
+            return;
+        };
+        let on = toggle.flip(&mut state.opts);
+        self.editor_find_opts = state.opts;
+        let name = toggle.name();
+        self.status = format!("Find: {name} {}", if on { "on" } else { "off" });
+        // Preserve Case shapes replacements only: the matches stay as they are.
+        if toggle == SearchToggle::PreserveCase {
+            return;
+        }
+        if self.editor.diff.is_some() {
+            self.diff_find_apply(0);
+        } else if self.editor.log.is_some() {
+            let query = state.query.clone();
+            self.log_find_set_query(query);
+        } else {
+            self.editor_find_recount();
+        }
+    }
+
     /// Recount the find bar's matches and re-place the active one, after
-    /// its scope changed under an unchanged query.
+    /// its scope or mode toggles changed under an unchanged query.
     pub(super) fn editor_find_recount(&mut self) {
         let range = self.editor_find_range();
         let (scope, _, window) = editor_find_lines(&self.editor, range);
@@ -1660,8 +1682,11 @@ impl App {
         );
         self.editor.active_search_match = None;
         if needle.is_empty() {
+            state.match_index = None;
+            self.editor.set_search_highlight(None, opts);
             return;
         }
+        self.editor.set_search_highlight(Some(needle.clone()), opts);
         let (row, col) = (self.editor.cursor_row, self.editor.cursor_col);
         if let Some(m) = self.editor_find_step(true, &needle, opts, row, col, false) {
             self.jump_editor_to_match(m);
@@ -1768,6 +1793,13 @@ impl App {
         // Ahead of the selected query below, which `Alt+L` must not clear.
         if key.modifiers == KeyModifiers::ALT && matches!(key.code, KeyCode::Char('l' | 'L')) {
             self.toggle_editor_find_in_selection();
+            return;
+        }
+        // VS Code's Alt+C / Alt+W / Alt+R / Alt+P toggle Match Case, Whole
+        // Word, Regex, and Preserve Case from either row without clearing a
+        // selected query (#947).
+        if let Some(toggle) = search_toggle_for_key(key) {
+            self.toggle_editor_find_opt(toggle);
             return;
         }
         // A selected query (#1278) is replaced by what is typed or pasted
