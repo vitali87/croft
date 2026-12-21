@@ -558,13 +558,20 @@ impl Editor {
         let primary = self
             .selection
             .unwrap_or_else(|| EditorSelection::new(self.cursor_row, self.cursor_col));
-        let mut items: Vec<(bool, EditorSelection)> = Vec::with_capacity(self.carets.len() + 1);
-        items.push((true, primary));
-        for s in &self.carets {
-            items.push((false, *s));
+        let mut items: Vec<(usize, bool, EditorSelection)> =
+            Vec::with_capacity(self.carets.len() + 1);
+        items.push((0, true, primary));
+        for (idx, s) in self.carets.iter().enumerate() {
+            items.push((idx + 1, false, *s));
         }
-        // Descending by start so the lowest caret is edited first.
-        items.sort_by_key(|item| std::cmp::Reverse(item.1.normalised().0));
+        // Descending by start (and original order when adjacent snippet mirror
+        // carets coincide) so the rightmost logical occurrence is edited first.
+        items.sort_by_key(|&(idx, _, sel)| {
+            (
+                std::cmp::Reverse(sel.normalised().0),
+                std::cmp::Reverse(idx),
+            )
+        });
         // Clear so the per-caret raw ops can't see stale carets.
         self.carets.clear();
 
@@ -583,8 +590,8 @@ impl Editor {
         // A selection a surround kept (#1597) has its anchor placed the same
         // way: it sits after the later edits too.
         type Place = (usize, usize);
-        let mut placed: Vec<(bool, Place, Option<Place>, bool)> = Vec::new();
-        for (is_primary, sel) in items {
+        let mut placed: Vec<(usize, bool, Place, Option<Place>, bool)> = Vec::new();
+        for (idx, is_primary, sel) in items {
             if sel.has_area() {
                 self.selection = Some(sel);
             } else {
@@ -605,6 +612,7 @@ impl Editor {
                 .filter(|s| s.has_area())
                 .map(|s| place(self, s.anchor));
             placed.push((
+                idx,
                 is_primary,
                 place(self, (self.cursor_row, self.cursor_col)),
                 anchor,
@@ -620,9 +628,9 @@ impl Editor {
         };
         let mut new_primary = EditorSelection::new(self.cursor_row, self.cursor_col);
         let mut primary_kept = false;
-        let mut new_secondary: Vec<EditorSelection> = Vec::new();
+        let mut new_secondary: Vec<(usize, EditorSelection)> = Vec::new();
         let mut paired_places: Vec<(usize, usize)> = Vec::new();
-        for (is_primary, head, anchor, paired) in placed {
+        for (idx, is_primary, head, anchor, paired) in placed {
             let head = resolve(self, head);
             if paired {
                 paired_places.push(head);
@@ -635,7 +643,7 @@ impl Editor {
                 new_primary = sel;
                 primary_kept = anchor.is_some();
             } else {
-                new_secondary.push(sel);
+                new_secondary.push((idx, sel));
             }
         }
         self.cursor_row = new_primary.head.0.min(last);
@@ -643,14 +651,23 @@ impl Editor {
         if primary_kept {
             self.selection = Some(new_primary);
         }
-        // Carets an edit brought together are one caret from here on: kept
-        // apart, the next key edited the same spot twice (one Backspace
-        // deleting two line breaks).
-        let primary = (self.cursor_row, self.cursor_col);
-        new_secondary.sort_unstable_by_key(|s| (s.head, s.anchor));
-        new_secondary.dedup();
-        new_secondary.retain(|s| s.head != primary);
-        self.carets = new_secondary;
+        if self.snippet.is_some() {
+            // Preserve logical mirror occurrences even when clearing adjacent
+            // placeholders (`${1:x}$1`) brings their carets to the same spot.
+            new_secondary.sort_by_key(|&(idx, _)| idx);
+            self.carets = new_secondary.into_iter().map(|(_, s)| s).collect();
+        } else {
+            // Carets an edit brought together are one caret from here on: kept
+            // apart, the next key edited the same spot twice (one Backspace
+            // deleting two line breaks).
+            let primary = (self.cursor_row, self.cursor_col);
+            let mut deduped: Vec<EditorSelection> =
+                new_secondary.into_iter().map(|(_, s)| s).collect();
+            deduped.sort_unstable_by_key(|s| (s.head, s.anchor));
+            deduped.dedup();
+            deduped.retain(|s| s.head != primary);
+            self.carets = deduped;
+        }
         self.recompute_highlights();
         if !paired_places.is_empty() {
             self.multi_auto_pair = Some((self.edit_seq, self.caret_places(), paired_places));

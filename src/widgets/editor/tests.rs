@@ -292,6 +292,45 @@ fn snippet_repeated_stops_mirror_live_and_shift_later_stops() {
     (e.cursor_row, e.cursor_col) = (0, 5);
     e.expand_snippet(" -> $TM_CURRENT_WORD", 0);
     assert_eq!(e.lines[0], "total -> total");
+
+    // 6. Clearing adjacent mirror placeholders (`${1:x}$1 ${2:next}`) keeps
+    // both logical occurrences alive for subsequent typing and Tab navigation.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    assert_eq!(e.lines[0], "xx next");
+    assert!(e.has_multi_cursor());
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.has_multi_cursor(), "coincident mirror caret preserved");
+    // Extra backspace at empty start stays a no-op and keeps both occurrences.
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    for c in "ab".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "abab next");
+    assert!(e.snippet_next(), "Tab still advances to $2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "next");
+
+    // Backspace then immediate Tab (leaving $1 empty) also reaches $2.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+
+    // Initially empty adjacent mirrors (`$1$1 ${2:next}`) mirror typing and Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("$1$1 ${2:next}", 0);
+    assert!(e.has_multi_cursor());
+    for c in "hi".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "hihi next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
 }
 
 #[test]

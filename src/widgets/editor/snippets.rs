@@ -165,7 +165,6 @@ impl Editor {
                     head: to_buf_pos(s.offset + s.len),
                 })
                 .collect();
-            ranges.dedup();
             // $0 is an exit position. Never leave extra carets behind.
             if repeated[0].num == 0 {
                 ranges.truncate(1);
@@ -199,7 +198,13 @@ impl Editor {
             span.anchor = clamp(span.anchor);
             span.head = clamp(span.head);
         }
-        self.set_selections(&current);
+        // Keep coincident adjacent mirror stops (such as `$1$1`) as distinct
+        // logical carets instead of deduplicating them.
+        if let Some((&primary, rest)) = current.split_first() {
+            self.selection = primary.has_area().then_some(primary);
+            (self.cursor_row, self.cursor_col) = primary.head;
+            self.carets = rest.to_vec();
+        }
         if !stops.is_empty() {
             self.snippet = Some(SnippetSession {
                 current: self.caret_selections(),
