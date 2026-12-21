@@ -251,13 +251,41 @@ pub fn local_branch_tip(root: &Path, name: &str) -> Option<String> {
     .ok()
 }
 
-/// Force-delete a local branch atomically conditional on its confirmed `tip`
-/// (`git update-ref -d refs/heads/<name> <tip>`) after verifying it is not
-/// checked out in the current repo or any linked worktree (#988).
-pub fn force_delete_branch(root: &Path, name: &str, tip: &str) -> Result<String, String> {
-    if tip.is_empty() || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("branch '{name}' changed while confirming deletion"));
+fn worktree_git_dir(wt: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = wt.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
     }
+    if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+        let target = Path::new(raw);
+        return Some(if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            wt.join(target)
+        });
+    }
+    wt.join("HEAD").is_file().then(|| wt.to_path_buf())
+}
+
+fn worktree_operation_owns_branch(wt: &Path, full_ref: &str, name: &str) -> bool {
+    let Some(git_dir) = worktree_git_dir(wt) else {
+        return false;
+    };
+    let read_trimmed = |rel: &str| {
+        std::fs::read_to_string(git_dir.join(rel))
+            .ok()
+            .map(|s| s.trim().to_string())
+    };
+    read_trimmed("rebase-merge/head-name").as_deref() == Some(full_ref)
+        || read_trimmed("rebase-apply/head-name").as_deref() == Some(full_ref)
+        || read_trimmed("BISECT_START")
+            .as_deref()
+            .is_some_and(|b| b == name || b == full_ref)
+}
+
+fn branch_owner_worktree(root: &Path, name: &str) -> Result<Option<String>, String> {
     let full_ref = format!("refs/heads/{name}");
     let worktrees =
         run_git(root, &["worktree", "list", "--porcelain", "-z"]).map_err(|e| e.to_string())?;
@@ -265,23 +293,79 @@ pub fn force_delete_branch(root: &Path, name: &str, tip: &str) -> Result<String,
     for entry in worktrees.split('\0') {
         if let Some(wt) = entry.strip_prefix("worktree ") {
             current_wt = Some(wt);
+            if worktree_operation_owns_branch(Path::new(wt), &full_ref, name) {
+                return Ok(Some(wt.to_string()));
+            }
         } else if let Some(branch) = entry.strip_prefix("branch ") {
             if branch == full_ref {
-                let where_used = current_wt.unwrap_or("another worktree");
-                return Err(format!(
-                    "cannot delete branch '{name}' used by worktree at '{where_used}'"
-                ));
+                return Ok(Some(current_wt.unwrap_or("another worktree").to_string()));
             }
         } else if entry.is_empty() {
             current_wt = None;
         }
     }
+    Ok(None)
+}
+
+/// Force-delete a local branch atomically conditional on its confirmed `tip`
+/// (`git update-ref --no-deref -d refs/heads/<name> <tip>`) after verifying it
+/// is not checked out or owned by an ongoing rebase/bisect in any worktree
+/// (#988). Re-checks worktree ownership after the conditional deletion and
+/// atomically restores the ref if another process acquired the branch in the
+/// intervening window.
+pub fn force_delete_branch(root: &Path, name: &str, tip: &str) -> Result<String, String> {
+    force_delete_branch_with(root, name, tip, || {})
+}
+
+pub(super) fn force_delete_branch_with(
+    root: &Path,
+    name: &str,
+    tip: &str,
+    before_delete: impl FnOnce(),
+) -> Result<String, String> {
+    if tip.is_empty() || !tip.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("branch '{name}' changed while confirming deletion"));
+    }
+    if let Some(where_used) = branch_owner_worktree(root, name)? {
+        return Err(format!(
+            "cannot delete branch '{name}' used by worktree at '{where_used}'"
+        ));
+    }
+    before_delete();
+    let full_ref = format!("refs/heads/{name}");
     match run_mutation_with_env(
         root,
-        &["update-ref", "-d", &full_ref, tip],
+        &["update-ref", "--no-deref", "-d", &full_ref, tip],
         &[ENGLISH_MESSAGES],
     ) {
         Ok(_) => {
+            // Re-check ownership after deletion: if another process checked out
+            // or started rebasing/bisecting `name` right after the pre-check
+            // while leaving its tip unchanged, restore the ref atomically only
+            // while it is still absent (zero-OID old value) and refuse.
+            match branch_owner_worktree(root, name) {
+                Ok(None) => {}
+                Ok(Some(where_used)) => {
+                    let zero_oid = "0".repeat(tip.len());
+                    let _ = run_mutation_with_env(
+                        root,
+                        &["update-ref", "--no-deref", &full_ref, tip, &zero_oid],
+                        &[ENGLISH_MESSAGES],
+                    );
+                    return Err(format!(
+                        "cannot delete branch '{name}' used by worktree at '{where_used}'"
+                    ));
+                }
+                Err(err) => {
+                    let zero_oid = "0".repeat(tip.len());
+                    let _ = run_mutation_with_env(
+                        root,
+                        &["update-ref", "--no-deref", &full_ref, tip, &zero_oid],
+                        &[ENGLISH_MESSAGES],
+                    );
+                    return Err(err);
+                }
+            }
             // Remove branch tracking config as `git branch -D` does; ignore
             // exit status when no `branch.<name>` section exists.
             let _ = run_mutation(

@@ -412,8 +412,10 @@ git -C <repo> rev-parse --verify --quiet refs/heads/from-v1
 ## force_delete_branch
 git -C <repo> worktree list --porcelain -z
     in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
-git -C <repo> update-ref -d refs/heads/from-v1 2f68ccfe2a228cc5375a4a21e14ae93d5d5d4180
+git -C <repo> update-ref --no-deref -d refs/heads/from-v1 2f68ccfe2a228cc5375a4a21e14ae93d5d5d4180
     in croft's folder | env GIT_TERMINAL_PROMPT=0 LANGUAGE=en | stdin nowhere | stdout pipe | stderr pipe | own session
+git -C <repo> worktree list --porcelain -z
+    in croft's folder | env GIT_OPTIONAL_LOCKS=0 | stdin nowhere | stdout pipe | stderr pipe | croft's session
 git -C <repo> config --remove-section branch.from-v1
     in croft's folder | env GIT_TERMINAL_PROMPT=0 | stdin nowhere | stdout pipe | stderr pipe | own session
 ## merge_branch

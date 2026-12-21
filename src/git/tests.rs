@@ -2743,6 +2743,109 @@ fn force_delete_branch_checks_worktrees_and_tip_atomically() {
     );
 }
 
+/// #988: `force_delete_branch` refuses branches owned by an ongoing rebase or
+/// bisect (which report `detached` in `worktree list`), does not dereference
+/// a symbolic ref onto another branch, and restores the ref if another process
+/// checks out the branch between pre-check and `update-ref`.
+#[test]
+fn force_delete_branch_guards_rebase_bisect_symref_and_checkout_race() {
+    // 1. Ongoing rebase paused on conflict (`detached` in worktree list).
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        create_branch(p, "topic").unwrap();
+        std::fs::write(p.join("a.txt"), "topic\n").unwrap();
+        git_in(p, &["add", "a.txt"]);
+        git_in(p, &["commit", "-m", "topic change"]);
+        let topic_tip = local_branch_tip(p, "topic").unwrap();
+
+        checkout_branch(p, "main").unwrap();
+        std::fs::write(p.join("a.txt"), "main\n").unwrap();
+        git_in(p, &["add", "a.txt"]);
+        git_in(p, &["commit", "-m", "main change"]);
+
+        checkout_branch(p, "topic").unwrap();
+        let _ = crate::test_git::test_git(p)
+            .args(["rebase", "main"])
+            .output()
+            .unwrap();
+        let err = force_delete_branch(p, "topic", &topic_tip).unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(topic_tip.as_str())
+        );
+    }
+
+    // 2. Ongoing bisect (`detached` in worktree list, `BISECT_START` names branch).
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        create_branch(p, "topic").unwrap();
+        std::fs::write(p.join("b.txt"), "1\n").unwrap();
+        git_in(p, &["add", "b.txt"]);
+        git_in(p, &["commit", "-m", "one"]);
+        std::fs::write(p.join("b.txt"), "2\n").unwrap();
+        git_in(p, &["add", "b.txt"]);
+        git_in(p, &["commit", "-m", "two"]);
+        let topic_tip = local_branch_tip(p, "topic").unwrap();
+        git_in(p, &["bisect", "start", "HEAD", "HEAD~2"]);
+        let err = force_delete_branch(p, "topic", &topic_tip).unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(topic_tip.as_str())
+        );
+    }
+
+    // 3. Symbolic ref replacement must never delete the target branch.
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        git_in(p, &["branch", "topic"]);
+        git_in(p, &["branch", "victim"]);
+        let tip = local_branch_tip(p, "topic").unwrap();
+        git_in(
+            p,
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/victim"],
+        );
+        let _ = force_delete_branch(p, "topic", &tip);
+        assert_eq!(
+            local_branch_tip(p, "victim").as_deref(),
+            Some(tip.as_str()),
+            "victim branch must survive --no-deref deletion"
+        );
+    }
+
+    // 4. Concurrent checkout between pre-check and update-ref restores the branch.
+    {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        init_repo_with_commit(p);
+        git_in(p, &["branch", "topic"]);
+        let tip = local_branch_tip(p, "topic").unwrap();
+        let err = super::branches::force_delete_branch_with(p, "topic", &tip, || {
+            git_in(p, &["checkout", "topic"]);
+        })
+        .unwrap_err();
+        assert!(err.contains("worktree"), "{err}");
+        assert_eq!(
+            local_branch_tip(p, "topic").as_deref(),
+            Some(tip.as_str()),
+            "checked-out branch must be restored when checkout raced with deletion"
+        );
+        let head = crate::test_git::test_git(p)
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(head.status.success(), "HEAD must remain valid");
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), tip);
+    }
+}
+
 /// #1582: local tags create annotated (with message) or lightweight (empty or
 /// missing message), list, and delete cleanly.
 #[test]
