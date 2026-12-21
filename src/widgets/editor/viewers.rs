@@ -1525,6 +1525,9 @@ impl Editor {
             path,
             Self::disk_stamp_with_wal(path, view.kind == crate::sheet::SheetKind::Sqlite),
         );
+        self.write_protected =
+            view.kind == crate::sheet::SheetKind::Xlsx && write_protection(path).is_some();
+        self.overwrite_protected_armed = false;
         self.status = format!("Opened {} ({})", path.display(), view.kind.label());
         self.sheet = Some(view);
     }
@@ -1953,10 +1956,8 @@ impl Editor {
         Ok(SaveOutcome::Saved)
     }
 
-    /// Write a CSV/TSV sheet tab's grid edits back to disk (#177),
-    /// serialised with the delimiter the file was read with. Same
-    /// disk-conflict contract as text saves; never the text choke point
-    /// (#185).
+    /// Save a CSV/TSV grid or patch an xlsx workbook. Only direct Save can
+    /// confirm a workbook warning, for the same edits and disk revision.
     pub fn sheet_save(&mut self, force: bool, direct_save: bool) -> Result<SaveOutcome> {
         let Some(path) = self.path.clone() else {
             anyhow::bail!("No file open");
@@ -2022,6 +2023,27 @@ impl Editor {
                     self.disk_stamp = stamp;
                     self.disk_conflict = false;
                 }
+                // A sibling rename only needs directory access. Recheck the
+                // workbook itself even if it was writable when opened (#3118).
+                let protection = write_protection(&path);
+                self.write_protected = protection.is_some();
+                let confirmed = direct_save
+                    && self.overwrite_protected_armed
+                    && view.warning_revision == Some(revision);
+                if protection == Some(WriteProtection::NotOwned) {
+                    self.overwrite_protected_armed = false;
+                    anyhow::bail!(
+                        "Permission denied: cannot replace another user's read-only workbook"
+                    );
+                }
+                if protection == Some(WriteProtection::Owned) && !confirmed {
+                    self.overwrite_protected_armed = false;
+                    if direct_save {
+                        view.warning_revision = Some(revision);
+                    }
+                    return Ok(SaveOutcome::WriteProtected);
+                }
+                self.overwrite_protected_armed = confirmed && self.write_protected;
                 let overwrite_formulas = direct_save && view.confirm_formulas;
                 let allow_manual = direct_save && view.confirm_manual;
                 let report = match crate::sheet::save_xlsx_snapshot(
@@ -2138,6 +2160,7 @@ impl Editor {
                 }
             }
         }
+        self.overwrite_protected_armed = false;
         let still_dirty = self.sheet.as_ref().is_some_and(|v| v.dirty);
         self.disk_stamp = Self::disk_stamp_of(&path);
         self.disk_conflict = false;
