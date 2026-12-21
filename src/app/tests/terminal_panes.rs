@@ -1106,6 +1106,7 @@ fn terminal_profile_caret_menu_and_unsafe_profile_name_validation() {
         label: String::from("New profile name"),
         buffer: String::from("../escape"),
         caret: usize::MAX,
+        anchor: None,
         kind: PromptKind::NewProfile,
         target_dir: tmp.path().to_path_buf(),
         error: None,

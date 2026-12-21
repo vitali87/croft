@@ -24,6 +24,75 @@ pub struct FileEntry {
     /// non-boundary whenever an earlier component's lowercase changed
     /// byte length (#148 review).
     pub filename_start_lower: usize,
+    /// 64-bit character-presence bitmask over `rel_lower` (non-whitespace
+    /// bytes). Quick Open checks `(entry.char_mask & needle_mask) == needle_mask`
+    /// before touching `rel_lower`, rejecting most non-matching paths in one
+    /// bitwise test without dereferencing heap strings.
+    pub char_mask: u64,
+}
+
+/// Lookup table mapping ASCII bytes (after lowercasing) to bit positions in
+/// `FileEntry::char_mask`. Whitespace maps to `0` so multi-term queries (where
+/// spaces separate terms rather than matching path characters) stay sound.
+const CHAR_MASK_LUT: [u64; 128] = {
+    let mut lut = [0u64; 128];
+    let mut b = 0usize;
+    while b < 128 {
+        let bit: i32 = match b as u8 {
+            b'a'..=b'z' => (b - b'a' as usize) as i32,
+            b'A'..=b'Z' => (b - b'A' as usize) as i32,
+            b'0'..=b'9' => (26 + (b - b'0' as usize)) as i32,
+            b'/' => 36,
+            b'.' => 37,
+            b'_' => 38,
+            b'-' => 39,
+            b'+' => 40,
+            b'@' => 41,
+            b'#' => 42,
+            b'$' => 43,
+            b'~' => 44,
+            b'(' => 45,
+            b')' => 46,
+            b'[' => 47,
+            b']' => 48,
+            b'{' => 49,
+            b'}' => 50,
+            b':' => 51,
+            b';' => 52,
+            b'=' => 53,
+            b',' => 54,
+            b'!' => 55,
+            b'%' => 56,
+            b'&' => 57,
+            b'\'' => 58,
+            b'^' => 59,
+            b'`' => 60,
+            b'\\' => 61,
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => -1,
+            _ => 62,
+        };
+        if bit >= 0 {
+            lut[b] = 1u64 << (bit as u32);
+        }
+        b += 1;
+    }
+    lut
+};
+
+/// Compute the 64-bit non-whitespace character-presence mask for `s`.
+/// Non-ASCII bytes set bit 63 conservatively so Unicode paths and queries
+/// never suffer false negatives.
+#[inline]
+pub fn ascii_char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        if b < 128 {
+            mask |= CHAR_MASK_LUT[b as usize];
+        } else {
+            mask |= 1u64 << 63;
+        }
+    }
+    mask
 }
 
 /// Directory names that are vendored / generated / VCS-internal and
@@ -311,6 +380,7 @@ pub fn build_multi_file_index(roots: &[PathBuf]) -> Vec<FileEntry> {
             e.rel_lower = e.rel.to_lowercase();
             e.filename_start = e.rel.rfind('/').map(|i| i + 1).unwrap_or(0);
             e.filename_start_lower = e.rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0);
+            e.char_mask = ascii_char_mask(&e.rel_lower);
             out.push(e);
         }
     }
@@ -351,6 +421,48 @@ pub(crate) fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Op
     Some(target)
 }
 
+/// Maximum times one canonical directory target may be expanded via symlinks
+/// during a single index or search walk (#985). Permits a handful of explicit
+/// aliases to the same shared directory while preventing a symlink DAG
+/// (`d0/{a,b} -> d1/... -> d24`) from exploding exponentially (`2^N`).
+const MAX_LINKED_DIR_PER_TARGET: usize = 4;
+
+/// Total symlinked directory expansions allowed across one walk.
+const MAX_LINKED_DIR_EXPANSIONS: usize = 2_048;
+
+/// Thread-safe traversal budget for followed symlinked directories (#985).
+pub(crate) struct LinkedDirBudget {
+    state: Mutex<(std::collections::HashMap<PathBuf, usize>, usize)>,
+}
+
+impl LinkedDirBudget {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((std::collections::HashMap::new(), 0)),
+        })
+    }
+
+    /// Admit a canonical symlink target into traversal. File symlinks are
+    /// leaves and always admitted; directory symlinks are bounded both per
+    /// canonical target and globally across the walk.
+    pub(crate) fn admit(&self, target: &Path) -> bool {
+        if !target.is_dir() {
+            return true;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 >= MAX_LINKED_DIR_EXPANSIONS {
+            return false;
+        }
+        let count = guard.0.entry(target.to_path_buf()).or_insert(0);
+        if *count >= MAX_LINKED_DIR_PER_TARGET {
+            return false;
+        }
+        *count += 1;
+        guard.1 += 1;
+        true
+    }
+}
+
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
 /// the macOS exclusion rules against a fake home without mutating `$HOME`.
 fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
@@ -366,6 +478,7 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
         .cloned()
         .collect();
     let link_root = root.to_path_buf();
+    let link_budget = LinkedDirBudget::new();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
@@ -398,6 +511,9 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                     return false;
                 };
                 if is_noise_path_under_root(&target, &link_root) {
+                    return false;
+                }
+                if !link_budget.admit(&target) {
                     return false;
                 }
             }
@@ -449,12 +565,14 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
             } else {
                 rel_lower.rfind('/').map(|i| i + 1).unwrap_or(0)
             };
+            let char_mask = ascii_char_mask(&rel_lower);
             collector.local.push(FileEntry {
                 path,
                 rel,
                 rel_lower,
                 filename_start,
                 filename_start_lower,
+                char_mask,
             });
             WalkState::Continue
         })
@@ -854,5 +972,93 @@ mod tests {
             !rels.iter().any(|r| r.contains("to_blocked")),
             "symlink pointing to blocked dir must be skipped: {rels:?}"
         );
+    }
+
+    /// A 24-level symlink DAG (`d0/{a,b} -> d1/... -> d24`) has no ancestor
+    /// cycles and would produce `2^24` aliases without a linked-directory
+    /// expansion budget (#985).
+    #[cfg(unix)]
+    #[test]
+    fn build_file_index_bounds_symlink_dag_expansion() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let dag = tmp.path().join("dag");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..=24 {
+            std::fs::create_dir_all(dag.join(format!("d{i}"))).unwrap();
+        }
+        for i in 0..24 {
+            let next = dag.join(format!("d{}", i + 1));
+            symlink(&next, dag.join(format!("d{i}/a"))).unwrap();
+            symlink(&next, dag.join(format!("d{i}/b"))).unwrap();
+        }
+        std::fs::write(dag.join("d24/leaf.txt"), "marker\n").unwrap();
+        symlink(dag.join("d0"), root.join("d0")).unwrap();
+
+        let idx = build_file_index_with_blocked(&root, Vec::new());
+        assert!(
+            !idx.is_empty() && idx.len() <= 64,
+            "DAG expansion must be tightly bounded, got {} entries",
+            idx.len()
+        );
+    }
+
+    /// `ascii_char_mask` rejects non-matching paths in one bitwise check while
+    /// never rejecting a valid subsequence, multi-term, or Unicode match.
+    #[test]
+    fn ascii_char_mask_has_no_false_negatives() {
+        let path_mask = ascii_char_mask("src/widgets/editor_v2-beta.rs");
+        for matching in [
+            "ed",
+            "editor.rs",
+            "widgets editor",
+            "v2-beta",
+            "src/v2",
+            "s_2.r",
+        ] {
+            let nm = ascii_char_mask(matching);
+            assert_eq!(
+                path_mask & nm,
+                nm,
+                "mask must accept matching query {matching:?}"
+            );
+        }
+        let miss = ascii_char_mask("xyz");
+        assert_ne!(path_mask & miss, miss, "unrelated letters should reject");
+
+        let uni_mask = ascii_char_mask("src/café/naïve.rs");
+        let uni_query = ascii_char_mask("café rs");
+        assert_eq!(uni_mask & uni_query, uni_query);
+    }
+
+    /// Multi-root indexing prepends `<root>/` to `rel`/`rel_lower` and must
+    /// recompute `char_mask` so root-qualified Quick Open queries match.
+    #[test]
+    fn multi_root_index_recomputes_char_mask_for_root_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha = tmp.path().join("alpha");
+        let beta = tmp.path().join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(alpha.join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(beta.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let entries = build_multi_file_index(&[alpha, beta]);
+        assert_eq!(entries.len(), 2);
+        for e in &entries {
+            assert_eq!(
+                e.char_mask,
+                ascii_char_mask(&e.rel_lower),
+                "stale char_mask on multi-root entry {:?}",
+                e.rel
+            );
+        }
+        let alpha_query = ascii_char_mask("alpha/main.rs");
+        let alpha_entry = entries
+            .iter()
+            .find(|e| e.rel == "alpha/main.rs")
+            .expect("alpha/main.rs entry");
+        assert_eq!(alpha_entry.char_mask & alpha_query, alpha_query);
     }
 }

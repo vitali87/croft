@@ -53,14 +53,18 @@ impl FileTree {
         &self,
         saved: ExplorerState,
     ) -> std::io::Result<Job<RestoredFolders>> {
-        let mut scratch = Self::unloaded(self.root.clone());
+        let mut scratch = Self::unloaded(self.root.clone(), false);
         scratch.exclude = self.exclude.clone();
         scratch.compact_folders = self.compact_folders;
         let roots = self.root_paths().map(Path::to_owned).collect();
         let branches: Vec<Node> = self
             .nodes
             .iter()
-            .filter(|row| row.depth == 1 && row.is_dir && saved.expanded.contains(&row.path))
+            .filter(|row| {
+                row.depth == 1
+                    && (row.is_dir || row.symlink == Some(LinkState::Pending))
+                    && saved.expanded.contains(&row.path)
+            })
             .cloned()
             .collect();
         Job::spawn_stoppable("restore-folders", Start::AfterFirstFrame, move |stop| {
@@ -79,16 +83,18 @@ impl FileTree {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
+                // At startup a link's target type may not be known yet.
+                // Only follow it on this worker and only if it is a folder.
+                if row.symlink == Some(LinkState::Pending) {
+                    if !row.path.is_dir() {
+                        continue;
+                    }
+                    row.is_dir = true;
+                    row.symlink = Some(LinkState::Linked);
+                }
                 let path = row.path.clone();
-                row.expanded = true;
-                scratch.nodes = vec![row];
-                scratch.load_children_preserving_expansion(
-                    0,
-                    &saved.expanded,
-                    &BTreeSet::new(),
-                    &mut observe,
-                );
-                expanded.insert(path, std::mem::take(&mut scratch.nodes));
+                let branch = scratch.restored_branch(row, &saved.expanded, &mut observe);
+                expanded.insert(path, branch);
             }
             RestoredFolders {
                 expanded,
@@ -124,9 +130,10 @@ impl FileTree {
                 }
                 rows.push(row);
             } else if !skip {
-                if row.is_dir
-                    && let Some(branch) = ready.expanded.remove(&row.path)
-                    && branch[0].symlink == row.symlink
+                if let Some(branch) = ready.expanded.remove(&row.path)
+                    && ((row.is_dir && branch[0].symlink == row.symlink)
+                        || (row.symlink == Some(LinkState::Pending)
+                            && branch[0].symlink == Some(LinkState::Linked)))
                 {
                     rows.extend(branch);
                     changed = true;

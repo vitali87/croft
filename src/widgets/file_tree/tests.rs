@@ -44,6 +44,32 @@ fn saved_folders_stamp_the_entire_compact_chain_before_installing_without_reread
     assert_eq!(tree.nodes[2].path, file);
 }
 
+#[cfg(unix)]
+#[test]
+fn restore_waits_for_pending_folder_links_without_following_files() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("root");
+    let dir = tmp.path().join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("file"), "text").unwrap();
+    let link = root.join("linked");
+    let file = root.join("file-link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    std::os::unix::fs::symlink(dir.join("file"), &file).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(root);
+    let saved = crate::session_state::ExplorerState {
+        expanded: BTreeSet::from([link.clone(), file.clone()]),
+        ..Default::default()
+    };
+    let ready = tree.prepare_folders(saved).unwrap().wait().unwrap();
+    let stamps = tree.install_folders(ready).unwrap();
+    assert!(stamps.contains_key(&link));
+    assert!(!stamps.contains_key(&file));
+    assert!(tree.nodes.iter().any(|n| n.path == link.join("file")));
+    assert!(tree.nodes.iter().any(|n| n.path == file && !n.expanded));
+}
+
 #[test]
 fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_again() {
     let (_, mut tree) = fixture();
@@ -57,9 +83,12 @@ fn prepared_root_sections_are_sorted_filtered_and_installed_without_reading_agai
     let root = RootListing::read(new.clone(), None, &filter).unwrap();
     let extra = RootListing::read(new.clone(), Some(&tree.root), &filter).unwrap();
     fs::rename(&new, tmp.path().join("gone")).unwrap();
+    let extra_root = extra.path.clone();
     tree.add_root_listing(extra);
+    assert_eq!(tree.root_paths().nth(1), Some(extra_root.as_path()));
     assert_eq!(tree.nodes.last().unwrap().path.file_name().unwrap(), "z");
     tree.set_root(root);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
     assert!(tree.nodes[0].loaded && tree.nodes[0].expanded);
     assert_eq!(tree.nodes.len(), 4);
     for (node, name) in tree.nodes[1..].iter().zip(["dir", "a", "z"]) {
@@ -85,6 +114,28 @@ fn prepared_root_preserves_link_metadata_after_a_target_disappears() {
     assert!(tree.nodes[1].is_dir);
     assert_eq!(tree.nodes[2].symlink, Some(LinkState::Broken));
     assert!(!tree.nodes[2].is_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_root_replaces_deferred_link_queue_and_root_cache() {
+    let tmp = TempDir::new().unwrap();
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    std::os::unix::fs::symlink(&old, old.join("old-link")).unwrap();
+    std::os::unix::fs::symlink(&old, new.join("link")).unwrap();
+    let mut tree = FileTree::new_deferred_symlinks(old);
+    assert!(tree.has_pending_symlinks());
+    let listing = RootListing::read(new.clone(), None, &tree.exclude).unwrap();
+    tree.set_root(listing);
+    assert_eq!(tree.root_paths().collect::<Vec<_>>(), [new.as_path()]);
+    assert!(!tree.has_pending_symlinks());
+    assert_eq!(tree.nodes[1].symlink, Some(LinkState::Linked));
+    let entries = tree.read_entries(&new);
+    assert_eq!(entries[0].symlink, Some(LinkState::Linked));
+    assert_eq!(tree.take_pending_symlinks(), [new.join("link")]);
 }
 
 /// Two-root fixture: the primary from `fixture()` plus a second root
@@ -905,6 +956,33 @@ fn git_decorations_and_ignored_dimming_rules() {
         None,
         "working-tree changes are suppressed while scrubbing"
     );
+}
+
+/// A name too long for the pane ends in `…` and reports its full name for
+/// the hover popup; a name that fits does neither.
+#[test]
+fn a_clipped_name_ends_in_an_ellipsis_and_reports_its_full_name() {
+    let (_tmp, _second, mut tree) = two_root_fixture();
+    let area = Rect::new(0, 0, 8, 14);
+    let mut buf = Buffer::empty(area);
+    tree.draw(&ViewCx::default(), area, &mut buf);
+    let row_text = |y: u16| {
+        (0..area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+    };
+    let y = tree.last_inner.y
+        + (0..area.height)
+            .find(|&y| row_text(y).contains("Cargo.\u{2026}") || row_text(y).contains('\u{2026}'))
+            .expect("a clipped row")
+        - tree.last_inner.y;
+    assert!(row_text(y).trim_end().ends_with('\u{2026}'));
+    let full = tree.clipped_name_at_y(y).expect("the full name");
+    assert!(full.len() > 4, "{full}");
+    let wide = Rect::new(0, 0, 60, 14);
+    let mut buf = Buffer::empty(wide);
+    tree.draw(&ViewCx::default(), wide, &mut buf);
+    assert!((0..14).all(|y| tree.clipped_name_at_y(y).is_none()));
 }
 
 /// #371: while scrubbing, a row absent from the commit's tree dims its
@@ -2098,4 +2176,72 @@ fn explorer_lists_symlinked_dirs_as_expandable_marks_links_and_survives_cycles()
         rendered.contains("broken.txt \u{21aa}"),
         "broken symlink row must show link indicator: {rendered}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_symlinks_resolve_off_startup_and_resort_promoted_dirs() {
+    use std::os::unix::fs::symlink;
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let shared = outer.path().join("shared_lib");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("alpha.txt"), "a\n").unwrap();
+    symlink(&shared, root.join("z_shared")).unwrap();
+    symlink(root.join("alpha.txt"), root.join("b_link.txt")).unwrap();
+    symlink(outer.path().join("missing"), root.join("c_broken.txt")).unwrap();
+
+    let mut tree = FileTree::new_deferred_symlinks(root.clone());
+    let pending = tree.take_pending_symlinks();
+    assert_eq!(pending.len(), 3);
+    assert!(!tree.has_pending_symlinks());
+
+    // Before background results land, symlink rows are marked Pending and not dirs.
+    let shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    assert!(!tree.nodes[shared_pos].is_dir);
+    assert_eq!(tree.nodes[shared_pos].symlink, Some(LinkState::Pending));
+
+    // Keep selection on `alpha.txt` across the promotion re-sort.
+    let alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    tree.select(alpha_pos);
+
+    let resolved: Vec<(PathBuf, Option<bool>)> = pending
+        .into_iter()
+        .map(|p| (p.clone(), std::fs::metadata(&p).ok().map(|m| m.is_dir())))
+        .collect();
+    assert!(tree.apply_symlink_targets(&resolved));
+
+    // `z_shared` is promoted to a directory and sorted ahead of `alpha.txt`,
+    // while selection follows `alpha.txt`.
+    let new_shared_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("z_shared"))
+        .unwrap();
+    let new_alpha_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("alpha.txt"))
+        .unwrap();
+    assert!(tree.nodes[new_shared_pos].is_dir);
+    assert_eq!(tree.nodes[new_shared_pos].symlink, Some(LinkState::Linked));
+    assert!(new_shared_pos < new_alpha_pos);
+    assert_eq!(tree.selected_path(), Some(root.join("alpha.txt").as_path()));
+
+    let broken_pos = tree
+        .nodes
+        .iter()
+        .position(|n| n.path == root.join("c_broken.txt"))
+        .unwrap();
+    assert!(!tree.nodes[broken_pos].is_dir);
+    assert_eq!(tree.nodes[broken_pos].symlink, Some(LinkState::Broken));
 }

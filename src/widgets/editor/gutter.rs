@@ -632,7 +632,32 @@ impl Editor {
     /// whose mapping is unknown (a reload with no shadow) still never leaves
     /// a mark beyond the buffer.
     pub(super) fn sync_bookmarks_to_buffer(&mut self) {
+        self.sync_bookmarks_to_buffer_inner(None);
+    }
+
+    /// [`Self::sync_bookmarks_to_buffer`] with an optional hint that only
+    /// `single_row` was edited in place without changing `self.lines.len()`.
+    pub(super) fn sync_bookmarks_to_buffer_inner(&mut self, single_row: Option<usize>) {
         if self.bookmark_sync_paused {
+            return;
+        }
+        let len = self.lines.len();
+        if let Some(row) = single_row
+            && row < len
+            && self
+                .bookmark_shadow
+                .as_ref()
+                .is_some_and(|(p, s)| p.as_deref() == self.path.as_deref() && s.len() == len)
+        {
+            // An in-place single-line edit cannot shift, delete, or move any
+            // line to another row; just keep the shadow row in sync in O(line).
+            if self.has_line_marks(self.path.as_deref()) {
+                if let Some((_, shadow)) = self.bookmark_shadow.as_mut() {
+                    shadow[row].clone_from(&self.lines[row]);
+                }
+            } else {
+                self.bookmark_shadow = None;
+            }
             return;
         }
         let path = self.path.clone();
@@ -640,7 +665,6 @@ impl Editor {
             self.bookmark_shadow = None;
             return;
         }
-        let len = self.lines.len();
         let mut folds_moved = false;
         let mut shadow = match self.bookmark_shadow.take() {
             Some((shadow_path, old)) if shadow_path == path => {
@@ -673,7 +697,7 @@ impl Editor {
                 // edit that keeps the count (lines deleted on one side of a
                 // fold and as many inserted on the other) can still move a
                 // header, so remap whenever the text changed.
-                if !self.folded.is_empty() && old != self.lines {
+                if !self.folded.is_empty() {
                     let moved: std::collections::BTreeSet<usize> = self
                         .folded
                         .iter()
@@ -1000,11 +1024,10 @@ impl Editor {
                 // snapshot, never a String allocation per line or a copy
                 // of the index. The worker builds both slices.
                 baseline: base.clone(),
-                lines: if *self.highlight_base == self.lines[..] {
-                    self.highlight_base.clone()
-                } else {
-                    std::sync::Arc::new(PackedLines::from(&self.lines[..]))
-                },
+                lines: self
+                    .highlight_base
+                    .shared_if_matching(&self.lines)
+                    .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..]))),
                 staged: staged.cloned(),
                 cancel: std::sync::Arc::clone(&cancel),
                 tx,
@@ -1042,10 +1065,24 @@ impl Editor {
         track_rows: u16,
         wrap_width: Option<usize>,
     ) -> Vec<Option<OverviewMark>> {
+        let mut out = Vec::new();
+        self.fill_overview_ruler_rows_wrapped(track_rows, wrap_width, &mut out);
+        out
+    }
+
+    /// [`Self::overview_ruler_rows_wrapped`] writing into a caller-owned
+    /// scratch buffer so steady-state renders do not allocate per frame.
+    pub(super) fn fill_overview_ruler_rows_wrapped(
+        &mut self,
+        track_rows: u16,
+        wrap_width: Option<usize>,
+        out: &mut Vec<Option<OverviewMark>>,
+    ) {
         let rows = track_rows as usize;
-        let mut out = vec![None; rows];
+        out.clear();
+        out.resize(rows, None);
         if rows == 0 || self.lines.is_empty() {
-            return out;
+            return;
         }
         // Content position of each line's first row, plus the total. In wrap
         // mode the text rows come from a cache that only an edit or a width
@@ -1054,9 +1091,13 @@ impl Editor {
         let (wrap_slot, boxes): (Option<usize>, Vec<(usize, usize)>) = match wrap_width {
             Some(w) => {
                 let slot = self.ensure_wrap_fenwick(w);
-                let mut boxes: Vec<(usize, usize)> = (0..self.comment_boxes.len())
-                    .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
-                    .collect();
+                let mut boxes: Vec<(usize, usize)> = if self.comment_boxes.is_empty() {
+                    Vec::new()
+                } else {
+                    (0..self.comment_boxes.len())
+                        .map(|i| (self.comment_boxes[i].line, self.comment_box_height(i, w)))
+                        .collect()
+                };
                 boxes.sort_unstable();
                 (Some(slot), boxes)
             }
@@ -1085,33 +1126,30 @@ impl Editor {
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
         // the same compiled matcher with the same options.
-        let search_hits: Vec<usize> = match self.search_highlight.clone().filter(|n| !n.is_empty())
-        {
+        let has_search = match self.search_highlight.as_deref().filter(|s| !s.is_empty()) {
             Some(needle) => {
                 let opts = self.search_highlight_opts;
                 let fresh = matches!(
                     &self.ruler_search_cache,
-                    Some((seq, cn, co, _)) if *seq == self.edit_seq && *cn == needle && *co == opts
+                    Some((seq, cn, co, _)) if *seq == self.edit_seq && cn == needle && *co == opts
                 );
                 if !fresh {
-                    let hits = match crate::find::CompiledFind::new(&needle, opts) {
-                        Some(compiled) => self
-                            .lines
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
-                            .map(|(i, _)| i)
-                            .collect(),
-                        None => Vec::new(),
-                    };
-                    self.ruler_search_cache = Some((self.edit_seq, needle, opts, hits));
+                    let hits =
+                        crate::find::with_cached_find(needle, opts, |compiled| match compiled {
+                            Some(compiled) => self
+                                .lines
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, line)| compiled.count_in_line(line, None) > 0)
+                                .map(|(i, _)| i)
+                                .collect(),
+                            None => Vec::new(),
+                        });
+                    self.ruler_search_cache = Some((self.edit_seq, needle.to_string(), opts, hits));
                 }
-                self.ruler_search_cache
-                    .as_ref()
-                    .map(|(_, _, _, h)| h.clone())
-                    .unwrap_or_default()
+                true
             }
-            None => Vec::new(),
+            None => false,
         };
         self.refresh_git_marks();
         let wf_borrow = self.wrap_fenwick.borrow();
@@ -1141,14 +1179,16 @@ impl Editor {
         // Only lines the search panel would actually highlight count, so the
         // ruler and the yellow runs in the text can never disagree: both ask
         // `split_for_highlight` the same question with the same options.
-        for &i in &search_hits {
-            put(i, OverviewMark::SearchMatch);
+        if has_search && let Some((_, _, _, search_hits)) = self.ruler_search_cache.as_ref() {
+            for &i in search_hits {
+                put(i, OverviewMark::SearchMatch);
+            }
         }
 
         // Diagnostics outrank everything, so they are applied last — `put`
         // keeps the max, but ordering the loops this way keeps the intent
         // readable rather than relying on the comparison alone.
-        for (i, spans) in self.diagnostic_spans.iter().enumerate() {
+        for (&i, spans) in &self.diagnostic_spans {
             for (_, _, severity) in spans {
                 let mark = match severity {
                     crate::lsp::manager::DiagnosticSeverity::Error => OverviewMark::Error,
@@ -1160,7 +1200,6 @@ impl Editor {
                 put(i, mark);
             }
         }
-        out
     }
 
     /// Go to Next / Previous Change in an editor tab (#1352): the first
@@ -1311,8 +1350,8 @@ pub(super) fn shift_bookmark_lines(
 
 /// Where each 1-based line of `old` lands in `new` after an edit, for any
 /// line-keyed marks (bookmarks, breakpoints): through [`shift_bookmark_lines`]'s
-/// diff when the line count changed, through [`follow_moved_bookmark_lines`]'s
-/// move tracking when it did not. None for a line deleted outright.
+/// diff when the line count changed, and by tracking uniquely moved lines across
+/// the changed span when it did not. None for a line deleted outright.
 pub(super) fn line_mapper<'a>(
     old: &'a [String],
     new: &'a [String],
@@ -1320,11 +1359,33 @@ pub(super) fn line_mapper<'a>(
     if old.len() != new.len() {
         shift_line_mapper(old, new)
     } else {
+        let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
+            return Box::new(Some);
+        };
+        let last = old.len()
+            - 1
+            - old
+                .iter()
+                .rev()
+                .zip(new.iter().rev())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+        if first == last {
+            // Only one row changed in place: its old text cannot appear
+            // elsewhere inside `first..=last`, so every mark stays put.
+            return Box::new(Some);
+        }
         Box::new(move |line| {
-            let one = std::collections::BTreeSet::from([line]);
-            follow_moved_bookmark_lines(&one, old, new)
-                .into_iter()
-                .next()
+            let row = line.checked_sub(1)?;
+            if !(first..=last).contains(&row) || old.get(row) == new.get(row) {
+                return Some(line);
+            }
+            let text = &old[row];
+            let mut hits = (first..=last).filter(|&j| &new[j] == text);
+            match (hits.next(), hits.next()) {
+                (Some(j), None) => Some(j + 1),
+                _ => Some(line),
+            }
         })
     }
 }
@@ -1441,43 +1502,6 @@ pub(super) fn shift_line_mapper<'a>(
         };
         Some(mapped + 1)
     })
-}
-
-/// Marks after an edit that kept the line count: a marked line whose text
-/// now sits, once, elsewhere in the changed span moved there (Move Line
-/// Up/Down, a swap, undoing either); any other mark keeps its row, as a
-/// line edited in place does.
-pub(super) fn follow_moved_bookmark_lines(
-    marks: &std::collections::BTreeSet<usize>,
-    old: &[String],
-    new: &[String],
-) -> std::collections::BTreeSet<usize> {
-    let Some(first) = old.iter().zip(new).position(|(a, b)| a != b) else {
-        return marks.clone();
-    };
-    let last = old.len()
-        - 1
-        - old
-            .iter()
-            .rev()
-            .zip(new.iter().rev())
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-    marks
-        .iter()
-        .map(|&line| {
-            let row = line - 1;
-            if !(first..=last).contains(&row) || old.get(row) == new.get(row) {
-                return line;
-            }
-            let text = &old[row];
-            let mut hits = (first..=last).filter(|&j| &new[j] == text);
-            match (hits.next(), hits.next()) {
-                (Some(j), None) => j + 1,
-                _ => line,
-            }
-        })
-        .collect()
 }
 
 /// Paint the overview ruler's ticks over an already-rendered scrollbar track.
