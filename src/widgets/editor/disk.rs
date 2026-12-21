@@ -1898,7 +1898,7 @@ impl Editor {
         self.eol = self.effective_eol();
         if prev_props.indent_width != next.indent_width || prev_props.use_spaces != next.use_spaces
         {
-            self.hscroll_content_cols = None;
+            self.hscroll_content_cols = [None; 2];
         }
         prev_props != next || prev_eol != self.eol
     }
