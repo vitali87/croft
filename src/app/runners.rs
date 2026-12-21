@@ -2134,7 +2134,66 @@ impl App {
         if let Some((path, c)) = choice {
             self.open_kernel_picker(path, c.specs, Some(c.requested));
         }
-        changed
+        self.poll_notebook_input() || changed
+    }
+
+    /// A notebook must never replace a prompt or picker the user is
+    /// already using. Check again even on ticks without new kernel events.
+    fn poll_notebook_input(&mut self) -> bool {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        if let Some(InputPurpose::NotebookInput { path, cell_id }) =
+            self.input_prompt.as_ref().map(|p| &p.purpose)
+        {
+            if self
+                .notebook_kernels
+                .get(path)
+                .and_then(|run| run.input_request.as_ref())
+                .is_some_and(|req| &req.cell_id == cell_id)
+            {
+                return false;
+            }
+            self.close_input_prompt();
+            return true;
+        }
+        let Some(path) = self.editor.path.as_ref() else {
+            return false;
+        };
+        let Some(req) = self
+            .notebook_kernels
+            .get(path)
+            .and_then(|run| run.input_request.as_ref())
+        else {
+            return false;
+        };
+        if self.popup_open() {
+            return false;
+        }
+        let question: String = req
+            .prompt
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(180)
+            .collect();
+        let title = if question.is_empty() {
+            String::from("Notebook input")
+        } else {
+            format!("Notebook input · {question}")
+        };
+        let mut prompt = InputPrompt::new(
+            InputPurpose::NotebookInput {
+                path: path.clone(),
+                cell_id: req.cell_id.clone(),
+            },
+            title,
+            "Enter to send, Esc to interrupt",
+        )
+        .allowing_blank();
+        if req.password {
+            prompt = prompt.masked();
+        }
+        self.open_input_prompt(prompt);
+        true
     }
 
     /// Notebook: Select Kernel (#1377): ask the bridge which kernels are

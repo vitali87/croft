@@ -317,7 +317,15 @@ impl App {
     }
 
     pub(super) fn close_input_prompt(&mut self) {
-        if self.input_prompt.take().is_some() {
+        if let Some(prompt) = self.input_prompt.take() {
+            // Escape and an outside click both dismiss the prompt. A
+            // submitted or finished request has already been retired.
+            if let crate::widgets::input_prompt::InputPurpose::NotebookInput { path, cell_id } =
+                prompt.purpose
+                && let Some(run) = self.notebook_kernels.get_mut(&path)
+            {
+                run.answer_input(&cell_id, None);
+            }
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
@@ -728,6 +736,12 @@ impl App {
                     .map_or(value, |p| p.value.clone());
                 self.close_input_prompt();
                 self.answer_input(value);
+            }
+            InputPurpose::NotebookInput { path, cell_id } => {
+                if let Some(run) = self.notebook_kernels.get_mut(&path) {
+                    run.answer_input(&cell_id, Some(value));
+                }
+                self.close_input_prompt();
             }
             InputPurpose::AddRemoteName => {
                 // First step: capture the name, then re-prompt for the URL.
