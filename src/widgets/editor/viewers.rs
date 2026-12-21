@@ -2314,20 +2314,19 @@ impl Editor {
                     .sheets
                     .first()
                     .map_or_else(|| String::from("Sheet1"), |d| d.name.clone());
-                let raw = text.as_bytes();
-                let body = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
-                let parse_bytes = match crate::sheet::parse_sep_directive(body) {
-                    Some((d, _, rest)) if view.sep_header.is_some() && d == view.delim => rest,
-                    _ => body,
-                };
+                let (has_utf8_bom, delim, sep_header, parse_bytes) =
+                    crate::sheet::detect_delimited_format(text.as_bytes(), view.kind);
                 let Ok(data) = crate::sheet::parse_grid_records(
                     parse_bytes,
-                    view.delim,
+                    delim,
                     &name,
                     view.kind == crate::sheet::SheetKind::Csv,
                 ) else {
                     return Vec::new();
                 };
+                view.has_utf8_bom = has_utf8_bom;
+                view.sep_header = sep_header;
+                view.delim = delim;
                 view.sheets = vec![data];
                 view.current_sheet = 0;
             }

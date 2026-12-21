@@ -307,17 +307,8 @@ pub fn open_sheet_with_kind(path: &Path, kind: SheetKind) -> std::io::Result<She
                 )));
             }
             let bytes = std::fs::read(path)?;
-            let (has_utf8_bom, body) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
-                Some(rest) => (true, rest),
-                None => (false, bytes.as_slice()),
-            };
-            let (delim, sep_header, parse_bytes) = if matches!(kind, SheetKind::Tsv) {
-                (b'\t', None, body)
-            } else if let Some((d, hdr, rest)) = parse_sep_directive(body) {
-                (d, Some(hdr), rest)
-            } else {
-                (sniff_delimiter(body), None, body)
-            };
+            let (has_utf8_bom, delim, sep_header, parse_bytes) =
+                detect_delimited_format(&bytes, kind);
             let sheet = parse_grid_records(parse_bytes, delim, "Sheet1", kind == SheetKind::Csv)
                 .map_err(|e| std::io::Error::other(format!("CSV parse: {e}")))?;
             Ok(SheetView {
@@ -426,9 +417,30 @@ pub(crate) fn parse_sep_directive(bytes: &[u8]) -> Option<(u8, String, &[u8])> {
     Some((delim, raw_line.to_string(), &bytes[rest_start..]))
 }
 
+/// Detect UTF-8 BOM, delimiter, optional Excel `sep=` directive, and the body
+/// slice to parse for a delimited grid (#1003).
+pub(crate) fn detect_delimited_format(
+    bytes: &[u8],
+    kind: SheetKind,
+) -> (bool, u8, Option<String>, &[u8]) {
+    let (has_utf8_bom, body) = match bytes.strip_prefix(b"\xef\xbb\xbf") {
+        Some(rest) => (true, rest),
+        None => (false, bytes),
+    };
+    let (delim, sep_header, parse_bytes) = if matches!(kind, SheetKind::Tsv) {
+        (b'\t', None, body)
+    } else if let Some((d, hdr, rest)) = parse_sep_directive(body) {
+        (d, Some(hdr), rest)
+    } else {
+        (sniff_delimiter(body), None, body)
+    };
+    (has_utf8_bom, delim, sep_header, parse_bytes)
+}
+
 /// Sniff the most consistent column delimiter for a CSV file (#1003): picks
 /// among `,`, `;`, `\t`, and `|` by scanning up to the first 20 logical records
-/// (respecting double-quoted fields and embedded newlines). Defaults to `,`
+/// per candidate (opening quoted fields only at field boundaries so literal
+/// quotes inside unquoted fields never suppress record breaks). Defaults to `,`
 /// when no candidate appears or on a tie (preserving comma priority).
 pub fn sniff_delimiter(bytes: &[u8]) -> u8 {
     const CANDIDATES: &[(u8, u8)] = &[(b',', 3), (b';', 2), (b'\t', 1), (b'|', 0)];
@@ -436,73 +448,72 @@ pub fn sniff_delimiter(bytes: &[u8]) -> u8 {
     const MAX_SAMPLE_ROWS: usize = 20;
 
     let sample = &bytes[..bytes.len().min(MAX_SAMPLE_BYTES)];
-    let mut rows: Vec<[usize; 4]> = Vec::new();
-    let mut counts = [0usize; 4];
-    let mut has_content = false;
-    let mut in_quotes = false;
-    let mut i = 0usize;
-    while i < sample.len() && rows.len() < MAX_SAMPLE_ROWS {
-        let b = sample[i];
-        if in_quotes {
-            if b == b'"' {
-                if sample.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
+    type DelimScore = (bool, bool, usize, usize, u8);
+    let mut best: Option<(DelimScore, u8)> = None;
+
+    for &(cand, tie_prio) in CANDIDATES {
+        let mut rows: Vec<usize> = Vec::new();
+        let mut delim_count = 0usize;
+        let mut has_content = false;
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+        let mut i = 0usize;
+        while i < sample.len() && rows.len() < MAX_SAMPLE_ROWS {
+            let b = sample[i];
+            if in_quotes {
+                if b == b'"' {
+                    if sample.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                        continue;
+                    }
+                    in_quotes = false;
                 }
-                in_quotes = false;
-            }
-            has_content = true;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' => {
-                in_quotes = true;
                 has_content = true;
+                i += 1;
+                continue;
             }
-            b'\r' | b'\n' => {
+            if b == b'"' && at_field_start {
+                in_quotes = true;
+                at_field_start = false;
+                has_content = true;
+            } else if b == cand {
+                delim_count += 1;
+                at_field_start = true;
+                has_content = true;
+            } else if b == b'\r' || b == b'\n' {
                 if b == b'\r' && sample.get(i + 1) == Some(&b'\n') {
                     i += 1;
                 }
                 if has_content {
-                    rows.push(counts);
-                    counts = [0; 4];
+                    rows.push(delim_count);
+                    delim_count = 0;
                     has_content = false;
                 }
-            }
-            _ => {
+                at_field_start = true;
+            } else {
+                at_field_start = false;
                 has_content = true;
-                for (ci, &(cand, _)) in CANDIDATES.iter().enumerate() {
-                    if b == cand {
-                        counts[ci] += 1;
-                    }
-                }
             }
+            i += 1;
         }
-        i += 1;
-    }
-    // Do not score a row cut short at the sampling boundary.
-    if has_content
-        && rows.len() < MAX_SAMPLE_ROWS
-        && !in_quotes
-        && (sample.len() == bytes.len() || rows.is_empty())
-    {
-        rows.push(counts);
-    }
-    if rows.is_empty() {
-        return b',';
-    }
+        // Do not score a row cut short at the sampling boundary.
+        if has_content
+            && rows.len() < MAX_SAMPLE_ROWS
+            && !in_quotes
+            && (sample.len() == bytes.len() || rows.is_empty())
+        {
+            rows.push(delim_count);
+        }
+        if rows.is_empty() {
+            continue;
+        }
 
-    type DelimScore = (bool, bool, usize, usize, u8);
-    let total_rows = rows.len();
-    let mut best: Option<(DelimScore, u8)> = None;
-    for (ci, &(cand, tie_prio)) in CANDIDATES.iter().enumerate() {
+        let total_rows = rows.len();
         let mut freq: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut non_zero_rows = 0usize;
         let mut min_c = usize::MAX;
         let mut max_c = 0usize;
-        for row in &rows {
-            let c = row[ci];
+        for c in rows {
             min_c = min_c.min(c);
             max_c = max_c.max(c);
             if c > 0 {
@@ -5896,5 +5907,10 @@ pub(crate) mod tests {
             b'|'
         );
         assert_eq!(super::sniff_delimiter(b"a,b\n1,\"x;y\"\n2,\"p;q\"\n"), b',');
+        // Literal quote inside an unquoted field does not open quoting.
+        assert_eq!(
+            super::sniff_delimiter(b"item;Length (\");Price\nBolt;12;1,23\nNut;13;2,34\n"),
+            b';'
+        );
     }
 }

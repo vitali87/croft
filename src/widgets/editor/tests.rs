@@ -3899,6 +3899,41 @@ fn csv_european_edit_and_backup_preserve_untouched_records() {
     assert!(saved.starts_with(prefix), "{saved:?}");
     let reopened = crate::sheet::open_sheet(&path).unwrap();
     assert_eq!(reopened.sheets[0].cell(2, 2), "12,40");
+
+    // Replacing the disk file with a comma CSV before recovery must still
+    // parse the semicolon backup using its own BOM, sep=, and delimiter.
+    std::fs::write(&path, "a,b\n1,2\n").unwrap();
+    let mut replaced = Editor::new();
+    replaced.open(&path).unwrap();
+    assert_eq!(replaced.sheet.as_ref().unwrap().delim, b',');
+    replaced.restore_sheet_edits(text.as_deref(), &cells, false);
+    let rview = replaced.sheet.as_ref().unwrap();
+    assert_eq!(rview.delim, b';');
+    assert!(rview.has_utf8_bom);
+    assert_eq!(rview.sep_header.as_deref(), Some("sep=;"));
+    assert_eq!(rview.sheets[0].headers, ["Name", "Stadt", "Betrag"]);
+    assert_eq!(rview.sheets[0].cell(2, 2), "12,40");
+
+    // Same when the semicolon backup had no `sep=` directive (pure sniffed `;`).
+    let plain_path = tmp.path().join("plain_semi.csv");
+    std::fs::write(&plain_path, "Item;Price\nBolt;1,23\nNut;2,34\n").unwrap();
+    let mut e2 = Editor::new();
+    e2.open(&plain_path).unwrap();
+    let v2 = e2.sheet.as_mut().unwrap();
+    v2.sheets[0].set_cell(0, 1, "1,99".into());
+    v2.dirty = true;
+    let (text2, cells2) = e2.sheet_backup().unwrap();
+    std::fs::write(&plain_path, "x,y\n9,8\n").unwrap();
+    let mut r2 = Editor::new();
+    r2.open(&plain_path).unwrap();
+    assert_eq!(r2.sheet.as_ref().unwrap().delim, b',');
+    r2.restore_sheet_edits(text2.as_deref(), &cells2, false);
+    let rv2 = r2.sheet.as_ref().unwrap();
+    assert_eq!(rv2.delim, b';');
+    assert!(!rv2.has_utf8_bom);
+    assert_eq!(rv2.sep_header, None);
+    assert_eq!(rv2.sheets[0].headers, ["Item", "Price"]);
+    assert_eq!(rv2.sheets[0].cell(0, 1), "1,99");
 }
 
 /// #1003: embedded newlines/tabs show visibly in cells and the selected cell's
