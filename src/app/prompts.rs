@@ -426,6 +426,21 @@ impl App {
                 self.close_input_prompt();
                 self.add_watch_expression(value);
             }
+            InputPurpose::SetDebugVariable(target) => {
+                self.close_input_prompt();
+                let name = target.name.clone();
+                if self
+                    .debug
+                    .sessions
+                    .focused_mut()
+                    .is_some_and(|s| s.set_variable(target, &value))
+                {
+                    self.status = format!("Setting {name}…");
+                } else {
+                    self.status =
+                        format!("Could not set {name}. Check the paused frame and try again.");
+                }
+            }
             InputPurpose::StashMessage { kind } => {
                 self.close_input_prompt();
                 let message = (!value.is_empty()).then_some(value.as_str());

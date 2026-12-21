@@ -184,6 +184,22 @@ impl App {
                     for line in result.lines() {
                         self.debug_console_push(line.to_string());
                     }
+                    // #976: a REPL evaluation may mutate program state
+                    // (`total = 100`, `items.append(x)`). Re-fetch paused
+                    // variables, watches, and inline values so UI stays live.
+                    self.refresh_paused_inspection();
+                }
+                DapEvent::VariableSet { name, value, error } => {
+                    match error {
+                        None => {
+                            self.status = format!("Set {name} = {value}");
+                            self.refresh_paused_inspection();
+                        }
+                        Some(err) => {
+                            self.status = format!("Could not set {name}: {err}");
+                        }
+                    }
+                    changed = true;
                 }
                 DapEvent::Evaluated {
                     context,
@@ -216,7 +232,14 @@ impl App {
                 // moment each watch expression re-evaluates against the new
                 // top frame (#112).
                 DapEvent::InspectionUpdated => {
-                    self.refresh_watches();
+                    if self
+                        .debug
+                        .sessions
+                        .focused_mut()
+                        .is_some_and(|s| s.take_watch_refresh())
+                    {
+                        self.refresh_watches();
+                    }
                     self.refresh_inline_values();
                     changed = true;
                 }
