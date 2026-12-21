@@ -208,7 +208,12 @@ pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
         .expect("venv_python_in uses VENV_NAMES");
     let dir = root.join(venv);
     let python = format!("{venv}/bin/python");
-    let pip = format!("{python} -m pip install pytest-cov");
+    let pkgs = if dir.join("bin/pytest").is_file() {
+        "pytest-cov"
+    } else {
+        "pytest pytest-cov"
+    };
+    let pip = format!("{python} -m pip install {pkgs}");
     let has_pip = ["bin/pip", "bin/pip3"]
         .iter()
         .any(|name| dir.join(name).is_file());
@@ -221,12 +226,25 @@ pub(super) fn pytest_cov_install(root: &Path, uv: Option<&Path>) -> String {
     if (made_by_uv || !has_pip)
         && let Some(uv) = uv
     {
-        format!("{uv} pip install --python {python} pytest-cov")
+        format!("{uv} pip install --python {python} {pkgs}")
     } else if !has_pip {
         format!("{python} -m ensurepip && {pip}")
     } else {
         pip
     }
+}
+
+/// Recompute the install command for `tool` against the current files in
+/// `root` so retrying a failed setup picks up a `.venv` created by the first
+/// attempt instead of re-running `mkdir .venv` (#973).
+pub(crate) fn refresh_coverage_install(tool: &str, root: &Path) -> Option<String> {
+    let runner = match tool {
+        "cargo-llvm-cov" => Runner::Cargo,
+        "pytest-cov" => Runner::Pytest,
+        "@vitest/coverage-v8" => Runner::Vitest,
+        _ => return None,
+    };
+    coverage_install(runner, root).map(|(_, command)| command)
 }
 
 /// What installs a runner's coverage tool, picked from the project's own

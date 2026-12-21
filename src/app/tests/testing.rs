@@ -946,7 +946,7 @@ fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
     app.testing
         .on_coverage(Err(crate::testing::worker::CoverageError::Missing {
-            tool: "pytest-cov",
+            tool: "demo-cov",
             install: String::from("echo install-check"),
         }));
     app.sync_coverage();
@@ -959,7 +959,7 @@ fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
     app.terminals[pane_idx].finish_command_for_test(Some(1), std::time::Duration::from_millis(500));
     app.drain_terminal_bells();
     assert!(
-        app.status.contains("pytest-cov install failed (exit 1"),
+        app.status.contains("demo-cov install failed (exit 1"),
         "expected failure status, got: {}",
         app.status
     );
@@ -971,7 +971,7 @@ fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
         .finish_command_for_test(Some(0), std::time::Duration::from_millis(200));
     app.drain_terminal_bells();
     assert!(
-        app.status.contains("pytest-cov install finished (exit 0"),
+        app.status.contains("demo-cov install finished (exit 0"),
         "expected finished status, got: {}",
         app.status
     );
@@ -980,6 +980,57 @@ fn coverage_install_tracks_pane_exit_and_replaces_installing_status() {
     app.reset_testing_to(other.path().to_path_buf());
     app.install_coverage_tool();
     assert_eq!(app.status, "No coverage tool is missing");
+}
+
+/// #973: retrying `Testing: Install Coverage Tool` recomputes the offer
+/// against the current environment so a `.venv` created during a failed first
+/// attempt is reused instead of failing at `mkdir .venv`, while an unrelated
+/// `.venv` directory without a Python binary is still never overwritten.
+#[cfg(unix)]
+#[test]
+fn coverage_install_regenerates_command_on_retry_after_venv_creation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut app = App::new(root.to_path_buf()).unwrap();
+    app.testing
+        .on_coverage(Err(crate::testing::worker::CoverageError::Missing {
+            tool: "pytest-cov",
+            install: String::from(
+                "mkdir .venv && uv venv .venv && uv pip install --python .venv/bin/python pytest pytest-cov",
+            ),
+        }));
+    app.sync_coverage();
+
+    // No venv yet: keeps the `mkdir .venv` guard.
+    let (_, first) = app.resolve_coverage_install().unwrap();
+    assert!(first.starts_with("mkdir .venv && "), "{first}");
+
+    // Unrelated `.venv` folder with no interpreter: still keeps `mkdir .venv`.
+    std::fs::create_dir(root.join(".venv")).unwrap();
+    let (_, unrelated) = app.resolve_coverage_install().unwrap();
+    assert!(unrelated.starts_with("mkdir .venv && "), "{unrelated}");
+
+    // Once the first attempt has created `.venv/bin/python`, retrying targets
+    // that environment directly without `mkdir .venv`.
+    let bin = root.join(".venv/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = bin.join("python");
+    std::fs::write(&python, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join(".venv/pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(bin.join("pip"), "").unwrap();
+
+    let (_, retry) = app.resolve_coverage_install().unwrap();
+    assert!(
+        !retry.contains("mkdir .venv"),
+        "retry must not re-run mkdir .venv: {retry}"
+    );
+    assert!(
+        retry.contains(".venv/bin/python") && retry.contains("pytest pytest-cov"),
+        "retry must install pytest and pytest-cov into .venv: {retry}"
+    );
 }
 
 /// Acceptance for #263 against real pytest-cov: "Run All Tests with
