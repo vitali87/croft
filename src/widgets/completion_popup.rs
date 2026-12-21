@@ -622,20 +622,59 @@ fn filter_haystack<'a>(item: &'a CompletionItem, prefix: &str) -> &'a str {
 
 /// Match at a word boundary, then in order. Lower scores are better:
 /// exact and prefix, a contiguous word, then a subsequence with few gaps.
-/// `mark` takes byte offsets so only the painted rows need to keep them.
+/// Evaluates every matching word-boundary start so an incidental earlier letter
+/// (e.g. `s` in `super_start` for `sta`) cannot shadow a better word-start
+/// match (`_start`). `mark` takes byte offsets so only painted rows keep them.
 fn match_score(text: &str, prefix: &str, mut mark: impl FnMut(usize)) -> Option<(u8, usize)> {
     let mut needle = prefix.chars();
-    let Some(mut wanted) = needle.next() else {
+    let Some(first_wanted) = needle.next() else {
         return Some((0, 0));
     };
     let same = |a: char, b: char| {
         a.eq_ignore_ascii_case(&b)
             || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase().eq(b.to_lowercase())
     };
+    if let Some((_, first_ch)) = text.char_indices().next()
+        && !first_ch.is_alphanumeric()
+        && first_ch != '_'
+        && !same(first_ch, first_wanted)
+    {
+        return None;
+    }
+
+    let score_from =
+        |start: usize, mut on_match: Option<&mut dyn FnMut(usize)>| -> Option<(u8, usize)> {
+            let mut needle = prefix.chars();
+            let mut wanted = needle.next()?;
+            let mut gaps = 0usize;
+            let mut chars = text[start..].char_indices().peekable();
+            while let Some((rel, c)) = chars.next() {
+                if !same(c, wanted) {
+                    gaps += 1;
+                    continue;
+                }
+                if let Some(cb) = on_match.as_deref_mut() {
+                    cb(start + rel);
+                }
+                let Some(next) = needle.next() else {
+                    return Some(if gaps > 0 {
+                        (3, gaps)
+                    } else if start > 0 {
+                        (2, 0)
+                    } else if chars.peek().is_some() {
+                        (1, 0)
+                    } else {
+                        (0, 0)
+                    });
+                };
+                wanted = next;
+            }
+            None
+        };
+
     let mut previous: Option<char> = None;
     let mut chars = text.char_indices().peekable();
-    let mut first = None;
-    let mut gaps = 0;
+    let mut best: Option<((u8, usize), usize)> = None;
     while let Some((i, c)) = chars.next() {
         let boundary = previous.is_none_or(|p| {
             !p.is_alphanumeric()
@@ -645,30 +684,21 @@ fn match_score(text: &str, prefix: &str, mut mark: impl FnMut(usize)) -> Option<
                 || (c.is_numeric() != p.is_numeric())
         });
         previous = Some(c);
-        let equal = same(c, wanted);
-        if i == 0 && !c.is_alphanumeric() && c != '_' && !equal {
-            return None;
-        }
-        if !equal || (first.is_none() && !boundary) {
-            gaps += usize::from(first.is_some());
+        if !boundary || !same(c, first_wanted) {
             continue;
         }
-        let start = *first.get_or_insert(i);
-        mark(i);
-        let Some(next) = needle.next() else {
-            return Some(if gaps > 0 {
-                (3, gaps)
-            } else if start > 0 {
-                (2, 0)
-            } else if chars.peek().is_some() {
-                (1, 0)
-            } else {
-                (0, 0)
-            });
-        };
-        wanted = next;
+        if let Some(score) = score_from(i, None)
+            && best.is_none_or(|(best_score, _)| score < best_score)
+        {
+            best = Some((score, i));
+            if score <= (1, 0) {
+                break;
+            }
+        }
     }
-    None
+    let (score, best_start) = best?;
+    score_from(best_start, Some(&mut mark));
+    Some(score)
 }
 
 fn kind_glyph(kind: Option<lsp_types::CompletionItemKind>) -> char {
@@ -939,6 +969,23 @@ mod tests {
         let (_, _, text) = screen(&p, VIEW);
         assert!(text.contains("value_113"));
         assert!(!text.contains("value_0"));
+
+        // Best word-boundary alignment: `super_start` matches `_start`
+        // contiguously with score (2, 0), matching `getStartTime` so server
+        // sort_text breaks ties and highlights `sta` in `_start`.
+        let mut marks = Vec::new();
+        assert_eq!(
+            match_score("super_start", "sta", |i| marks.push(i)),
+            Some((2, 0))
+        );
+        assert_eq!(marks, vec![6, 7, 8]);
+        assert_eq!(match_score("getStartTime", "sta", |_| {}), Some((2, 0)));
+        let mut a = item("super_start");
+        a.sort_text = Some("0".into());
+        let mut b = item("getStartTime");
+        b.sort_text = Some("1".into());
+        let p = popup(vec![b, a], "sta");
+        assert_eq!(p.selected_label().as_deref(), Some("super_start"));
     }
 
     /// Selection wraps over filtered visible items only, `set_prefix` resets
