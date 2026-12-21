@@ -197,7 +197,7 @@ src/
 │   ├── turns.rs          user turns: the sink, composing task, ask, yield and reply turns, and sending one
 │   ├── voice.rs          the pilot's voice and diagnostics: to the in-process host inside croft, else stdout and stderr
 ├── pair_host.rs          the resident navigator's in-process host: the App spawns the pilot from the workspace's `<hash>.pair.json` record, drains `PairEvent`s per tick, and drives ask / yield turns
-├── session_state.rs     captures open tabs / layout so a self-update re-exec can restore them, and is what a clean exit saves for the next launch: one file per workspace under `~/.local/state/croft/sessions/<workspace digest>.json` holding the open files, carets, layout and bookmarks but no unsaved text (hot exit keeps that), read after the first frame off the UI thread; its tabs come back only into a blank editor, its bookmarks always, each on the text its line read when saved if the file changed since
+├── session_state.rs     captures open tabs / layout so a self-update re-exec can restore them, and is what a clean exit saves for the next launch: one file per workspace under `~/.local/state/croft/sessions/<workspace digest>.json` holding the open files, carets, layout and bookmarks but no unsaved text (hot exit keeps that), read after the first frame off the UI thread; its tabs come back only into a blank editor, its bookmarks always, each on the text its line read when saved if the file changed since; private files and verified executables are published atomically with owner-only permissions
 ├── settings_table.rs     one row per setting: who may set it (a workspace layer, or the user's alone), when a change applies (on save, in the next terminal pane, at the next start) and the values Settings (UI) offers; `Prefs` keeps the names, types and defaults, and a test fails when the two disagree
 ├── sheet.rs             CSV / TSV / XLSX / XLS / XLSB / ODS parsing via the csv and calamine crates
 ├── shell_integration.rs  OSC 133 / 7 / 9 shell integration: `OscSniffer` intercepts the marks alacritty drops (and OSC 7501 status reports), plus the per-shell rc shims that emit them
@@ -231,7 +231,8 @@ src/
 ├── view_ipc.rs           `croft view <file>` (#362): the channel a pane uses to ask the croft hosting it to open a file, so a shell prompt can reach the paged-PDF / sheet / SQLite viewers that only exist as editor tabs. The pane's shell is a child of that croft, so both ends share a host and uid and a 0600 socket suffices; the CLIENT resolves the path (croft's idea of a pane cwd is a scraped approximation) and it travels as raw BYTES in a JSON line, since `to_string_lossy` would open a different file. Croft binds `view-<pid>-<nonce>.sock` under the cache dir, accepts non-blocking from the frame loop, and sweeps stale sockets by `kill(pid, 0)` on the pid in the NAME rather than by connecting, which would race a concurrent bind. `croft view -` stages piped bytes under a sniffed extension in `~/.cache/croft/view-stdin/`, 0600 under 0700, swept after 24h
 ├── vim.rs               native modal (vim-style) editing: a pure key state machine (modes, counts, operators, text objects, f/t, search, ex-commands) that emits editing intents the app applies; toggled with Cmd+E
 ├── voice.rs              voice input for the Termux OSK mic key: delegates to `termux-dialog speech`, auto-installs `termux-api`, and injects the transcript via handle_key; a tap opens the dialog, a second tap cancels
-├── zoxide.rs            zoxide integration: strict query + typo-tolerant fuzzy fallback (Damerau-Levenshtein) + install only on the user's y to the popup's offer, never at launch (pkg on Termux, curl script elsewhere), its outcome and failure reason kept for the session + InstallState surfaced to the Cmd+Z jump popup
+├── zoxide.rs            Explorer directory ranking through zoxide query, typo-tolerant fuzzy fallback (Damerau-Levenshtein), user consent in the jump popup, the shell hook and background installation status. Only an explicit y installs or retries. Launching croft never runs an installer or edits shell files.
+│   └── installer.rs     verified zoxide release archives on Linux and macOS, direct pkg install on Termux, failure notes per version and target
 ├── app/                 event loop, three-pane layout + activity bar, key dispatch, status bar, mouse, clipboard, splitters, preview overlays, Customize Layout (compute_chrome_layout / panel_band_rect pure geometry, secondary side bar, Zen Mode)
 │   ├── mod.rs           the `App` struct and the state types it holds, `App::new`, start-up (`run`) and the main loop, focus and pane helpers; each feature lives in its own file below
 │   ├── agents_collab.rs coding agents in panes, agent and worktree lanes, approving agent edits, the AI navigator, and multiplayer sessions: relay, presence and peer carets
@@ -572,7 +573,7 @@ src/
     ├── update_popup.rs   the update popup as a card in the manner of Ghostty's: glyph and title, a label / value grid of the release, rounded pill buttons with the one primary action flush right, and a link row under a divider; framed per theme (gradient box, `surfaces` card, accent line) and pure, handing back where each control landed
     ├── timeline.rs      collapsible TIMELINE section: the active file's git history (`git log --follow`) fetched off-thread, two rows per commit (summary + author/age), click-to-open the commit's diff; a ⋯-menu Explorer sub-view
     ├── view_cx.rs        `ViewCx`, what a side-bar or panel view draws with this frame (the theme, whether it has the keyboard, the cell under the pointer), built by the app when it draws and passed to the view's `draw`, so no view keeps a copy that can go stale; the Explorer's sections (OPEN EDITORS, OUTLINE, TIMELINE, DEPENDENCIES, the agent lane) the panel's PROBLEMS, OUTPUT, PORTS and CAPTURES, and the side bar's Remote, Extensions, Testing and COMMITS take it so far, and the secondary side bar draws its Outline with one that says unfocused
-    └── zoxide_jump.rs   Cmd+Z zoxide jump popup: fuzzy directory jumper that re-roots + cd's the terminal
+    └── zoxide_jump.rs   Cmd+Z zoxide jump popup: fuzzy directory jumper that re-roots + cd's the terminal, showing the pinned release, destination, shell-hook offer and last failure
 tests/cli.rs             integration tests for the CLI surface
 ```
 
@@ -1227,6 +1228,16 @@ VS Code colour theme import: converts a theme `.json` (JSONC, plus `include` cha
 - **Each syntax role takes the first TextMate scope a theme defines for it, matching downward only.** A rule for `entity.name.function.decorator` colours decorators and must not answer for functions in general — which is what turned One Dark Pro's calls yellow before it was fixed.
 
 **Derived slots are reported.** Every croft slot the source theme never named is derived and reported, so an imported theme's invented colours are visible rather than silent.
+
+### app/explorer.rs
+
+Explorer checks for zoxide when the jump popup opens. If the host lacks
+the binary, the popup restores the last failure for this release and
+target from `~/.croft/zoxide-<version>-<target>.failure`. Termux uses
+a separate record for its package manager. Only `y` starts another
+attempt. The worker publishes the result before the UI refreshes the
+directory list, and writes the offered shell hook only after a successful
+install.
 
 ### file_tree.rs
 
