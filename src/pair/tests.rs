@@ -290,9 +290,27 @@ fn serve_openai_only_recording(
     }
     let fin = json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] });
     sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+    listener.set_nonblocking(true).unwrap();
     let server = std::thread::spawn(move || {
-        for _ in 0..connections {
-            let (mut sock, _) = listener.accept().unwrap();
+        for i in 0..connections {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut sock = loop {
+                match listener.accept() {
+                    Ok((sock, _)) => {
+                        sock.set_nonblocking(false).unwrap();
+                        break sock;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "serve_openai_only_recording timed out waiting for connection {}/{connections}",
+                            i + 1
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
             let req = drain_http_request(&mut sock);
             let text = String::from_utf8_lossy(&req);
             let path = text

@@ -73,10 +73,14 @@ fn pinned_api() -> Option<Api> {
         "anthropic" => Some(Api::Anthropic),
         _ => None,
     };
-    std::env::var("CROFT_PAIR_API")
-        .ok()
-        .and_then(|v| spelled(&v))
-        .or_else(|| TUNING.with_borrow(|t| t.api.as_deref().and_then(spelled)))
+    let from_env = if cfg!(test) {
+        None
+    } else {
+        std::env::var("CROFT_PAIR_API")
+            .ok()
+            .and_then(|v| spelled(&v))
+    };
+    from_env.or_else(|| TUNING.with_borrow(|t| t.api.as_deref().and_then(spelled)))
 }
 
 thread_local! {
