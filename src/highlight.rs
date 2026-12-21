@@ -1623,14 +1623,37 @@ fn build_config(kind: LangKind) -> Option<HighlightConfiguration> {
 struct IncrementalConfig {
     language: tree_sitter::Language,
     query: tree_sitter::Query,
+    protected_query: tree_sitter::Query,
+    protected_query_has_patterns: bool,
     highlights_pattern_index: usize,
     highlight_indices: Vec<Option<u8>>,
+    is_protected_highlight: [bool; HIGHLIGHT_NAMES.len() + 1],
+    protected_capture_is_protected: Vec<bool>,
     non_local_variable_patterns: Vec<bool>,
     local_scope_capture_index: Option<u32>,
     local_def_capture_index: Option<u32>,
     local_def_value_capture_index: Option<u32>,
     local_ref_capture_index: Option<u32>,
     has_locals: bool,
+}
+
+fn resolve_highlight_index(cap_name: &str) -> Option<u8> {
+    // Match `HighlightConfiguration::configure`: longest dot-prefix in
+    // `HIGHLIGHT_NAMES` (e.g. `function.method.builtin` -> `function.method`).
+    let mut best: Option<(usize, u8)> = None;
+    for (hi, &recognized) in HIGHLIGHT_NAMES.iter().enumerate() {
+        if cap_name == recognized
+            || cap_name
+                .strip_prefix(recognized)
+                .is_some_and(|rest| rest.starts_with('.'))
+        {
+            let score = recognized.len();
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, hi as u8));
+            }
+        }
+    }
+    best.map(|(_, hi)| hi)
 }
 
 static INCREMENTAL_CONFIGS: OnceLock<Mutex<HashMap<LangKind, &'static IncrementalConfig>>> =
@@ -1681,6 +1704,10 @@ fn build_incremental_config(kind: LangKind) -> Option<IncrementalConfig> {
                 .any(|(prop, positive)| !*positive && prop.key.as_ref() == "local")
         })
         .collect();
+    let mut is_protected_highlight = [false; HIGHLIGHT_NAMES.len() + 1];
+    for (i, &name) in HIGHLIGHT_NAMES.iter().enumerate() {
+        is_protected_highlight[i] = name.starts_with("string") || name.starts_with("comment");
+    }
     let mut local_scope_capture_index = None;
     let mut local_def_capture_index = None;
     let mut local_def_value_capture_index = None;
@@ -1694,28 +1721,47 @@ fn build_incremental_config(kind: LangKind) -> Option<IncrementalConfig> {
             "local.reference" => local_ref_capture_index = Some(i as u32),
             _ => {}
         }
-        // Match `HighlightConfiguration::configure`: longest dot-prefix in
-        // `HIGHLIGHT_NAMES` (e.g. `function.method.builtin` -> `function.method`).
-        let mut best: Option<(usize, u8)> = None;
-        for (hi, &recognized) in HIGHLIGHT_NAMES.iter().enumerate() {
-            if cap_name == recognized
-                || cap_name
-                    .strip_prefix(recognized)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            {
-                let score = recognized.len();
-                if best.is_none_or(|(b, _)| score > b) {
-                    best = Some((score, hi as u8));
-                }
-            }
+        highlight_indices.push(resolve_highlight_index(cap_name));
+    }
+    // Pre-compile a highlights-only query with all non-protected patterns
+    // disabled so windowed large-file passes can collect document-wide
+    // string/comment candidates without matching identifiers or punctuation.
+    let mut protected_query = tree_sitter::Query::new(&q.language, q.highlights.as_ref()).ok()?;
+    let protected_capture_is_protected: Vec<bool> = protected_query
+        .capture_names()
+        .iter()
+        .map(|&cap_name| {
+            resolve_highlight_index(cap_name).is_some_and(|hi| is_protected_highlight[hi as usize])
+        })
+        .collect();
+    let mut protected_query_has_patterns = false;
+    for p in 0..protected_query.pattern_count() {
+        let has_prot = protected_query
+            .capture_quantifiers(p)
+            .iter()
+            .enumerate()
+            .any(|(ci, q)| {
+                !matches!(q, tree_sitter::CaptureQuantifier::Zero)
+                    && protected_capture_is_protected
+                        .get(ci)
+                        .copied()
+                        .unwrap_or(false)
+            });
+        if has_prot {
+            protected_query_has_patterns = true;
+        } else {
+            protected_query.disable_pattern(p);
         }
-        highlight_indices.push(best.map(|(_, hi)| hi));
     }
     Some(IncrementalConfig {
         language: q.language,
         query,
+        protected_query,
+        protected_query_has_patterns,
         highlights_pattern_index,
         highlight_indices,
+        is_protected_highlight,
+        protected_capture_is_protected,
         non_local_variable_patterns,
         local_scope_capture_index,
         local_def_capture_index,
@@ -1904,10 +1950,10 @@ fn enclosing_scope_start(tree: &tree_sitter::Tree, byte_offset: usize) -> usize 
     node.start_byte().min(byte_offset)
 }
 
-/// The worker tracks strings and comments across the whole document, even
-/// when only a viewport needs spans. Scrolling reuses that protection map.
+/// Optional byte range limiting tree-sitter query execution and span
+/// allocation to a viewport slice; document-wide string/comment protection is
+/// extracted separately via [`protected_ranges_for_tree`].
 pub enum HighlightWindow {
-    Document(std::ops::Range<usize>),
     Viewport(std::ops::Range<usize>),
 }
 
@@ -1924,6 +1970,163 @@ pub fn highlight_tree_with_protected(
     #[cfg(test)]
     let palette = thread_syntax_palette().unwrap_or(palette);
     highlight_tree_with_palette_cancel(kind, tree, text, line_starts, &palette, byte_window, cancel)
+}
+
+/// Extract document-wide protected (string/comment) byte ranges from an
+/// already-parsed `tree` without allocating per-line `HiSpan`s.
+///
+/// Uses a two-stage query: a pre-filtered string/comment-only query locates
+/// candidate ranges across the whole AST, and the full highlights query
+/// refines only those candidate ranges so innermost non-protected captures
+/// (such as template-string interpolations or JSON property keys) match
+/// full-file [`highlight_tree_with_protected`] byte for byte.
+pub fn protected_ranges_for_tree(
+    kind: LangKind,
+    tree: &tree_sitter::Tree,
+    text: &[u8],
+    cancel: Option<&std::sync::atomic::AtomicUsize>,
+) -> Option<Vec<(usize, usize)>> {
+    use streaming_iterator::StreamingIterator;
+
+    let Some(cfg) = shared_incremental_config(kind) else {
+        return Some(Vec::new());
+    };
+    if !cfg.protected_query_has_patterns {
+        return Some(Vec::new());
+    }
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = tree_sitter::QueryCursor::new();
+    let mut seen = 0usize;
+    {
+        let mut captures = cursor.captures(&cfg.protected_query, tree.root_node(), text);
+        while let Some((m, cap_idx)) = captures.next() {
+            seen += 1;
+            if seen & 0xFF == 0
+                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0)
+            {
+                return None;
+            }
+            let cap = m.captures[*cap_idx];
+            if !cfg.protected_capture_is_protected[cap.index as usize] {
+                continue;
+            }
+            let r = cap.node.byte_range();
+            if r.is_empty() {
+                continue;
+            }
+            match candidates.last_mut() {
+                Some(last) if last.1 >= r.start => last.1 = last.1.max(r.end),
+                _ => candidates.push((r.start, r.end)),
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let mut protected: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
+    let mut hi_stack: Vec<(usize, bool)> = Vec::new();
+    for (cs, ce) in candidates {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) != 0) {
+            return None;
+        }
+        cursor.set_byte_range(cs..ce);
+        hi_stack.clear();
+        let mut pos = cs;
+        let mut cur_node_id: Option<usize> = None;
+        let mut cur_node_range: std::ops::Range<usize> = 0..0;
+        let mut cur_highlight: Option<u8> = None;
+
+        let emit_prot = |s: usize, e: usize, is_prot: bool, out: &mut Vec<(usize, usize)>| {
+            if !is_prot {
+                return;
+            }
+            let a = s.max(cs);
+            let b = e.min(ce);
+            if a >= b {
+                return;
+            }
+            match out.last_mut() {
+                Some(last) if last.1 >= a => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        };
+
+        let flush_prot_node = |node_range: std::ops::Range<usize>,
+                               resolved: Option<u8>,
+                               hi_stack: &mut Vec<(usize, bool)>,
+                               pos: &mut usize,
+                               out: &mut Vec<(usize, usize)>| {
+            let Some(hi) = resolved else {
+                return;
+            };
+            if node_range.is_empty() || node_range.end <= *pos || node_range.start >= ce {
+                return;
+            }
+            let is_prot = cfg.is_protected_highlight[hi as usize];
+            let start = node_range.start.max(*pos);
+            while let Some(&(top_end, top_prot)) = hi_stack.last() {
+                if top_end <= start {
+                    if top_end > *pos {
+                        emit_prot(*pos, top_end, top_prot, out);
+                        *pos = top_end;
+                    }
+                    hi_stack.pop();
+                } else {
+                    break;
+                }
+            }
+            if start > *pos {
+                let active = hi_stack.last().is_some_and(|&(_, p)| p);
+                emit_prot(*pos, start, active, out);
+                *pos = start;
+            }
+            if node_range.end > *pos {
+                hi_stack.push((node_range.end, is_prot));
+            }
+        };
+
+        let mut captures = cursor.captures(&cfg.query, tree.root_node(), text);
+        while let Some((m, cap_idx)) = captures.next() {
+            if m.pattern_index < cfg.highlights_pattern_index {
+                continue;
+            }
+            let cap = m.captures[*cap_idx];
+            let node = cap.node;
+            let nid = node.id();
+            if cur_node_id != Some(nid) {
+                if cur_node_id.is_some() {
+                    flush_prot_node(
+                        cur_node_range.clone(),
+                        cur_highlight,
+                        &mut hi_stack,
+                        &mut pos,
+                        &mut protected,
+                    );
+                }
+                cur_node_id = Some(nid);
+                cur_node_range = node.byte_range();
+            }
+            cur_highlight = cfg.highlight_indices[cap.index as usize];
+        }
+        if cur_node_id.is_some() {
+            flush_prot_node(
+                cur_node_range,
+                cur_highlight,
+                &mut hi_stack,
+                &mut pos,
+                &mut protected,
+            );
+        }
+        while let Some((top_end, top_prot)) = hi_stack.pop() {
+            let clamped = top_end.min(ce);
+            if clamped > pos {
+                emit_prot(pos, clamped, top_prot, &mut protected);
+                pos = clamped;
+            }
+        }
+    }
+    Some(protected)
 }
 
 fn highlight_tree_with_palette_cancel<'a>(
@@ -1946,10 +2149,6 @@ fn highlight_tree_with_palette_cancel<'a>(
     let lut = PaletteLut::from_palette(palette);
     let default_idx = HIGHLIGHT_NAMES.len() as u8;
 
-    let span_window = match &byte_window {
-        Some(HighlightWindow::Document(win)) => Some(win.clone()),
-        _ => None,
-    };
     let (emit_start, emit_end, query_start) = match byte_window {
         Some(HighlightWindow::Viewport(win)) => {
             let s = win.start.min(text.len());
@@ -1961,7 +2160,7 @@ fn highlight_tree_with_palette_cancel<'a>(
             };
             (s, e, qs)
         }
-        Some(HighlightWindow::Document(_)) | None => (0usize, text.len(), 0usize),
+        None => (0usize, text.len(), 0usize),
     };
 
     let mut cursor = tree_sitter::QueryCursor::new();
@@ -2015,17 +2214,6 @@ fn highlight_tree_with_palette_cancel<'a>(
                 _ => protected.push((cs, ce)),
             }
         }
-        // Retain document-wide protection for matching brackets, but only
-        // allocate styled spans in the requested viewport.
-        let (cs, ce) = if let Some(win) = &span_window {
-            let range = (cs.max(win.start), ce.min(win.end));
-            if range.0 >= range.1 {
-                return;
-            }
-            range
-        } else {
-            (cs, ce)
-        };
         let style = lut.styles[idx];
         if lut.is_comment[idx] {
             for (ks, ke, st) in comment_keyword_spans(text, cs, ce, style, lut.is_light) {
@@ -2754,6 +2942,15 @@ pub fn decode_semantic_tokens(
     let mut per_line: Vec<Vec<HiSpan>> = counts.into_iter().map(Vec::with_capacity).collect();
     let mut line: usize = 0;
     let mut col_u16: u32 = 0;
+    // Tokens within a line arrive in non-decreasing UTF-16 column order;
+    // cache the current line slice, its ASCII status (checked once per line,
+    // not once per token), and the `(u16_pos, byte_pos)` cursor so both huge
+    // minified ASCII lines and non-ASCII lines decode in O(line_len) total.
+    let mut cached_line: usize = usize::MAX;
+    let mut cached_line_str: &str = "";
+    let mut cached_is_ascii = true;
+    let mut cursor_u16: u32 = 0;
+    let mut cursor_byte: usize = 0;
     for group in data.chunks_exact(5) {
         let (delta_line, delta_start, length, ttype) = (group[0], group[1], group[2], group[3]);
         if delta_line > 0 {
@@ -2768,13 +2965,37 @@ pub fn decode_semantic_tokens(
         let Some(style) = style_of(ttype) else {
             continue;
         };
-        let line_start = line_starts[line];
-        let content_end = match line_starts.get(line + 1) {
-            Some(&next) => next.saturating_sub(1).max(line_start),
-            None => src.len(),
+        if cached_line != line {
+            let line_start = line_starts[line];
+            let content_end = match line_starts.get(line + 1) {
+                Some(&next) => next.saturating_sub(1).max(line_start),
+                None => src.len(),
+            };
+            cached_line = line;
+            cached_line_str = &src[line_start..content_end];
+            cached_is_ascii = cached_line_str.is_ascii();
+            cursor_u16 = 0;
+            cursor_byte = 0;
+        }
+        let span = if cached_is_ascii {
+            let b0 = col_u16 as usize;
+            let b1 = col_u16.checked_add(length).map(|e| e as usize);
+            b1.filter(|&end| end <= cached_line_str.len())
+                .map(|end| (b0, end))
+        } else {
+            if col_u16 < cursor_u16 {
+                cursor_u16 = 0;
+                cursor_byte = 0;
+            }
+            utf16_span_to_bytes_from(
+                cached_line_str,
+                col_u16,
+                length,
+                &mut cursor_u16,
+                &mut cursor_byte,
+            )
         };
-        let line_str = &src[line_start..content_end];
-        if let Some((b0, b1)) = utf16_span_to_bytes(line_str, col_u16, length)
+        if let Some((b0, b1)) = span
             && b1 > b0
         {
             per_line[line].push(HiSpan::new(b0, b1, style));
@@ -2784,18 +3005,27 @@ pub fn decode_semantic_tokens(
 }
 
 /// Convert a UTF-16 `[start, start+len)` column range within a single
-/// line into a byte `[start, end)` range. Returns `None` if the range
-/// falls outside the line. Positions landing exactly at end-of-line are
-/// clamped to the line length.
-fn utf16_span_to_bytes(line: &str, start_u16: u32, len_u16: u32) -> Option<(usize, usize)> {
+/// line into a byte `[start, end)` range, advancing `(cur_u16, cur_byte)` from
+/// an earlier column on the same line. Returns `None` if the range falls
+/// outside the line. Positions landing exactly at end-of-line are clamped to
+/// the line length.
+fn utf16_span_to_bytes_from(
+    line: &str,
+    start_u16: u32,
+    len_u16: u32,
+    cur_u16: &mut u32,
+    cur_byte: &mut usize,
+) -> Option<(usize, usize)> {
     let end_u16 = start_u16.checked_add(len_u16)?;
-    let mut u16_count: u32 = 0;
-    let mut byte = 0usize;
+    let mut u16_count = *cur_u16;
+    let mut byte = *cur_byte;
     let mut b_start: Option<usize> = None;
     let mut b_end: Option<usize> = None;
-    for ch in line.chars() {
+    for ch in line[byte..].chars() {
         if u16_count == start_u16 {
             b_start = Some(byte);
+            *cur_u16 = u16_count;
+            *cur_byte = byte;
         }
         if u16_count == end_u16 {
             b_end = Some(byte);
@@ -2805,6 +3035,10 @@ fn utf16_span_to_bytes(line: &str, start_u16: u32, len_u16: u32) -> Option<(usiz
         byte += ch.len_utf8();
     }
     if u16_count == start_u16 {
+        if b_start.is_none() {
+            *cur_u16 = u16_count;
+            *cur_byte = byte;
+        }
         b_start.get_or_insert(byte);
     }
     if u16_count == end_u16 {
@@ -4343,5 +4577,79 @@ fn f() {\n\
             "explicit plaintext association must override shebang"
         );
         set_file_associations(&root, &std::collections::BTreeMap::new());
+    }
+
+    /// Two-stage `protected_ranges_for_tree` matches full-document
+    /// `highlight_tree_with_protected` byte-for-byte across languages with
+    /// raw strings, template interpolations, JSON property keys, and comments.
+    #[test]
+    fn protected_ranges_for_tree_matches_full_highlight_across_languages() {
+        let cases: &[(LangKind, &str)] = &[
+            (
+                LangKind::Rust,
+                "/// doc ( [ {\nfn f() {\n    let s = \"hello ( ] }\";\n    let r = r#\"raw { }\"#; // end (\n}\n",
+            ),
+            (
+                LangKind::TypeScript,
+                "const msg = `hi ${foo({ a: \"x\" })}!`;\n// comment [ ]\nconst s = \"str ( )\";\n",
+            ),
+            (
+                LangKind::Json,
+                "{\n  \"key (not protected)\": \"value (protected)\",\n  \"arr\": [1, \"two\"]\n}\n",
+            ),
+            (
+                LangKind::Python,
+                "# comment (\ndef f(x):\n    return f\"val={x + (1)}\" + 'plain [ ]'\n",
+            ),
+        ];
+        for &(kind, src) in cases {
+            let tree = parse_tree_incremental(kind, src.as_bytes(), None, None).expect("parse");
+            let ls = compute_line_starts(src.as_bytes());
+            let full = highlight_tree_with_protected(kind, &tree, src.as_bytes(), &ls, None, None)
+                .expect("full highlight");
+            let fast =
+                protected_ranges_for_tree(kind, &tree, src.as_bytes(), None).expect("protected");
+            assert_eq!(
+                fast, full.1,
+                "protected_ranges_for_tree mismatch for {kind:?}"
+            );
+        }
+    }
+
+    /// `decode_semantic_tokens` caches the line slice and ASCII check per line
+    /// and advances its UTF-16 cursor accurately across ASCII and multi-byte
+    /// lines (including surrogate-pair emoji).
+    #[test]
+    fn decode_semantic_tokens_handles_multi_token_ascii_and_unicode_lines() {
+        let src = "let foo = bar + baz;\nlet 🚀 = café + x;\nlet end = ok;\n";
+        let ls = compute_line_starts(src.as_bytes());
+        let legend = vec!["variable".to_string()];
+        // Line 0 (ASCII): `foo` @ 4..7, `bar` @ 10..13, `baz` @ 16..19
+        // Line 1 (UTF-16): `🚀` is 2 UTF-16 units (4 bytes) at u16 col 4;
+        // `café` starts at u16 col 9 (byte 11), len 4 (byte len 5);
+        // `x` starts at u16 col 16 (byte 19), len 1.
+        // Line 2 (ASCII): `end` @ 4..7, `ok` @ 10..12
+        let data = vec![
+            0, 4, 3, 0, 0, // foo
+            0, 6, 3, 0, 0, // bar
+            0, 6, 3, 0, 0, // baz
+            1, 9, 4, 0, 0, // café
+            0, 7, 1, 0, 0, // x
+            1, 4, 3, 0, 0, // end
+            0, 6, 2, 0, 0, // ok
+        ];
+        let spans = decode_semantic_tokens(&data, &legend, src.as_bytes(), &ls);
+        let extract = |line: usize| -> Vec<&str> {
+            let line_start = ls[line];
+            let line_end = ls.get(line + 1).map_or(src.len(), |&n| n - 1);
+            let line_str = &src[line_start..line_end];
+            spans[line]
+                .iter()
+                .map(|s| &line_str[s.start as usize..s.end as usize])
+                .collect()
+        };
+        assert_eq!(extract(0), vec!["foo", "bar", "baz"]);
+        assert_eq!(extract(1), vec!["café", "x"]);
+        assert_eq!(extract(2), vec!["end", "ok"]);
     }
 }

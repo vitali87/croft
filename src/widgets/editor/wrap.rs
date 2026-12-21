@@ -89,12 +89,15 @@ impl Editor {
         use unicode_segmentation::UnicodeSegmentation;
         self.sync_tab_cells();
         let tab = char_cells('\t');
-        if let Some((w, t, cols)) = self.hscroll_content_cols
-            && w == width
-            && t == tab
-        {
-            return cols;
+        for slot in self.hscroll_content_cols {
+            if let Some((w, t, cols)) = slot
+                && w == width
+                && t == tab
+            {
+                return cols;
+            }
         }
+        let has_inlays = !self.inlay_spans.is_empty();
         let cols = self
             .lines
             .iter()
@@ -103,13 +106,21 @@ impl Editor {
                 // Spliced hint cells widen the line's display, so the
                 // horizontal extent must include them or the tail of a long
                 // hinted line could never scroll into view.
-                let extra: usize = self
-                    .inlay_spans
-                    .get(i)
-                    .map(|hs| hs.iter().map(|(_, label, _)| label.chars().count()).sum())
-                    .unwrap_or(0);
+                let extra: usize = if has_inlays {
+                    self.inlay_spans
+                        .get(&i)
+                        .map(|hs| hs.iter().map(|(_, label, _)| label.chars().count()).sum())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 if !l.contains('\t') {
-                    return l.chars().count() + extra;
+                    let chars = if l.is_ascii() {
+                        l.len()
+                    } else {
+                        l.chars().count()
+                    };
+                    return chars + extra;
                 }
                 // A tab is Tab Size cells, but `scroll_col` counts chars. The
                 // extent is in the same char columns: how far the line must
@@ -142,7 +153,8 @@ impl Editor {
             })
             .max()
             .unwrap_or(0);
-        self.hscroll_content_cols = Some((width, tab, cols));
+        self.hscroll_content_cols[1] = self.hscroll_content_cols[0];
+        self.hscroll_content_cols[0] = Some((width, tab, cols));
         cols
     }
 

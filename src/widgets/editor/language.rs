@@ -129,7 +129,7 @@ impl Editor {
     /// [`Editor::convert_indentation`] to rewrite existing lines.
     pub fn set_indent_style(&mut self, style: IndentStyle) {
         self.indent_override = Some(style);
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
     }
 
     /// The indentation unit as text for the active style: N spaces or one tab.
@@ -209,7 +209,7 @@ impl Editor {
     pub fn clear_lsp_decorations(&mut self) {
         self.semantic_overlay.clear();
         self.semantic_data.clear();
-        self.semantic_base = PackedLines::default();
+        self.semantic_base = CarryBase::default();
         self.semantic_carry_pending = None;
         self.semantic_exact = false;
         self.semantic_legend = None;

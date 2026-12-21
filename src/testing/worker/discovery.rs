@@ -39,7 +39,10 @@ pub(super) fn discover_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
     };
     match runner {
         Runner::Pytest => {
-            let cmd = pytest_cmd(root, &["--collect-only", PYTEST_COLLECT_VERBOSITY, "--color=no"]);
+            let cmd = pytest_cmd(
+                root,
+                &["--collect-only", PYTEST_COLLECT_VERBOSITY, "--color=no"],
+            );
             let show = |line: &str| Some(line.to_string());
             run_streaming_exit(tx, cmd, show, |line| {
                 parse_pytest_collect_line(line)
