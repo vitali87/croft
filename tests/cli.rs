@@ -1,4 +1,179 @@
-use assert_cmd::Command;
+/// Lightweight process harness over `std::process::Command` + `CARGO_BIN_EXE_croft`,
+/// replacing `assert_cmd` (which pulled in `bstr/unicode` -> `regex-automata/dfa-search`
+/// and forced Cargo to recompile shared dependencies between `cargo build` and `cargo test`).
+struct Command {
+    inner: std::process::Command,
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Option<std::time::Duration>,
+}
+
+struct Assert {
+    output: std::process::Output,
+}
+
+fn croft_bin() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_croft"))
+}
+
+impl Command {
+    fn cargo_bin(name: &str) -> Result<Self, String> {
+        assert_eq!(name, "croft", "unexpected test binary {name}");
+        Ok(Self {
+            inner: std::process::Command::new(croft_bin()),
+            stdin_bytes: None,
+            timeout: None,
+        })
+    }
+
+    fn arg(&mut self, arg: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.arg(arg);
+        self
+    }
+
+    fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        self.inner.args(args);
+        self
+    }
+
+    fn env(
+        &mut self,
+        key: impl AsRef<std::ffi::OsStr>,
+        val: impl AsRef<std::ffi::OsStr>,
+    ) -> &mut Self {
+        self.inner.env(key, val);
+        self
+    }
+
+    fn env_remove(&mut self, key: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.inner.env_remove(key);
+        self
+    }
+
+    fn current_dir(&mut self, dir: impl AsRef<std::path::Path>) -> &mut Self {
+        self.inner.current_dir(dir);
+        self
+    }
+
+    fn write_stdin(&mut self, data: impl Into<Vec<u8>>) -> &mut Self {
+        self.stdin_bytes = Some(data.into());
+        self
+    }
+
+    fn timeout(&mut self, dur: std::time::Duration) -> &mut Self {
+        self.timeout = Some(dur);
+        self
+    }
+
+    fn output(&mut self) -> std::io::Result<std::process::Output> {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
+        self.inner.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if self.stdin_bytes.is_some() {
+            self.inner.stdin(Stdio::piped());
+        } else {
+            self.inner.stdin(Stdio::null());
+        }
+        let mut child = self.inner.spawn()?;
+        let stdin_thread = if let Some(bytes) = self.stdin_bytes.take() {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        } else {
+            None
+        };
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let status = if let Some(limit) = self.timeout {
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                if let Some(st) = child.try_wait()? {
+                    break st;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("command timed out after {limit:?}"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        } else {
+            child.wait()?
+        };
+        if let Some(t) = stdin_thread {
+            let _ = t.join();
+        }
+        let stdout = out_thread.join().unwrap_or_default();
+        let stderr = err_thread.join().unwrap_or_default();
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn assert(&mut self) -> Assert {
+        let output = self.output().expect("failed to execute test command");
+        Assert { output }
+    }
+}
+
+impl Assert {
+    fn success(self) -> Self {
+        assert!(
+            self.output.status.success(),
+            "expected success, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn failure(self) -> Self {
+        assert!(
+            !self.output.status.success(),
+            "expected failure, got {:?}\nstdout:\n{}\nstderr:\n{}",
+            self.output.status,
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn code(self, expected: i32) -> Self {
+        assert_eq!(
+            self.output.status.code(),
+            Some(expected),
+            "unexpected exit code\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&self.output.stdout),
+            String::from_utf8_lossy(&self.output.stderr),
+        );
+        self
+    }
+
+    fn get_output(&self) -> &std::process::Output {
+        &self.output
+    }
+}
 
 /// #282: smoke-test `--help`, `setup-terminal --help`, `--build-info`, bare
 /// `--version`, and failing cleanly on a nonexistent workspace path.
@@ -166,7 +341,7 @@ esac
 }
 
 #[cfg(unix)]
-fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> assert_cmd::assert::Assert {
+fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> Assert {
     Command::cargo_bin("croft")
         .unwrap()
         .arg("devcontainer")
@@ -1200,7 +1375,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     )
     .unwrap();
 
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", cfg.path())
@@ -1225,7 +1400,7 @@ fn import_vscode_handles_closed_stdout_for_success_and_write_failure() {
     // Blocked XDG_CONFIG_HOME reports the failure on stderr even with stdout closed.
     let blocked = cfg.path().join("not-a-dir");
     std::fs::write(&blocked, "").unwrap();
-    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"))
+    let mut child = std::process::Command::new(croft_bin())
         .args(["import-vscode", "--from"])
         .arg(from.path())
         .env("XDG_CONFIG_HOME", &blocked)
@@ -1294,7 +1469,7 @@ impl PtyCroft {
             );
         }
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("croft"));
+        let mut cmd = std::process::Command::new(croft_bin());
         cmd.args(args)
             .current_dir(dir)
             .env("HOME", dir)
@@ -1453,7 +1628,7 @@ fn typing_with_images_on_does_not_stream_images_per_keystroke() {
         );
     }
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    let bin = assert_cmd::cargo::cargo_bin("croft");
+    let bin = croft_bin();
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("a.rs")
         .current_dir(home.path())

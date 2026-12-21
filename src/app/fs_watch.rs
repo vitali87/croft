@@ -558,6 +558,7 @@ impl FsWatch {
             return;
         }
         let (root, canon) = (self.watch_root.clone(), self.canon_watch_root.clone());
+        let blocked = crate::file_index::macos_blocked_paths();
         let noise = |p: &Path| {
             is_noise_path_under_root(p, if p.starts_with(&root) { &root } else { &canon })
         };
@@ -568,8 +569,24 @@ impl FsWatch {
         // Bounded per drain: a huge tree unpacked at once falls back to the
         // poll and says the ledger may be short.
         let mut budget = 2_000usize;
-        let mut stack = dirs;
-        while let Some(dir) = stack.pop() {
+        let mut seen_canon: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        seen_canon.insert(canon.clone());
+        let mut stack: Vec<(PathBuf, bool)> = Vec::new();
+        for dir in dirs {
+            let is_link = std::fs::symlink_metadata(&dir)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                if let Some(target) = follow_linked_watch_dir(&dir, &root, &canon, &blocked)
+                    && seen_canon.insert(target)
+                {
+                    stack.push((dir, true));
+                }
+            } else {
+                stack.push((dir, false));
+            }
+        }
+        while let Some((dir, via_symlink)) = stack.pop() {
             if budget == 0 {
                 out.rescan_dropped_events = true;
                 return;
@@ -586,8 +603,24 @@ impl FsWatch {
                 };
                 if ft.is_dir() {
                     let name = path.file_name().unwrap_or_default();
-                    if !FS_WATCH_PROTECTED_NAMES.iter().any(|n| name == *n) && !noise(&path) {
-                        stack.push(path);
+                    if !FS_WATCH_PROTECTED_NAMES.iter().any(|n| name == *n)
+                        && !noise(&path)
+                        && (!via_symlink || seen_canon.insert(canon_of(&path)))
+                    {
+                        stack.push((path, via_symlink));
+                    }
+                } else if ft.is_symlink() {
+                    let name = path.file_name().unwrap_or_default();
+                    if FS_WATCH_PROTECTED_NAMES.iter().any(|n| name == *n) || noise(&path) {
+                        continue;
+                    }
+                    if let Some(target) = follow_linked_watch_dir(&path, &root, &canon, &blocked)
+                        && seen_canon.insert(target)
+                    {
+                        stack.push((path, true));
+                    } else if path.is_file() {
+                        out.changed_files.insert(path.clone());
+                        out.created_files.insert(path);
                     }
                 } else if ft.is_file() && !noise(&path) {
                     out.changed_files.insert(path.clone());
@@ -866,9 +899,14 @@ impl FsWatch {
             if max_watches == 0 {
                 return Ok((debouncer, rx));
             }
-            let mut stack = vec![root.to_path_buf()];
+            let blocked = crate::file_index::macos_blocked_paths();
+            let canon_root = canon_of(root);
+            let mut seen_canon: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+            seen_canon.insert(canon_root.clone());
+            let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
             let mut watched = 0usize;
-            while let Some(dir) = stack.pop() {
+            while let Some((dir, via_symlink)) = stack.pop() {
                 if debouncer.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
                     watched += 1;
                 }
@@ -879,14 +917,26 @@ impl FsWatch {
                     continue;
                 };
                 for entry in rd.filter_map(Result::ok) {
-                    if is_skippable(&entry.path()) {
+                    let path = entry.path();
+                    if is_skippable(&path) {
                         continue;
                     }
-                    // `file_type()` does not follow symlinks, so a symlinked
-                    // directory reports `is_dir() == false` and we never
-                    // descend into it - that also rules out symlink cycles.
-                    if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        stack.push(entry.path());
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_dir() {
+                        // Ordinary dirs under `root` cannot form cycles, so
+                        // avoid `canonicalize` syscalls unless we are already
+                        // inside a followed symlinked subtree.
+                        if !via_symlink || seen_canon.insert(canon_of(&path)) {
+                            stack.push((path, via_symlink));
+                        }
+                    } else if ft.is_symlink()
+                        && let Some(target) =
+                            follow_linked_watch_dir(&path, root, &canon_root, &blocked)
+                        && seen_canon.insert(target)
+                    {
+                        stack.push((path, true));
                     }
                 }
             }
@@ -921,6 +971,33 @@ impl FsWatch {
     }
 }
 
+/// Validate a symlinked directory before installing a Linux inotify watch on
+/// it (#985). Applies the same boundary, protected-path, and noise rules as
+/// `file_index`, and skips targets already inside `canon_root` (which are
+/// watched directly without inotify watch-descriptor aliasing). Returns the
+/// canonical target path for cycle deduplication.
+fn follow_linked_watch_dir(
+    path: &Path,
+    root: &Path,
+    canon_root: &Path,
+    blocked: &[PathBuf],
+) -> Option<PathBuf> {
+    let target = crate::file_index::linked_target(path, canon_root, blocked)?;
+    if root.starts_with(&target) || target.starts_with(canon_root) || !target.is_dir() {
+        return None;
+    }
+    if target.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name)
+            if FS_WATCH_PROTECTED_NAMES.iter().any(|p| name == *p))
+    }) {
+        return None;
+    }
+    if is_noise_path_under_root(&target, root) || is_noise_path_under_root(&target, canon_root) {
+        return None;
+    }
+    Some(target)
+}
+
 #[test]
 fn clean_background_poller_still_checks_git_deadlines_and_new_targets() {
     let tmp = tempfile::tempdir().unwrap();
@@ -939,6 +1016,89 @@ fn clean_background_poller_still_checks_git_deadlines_and_new_targets() {
     let targets = watch.bg_poll.as_ref().unwrap().state.0.lock().unwrap();
     assert!(targets.open_files.contains_key(&open[0]));
     assert!(targets.dirs.contains_key(&root));
+}
+
+/// On Linux, a collapsed external symlinked directory is still watched so
+/// creating or deleting files inside the target marks Quick Open stale (#985),
+/// while symlink loops and excluded targets are skipped safely.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn linux_watcher_tracks_collapsed_linked_dirs_and_skips_cycles_and_noise() {
+    use std::os::unix::fs::symlink;
+
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("ws");
+    let external = outer.path().join("shared_lib");
+    let noise = outer.path().join("node_modules");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::create_dir_all(&noise).unwrap();
+    symlink(&external, root.join("shared")).unwrap();
+    symlink(&root, external.join("loop_ws")).unwrap();
+    symlink(&external, external.join("loop_self")).unwrap();
+    symlink(&noise, root.join("deps_link")).unwrap();
+
+    let blocked = crate::file_index::macos_blocked_paths();
+    let canon_root = canon_of(&root);
+    assert!(follow_linked_watch_dir(&root.join("shared"), &root, &canon_root, &blocked).is_some());
+    assert!(
+        follow_linked_watch_dir(&root.join("deps_link"), &root, &canon_root, &blocked).is_none(),
+        "symlink targeting a noise directory must not be watched"
+    );
+
+    let mut tree = FileTree::new(root.clone());
+    // Keep `shared` collapsed in the Explorer tree.
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| n.path == root.join("shared") && n.is_dir && !n.expanded)
+    );
+    let mut watch = FsWatch::spawn(&root, &tree);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watch.installing() && Instant::now() < deadline {
+        watch.try_install_watcher();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !watch.installing(),
+        "watcher should install cleanly with cycles"
+    );
+
+    let editor = EditorTabs::default();
+    // Create a file in the external target dir and expect a finder-relevant event.
+    let created = external.join("added.py");
+    std::fs::write(&created, "x = 1\n").unwrap();
+    let mut saw_create = false;
+    let create_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < create_deadline {
+        let drain = watch.drain(&mut tree, &editor);
+        if drain.finder_relevant {
+            saw_create = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        saw_create,
+        "creating a file inside a collapsed linked directory must invalidate Quick Open"
+    );
+
+    // Delete that file and expect another finder-relevant event.
+    std::fs::remove_file(&created).unwrap();
+    let mut saw_delete = false;
+    let delete_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < delete_deadline {
+        let drain = watch.drain(&mut tree, &editor);
+        if drain.finder_relevant {
+            saw_delete = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        saw_delete,
+        "removing a file inside a collapsed linked directory must invalidate Quick Open"
+    );
 }
 
 /// True for a directory croft must never watch: a protected macOS dir

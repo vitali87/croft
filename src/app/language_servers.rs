@@ -30,6 +30,7 @@ mod workspace_symbols;
 pub(super) use breadcrumbs::breadcrumb_symbol_chain;
 #[cfg(test)]
 pub(super) use breadcrumbs::sibling_symbols;
+pub(super) use breadcrumbs::{BreadcrumbCacheKey, StickyCacheKey};
 pub(super) use hover_text::compose_hover;
 pub(super) use hover_text::format_diagnostics;
 pub(super) use outline::syntax_kind_of;

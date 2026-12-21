@@ -9,6 +9,55 @@ use crate::search::SearchOpts;
 /// sync with the plain editor's constant of the same purpose.
 const SELECTION_HIGHLIGHT_MAX_LEN: usize = 200;
 
+type HunkSpan = (usize, usize);
+
+/// Consume a line without letting a malformed or exhausted range invent
+/// a number on the next row (including a trailing patch footer).
+fn take_patch_line(span: &mut HunkSpan) -> Option<usize> {
+    let (next, remaining) = span;
+    if *remaining == 0 {
+        return None;
+    }
+    let line = *next;
+    *remaining -= 1;
+    *next = next.saturating_add(1);
+    Some(line)
+}
+
+/// Parse `(old_range, new_range)` as `(start, count)` pairs from a unified
+/// `@@ -a,b +c,d @@` or combined `@@@ -a,b -x,y +c,d @@@` hunk header (#964).
+/// Only inspects the header between the opening and closing `@` delimiters so
+/// trailing function-context text cannot affect parsing.
+fn parse_hunk_ranges(text: &str) -> Option<(Option<HunkSpan>, Option<HunkSpan>)> {
+    let prefix_ats = text.bytes().take_while(|&b| b == b'@').count();
+    if prefix_ats < 2 {
+        return None;
+    }
+    let delim = &text[..prefix_ats];
+    let rest = &text[prefix_ats..];
+    let close = rest.find(delim)?;
+    let inside = rest[..close].trim();
+    let parse_span = |s: &str| -> Option<(usize, usize)> {
+        if let Some((a, b)) = s.split_once(',') {
+            Some((a.parse().ok()?, b.parse().ok()?))
+        } else {
+            Some((s.parse().ok()?, 1))
+        }
+    };
+    let mut ranges = inside.split_ascii_whitespace();
+    let old = parse_span(ranges.next()?.strip_prefix('-')?)?;
+    for _ in 2..prefix_ats {
+        parse_span(ranges.next()?.strip_prefix('-')?)?;
+    }
+    let new = parse_span(ranges.next()?.strip_prefix('+')?)?;
+    if ranges.next().is_some() {
+        return None;
+    }
+    let old_range = (prefix_ats == 2).then_some(old);
+    let new_range = Some(new);
+    Some((old_range, new_range))
+}
+
 /// How the diff view treats whitespace-only differences (VS Code's
 /// `diffEditor.ignoreTrimWhitespace`, made explicit with two levels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,6 +157,16 @@ pub struct DiffData {
     pub left_is_real_file: bool,
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
+    /// Explicit 1-based line numbers for each entry in `left_lines` and
+    /// `right_lines` when built from a raw git patch
+    /// (`build_side_by_side_from_git_text`, #964). `None` at an index marks an
+    /// unnumbered metadata / banner row (commit header, `diff --git`, `@@`
+    /// hunk header, placeholder). Empty for whole-file diffs, which number
+    /// lines sequentially `1..=len`.
+    left_line_nums: Vec<Option<usize>>,
+    right_line_nums: Vec<Option<usize>>,
+    /// Cache these once to keep paint, scrolling and hit testing independent of patch length.
+    patch_max: (usize, usize),
     /// The REAL diff: rows computed from the untouched line text. This is the
     /// single source of truth for staging — `hunk_range_at` and `hunk_patch`
     /// read it and nothing else, so what reaches the index never depends on
@@ -353,6 +412,9 @@ impl DiffData {
             left_is_real_file: false,
             left_lines,
             right_lines,
+            left_line_nums: Vec::new(),
+            right_line_nums: Vec::new(),
+            patch_max: (0, 0),
             rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
@@ -396,6 +458,9 @@ impl DiffData {
             left_is_real_file: false,
             left_lines,
             right_lines: Vec::new(),
+            left_line_nums: Vec::new(),
+            right_line_nums: Vec::new(),
+            patch_max: (0, 0),
             rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
@@ -420,32 +485,26 @@ impl DiffData {
     }
 
     /// Build a side-by-side diff from the raw stdout of `git diff` (or
-    /// `git diff --staged`, etc.) by separating the parsed text into a
-    /// left (old) and right (new) stream and emitting the same
-    /// Equal/Removed/Added/Replaced rows the two-column renderer uses
-    /// for file-vs-file diffs. The result has `unified = false` so the
-    /// editor pane renders it through the standard side-by-side path.
+    /// `git show`, `git diff --staged`, etc.) by separating the parsed text
+    /// into a left (old) and right (new) stream and emitting the same
+    /// Equal/Removed/Added/Replaced rows the two-column renderer uses for
+    /// file-vs-file diffs. Real per-side line numbers are parsed from each
+    /// `@@ -a,b +c,d @@` header while commit metadata, `diff --git` file
+    /// headers, and `@@` hunk headers stay unnumbered banners (#964).
     ///
-    /// Parsing rules per line of `raw`:
-    /// * `diff --git …` and `@@ … @@` → Equal row in both columns
-    ///   (acts as a visible file / hunk header).
-    /// * `index …`, `--- …`, `+++ …`, `\ No newline at end of file`
-    ///   → skipped (redundant after the `diff --git` header).
-    /// * `-xxx` → push body to `left_lines`, buffer as pending removed.
-    /// * `+xxx` → push body to `right_lines`, buffer as pending added.
-    /// * any other line (context, blank) → flush buffered runs (pairing
-    ///   removed+added into Replaced rows), then push the body to both
-    ///   sides as an Equal row.
-    ///
-    /// Empty `raw` produces a single Equal row carrying "(no changes)"
-    /// so the renderer always has something to paint.
+    /// Empty `raw` produces a single unnumbered Equal row carrying
+    /// "(no changes)" so the renderer always has something to paint.
     pub fn build_side_by_side_from_git_text(label: PathBuf, raw: &str) -> Self {
         let mut left_lines: Vec<String> = Vec::new();
         let mut right_lines: Vec<String> = Vec::new();
+        let mut left_line_nums: Vec<Option<usize>> = Vec::new();
+        let mut right_line_nums: Vec<Option<usize>> = Vec::new();
         let mut rows: Vec<DiffRow> = Vec::new();
         if raw.trim().is_empty() {
             left_lines.push(String::from("(no changes)"));
             right_lines.push(String::from("(no changes)"));
+            left_line_nums.push(None);
+            right_line_nums.push(None);
             rows.push(DiffRow::Equal { left: 0, right: 0 });
             return Self {
                 source: DiffSource::Static,
@@ -458,6 +517,9 @@ impl DiffData {
                 left_is_real_file: false,
                 left_lines,
                 right_lines,
+                left_line_nums,
+                right_line_nums,
+                patch_max: (0, 0),
                 rows,
                 ws_mode: DiffWhitespace::Off,
                 display_rows: None,
@@ -505,7 +567,12 @@ impl DiffData {
         // `---` / `+++` / `index` are file headers only before a file's
         // first hunk. Inside one, `--- x` is a removed `-- x` (an SQL, Lua
         // or Haskell comment) and must be shown, not skipped as noise.
+        // Commit preamble lines before the first `diff --git` also stay in
+        // header mode so bullet points (`- fix`) are not parsed as removed code.
         let mut in_header = true;
+        let mut parents = 1;
+        let mut old = (0, 0);
+        let mut new = (0, 0);
         // The language of the file whose hunks follow (#2020), and each
         // side's line's language: `None` for a header, a commit message or
         // a file with no grammar, so each hunk is coloured on its own.
@@ -516,11 +583,19 @@ impl DiffData {
             // A merge commit's combined diff (`git show <merge>`) starts each
             // file with `diff --cc` / `diff --combined`: headers follow it too.
             // Its lines carry a sign per parent, so they are not coloured.
-            if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            let is_combined_hdr =
+                line.starts_with("diff --cc ") || line.starts_with("diff --combined ");
+            let is_git_hdr = line.starts_with("diff --git ");
+            if is_combined_hdr || is_git_hdr || (old.1 == 0 && new.1 == 0) {
                 in_header = true;
+            }
+            if is_combined_hdr || is_git_hdr {
+                old = (0, 0);
+                new = (0, 0);
+                parents = if is_combined_hdr { 2 } else { 1 };
                 lang = None;
             }
-            if line.starts_with("diff --git") {
+            if is_git_hdr {
                 // `diff.noprefix`, `diff.mnemonicPrefix` and custom prefixes
                 // write the paths without `a/` and `b/`; the header's last
                 // word still ends in the new file's name.
@@ -530,13 +605,21 @@ impl DiffData {
                     .or_else(|| crate::highlight::lang_for_path(Path::new(last_word?)));
             }
             let code = if in_header { None } else { lang };
-            if line.starts_with("diff --git") || line.starts_with("@@") {
-                in_header = line.starts_with("diff --git");
+            if is_git_hdr || is_combined_hdr || line.starts_with("@@") {
+                if line.starts_with("@@") {
+                    in_header = false;
+                    parents = line.bytes().take_while(|&b| b == b'@').count() - 1;
+                    let (left, right) = parse_hunk_ranges(line).unwrap_or_default();
+                    old = left.unwrap_or_default();
+                    new = right.unwrap_or_default();
+                }
                 flush(&mut pending_remove, &mut pending_add, &mut rows);
                 let i = left_lines.len();
                 let j = right_lines.len();
                 left_lines.push(line.to_string());
                 right_lines.push(line.to_string());
+                left_line_nums.push(None);
+                right_line_nums.push(None);
                 left_langs.push(None);
                 right_langs.push(None);
                 rows.push(DiffRow::Equal { left: i, right: j });
@@ -549,32 +632,71 @@ impl DiffData {
                         || line == "+++"
                         || line.starts_with("new file mode")
                         || line.starts_with("deleted file mode")
+                        || line.starts_with("old mode")
+                        || line.starts_with("new mode")
                         || line.starts_with("similarity index")
+                        || line.starts_with("dissimilarity index")
                         || line.starts_with("rename from")
-                        || line.starts_with("rename to")))
+                        || line.starts_with("rename to")
+                        || line.starts_with("copy from")
+                        || line.starts_with("copy to")))
             {
                 // Header / metadata noise — skip; the `diff --git` line
                 // already names the file pair.
                 continue;
-            } else if let Some(rest) = line.strip_prefix('-') {
+            } else if !in_header
+                && parents == 1
+                && let Some(rest) = line.strip_prefix('-')
+            {
                 let i = left_lines.len();
+                let l_num = take_patch_line(&mut old);
                 left_lines.push(rest.to_string());
+                left_line_nums.push(l_num);
                 left_langs.push(code);
                 pending_remove.push(i);
-            } else if let Some(rest) = line.strip_prefix('+') {
+            } else if !in_header
+                && parents == 1
+                && let Some(rest) = line.strip_prefix('+')
+            {
                 let j = right_lines.len();
+                let r_num = take_patch_line(&mut new);
                 right_lines.push(rest.to_string());
+                right_line_nums.push(r_num);
                 right_langs.push(code);
                 pending_add.push(j);
             } else {
                 flush(&mut pending_remove, &mut pending_add, &mut rows);
-                let body = line.strip_prefix(' ').unwrap_or(line);
+                let (body, l_num, r_num) = if in_header {
+                    (line, None, None)
+                } else if parents > 1 {
+                    // Combined rows have a sign per parent. A minus in any
+                    // parent column means the line is absent from the result.
+                    let removed = line.as_bytes().iter().take(parents).any(|&b| b == b'-');
+                    let result = if removed {
+                        None
+                    } else {
+                        take_patch_line(&mut new)
+                    };
+                    (line, None, result)
+                } else if line.is_empty() || line.starts_with(' ') {
+                    let ctx = line.strip_prefix(' ').unwrap_or(line);
+                    (ctx, take_patch_line(&mut old), take_patch_line(&mut new))
+                } else {
+                    (line, None, None)
+                };
                 let i = left_lines.len();
                 let j = right_lines.len();
                 left_lines.push(body.to_string());
                 right_lines.push(body.to_string());
-                left_langs.push(code);
-                right_langs.push(code);
+                left_line_nums.push(l_num);
+                right_line_nums.push(r_num);
+                let row_lang = if l_num.is_some() || r_num.is_some() {
+                    code
+                } else {
+                    None
+                };
+                left_langs.push(row_lang);
+                right_langs.push(row_lang);
                 rows.push(DiffRow::Equal { left: i, right: j });
             }
         }
@@ -590,6 +712,12 @@ impl DiffData {
             left_is_real_file: false,
             left_lines,
             right_lines,
+            patch_max: (
+                left_line_nums.iter().flatten().copied().max().unwrap_or(0),
+                right_line_nums.iter().flatten().copied().max().unwrap_or(0),
+            ),
+            left_line_nums,
+            right_line_nums,
             rows,
             ws_mode: DiffWhitespace::Off,
             display_rows: None,
@@ -616,10 +744,74 @@ impl DiffData {
         }
     }
 
+    /// 1-based line number for `left_lines[idx]`, or `None` for an unnumbered
+    /// metadata / header row in a raw git patch diff (#964).
+    pub fn left_line_number(&self, idx: usize) -> Option<usize> {
+        if self.left_line_nums.is_empty() {
+            Some(idx + 1)
+        } else {
+            self.left_line_nums.get(idx).copied().flatten()
+        }
+    }
+
+    /// 1-based line number for `right_lines[idx]`, or `None` for an unnumbered
+    /// metadata / header row in a raw git patch diff (#964).
+    pub fn right_line_number(&self, idx: usize) -> Option<usize> {
+        if self.right_line_nums.is_empty() {
+            Some(idx + 1)
+        } else {
+            self.right_line_nums.get(idx).copied().flatten()
+        }
+    }
+
+    /// Largest 1-based line number shown in the left gutter (drives gutter width).
+    pub fn max_left_line_number(&self) -> usize {
+        if self.left_line_nums.is_empty() {
+            self.left_lines.len()
+        } else {
+            self.patch_max.0
+        }
+    }
+
+    /// Largest 1-based line number shown in the right gutter (drives gutter width).
+    pub fn max_right_line_number(&self) -> usize {
+        if self.right_line_nums.is_empty() {
+            self.right_lines.len()
+        } else {
+            self.patch_max.1
+        }
+    }
+
+    /// Width in cells of the left line-number gutter (digits + 1 trailing space).
+    pub fn left_gutter_width(&self) -> u16 {
+        self.max_left_line_number().saturating_add(1).ilog10() as u16 + 2
+    }
+
+    /// Width in cells of the right line-number gutter (digits + 1 trailing space).
+    pub fn right_gutter_width(&self) -> u16 {
+        self.max_right_line_number().saturating_add(1).ilog10() as u16 + 2
+    }
+
+    /// True when `row_idx` is an unnumbered metadata / file-header / hunk-header
+    /// banner row in a raw patch diff (painted once full-width instead of as a
+    /// duplicated numbered file row, #964).
+    pub fn is_meta_row(&self, row_idx: usize) -> bool {
+        if self.left_line_nums.is_empty() {
+            return false;
+        }
+        matches!(
+            self.display_rows().get(row_idx),
+            Some(DiffRow::Equal { left, right })
+                if self.left_line_number(*left).is_none()
+                    && self.right_line_number(*right).is_none()
+        )
+    }
+
     /// Every occurrence of `needle` across both columns, in reading order
     /// (top to bottom, left column before right within a row). An Equal
     /// row carries the same text on both sides, so a hit there is reported
     /// twice — once per visible column — matching what the user sees.
+    /// Unnumbered metadata/banner rows are painted once, so they report once.
     pub fn find_matches(&self, needle: &str, opts: SearchOpts) -> Vec<DiffMatch> {
         let mut out: Vec<DiffMatch> = Vec::new();
         if needle.is_empty() {
@@ -641,6 +833,9 @@ impl DiffData {
                         len_chars: len,
                     });
                 }
+            }
+            if self.is_meta_row(row_idx) {
+                continue;
             }
             let right_idx = match row {
                 DiffRow::Equal { right, .. }
@@ -968,6 +1163,9 @@ impl DiffData {
         let mut hunk_row: Option<usize> = None;
         let mut hunk_start: usize = 1;
         for i in (0..=row_idx).rev() {
+            if !self.is_meta_row(i) {
+                continue;
+            }
             let Some(text) = self.row_left_text(i) else {
                 continue;
             };
@@ -983,6 +1181,13 @@ impl DiffData {
             }
         }
         let path = file?;
+        if let DiffRow::Equal { right, .. }
+        | DiffRow::Added { right }
+        | DiffRow::Replaced { right, .. } = row
+            && let Some(line) = self.right_line_number(right)
+        {
+            return Some(DiffJump { path, line });
+        }
         let start = hunk_row.unwrap_or(row_idx);
         let right_count = (start + 1..=row_idx)
             .filter(|&i| self.rows.get(i).is_some_and(row_has_right))
@@ -990,7 +1195,7 @@ impl DiffData {
         let line = if right_count == 0 {
             hunk_start
         } else {
-            hunk_start + right_count - 1
+            hunk_start.saturating_add(right_count - 1)
         };
         Some(DiffJump { path, line })
     }
@@ -2507,6 +2712,7 @@ mod tests {
         assert_eq!(empty.rows.len(), 1);
         assert!(matches!(empty.rows[0], DiffRow::Equal { .. }));
         assert_eq!(empty.left_lines, vec!["(no changes)".to_string()]);
+        assert!(empty.is_meta_row(0));
         assert!(!empty.unified);
     }
 
@@ -2613,6 +2819,165 @@ mod tests {
         ] {
             assert_eq!(parse_diff_git_new_path(header).as_deref(), want, "{header}");
         }
+    }
+
+    /// #964: commit/patch diffs parse real per-side line numbers from
+    /// `@@ -a,b +c,d @@`, leave commit metadata and `diff --git` / `@@` headers
+    /// unnumbered, ignore `-`/`+` bullets in commit messages, and track left
+    /// and right line numbers independently across additions and multiple hunks.
+    #[test]
+    fn commit_patch_diff_uses_real_hunk_line_numbers_and_unnumbered_headers() {
+        assert_eq!(
+            parse_hunk_ranges("@@ -119,7 +119,7 @@ fn add(a - b + c)"),
+            Some((Some((119, 7)), Some((119, 7))))
+        );
+        assert_eq!(
+            parse_hunk_ranges("@@ -1 +1 @@"),
+            Some((Some((1, 1)), Some((1, 1))))
+        );
+        assert_eq!(
+            parse_hunk_ranges("@@ -0,0 +1,5 @@"),
+            Some((Some((0, 0)), Some((1, 5))))
+        );
+        assert_eq!(
+            parse_hunk_ranges("@@@ -1,1 -1,1 +4,2 @@@"),
+            Some((None, Some((4, 2))))
+        );
+
+        let raw = concat!(
+            "commit 1234567890abcdef\n",
+            "Author: Alice <a@example.com>\n",
+            "Date:   Mon Jan 1 00:00:00 2026 +0000\n",
+            "\n",
+            "    Double f41\n",
+            "    - keep bullet as commit text\n",
+            "\n",
+            "diff --git a/handlers.py b/handlers.py\n",
+            "index 111..222 100644\n",
+            "--- a/handlers.py\n",
+            "+++ b/handlers.py\n",
+            "@@ -119,5 +119,5 @@ def f40():\n",
+            " def f41():\n",
+            "     x = 1\n",
+            " \n",
+            "-    return 41\n",
+            "+    return 41 * 2  # doubled\n",
+            " def f42():\n",
+            "@@ -200,2 +200,3 @@ def f99():\n",
+            "+# banner\n",
+            " def f100():\n",
+            "     pass\n",
+        );
+        let d =
+            DiffData::build_side_by_side_from_git_text(PathBuf::from("handlers.py @ 1234"), raw);
+
+        // Commit preamble (including bullet line starting with spaces/'-'),
+        // `diff --git`, and `@@` headers must all be unnumbered meta rows.
+        for row_idx in 0..9 {
+            assert!(
+                d.is_meta_row(row_idx),
+                "header/meta row {row_idx} ({:?}) must be unnumbered",
+                d.row_left_text(row_idx)
+            );
+        }
+        assert!(
+            !d.rows
+                .iter()
+                .any(|r| matches!(r, DiffRow::Removed { left } if d.left_lines[*left].contains("keep bullet"))),
+            "a '-' bullet inside a commit message must never parse as a removed code line"
+        );
+
+        // Line 122 (`return 41` -> `return 41 * 2`) must carry 122 on BOTH sides.
+        let rep = d
+            .rows
+            .iter()
+            .find_map(|r| match *r {
+                DiffRow::Replaced { left, right } if d.left_lines[left].contains("return 41") => {
+                    Some((d.left_line_number(left), d.right_line_number(right)))
+                }
+                _ => None,
+            })
+            .expect("replaced line 122 row");
+        assert_eq!(rep, (Some(122), Some(122)));
+
+        // Second hunk starts at 200 and inserts one line, so `def f100():` is
+        // left 200 and right 201 (independent per-side counters).
+        let f100 = d
+            .rows
+            .iter()
+            .find_map(|r| match *r {
+                DiffRow::Equal { left, right } if d.left_lines[left] == "def f100():" => {
+                    Some((d.left_line_number(left), d.right_line_number(right)))
+                }
+                _ => None,
+            })
+            .expect("second hunk context row");
+        assert_eq!(f100, (Some(200), Some(201)));
+        assert_eq!(d.max_right_line_number(), 202);
+        assert_eq!(d.right_gutter_width(), 4);
+        // Find in diff reports a hit in a meta banner once, not twice.
+        let header_hits = d.find_matches("Double f41", SearchOpts::default());
+        assert_eq!(header_hits.len(), 1);
+    }
+
+    /// #964: when lines are inserted at the top of a file, old and new line
+    /// numbers diverge cleanly (e.g. `def price` is left 1, right 4).
+    #[test]
+    fn commit_patch_diff_tracks_diverging_old_and_new_line_numbers() {
+        let raw = concat!(
+            "commit abcdef0\n",
+            "Author: Bob <b@example.com>\n",
+            "\n",
+            "    Extract TAX_RATE\n",
+            "\n",
+            "diff --git a/shop.py b/shop.py\n",
+            "@@ -1,2 +1,5 @@\n",
+            "+TAX_RATE = 0.08\n",
+            "+\n",
+            "+\n",
+            " def price(x):\n",
+            "     return x\n",
+        );
+        let d = DiffData::build_side_by_side_from_git_text(PathBuf::from("shop.py @ abcdef0"), raw);
+        let price = d
+            .rows
+            .iter()
+            .find_map(|r| match *r {
+                DiffRow::Equal { left, right } if d.left_lines[left] == "def price(x):" => {
+                    Some((d.left_line_number(left), d.right_line_number(right)))
+                }
+                _ => None,
+            })
+            .expect("def price row");
+        assert_eq!(price, (Some(1), Some(4)));
+    }
+
+    #[test]
+    fn patch_file_boundaries_zero_ranges_and_combined_signs_follow_the_result() {
+        let raw = concat!(
+            "diff --git a/old b/old\n@@ -4095,1 +0,0 @@\n-bye\n",
+            "diff --git a/new b/new\n@@ -0,0 +1,2 @@\n+hello\n+more\n",
+            "diff --cc src.rs\n@@@ -1,2 -1,2 +78,2 @@@\n -old\n++new\n  context\n"
+        );
+        let d = DiffData::build_side_by_side_from_git_text("branch".into(), raw);
+        assert_eq!(d.left_line_number(2), Some(4095));
+        assert_eq!(d.left_gutter_width(), 5);
+        let number =
+            |text: &str| d.right_line_number(d.right_lines.iter().position(|s| s == text).unwrap());
+        assert_eq!(number("hello"), Some(1));
+        assert_eq!(number(" -old"), None);
+        assert_eq!(number("++new"), Some(78));
+        assert_eq!(number("  context"), Some(79));
+        assert_eq!(parse_hunk_ranges("@@ -1 +oops @@ a +123"), None);
+    }
+
+    #[test]
+    fn patch_jump_ignores_header_like_source_text_and_lands_at_the_number_drawn() {
+        let raw = "diff --git a/file b/file\n@@ -5,3 +82,3 @@\n diff --git a/wrong b/wrong\n @@ -1 +7 @@\n-old\n+new\n";
+        let d = DiffData::build_side_by_side_from_git_text("file".into(), raw);
+        let target = d.jump_target(4, Path::new("/repo")).unwrap();
+        assert_eq!(target.path, PathBuf::from("/repo/file"));
+        assert_eq!(target.line, 84);
     }
 
     /// Selection text and caret helpers handle single-row substrings, multi-row

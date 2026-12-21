@@ -9,7 +9,7 @@ use ratatui::{
 use std::cell::OnceCell;
 
 use crate::highlight::{HiSpan, LangKind};
-use crate::widgets::surface;
+use crate::widgets::{popup_docs, surface};
 
 const MIN_WIDTH: u16 = 20;
 /// Compact tooltips (single-label button hints) shrink to fit their text
@@ -41,6 +41,9 @@ pub struct HoverPopup {
     /// The code language the symbol's signature is coloured in; `None` for
     /// a file croft has no grammar for, whose signature takes the body ink.
     lang: Option<LangKind>,
+    /// Only the server's Markdown is replaced with formatted rows.
+    /// A diagnostic above it keeps all its original punctuation.
+    markdown: Option<(usize, Vec<popup_docs::Row>)>,
     /// What each line is on a `surfaces` card, read the first time one is
     /// painted, so a frame neither re-reads the hover nor re-highlights its
     /// signature (and a boxed theme never pays for either).
@@ -58,20 +61,19 @@ impl HoverPopup {
             last_area: Rect::default(),
             symbol: false,
             lang: None,
+            markdown: None,
             card: OnceCell::new(),
         }
     }
 
-    /// Mark the hover's last section (all of it, or what follows a
-    /// problem's message and the divider) as a language server's account
-    /// of a symbol in a `lang` file. A `surfaces` card then reads it the way
-    /// VS Code lays a hover out: the module path quiet, the signature in
-    /// the code's own colours, a hairline, then the docs. Other popups (a
-    /// problem alone, a debug value, a terminal note) keep the plain ramp.
-    pub fn about_symbol(mut self, lang: Option<LangKind>) -> Self {
+    /// Attach the symbol description to the literal diagnostic prefix.
+    pub fn about_symbol(mut self, lang: Option<LangKind>, doc: &lsp_types::MarkupContent) -> Self {
         self.symbol = true;
         self.lang = lang;
-        self.card = OnceCell::new();
+        if doc.kind == lsp_types::MarkupKind::Markdown {
+            let start = self.lines.len().saturating_sub(doc.value.lines().count());
+            self.markdown = Some((start, popup_docs::parse(doc, self.theme, lang)));
+        }
         self
     }
 
@@ -137,27 +139,43 @@ impl HoverPopup {
     pub fn set_text(&mut self, text: &str) {
         let following = self.scroll >= self.max_scroll(self.last_area);
         self.lines = text.lines().map(str::to_string).collect();
+        self.markdown = None;
         self.card = OnceCell::new();
         if following {
             self.scroll = u16::MAX;
         }
     }
 
+    /// Style the diagnostic and the symbol independently, at the final
+    /// inner width for rule placement.
+    fn body_lines(&self, inner_w: u16) -> Vec<Line<'_>> {
+        let plain = match &self.markdown {
+            Some((start, _)) => &self.lines[..*start],
+            None => &self.lines,
+        };
+        let mut lines = if let Some(t) = crate::theme::tones(self.theme) {
+            let roles = self.card.get_or_init(|| {
+                read_card(plain, self.symbol && self.markdown.is_none(), self.lang)
+            });
+            card_lines(plain, roles, t, inner_w)
+        } else {
+            plain.iter().map(|l| Line::from(l.as_str())).collect()
+        };
+        if let Some((_, rows)) = &self.markdown {
+            lines.extend(rows.iter().map(|r| r.line(self.theme, inner_w)));
+        }
+        lines
+    }
+
     /// The body, wrapped as it is drawn; `area_for` measures this same
     /// paragraph, so the box always has the rows the text takes.
-    fn paragraph(&self) -> Paragraph<'_> {
-        let text = Text::from(
-            self.lines
-                .iter()
-                .map(|l| Line::from(l.as_str()))
-                .collect::<Vec<_>>(),
-        );
-        Paragraph::new(text).wrap(Wrap { trim: false })
+    fn paragraph(&self, inner_w: u16) -> Paragraph<'_> {
+        Paragraph::new(Text::from(self.body_lines(inner_w))).wrap(Wrap { trim: false })
     }
 
     /// Rows the text takes once wrapped to `inner_w` cells.
     fn wrapped_rows(&self, inner_w: u16) -> u16 {
-        let rows = self.paragraph().line_count(inner_w.max(1));
+        let rows = self.paragraph(inner_w).line_count(inner_w.max(1));
         u16::try_from(rows).unwrap_or(u16::MAX)
     }
 
@@ -179,9 +197,9 @@ impl HoverPopup {
     }
 
     fn content_width(&self) -> u16 {
-        self.lines
+        self.body_lines(1)
             .iter()
-            .map(|l| l.chars().count() as u16)
+            .map(|l| u16::try_from(l.width()).unwrap_or(u16::MAX))
             .max()
             .unwrap_or(0)
     }
@@ -195,7 +213,8 @@ impl HoverPopup {
         let width = self
             .content_width()
             .saturating_add(2)
-            .clamp(min_width, MAX_WIDTH);
+            .clamp(min_width, MAX_WIDTH)
+            .min(viewport.width);
         let inner_w = width.saturating_sub(2).max(1);
         let max_body = (viewport.height / 2).max(MAX_HEIGHT);
         let body = self.wrapped_rows(inner_w).clamp(1, max_body);
@@ -245,7 +264,7 @@ impl Widget for &HoverPopup {
         let max = self.max_scroll(area);
         let scroll = self.scroll.min(max);
         let para = self
-            .paragraph()
+            .paragraph(area.width.saturating_sub(2))
             .block(block)
             .style(Style::default().fg(self.theme.ui(Color::Rgb(0xd0, 0xd6, 0xe0))))
             .scroll((scroll, 0));
@@ -282,11 +301,8 @@ impl HoverPopup {
             .style(Style::default().bg(t.raised()));
         let max = self.max_scroll(area);
         let scroll = self.scroll.min(max);
-        let roles = self
-            .card
-            .get_or_init(|| read_card(&self.lines, self.symbol, self.lang));
-        let para = Paragraph::new(Text::from(card_lines(&self.lines, roles, t, inner_w)))
-            .wrap(Wrap { trim: false })
+        let para = self
+            .paragraph(inner_w)
             .block(block)
             .style(Style::default().fg(t.text()))
             .scroll((scroll, 0));
@@ -369,7 +385,7 @@ fn is_blank(line: &str) -> bool {
 /// signature (`wordcount`, `core::str`, `std::collections::hash_map`): one
 /// word of identifier characters joined by `::`, `.` or `/`. A signature
 /// always has a space or a bracket, so it never passes.
-fn is_path_line(line: &str) -> bool {
+pub(super) fn is_path_line(line: &str) -> bool {
     let l = line.trim();
     !l.is_empty()
         && l.chars()
@@ -379,7 +395,7 @@ fn is_path_line(line: &str) -> bool {
 /// How the lines of a hover read on a `surfaces` card. Every section but a
 /// symbol's (a problem's message, a debug value, a note) is a headline and
 /// prose, its fenced code in the body ink; with `symbol`, the last section
-/// (after the last divider) is read by [`read_symbol`].
+/// (after the last divider) is read by [`read_plain_symbol`].
 fn read_card(lines: &[String], symbol: bool, lang: Option<LangKind>) -> Vec<CardLine> {
     let symbol_from = if symbol {
         lines
@@ -409,19 +425,8 @@ fn read_card(lines: &[String], symbol: bool, lang: Option<LangKind>) -> Vec<Card
             CardLine::Prose
         });
     }
-    out.extend(read_symbol(&lines[symbol_from..], lang));
+    out.extend(read_plain_symbol(&lines[symbol_from..], lang));
     out
-}
-
-/// A language server's hover about a symbol, read as path, signature and
-/// docs: Markdown when it has code fences, else the plain text croft asks
-/// servers for (it declares no Markdown hover support).
-fn read_symbol(lines: &[String], lang: Option<LangKind>) -> Vec<CardLine> {
-    if lines.iter().any(|l| is_fence(l)) {
-        read_fenced_symbol(lines, lang)
-    } else {
-        read_plain_symbol(lines, lang)
-    }
 }
 
 /// A plain-text symbol hover. Servers lay it out as paragraphs: an
@@ -476,49 +481,6 @@ fn read_plain_symbol(lines: &[String], lang: Option<LangKind>) -> Vec<CardLine> 
             (docs - gap + gap / 2 - 1, "\u{2581}")
         };
         roles[row] = CardLine::Rule(glyph);
-    }
-    roles
-}
-
-/// A Markdown symbol hover: fenced blocks in their fence's language (the
-/// file's when the fence names none), fence markers faint, `---` a
-/// hairline, the rest prose. A first block of one path-like line followed
-/// straight by another block is the module path.
-fn read_fenced_symbol(lines: &[String], lang: Option<LangKind>) -> Vec<CardLine> {
-    let mut roles = Vec::with_capacity(lines.len());
-    let mut open: Option<(usize, Option<LangKind>)> = None;
-    let mut blocks: Vec<(usize, usize, Option<LangKind>)> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        let trimmed = l.trim_start();
-        if let Some(info) = trimmed.strip_prefix("```") {
-            match open.take() {
-                Some((start, kind)) => blocks.push((start, i, kind)),
-                None => open = Some((i + 1, crate::highlight::lang_for_fence(info).or(lang))),
-            }
-            roles.push(CardLine::Fence);
-        } else if open.is_some() {
-            roles.push(CardLine::Code(Vec::new()));
-        } else if matches!(trimmed.trim_end(), "---" | "***" | "___") {
-            roles.push(CardLine::Rule("\u{2500}"));
-        } else {
-            roles.push(CardLine::Prose);
-        }
-    }
-    // A fence left open runs to the end of the hover.
-    if let Some((start, kind)) = open {
-        blocks.push((start, lines.len(), kind));
-    }
-    for &(start, end, kind) in &blocks {
-        for (i, spans) in (start..end).zip(highlight_block(&lines[start..end], kind)) {
-            roles[i] = CardLine::Code(spans);
-        }
-    }
-    if let [(start, end, _), (next, _, _), ..] = blocks[..]
-        && end - start == 1
-        && is_path_line(&lines[start])
-        && lines[end + 1..next - 1].iter().all(|l| is_blank(l))
-    {
-        roles[start] = CardLine::Path;
     }
     roles
 }
@@ -847,11 +809,11 @@ mod tests {
         assert!(nbottom.contains(" ↓ 24 "), "got {nbottom:?}");
     }
 
-    /// `read_card` classifies plain-text and fenced Markdown symbol hovers into
+    /// `read_card` classifies plain-text symbol hovers into
     /// path, highlighted signature, hairline rule, and prose, while keeping
     /// non-symbol sections (and diagnostics above a divider) on the plain ramp.
     #[test]
-    fn read_card_classifies_plain_and_fenced_symbol_hovers() {
+    fn read_card_classifies_plain_symbol_hovers_and_literal_tooltips() {
         let roles = read_card(&lines(RA_HOVER), true, Some(LangKind::Rust));
         assert!(matches!(roles[0], CardLine::Path));
         assert!(matches!(roles[1], CardLine::Prose));
@@ -892,15 +854,6 @@ mod tests {
         let fenced = format!(
             "Error: bad\n{DIVIDER}\n```rust\nwordcount\n```\n\n```rust\nfn f() -> u8\n```\n---\nDocs."
         );
-        let roles = read_card(&lines(&fenced), true, None);
-        assert!(matches!(roles[0], CardLine::Headline));
-        assert!(matches!(roles[1], CardLine::Divider));
-        assert!(matches!(roles[2], CardLine::Fence));
-        assert!(matches!(roles[3], CardLine::Path));
-        assert!(matches!(&roles[7], CardLine::Code(spans) if !spans.is_empty()));
-        assert!(matches!(roles[9], CardLine::Rule("\u{2500}")));
-        assert!(matches!(roles[10], CardLine::Prose));
-
         // Without `about_symbol` the same text keeps the plain ramp.
         let roles = read_card(&lines(&fenced), false, None);
         assert!(matches!(roles[2], CardLine::Fence));
@@ -977,6 +930,46 @@ mod tests {
         assert_eq!(row_text(&buf, area, area.y), "#########", "row above kept");
     }
 
+    /// #1027: the rows measured for both the box and the card are the
+    /// rendered rows. Only the Markdown part loses its punctuation.
+    #[test]
+    fn markdown_signature_and_jsdoc_share_the_rendered_height_on_both_themes() {
+        use ratatui::style::Modifier;
+        let doc = lsp_types::MarkupContent {
+            kind: lsp_types::MarkupKind::Markdown,
+            value: "```typescript\nclass Cart {}\n```\n\n*@param* `lines` **items** [docs](https://example.org)".into(),
+        };
+        for theme in [loch(), crate::theme::Theme::from_id("black")] {
+            let mut p = HoverPopup::new(format!("Error: `*a*`\n{DIVIDER}\n{}", doc.value), (3, 12));
+            p.theme = theme;
+            let p = p.about_symbol(None, &doc);
+            let (area, buf) = painted(&p, VP);
+            assert_eq!(area.height, 7);
+            assert_eq!(p.max_scroll(area), 0);
+            let (x, y) = (area.x + 1, area.y + 1);
+            assert!(row_text(&buf, area, y).contains("Error: `*a*`"));
+            assert!(row_text(&buf, area, y + 2).contains("class Cart {}"));
+            assert_ne!(
+                buf[(x, y + 2)].fg,
+                buf[(x + 6, y + 2)].fg,
+                "use the fence grammar"
+            );
+            assert!(row_text(&buf, area, y + 3).contains("────────"));
+            let y = y + 4;
+            let docs = row_text(&buf, area, y);
+            assert!(docs.contains("@param lines items docs"), "{docs:?}");
+            for (word, modifier) in [
+                ("@param", Modifier::ITALIC),
+                ("lines", Modifier::BOLD),
+                ("items", Modifier::BOLD),
+                ("docs", Modifier::UNDERLINED),
+            ] {
+                let col = docs[..docs.find(word).unwrap()].chars().count() as u16;
+                assert!(buf[(area.x + col, y)].modifier.contains(modifier), "{word}");
+            }
+        }
+    }
+
     /// Croft Loch: a symbol hover's card inks the path muted, colours the
     /// signature as code, rules a hairline in the rim one cell short of the
     /// card's width, and sets the docs in the prose ink; its size is what
@@ -985,7 +978,13 @@ mod tests {
     fn croft_loch_symbol_hover_is_typeset() {
         let theme = loch();
         let t = crate::theme::tones(theme).unwrap();
-        let mut p = HoverPopup::new(RA_HOVER.into(), (10, 20)).about_symbol(Some(LangKind::Rust));
+        let mut p = HoverPopup::new(RA_HOVER.into(), (10, 20)).about_symbol(
+            Some(LangKind::Rust),
+            &lsp_types::MarkupContent {
+                kind: lsp_types::MarkupKind::PlainText,
+                value: RA_HOVER.into(),
+            },
+        );
         p.theme = theme;
         let plain = HoverPopup::new(RA_HOVER.into(), (10, 20));
         let (area, buf) = painted(&p, VP);
