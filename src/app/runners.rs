@@ -502,19 +502,35 @@ impl App {
             changed = true;
         }
         if self.testing.watch.scope().is_none() {
+            self.test_watch_runner_retry_at = None;
             return changed;
         }
         // Only a due rerun needs the runner looked up: that lookup reads the
         // runner manifests, and this runs on every pass of the main loop
         // while a watch is on (#1841).
         let now = std::time::Instant::now();
-        if self.testing.watch.due_at().is_none_or(|due| now < due) {
+        let Some(due) = self.testing.watch.due_at() else {
+            self.test_watch_runner_retry_at = None;
+            return changed;
+        };
+        if now < due {
             return changed;
         }
-        let busy = self.testing.is_busy()
-            || crate::testing::worker::runner_for(&self.extensions_dir(), &self.active_test_root)
-                .is_none();
-        let Some(scope) = self.testing.watch.take_due(now, busy) else {
+        if self.testing.is_busy()
+            || self
+                .test_watch_runner_retry_at
+                .is_some_and(|retry| now < retry)
+        {
+            return changed;
+        }
+        if crate::testing::worker::runner_for(&self.extensions_dir(), &self.active_test_root)
+            .is_none()
+        {
+            self.test_watch_runner_retry_at = Some(now + Duration::from_secs(1));
+            return changed;
+        }
+        self.test_watch_runner_retry_at = None;
+        let Some(scope) = self.testing.watch.take_due(now, false) else {
             return changed;
         };
         match scope {
