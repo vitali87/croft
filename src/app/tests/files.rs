@@ -2720,24 +2720,38 @@ fn adding_or_editing_editorconfig_updates_already_open_tabs() {
     app.editor.open_in_new_tab(&report).unwrap();
     assert_eq!(app.editor.indent_style().label(), "Spaces: 4");
 
-    // 1. Add `.editorconfig` externally: polling watches ancestor `.editorconfig`
-    //    paths, and switching tabs immediately picks up the new rules.
+    // 1. Pre-first-frame sync skips statting ancestor `.editorconfig` paths;
+    //    post-first-frame sync baselines them separately from open files.
     let ec = tmp.path().join(".editorconfig");
-    app.sync_open_file_poll_mtime();
-    let polled = app.polled_open_file_paths();
+    app.sync_open_file_poll_mtime_with_pending(true);
+    assert!(
+        app.fs_watch.editorconfig_baseline_is_empty(),
+        "must not stat ancestor .editorconfig before first frame"
+    );
+    app.sync_open_file_poll_mtime_with_pending(false);
+    let polled = app.polled_editorconfig_paths();
     assert!(
         polled.contains(&ec),
-        "polled paths should include ancestor .editorconfig: {polled:?}"
+        "polled editorconfig paths should include ancestor .editorconfig: {polled:?}"
+    );
+    assert!(
+        !app.polled_open_file_paths().contains(&ec),
+        "unopened .editorconfig stays out of open-file poll paths"
     );
     std::fs::write(
         &ec,
         "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\n[*.py]\nindent_style = space\nindent_size = 2\n",
     )
     .unwrap();
+    // An unrelated open-file reload (as happens when a watched file changes at
+    // the same time as an unwatched ancestor `.editorconfig`) must not wipe
+    // the pending `.editorconfig` diff before the poll observes it.
+    std::fs::write(&cart, "def cart():\n    sku = 9\n").unwrap();
+    assert!(app.reload_open_file_after_external_change());
     app.fs_watch.force_poll_due();
     assert!(
         app.poll_filesystem_changes(),
-        "external .editorconfig creation must refresh open tabs and request redraw"
+        "external .editorconfig creation must refresh open tabs even after an unrelated file reload"
     );
     assert_eq!(app.editor.indent_style().label(), "Spaces: 2");
     assert!(app.editor.select(0));

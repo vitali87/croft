@@ -399,17 +399,6 @@ impl App {
                     .as_deref()
                     .and_then(crate::widgets::editor::sqlite_wal_path)
             });
-        // Watch ancestor `.editorconfig` files for open tabs so creating,
-        // editing, or deleting one reaches open tabs even on unwatched
-        // boundary directories (#992).
-        let mut editorconfigs = std::collections::BTreeSet::new();
-        for p in &paths {
-            for dir in p.ancestors().skip(1) {
-                if !editorconfigs.insert(dir.join(".editorconfig")) {
-                    break;
-                }
-            }
-        }
         paths.extend(wal);
         // Only the left path lives in Editor.path for a two-file diff.
         paths.extend(
@@ -423,8 +412,22 @@ impl App {
                 })
                 .cloned(),
         );
-        paths.extend(editorconfigs);
         paths
+    }
+
+    /// Ancestor `.editorconfig` paths for open tabs, polled separately from
+    /// open files so ordinary file reloads never wipe pending config diffs
+    /// and startup skips statting them before the first frame (#992).
+    pub(super) fn polled_editorconfig_paths(&self) -> Vec<PathBuf> {
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in self.open_tab_paths() {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
+        editorconfigs.into_iter().collect()
     }
 
     /// Every file backing an open tab, across all editor groups. The poll
@@ -618,7 +621,8 @@ impl App {
             return false;
         }
         let open_paths = self.polled_open_file_paths();
-        let poll = self.fs_watch.poll(&mut self.tree, &open_paths);
+        let ec_paths = self.polled_editorconfig_paths();
+        let poll = self.fs_watch.poll(&mut self.tree, &open_paths, &ec_paths);
         // Any directory change can also be a write to a file open in some
         // tab (background or active), so sweep all tabs whenever the poll
         // saw activity, not only when the active file's own stat moved.

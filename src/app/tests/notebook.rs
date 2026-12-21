@@ -222,6 +222,76 @@ fn notebook_with_kernel(
     (tmp, app, path, kernel_tx, started)
 }
 
+/// #971: a flood is split across ticks, but Save, a raw edit and the
+/// rendered view all agree on the output already received.
+#[test]
+fn notebook_streams_in_bounded_batches_and_saves_between_them() {
+    use crate::notebook_kernel::{Event, code_cells};
+    let (_tmp, mut app, path, kernel, _started) = notebook_with_kernel("python3");
+    app.run_notebook_cells(code_cells(NOTEBOOK_355));
+    kernel
+        .send(Event::Ready {
+            kernel: "python3".into(),
+            display: "Python 3".into(),
+        })
+        .unwrap();
+    for n in 0..5_000 {
+        kernel.send(Event::Output {
+            id: "0-1".into(),
+            output: serde_json::json!({"output_type":"stream","name":"stdout","text":format!("{n}\n")}),
+        }).unwrap();
+    }
+    kernel
+        .send(Event::Done {
+            id: "0-1".into(),
+            execution_count: Some(1),
+            status: "ok".into(),
+        })
+        .unwrap();
+    let before = app.editor.edit_seq;
+    assert!(app.poll_notebook_kernels());
+    assert_eq!(app.editor.edit_seq, before + 1, "one edit for a burst");
+    assert_eq!(app.editor.notebook_running, [0]);
+    let preview = app.editor.markdown_preview.as_ref().unwrap();
+    assert_eq!(preview.built_seq, app.editor.edit_seq);
+    assert!(
+        preview.lines.len() < 550,
+        "rendering is capped independently of storage"
+    );
+    app.save();
+    let mut mid: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let partial = mid["cells"][0]["outputs"][0]["text"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!((1..5_000).contains(&partial));
+    // Change the buffer while more results are queued. Reusing the old
+    // parsed JSON here would silently undo this edit.
+    app.editor.markdown_preview = None;
+    mid["metadata"]["owner"] = serde_json::json!("Ada");
+    app.editor.replace_all_lines(vec![mid.to_string()]);
+    for _ in 0..10 {
+        if app.editor.notebook_running.is_empty() {
+            break;
+        }
+        assert!(app.poll_notebook_kernels());
+    }
+    assert!(app.editor.notebook_running.is_empty());
+    assert!(app.editor.markdown_preview.is_none(), "raw view stays raw");
+    app.save();
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["metadata"]["owner"], "Ada");
+    assert_eq!(doc["cells"][0]["execution_count"], 1);
+    let outputs = doc["cells"][0]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    let lines = outputs[0]["text"].as_array().unwrap();
+    assert_eq!(lines.len(), 5_000);
+    for (n, line) in lines.iter().enumerate() {
+        assert_eq!(line.as_str().unwrap(), format!("{n}\n"));
+    }
+}
+
 fn installed_kernels() -> Vec<crate::notebook_kernel::KernelSpec> {
     vec![
         crate::notebook_kernel::KernelSpec {

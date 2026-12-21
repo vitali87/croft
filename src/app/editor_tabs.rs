@@ -860,6 +860,7 @@ impl App {
         for group in self.editor_layout.all_groups_mut(&mut self.editor) {
             changed |= group.refresh_editorconfig_all();
         }
+        self.sync_editorconfig_poll_mtimes();
         changed
     }
 
