@@ -187,6 +187,12 @@ pub(super) fn open(app: &mut App, p: Popup) -> Option<std::os::unix::net::UnixSt
             assert!(app.drain_hook_requests(), "the proposal must arrive");
             return Some(hook);
         }
+        Popup::ShortcutCapture => {
+            app.shortcut_capture = Some(ShortcutCapture::Recording {
+                cmd: crate::widgets::command_palette::Command::TransformUpper,
+                since: std::time::Instant::now(),
+            });
+        }
         Popup::TerminalWarning => app.pending_terminal_warning = true,
         Popup::MessageCard => app.show_error_card("Error", "it broke"),
     }
@@ -227,6 +233,7 @@ pub(super) fn close(app: &mut App, p: Popup) {
             app.approval_ui = None;
             app.approvals.clear();
         }
+        Popup::ShortcutCapture => app.shortcut_capture = None,
         Popup::TerminalWarning => app.pending_terminal_warning = false,
         Popup::MessageCard => app.message_card = None,
     }
@@ -416,6 +423,7 @@ fn painter(p: Popup) -> &'static str {
         Popup::ShortcutsModal => "render_shortcuts_modal",
         Popup::ConnectDialog => "render_connect_dialog",
         Popup::Approval => "render_approval_popup",
+        Popup::ShortcutCapture => "render_shortcut_capture",
         Popup::TerminalWarning => "render_terminal_warning",
         Popup::MessageCard => "render_message_card",
     }
@@ -771,10 +779,14 @@ fn land(
 }
 
 /// The places where pasting `zx` and typing it end up differently. The
-/// startup warning, which takes the first key to close itself, drops a paste
-/// whole: there, a paste must change nothing, as typing nothing does.
+/// startup warning and shortcut capture prompt, which take the first key to
+/// close themselves, drop a paste whole: there, a paste must change nothing,
+/// as typing nothing does.
 fn paste_differs_from_typing(popups: &[Popup], behind: Pane) -> Vec<String> {
-    let typing = if popups.last() == Some(&Popup::TerminalWarning) {
+    let typing = if matches!(
+        popups.last(),
+        Some(Popup::TerminalWarning | Popup::ShortcutCapture)
+    ) {
         ""
     } else {
         "zx"

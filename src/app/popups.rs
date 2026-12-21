@@ -54,6 +54,8 @@ pub(super) enum Popup {
     ConnectDialog,
     /// An agent's edit proposal.
     Approval,
+    /// Recording or confirming a keyboard shortcut.
+    ShortcutCapture,
     /// The unsupported-terminal warning at startup.
     TerminalWarning,
     /// A long message, an error above all, shown whole.
@@ -63,7 +65,7 @@ pub(super) enum Popup {
 impl Popup {
     /// Every pop-up, in the order the frame paints them. Nothing reads the
     /// order yet.
-    pub(super) const ALL: [Popup; 30] = [
+    pub(super) const ALL: [Popup; 31] = [
         Popup::Prompt,
         Popup::LocalOpenConfirm,
         Popup::DiscardConfirm,
@@ -92,6 +94,7 @@ impl Popup {
         Popup::ShortcutsModal,
         Popup::ConnectDialog,
         Popup::Approval,
+        Popup::ShortcutCapture,
         Popup::TerminalWarning,
         Popup::MessageCard,
     ];
@@ -127,6 +130,7 @@ impl Popup {
             Popup::ShortcutsModal => app.shortcuts_modal.is_some(),
             Popup::ConnectDialog => app.connect_dialog.is_some(),
             Popup::Approval => app.approval_ui.is_some(),
+            Popup::ShortcutCapture => app.shortcut_capture.is_some(),
             Popup::TerminalWarning => app.pending_terminal_warning,
             Popup::MessageCard => app.message_card.is_some(),
         }
@@ -169,6 +173,7 @@ impl Popup {
             | Popup::LossySaveConfirm
             | Popup::SettingsEditor
             | Popup::Approval
+            | Popup::ShortcutCapture
             | Popup::TerminalWarning
             | Popup::MessageCard => false,
         }
