@@ -3286,10 +3286,7 @@ impl App {
                     self.status = String::from("Workspace roots cannot be renamed");
                     return false;
                 }
-                let root = self
-                    .roots
-                    .owning_root(&old)
-                    .unwrap_or(self.workspace_root());
+                let root = self.roots.owning_root(&old).unwrap_or(&parent);
                 match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
                         self.status = format!("Renamed to {}", self.status_path(&new_path));
