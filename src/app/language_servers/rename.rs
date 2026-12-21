@@ -68,6 +68,7 @@ impl App {
             label: format!("Rename Symbol '{word}'"),
             buffer: word,
             caret: usize::MAX,
+            anchor: Some(0),
             kind: PromptKind::RenameSymbol { path, row, col },
             target_dir: PathBuf::new(),
             error: None,
@@ -173,6 +174,7 @@ impl App {
             label: format!("Rename Symbol '{word}'"),
             buffer: word,
             caret: usize::MAX,
+            anchor: Some(0),
             kind: PromptKind::RenameSymbol { path, row, col },
             target_dir: PathBuf::new(),
             error: None,
@@ -191,7 +193,17 @@ impl App {
         ) else {
             return false;
         };
-        self.land_rename(reply.edits);
+        if let Some(ops) = reply.ops {
+            let baseline = std::mem::take(&mut self.rename_baseline);
+            self.submit_server_edit(
+                reply.server,
+                Some(String::from("Rename")),
+                ops,
+                server_edits::EditOrigin::Rename { baseline },
+            );
+        } else {
+            self.land_rename(reply.edits);
+        }
         true
     }
 

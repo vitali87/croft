@@ -555,6 +555,7 @@ fn review_boxes_render_clamp_walk_ignore_and_follow_rename() {
         label: String::from("Rename a.rs"),
         buffer: String::from("renamed.rs"),
         caret: usize::MAX,
+        anchor: None,
         kind: super::PromptKind::Rename(a.clone()),
         target_dir: tmp.path().to_path_buf(),
         error: None,
