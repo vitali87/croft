@@ -1196,6 +1196,42 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     assert!(!ws3.cell((2u32, 3u32)).unwrap().is_formula());
     assert_eq!(ws3.cell((2u32, 3u32)).unwrap().value(), "8");
 
+    // Undo across the confirmed save and save again: restores the real <f>
+    // formula instead of writing the cached number or a plain "=SUM(B2)" string.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    assert_eq!(
+        app.editor.sheet.as_ref().unwrap().sheets[0].cell(1, 1),
+        "=SUM(B2)"
+    );
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty, "restored formula saved: {}", app.status);
+    let book4 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let ws4 = book4.sheet_by_name("Sheet1").unwrap();
+    let restored = ws4.cell((2u32, 3u32)).unwrap();
+    assert!(restored.is_formula(), "cell must be a formula again");
+    assert_eq!(restored.formula(), "SUM(B2)");
+
+    // Redoing back to 8 sees the restored formula on disk and requires fresh consent.
+    app.handle_sheet_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(
+        app.editor.dirty,
+        "overwriting restored formula must prompt again: {}",
+        app.status
+    );
+    assert!(app.status.contains("formula"), "{}", app.status);
+    app.handle_key(key(KeyCode::Char('s'), KeyModifiers::SUPER))
+        .unwrap();
+    assert!(!app.editor.dirty);
+    let book5 = umya_spreadsheet::reader::xlsx::read(&p).unwrap();
+    let ws5 = book5.sheet_by_name("Sheet1").unwrap();
+    assert!(!ws5.cell((2u32, 3u32)).unwrap().is_formula());
+    assert_eq!(ws5.cell((2u32, 3u32)).unwrap().value(), "8");
+
     // #1141: committing an xlsx cell by clicking another cell persists on save.
     let (_tmp2, p2, mut app) = prices_xlsx_app();
     app.handle_sheet_key(key(KeyCode::Right, KeyModifiers::NONE));
@@ -1207,6 +1243,70 @@ fn xlsx_grid_editing_click_commit_and_formula_consent() {
     assert_eq!(xlsx_value(&p2, 2, 2), "5", "{}", app.status);
     assert!(app.status.ends_with("(1 cell)"), "{}", app.status);
     assert!(!app.editor.dirty);
+}
+
+#[test]
+fn xlsx_undo_across_saved_overwrite_restores_uncached_and_shared_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::sheet::tests::formatted_report_with_grid(
+        dir.path(),
+        "formulas.xlsx",
+        false,
+        "",
+        Some(
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Calc</t></is></c></row>
+        <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f t="shared" ref="B2:B3" si="0">A2*2</f><v>10</v></c></row>
+        <row r="3"><c r="A3"><v>7</v></c><c r="B3"><f t="shared" si="0"/><v>14</v></c></row>
+        <row r="4"><c r="A4"><v>9</v></c><c r="B4"><f>SUM(A2:A4)</f></c></row>
+        </sheetData></worksheet>"#,
+        ),
+    );
+    let mut app = App::new(dir.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+
+    // Overwrite shared dependent B3 (body row 1, col 1) and uncached formula B4 (body row 2, col 1).
+    {
+        let data = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (data.cur_row, data.cur_col) = (1, 1);
+    }
+    type_into_sheet(&mut app, "99");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    {
+        let data = &mut app.editor.sheet.as_mut().unwrap().sheets[0];
+        (data.cur_row, data.cur_col) = (2, 1);
+    }
+    type_into_sheet(&mut app, "123");
+    app.handle_sheet_key(key(KeyCode::Enter, KeyModifiers::NONE));
+
+    // Confirm overwrite with two direct saves.
+    app.save();
+    assert!(app.editor.dirty && app.status.contains("formula"));
+    app.save();
+    assert!(!app.editor.dirty, "{}", app.status);
+
+    let overwritten = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let ws = overwritten.sheet_by_name("Report").unwrap();
+    assert!(!ws.cell((2u32, 3u32)).unwrap().is_formula());
+    assert_eq!(ws.cell((2u32, 3u32)).unwrap().value(), "99");
+    assert!(!ws.cell((2u32, 4u32)).unwrap().is_formula());
+    assert_eq!(ws.cell((2u32, 4u32)).unwrap().value(), "123");
+
+    // Undo both overwrites and save: both cells become real formulas again.
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    app.handle_sheet_key(key(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert!(app.editor.dirty);
+    app.save();
+    assert!(!app.editor.dirty, "{}", app.status);
+
+    let restored = umya_spreadsheet::reader::xlsx::read(&path).unwrap();
+    let ws = restored.sheet_by_name("Report").unwrap();
+    let b3 = ws.cell((2u32, 3u32)).unwrap();
+    assert!(b3.is_formula(), "shared dependent must be restored as <f>");
+    assert_eq!(b3.formula(), "A3*2");
+    let b4 = ws.cell((2u32, 4u32)).unwrap();
+    assert!(b4.is_formula(), "uncached formula must be restored as <f>");
+    assert_eq!(b4.formula(), "SUM(A2:A4)");
 }
 
 /// #177 / #578: opening CSV/TSV sheets from Explorer (Enter or single-click)

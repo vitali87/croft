@@ -1,7 +1,7 @@
 //! Undo for one open grid (#1037). Entries retain changed values or row
 //! permutations, never full sheet snapshots.
 
-use super::{SheetData, SheetKind, SheetView};
+use super::{SavedFormula, SheetData, SheetKind, SheetView};
 use std::collections::VecDeque;
 
 pub(crate) enum StructureEdit {
@@ -39,6 +39,7 @@ enum Change {
     Cell {
         shown: String,
         raw: Option<String>,
+        formula: Option<SavedFormula>,
         row_len: usize,
     },
     InsertRow(usize),
@@ -131,13 +132,18 @@ impl SheetView {
         let row_len = data.rows.get(r)?.len();
         let shown = data.cell(r, c).to_owned();
         let raw = data.raw_values.get(&(r, c)).cloned();
-        let cost = shown.len() + raw.as_ref().map_or(0, String::len) + value.len();
+        let formula = data.formulas.get(&(r, c)).cloned();
+        let cost = shown.len()
+            + raw.as_ref().map_or(0, String::len)
+            + formula.as_ref().map_or(0, SavedFormula::byte_len)
+            + value.len();
         data.set_cell(r, c, value);
         self.remember(
             (r, c),
             Change::Cell {
                 shown,
                 raw,
+                formula,
                 row_len,
             },
             cost,
@@ -243,6 +249,44 @@ impl SheetView {
         }
     }
 
+    /// An XLSX save replaced a formula cell on disk. Attach its original
+    /// `<f>` definition to the clean-side history step so undoing across the
+    /// save and saving again restores the formula instead of a constant or
+    /// inline string.
+    pub(crate) fn record_overwritten_formula(
+        &mut self,
+        cell: (usize, usize, usize),
+        saved: SavedFormula,
+    ) {
+        let display = super::formula_display(&saved.text);
+        for step in self.history.undo.iter_mut().chain(&mut self.history.redo) {
+            if !step.pending
+                && (step.sheet, step.before.0, step.before.1) == cell
+                && let Change::Cell {
+                    shown,
+                    raw,
+                    formula,
+                    ..
+                } = &mut step.change
+            {
+                let old_len = formula.as_ref().map_or(0, SavedFormula::byte_len);
+                let new_len = saved.byte_len();
+                step.cost = step.cost.saturating_sub(old_len).saturating_add(new_len);
+                self.history.bytes = self
+                    .history
+                    .bytes
+                    .saturating_sub(old_len)
+                    .saturating_add(new_len);
+                *shown = display.clone();
+                *raw = None;
+                *formula = Some(saved.clone());
+            }
+        }
+        while self.history.undo.len() > 1 && self.history.bytes > MAX_BYTES {
+            self.history.bytes -= self.history.undo.pop_front().unwrap().cost;
+        }
+    }
+
     /// Undo first cancels an unfinished entry. An existing redo never
     /// overwrites a cell being typed.
     pub(crate) fn step_history(&mut self, redo: bool) -> bool {
@@ -293,6 +337,7 @@ impl Step {
             Change::Cell {
                 shown,
                 raw,
+                formula,
                 row_len,
             } => {
                 let row = &mut data.rows[r];
@@ -308,6 +353,11 @@ impl Step {
                     data.raw_values.insert((r, c), value);
                 }
                 *raw = current;
+                let current_formula = data.formulas.remove(&(r, c));
+                if let Some(saved) = formula.take() {
+                    data.formulas.insert((r, c), saved);
+                }
+                *formula = current_formula;
             }
             Change::InsertRow(at) => {
                 if redo {

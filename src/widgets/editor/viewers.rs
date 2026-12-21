@@ -2156,8 +2156,25 @@ impl Editor {
                     let display = crate::sheet::formula_display(formula);
                     shown.entry(si).or_default().push((row, c, display));
                 }
+                let mut overwritten = Vec::new();
+                for (sheet_name, row_1based, col_1based, formula) in report.overwritten_formulas {
+                    let Some(&si) = index.get(sheet_name.as_str()) else {
+                        continue;
+                    };
+                    let (top, left) = view.sheets[si].origin;
+                    let (Some(r), Some(c)) = (
+                        row_1based.checked_sub(top + 2).map(|v| v as usize),
+                        col_1based.checked_sub(left + 1).map(|v| v as usize),
+                    ) else {
+                        continue;
+                    };
+                    overwritten.push(((si, r, c), formula));
+                }
                 for (cell, formula) in skipped {
                     view.refresh_undo_formula(cell, formula);
+                }
+                for (cell, formula) in overwritten {
+                    view.record_overwritten_formula(cell, formula);
                 }
                 for (si, cells) in shown {
                     view.sheets[si].set_cells(cells);
