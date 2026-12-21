@@ -39,6 +39,15 @@ pub(super) struct TextStyle {
 }
 
 impl TextStyle {
+    pub(super) fn effective(self) -> [bool; 4] {
+        [
+            self.underline == Some(true),
+            self.strike == Some(true),
+            self.bold == Some(true),
+            self.italic == Some(true),
+        ]
+    }
+
     pub(super) fn over(self, parent: Self) -> Self {
         Self {
             bold: self.bold.or(parent.bold),
@@ -95,6 +104,70 @@ impl TextStyle {
             }
         }
         out.push_str(&raw[lead + text.len()..]);
+    }
+}
+
+/// Buffers contiguous text sharing the same resolved formatting so XML
+/// character references (`R&amp;D`) and adjacent identical-style runs emit a
+/// single pair of Markdown emphasis delimiters instead of splitting them.
+#[derive(Default)]
+pub(super) struct StyledText {
+    out: String,
+    pending_style: TextStyle,
+    pending: String,
+}
+
+impl StyledText {
+    pub(super) fn push(&mut self, style: TextStyle, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        if !self.pending.is_empty() && self.pending_style.effective() != style.effective() {
+            self.flush();
+        }
+        if self.pending.is_empty() {
+            self.pending_style = style;
+        }
+        self.pending.push_str(raw);
+    }
+
+    pub(super) fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending_style.push(&mut self.out, &self.pending);
+            self.pending.clear();
+        }
+    }
+
+    pub(super) fn push_raw(&mut self, raw: &str) {
+        self.flush();
+        self.out.push_str(raw);
+    }
+
+    pub(super) fn push_raw_char(&mut self, ch: char) {
+        self.flush();
+        self.out.push(ch);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.out.is_empty() && self.pending.is_empty()
+    }
+
+    pub(super) fn ends_with(&self, ch: char) -> bool {
+        if !self.pending.is_empty() {
+            self.pending.ends_with(ch)
+        } else {
+            self.out.ends_with(ch)
+        }
+    }
+
+    pub(super) fn flushed_mut(&mut self) -> &mut String {
+        self.flush();
+        &mut self.out
+    }
+
+    pub(super) fn finish(&mut self) -> &str {
+        self.flush();
+        &self.out
     }
 }
 
@@ -403,35 +476,64 @@ pub(super) struct ListItem {
 
 #[derive(Default)]
 pub(super) struct List {
-    // Each child begins where the parent's text starts, including "10. ".
-    levels: Vec<(u32, bool, u32, usize)>,
+    // Active Markdown list nesting: (num_id, ordered, indent_after_marker).
+    levels: Vec<(u32, bool, usize)>,
+    // Persistent numbering counters per (num_id, depth) across interrupting
+    // paragraphs, headings, and tables.
+    counters: std::collections::BTreeMap<(u32, usize), u32>,
+    // Ordered list id closed by `finish()` with no intervening non-list block
+    // yet, so an immediately following ordered list with another id emits a
+    // real Markdown list boundary.
+    ended_ordered_id: Option<u32>,
 }
 
 impl List {
     pub(super) fn push(&mut self, md: &mut String, text: &str, item: Option<ListItem>) {
         let Some(item) = item else {
-            self.finish(md);
+            self.break_block(md);
             md.push_str(text);
             md.push_str("\n\n");
             return;
         };
         let depth = item.depth.min(self.levels.len()).min(8);
         self.levels.truncate(depth + 1);
-        let next = self
-            .levels
-            .get(depth)
-            .filter(|(id, ordered, _, _)| *id == item.id && *ordered == item.ordered)
-            .map_or(item.start, |l| l.2.saturating_add(1))
-            .min(999_999_999);
+        let switched_ordered = item.ordered
+            && self
+                .levels
+                .get(depth)
+                .is_some_and(|&(prev_id, prev_ordered, _)| prev_ordered && prev_id != item.id);
+        let adjacent_ended = self.levels.is_empty()
+            && item.ordered
+            && self.ended_ordered_id.is_some_and(|prev| prev != item.id);
+        self.ended_ordered_id = None;
         self.levels.truncate(depth);
-        let indent = self.levels.last().map_or(0, |l| l.3);
+        let indent = self.levels.last().map_or(0, |l| l.2);
+        if switched_ordered {
+            if depth == 0 {
+                md.push_str("\n<!-- -->\n\n");
+            } else {
+                md.push_str(&" ".repeat(indent));
+                md.push_str("<!-- -->\n");
+            }
+        } else if adjacent_ended {
+            md.push_str("<!-- -->\n\n");
+        }
+        // Advancing a parent level restarts deeper levels of the same list.
+        self.counters
+            .retain(|&(id, d), _| !(id == item.id && d > depth));
         let marker = if item.ordered {
+            let next = self
+                .counters
+                .get(&(item.id, depth))
+                .map_or(item.start, |n| n.saturating_add(1))
+                .min(999_999_999);
+            self.counters.insert((item.id, depth), next);
             format!("{next}. ")
         } else {
             "- ".into()
         };
         self.levels
-            .push((item.id, item.ordered, next, indent + marker.len()));
+            .push((item.id, item.ordered, indent + marker.len()));
         md.push_str(&" ".repeat(indent));
         md.push_str(&marker);
         md.push_str(text);
@@ -439,9 +541,18 @@ impl List {
     }
 
     pub(super) fn finish(&mut self, md: &mut String) {
-        if !self.levels.is_empty() {
+        if let Some(&(id, ordered, _)) = self.levels.first() {
+            self.ended_ordered_id = ordered.then_some(id);
             self.levels.clear();
             md.push('\n');
         }
+    }
+
+    /// Close any open Markdown list before emitting a non-list block (heading,
+    /// paragraph, table) that already separates surrounding lists in Markdown
+    /// while preserving persistent numbering counters for resumed lists.
+    pub(super) fn break_block(&mut self, md: &mut String) {
+        self.finish(md);
+        self.ended_ordered_id = None;
     }
 }

@@ -11,7 +11,7 @@ use quick_xml::events::Event;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use styles::{List, ListItem, Numbering, Paragraph, Styles, TextStyle, attr};
+use styles::{List, ListItem, Numbering, Paragraph, StyledText, Styles, TextStyle, attr};
 
 /// Source cap: these parse fully in memory. This bounds the DECOMPRESSED
 /// bytes a member may yield, which is why it is generous.
@@ -234,6 +234,40 @@ struct Targets {
     links: HashMap<String, String>,
 }
 
+/// Validate and Markdown-escape a hyperlink destination in one pass, stopping
+/// early once the escaped result would exceed `max_len`.
+fn sanitize_link_url(raw: &str, max_len: usize) -> Option<String> {
+    let url = raw.trim();
+    if url.len() > max_len
+        || !(url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("mailto:")
+            || url.starts_with('#'))
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(url.len());
+    for ch in url.chars() {
+        if ch.is_control() {
+            return None;
+        }
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '\\' => out.push_str("%5C"),
+            '|' => out.push_str("%7C"),
+            other => out.push(other),
+        }
+        if out.len() > max_len {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Keep external hyperlinks separate from internal media members.
 fn rel_targets(rels: &str) -> Targets {
     let mut out = Targets::default();
@@ -247,7 +281,9 @@ fn rel_targets(rels: &str) -> Targets {
                     continue;
                 };
                 if attr(&e, dec, b"Type").is_some_and(|t| t.ends_with("/hyperlink")) {
-                    out.links.insert(id, path);
+                    if let Some(safe) = sanitize_link_url(&path, MAX_DOC_BYTES as usize) {
+                        out.links.insert(id, safe);
+                    }
                 } else if attr(&e, dec, b"TargetMode").as_deref() != Some("External") {
                     out.images
                         .insert(id, format!("word/{}", path.trim_start_matches("./")));
@@ -266,44 +302,39 @@ struct Link {
 }
 
 impl Link {
-    fn begin(text: &str, url: &str, budget: &mut usize) -> Option<Self> {
-        // A short relationship ID can repeat a long URL. Once the budget
-        // runs out the visible label stays in the document as ordinary text.
-        let url = url.trim();
-        if url.chars().any(char::is_control)
-            || !(url.starts_with("https://")
-                || url.starts_with("http://")
-                || url.starts_with("mailto:")
-                || url.starts_with('#'))
-        {
-            return None;
-        }
-        let url = url
-            .replace(' ', "%20")
-            .replace('(', "%28")
-            .replace(')', "%29")
-            .replace('<', "%3C")
-            .replace('>', "%3E")
-            .replace('\\', "%5C")
-            .replace('|', "%7C");
+    /// Start a hyperlink from an already-sanitized DOCX relationship target.
+    /// Once `budget` cannot fit `url`, returns immediately in O(1) without
+    /// scanning or allocating.
+    fn begin_prepared(text: &mut StyledText, url: &str, budget: &mut usize) -> Option<Self> {
         *budget = budget.checked_sub(url.len())?;
+        let start = text.flushed_mut().len();
         Some(Self {
-            start: text.len(),
-            url,
+            start,
+            url: url.to_owned(),
         })
     }
 
-    fn finish(self, text: &mut String) {
-        let label = text.split_off(self.start);
+    fn begin(text: &mut StyledText, url: &str, budget: &mut usize) -> Option<Self> {
+        // A short attribute can repeat a long URL. Check remaining budget
+        // before scanning or escaping; once exhausted, keep ordinary text.
+        let url = sanitize_link_url(url, *budget)?;
+        *budget -= url.len();
+        let start = text.flushed_mut().len();
+        Some(Self { start, url })
+    }
+
+    fn finish(self, text: &mut StyledText) {
+        let out = text.flushed_mut();
+        let label = out.split_off(self.start);
         if label.trim().is_empty() {
-            text.push_str(&label);
+            out.push_str(&label);
             return;
         }
-        text.push('[');
-        text.push_str(&label);
-        text.push_str("](");
-        text.push_str(&self.url);
-        text.push(')');
+        out.push('[');
+        out.push_str(&label);
+        out.push_str("](");
+        out.push_str(&self.url);
+        out.push(')');
     }
 }
 
@@ -466,7 +497,7 @@ fn push_cell_text(cell: &mut String, text: &str, limit: Option<usize>) -> bool {
 /// paragraph's text.
 #[derive(Default)]
 struct DocxPara {
-    text: String,
+    text: StyledText,
     style: Paragraph,
     link: Option<Link>,
     /// Active tracked table stack depth (`tables.len()`) when this paragraph
@@ -625,7 +656,7 @@ fn docx_to_md(
                         && !p.text.is_empty()
                         && !p.text.ends_with(' ')
                     {
-                        p.text.push(' ');
+                        p.text.push_raw_char(' ');
                     }
                 }
                 b"p" if is_start => para_stack.push(DocxPara {
@@ -663,7 +694,7 @@ fn docx_to_md(
                         && let Some(id) = attr(e, dec, b"id")
                         && let Some(url) = targets.links.get(&id)
                     {
-                        p.link = Link::begin(&p.text, url, &mut link_budget);
+                        p.link = Link::begin_prepared(&mut p.text, url, &mut link_budget);
                     }
                 }
                 b"br" | b"cr" | b"tab"
@@ -672,12 +703,12 @@ fn docx_to_md(
                     if let Some(p) = para_stack.last_mut() {
                         if e.local_name().as_ref() == b"tab" {
                             if attr(e, dec, b"pos").is_none() {
-                                p.text.push_str("    ");
+                                p.text.push_raw("    ");
                             }
                         } else if p.table_depth > 0 {
-                            p.text.push(' ');
+                            p.text.push_raw_char(' ');
                         } else {
-                            p.text.push_str("  \n");
+                            p.text.push_raw("  \n");
                         }
                     }
                 }
@@ -713,7 +744,7 @@ fn docx_to_md(
                             && let Some(p) = extract_image(z, member, scratch, used_scratch)
                             && let Some(para) = para_stack.last_mut()
                         {
-                            para.text.push_str(&format!("![image]({})", p.display()));
+                            para.text.push_raw(&format!("![image]({})", p.display()));
                         }
                     }
                 }
@@ -736,10 +767,10 @@ fn docx_to_md(
                 }
                 b"p" if extra_paragraphs > 0 => extra_paragraphs -= 1,
                 b"p" => {
-                    let Some(finished) = para_stack.pop() else {
+                    let Some(mut finished) = para_stack.pop() else {
                         continue;
                     };
-                    let text = finished.text.trim();
+                    let text = finished.text.finish().trim();
                     // Cells of a nested table, and text streamed in from tables
                     // nested past the depth cap, are nested content and capped;
                     // an ordinary top-level cell keeps all of its text.
@@ -749,9 +780,9 @@ fn docx_to_md(
                     {
                         if !text.is_empty() {
                             if !outer.text.is_empty() {
-                                outer.text.push(' ');
+                                outer.text.push_raw_char(' ');
                             }
-                            outer.text.push_str(text);
+                            outer.text.push_raw(text);
                         }
                     } else if finished.table_depth > 0
                         && let Some(t) = tables.last_mut()
@@ -762,7 +793,7 @@ fn docx_to_md(
                         }
                     } else if !text.is_empty() {
                         if let Some(heading) = finished.style.heading.filter(|n| *n > 0) {
-                            list.finish(&mut md);
+                            list.break_block(&mut md);
                             md.push_str(&"#".repeat(heading.min(6)));
                             md.push(' ');
                             list.push(&mut md, text, None);
@@ -800,7 +831,7 @@ fn docx_to_md(
                             let clipped = push_cell_text(cell, &flat, Some(limit));
                             parent.cut |= finished.cut || clipped;
                         } else {
-                            list.finish(&mut md);
+                            list.break_block(&mut md);
                             push_table(&mut md, finished.rows, finished.cut);
                         }
                     }
@@ -825,7 +856,7 @@ fn docx_to_md(
                     } else {
                         run.over(para.style.run)
                     };
-                    style.push(&mut para.text, &text);
+                    para.text.push(style, &text);
                 }
             }
             Event::Eof => break,
@@ -852,7 +883,7 @@ fn odt_space_count(e: &quick_xml::events::BytesStart<'_>, dec: quick_xml::Decode
 
 #[derive(Default)]
 struct OdtPara {
-    text: String,
+    text: StyledText,
     styles: Vec<TextStyle>,
     link: Option<Link>,
     heading: usize,
@@ -897,7 +928,9 @@ fn odt_to_md(
     styles.read_odt(&read_member(z, "styles.xml").unwrap_or_default());
     styles.read_odt(xml);
     let mut list = List::default();
-    let mut levels: Vec<[bool; 9]> = Vec::new();
+    let mut levels: Vec<(u32, [bool; 9])> = Vec::new();
+    let mut next_list_id = 1u32;
+    let mut last_list_id: Option<u32> = None;
     let mut link_budget = MAX_DOC_BYTES as usize;
     let mut table: Option<Vec<Vec<String>>> = None;
     // How many paragraphs were open when the current table cell opened. A
@@ -922,11 +955,8 @@ fn odt_to_md(
                 }
             }
         } else if let Some(p) = para_stack.last_mut() {
-            p.styles
-                .last()
-                .copied()
-                .unwrap_or_default()
-                .push(&mut p.text, text);
+            let style = p.styles.last().copied().unwrap_or_default();
+            p.text.push(style, text);
         }
     };
 
@@ -1064,35 +1094,48 @@ fn odt_to_md(
                         if let Some(p) = para_stack.last_mut()
                             && let Some(href) = attr(e, dec, b"href")
                         {
-                            p.link = Link::begin(&p.text, &href, &mut link_budget);
+                            p.link = Link::begin(&mut p.text, &href, &mut link_budget);
                         }
                     }
                     b"tab" => {
                         if let Some(p) = para_stack.last_mut() {
-                            p.text.push_str("    ");
+                            p.text.push_raw("    ");
                         }
                     }
                     b"line-break" => {
                         if let Some(p) = para_stack.last_mut() {
                             if p.in_table_cell {
-                                p.text.push(' ');
+                                p.text.push_raw_char(' ');
                             } else {
-                                p.text.push_str("  \n");
+                                p.text.push_raw("  \n");
                             }
                         }
                     }
                     b"s" => {
                         if let Some(p) = para_stack.last_mut() {
                             let n = odt_space_count(e, dec);
-                            p.text.extend(std::iter::repeat_n(' ', n));
+                            let style = p.styles.last().copied().unwrap_or_default();
+                            let spaces = " ".repeat(n);
+                            p.text.push(style, &spaces);
                         }
                     }
                     b"list" if !empty => {
+                        let id = if let Some(&(parent_id, _)) = levels.last() {
+                            parent_id
+                        } else if attr(e, dec, b"continue-numbering").as_deref() == Some("true")
+                            && let Some(prev) = last_list_id
+                        {
+                            prev
+                        } else {
+                            let id = next_list_id;
+                            next_list_id = next_list_id.saturating_add(1);
+                            id
+                        };
                         let kinds = attr(e, dec, b"style-name").map_or_else(
-                            || levels.last().copied().unwrap_or_default(),
+                            || levels.last().map_or([false; 9], |l| l.1),
                             |name| styles.list_levels(&name),
                         );
-                        levels.push(kinds);
+                        levels.push((id, kinds));
                     }
                     b"image" => {
                         for a in e.attributes().flatten() {
@@ -1103,8 +1146,9 @@ fn odt_to_md(
                             {
                                 let img = format!("![image]({})", p.display());
                                 if let Some(para) = para_stack.last_mut() {
-                                    para.text.push_str(&img);
+                                    para.text.push_raw(&img);
                                 } else {
+                                    list.break_block(&mut md);
                                     md.push_str(&img);
                                     md.push_str("\n\n");
                                 }
@@ -1157,7 +1201,7 @@ fn odt_to_md(
                                             p.push_str(&marker);
                                         }
                                     } else if let Some(p) = para_stack.last_mut() {
-                                        p.text.push_str(&marker);
+                                        p.text.push_raw(&marker);
                                     }
                                     footnotes.push((label, body));
                                 }
@@ -1213,6 +1257,7 @@ fn odt_to_md(
                                     parent.deferred_blocks.push(block);
                                 }
                             } else {
+                                list.break_block(&mut md);
                                 push_table(&mut md, rows, false);
                             }
                         }
@@ -1232,10 +1277,10 @@ fn odt_to_md(
                         cell_para_depth = None;
                     }
                     b"h" | b"p" => {
-                        let Some(finished) = para_stack.pop() else {
+                        let Some(mut finished) = para_stack.pop() else {
                             continue;
                         };
-                        let text = finished.text.trim();
+                        let text = finished.text.finish().trim();
                         // Text inside a table cell joins that cell (#1225), checked
                         // first so a table in a text box inside an outer paragraph
                         // keeps its rows and columns.
@@ -1282,16 +1327,16 @@ fn odt_to_md(
                         } else {
                             if !text.is_empty() {
                                 if finished.heading > 0 {
-                                    list.finish(&mut md);
+                                    list.break_block(&mut md);
                                     md.push_str(&"#".repeat(finished.heading.clamp(1, 6)));
                                     md.push(' ');
                                     list.push(&mut md, text, None);
                                 } else {
-                                    let item = levels.last().map(|kinds| {
+                                    let item = levels.last().map(|&(id, kinds)| {
                                         let depth = (levels.len() - 1).min(8);
                                         ListItem {
                                             depth,
-                                            id: 0,
+                                            id,
                                             ordered: kinds[depth],
                                             start: 1,
                                         }
@@ -1305,8 +1350,10 @@ fn odt_to_md(
                         }
                     }
                     b"list" => {
-                        levels.pop();
-                        if levels.is_empty() {
+                        if let Some((id, _)) = levels.pop()
+                            && levels.is_empty()
+                        {
+                            last_list_id = Some(id);
                             list.finish(&mut md);
                         }
                     }
@@ -2427,5 +2474,115 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn styled_entities_coalesce_and_word_lists_preserve_and_separate_numbering() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. ODT bold span with character entity `R&amp;D` and adjacent bold
+        // spans emit one `**...**` marker pair instead of `**R****&****D**`.
+        let odt = tmp.path().join("entities.odt");
+        write_zip_entries(
+            &odt,
+            &[(
+                "content.xml",
+                r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+                    xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+                    xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+                    xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+                    <office:automatic-styles>
+                      <style:style style:name="B" style:family="text">
+                        <style:text-properties fo:font-weight="bold"/>
+                      </style:style>
+                    </office:automatic-styles>
+                    <office:body><office:text>
+                      <text:p><text:span text:style-name="B">R&amp;D</text:span> <text:span text:style-name="B">foo</text:span><text:span text:style-name="B">bar</text:span></text:p>
+                    </office:text></office:body>
+                  </office:document-content>"#,
+            )],
+        );
+        let odt_md = to_markdown(&odt, tmp.path()).unwrap();
+        assert!(odt_md.contains("**R&D**"), "got: {odt_md}");
+        assert!(odt_md.contains("**foobar**"), "got: {odt_md}");
+        assert!(!odt_md.contains("****"), "split delimiters: {odt_md}");
+
+        // 2. Word list continues numbering across an interrupting paragraph,
+        // heading, and table, while an adjacent list with a different numId
+        // renders as a separate list starting back at 1.
+        let docx = tmp.path().join("lists.docx");
+        let numbering = r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:abstractNum w:abstractNumId="0">
+              <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/></w:lvl>
+            </w:abstractNum>
+            <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+            <w:num w:numId="2"><w:abstractNumId w:val="0"/></w:num>
+          </w:numbering>"#;
+        let doc_xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Step one</w:t></w:r></w:p>
+              <w:p><w:r><w:t>Explanatory note</w:t></w:r></w:p>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Step two</w:t></w:r></w:p>
+              <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Step three</w:t></w:r></w:p>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>Proc B one</w:t></w:r></w:p>
+              <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>Proc B two</w:t></w:r></w:p>
+            </w:body>
+          </w:document>"#;
+        write_zip_entries(
+            &docx,
+            &[
+                ("word/document.xml", doc_xml),
+                ("word/numbering.xml", numbering),
+            ],
+        );
+        let md = to_markdown(&docx, tmp.path()).unwrap();
+        assert!(md.contains("1. Step one\n"), "{md}");
+        assert!(md.contains("2. Step two\n"), "{md}");
+        assert!(md.contains("3. Step three\n"), "{md}");
+        assert!(md.contains("1. Proc B one\n"), "{md}");
+        assert!(md.contains("2. Proc B two\n"), "{md}");
+
+        // Render through markdown to confirm separate lists actually restart
+        // at 1 instead of continuing as 4 and 5.
+        let theme = crate::theme::Theme::default();
+        let mut reg = crate::highlight::LangRegistry::new();
+        let (lines, ..) = crate::markdown::render_markdown_mapped_at_width(
+            &md,
+            theme,
+            &mut reg,
+            None,
+            crate::markdown::BlockOutputs::new(),
+            Some(80),
+        );
+        let rendered: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let joined = rendered.join("\n");
+        assert!(joined.contains("1. Step one"), "{joined}");
+        assert!(joined.contains("2. Step two"), "{joined}");
+        assert!(joined.contains("3. Step three"), "{joined}");
+        assert!(joined.contains("1. Proc B one"), "{joined}");
+        assert!(joined.contains("2. Proc B two"), "{joined}");
+        assert!(
+            !joined.contains("4. Proc B one") && !joined.contains("<!--"),
+            "{joined}"
+        );
+
+        // 3. Repeated links past the URL budget short-circuit without escaping
+        // every reference.
+        let long_url = format!("https://example.com/{}", "a b(c)".repeat(500));
+        let mut budget = 100usize;
+        let mut st = StyledText::default();
+        assert!(Link::begin(&mut st, &long_url, &mut budget).is_none());
+        assert_eq!(budget, 100);
+        let safe = sanitize_link_url(&long_url, 10_000).unwrap();
+        let mut small = safe.len();
+        let first = Link::begin_prepared(&mut st, &safe, &mut small).unwrap();
+        st.push(TextStyle::default(), "First");
+        first.finish(&mut st);
+        assert_eq!(small, 0);
+        assert!(Link::begin_prepared(&mut st, &safe, &mut small).is_none());
     }
 }
