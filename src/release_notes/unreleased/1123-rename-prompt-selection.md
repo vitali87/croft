@@ -1,1 +1,0 @@
-fix: Select the identifier in Rename Symbol and the file stem in Explorer Rename, so typing and pasting replace the intended name. Name fields also support Shift selection, Select All, Cut and Copy (#1123).
