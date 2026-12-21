@@ -236,6 +236,7 @@ pub struct FileTree {
 }
 
 impl FileTree {
+    #[cfg(test)]
     pub fn new(root: PathBuf) -> Self {
         Self::new_inner(root, false)
     }

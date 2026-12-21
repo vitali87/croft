@@ -1494,11 +1494,15 @@ struct RunningStatus {
     started: std::time::Instant,
 }
 
+/// Receiver carrying off-thread Explorer symlink target probe results:
+/// `(path, Some(is_dir))` for live links and `(path, None)` for broken ones.
+type TreeSymlinkRx = std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>;
+
 pub struct App {
     pub tree: FileTree,
     /// Off-thread `fs::metadata` probe for Explorer symlinks (#985) so a link
     /// pointing to a slow or hung mount never stalls startup or the UI thread.
-    tree_symlink_rx: Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>>,
+    tree_symlink_rx: Option<TreeSymlinkRx>,
     pub search: SearchPanel,
     pub remote: RemotePanel,
     pub source_control: SourceControlPanel,

@@ -667,9 +667,7 @@ impl App {
     /// link to a slow or unavailable mount never stalls startup or frame draws.
     /// Waits for `startup_gate` before starting filesystem I/O so the first
     /// frame renders unhindered.
-    pub(super) fn spawn_tree_symlink_probe(
-        paths: Vec<PathBuf>,
-    ) -> Option<std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>> {
+    pub(super) fn spawn_tree_symlink_probe(paths: Vec<PathBuf>) -> Option<TreeSymlinkRx> {
         if paths.is_empty() {
             return None;
         }
