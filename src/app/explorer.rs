@@ -1863,11 +1863,14 @@ impl App {
             return;
         }
         let mut jump = crate::widgets::zoxide_jump::ZoxideJump::new();
-        jump.install_state = crate::zoxide::install_state();
-        jump.install_note = crate::zoxide::install_outcome();
         jump.termux = crate::iterm2_inline::detect_termux();
         jump.rc_hint = crate::zoxide::shell_rc_hint();
         jump.set_results(crate::zoxide::query(""));
+        if !jump.available {
+            crate::zoxide::restore_install_failure(jump.termux);
+        }
+        jump.install_state = crate::zoxide::install_state();
+        jump.install_note = crate::zoxide::install_outcome();
         // Snapshot the full frecency list so the typo-tolerant fuzzy
         // fallback can rank against it without re-spawning zoxide on every
         // missed keystroke.
