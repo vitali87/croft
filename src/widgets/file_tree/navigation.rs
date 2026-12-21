@@ -138,6 +138,13 @@ impl FileTree {
         if idx >= self.nodes.len() {
             return None;
         }
+        if self.nodes[idx].symlink == Some(LinkState::Pending) {
+            self.resolve_pending_symlink(idx);
+        }
+        let idx = self.selected;
+        if idx >= self.nodes.len() {
+            return None;
+        }
         if self.nodes[idx].is_dir {
             if self.nodes[idx].expanded {
                 self.collapse(idx);
@@ -152,6 +159,13 @@ impl FileTree {
     }
 
     pub fn expand_selected(&mut self) {
+        let idx = self.selected;
+        if idx >= self.nodes.len() {
+            return;
+        }
+        if self.nodes[idx].symlink == Some(LinkState::Pending) {
+            self.resolve_pending_symlink(idx);
+        }
         let idx = self.selected;
         if idx >= self.nodes.len() || !self.nodes[idx].is_dir || self.nodes[idx].expanded {
             return;
