@@ -238,6 +238,50 @@ pub fn note_own_write(path: &std::path::Path, before: Option<Stamp>) {
     record_own_write(path, before, after);
 }
 
+/// Whether `path`'s basename is one of the syncable config files (or their
+/// local source, e.g. `config.json`).
+fn is_syncable_filename(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| SYNCABLE.iter().any(|s| s.name == n || s.source == n))
+}
+
+/// Whether `path` points to a syncable config file inside the user's croft
+/// config directory or a profile directory (#1209).
+pub(crate) fn is_syncable_config_path(path: &std::path::Path) -> bool {
+    if !is_syncable_filename(path) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent == crate::paths::config_dir()
+        || parent.parent() == Some(crate::profiles::profiles_dir().as_path())
+}
+
+/// Acquire an exclusive sibling `.lock` file (`<stem>.lock`, matching
+/// `workspace::update_json_store`) to coordinate writes to `path` between
+/// running editors and `croft devcontainer --receive-config` (#1209).
+pub(crate) fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock_path = path.with_extension("lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = opts.open(&lock_path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", lock_path.display()),
+        ));
+    }
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Write `contents` to `path` as croft's own write (#2874), for a write
 /// croft applies itself: the watch does not report it back, but an outside
 /// edit it had not seen when croft wrote is still reported, as for
@@ -246,6 +290,9 @@ pub fn note_own_write(path: &std::path::Path, before: Option<Stamp>) {
 /// croft's.
 pub fn write_own(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
+    let _lock = is_syncable_filename(path)
+        .then(|| lock_file(path))
+        .transpose()?;
     let before = stamp(path);
     let mut file = std::fs::File::create(path)?;
     file.write_all(contents.as_ref())?;
@@ -346,17 +393,32 @@ fn is_own_write(path: &std::path::Path, seen: Option<Stamp>, current: Option<Sta
     pre == seen && Some(post) == current
 }
 
+/// Source directory for `s`: profiled files (`config.json`, `keybindings.json`,
+/// `snippets.json`) resolve under the active profile when one is selected,
+/// while shared files stay under the base config directory (#1209).
+fn local_source_dir(s: &Syncable) -> PathBuf {
+    if crate::profiles::PROFILED_FILES.contains(&s.source) {
+        crate::profiles::file(s.source)
+            .parent()
+            .map_or_else(crate::paths::config_dir, std::path::Path::to_path_buf)
+    } else {
+        crate::paths::config_dir()
+    }
+}
+
 /// Local paths of the syncable files that actually exist.
 ///
 /// A missing file is skipped rather than erroring: a user with no snippets
 /// is the common case, not a fault, and pushing a zero-byte file would
 /// blank whatever the remote had.
 pub fn local_files() -> Vec<(Syncable, PathBuf)> {
-    let dir = crate::paths::config_dir();
     let out = projection_dir();
     SYNCABLE
         .iter()
-        .filter_map(|s| Some((*s, local_source(s, &dir, &out)?)))
+        .filter_map(|s| {
+            let dir = local_source_dir(s);
+            Some((*s, local_source(s, &dir, &out)?))
+        })
         .collect()
 }
 
@@ -416,8 +478,10 @@ pub fn apply_exclusions(
 /// Every syncable file's local path, present or not: what a live re-push
 /// watches, so a file created mid-session is sent too.
 pub fn watched_local_paths() -> Vec<PathBuf> {
-    let dir = crate::paths::config_dir();
-    SYNCABLE.iter().map(|s| dir.join(s.source)).collect()
+    SYNCABLE
+        .iter()
+        .map(|s| local_source_dir(s).join(s.source))
+        .collect()
 }
 
 /// The syncable files among `changed` that exist now, as pushes to make.

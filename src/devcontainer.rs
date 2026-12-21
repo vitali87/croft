@@ -1151,7 +1151,7 @@ pub fn up_and_attach(root: &Path, name: Option<&str>, rebuild: bool) -> Result<(
         );
     }
 
-    let dismissed = config::push(&dc, &container);
+    let dismissed = config::push(&root, &dc, &container);
     run_post_attach(&dc, &root, &container)?;
 
     let mut args = exec_args(

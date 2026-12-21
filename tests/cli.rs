@@ -284,6 +284,81 @@ fn devcontainer_config_receiver_failure_still_opens_the_workspace() {
     assert!(log.contains("exec -it"), "{log}");
 }
 
+/// #1209 review fix: `croft devcontainer` activates the selected host profile
+/// (global `<config>/profile` or workspace `.croft/profile`), sends profiled
+/// settings/shortcuts/snippets from that profile, keeps shared files from the
+/// base config dir, and honors exclusions saved in the selected profile.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_selected_host_profile_and_honors_its_exclusions() {
+    use std::fs;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    let host = home.join(".config/croft");
+    let work = host.join("profiles/work");
+    let optout = host.join("profiles/optout");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&optout).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+
+    // Default profile has different values and no exclusions.
+    fs::write(host.join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+    fs::write(host.join("keybindings.json"), "default-keys\n").unwrap();
+    fs::write(host.join("snippets.json"), "default-snippets\n").unwrap();
+    fs::write(host.join("triggers.json"), "shared-triggers\n").unwrap();
+
+    // Global selected profile "work" overrides profiled files and excludes snippets.
+    fs::write(host.join("profile"), "work\n").unwrap();
+    fs::write(
+        work.join("config.json"),
+        r#"{"theme":"light","suppress_terminal_warning":true,"config_sync_excluded_files":["snippets.json"]}"#,
+    )
+    .unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys\n").unwrap();
+    fs::write(work.join("snippets.json"), "work-snippets\n").unwrap();
+
+    run_devcontainer(home, &[], "").success();
+    let layer: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(remote.join("config.synced.json")).unwrap())
+            .unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(remote.join("keybindings.json")).unwrap(),
+        "work-keys\n"
+    );
+    assert!(
+        !remote.join("snippets.json").exists(),
+        "profile exclusion must block snippets.json"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.join("triggers.json")).unwrap(),
+        "shared-triggers\n"
+    );
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(
+        log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+
+    // Workspace `.croft/profile` selecting an opt-out profile disables sync.
+    fs::write(
+        optout.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["devcontainer"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("ws/.croft")).unwrap();
+    fs::write(home.join("ws/.croft/profile"), "optout\n").unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config"), "{log}");
+    assert!(
+        !log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+}
+
 /// `postAttachCommand` runs inside the mounted workspace before `exec -it` on
 /// every attach, and a failing hook preserves the container without attaching.
 #[cfg(unix)]

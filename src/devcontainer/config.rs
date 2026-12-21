@@ -14,10 +14,12 @@ use std::process::Stdio;
 const HOST: &str = "devcontainer";
 pub(crate) const DISMISS_ENV: &str = "CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING";
 
-/// Read only host preferences. A project cannot opt itself into receiving
-/// a file the user has excluded. Return the dismissal separately as it is
-/// specific to the attached terminal and is never a workspace setting.
-pub(super) fn push(dc: &DevContainer, container: &str) -> bool {
+/// Read only host preferences for the selected profile. A project cannot opt
+/// itself into receiving a file the user has excluded. Return the dismissal
+/// separately as it is specific to the attached terminal and is never a
+/// workspace setting.
+pub(super) fn push(root: &Path, dc: &DevContainer, container: &str) -> bool {
+    crate::profiles::activate_for_workspace(root);
     let merged = crate::config_layers::load_merged(None);
     if merged.user_config_error.is_some() {
         step("config sync skipped because user settings could not be read");
@@ -97,6 +99,10 @@ pub(crate) fn receive() -> Result<()> {
 /// baseline in the container user's cache. Losing it turns a different
 /// existing file into a conflict, so clearing the cache cannot erase an edit.
 fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result<()> {
+    if let Some(parent) = cache.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let _cache_lock = config_sync::lock_file(cache)?;
     let mut state = SyncState::load(cache);
     let before = state.clone();
     for entry in config_sync::SYNCABLE {
@@ -129,24 +135,73 @@ fn install(dir: &Path, cache: &Path, files: &BTreeMap<String, String>) -> Result
     Ok(())
 }
 
+/// Read an existing regular file without following symlinks, returning
+/// `Ok(None)` when absent and an error for symlinks or non-regular files.
+fn read_regular_no_follow(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => bail!("not a regular file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        bail!("not a regular file");
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 fn install_one(
     path: &Path,
     text: &str,
     baseline: Option<&config_sync::FileState>,
 ) -> Result<Option<String>> {
-    let local = config_sync::content_hash(text.as_bytes());
-    let remote = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Some(config_sync::content_hash(&std::fs::read(path)?)),
-        Ok(_) => bail!("not a regular file"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => bail!("not a regular file"),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
-    };
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Hold the same sibling `.lock` file that container editor saves
+    // (`config_sync::write_own`, `Editor::save_to_disk_for`, and
+    // `workspace::update_json_store`) acquire, so a concurrent save cannot
+    // land between the hash check and replacement.
+    let _lock = config_sync::lock_file(path)?;
+    let local = config_sync::content_hash(text.as_bytes());
+    let remote = read_regular_no_follow(path)?.map(|bytes| config_sync::content_hash(&bytes));
     match config_sync::plan(&local, remote.as_deref(), baseline) {
         Plan::UpToDate => {}
         Plan::Conflict | Plan::Kept => return Ok(None),
         Plan::Push => {
             if remote.is_none() {
-                crate::session_state::create_private_atomically(path, text.as_bytes())?;
+                if let Err(err) =
+                    crate::session_state::create_private_atomically(path, text.as_bytes())
+                {
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+                    {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
             } else {
                 crate::session_state::write_private_atomically(path, text.as_bytes())?;
             }
@@ -207,5 +262,42 @@ mod tests {
         std::fs::remove_file(&keys).unwrap();
         install(dir, &cache, &files).unwrap();
         assert_eq!(std::fs::read_to_string(&keys).unwrap(), "[{}]");
+    }
+
+    /// #1209 review fix: a concurrent container save holding the sibling lock
+    /// completes before `install_one` hashes and plans, so its edit is kept as
+    /// a conflict instead of being silently overwritten by the host copy.
+    #[test]
+    fn install_waits_for_concurrent_container_save_and_preserves_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("croft");
+        let cache = root.path().join("cache.json");
+        let initial = BTreeMap::from([("keybindings.json".into(), "[]\n".into())]);
+        install(&dir, &cache, &initial).unwrap();
+        let keys = dir.join("keybindings.json");
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(), "[]\n");
+
+        // Hold the sibling lock as a running container editor does during save.
+        let lock = config_sync::lock_file(&keys).unwrap();
+        let dir_bg = dir.clone();
+        let cache_bg = cache.clone();
+        let worker = std::thread::spawn(move || {
+            let host_update =
+                BTreeMap::from([("keybindings.json".into(), "[{\"host\":1}]\n".into())]);
+            install(&dir_bg, &cache_bg, &host_update).unwrap();
+        });
+
+        // Give the receiver thread time to block on the lock, verify it has not
+        // overwritten the file, then finish the container edit and release.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(std::fs::read_to_string(&keys).unwrap(), "[]\n");
+        std::fs::write(&keys, "[{\"container\":true}]\n").unwrap();
+        drop(lock);
+
+        worker.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&keys).unwrap(),
+            "[{\"container\":true}]\n"
+        );
     }
 }
