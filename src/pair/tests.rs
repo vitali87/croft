@@ -2054,6 +2054,44 @@ fn the_seat_stays_busy_until_turn_done_is_consumed() {
         "consumed: the seat is idle again"
     );
     drop(host);
+    // External selection turns must arm the same pending gate until poll()
+    // consumes TurnDone so a subsequent workspace turn cannot steal its origin.
+    let (cmd, _) = fake_claude_cmd(&harness, "stream");
+    let mut host =
+        crate::pair_host::PairHost::spawn_cmd(&harness.socket, "nav", None, cmd).unwrap();
+    let state = host.state_for_tests().expect("pilot state");
+    host.send_external_selection_turn("/usr/include/x.h", (0, 0), "explain", "hello world")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while state.lock().unwrap().turn_active() {
+        assert!(
+            Instant::now() < deadline,
+            "the external turn never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        host.is_busy(),
+        "external turn must stay busy until poll() consumes TurnDone"
+    );
+    assert!(
+        host.send_yield_turn("demo.txt", "hello world").is_err(),
+        "a workspace turn must be refused before external TurnDone is consumed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if host
+            .poll()
+            .iter()
+            .any(|e| matches!(e, crate::pair_host::PairEvent::TurnDone { .. }))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "external TurnDone never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!settle(&false, || host.is_busy()), "external turn consumed");
+    drop(host);
 }
 
 /// A turn cannot be sent while one is still streaming: the host rejects
@@ -3039,4 +3077,27 @@ fn reasoning_content_becomes_one_thinking_event() {
         .collect();
     assert_eq!(thinking, ["weigh options"]);
     assert!(!messages[1].to_string().contains("weigh"), "{messages:?}");
+}
+
+/// An ask about a file outside the workspace is read-only prose over the
+/// selected rows only.
+#[test]
+fn external_selection_turn_is_read_only_and_scoped() {
+    let t =
+        compose_external_selection_turn("/usr/include/x.h", (1, 2), "what is this", "a\nb\nc\nd");
+    assert!(t.contains("OUTSIDE the workspace"));
+    assert!(t.contains("1|b") && t.contains("2|c"));
+    assert!(!t.contains("0|a") && !t.contains("3|d"));
+    assert!(t.contains("Do NOT emit EDIT or NOTE"));
+}
+
+/// A selection-scoped ask carries only the selected rows, numbered by their
+/// real file row, and never the rest of the file.
+#[test]
+fn selection_ask_turn_omits_rest_of_file() {
+    let t = compose_ask_turn_selection("a.rs", (2, 3), "explain", "l0\nl1\nl2\nl3\nl4");
+    assert!(t.contains("2|l2") && t.contains("3|l3"));
+    assert!(!t.contains("l0") && !t.contains("l4"));
+    assert!(t.contains("lines 3-4 in your partner's gutter"));
+    assert!(t.contains("explain"));
 }
