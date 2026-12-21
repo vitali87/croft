@@ -421,6 +421,48 @@ pub(crate) fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Op
     Some(target)
 }
 
+/// Maximum times one canonical directory target may be expanded via symlinks
+/// during a single index or search walk (#985). Permits a handful of explicit
+/// aliases to the same shared directory while preventing a symlink DAG
+/// (`d0/{a,b} -> d1/... -> d24`) from exploding exponentially (`2^N`).
+const MAX_LINKED_DIR_PER_TARGET: usize = 4;
+
+/// Total symlinked directory expansions allowed across one walk.
+const MAX_LINKED_DIR_EXPANSIONS: usize = 2_048;
+
+/// Thread-safe traversal budget for followed symlinked directories (#985).
+pub(crate) struct LinkedDirBudget {
+    state: Mutex<(std::collections::HashMap<PathBuf, usize>, usize)>,
+}
+
+impl LinkedDirBudget {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((std::collections::HashMap::new(), 0)),
+        })
+    }
+
+    /// Admit a canonical symlink target into traversal. File symlinks are
+    /// leaves and always admitted; directory symlinks are bounded both per
+    /// canonical target and globally across the walk.
+    pub(crate) fn admit(&self, target: &Path) -> bool {
+        if !target.is_dir() {
+            return true;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 >= MAX_LINKED_DIR_EXPANSIONS {
+            return false;
+        }
+        let count = guard.0.entry(target.to_path_buf()).or_insert(0);
+        if *count >= MAX_LINKED_DIR_PER_TARGET {
+            return false;
+        }
+        *count += 1;
+        guard.1 += 1;
+        true
+    }
+}
+
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
 /// the macOS exclusion rules against a fake home without mutating `$HOME`.
 fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
@@ -436,6 +478,7 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
         .cloned()
         .collect();
     let link_root = root.to_path_buf();
+    let link_budget = LinkedDirBudget::new();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
@@ -468,6 +511,9 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                     return false;
                 };
                 if is_noise_path_under_root(&target, &link_root) {
+                    return false;
+                }
+                if !link_budget.admit(&target) {
                     return false;
                 }
             }
@@ -925,6 +971,36 @@ mod tests {
         assert!(
             !rels.iter().any(|r| r.contains("to_blocked")),
             "symlink pointing to blocked dir must be skipped: {rels:?}"
+        );
+    }
+
+    /// A 24-level symlink DAG (`d0/{a,b} -> d1/... -> d24`) has no ancestor
+    /// cycles and would produce `2^24` aliases without a linked-directory
+    /// expansion budget (#985).
+    #[cfg(unix)]
+    #[test]
+    fn build_file_index_bounds_symlink_dag_expansion() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let dag = tmp.path().join("dag");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..=24 {
+            std::fs::create_dir_all(dag.join(format!("d{i}"))).unwrap();
+        }
+        for i in 0..24 {
+            let next = dag.join(format!("d{}", i + 1));
+            symlink(&next, dag.join(format!("d{i}/a"))).unwrap();
+            symlink(&next, dag.join(format!("d{i}/b"))).unwrap();
+        }
+        std::fs::write(dag.join("d24/leaf.txt"), "marker\n").unwrap();
+        symlink(dag.join("d0"), root.join("d0")).unwrap();
+
+        let idx = build_file_index_with_blocked(&root, Vec::new());
+        assert!(
+            !idx.is_empty() && idx.len() <= 64,
+            "DAG expansion must be tightly bounded, got {} entries",
+            idx.len()
         );
     }
 

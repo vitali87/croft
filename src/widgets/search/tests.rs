@@ -1017,6 +1017,20 @@ fn replace_all_deduplicates_aliases_respects_dirty_targets_and_skips_escaping_li
     assert_eq!(fs::read_to_string(&target).unwrap(), "redder\n");
     assert_eq!(fs::read_to_string(&outside).unwrap(), "red\n");
     assert!(alias.is_symlink());
+
+    // Retargeting a previously searched alias into `.git/` before confirmation
+    // must be rejected so Replace All never rewrites VCS metadata.
+    write(&target, "blue\n");
+    let git_dir = root.join(".git");
+    fs::create_dir(&git_dir).unwrap();
+    let git_cfg = git_dir.join("config");
+    write(&git_cfg, "red\n");
+    fs::remove_file(&alias).unwrap();
+    symlink(&git_cfg, &alias).unwrap();
+    let vcs_report = panel.replace_all_skipping(&HashSet::new());
+    assert_eq!(vcs_report.replaced, 0);
+    assert_eq!(vcs_report.failed, std::slice::from_ref(&alias));
+    assert_eq!(fs::read_to_string(&git_cfg).unwrap(), "red\n");
 }
 
 /// #860: result rows drop leading context (plainly, without `…`, and whole

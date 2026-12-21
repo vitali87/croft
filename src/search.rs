@@ -41,6 +41,7 @@ pub(crate) use walk::as_typed;
 #[cfg(test)]
 pub(crate) use walk::collect_matches_in_text;
 pub use walk::line_may_match;
+pub(crate) use walk::path_in_vcs_store;
 #[cfg(test)]
 pub(crate) use walk::search_workspace;
 pub use walk::search_workspace_streaming_filtered;

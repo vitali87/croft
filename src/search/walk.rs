@@ -174,18 +174,25 @@ pub fn search_workspace_streaming_filtered<F>(
     // default `files.exclude` keeps it out.
     let blocked = crate::file_index::macos_blocked_paths();
     let link_root = root.to_path_buf();
+    let link_budget = crate::file_index::LinkedDirBudget::new();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         // Keep the alias in results and let `ignore` break cycles (#985).
         .follow_links(true)
         .hidden(false)
         .filter_entry(move |entry| {
-            if entry.depth() == 0 { return true; }
-            if is_vcs_store(entry.file_name()) { return false; }
-            if !entry.path_is_symlink() { return true; }
-            crate::file_index::linked_target(entry.path(), &link_root, &blocked).is_some_and(|target| {
-                !target.components().any(|p| is_vcs_store(p.as_os_str()))
-            })
+            if entry.depth() == 0 {
+                return true;
+            }
+            if is_vcs_store(entry.file_name()) {
+                return false;
+            }
+            if !entry.path_is_symlink() {
+                return true;
+            }
+            crate::file_index::linked_target(entry.path(), &link_root, &blocked).is_some_and(
+                |target| !path_in_vcs_store(&target) && link_budget.admit(&target),
+            )
         })
         .build_parallel();
     let root = root.to_path_buf();
@@ -261,6 +268,12 @@ pub(super) fn is_vcs_store(name: &std::ffi::OsStr) -> bool {
         name.to_str(),
         Some(".git" | ".hg" | ".svn" | ".bzr" | "CVS")
     )
+}
+
+/// True when any component of `path` is a VCS store directory (`.git`, `.hg`,
+/// `.svn`, `.bzr`, `CVS`), shared by search and Replace All target checks.
+pub(crate) fn path_in_vcs_store(path: &Path) -> bool {
+    path.components().any(|p| is_vcs_store(p.as_os_str()))
 }
 
 /// Aggregating wrapper around `search_workspace_streaming`. Returns every
