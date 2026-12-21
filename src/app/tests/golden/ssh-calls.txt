@@ -738,7 +738,7 @@ ssh -S <scratch>/ctl -O exit box
     in croft's folder | env unchanged | stdin nowhere | stdout nowhere | stderr nowhere | croft's session
 ## fleet::run_on_hosts
 ssh -o ConnectTimeout=30 -n -tt -o LogLevel=ERROR -o BatchMode=yes -o StrictHostKeyChecking=yes box -- 'exec </dev/null; echo fleet'
-    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | croft's session
+    in croft's folder | env unchanged | stdin nowhere | stdout pipe | stderr pipe | own process group
 ## croft open-link, a decision for a croft on another machine
 ssh -- box 'export PATH="$HOME/.cargo/bin:$PATH"; croft '\''decide'\'' '\''0123456789abcdef0123456789abcdef'\'' '\''allow'\'' '\''--path'\'' '\''./proj'\'''
     in croft's folder | env unchanged | stdin croft's | stdout croft's | stderr croft's | croft's session
