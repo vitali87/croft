@@ -2133,7 +2133,7 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            self.status = if std::process::Command::new("open")
+            self.status = if crate::proc::command("open")
                 .arg("-R")
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
@@ -2150,7 +2150,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             let dir = path.parent().unwrap_or(path.as_path());
-            self.status = if std::process::Command::new("xdg-open")
+            self.status = if crate::proc::command("xdg-open")
                 .arg(dir)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
