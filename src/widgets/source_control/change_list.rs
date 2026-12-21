@@ -154,6 +154,15 @@ impl SourceControlPanel {
         }
     }
 
+    /// The full path of the change row at screen row `y` when the last frame
+    /// cut it short with `…`.
+    pub fn clipped_path_at_y(&self, y: u16) -> Option<String> {
+        let idx = self.entry_at_y(y)?;
+        self.clipped
+            .contains(&idx)
+            .then(|| self.entries[idx].path.trim_end_matches('/').to_string())
+    }
+
     pub fn entry_at_y(&self, y: u16) -> Option<usize> {
         if y < self.last_list_area.y || y >= self.last_list_area.y + self.last_list_area.height {
             return None;

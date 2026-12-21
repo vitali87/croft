@@ -63,6 +63,9 @@ pub struct CommitGraphPanel {
     first_row_y: u16,
     visible_rows: u16,
     viewport_rows: u16,
+    /// Rows (indices into `rows`) whose text the last frame cut short with
+    /// `…`; their hover shows the whole subject.
+    clipped: Vec<usize>,
 }
 
 impl CommitGraphPanel {
@@ -84,6 +87,7 @@ impl CommitGraphPanel {
             first_row_y: 0,
             visible_rows: 0,
             viewport_rows: 0,
+            clipped: Vec::new(),
         }
     }
 
@@ -238,6 +242,15 @@ impl CommitGraphPanel {
             && x < self.last_header_x.saturating_add(self.last_header_w)
     }
 
+    /// The whole subject of the commit at screen row `y` when the last frame
+    /// cut its row short with `…`.
+    pub fn clipped_subject_at_y(&self, y: u16) -> Option<String> {
+        let i = self.row_index_at(y)?;
+        self.clipped
+            .contains(&i)
+            .then(|| self.rows[i].commit.summary.clone())
+    }
+
     /// Map a click row to the commit it lands on.
     pub fn commit_at(&self, y: u16) -> Option<&GraphCommit> {
         self.row_index_at(y)
@@ -278,6 +291,7 @@ impl CommitGraphPanel {
         self.last_area = area;
         self.last_scrollbar = Rect::default();
         self.visible_rows = 0;
+        self.clipped.clear();
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -439,7 +453,13 @@ impl CommitGraphPanel {
                     Style::default().fg(cx.theme.ui(COLOR_DIM)),
                 ));
             }
-            Paragraph::new(Line::from(spans)).render(row_rect, buf);
+            let line = Line::from(spans);
+            let cut = line.width() > content_w as usize;
+            Paragraph::new(line).render(row_rect, buf);
+            if cut {
+                self.clipped.push(self.scroll + row);
+                crate::widgets::surface::mark_clipped(buf, row_rect.x, y, content_w);
+            }
         }
 
         if let Some(metrics) = bar {
@@ -506,6 +526,25 @@ mod tests {
             p.commit_at(2).map(|c| c.short_hash.as_str()),
             Some("abc1234")
         );
+    }
+
+    #[test]
+    fn a_clipped_subject_ends_in_an_ellipsis_and_reports_itself() {
+        let mut p = CommitGraphPanel::new();
+        let mut long = commit("aaa1111", &["bbb2222"]);
+        long.summary = "feat: a subject far too long to fit in this narrow panel".to_string();
+        p.set_rows(layout_graph(vec![long.clone(), commit("bbb2222", &[])]));
+        let area = Rect::new(0, 0, 30, 6);
+        let mut buf = Buffer::empty(area);
+        p.draw(&ViewCx::default(), area, &mut buf);
+        assert!(
+            (0..area.height).any(|y| (0..area.width).any(|x| buf[(x, y)].symbol() == "\u{2026}"))
+        );
+        assert_eq!(
+            p.clipped_subject_at_y(2).as_deref(),
+            Some(long.summary.as_str())
+        );
+        assert_eq!(p.clipped_subject_at_y(3), None);
     }
 
     #[test]
