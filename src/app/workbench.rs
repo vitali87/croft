@@ -710,6 +710,7 @@ pub(super) enum Bar {
     Remote,
     Search,
     SourceControl,
+    RunDebug,
     Testing,
     CommitGraph,
     Problems,

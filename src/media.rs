@@ -42,7 +42,7 @@ pub fn probe(path: &Path) -> Option<MediaInfo> {
 /// croft's first frame (#1111). Returns `(info, needs_full_probe)`.
 pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, bool)> {
     let len = std::fs::metadata(path).ok()?.len();
-    let mut head = vec![0u8; HEAD_BYTES.min(len as usize)];
+    let mut head = vec![0u8; len.min(HEAD_BYTES as u64) as usize];
     let mut f = std::fs::File::open(path).ok()?;
     f.read_exact(&mut head).ok()?;
     if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
@@ -58,7 +58,19 @@ pub fn probe_deferred(path: &Path, defer_extra_io: bool) -> Option<(MediaInfo, b
         let brand = head
             .get(8..12)
             .map(|b| String::from_utf8_lossy(b).trim().to_string());
-        return parse_mp4(&head, brand).map(|info| (info, false));
+        let mut info = MediaInfo {
+            format: String::from("MP4/MOV container"),
+            codec: brand.map(|b| format!("brand {b}")),
+            ..Default::default()
+        };
+        let mut reader = Mp4Reader {
+            head: &head,
+            file: (!defer_extra_io).then_some(&mut f),
+            deferred: false,
+            seeks_left: 256,
+        };
+        reader.walk(0, len, &mut info, 0);
+        return Some((info, reader.deferred));
     }
     None
 }
@@ -457,50 +469,96 @@ fn parse_mp3(
     Some((info, deferred))
 }
 
-fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
-    let mut info = MediaInfo {
-        format: String::from("MP4/MOV container"),
-        codec: brand.map(|b| format!("brand {b}")),
-        ..Default::default()
-    };
-    // Box walk: find moov/mvhd (timescale+duration) and any tkhd dims.
-    fn walk(b: &[u8], info: &mut MediaInfo, depth: usize) {
+/// Read movie headers by absolute offset. On a normal fast-start file all
+/// reads hit the initial window. For a trailing `moov`, skip `mdat` without
+/// reading it, even for a 64-bit box. Never allocate from a box length.
+struct Mp4Reader<'a> {
+    head: &'a [u8],
+    /// Absent on the launch path. Request a post-frame job on the first miss.
+    file: Option<&'a mut std::fs::File>,
+    deferred: bool,
+    /// Bound extra I/O even for an input with millions of tiny boxes.
+    seeks_left: usize,
+}
+
+impl Mp4Reader<'_> {
+    fn read<const N: usize>(&mut self, offset: u64) -> Option<[u8; N]> {
+        if let Ok(start) = usize::try_from(offset)
+            && let Some(bytes) = self.head.get(start..).and_then(|tail| tail.get(..N))
+        {
+            return bytes.try_into().ok();
+        }
+        let Some(file) = self.file.as_mut() else {
+            self.deferred = true;
+            return None;
+        };
+        self.seeks_left = self.seeks_left.checked_sub(1)?;
+        let mut bytes = [0; N];
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// Box sizes include their own header. Validate against the enclosing
+    /// box before doing arithmetic on a declared length or descending.
+    fn walk(&mut self, mut pos: u64, end: u64, info: &mut MediaInfo, depth: u8) {
         if depth > 6 {
             return;
         }
-        let mut i = 0usize;
-        while i + 8 <= b.len() {
-            let sz = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-            let typ = &b[i + 4..i + 8];
-            if sz < 8 || i + sz > b.len() {
+        while end - pos >= 8 && !self.deferred {
+            let Some(header) = self.read::<8>(pos) else {
+                break;
+            };
+            let (size, header_len) = match be32(&header, 0).unwrap() {
+                0 => (end - pos, 8),
+                1 if end - pos >= 16 => {
+                    let Some(large) = self.read(pos + 8) else {
+                        break;
+                    };
+                    (u64::from_be_bytes(large), 16)
+                }
+                n => (u64::from(n), 8),
+            };
+            if size < header_len || size > end - pos {
                 break;
             }
-            let body = &b[i + 8..i + sz];
-            match typ {
-                b"moov" | b"trak" => walk(body, info, depth + 1),
-                // Version 1 reads up to byte 32, version 0 up to 20: one
-                // shared `>= 20` guard let a short version-1 box crash croft.
-                b"mvhd" if body.len() >= if body.first() == Some(&1) { 32 } else { 20 } => {
-                    let (ts, dur) = if body[0] == 1 {
-                        (
-                            u32::from_be_bytes(body[20..24].try_into().unwrap()),
-                            u64::from_be_bytes(body[24..32].try_into().unwrap()),
-                        )
-                    } else {
-                        (
-                            u32::from_be_bytes(body[12..16].try_into().unwrap()),
-                            u32::from_be_bytes(body[16..20].try_into().unwrap()) as u64,
-                        )
+            let body = pos + header_len;
+            let next = pos + size;
+            match &header[4..] {
+                b"moov" | b"trak" => self.walk(body, next, info, depth + 1),
+                b"mvhd" if next - body >= 20 => {
+                    let Some(mvhd) = self.read::<20>(body) else {
+                        break;
                     };
-                    if ts > 0 {
-                        info.duration_s = Some(dur as f64 / ts as f64);
+                    let (scale, duration) = match mvhd[0] {
+                        0 => (
+                            be32(&mvhd, 12).unwrap(),
+                            u64::from(be32(&mvhd, 16).unwrap()),
+                        ),
+                        1 if next - body >= 32 => {
+                            let Some(times) = self.read::<12>(body + 20) else {
+                                break;
+                            };
+                            (
+                                be32(&times, 0).unwrap(),
+                                u64::from_be_bytes(times[4..].try_into().unwrap()),
+                            )
+                        }
+                        _ => {
+                            pos = next;
+                            continue;
+                        }
+                    };
+                    if scale != 0 {
+                        info.duration_s = Some(duration as f64 / f64::from(scale));
                     }
                 }
-                b"tkhd" if body.len() >= 84 => {
-                    let w = u32::from_be_bytes(
-                        body[body.len() - 8..body.len() - 4].try_into().unwrap(),
-                    ) >> 16;
-                    let h = u32::from_be_bytes(body[body.len() - 4..].try_into().unwrap()) >> 16;
+                b"tkhd" if next - body >= 84 => {
+                    let Some(dims) = self.read::<8>(next - 8) else {
+                        break;
+                    };
+                    let w = be32(&dims, 0).unwrap() >> 16;
+                    let h = be32(&dims, 4).unwrap() >> 16;
                     if w > 0 && h > 0 {
                         info.width = Some(w);
                         info.height = Some(h);
@@ -508,11 +566,9 @@ fn parse_mp4(head: &[u8], brand: Option<String>) -> Option<MediaInfo> {
                 }
                 _ => {}
             }
-            i += sz;
+            pos = next;
         }
     }
-    walk(head, &mut info, 0);
-    Some(info)
 }
 
 /// Render the info card as markdown, with a poster frame extracted via
@@ -814,11 +870,8 @@ mod tests {
         assert!((info.duration_s.unwrap() - 2.0).abs() < 0.1);
     }
 
-    #[test]
-    fn mp4_mvhd_and_tkhd_parse() {
-        let tmp = tempfile::tempdir().unwrap();
-        let p = tmp.path().join("a.mp4");
-        let mut mvhd = vec![0u8; 100];
+    fn mp4_movie() -> Vec<u8> {
+        let mut mvhd = vec![0u8; 108];
         mvhd[..4].copy_from_slice(&108u32.to_be_bytes());
         mvhd[4..8].copy_from_slice(b"mvhd");
         // version 0: timescale at body[12..16], duration at [16..20]
@@ -830,24 +883,105 @@ mod tests {
         let bl = 100 - 8;
         tkhd[8 + bl - 8..8 + bl - 4].copy_from_slice(&(640u32 << 16).to_be_bytes());
         tkhd[8 + bl - 4..].copy_from_slice(&(480u32 << 16).to_be_bytes());
-        mvhd.truncate(108);
         let trak_len = 8 + tkhd.len();
         let moov_len = 8 + mvhd.len() + trak_len;
         let mut b = Vec::new();
-        b.extend_from_slice(&16u32.to_be_bytes());
-        b.extend_from_slice(b"ftypisom");
-        b.extend_from_slice(&[0u8; 4]);
         b.extend_from_slice(&(moov_len as u32).to_be_bytes());
         b.extend_from_slice(b"moov");
         b.extend_from_slice(&mvhd);
         b.extend_from_slice(&(trak_len as u32).to_be_bytes());
         b.extend_from_slice(b"trak");
         b.extend_from_slice(&tkhd);
+        b
+    }
+
+    const FTYP: &[u8] = b"\0\0\0\x10ftypisom\0\0\0\0";
+
+    #[test]
+    fn mp4_mvhd_and_tkhd_parse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.mp4");
+        let b = [FTYP, &mp4_movie()].concat();
         std::fs::write(&p, &b).unwrap();
         let info = probe(&p).unwrap();
         assert!((info.duration_s.unwrap() - 5.0).abs() < 0.001);
         assert_eq!(info.width, Some(640));
         assert_eq!(info.height, Some(480));
+    }
+
+    #[test]
+    fn mp4_skips_media_data_and_defers_only_out_of_window_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("video.mov");
+        for large in [false, true] {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(FTYP).unwrap();
+            let len = 1u32 << 20;
+            f.write_all(&if large { 1u32 } else { len }.to_be_bytes())
+                .unwrap();
+            f.write_all(b"mdat").unwrap();
+            if large {
+                f.write_all(&u64::from(len).to_be_bytes()).unwrap();
+            }
+            f.seek(SeekFrom::Start(FTYP.len() as u64 + u64::from(len)))
+                .unwrap();
+            f.write_all(b"\0\0\0\x08free").unwrap();
+            f.write_all(&mp4_movie()).unwrap();
+            let (partial, needs_followup) = probe_deferred(&path, true).unwrap();
+            assert!(needs_followup && partial.duration_s.is_none());
+            let (complete, pending) = probe_deferred(&path, false).unwrap();
+            assert!(!pending);
+            assert_eq!(complete.duration_s, Some(5.0));
+            assert_eq!((complete.width, complete.height), (Some(640), Some(480)));
+        }
+        // A fast-start movie followed by a to-EOF mdat needs no tail read.
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(FTYP).unwrap();
+        f.write_all(&mp4_movie()).unwrap();
+        f.write_all(b"\0\0\0\0mdat").unwrap();
+        f.set_len(1 << 20).unwrap();
+        let (info, pending) = probe_deferred(&path, true).unwrap();
+        assert_eq!(info.duration_s, Some(5.0));
+        assert!(!pending);
+    }
+
+    #[test]
+    fn mp4_honours_extended_and_to_end_boxes_and_rejects_invalid_lengths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sound.m4a");
+        let movie = mp4_movie();
+        let mut large = b"\0\0\0\x01moov".to_vec();
+        large.extend_from_slice(&(movie.len() as u64 + 8).to_be_bytes());
+        for header in [b"\0\0\0\0moov".as_slice(), &large] {
+            std::fs::write(&path, [FTYP, header, &movie[8..]].concat()).unwrap();
+            assert_eq!(probe(&path).unwrap().duration_s, Some(5.0));
+        }
+        for bad in [
+            b"\0\0\0\0mdat".as_slice(),
+            b"\0\0\0\x07mdat",
+            b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x08",
+        ] {
+            std::fs::write(&path, [FTYP, bad, &movie].concat()).unwrap();
+            assert_eq!(probe(&path).unwrap().duration_s, None);
+        }
+    }
+
+    #[test]
+    fn mp4_checks_parent_extent_and_reads_version_one_duration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("movie.mp4");
+        let mut bytes = [FTYP, b"\0\0\0\x30moov\0\0\0\x28mvhd"].concat();
+        bytes.push(1);
+        bytes.extend_from_slice(&[0; 19]);
+        bytes.extend_from_slice(&1_000_000u32.to_be_bytes());
+        bytes.extend_from_slice(&5_000_000_000u64.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(probe(&path).unwrap().duration_s, Some(5000.0));
+        // The same mvhd now crosses its parent's boundary by a single byte.
+        bytes[FTYP.len() + 3] -= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(probe(&path).unwrap().duration_s, None);
     }
 
     #[test]
