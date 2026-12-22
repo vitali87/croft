@@ -158,7 +158,7 @@ impl DapSession {
                 }
                 Some("evaluate") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
-                    if let Some((context, expression)) =
+                    if let Some((context, expression, inspection)) =
                         req_seq.and_then(|s| self.pending_evals.remove(&s))
                     {
                         let success = msg.get("success").and_then(Value::as_bool).unwrap_or(false);
@@ -168,11 +168,22 @@ impl DapSession {
                                 .unwrap_or("")
                                 .to_string()
                         });
+                        // The result text is still useful when a console
+                        // command finishes after stepping. Its handle is not.
+                        let variables_ref = if success
+                            && self.selected_frame.is_some()
+                            && inspection == self.inspection
+                        {
+                            parse_evaluate_variables_ref(&msg)
+                        } else {
+                            0
+                        };
                         out.push(DapEvent::Evaluated {
                             context,
                             expression,
                             result,
                             success,
+                            variables_ref,
                         });
                     }
                 }

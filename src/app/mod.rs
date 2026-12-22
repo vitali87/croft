@@ -2785,6 +2785,8 @@ pub struct App {
     /// Last Problems row-hint state (`hint_state`, Problems tab visible) read
     /// by [`Self::reread_ui_tooltip`] (#1104).
     problems_hint_view: ((u64, usize, usize, u16, u16), bool),
+    /// Last painted debugger rows used to validate a value tooltip.
+    debug_hint_view: (u64, usize, usize, u16, bool),
     /// The chrome tooltip's final on-screen rect from the most recent render
     /// (after the activity-bar shift / viewport clamp), or `None` when no
     /// tooltip is showing. Read by the post-draw flush so the box can be
@@ -3331,6 +3333,13 @@ pub struct App {
     pub watch_exprs: Vec<String>,
     /// Latest evaluate result per expression: `(value, success)`.
     pub watch_vals: std::collections::HashMap<String, (String, bool)>,
+    /// Non-zero `variablesReference` returned by the latest `evaluate` for
+    /// structured watch results (#1405). Frame/stop-scoped.
+    pub watch_refs: std::collections::HashMap<String, i64>,
+    /// Watch expressions the user has expanded (#1405), keyed by expression so
+    /// an expanded watch stays open and re-fetches children across stops even
+    /// when the adapter mints a fresh `variablesReference`.
+    pub watch_expanded: std::collections::HashSet<String>,
     /// The previous stop's values, for the changed-value highlight.
     watch_prev: std::collections::HashMap<String, String>,
     /// Armed by every `Stopped` event, consumed by the first
@@ -4601,6 +4610,8 @@ impl App {
             pending_cargo_launches: Vec::new(),
             watch_exprs: Vec::new(),
             watch_vals: std::collections::HashMap::new(),
+            watch_refs: std::collections::HashMap::new(),
+            watch_expanded: std::collections::HashSet::new(),
             watch_prev: std::collections::HashMap::new(),
             watch_baseline_pending: false,
             zoxide_jump: None,
@@ -4721,6 +4732,7 @@ impl App {
             ui_tooltip_label: None,
             search_hint_view: (0, 0, false),
             problems_hint_view: ((0, 0, 0, 0, 0), false),
+            debug_hint_view: (0, 0, 0, 0, false),
             ui_tooltip_area: None,
             update_card_rect: None,
             definition_request_id: None,

@@ -2833,6 +2833,414 @@ fn run_debug_menu_entry(app: &mut App, idx: usize, label: &str) {
     app.dispatch_menu_action(action, root);
 }
 
+/// #1405 review fix: clicking or activating the already-selected thread in a
+/// paused multithreaded session is a no-op and must not wipe watch references
+/// or Console Results, while switching to another thread still clears them.
+#[test]
+fn reselecting_current_thread_preserves_watch_and_console_result_handles() {
+    use crate::dap::session::{DapEvent, SessionPhase};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    session.threads = vec![(1, String::from("Main")), (2, String::from("Worker"))];
+    app.debug.sessions.replace_with("d.py", session);
+    app.watch_exprs = vec![String::from("data")];
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data"),
+        result: String::from("{'k': 1}"),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("obj"),
+        result: String::from("[1, 2]"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let thread1_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 1, .. }))
+        .expect("thread 1 row");
+    app.debug_panel_click(thread1_idx);
+    app.refresh_debug_panel();
+    assert_eq!(app.watch_refs.get("data"), Some(&7));
+    assert_eq!(app.debug.repl_results.len(), 1);
+    assert_eq!(app.debug.repl_results[0].variables_ref, 11);
+
+    let thread2_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(r.kind, DebugRowKind::Thread { id: 2, .. }))
+        .expect("thread 2 row");
+    app.debug_panel_click(thread2_idx);
+    assert!(app.watch_refs.is_empty());
+    assert!(app.debug.repl_results.is_empty());
+    assert_eq!(
+        app.debug.sessions.focused().unwrap().stopped_thread,
+        Some(2)
+    );
+}
+
+/// #1405: an `evaluate` response with `variablesReference: 7` on a watch
+/// produces an expandable watch row with a chevron; expanding it sends
+/// `variables` for reference 7 and renders its children under the watch row;
+/// a watch with `variablesReference: 0` stays a leaf; structured REPL results
+/// expand the same way; and hovering/selecting a watch row exposes its full
+/// unclipped value.
+#[test]
+fn expandable_watch_and_repl_results_fetch_children_and_show_full_value() {
+    use crate::dap::session::{DapEvent, SessionPhase, Variable};
+    use crate::widgets::run_debug::DebugRowKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("requests.log");
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let mut session = recording_member(&log);
+    session.phase = SessionPhase::Stopped;
+    session.stopped_thread = Some(1);
+    session.selected_frame = Some(10);
+    app.debug.sessions.replace_with("d.py", session);
+    app.show_tree = true;
+    app.set_sidebar_view(SidebarView::RunDebug);
+    app.focus_pane(Pane::Tree);
+
+    // Watch one structured expression (`data["users"]`) and one leaf (`n`).
+    app.watch_exprs = vec![String::from("data[\"users\"]"), String::from("n")];
+    let full_val = String::from(
+        "[{'name': 'ann', 'age': 31}, {'name': 'bob', 'age': 25}, {'name': 'cara', 'age': 29}]",
+    );
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("data[\"users\"]"),
+        result: full_val.clone(),
+        success: true,
+        variables_ref: 7,
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("watch"),
+        expression: String::from("n"),
+        result: String::from("2"),
+        success: true,
+        variables_ref: 0,
+    });
+    // Also evaluate a structured REPL expression in the Debug Console.
+    named.backlog.push(DapEvent::Evaluated {
+        context: String::from("repl"),
+        expression: String::from("data"),
+        result: String::from("{'users': [...], 'n': 2}"),
+        success: true,
+        variables_ref: 11,
+    });
+    app.poll_dap();
+
+    let watch_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 7,
+                    expandable: true,
+                    expanded: false,
+                    ..
+                } if expression == "data[\"users\"]"
+            )
+        })
+        .expect("structured watch row must be marked expandable with reference 7");
+
+    assert!(
+        app.run_debug.debug_rows.iter().any(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    expression,
+                    reference: 0,
+                    expandable: false,
+                    expanded: false,
+                    ..
+                } if expression == "n"
+            )
+        }),
+        "watch with variablesReference: 0 must stay a leaf"
+    );
+
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    expression,
+                    reference: 11,
+                    expanded: false,
+                    ..
+                } if expression == "data"
+            )
+        })
+        .expect("structured REPL result must appear as expandable row");
+
+    assert!(repl_idx > watch_idx);
+    // Draw in a narrow sidebar so the watch value clips, and verify the hover
+    // tooltip surfaces the full unclipped value.
+    let screen = draw_screen(&mut app, 100, 30);
+    assert!(
+        screen.contains("▸ data[\"users\"] ="),
+        "expandable watch row must render a chevron:\n{screen}"
+    );
+    assert!(
+        screen.contains("▸ ❯ data ="),
+        "expandable REPL row must render a chevron:\n{screen}"
+    );
+    let watch_y = (0..30)
+        .find(|&y| app.run_debug.debug_row_at(y) == Some(watch_idx))
+        .expect("watch row is drawn");
+    let tip = app.ui_tooltip_text_at(app.run_debug.last_area.x + 4, watch_y);
+    assert_eq!(
+        tip.as_deref(),
+        Some(format!("data[\"users\"] = {full_val}").as_str()),
+        "hovering a clipped watch row must show its full value in a tooltip"
+    );
+
+    // While the pointer rests on this row, a new result must replace its
+    // tooltip, even though neither the expression nor its position changed.
+    use crossterm::event::MouseEventKind;
+    let x = app.run_debug.last_area.x + 4;
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: x,
+        row: watch_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.poll_ui_tooltip();
+    app.ui_tooltip = Some(crate::widgets::hover_popup::HoverPopup::new_compact(
+        app.ui_tooltip_label.as_deref().unwrap().to_string(),
+        (x, watch_y),
+    ));
+    let users = String::from("data[\"users\"]");
+    app.watch_vals.insert(users.clone(), ("[new]".into(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    assert!(app.poll_ui_tooltip());
+    assert_eq!(
+        app.ui_tooltip_label.as_deref(),
+        Some("data[\"users\"] = [new]")
+    );
+    app.watch_vals.insert(users, (full_val.clone(), true));
+    app.refresh_debug_panel();
+    draw(&mut app, 100, 30);
+    // Expanding the watch row sends `variables` for reference 7 and selects its full value.
+    app.run_debug.row_cursor = Some(watch_idx);
+    press_in_run_debug(&mut app, KeyCode::Enter);
+    assert_eq!(app.status, format!("data[\"users\"] = {full_val}"));
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[updated]".into(),
+        success: true,
+        variables_ref: 7,
+    });
+    app.poll_dap();
+    assert_eq!(app.status, "data[\"users\"] = [updated]");
+    // Also expand the REPL result row (reference 11).
+    let repl_idx = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| matches!(&r.kind, DebugRowKind::ReplResult { reference: 11, .. }))
+        .unwrap();
+    app.debug_panel_click(repl_idx);
+
+    // Populate returned children for refs 7 and 11 and refresh: both render
+    // variable child rows directly underneath their parent rows.
+    if let Some(session) = app.debug.sessions.focused_mut() {
+        session.variables.insert(
+            7,
+            vec![
+                Variable {
+                    name: String::from("0"),
+                    value: String::from("{'name': 'ann', 'age': 31}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 8,
+                    evaluate_name: Some(String::from("data[\"users\"][0]")),
+                },
+                Variable {
+                    name: String::from("1"),
+                    value: String::from("{'name': 'bob', 'age': 25}"),
+                    type_name: String::from("dict"),
+                    variables_ref: 9,
+                    evaluate_name: Some(String::from("data[\"users\"][1]")),
+                },
+            ],
+        );
+        session.variables.insert(
+            11,
+            vec![Variable {
+                name: String::from("'n'"),
+                value: String::from("2"),
+                type_name: String::from("int"),
+                variables_ref: 0,
+                evaluate_name: Some(String::from("data['n']")),
+            }],
+        );
+    }
+    app.refresh_debug_panel();
+
+    let watch_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::Watch {
+                    reference: 7,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("watch row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 1].kind,
+            DebugRowKind::Variable { name, reference: 8, expandable: true, .. } if name == "0"
+        ),
+        "first watch child must render directly under the expanded watch row"
+    );
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[watch_pos + 2].kind,
+            DebugRowKind::Variable { name, reference: 9, expandable: true, .. } if name == "1"
+        ),
+        "second watch child must render under the expanded watch row"
+    );
+
+    let repl_pos = app
+        .run_debug
+        .debug_rows
+        .iter()
+        .position(|r| {
+            matches!(
+                &r.kind,
+                DebugRowKind::ReplResult {
+                    reference: 11,
+                    expanded: true,
+                    ..
+                }
+            )
+        })
+        .expect("REPL result row stays marked expanded");
+    assert!(
+        matches!(
+            &app.run_debug.debug_rows[repl_pos + 1].kind,
+            DebugRowKind::Variable { name, value, .. } if name == "'n'" && value == "2"
+        ),
+        "REPL result child must render directly under the expanded REPL row"
+    );
+
+    assert!(
+        matches!(
+            &app.debug_row_menu(repl_pos)[0].1,
+            MenuAction::CopyDebugValue {
+                expression: None,
+                ..
+            }
+        ),
+        "copying a result must never repeat the command"
+    );
+    // A debugger can return the same object again as one of its own
+    // descendants. Show the back edge once, without recursing through it.
+    app.debug.sessions.focused_mut().unwrap().variables.insert(
+        8,
+        vec![Variable {
+            name: "owner".into(),
+            value: "[...]".into(),
+            type_name: "list".into(),
+            variables_ref: 7,
+            evaluate_name: None,
+        }],
+    );
+    app.debug.expanded.extend([7, 8]);
+    app.refresh_debug_panel();
+    let back_edge = debug_row_index(&app, "owner").unwrap();
+    assert!(matches!(
+        &app.run_debug.debug_rows[back_edge].kind,
+        DebugRowKind::Variable {
+            parent_ref: 8,
+            expandable: false,
+            ..
+        }
+    ));
+    assert!(app.run_debug.debug_rows.len() < 30);
+
+    // The next stop uses different ids. An open watch reopens and asks
+    // for the new children, the old console result disappears.
+    let (_, named) = app.debug.sessions.iter_named_mut_indexed().next().unwrap();
+    named.backlog.push(DapEvent::Continued);
+    named.backlog.push(DapEvent::Stopped {
+        thread_id: 1,
+        reason: "step".into(),
+    });
+    named.backlog.push(DapEvent::Evaluated {
+        context: "watch".into(),
+        expression: "data[\"users\"]".into(),
+        result: "[{}]".into(),
+        success: true,
+        variables_ref: 17,
+    });
+    app.poll_dap();
+    assert!(app.debug.repl_results.is_empty());
+    assert!(app.debug.expanded.is_empty());
+    assert!(app.run_debug.debug_rows.iter().any(|r| matches!(
+        r.kind,
+        DebugRowKind::Watch {
+            reference: 17,
+            expanded: true,
+            ..
+        }
+    )));
+    app.remove_watch_expression(0);
+    assert!(app.watch_expanded.is_empty() && app.watch_refs.is_empty());
+    // Stop the session so the recording adapter flushes stdin, then confirm
+    // `variables` requests were sent for both references 7 and 11.
+    app.debug_stop();
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(2),
+        "adapter log contains variables requests for watch refs 7 and 17 and REPL ref 11",
+        || {
+            std::fs::read_to_string(&log)
+                .map(|w| {
+                    w.contains("\"command\":\"variables\"")
+                        && w.contains("\"variablesReference\":7")
+                        && w.contains("\"variablesReference\":11")
+                        && w.contains("\"variablesReference\":17")
+                })
+                .unwrap_or(false)
+        },
+    );
+}
+
 /// #976: the console and both assignment requests update the same stopped
 /// frame. Count watch evaluations as well, since a watch can have side effects.
 #[test]
@@ -4943,6 +5351,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
         expression: format!("describe('{tag}')"),
         result: format!("'{tag} described'"),
         success: true,
+        variables_ref: 0,
     });
     p.backlog.push(DapEvent::Evaluated {
         context: String::from("repl"),
@@ -4951,6 +5360,7 @@ fn debug_console_mirrors_chunks_progress_repl_and_skips_telemetry() {
             "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n\nKeyError: 'missing'\n",
         ),
         success: false,
+        variables_ref: 0,
     });
     app.poll_dap();
     let in_panel = app.debug.console.iter().filter(|l| l.text == wide).count();
@@ -5102,6 +5512,7 @@ fn debug_console_parses_ansi_colours_across_events_and_keeps_plain_and_repl_unst
         expression: String::from("1 + 1"),
         result: String::from("2"),
         success: true,
+        variables_ref: 0,
     });
     app.poll_dap();
     app.debug_stop();
@@ -5597,6 +6008,9 @@ fn app_with_debug_rows(root: &Path) -> App {
                 available: true,
                 changed: false,
                 pending: false,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         ),
         row(1, DebugRowKind::WatchAdd),
