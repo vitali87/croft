@@ -160,6 +160,18 @@ pub enum BranchPurpose {
     Rebase,
 }
 
+impl BranchPurpose {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Checkout => "Checkout / Create Branch",
+            Self::CreateFrom => "Create Branch from",
+            Self::Delete => "Delete Branch",
+            Self::Merge => "Merge Branch",
+            Self::Rebase => "Rebase onto Branch",
+        }
+    }
+}
+
 /// A COMMITS graph reply: the root and revspec it answers, and the rows.
 /// Tagged rather than bare so a reply for a since-left root or a superseded
 /// view is discarded on drain (#348).
@@ -2524,6 +2536,12 @@ impl App {
                 let summary = crate::git::result_line(&summary);
                 let line = if summary.is_empty() {
                     ok_prefix.to_string()
+                } else if summary
+                    .strip_prefix(ok_prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                {
+                    // Git already names some actions, e.g. "Deleted branch spike".
+                    summary.to_string()
                 } else {
                     format!("{ok_prefix}: {summary}")
                 };
@@ -3402,7 +3420,7 @@ impl App {
                 }
             }
             BranchPurpose::CreateFrom => {
-                let Some(base) = picker.selected_existing_branch() else {
+                let Some(base) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
@@ -3417,23 +3435,43 @@ impl App {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::delete_branch(&self.scm_root(), &name);
+                let root = self.scm_root();
+                let r = crate::git::delete_branch(&root, &name);
+                if let Err(ref err) = r
+                    && crate::git::is_unmerged_branch_error(err)
+                    && let Some(tip) = crate::git::local_branch_tip(&root, &name)
+                {
+                    self.log_git("branch -d", &r);
+                    self.open_input_prompt(crate::widgets::input_prompt::InputPrompt::confirm(
+                        crate::widgets::input_prompt::InputPurpose::ForceDeleteBranch {
+                            root,
+                            tip,
+                            name: name.clone(),
+                        },
+                        format!("Branch '{name}' is not fully merged. Delete anyway?"),
+                        "Enter or Y to force delete · Esc or N to keep",
+                    ));
+                    self.status = format!(
+                        "Branch '{name}' is not fully merged — press Enter/Y to force delete or Esc to keep"
+                    );
+                    return;
+                }
                 self.run_scm_op("branch -d", r, "Deleted branch", "Delete branch");
             }
             BranchPurpose::Merge => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::merge_branch(&self.scm_root(), &name);
+                let r = crate::git::merge_branch(&self.scm_root(), &branch_ref);
                 self.run_scm_op("merge", r, "Merged", "Merge");
             }
             BranchPurpose::Rebase => {
-                let Some(name) = picker.selected_existing_branch() else {
+                let Some(branch_ref) = picker.selected_existing_ref() else {
                     return;
                 };
                 self.close_branch_picker();
-                let r = crate::git::rebase_branch(&self.scm_root(), &name);
+                let r = crate::git::rebase_branch(&self.scm_root(), &branch_ref);
                 self.run_scm_op("rebase", r, "Rebased", "Rebase");
             }
         }
@@ -4252,16 +4290,67 @@ impl App {
             return;
         }
         self.close_scm_menus();
-        match crate::git::list_branches(&self.scm_root()) {
-            Ok(branches) => {
+        let purpose = self.branch_purpose;
+        let root = self.scm_root();
+        let choices = match purpose {
+            BranchPurpose::Checkout | BranchPurpose::Delete => crate::git::list_branches(&root),
+            _ => crate::git::list_branch_bases(&root),
+        };
+        match choices {
+            Ok(mut branches) => {
+                let empty_msg = match purpose {
+                    BranchPurpose::Checkout => None,
+                    BranchPurpose::CreateFrom => Some("No branches to branch from"),
+                    BranchPurpose::Merge | BranchPurpose::Rebase => {
+                        branches.retain(|b| !b.is_current);
+                        Some(if purpose == BranchPurpose::Merge {
+                            "No other branches to merge"
+                        } else {
+                            "No other branches to rebase onto"
+                        })
+                    }
+                    BranchPurpose::Delete => {
+                        branches.retain(|b| !b.is_current && !b.is_remote);
+                        Some("No other local branches to delete")
+                    }
+                };
+                if branches.is_empty()
+                    && let Some(msg) = empty_msg
+                {
+                    self.branch_purpose = BranchPurpose::Checkout;
+                    self.status = String::from(msg);
+                    return;
+                }
                 let n = branches.len();
                 self.branch_picker =
-                    Some(crate::widgets::branch_picker::BranchPicker::new(branches));
+                    Some(crate::widgets::branch_picker::BranchPicker::for_purpose(
+                        branches,
+                        purpose.title(),
+                        purpose == BranchPurpose::Checkout,
+                    ));
                 self.overlays.popup_clear.request();
-                self.status =
-                    format!("Branches: {n} — type to filter or name a new branch, Esc to close");
+                self.status = match purpose {
+                    BranchPurpose::Checkout => {
+                        format!("Branches: {n} — type to filter or name a new branch, Esc to close")
+                    }
+                    BranchPurpose::CreateFrom => {
+                        format!("Create branch from: {n} — select a base branch, Esc to close")
+                    }
+                    BranchPurpose::Merge => {
+                        format!("Merge branch: {n} — select a branch to merge, Esc to close")
+                    }
+                    BranchPurpose::Rebase => {
+                        format!("Rebase onto: {n} — select a branch to rebase onto, Esc to close")
+                    }
+                    BranchPurpose::Delete => {
+                        format!(
+                            "Delete branch: {n} — select a local branch to delete, Esc to close"
+                        )
+                    }
+                };
             }
             Err(err) => {
+                self.branch_purpose = BranchPurpose::Checkout;
                 self.source_control.commit_feedback = Some(format!("branches: {err}"));
                 self.source_control.commit_feedback_is_error = true;
                 self.status = format!("Branch picker: {err}");
@@ -4271,6 +4360,7 @@ impl App {
 
     pub(super) fn close_branch_picker(&mut self) {
         if self.branch_picker.take().is_some() {
+            self.branch_purpose = BranchPurpose::Checkout;
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
