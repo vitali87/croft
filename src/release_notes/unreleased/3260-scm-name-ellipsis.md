@@ -1,1 +1,1 @@
-fix: End clipped Source Control file paths and COMMITS subjects with an ellipsis and show the full text on hover.
+feature: Source Control ends a change row or commit subject that doesn't fit with `…`, and hovering it shows the full path or subject.
