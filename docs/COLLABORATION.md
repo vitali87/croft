@@ -43,7 +43,13 @@ Several people (or several of your own windows) can `croft attach` the same
 folder and share the session live.
 
 * **Write control:** the first attacher holds it. Later attachers join as
-  read-only observers, enforced by the host.
+  read-only observers. A **View only** banner appears on their own screen,
+  and the host tells them when it blocks input.
+* **Request control** with `Ctrl+K A` or `Cmd+K A` while viewing. A browser
+  also has a **Request control** button. The holder can grant or deny the
+  request. Deny is selected initially. If nobody holds control, requesting
+  it fills the vacancy. To leave without taking control, use `Ctrl+K Shift+Q`
+  while viewing, or **Detach** in the browser.
 * **Window size:** everyone's window is sized to the smallest participant.
 * **Badge:** the status bar shows "N attached" whenever someone else is on.
 * **Session: Participants** (`Cmd+K A`) lists everyone, so you can grant or
