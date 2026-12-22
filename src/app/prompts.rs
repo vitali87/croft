@@ -1595,6 +1595,9 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        if self.reset_picker_shortcut(key) {
+            return;
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 self.dismiss_list_picker();

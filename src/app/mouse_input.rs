@@ -1300,6 +1300,7 @@ impl App {
         // A click means the user moved on from a pending shortcut prompt.
         if matches!(m.kind, MouseEventKind::Down(_)) && self.shortcut_capture.take().is_some() {
             self.status = String::from("Shortcut unchanged");
+            return;
         }
         // On-screen keyboard taps outrank every other gate - including the
         // modal overlays - because the OSK is how Termux users type into
