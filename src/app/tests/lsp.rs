@@ -3522,11 +3522,26 @@ while (m := read_msg()) is not None:
         elif only == ["source.otherFiles"]:
             other = pathlib.Path(__file__).with_name("victim.py").as_uri()
             result.append({"title":"Edit two files","kind":only[0],"edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}})
+        elif only == ["source.multiFix"]:
+            other = pathlib.Path(__file__).with_name("victim.py").as_uri()
+            result.extend([
+                {"title":"Command only","kind":"source.multiFix.cmd","command":{"title":"Run","command":"stub.noop"}},
+                {"title":"Edit two files","kind":"source.multiFix.multi","edit":{"changes":{uri:[replacement("bad")],other:[replacement("bad")]}}},
+                {"title":"Empty resolve","kind":"source.multiFix.empty","data":{"file":uri,"empty":True}},
+                {"title":"First fix","kind":"source.multiFix.first","edit":{"changes":{uri:[replacement("first_" + text.splitlines()[0])]}}},
+                {"title":"Second fix","kind":"source.multiFix.second","data":{"file":uri,"prefix":"second_"}},
+            ])
         elif only == ["source"]:
             result.extend([{"title":"Remove Unused Imports","kind":"source.removeUnusedImports"},
                            {"title":"Sort Imports","kind":"source.sortImports"}])
     elif method == "codeAction/resolve":
-        result = {**p,"edit":{"changes":{p["data"]["file"]:[replacement("sorted_" + text.splitlines()[0])]}}}
+        data = p["data"]
+        if data.get("empty"):
+            result = {**p}
+        else:
+            prefix = data.get("prefix", "sorted_")
+            cur = documents[data["file"]]
+            result = {**p,"edit":{"changes":{data["file"]:[replacement(prefix + cur.splitlines()[0])]}}}
     elif method == "textDocument/formatting":
         text = documents[p["textDocument"]["uri"]]
         result = [replacement("formatted_" + text.splitlines()[0])]
@@ -3706,9 +3721,45 @@ fn save_all_runs_explicit_actions_in_the_background_and_refuses_multi_file_chang
     assert_eq!(app.unsaved_count(), 0);
 }
 
+#[test]
+fn source_save_runs_every_matching_action_and_skips_unsupported_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("m.py");
+    let other = root.join("victim.py");
+    std::fs::write(&other, "keepme\n").unwrap();
+    let mut app = app_with_open_file(&root, "m.py", "start\n");
+    if !app
+        .lsp
+        .manager
+        .as_ref()
+        .unwrap()
+        .set_python_stub_for_test(&root, SOURCE_ACTIONS_STUB)
+    {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    }
+    app.code_actions_on_save = serde_json::from_value(serde_json::json!({
+        "source.multiFix": true,
+    }))
+    .unwrap();
+    app.editor.dirty = true;
+    app.save();
+    assert!(app.source_save.is_some());
+    await_source_actions(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "second_first_start\n",
+        "{}",
+        app.status
+    );
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "keepme\n");
+}
+
 fn quick_fix_renaming_total(file: &Path) -> crate::lsp::manager::CodeActionItem {
     crate::lsp::manager::CodeActionItem {
         title: String::from("Rename to sum"),
+        kind: None,
         server: String::from("slowrename"),
         edits: Ok(rename_total_to_sum(file)
             .into_iter()
@@ -3866,6 +3917,7 @@ fn apply_code_action_guards_baseline_and_reports_edits_or_commands() {
     let (mut app, _file) = app_with_calc_open(&tmp);
     app.apply_code_action(crate::lsp::manager::CodeActionItem {
         title: String::from("Browse gopls feature documentation"),
+        kind: None,
         server: String::from("gopls"),
         edits: Ok(Vec::new()),
         command: Some(crate::lsp::manager::CodeActionCommand {

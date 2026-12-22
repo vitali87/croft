@@ -17,6 +17,9 @@ pub struct CodeActionCommand {
 #[derive(Debug, Clone)]
 pub struct CodeActionItem {
     pub title: String,
+    /// The action's LSP kind (e.g. `source.fixAll.eslint`), when the server
+    /// provided one.
+    pub kind: Option<String>,
     /// The language server that produced this action. A `codeAction/resolve`
     /// for the action must go back to the same server, and the title is shown
     /// as-is (servers already prefix, e.g. "Ruff: Organize imports").
@@ -347,6 +350,7 @@ pub(super) fn code_action_items(
         .filter_map(|entry| match entry {
             CodeActionOrCommand::Command(cmd) => Some(CodeActionItem {
                 title: cmd.title.clone(),
+                kind: None,
                 server: server.to_string(),
                 edits: Ok(Vec::new()),
                 command: Some(to_command(cmd)),
@@ -374,6 +378,7 @@ pub(super) fn code_action_items(
                 };
                 Some(CodeActionItem {
                     title: action.title.clone(),
+                    kind: action.kind.as_ref().map(|k| k.as_str().to_string()),
                     server: server.to_string(),
                     edits,
                     command,
