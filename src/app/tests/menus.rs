@@ -39,6 +39,7 @@ fn context_menu_clamps_to_frame_and_hit_tests_clipped_rows() {
         expanded: false,
         loaded: true,
         folded: 0,
+        symlink: None,
     };
     let target = f.parent().unwrap().to_path_buf();
     let items = build_tree_context_menu_items(

@@ -61,6 +61,54 @@ fn run_all_of(root: &Path) -> Vec<(String, TestStatus)> {
     collect_responses(root, None, run_all).0
 }
 
+/// Failure details travel with the same worker response stream as cases.
+/// A later run without a traceback must not pick up old OUTPUT lines.
+#[cfg(unix)]
+#[test]
+fn stream_failure_details_only_for_the_matching_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("test_sum.py"),
+        "def test_sum():\n    assert 4 == 5\n",
+    )
+    .unwrap();
+    for traceback in [true, false] {
+        let responses = run_raw(root, None, |root, tx| {
+            let mut script = String::from("test_sum.py::test_sum FAILED [100%]\n");
+            if traceback {
+                script.push_str("________ test_sum ________\nE   assert 4 == 5\ntest_sum.py:2: AssertionError\n");
+            }
+            let mut cmd = Command::new("printf");
+            cmd.current_dir(root)
+                .stdout(Stdio::piped())
+                .arg("%s")
+                .arg(script);
+            run_streaming(tx, cmd, one(parse_pytest_line));
+        });
+        let mut panel = TestingPanel::new();
+        for response in responses {
+            match response {
+                TestResponse::Case(c) => panel.apply_case(c),
+                TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+                _ => {}
+            }
+        }
+        let name = "test_sum.py::test_sum";
+        assert_eq!(panel.failed_names(), [name]);
+        assert_eq!(
+            panel.failure_reason(name),
+            traceback.then_some("assert 4 == 5")
+        );
+        if traceback {
+            assert_eq!(
+                panel.failure(name).unwrap().site,
+                Some((root.join("test_sum.py"), 2))
+            );
+        }
+    }
+}
+
 /// A root that is a package with `members` beside it (#1508).
 fn package_and_workspace() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
@@ -1477,12 +1525,16 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
     let d = tempfile::tempdir().unwrap();
     assert_eq!(coverage_install(Runner::Jest, d.path()), None);
     assert_eq!(
-        coverage_install(Runner::Pytest, d.path()).unwrap().1,
-        "python3 -m pip install pytest-cov"
+        pytest_cov_install(d.path(), None),
+        "mkdir .venv && python3 -m venv .venv && .venv/bin/python -m pip install pytest pytest-cov"
+    );
+    assert_eq!(
+        pytest_cov_install(d.path(), Some(Path::new("uv"))),
+        "mkdir .venv && uv venv .venv && uv pip install --python .venv/bin/python pytest pytest-cov"
     );
     std::fs::write(d.path().join("uv.lock"), "").unwrap();
     assert_eq!(
-        coverage_install(Runner::Pytest, d.path()).unwrap().1,
+        pytest_cov_install(d.path(), Some(Path::new("uv"))),
         "uv add --dev pytest-cov"
     );
     assert_eq!(
@@ -1506,6 +1558,47 @@ fn coverage_args_scopes_install_offers_and_hoisted_lookup() {
     assert!(!coverage_tool_present(Runner::Vitest, &pkg));
     std::fs::create_dir_all(tmp.path().join("node_modules/@vitest/coverage-v8")).unwrap();
     assert!(coverage_tool_present(Runner::Vitest, &pkg));
+}
+
+#[cfg(unix)]
+#[test]
+fn pytest_coverage_install_targets_the_test_venv_with_or_without_uv_and_pip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let uv = Some(Path::new("uv"));
+    venv_with_pytest(root, "venv");
+    let bin = root.join("venv/bin");
+    let cfg = root.join("venv/pyvenv.cfg");
+    std::fs::write(&cfg, "home = /usr/bin\nuv = 0.8.17\n").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    assert_eq!(
+        pytest_cov_install(root, None),
+        "venv/bin/python -m ensurepip && venv/bin/python -m pip install pytest-cov"
+    );
+    std::fs::write(bin.join("pip"), "").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    std::fs::write(&cfg, "home = /usr/bin\n").unwrap();
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "venv/bin/python -m pip install pytest-cov"
+    );
+    std::fs::remove_file(bin.join("pip")).unwrap();
+    // A higher-priority environment without pytest must not win.
+    scriptless_venv(root, 1);
+    assert_eq!(
+        pytest_cov_install(root, uv),
+        "uv pip install --python venv/bin/python pytest-cov"
+    );
+    let path = "/home/some one/bin/uv";
+    let line = pytest_cov_install(root, Some(Path::new(path)));
+    assert_eq!(shlex::split(&line).unwrap()[0], path);
+    assert!(!pytest_cov_install(root, Some(Path::new("uv\rjunk"))).contains("junk"));
 }
 
 /// #1408: runner selection precedence — file's language, then owner that
