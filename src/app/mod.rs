@@ -1499,8 +1499,15 @@ struct RunningStatus {
     started: std::time::Instant,
 }
 
+/// Receiver carrying off-thread Explorer symlink target probe results:
+/// `(path, Some(is_dir))` for live links and `(path, None)` for broken ones.
+type TreeSymlinkRx = std::sync::mpsc::Receiver<Vec<(PathBuf, Option<bool>)>>;
+
 pub struct App {
     pub tree: FileTree,
+    /// Off-thread `fs::metadata` probe for Explorer symlinks (#985) so a link
+    /// pointing to a slow or hung mount never stalls startup or the UI thread.
+    tree_symlink_rx: Option<TreeSymlinkRx>,
     pub search: SearchPanel,
     pub remote: RemotePanel,
     pub source_control: SourceControlPanel,
@@ -3448,6 +3455,8 @@ pub struct App {
     /// Exact dirty hit files that the pending Replace All will skip (#1052),
     /// named in the confirmation modal before writing.
     pending_replace_all_skipped: Vec<PathBuf>,
+    /// Aliases that resolve outside the workspace, read-only for Replace All.
+    pending_replace_all_outside: Vec<PathBuf>,
     /// Cached workspace file index. Built lazily on first Cmd+P and
     /// shared across reopens so repeated invocations are instant.
     file_finder_index: Option<std::sync::Arc<Vec<crate::file_index::FileEntry>>>,
@@ -3805,7 +3814,8 @@ impl App {
         // and is safe even while another croft session is live: only processes
         // reparented to init are touched. See `crate::dap::reaper`.
         crate::dap::reaper::reap_orphaned_js_debug_async(std::time::Duration::ZERO);
-        let tree = FileTree::new(root.clone());
+        let tree = FileTree::new_deferred_symlinks(root.clone());
+        let tree_symlink_rx = Self::spawn_tree_symlink_probe(tree.take_pending_symlinks());
         let search = SearchPanel::new(root.clone());
         let remote = RemotePanel::new();
         let source_control = SourceControlPanel::new();
@@ -3979,6 +3989,7 @@ impl App {
         let terminal_restore_respawns = session.is_remote;
         let mut app = Self {
             tree,
+            tree_symlink_rx,
             search,
             remote,
             source_control,
@@ -4613,6 +4624,7 @@ impl App {
             edit_wait_return_pane: std::collections::HashMap::new(),
             pending_replace_all: None,
             pending_replace_all_skipped: Vec::new(),
+            pending_replace_all_outside: Vec::new(),
             file_finder_index: None,
             file_finder_index_job,
             file_finder_index_dirty: false,
