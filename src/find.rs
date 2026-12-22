@@ -4,7 +4,9 @@
 //! escapes, each optionally limited to a range (Find in Selection). Nothing
 //! here draws; the Find bar is `widgets/editor_find.rs`.
 
-use crate::search::{Pattern, SearchOpts, is_whole_word_match, split_for_highlight};
+#[cfg(test)]
+use crate::search::split_for_highlight;
+use crate::search::{Pattern, SearchOpts, is_whole_word_match};
 
 /// A pre-compiled in-file find matcher reused across every line of a buffer
 /// scan, avoiding per-line regex compilation and intermediate `String`
@@ -25,10 +27,12 @@ enum CompiledFindKind {
         /// Fallback regex for non-ASCII lines whose case-folding changes UTF-8
         /// byte length (`İ`, `ẞ`, etc.), compiled lazily at most once per scan.
         escaped: String,
+        fallback: std::sync::OnceLock<Option<Pattern>>,
     },
     LiteralUnicodeCi {
         needle_lower: String,
         escaped: String,
+        fallback: std::sync::OnceLock<Option<Pattern>>,
     },
 }
 
@@ -63,6 +67,7 @@ impl CompiledFind {
                 needle_lower,
                 kmp_lps,
                 escaped: regex::escape(needle),
+                fallback: std::sync::OnceLock::new(),
             }
         } else if lowercase_shifts_utf8(needle) {
             let literal = SearchOpts {
@@ -78,6 +83,7 @@ impl CompiledFind {
             CompiledFindKind::LiteralUnicodeCi {
                 needle_lower: lower,
                 escaped: regex::escape(needle),
+                fallback: std::sync::OnceLock::new(),
             }
         };
         Some(Self {
@@ -167,7 +173,7 @@ impl CompiledFind {
         count
     }
 
-    fn visit_byte_spans(&self, line: &str, f: &mut impl FnMut(usize, usize)) {
+    pub(crate) fn visit_byte_spans(&self, line: &str, f: &mut impl FnMut(usize, usize)) {
         match &self.kind {
             CompiledFindKind::Regex(re) => {
                 for (start, end) in re.spans(line) {
@@ -200,6 +206,7 @@ impl CompiledFind {
                 first_lo,
                 first_hi,
                 escaped,
+                fallback,
             } => {
                 if line.is_ascii() {
                     let hay = line.as_bytes();
@@ -248,13 +255,16 @@ impl CompiledFind {
                         }
                     }
                 } else if lowercase_shifts_utf8(line) {
-                    let opts = SearchOpts {
-                        case_sensitive: false,
-                        whole_word: self.whole_word,
-                        use_regex: true,
-                        preserve_case: false,
-                    };
-                    if let Some(re) = Pattern::for_find(escaped, opts) {
+                    let re = fallback.get_or_init(|| {
+                        let opts = SearchOpts {
+                            case_sensitive: false,
+                            whole_word: self.whole_word,
+                            use_regex: true,
+                            preserve_case: false,
+                        };
+                        Pattern::for_find(escaped, opts)
+                    });
+                    if let Some(re) = re.as_ref() {
                         for (start, end) in re.spans(line) {
                             if end > start {
                                 f(start, end);
@@ -281,15 +291,19 @@ impl CompiledFind {
             CompiledFindKind::LiteralUnicodeCi {
                 needle_lower,
                 escaped,
+                fallback,
             } => {
                 if lowercase_shifts_utf8(line) {
-                    let opts = SearchOpts {
-                        case_sensitive: false,
-                        whole_word: self.whole_word,
-                        use_regex: true,
-                        preserve_case: false,
-                    };
-                    if let Some(re) = Pattern::for_find(escaped, opts) {
+                    let re = fallback.get_or_init(|| {
+                        let opts = SearchOpts {
+                            case_sensitive: false,
+                            whole_word: self.whole_word,
+                            use_regex: true,
+                            preserve_case: false,
+                        };
+                        Pattern::for_find(escaped, opts)
+                    });
+                    if let Some(re) = re.as_ref() {
                         for (start, end) in re.spans(line) {
                             if end > start {
                                 f(start, end);
@@ -367,7 +381,7 @@ thread_local! {
     static FIND_CACHE: std::cell::RefCell<Option<CachedFind>> = const { std::cell::RefCell::new(None) };
 }
 
-fn with_cached_find<R>(
+pub(crate) fn with_cached_find<R>(
     needle: &str,
     opts: SearchOpts,
     f: impl FnOnce(Option<&CompiledFind>) -> R,
@@ -688,6 +702,7 @@ pub fn replace_all_in_lines_in(
     if needle.is_empty() {
         return None;
     }
+    let compiled = CompiledFind::new(needle, opts)?;
     let re = if opts.use_regex {
         Some(build_find_regex(needle, opts)?)
     } else {
@@ -695,36 +710,60 @@ pub fn replace_all_in_lines_in(
     };
     let mut total = 0usize;
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut new = String::new();
     for (r, line) in lines.iter().enumerate() {
         let window = find_window(range, r);
-        let segs = split_for_highlight(line, needle, opts);
-        if !segs.iter().any(|(_, is_match)| *is_match) {
+        if let Some((lo, hi)) = window
+            && lo >= hi
+        {
             out.push(line.clone());
             continue;
         }
-        let mut new = String::new();
-        // Byte offset of the current segment in `line`, for captures_at.
+        spans.clear();
+        compiled.visit_byte_spans(line, &mut |s, e| {
+            if e > s {
+                spans.push((s, e));
+            }
+        });
+        if spans.is_empty() {
+            out.push(line.clone());
+            continue;
+        }
+        new.clear();
+        let ascii = line.is_ascii();
         let mut pos = 0usize;
-        // Char column of the current segment, for the window test.
         let mut col = 0usize;
-        for (chunk, is_match) in &segs {
-            let chunk_chars = chunk.chars().count();
+        let mut replaced_any = false;
+        for &(start, end) in &spans {
+            if start > pos {
+                let gap = &line[pos..start];
+                new.push_str(gap);
+                col += if ascii {
+                    gap.len()
+                } else {
+                    gap.chars().count()
+                };
+            }
+            let chunk = &line[start..end];
+            let chunk_chars = if ascii {
+                chunk.len()
+            } else {
+                chunk.chars().count()
+            };
             let inside = in_window(window, col, chunk_chars);
             col += chunk_chars;
-            if !is_match || chunk.is_empty() || !inside {
-                // Zero-width matches stay unreplaced in the find bar (the
-                // highlighter shows nothing there); the empty chunk still
-                // contributes no text.
+            if !inside {
                 new.push_str(chunk);
             } else {
                 total += 1;
+                replaced_any = true;
                 match &re {
-                    // The segment came from this same pattern (the two
-                    // builders emit identical regexes), so re-running it at
-                    // the segment's offset recovers the capture groups. The
-                    // guard falls back to the original text rather than
-                    // ever splicing a mismatched span.
-                    Some(re) => match re.expand_at(line, pos, pos + chunk.len(), replacement) {
+                    // The span came from this same pattern, so re-running it at
+                    // the span's offset recovers the capture groups. The guard
+                    // falls back to the original text rather than ever splicing
+                    // a mismatched span.
+                    Some(re) => match re.expand_at(line, start, end, replacement) {
                         Some(expanded) => new.push_str(&case_of(chunk, &expanded, opts)),
                         None => new.push_str(chunk),
                     },
@@ -733,7 +772,14 @@ pub fn replace_all_in_lines_in(
                     None => new.push_str(&case_of(chunk, replacement, opts)),
                 }
             }
-            pos += chunk.len();
+            pos = end;
+        }
+        if !replaced_any {
+            out.push(line.clone());
+            continue;
+        }
+        if pos < line.len() {
+            new.push_str(&line[pos..]);
         }
         out.extend(
             crate::text_edit::normalize_newlines(&new)

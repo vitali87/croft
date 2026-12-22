@@ -930,29 +930,31 @@ impl App {
                 group.cell_images = cell_images;
                 group.hover_pointer = pointer;
             }
-            // Breadcrumb bar: recompute the path + symbol trail for the active
-            // file each frame so it tracks caret moves and outline updates.
-            self.editor.breadcrumbs = self.build_breadcrumbs();
-            // Sticky scroll: recompute the pinned scope headers from the top
-            // visible line each frame so they track scrolling.
-            self.editor.sticky_lines = self.build_sticky_lines();
+            // Breadcrumb bar and sticky scroll: rebuild only when their inputs
+            // (active tab, path, outline revision, caret/scroll) changed (#2062).
+            self.sync_breadcrumbs_and_sticky();
             // Multiplayer ghost carets: other participants' parked carets in
             // the active file, in their colors. The current typist's caret is
             // the live cursor, so it never ghosts; departed participants drop
             // out with the roster.
-            self.editor.ghost_carets = match self.editor.path.clone() {
-                Some(path) if !self.session_carets.is_empty() => self
-                    .session_carets
-                    .iter()
-                    .filter(|(id, parked)| {
-                        Some(**id) != self.session_typist
-                            && parked.path == path
-                            && self.session_participants.iter().any(|p| p.id == **id)
-                    })
-                    .map(|(id, parked)| (parked.row, parked.col, participant_color(*id)))
-                    .collect(),
-                _ => Vec::new(),
-            };
+            self.editor.ghost_carets.clear();
+            if !self.session_carets.is_empty() {
+                let ed = self.editor.active_editor_mut();
+                if let Some(path) = ed.path.as_deref() {
+                    let typist = self.session_typist;
+                    let participants = &self.session_participants;
+                    ed.ghost_carets.extend(
+                        self.session_carets
+                            .iter()
+                            .filter(|(id, parked)| {
+                                Some(**id) != typist
+                                    && parked.path.as_path() == path
+                                    && participants.iter().any(|p| p.id == **id)
+                            })
+                            .map(|(id, parked)| (parked.row, parked.col, participant_color(*id))),
+                    );
+                }
+            }
             // Collab peers' carets (Phase D independent viewports): same
             // ghost rendering, keyed by workspace-relative file, plus a name
             // tag while the caret is inside its fade window. The seated
@@ -991,30 +993,32 @@ impl App {
             self.editor.stream_stop_line = self.stream_stop_row();
             // The navigator's comment boxes for the active file, same
             // hoisting rule (rows come from poll_pair's per-tick snapshot).
-            let author = self
-                .pair
-                .host
-                .as_ref()
-                .map(|h| h.name().to_string())
-                .unwrap_or_default();
-            self.editor.comment_boxes = self
-                .editor
-                .path
-                .as_ref()
-                .and_then(|p| collab_file_key(&self.tree.root, p))
-                .and_then(|file| self.pair.navigator_notes.get(&file))
-                .map(|notes| {
-                    notes
-                        .iter()
-                        .map(|(id, row, body)| crate::widgets::editor::CommentBox {
+            self.editor.comment_boxes.clear();
+            if !self.pair.navigator_notes.is_empty()
+                && let Some(file) = self
+                    .editor
+                    .path
+                    .as_ref()
+                    .and_then(|p| collab_file_key(&self.tree.root, p))
+                && let Some(notes) = self.pair.navigator_notes.get(&file)
+            {
+                let author = self
+                    .pair
+                    .host
+                    .as_ref()
+                    .map(|h| h.name())
+                    .unwrap_or_default();
+                self.editor
+                    .comment_boxes
+                    .extend(notes.iter().map(|(id, row, body)| {
+                        crate::widgets::editor::CommentBox {
                             id: *id,
                             line: *row,
-                            author: author.clone(),
+                            author: author.to_string(),
                             body: body.clone(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+                        }
+                    }));
+            }
             // Review threads (#366) join the navigator's rather than
             // replacing them: both are comments on the same lines, and a
             // reviewer reading a PR with a navigator session open wants
@@ -1035,7 +1039,9 @@ impl App {
             }
             // Sticky notes (#367) on this file, at their re-found lines.
             self.note_box_ids.clear();
-            if let Some(file) = self.note_file_key() {
+            if !self.notes.all().is_empty()
+                && let Some(file) = self.note_file_key()
+            {
                 let lines = &self.editor.lines;
                 let boxes: Vec<(u64, String, crate::widgets::editor::CommentBox)> = self
                     .notes
@@ -1109,7 +1115,6 @@ impl App {
             // Lay the leaves out and paint each at its rect (depth-first order),
             // reporting the active group's rect so popups anchor there.
             self.editor_layout_area = editor_area;
-            let rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
             // The layout icons sit over the right end of the editor area's top
             // row; any group's tab strip that reaches it stops short of them.
             let icons_left = if editor_area.width >= LAYOUT_ICONS_W {
@@ -1130,7 +1135,7 @@ impl App {
             let paint_history = self.scrub.view.is_some();
             let active_idx = self.editor_layout.active_dfs_index();
             let focused_area = if self.editor_layout.is_split() {
-                let mut rects = rects;
+                let mut rects = self.editor_layout.leaf_rects(editor_area, EDITOR_SPLIT_MIN);
                 // The active group carries the minimap (#1231).
                 let minimap = self.carve_minimap(rects[active_idx]);
                 if let Some((ed_rect, full_strip, _)) = minimap {
@@ -1755,7 +1760,7 @@ impl App {
             left.paint_str(
                 &format!(
                     " ⟳ croft {} < repo {current} - {UPDATE_CROFT_CHORD} to rebuild ",
-                    env!("CROFT_GIT_HASH")
+                    crate::cli::git_hash()
                 ),
                 Style::default()
                     .bg(self.theme.ui(Color::Rgb(0x8a, 0x60, 0x00)))
