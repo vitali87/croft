@@ -105,10 +105,18 @@ pub fn hook_offer_message(rc: &str) -> String {
 
 /// The text shown when the zoxide binary cannot be found, one `\n` per line
 /// (#926). Nothing is installed until the user says so: before any attempt
-/// it offers the install, naming the exact command `y` runs and the rc file
+/// it offers the install, naming the verified release or command and the rc file
 /// it edits; while that install runs it says so; once it has failed it gives
 /// the reason and the platform's own install route, and `y` tries again.
 pub fn unavailable_message(jump: &ZoxideJump) -> String {
+    let Some(offer) = crate::zoxide::install_offer(jump.termux) else {
+        return "No verified zoxide build for this host. Install zoxide with your package manager."
+            .into();
+    };
+    let hook = match &jump.rc_hint {
+        Some(rc) => format!("Add the `j` hook to {rc} marked \"croft zoxide (managed)\"."),
+        None => String::from("No shell rc file is changed."),
+    };
     match jump.install_state {
         InstallState::Running => String::from(
             "Installing zoxide in the background; the list appears here when it is done.",
@@ -122,19 +130,12 @@ pub fn unavailable_message(jump: &ZoxideJump) -> String {
                 "Install it with your package manager (e.g. `apt install zoxide`)"
             };
             let reason = jump.install_note.as_deref().unwrap_or("no reason given");
-            format!("zoxide install failed: {reason}\n\n{manual}, or press y to try again.")
+            format!(
+                "zoxide install failed: {reason}\n{manual}, or press y to try again.\n{offer}\n{hook}"
+            )
         }
         InstallState::Idle | InstallState::Done => {
-            let hook = match &jump.rc_hint {
-                Some(rc) => format!(
-                    "then adds its `j` shell hook to {rc}, in a block marked \"croft zoxide (managed)\"."
-                ),
-                None => String::from("No shell rc file is changed."),
-            };
-            format!(
-                "zoxide is not installed on this host. Install it? [y/N]\n\ny runs: {}\n{hook}",
-                crate::zoxide::install_script(jump.termux)
-            )
+            format!("zoxide is not installed on this host. Install it? [y/N]\n\n{offer}\n{hook}")
         }
     }
 }
@@ -148,7 +149,8 @@ impl ZoxideJump {
     /// install offer when zoxide is missing (and the user hasn't started
     /// typing a path), or the hook offer (#926, #949).
     pub fn asks_yes_no(&self) -> bool {
-        (!self.available && self.query.is_empty()) || self.hook_offer_shown()
+        (!self.available && self.query.is_empty() && crate::zoxide::install_available(self.termux))
+            || self.hook_offer_shown()
     }
 
     /// Whether the list shows the hook offer: zoxide is installed, nothing
@@ -785,17 +787,24 @@ mod tests {
     }
 
     /// #926: with zoxide missing and nothing asked yet, the popup asks before
-    /// installing, and shows the exact command and the rc file it would edit.
+    /// installing, and shows the source and the rc file it would edit.
     #[test]
-    fn a_missing_zoxide_is_offered_with_the_exact_command_and_rc_file() {
+    fn a_missing_zoxide_is_offered_with_the_exact_release_and_rc_file() {
         let mut j = missing(InstallState::Idle, false);
         j.rc_hint = Some(String::from("~/.bashrc"));
         let offer = unavailable_message(&j);
-        assert!(offer.contains("Install it? [y/N]"), "asks first: {offer}");
-        assert!(
-            offer.contains(crate::zoxide::install_script(false)),
-            "names the exact command y runs: {offer}"
-        );
+        if let Some(release) = crate::zoxide::install_offer(false) {
+            assert!(offer.contains("Install it? [y/N]"), "asks first: {offer}");
+            assert!(
+                offer.contains(&release)
+                    && offer.contains("SHA-256")
+                    && offer.contains("~/.croft/bin/zoxide")
+            );
+        } else {
+            assert!(!j.asks_yes_no());
+            j.termux = true;
+        }
+        let offer = unavailable_message(&j);
         assert!(
             offer.contains("~/.bashrc") && offer.contains("croft zoxide (managed)"),
             "says which rc file gets the hook and how the block is marked: {offer}"

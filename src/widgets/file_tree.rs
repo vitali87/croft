@@ -42,7 +42,6 @@ pub use new_and_rename::create_folder_in;
 pub use new_and_rename::create_target_dir_for;
 pub use new_and_rename::rename_in;
 pub use new_and_rename::rename_target;
-pub use new_and_rename::validate_new_name;
 #[cfg(test)]
 use new_and_rename::*;
 use sticky::*;
@@ -121,6 +120,10 @@ impl Node {
 pub struct FileTree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
+    /// Cached workspace root paths (depth-0 rows in display order). Kept in
+    /// sync by `new`, `set_root`, `add_root`, and `remove_root` so
+    /// `root_paths()` / `is_root_path()` are O(#roots) instead of O(#nodes).
+    root_paths_cache: Vec<PathBuf>,
     /// Lazily populated cache of canonicalized paths for workspace roots
     /// (`depth == 0`). Stays empty at startup (zero blocking `canonicalize()`
     /// before the first frame) and fills on the first `resolve_dir_with` miss
@@ -218,6 +221,7 @@ impl FileTree {
     pub fn new(root: PathBuf) -> Self {
         let mut tree = Self {
             root: root.clone(),
+            root_paths_cache: vec![root.clone()],
             nodes: vec![Node {
                 path: root,
                 depth: 0,

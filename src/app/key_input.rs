@@ -773,6 +773,9 @@ impl App {
         let capture = self.macro_recording.is_some()
             && !self.macro_replaying
             && self.focus == Pane::Editor
+            // Passwords, including a notebook getpass(), must never be
+            // recorded into a replayable macro.
+            && !self.screencast_hides_typing()
             && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the

@@ -25,18 +25,21 @@ impl Editor {
         // wholesale — VS Code's provider model. rust-analyzer and friends
         // emit region markers and comment spans themselves.
         if let Some(ranges) = self.lsp_folds_current() {
-            return ranges
+            let start = ranges.partition_point(|r| r.start_line < line);
+            let max_end = ranges[start..]
                 .iter()
-                .filter(|r| r.start_line == line)
-                .map(|r| (line, r.end_line.min(self.lines.len().saturating_sub(1))))
-                .max_by_key(|&(_, end)| end);
+                .take_while(|r| r.start_line == line)
+                .map(|r| r.end_line)
+                .max()?;
+            return Some((line, max_end.min(self.lines.len().saturating_sub(1))));
         }
         // Fallback #1: the marker/comment table (`#region` pairs, comment
         // runs) — folds indentation alone can't see.
-        if let Some(&(s, e, _)) = self
+        let start = self
             .fallback_kind_folds
-            .iter()
-            .find(|&&(s, _, _)| s == line)
+            .partition_point(|&(s, _, _)| s < line);
+        if let Some(&(s, e, _)) = self.fallback_kind_folds.get(start)
+            && s == line
         {
             return Some((s, e.min(self.lines.len().saturating_sub(1))));
         }
@@ -64,7 +67,31 @@ impl Editor {
 
     /// Whether `line` heads a collapsible region.
     pub fn is_foldable(&self, line: usize) -> bool {
-        self.fold_range(line).is_some()
+        if let Some(ranges) = self.lsp_folds_current() {
+            let start = ranges.partition_point(|r| r.start_line < line);
+            return ranges.get(start).is_some_and(|r| r.start_line == line);
+        }
+        let start = self
+            .fallback_kind_folds
+            .partition_point(|&(s, _, _)| s < line);
+        if self
+            .fallback_kind_folds
+            .get(start)
+            .is_some_and(|&(s, _, _)| s == line)
+        {
+            return true;
+        }
+        // Indentation folding only needs the first non-blank line below `line`
+        // rather than walking to the end of an arbitrarily long block.
+        let Some(base) = self.indent_width(line) else {
+            return false;
+        };
+        for i in line + 1..self.lines.len() {
+            if let Some(w) = self.indent_width(i) {
+                return w > base;
+            }
+        }
+        false
     }
 
     /// Server fold spans, but only while they still describe this buffer:
@@ -80,7 +107,8 @@ impl Editor {
     /// Install a server's fold-span set (#254). The caller (the app's LSP
     /// drain) already seq-gated the reply; the line count is recorded so
     /// later edits orphan the spans instead of folding the wrong lines.
-    pub fn set_lsp_folds(&mut self, ranges: Vec<crate::lsp::manager::FoldingRangeItem>) {
+    pub fn set_lsp_folds(&mut self, mut ranges: Vec<crate::lsp::manager::FoldingRangeItem>) {
+        ranges.sort_unstable_by_key(|r| (r.start_line, r.end_line));
         self.lsp_folds = Some(ranges);
         self.lsp_folds_lines = self.lines.len();
         // Spans under existing collapsed headers may have moved.
@@ -93,7 +121,7 @@ impl Editor {
     /// changed. Cheap no-op per frame otherwise; called from the render
     /// and from every fold command so headless callers agree with paint.
     pub fn refresh_fold_tables(&mut self) {
-        if self.fallback_folds_seq == Some(self.edit_seq) {
+        if self.lsp_folds_current().is_some() || self.fallback_folds_seq == Some(self.edit_seq) {
             return;
         }
         self.fallback_folds_seq = Some(self.edit_seq);
@@ -144,15 +172,19 @@ impl Editor {
     /// kind — "Fold All Comments/Regions" skips them.
     pub fn fold_kind_at(&self, line: usize) -> Option<crate::lsp::manager::FoldRangeKind> {
         if let Some(ranges) = self.lsp_folds_current() {
-            return ranges
+            let start = ranges.partition_point(|r| r.start_line < line);
+            return ranges[start..]
                 .iter()
-                .filter(|r| r.start_line == line)
+                .take_while(|r| r.start_line == line)
                 .max_by_key(|r| r.end_line)
                 .map(|r| r.kind);
         }
+        let start = self
+            .fallback_kind_folds
+            .partition_point(|&(s, _, _)| s < line);
         self.fallback_kind_folds
-            .iter()
-            .find(|&&(s, _, _)| s == line)
+            .get(start)
+            .filter(|&&(s, _, _)| s == line)
             .map(|&(_, _, k)| k)
     }
 
@@ -412,6 +444,9 @@ impl Editor {
             return;
         }
         let row = self.cursor_row;
+        if !self.is_line_hidden(row) {
+            return;
+        }
         let covering: Vec<usize> = self
             .folded
             .iter()
@@ -631,6 +666,7 @@ impl Editor {
                 span.end_line = map(span.end_line);
             }
             spans.retain(|span| span.start_line < span.end_line);
+            spans.sort_unstable_by_key(|r| (r.start_line, r.end_line));
         }
         // The marker and comment table is rebuilt from the moved text.
         self.refresh_fold_tables();
@@ -655,11 +691,12 @@ pub(super) fn region_marker(line: &str) -> Option<bool> {
     let s = rest?.trim_start();
     let s = s.strip_prefix('#').unwrap_or(s);
     let boundary = |r: &str| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_');
-    let lower = s.to_ascii_lowercase();
-    if lower.starts_with("endregion") {
+    if s.get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("endregion"))
+    {
         return boundary(&s[9..]).then_some(false);
     }
-    if lower.starts_with("region") {
+    if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("region")) {
         return boundary(&s[6..]).then_some(true);
     }
     None
