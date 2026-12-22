@@ -415,6 +415,21 @@ impl App {
         paths
     }
 
+    /// Ancestor `.editorconfig` paths for open tabs, polled separately from
+    /// open files so ordinary file reloads never wipe pending config diffs
+    /// and startup skips statting them before the first frame (#992).
+    pub(super) fn polled_editorconfig_paths(&self) -> Vec<PathBuf> {
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in self.open_tab_paths() {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
+        editorconfigs.into_iter().collect()
+    }
+
     /// Every file backing an open tab, across all editor groups. The poll
     /// stats these, so a background tab in a dir that carries no watch still
     /// sees an external write.
@@ -606,12 +621,16 @@ impl App {
             return false;
         }
         let open_paths = self.polled_open_file_paths();
-        let poll = self.fs_watch.poll(&mut self.tree, &open_paths);
+        let ec_paths = self.polled_editorconfig_paths();
+        let poll = self.fs_watch.poll(&mut self.tree, &open_paths, &ec_paths);
         // Any directory change can also be a write to a file open in some
         // tab (background or active), so sweep all tabs whenever the poll
         // saw activity, not only when the active file's own stat moved.
         if poll.open_file_changed || poll.dirs_changed {
             self.reload_open_file_after_external_change();
+        }
+        if poll.editorconfig_changed {
+            self.refresh_open_tabs_editorconfig();
         }
         if poll.dirs_changed {
             self.refresh_git_status_debounced();
@@ -663,6 +682,55 @@ impl App {
         changed
     }
 
+    /// Resolve queued Explorer symlink targets off the UI thread (#985) so a
+    /// link to a slow or unavailable mount never stalls startup or frame draws.
+    /// Waits for `startup_gate` before starting filesystem I/O so the first
+    /// frame renders unhindered.
+    pub(super) fn spawn_tree_symlink_probe(paths: Vec<PathBuf>) -> Option<TreeSymlinkRx> {
+        if paths.is_empty() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name(String::from("croft-tree-links"))
+            .spawn(move || {
+                crate::startup_gate::wait();
+                let resolved: Vec<(PathBuf, Option<bool>)> = paths
+                    .into_iter()
+                    .map(|path| {
+                        let is_dir = std::fs::metadata(&path).ok().map(|m| m.is_dir());
+                        (path, is_dir)
+                    })
+                    .collect();
+                let _ = tx.send(resolved);
+                crate::idle_wait::notify();
+            });
+        Some(rx)
+    }
+
+    /// Apply any completed off-thread Explorer symlink target probes and start
+    /// a follow-up batch if expanding or refreshing queued additional links.
+    fn poll_tree_symlink_targets(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.tree_symlink_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(resolved) => {
+                    self.tree_symlink_rx = None;
+                    changed |= self.tree.apply_symlink_targets(&resolved);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.tree_symlink_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.tree_symlink_rx.is_none() && self.tree.has_pending_symlinks() {
+            self.tree_symlink_rx =
+                Self::spawn_tree_symlink_probe(self.tree.take_pending_symlinks());
+        }
+        changed
+    }
+
     /// Keep the Explorer's non-OUTLINE stacked sub-views current: re-project the
     /// OPEN EDITORS list from the tabs, kick off the TIMELINE / DEPENDENCIES
     /// background fetches when their input (active file / workspace root) changed,
@@ -671,7 +739,7 @@ impl App {
     /// `cargo metadata`) runs on spawned threads — never on this tick.
     #[inline(never)]
     pub(super) fn sync_explorer_panels(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_tree_symlink_targets();
 
         // --- OPEN EDITORS: a pure projection of the focused group's tabs,
         // rebuilt only when what the rows are made of changed (#2062). ---
@@ -1561,6 +1629,16 @@ impl App {
         // events never get here: `FsWatch::drain` drops them (#898).
         if drain.got_any {
             self.reload_open_file_after_external_change();
+            if drain
+                .changed_files
+                .iter()
+                .chain(&drain.created_files)
+                .chain(&drain.moved_in)
+                .chain(&drain.vanished)
+                .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")))
+            {
+                self.refresh_open_tabs_editorconfig();
+            }
             // An open diff view follows the file the same way a buffer does
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.

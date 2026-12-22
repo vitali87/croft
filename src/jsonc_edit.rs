@@ -288,6 +288,19 @@ fn apply(text: &str, path: &[String], value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Edit a top-level array such as keybindings.json. Locate its bracket
+/// past any leading comments and verify the complete result before saving.
+pub fn update_array(text: &str, new: &[Value]) -> Option<String> {
+    let mut scanner = Scanner {
+        s: text.as_bytes(),
+        i: 0,
+    };
+    scanner.skip_blank()?;
+    let out = edit_array(text, scanner.i, new)?;
+    let check: Vec<Value> = serde_json::from_str(&crate::jsonc::strip_jsonc(&out)).ok()?;
+    (check == new).then_some(out)
+}
+
 /// `text` with the array whose `[` is at `at` turned into `new` one element
 /// at a time: the elements it shares with `new` stay where they are, with
 /// the comments around them, the others are removed, and each new element

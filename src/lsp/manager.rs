@@ -49,7 +49,6 @@ mod symbols;
 mod text_ranges;
 mod worker;
 use capabilities::*;
-#[cfg(test)]
 pub use code_actions::CodeActionCommand;
 pub use code_actions::CodeActionItem;
 use code_actions::*;
@@ -150,6 +149,15 @@ pub enum ServerEvent {
         selection: Option<lsp_types::Range>,
         reply: oneshot::Sender<bool>,
     },
+    /// A `workspace/applyEdit` request from the server (#1001): apply text
+    /// edits and file create/rename/delete operations, then report `Ok(())`
+    /// or `Err(failure_reason)` on `reply`. Dropping `reply` answers not
+    /// applied.
+    ApplyEdit {
+        label: Option<String>,
+        edit: lsp_types::WorkspaceEdit,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
 }
 
 /// Whether a `window/showMessage` is worth interrupting the user for: an
@@ -173,6 +181,8 @@ enum Cmd {
     OpenDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     /// Stop and start again the servers that serve `path` (#1621), leaving
     /// every other language's servers running.
@@ -251,6 +261,8 @@ enum Cmd {
     ChangeDoc {
         path: PathBuf,
         text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
     },
     SaveDoc {
         path: PathBuf,
@@ -429,6 +441,7 @@ enum Cmd {
     },
     ExecuteCommand {
         path: PathBuf,
+        server: Option<String>,
         command: String,
         arguments: Vec<serde_json::Value>,
     },
@@ -441,6 +454,24 @@ struct RunningServerEntry {
     name: String,
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
+}
+
+/// Per-document wire version and editor edit-sequence tracking (#1001):
+/// `queued_seq` is recorded on the UI thread before enqueueing `OpenDoc` /
+/// `ChangeDoc`, while `wire_version` and `synced_seq` are updated by the
+/// worker once the corresponding change has actually been sent.
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct DocumentSyncState {
+    pub(super) wire_version: Option<i32>,
+    pub(super) synced_seq: Option<u64>,
+    pub(super) queued_seq: Option<u64>,
+    /// Monotonically increasing queue epoch for open/change commands on this
+    /// path so older worker completions never clear a newer hold (#1001).
+    pub(super) queue_epoch: u64,
+    /// Queue epoch of the latest sequence-less `open_doc` / `change_doc` (such
+    /// as an approval proposal check) that replaced the server's text without
+    /// an editor `edit_seq`.
+    pub(super) untracked_epoch: Option<u64>,
 }
 
 /// Per-language support for the optional, capability-gated navigation methods,
@@ -474,6 +505,8 @@ struct LangCapabilitySupport {
     /// The project root each open document's servers run at (#929), so a
     /// file's typed triggers are those of the server that answers it.
     document_roots: HashMap<PathBuf, PathBuf>,
+    /// The wire version and editor edit sequence sent for each open document (#1001).
+    document_versions: HashMap<PathBuf, DocumentSyncState>,
     /// The servers reporting on each open document, by name (#851): the
     /// built-in Markdown lint stands down for a file only while rumdl
     /// reports on it. A document the app never opened here (one shown only
@@ -1022,6 +1055,10 @@ struct DocState {
     /// Last full text transmitted to servers for this document, used to compute
     /// minimal UTF-16 incremental ranges and replay didOpen on late installs.
     last_text: String,
+    /// Set after a partial or failed `didOpen`/`didChange` so the next change
+    /// sends full text with a strictly newer version instead of an incremental
+    /// delta against a diverged baseline (#1001).
+    force_full_sync: bool,
 }
 
 impl DocState {
@@ -1210,57 +1247,133 @@ fn reply_channels() -> (ResultSenders, Replies) {
     )
 }
 
-/// Normalise a `WorkspaceEdit` into per-file char-indexed spans. Handles both
-/// the `changes` map and the `document_changes` form (edit operations only;
-/// create/rename/delete file ops are ignored, which is correct for a symbol
-/// rename). LSP positions are treated as char indices, matching how croft's
-/// editor maps positions everywhere else.
-fn workspace_edits(edit: &WorkspaceEdit) -> Vec<(PathBuf, Vec<TextSpanEdit>)> {
-    let mut out: Vec<(PathBuf, Vec<TextSpanEdit>)> = Vec::new();
-    if let Some(changes) = edit.changes.as_ref() {
-        for (uri, edits) in changes {
-            if let Ok(path) = uri.to_file_path() {
-                out.push((path, edits.iter().map(text_edit_to_span).collect()));
-            }
-        }
-    }
+/// One ordered step of an LSP `WorkspaceEdit` (`workspace/applyEdit`, #1001),
+/// preserving document-change ordering so a `CreateFile` followed by
+/// `TextEdits` on the new file executes in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceEditOp {
+    TextEdits {
+        path: PathBuf,
+        version: Option<i32>,
+        edits: Vec<TextSpanEdit>,
+    },
+    CreateFile {
+        path: PathBuf,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    RenameFile {
+        old_path: PathBuf,
+        new_path: PathBuf,
+        overwrite: bool,
+        ignore_if_exists: bool,
+    },
+    DeleteFile {
+        path: PathBuf,
+        recursive: bool,
+        ignore_if_not_exists: bool,
+    },
+}
+
+/// Convert an LSP `WorkspaceEdit` into ordered [`WorkspaceEditOp`] steps
+/// (#1001). Per the LSP specification, `document_changes` takes precedence
+/// over `changes` when both are populated so edits are never applied twice.
+/// Returns `Err` if any entry names a non-`file://` URI.
+pub fn parse_workspace_edit_ops(edit: &WorkspaceEdit) -> Result<Vec<WorkspaceEditOp>, String> {
+    let uri_to_path = |uri: &Url| -> Result<PathBuf, String> {
+        uri.to_file_path()
+            .map_err(|()| format!("unsupported URI in workspace edit: {uri}"))
+    };
+    let text_op = |doc: &lsp_types::TextDocumentEdit| -> Result<WorkspaceEditOp, String> {
+        Ok(WorkspaceEditOp::TextEdits {
+            path: uri_to_path(&doc.text_document.uri)?,
+            version: doc.text_document.version,
+            edits: doc
+                .edits
+                .iter()
+                .map(|e| match e {
+                    OneOf::Left(te) => text_edit_to_span(te),
+                    OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
+                })
+                .collect(),
+        })
+    };
+    let mut out = Vec::new();
     if let Some(doc_changes) = edit.document_changes.as_ref() {
         match doc_changes {
-            DocumentChanges::Edits(edits) => {
-                for tde in edits {
-                    if let Ok(path) = tde.text_document.uri.to_file_path() {
-                        let spans = tde
-                            .edits
-                            .iter()
-                            .map(|e| match e {
-                                OneOf::Left(te) => text_edit_to_span(te),
-                                OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
-                            })
-                            .collect();
-                        out.push((path, spans));
-                    }
-                }
-            }
+            DocumentChanges::Edits(edits) => return edits.iter().map(text_op).collect(),
             DocumentChanges::Operations(ops) => {
                 for op in ops {
-                    if let DocumentChangeOperation::Edit(tde) = op
-                        && let Ok(path) = tde.text_document.uri.to_file_path()
-                    {
-                        let spans = tde
-                            .edits
-                            .iter()
-                            .map(|e| match e {
-                                OneOf::Left(te) => text_edit_to_span(te),
-                                OneOf::Right(ate) => text_edit_to_span(&ate.text_edit),
-                            })
-                            .collect();
-                        out.push((path, spans));
+                    match op {
+                        DocumentChangeOperation::Edit(tde) => out.push(text_op(tde)?),
+                        DocumentChangeOperation::Op(res_op) => match res_op {
+                            lsp_types::ResourceOp::Create(cf) => {
+                                let opts = cf.options.as_ref();
+                                out.push(WorkspaceEditOp::CreateFile {
+                                    path: uri_to_path(&cf.uri)?,
+                                    overwrite: opts.and_then(|o| o.overwrite).unwrap_or(false),
+                                    ignore_if_exists: opts
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            lsp_types::ResourceOp::Rename(rf) => {
+                                let opts = rf.options.as_ref();
+                                out.push(WorkspaceEditOp::RenameFile {
+                                    old_path: uri_to_path(&rf.old_uri)?,
+                                    new_path: uri_to_path(&rf.new_uri)?,
+                                    overwrite: opts.and_then(|o| o.overwrite).unwrap_or(false),
+                                    ignore_if_exists: opts
+                                        .and_then(|o| o.ignore_if_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                            lsp_types::ResourceOp::Delete(df) => {
+                                let opts = df.options.as_ref();
+                                out.push(WorkspaceEditOp::DeleteFile {
+                                    path: uri_to_path(&df.uri)?,
+                                    recursive: opts.and_then(|o| o.recursive).unwrap_or(false),
+                                    ignore_if_not_exists: opts
+                                        .and_then(|o| o.ignore_if_not_exists)
+                                        .unwrap_or(false),
+                                });
+                            }
+                        },
                     }
                 }
             }
         }
+        return Ok(out);
     }
-    out
+    if let Some(changes) = edit.changes.as_ref() {
+        let mut sorted: Vec<(&Url, &Vec<TextEdit>)> = changes.iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        for (uri, edits) in sorted {
+            let path = uri_to_path(uri)?;
+            out.push(WorkspaceEditOp::TextEdits {
+                path,
+                version: None,
+                edits: edits.iter().map(text_edit_to_span).collect(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Symbol rename and willRenameFiles expect only text edits. Never return
+/// just part of a change that also needs a resource operation.
+fn workspace_edits(edit: &WorkspaceEdit) -> Vec<(PathBuf, Vec<TextSpanEdit>)> {
+    parse_workspace_edit_ops(edit)
+        .ok()
+        .and_then(|ops| {
+            ops.into_iter()
+                .map(|op| match op {
+                    WorkspaceEditOp::TextEdits { path, edits, .. } => Some((path, edits)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn text_edit_to_span(te: &TextEdit) -> TextSpanEdit {

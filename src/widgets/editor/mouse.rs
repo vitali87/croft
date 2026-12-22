@@ -80,6 +80,7 @@ impl Editor {
         self.cursor_col = floor_grapheme_col(&self.lines[target_line], target_col);
         // A click is a deliberate reposition; any multi-cursor session ends
         // before pruning tracked auto-closers against the surviving caret.
+        self.cancel_snippet();
         self.carets.clear();
         self.end_caret_action();
     }

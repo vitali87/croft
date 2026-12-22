@@ -1354,6 +1354,7 @@ impl App {
         // A click means the user moved on from a pending shortcut prompt.
         if matches!(m.kind, MouseEventKind::Down(_)) && self.shortcut_capture.take().is_some() {
             self.status = String::from("Shortcut unchanged");
+            return;
         }
         // On-screen keyboard taps outrank every other gate - including the
         // modal overlays - because the OSK is how Termux users type into
@@ -1649,6 +1650,10 @@ impl App {
             }
             if rect_contains(self.status_hits.codeql, m.column, m.row) {
                 self.cancel_codeql_run();
+                return;
+            }
+            if rect_contains(self.status_hits.http, m.column, m.row) {
+                self.cancel_http_request();
                 return;
             }
             if rect_contains(self.status_hits.offer, m.column, m.row) {
