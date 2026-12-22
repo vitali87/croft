@@ -1174,6 +1174,154 @@ fn cargo_scoped_reruns_select_one_package_and_target() {
     assert!(cargo_selection("tests::adds").is_none());
 }
 
+/// Cargo coverage runs invoke `cargo llvm-cov test` with JSON artifact records
+/// so unscoped runs qualify every workspace package/target and scoped runs
+/// parse failure banners on bare inner names before qualifying them (#1364).
+#[test]
+fn cargo_coverage_qualifies_unscoped_targets_and_captures_scoped_failures() {
+    let workspace = package_and_workspace();
+    let dir = Path::new("/t/cov");
+    let base = coverage_args(Runner::Cargo, dir);
+    let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
+    assert_eq!(
+        workspace_args(workspace.path(), &cargo_json_args(&base_refs)),
+        [
+            "llvm-cov",
+            "test",
+            "--workspace",
+            "--message-format=json-render-diagnostics",
+            "--no-fail-fast",
+            "--color=never",
+            "--lcov",
+            "--output-path",
+            "/t/cov/lcov.info",
+        ]
+    );
+    let mut scoped = base.clone();
+    scoped.extend(coverage_scope_args(
+        Runner::Cargo,
+        &CoverageScope {
+            name: String::from("user-beta/lib::tests::adds"),
+            exact: true,
+            suite: false,
+            file: None,
+        },
+    ));
+    let scoped_refs: Vec<&str> = scoped.iter().map(String::as_str).collect();
+    assert_eq!(
+        workspace_args(workspace.path(), &cargo_json_args(&scoped_refs)),
+        [
+            "llvm-cov",
+            "test",
+            "--message-format=json-render-diagnostics",
+            "--no-fail-fast",
+            "--color=never",
+            "--lcov",
+            "--output-path",
+            "/t/cov/lcov.info",
+            "-p",
+            "user-beta",
+            "--lib",
+            "--",
+            "tests::adds",
+            "--exact",
+        ]
+    );
+
+    let run_lines = |lines: &[&str], selected: Option<&str>| -> TestingPanel {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let control = RunControl::default();
+        let etx = EpochTx {
+            tx: &tx,
+            epoch: 0,
+            codeql: Path::new("codeql"),
+            extensions: Path::new(NO_EXTENSIONS),
+            control: &control,
+            request: 1,
+            owners: None,
+            tag: None,
+        };
+        stream_cargo_lines(
+            workspace.path(),
+            &etx,
+            lines.iter().map(|s| (*s).to_owned()),
+            false,
+            selected,
+        );
+        let mut panel = TestingPanel::new();
+        for (_, resp) in rx.try_iter() {
+            match resp {
+                TestResponse::CargoTarget(target, source) => {
+                    panel.record_cargo_target(target, source)
+                }
+                TestResponse::Case(case) => panel.apply_case(case),
+                TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+                _ => {}
+            }
+        }
+        panel
+    };
+
+    let alpha_art = r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/alpha#0.1.0","manifest_path":"/ws/alpha/Cargo.toml","target":{"kind":["lib"],"name":"alpha","src_path":"/ws/alpha/src/lib.rs"},"profile":{"test":true},"executable":"/ws/target/llvm-cov-target/debug/deps/alpha-111"}"#;
+    let beta_art = r#"{"reason":"compiler-artifact","package_id":"path+file:///ws/b#user-beta@0.1.0","manifest_path":"/ws/b/Cargo.toml","target":{"kind":["lib"],"name":"user_beta","src_path":"/ws/b/src/lib.rs"},"profile":{"test":true},"executable":"/ws/target/llvm-cov-target/debug/deps/user_beta-222"}"#;
+    let finished = r#"{"reason":"build-finished","success":true}"#;
+
+    // Unscoped workspace coverage keeps both libraries separate and attaches failure details.
+    let unscoped = run_lines(
+        &[
+            alpha_art,
+            beta_art,
+            finished,
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/alpha-111)",
+            "test tests::adds ... ok",
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/user_beta-222)",
+            "test tests::adds ... FAILED",
+            "failures:",
+            "---- tests::adds stdout ----",
+            "thread 'tests::adds' panicked at b/src/lib.rs:3:5:",
+            "wrong sum",
+            "failures:",
+            "    tests::adds",
+        ],
+        None,
+    );
+    assert_eq!(unscoped.counts(), (1, 1, 0));
+    assert_eq!(
+        unscoped.cargo_source("alpha/lib::tests::adds"),
+        Some(Path::new("/ws/alpha/src/lib.rs"))
+    );
+    assert!(
+        unscoped
+            .failure_reason("user-beta/lib::tests::adds")
+            .unwrap()
+            .contains("wrong sum")
+    );
+
+    // Scoped coverage parses the bare inner failure banner before qualifying Case and Failure.
+    let scoped_panel = run_lines(
+        &[
+            beta_art,
+            finished,
+            "     Running unittests src/lib.rs (target/llvm-cov-target/debug/deps/user_beta-222)",
+            "test tests::adds ... FAILED",
+            "failures:",
+            "---- tests::adds stdout ----",
+            "thread 'tests::adds' panicked at b/src/lib.rs:3:5:",
+            "wrong sum",
+            "failures:",
+            "    tests::adds",
+        ],
+        Some("user-beta/lib"),
+    );
+    assert_eq!(scoped_panel.counts(), (0, 1, 0));
+    assert!(
+        scoped_panel
+            .failure_reason("user-beta/lib::tests::adds")
+            .unwrap()
+            .contains("wrong sum")
+    );
+}
+
 /// #1508: workspace roots (mixed package+workspace and virtual) inject
 /// `--workspace` into test/build/llvm-cov commands, while solo packages,
 /// `--version` probes, malformed manifests, and missing manifests do not.

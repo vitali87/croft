@@ -19,7 +19,12 @@ pub(super) fn workspace_args<'a>(root: &Path, args: &[&'a str]) -> Vec<&'a str> 
             .any(|s| matches!(*s, "-p" | "--package"))
         && declares_workspace(root)
     {
-        out.insert(1, "--workspace");
+        let pos = if out.first() == Some(&"llvm-cov") && out.get(1) == Some(&"test") {
+            2
+        } else {
+            1
+        };
+        out.insert(pos, "--workspace");
     }
     out
 }

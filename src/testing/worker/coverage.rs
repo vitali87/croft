@@ -168,6 +168,7 @@ pub(super) fn coverage_args(runner: Runner, dir: &Path) -> Vec<String> {
         Runner::Cargo => {
             let mut a = v(&[
                 "llvm-cov",
+                "test",
                 "--no-fail-fast",
                 "--color=never",
                 "--lcov",
@@ -322,18 +323,15 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             run_vitest(tx, root, &args)
         }
         Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
-        Runner::Cargo => {
-            let target = scope.and_then(|s| cargo_selection(&s.name));
-            run_streaming(tx, cargo_cmd(root, &args), |line| {
-                let Some(mut case) = parse_test_line(line) else {
-                    return Vec::new();
-                };
-                if let Some(selection) = &target {
-                    case.name = format!("{}::{}", selection.target, case.name);
-                }
-                vec![case]
-            })
-        }
+        Runner::Cargo => run_cargo(
+            root,
+            tx,
+            &args,
+            false,
+            scope
+                .and_then(|s| cargo_selection(&s.name))
+                .map(|s| s.target),
+        ),
         Runner::Go => run_go(tx, root, &args),
         Runner::Codeql => None,
     }

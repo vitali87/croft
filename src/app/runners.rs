@@ -669,11 +669,11 @@ impl App {
         let tx = self.test_jump_tx.clone();
         self.status = format!("Locating test {name}");
         std::thread::spawn(move || {
-            use crate::testing::locate::find_test_source;
+            use crate::testing::locate::{find_cargo_test_source, find_test_source};
             let hit = if let Some(path) = cargo_source
                 && let Some((_, test)) = name.split_once("::")
             {
-                find_test_source(&path, test).or_else(|| find_test_source(path.parent()?, test))
+                find_cargo_test_source(&path, test).or_else(|| find_test_source(&root, test))
             } else {
                 find_test_source(&root, &name)
             };

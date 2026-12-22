@@ -129,36 +129,29 @@ fn qualified(target: Option<&str>, name: String) -> String {
     }
 }
 
-/// Get Cargo's artifact records in the same invocation as the list or
-/// run. No extra build, manifest walk, or second test process is needed.
-pub(super) fn run_cargo(
+/// Insert `--message-format=json-render-diagnostics` after Cargo's test
+/// subcommand (`cargo test` or `cargo llvm-cov test`, since `cargo llvm-cov`
+/// only passes through unknown Cargo flags under its `test` subcommand).
+pub(super) fn cargo_json_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = args.to_vec();
+    let pos = if out.first() == Some(&"llvm-cov") && out.get(1) == Some(&"test") {
+        2
+    } else {
+        1
+    };
+    out.insert(pos, "--message-format=json-render-diagnostics");
+    out
+}
+
+/// Parse an ordered combined Cargo stdout/stderr line stream into target
+/// bindings, qualified test cases, and failure details (#1364).
+pub(super) fn stream_cargo_lines(
     root: &Path,
     tx: &EpochTx,
-    args: &[&str],
+    lines: impl Iterator<Item = String>,
     list: bool,
     selected: Option<&str>,
-) -> Option<bool> {
-    let mut args = args.to_vec();
-    args.insert(1, "--message-format=json-render-diagnostics");
-    let mut cmd = cargo_cmd(root, &args);
-    let started = (|| -> std::io::Result<_> {
-        let (read, write) = std::io::pipe()?;
-        cmd.stdout(write.try_clone()?).stderr(write);
-        Ok((read, tx.control.spawn(tx.request, &mut cmd).transpose()?))
-    })();
-    drop(cmd); // Close both parent writers before reading through EOF.
-    let (reader, mut child) = match started {
-        Ok((reader, Some(child))) => (reader, child),
-        Ok((_, None)) => return Some(false),
-        Err(e) => {
-            output::push(
-                output::CHANNEL_TESTS,
-                OutputLevel::Error,
-                &format!("failed to start cargo: {e}"),
-            );
-            return None;
-        }
-    };
+) {
     let workspace = declares_workspace(root);
     let mut targets = Targets::default();
     let mut current = selected.map(str::to_owned);
@@ -166,7 +159,7 @@ pub(super) fn run_cargo(
     let send_failure = |target: Option<&str>, (name, detail)| {
         tx.send(TestResponse::Failure(qualified(target, name), detail));
     };
-    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+    for line in lines {
         if targets.build_event(&line) {
             continue;
         }
@@ -218,6 +211,44 @@ pub(super) fn run_cargo(
     if let Some(failure) = failures.finish(root) {
         send_failure(current.as_deref(), failure);
     }
+}
+
+/// Get Cargo's artifact records in the same invocation as the list or
+/// run. No extra build, manifest walk, or second test process is needed.
+pub(super) fn run_cargo(
+    root: &Path,
+    tx: &EpochTx,
+    args: &[&str],
+    list: bool,
+    selected: Option<&str>,
+) -> Option<bool> {
+    let args = cargo_json_args(args);
+    let mut cmd = cargo_cmd(root, &args);
+    let started = (|| -> std::io::Result<_> {
+        let (read, write) = std::io::pipe()?;
+        cmd.stdout(write.try_clone()?).stderr(write);
+        Ok((read, tx.control.spawn(tx.request, &mut cmd).transpose()?))
+    })();
+    drop(cmd); // Close both parent writers before reading through EOF.
+    let (reader, mut child) = match started {
+        Ok((reader, Some(child))) => (reader, child),
+        Ok((_, None)) => return Some(false),
+        Err(e) => {
+            output::push(
+                output::CHANNEL_TESTS,
+                OutputLevel::Error,
+                &format!("failed to start cargo: {e}"),
+            );
+            return None;
+        }
+    };
+    stream_cargo_lines(
+        root,
+        tx,
+        BufReader::new(reader).lines().map_while(Result::ok),
+        list,
+        selected,
+    );
     let status = child.wait();
     tx.control.finished();
     Some(status.is_ok_and(|s| s.success()))

@@ -42,6 +42,8 @@ mod streaming;
 mod test_binaries;
 use cargo_tests::run_cargo;
 pub(crate) use cargo_tests::selection as cargo_selection;
+#[cfg(test)]
+use cargo_tests::{cargo_json_args, stream_cargo_lines};
 pub(crate) use commands::cargo_progress;
 use commands::*;
 pub use coverage::CoverageScope;
