@@ -1051,8 +1051,8 @@ fn due_ask(app: &App) -> Option<CompletionTrigger> {
 fn popup_labels(app: &App) -> Vec<String> {
     app.completion.popup.as_ref().map_or_else(Vec::new, |p| {
         p.visible_indices()
-            .into_iter()
-            .map(|i| p.items[i].label.clone())
+            .iter()
+            .map(|&i| p.items[i].label.clone())
             .collect()
     })
 }
@@ -1298,6 +1298,29 @@ fn optional_members_survive_the_first_typed_letter() {
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.editor.lines, ["user?.name"]);
+}
+
+/// #1528: the displayed and accepted row follow the server rank. A
+/// deprecated first item in the raw reply must not win Enter or undo.
+#[test]
+fn completion_accept_uses_the_ranked_row() {
+    let (_tmp, path, mut app, tx) = completion_reply_app();
+    app.trigger_completion();
+    let request = app.completion.request_id.unwrap();
+    draw(&mut app, 100, 30);
+    let mut reply = completion_reply(request, &path, &["load_old", "load_more", "load"]);
+    reply.items[0].deprecated = true;
+    reply.items[1].sort_text = Some("102".into());
+    reply.items[2].sort_text = Some("101".into());
+    tx.send(reply).unwrap();
+    assert!(app.drain_lsp_completion());
+    assert_eq!(popup_labels(&app), ["load", "load_more", "load_old"]);
+    let original = app.editor.lines.clone();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.lines[0].ends_with("load"));
+    app.editor.undo();
+    assert_eq!(app.editor.lines, original);
 }
 
 /// #1529: an incomplete completion list keeps matching items while re-asking,
