@@ -677,6 +677,10 @@ pub struct Prefs {
     /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
+    /// Timeout in seconds for `.http`/`.rest` requests (#1086). Unset (`None`)
+    /// uses the 30 s built-in default; `Some(0)` disables the timeout.
+    #[serde(default)]
+    pub http_request_timeout_secs: Option<u64>,
     /// The file as it was read, kept so a save rewrites only what changed.
     #[serde(skip)]
     pub(crate) source: SourceDoc,

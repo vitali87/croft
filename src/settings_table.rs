@@ -190,6 +190,7 @@ pub static SETTINGS: &[Setting] = &[
         .applies(Applies::NextStart)
         .values(Values::Language),
     user("notifications"),
+    user("http_request_timeout_secs").values(Values::OptionalNumber),
 ];
 
 /// The row for `key`, if it is a setting.
