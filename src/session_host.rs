@@ -231,8 +231,11 @@ struct Host {
 /// which the app already polls.
 pub struct InnerChannel {
     stream: UnixStream,
-    /// Decoder for host frames (typing attribution) on this channel.
+    /// Decoder for host frames (typing attribution and control requests) on
+    /// this channel.
     reader: FrameReader,
+    /// Pending write-control requests drained alongside typing frames (#1044).
+    pending_control_requests: std::collections::VecDeque<(u64, String)>,
     /// The stream reported EOF or a fatal error: the host this channel
     /// authenticated to is gone (killed, or swapped to a successor image,
     /// #238). The app revives a dead channel by connecting again.

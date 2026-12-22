@@ -204,6 +204,15 @@ impl App {
 
     /// Notice naming the dirty open files a pending Replace All will skip (#1052).
     pub(super) fn replace_all_skip_notice(&self, skipped: usize) -> String {
+        if !self.pending_replace_all_outside.is_empty() {
+            let outside = self.format_replace_all_paths(&self.pending_replace_all_outside);
+            let mut notice = format!("Skipping {outside} outside the workspace.");
+            if !self.pending_replace_all_skipped.is_empty() {
+                let dirty = self.format_replace_all_paths(&self.pending_replace_all_skipped);
+                notice.push_str(&format!(" Skipping {dirty} with unsaved changes."));
+            }
+            return notice;
+        }
         match self.pending_replace_all_skipped.as_slice() {
             [] => format!("{skipped} open file(s) with unsaved changes will be skipped."),
             [one] => format!(
@@ -462,23 +471,24 @@ impl App {
         // excluded from the count too: the confirmed action skips them, and
         // counting them made the modal overpromise.
         let dirty = self.dirty_open_paths();
-        let (occurrences, files) = self.search.count_replacements(&dirty);
-        let mut skipped_seen = std::collections::HashSet::new();
-        let skipped_paths: Vec<PathBuf> = self
-            .search
-            .hits
-            .iter()
-            .map(|h| &h.path)
-            .filter(|p| dirty.contains(*p) && skipped_seen.insert((*p).clone()))
-            .cloned()
-            .collect();
-        let skipped = skipped_paths.len();
+        let preview = self.search.preview_replacements(&dirty);
+        let occurrences = preview.replaced;
+        let files = preview.rewritten.len();
+        let skipped = preview.skipped.len() + preview.outside.len();
+        if occurrences == 0 && !preview.outside.is_empty() && preview.skipped.is_empty() {
+            self.status = format!(
+                "Replace All skipped {} outside the workspace",
+                self.format_replace_all_paths(&preview.outside)
+            );
+            return;
+        }
         if occurrences == 0 && skipped == 0 {
             self.status = String::from("Replace All: nothing to replace");
             return;
         }
         self.pending_replace_all = Some((occurrences, files, skipped));
-        self.pending_replace_all_skipped = skipped_paths;
+        self.pending_replace_all_skipped = preview.skipped;
+        self.pending_replace_all_outside = preview.outside;
     }
 
     /// Every path open with unsaved edits, across the active group and all
@@ -498,6 +508,7 @@ impl App {
     pub(super) fn confirm_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
         self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
         let dirty = self.dirty_open_paths();
         let report = self.search.replace_all_skipping(&dirty);
         // Reload open clean tabs that Replace All just rewrote as an in-app
@@ -537,6 +548,12 @@ impl App {
                 self.format_replace_all_paths(&report.skipped)
             ));
         }
+        if !report.outside.is_empty() {
+            status.push_str(&format!(
+                ", skipped {} outside the workspace",
+                self.format_replace_all_paths(&report.outside)
+            ));
+        }
         if !report.failed.is_empty() {
             status.push_str(&format!(
                 "; could not rewrite {} (not UTF-8, or unwritable)",
@@ -550,6 +567,7 @@ impl App {
     pub(super) fn cancel_pending_replace_all(&mut self) {
         self.pending_replace_all = None;
         self.pending_replace_all_skipped.clear();
+        self.pending_replace_all_outside.clear();
         self.status = String::from("Replace All cancelled");
     }
 

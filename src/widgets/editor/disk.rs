@@ -589,7 +589,11 @@ impl Editor {
         self.final_newline = text.ends_with(['\n', '\r']);
         // Detect the file's line-ending style before normalisation so a save
         // preserves it (and the status bar reports it).
-        self.eol = LineEnding::detect(&text);
+        self.detected_eol = LineEnding::detect(&text);
+        if changed_file {
+            self.eol_override = None;
+            self.indent_override = None;
+        }
         self.lines = split_into_lines(&text);
         // The map described the text that was just replaced (#349). Clearing
         // is the safe direction: an unknown line is correct, a line credited
@@ -606,12 +610,7 @@ impl Editor {
         // file whose current content disagrees is exactly the case the
         // property exists to fix.
         self.editorconfig = editorconfig;
-        if let Some(eol) = self.editorconfig.eol {
-            self.eol = match eol {
-                crate::editorconfig::Eol::Lf => LineEnding::Lf,
-                crate::editorconfig::Eol::Crlf => LineEnding::Crlf,
-            };
-        }
+        self.eol = self.effective_eol();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll_sub = 0;
@@ -675,6 +674,7 @@ impl Editor {
         self.selection = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.last_edit_kind = None;
         // A same-path reload (the FS-sync sweep after another pane saves the
         // file, an agent or formatter rewriting it, a revert) keeps the
@@ -871,6 +871,7 @@ impl Editor {
         }
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.selection = None;
         self.provenance = crate::provenance::Provenance::new();
         self.folded.clear();
@@ -917,7 +918,8 @@ impl Editor {
         // new encoding must not carry the previous one's BOM answer over.
         self.bom = encoding_rs::Encoding::for_bom(&bytes).is_some();
         self.final_newline = text.ends_with(['\n', '\r']);
-        self.eol = LineEnding::detect(&text);
+        self.detected_eol = LineEnding::detect(&text);
+        self.eol = self.effective_eol();
         self.lines = split_into_lines(&text);
         // The map described the text that was just replaced (#349). Clearing
         // is the safe direction: an unknown line is correct, a line credited
@@ -931,6 +933,7 @@ impl Editor {
         // OLD encoding, silently discarding the re-decode.
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll = 0;
@@ -1418,6 +1421,8 @@ impl Editor {
             self.disk_stamp,
             self.disk_conflict,
             std::mem::take(&mut self.scratch),
+            self.editorconfig,
+            self.eol,
         );
         self.disk_stamp = Self::disk_stamp_of(path);
         self.disk_conflict = false;
@@ -1430,7 +1435,14 @@ impl Editor {
                 self.set_language(lang);
             }
         } else {
-            (self.path, self.disk_stamp, self.disk_conflict, self.scratch) = kept;
+            (
+                self.path,
+                self.disk_stamp,
+                self.disk_conflict,
+                self.scratch,
+                self.editorconfig,
+                self.eol,
+            ) = kept;
         }
         outcome
     }
@@ -1680,6 +1692,7 @@ impl Editor {
         // The next keystroke opens a fresh undo step: coalescing across the
         // save point would make one Cmd+Z discard work from both sides.
         self.last_edit_kind = None;
+        self.detected_eol = self.eol;
         self.status = format!("Saved {}", path.display());
         // The buffer now matches disk, so this is the new sync point and any
         // prior conflict is resolved.
@@ -1795,6 +1808,9 @@ impl Editor {
     /// noisy diff. A `.editorconfig` value wins over the global one for its
     /// file, either way, as it does for indentation.
     pub(super) fn apply_editorconfig_on_save(&mut self, reason: SaveReason) -> bool {
+        // Re-resolve `.editorconfig` at save time so a newly added or edited
+        // `.editorconfig` applies to already-open tabs immediately (#992).
+        self.refresh_editorconfig();
         let mut changed = false;
         let trim_whitespace = self
             .editorconfig
@@ -1855,6 +1871,39 @@ impl Editor {
         self.mark_buffer_changed();
         self.recompute_highlights();
         true
+    }
+
+    /// Effective line ending in precedence order: manual status-bar override,
+    /// `.editorconfig` `end_of_line`, then the last line ending read or written (#992).
+    fn effective_eol(&self) -> LineEnding {
+        self.eol_override.unwrap_or(match self.editorconfig.eol {
+            Some(crate::editorconfig::Eol::Lf) => LineEnding::Lf,
+            Some(crate::editorconfig::Eol::Crlf) => LineEnding::Crlf,
+            None => self.detected_eol,
+        })
+    }
+
+    /// Re-resolve `.editorconfig` for this buffer's path (#992). Returns `true`
+    /// when the resolved properties or effective line ending changed. Explicit
+    /// status-bar overrides (`indent_override`, `eol_override`) remain above
+    /// `.editorconfig`.
+    pub fn refresh_editorconfig(&mut self) -> bool {
+        if self.scratch || self.has_non_text_view() {
+            return false;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return false;
+        };
+        let next = crate::editorconfig::for_file(path);
+        let prev_props = self.editorconfig;
+        let prev_eol = self.eol;
+        self.editorconfig = next;
+        self.eol = self.effective_eol();
+        if prev_props.indent_width != next.indent_width || prev_props.use_spaces != next.use_spaces
+        {
+            self.hscroll_content_cols = [None; 2];
+        }
+        prev_props != next || prev_eol != self.eol
     }
 
     /// The `.editorconfig` properties in force for this buffer.

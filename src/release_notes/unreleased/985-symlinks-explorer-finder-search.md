@@ -1,0 +1,1 @@
+fix: Explorer marks symbolic links and expands linked folders. Quick Open and Search follow linked files and folders. Replace All writes each target once and skips links outside the open workspace (#985).

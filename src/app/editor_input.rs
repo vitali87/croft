@@ -498,10 +498,12 @@ impl App {
         if self.handle_completion_popup_key(key) {
             return;
         }
-        // A snippet tab-stop session survives only plain typing, Backspace, and
-        // Tab (which advances it). Any other key ends the session so Tab returns
-        // to its normal indent role.
-        if self.editor.snippet_active() && !snippet_key_continues(key) {
+        // A snippet tab-stop session survives only plain typing, Backspace,
+        // Delete, paste, and Tab (which advances it). Any other key ends the
+        // session (and collapses mirrored stop carets) so Tab returns to its
+        // normal indent role.
+        if self.editor.snippet_active() && !snippet_key_continues(key) && !is_editor_paste_key(key)
+        {
             self.editor.cancel_snippet();
         }
         // Esc closes the parameter-hints popup first (VS Code parity); a second
@@ -930,7 +932,16 @@ impl App {
                     return;
                 }
             }
+            if is_editor_paste_key(key) && self.editor.snippet_active() {
+                let text = self.clipboard_text();
+                self.paste_clipboard_into_editor(text.as_deref());
+                return;
+            }
             match key.code {
+                KeyCode::Tab if key.modifiers.is_empty() && self.editor.snippet_active() => {
+                    self.editor.snippet_next();
+                    return;
+                }
                 KeyCode::Esc => {
                     self.editor.collapse_carets();
                     self.status = String::from("Cursors collapsed");
@@ -1115,6 +1126,10 @@ impl App {
         }
         if matches!(key.code, KeyCode::Esc) && self.editor.selection.is_some() {
             self.editor.clear_selection();
+            return;
+        }
+        if matches!(key.code, KeyCode::Esc) && key.modifiers.is_empty() && self.http_run.is_some() {
+            self.cancel_http_request();
             return;
         }
 
@@ -2645,6 +2660,10 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_paste(&mut self, s: &str) {
+        if self.shortcut_capture.take().is_some() {
+            self.status = String::from("Shortcut unchanged");
+            return;
+        }
         let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());

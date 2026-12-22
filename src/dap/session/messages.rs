@@ -130,6 +130,11 @@ impl DapSession {
                     }
                 }
                 Some("scopes") => {
+                    let seq = msg.get("request_seq").and_then(Value::as_i64);
+                    if seq.is_none() || seq != self.pending_scopes {
+                        return;
+                    }
+                    self.pending_scopes = None;
                     self.scopes = parse_scopes(&msg);
                     // An expensive scope (a whole Global object) waits until
                     // the user opens it (#1421), or every step would wait
@@ -153,7 +158,7 @@ impl DapSession {
                 }
                 Some("evaluate") => {
                     let req_seq = msg.get("request_seq").and_then(Value::as_i64);
-                    if let Some((context, expression)) =
+                    if let Some((context, expression, inspection)) =
                         req_seq.and_then(|s| self.pending_evals.remove(&s))
                     {
                         let success = msg.get("success").and_then(Value::as_bool).unwrap_or(false);
@@ -163,13 +168,64 @@ impl DapSession {
                                 .unwrap_or("")
                                 .to_string()
                         });
+                        // The result text is still useful when a console
+                        // command finishes after stepping. Its handle is not.
+                        let variables_ref = if success
+                            && self.selected_frame.is_some()
+                            && inspection == self.inspection
+                        {
+                            parse_evaluate_variables_ref(&msg)
+                        } else {
+                            0
+                        };
                         out.push(DapEvent::Evaluated {
                             context,
                             expression,
                             result,
                             success,
+                            variables_ref,
                         });
                     }
+                }
+                Some("setVariable" | "setExpression") => {
+                    let Some(target) = msg
+                        .get("request_seq")
+                        .and_then(Value::as_i64)
+                        .and_then(|seq| self.pending_sets.remove(&seq))
+                    else {
+                        return;
+                    };
+                    let name = target.name;
+                    let success = msg.get("success").and_then(Value::as_bool).unwrap_or(false);
+                    let value = msg
+                        .pointer("/body/value")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if success
+                        && let Some(row) = self
+                            .variables
+                            .get_mut(&target.parent_ref)
+                            .and_then(|vars| vars.iter_mut().find(|v| v.name == name))
+                    {
+                        row.value.clone_from(&value);
+                        if let Some(t) = msg.pointer("/body/type").and_then(Value::as_str) {
+                            row.type_name = t.into();
+                        }
+                        if let Some(r) = msg
+                            .pointer("/body/variablesReference")
+                            .and_then(Value::as_i64)
+                        {
+                            row.variables_ref = r;
+                        }
+                    }
+                    let error = (!success).then(|| {
+                        msg.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("adapter rejected new value")
+                            .to_string()
+                    });
+                    out.push(DapEvent::VariableSet { name, value, error });
                 }
                 // js-debug reports breakpoints `verified:false` ("provisional")
                 // before binding them on the fly, so treating its reports as
@@ -365,7 +421,8 @@ impl DapSession {
             | DapEvent::InspectionUpdated
             | DapEvent::Evaluated { .. }
             | DapEvent::ExceptionInfo { .. }
-            | DapEvent::StepInTargets { .. } => {}
+            | DapEvent::StepInTargets { .. }
+            | DapEvent::VariableSet { .. } => {}
         }
         // Suppress the parent's own `terminated` for js-debug while a child is
         // still live (the parent can wind down its bootstrap connection first).

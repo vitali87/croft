@@ -1197,7 +1197,13 @@ fn provenance_syncs_splits_and_records_inactive_save_without_crediting_stale_tab
             std::fs::read(&snaps[0].file).unwrap(),
             std::fs::read(&f).unwrap()
         );
-        assert!(!app.editor.dirty && app.editor.lines == ["one"]);
+        // The plain split follows the save (#1020). Inject a stale
+        // snapshot explicitly to exercise the attribution guard (#349).
+        assert!(!app.editor.dirty && app.editor.lines == ["nav", "one"]);
+        assert_eq!(app.editor.provenance.seat(0), Some(&Seat::Navigator));
+        app.editor.replace_all_lines(vec!["one".into()]);
+        app.editor.dirty = false;
+        app.editor.provenance = crate::provenance::Provenance::new();
         app.sync_provenance();
         assert_eq!(
             app.editor.provenance.attributed(),

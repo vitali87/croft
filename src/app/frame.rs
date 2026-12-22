@@ -1855,6 +1855,19 @@ impl App {
             codeql_chip = Some((x, left.col - x));
             left.paint_str(" ", Style::default());
         }
+        // An in-flight `.http` request (#1086): elapsed clock and click to cancel.
+        let mut http_chip: Option<(u16, u16)> = None;
+        if let Some(run) = &self.http_run {
+            let secs = run.started.elapsed().as_secs();
+            let x = left.col;
+            left.paint_spans(status_pill(
+                &format!("\u{27f3} Sending {}:{:02} \u{2715}", secs / 60, secs % 60),
+                self.theme.ui(Color::Rgb(0x2b, 0x5d, 0x8a)),
+                Color::White,
+            ));
+            http_chip = Some((x, left.col - x));
+            left.paint_str(" ", Style::default());
+        }
         if let Some(rec) = &self.recording {
             // A terminal recording (#356, #961) is the other state a user can
             // leave on; it is not the macro recorder, so it has its own
@@ -2189,6 +2202,7 @@ impl App {
             let hits = &mut self.status_hits;
             hits.message = msg_hit;
             hits.codeql = codeql_chip.and_then(chip).unwrap_or_default();
+            hits.http = http_chip.and_then(chip).unwrap_or_default();
             hits.update = update_chip.and_then(chip).unwrap_or_default();
             hits.offer = offer_chip.and_then(chip).unwrap_or_default();
             hits.diagnostics = Rect {
@@ -2210,6 +2224,7 @@ impl App {
             let hits = &mut self.status_hits;
             for area in [
                 &mut hits.codeql,
+                &mut hits.http,
                 &mut hits.update,
                 &mut hits.offer,
                 &mut hits.diagnostics,
@@ -2721,6 +2736,7 @@ impl App {
             || self.input_prompt.is_some()
             || self.list_picker.is_some()
             || self.shortcuts_modal.is_some()
+            || self.shortcut_capture.is_some()
             || self.connect_dialog.is_some()
             || self.approval_ui.is_some()
             || self.message_card.is_some()
@@ -2788,6 +2804,7 @@ impl App {
         // The startup unsupported-terminal nudge renders last so it sits above
         // every other overlay until the user dismisses it.
         self.render_approval_popup(frame);
+        self.render_shortcut_capture(frame);
         self.render_message_card(frame);
         self.render_terminal_warning(frame);
         self.drop_covered_update_controls(frame.buffer_mut());
@@ -3074,6 +3091,9 @@ impl App {
                 std::slice::from_ref(&card.text),
                 &[tr("Escape closes. C copies")],
             ));
+        }
+        if let Some((body, action)) = self.shortcut_capture_text() {
+            return Some(said("Keyboard Shortcut", &[body], &[action]));
         }
         if self.pending_terminal_warning {
             return Some(said(

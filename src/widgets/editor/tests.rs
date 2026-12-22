@@ -220,6 +220,195 @@ fn replacing_an_outer_placeholder_drops_the_stops_nested_in_it() {
     assert_eq!(e.selection_text(), "x");
 }
 
+/// #914: repeated tab stops mirror live via multi-cursor across same-line and
+/// multi-line occurrences, keep later stop offsets exact, support bare repeats
+/// inheriting the placeholder default, and collapse mirror carets on Tab/Esc.
+#[test]
+fn snippet_repeated_stops_mirror_live_and_shift_later_stops() {
+    // 1. Same-line repeated placeholder + following stops (`<div class="box">hi</div>`).
+    let mut e = editor_with("");
+    e.expand_snippet("<${1:div} class=\"${2:box}\">${3:hi}</$1>$0", 0);
+    assert_eq!(e.lines[0], "<div class=\"box\">hi</div>");
+    assert!(e.has_multi_cursor(), "repeated $1 places a mirror caret");
+    assert_eq!(e.selection_text(), "div");
+    for c in "section".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "<section class=\"box\">hi</section>");
+    assert!(e.snippet_next(), "advance to $2");
+    assert!(!e.has_multi_cursor(), "single $2 collapses mirror carets");
+    assert_eq!(e.selection_text(), "box");
+    e.insert_str("card");
+    assert!(e.snippet_next(), "advance to $3");
+    assert_eq!(e.selection_text(), "hi");
+    e.insert_str("hello");
+    assert!(e.snippet_next(), "advance to $0");
+    assert_eq!(e.lines[0], "<section class=\"card\">hello</section>");
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 37));
+    assert!(!e.snippet_active());
+
+    // 2. Multi-line repeated stop with indentation + paste into mirrors + Esc cancel.
+    let mut e = editor_with("    ");
+    (e.cursor_row, e.cursor_col) = (0, 4);
+    e.expand_snippet("if ${1:cond}:\n\tprint($1)\n\t$2", 0);
+    assert_eq!(
+        e.lines,
+        vec!["    if cond:", "        print(cond)", "        "]
+    );
+    assert!(e.has_multi_cursor());
+    e.paste_str("ready", false);
+    assert_eq!(
+        e.lines,
+        vec!["    if ready:", "        print(ready)", "        "]
+    );
+    assert!(e.snippet_next(), "advance to $2 on line 2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 8));
+
+    // 3. Repeated final stop without `$0` gets implicit `$0` so Tab exits cleanly.
+    let mut e = editor_with("");
+    e.expand_snippet("$1 = $1", 0);
+    assert!(e.has_multi_cursor());
+    assert!(e.snippet_active());
+    for c in "val".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "val = val");
+    assert!(e.snippet_next());
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 9));
+    assert!(!e.snippet_active());
+
+    // 4. Cancelling a snippet while on a mirrored stop collapses its mirror carets.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x} = ${1:x} + 1", 0);
+    assert!(e.has_multi_cursor());
+    e.cancel_snippet();
+    assert!(!e.snippet_active());
+    assert!(!e.has_multi_cursor());
+
+    // 5. $TM_CURRENT_WORD resolves the word under or right before the caret.
+    let mut e = editor_with("total");
+    (e.cursor_row, e.cursor_col) = (0, 5);
+    e.expand_snippet(" -> $TM_CURRENT_WORD", 0);
+    assert_eq!(e.lines[0], "total -> total");
+
+    // 6. Clearing adjacent mirror placeholders (`${1:x}$1 ${2:next}`) keeps
+    // both logical occurrences alive for subsequent typing and Tab navigation.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    assert_eq!(e.lines[0], "xx next");
+    assert!(e.has_multi_cursor());
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.has_multi_cursor(), "coincident mirror caret preserved");
+    // Extra backspace at empty start stays a no-op and keeps both occurrences.
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    for c in "ab".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "abab next");
+    assert!(e.snippet_next(), "Tab still advances to $2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "next");
+
+    // Backspace then immediate Tab (leaving $1 empty) also reaches $2.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+
+    // Initially empty adjacent mirrors (`$1$1 ${2:next}`) mirror typing and Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("$1$1 ${2:next}", 0);
+    assert!(e.has_multi_cursor());
+    for c in "hi".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "hihi next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+#[test]
+fn snippet_mirrors_preserve_surrounding_punctuation() {
+    let mut e = editor_with("");
+    e.auto_close_pairs = true;
+    e.expand_snippet("f(${1:x}) = $1; ${2:next}", 0);
+    e.multi_delete_forward();
+    e.multi_backspace();
+    e.multi_delete_forward();
+    assert_eq!(e.lines, ["f() = ; next"]);
+    e.multi_insert_char('(');
+    assert_eq!(e.lines, ["f(() = (; next"]);
+    e.multi_backspace();
+    e.multi_insert_char('z');
+    assert_eq!(e.lines, ["f(z) = z; next"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+/// A multiline paste changes the row and column of every following stop.
+#[test]
+fn snippet_mirrors_multiline_paste_and_undo_as_one_edit() {
+    let mut e = editor_with("");
+    e.expand_snippet("let ${1:x} = $1; ${2:end}$0", 0);
+    e.paste_str("α\r\nβ", false);
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "end");
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 6));
+    assert!(e.snippet_next());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["let x = x; end"]);
+    assert!(e.redo());
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+}
+
+/// Skipping an outer stop visits its mirrored inner stops. Overwriting it
+/// discards every nested selection, leaving the next independent stop.
+#[test]
+fn snippet_nested_mirrors_follow_skips_and_replacements() {
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    assert_eq!(e.lines, ["box(x) box(x) done"]);
+    assert!(e.snippet_next());
+    assert!(e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "x");
+    e.multi_insert_char('名');
+    e.multi_insert_char('前');
+    assert_eq!(e.lines, ["box(名前) box(名前) done"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    e.multi_insert_char('n');
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    assert_eq!(e.lines, ["n n done"]);
+    assert!(!e.has_multi_cursor());
+}
+
+#[test]
+fn snippet_mirrors_selected_text_at_the_beginning_of_the_replaced_range() {
+    let mut e = editor_with("a 🎯 b");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 3),
+    });
+    e.cursor_col = 3;
+    e.expand_snippet("${1:$TM_SELECTED_TEXT}/$1$0", 0);
+    assert_eq!(e.lines, ["a 🎯/🎯 b"]);
+    assert_eq!(e.selection_text(), "🎯");
+    e.multi_insert_char('x');
+    assert_eq!(e.lines, ["a x/x b"]);
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
+}
+
 /// On-type formatting (#254) keys off real keystrokes only: the typed
 /// paths (`insert_char`, auto-pairs included, and `insert_newline`)
 /// record the trigger, while paste/snippet insertion through
@@ -17208,6 +17397,34 @@ fn landed_syntax_and_semantic_passes_hold_no_spare_capacity() {
     }
 }
 
+/// #850: crossing the size boundary skips the wait even if the previous
+/// pass was fast. Check the handoff itself, independent of machine speed.
+#[test]
+fn large_edits_leave_highlighting_to_the_worker_after_a_fast_pass() {
+    let mut text = String::from("fn main() { let s = \"(x)\"; }\n// [ignored] ");
+    text.push_str(&"a".repeat(HIGHLIGHT_ASYNC_MIN_BYTES - 1 - text.len()));
+    let mut e = editor_with(&text);
+    e.set_language(Some(LangKind::Rust));
+    let before = e.highlight_generation();
+    e.highlight_budget = Some(std::time::Duration::from_secs(10));
+    e.highlight_cost = std::time::Duration::ZERO;
+    e.cursor_col = 3;
+    e.insert_char('x');
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_generation(), before);
+    e.insert_char('y');
+    assert_eq!(e.highlight_generation(), before);
+    e.await_highlight_pass(None);
+    assert!(!e.highlight_pending());
+    assert!(e.protected_current);
+
+    let mut fresh = editor_with(&e.lines.join("\n"));
+    fresh.set_language(Some(LangKind::Rust));
+    assert_eq!(span_tuples(&e.highlights), span_tuples(&fresh.highlights));
+    assert_eq!(e.bracket_colors, fresh.bracket_colors);
+    assert_eq!(e.protected_ranges, fresh.protected_ranges);
+}
+
 /// Async highlight passes coalesce edits made mid-pass into one follow-up pass,
 /// carry spans in the interim, and drop passes for a language the buffer left.
 #[test]
@@ -17340,6 +17557,7 @@ fn random_edits_keep_carried_colors_sound_and_settle_on_a_fresh_pass() {
             "{kind:?}: settled colors are a whole-buffer pass's"
         );
         assert_eq!(e.bracket_colors, fresh.bracket_colors, "{kind:?}");
+        assert_eq!(e.protected_ranges, fresh.protected_ranges, "{kind:?}");
     }
 }
 
@@ -18554,6 +18772,87 @@ fn editorconfig_save_final_newline_empty_idempotent_and_undo() {
     assert_eq!(ue.lines, ["!one"], "first undo removes only the newline");
     assert!(ue.undo());
     assert_eq!(ue.lines, ["one"], "second undo removes the typing");
+}
+
+/// #992: adding, editing, or deleting `.editorconfig` after a file is already
+/// open reaches that buffer on refresh and on save, while explicit status-bar
+/// overrides (`set_indent_style`, `set_line_ending`) remain above it.
+#[test]
+fn editorconfig_refreshes_for_already_open_buffers_on_refresh_and_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shop = tmp.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let cart = shop.join("cart.py");
+    std::fs::write(&cart, "def total():\n    return 1\n").unwrap();
+
+    let mut e = Editor::new();
+    e.open(&cart).unwrap();
+    assert_eq!(e.indent_style().label(), "Spaces: 4");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Add `.editorconfig` after the file is already open.
+    let ec = tmp.path().join(".editorconfig");
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 2\n",
+    )
+    .unwrap();
+
+    // Refresh updates indent and EOL without reopening.
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.indent_style().label(), "Spaces: 2");
+    assert_eq!(e.eol, LineEnding::Crlf);
+    assert!(
+        !e.refresh_editorconfig(),
+        "second refresh with no disk change is a no-op"
+    );
+
+    // Save re-resolves even without a prior manual refresh call.
+    let mut e2 = Editor::new();
+    e2.open(&cart).unwrap();
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 3\n",
+    )
+    .unwrap();
+    e2.lines = vec!["sku = 1   ".to_string(), "next = 2".to_string()];
+    e2.final_newline = false;
+    e2.cursor_row = 1;
+    e2.cursor_col = 0;
+    e2.save_to_disk().unwrap();
+    assert_eq!(e2.indent_style().label(), "Spaces: 3");
+    assert_eq!(e2.eol, LineEnding::Crlf);
+    assert_eq!(
+        std::fs::read(&cart).unwrap(),
+        b"sku = 1\r\nnext = 2\r\n",
+        "save must apply freshly edited trim, final newline, and end_of_line"
+    );
+
+    // Until the file is saved, removing the rule restores the original EOL.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Explicit status-bar overrides outrank `.editorconfig` across refreshes.
+    e.set_indent_style(IndentStyle {
+        width: 8,
+        use_spaces: false,
+    });
+    e.set_line_ending(LineEnding::Lf);
+    std::fs::write(
+        &ec,
+        "root = true\n[*.py]\nindent_size = 2\nend_of_line = crlf\n",
+    )
+    .unwrap();
+    e.refresh_editorconfig();
+    assert_eq!(e.indent_style().label(), "Tab Size: 8");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Deleting `.editorconfig` restores detected indent and detected EOL on tabs without overrides.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e2.refresh_editorconfig());
+    assert_eq!(e2.indent_style().label(), "Spaces: 4");
+    assert_eq!(e2.eol, LineEnding::Crlf, "honor the last successful save");
 }
 
 // ---- Trim Final Newlines (files.trimFinalNewlines) ----
