@@ -391,13 +391,15 @@ In a file no language server takes, completion also offers the words already in 
 
 The body uses VS Code tab-stop syntax: `$1`, `$2`, … are stops visited in order with `Tab`, `$0` is the final caret, and `${1:name}` seeds a stop with selected placeholder text. A body line's leading `\t` is one indent level, inserted as the file's own indent unit.
 
-Variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$WORKSPACE_NAME`, `$WORKSPACE_FOLDER`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_LINE_INDEX`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`, `$BLOCK_COMMENT_END`, `$RANDOM`, `$RANDOM_HEX` and `$UUID`.
+Variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$WORKSPACE_NAME`, `$WORKSPACE_FOLDER`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_CURRENT_WORD`, `$TM_LINE_INDEX`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`, `$BLOCK_COMMENT_END`, `$RANDOM`, `$RANDOM_HEX` and `$UUID`.
 
 Local date and time: `$CURRENT_YEAR`, `$CURRENT_YEAR_SHORT`, `$CURRENT_MONTH`, `$CURRENT_MONTH_NAME`, `$CURRENT_MONTH_NAME_SHORT`, `$CURRENT_DATE`, `$CURRENT_DAY_NAME`, `$CURRENT_DAY_NAME_SHORT`, `$CURRENT_HOUR`, `$CURRENT_MINUTE`, `$CURRENT_SECOND`, `$CURRENT_SECONDS_UNIX`, `$CURRENT_TIMEZONE_OFFSET`.
 
-`$TM_SELECTED_TEXT` is empty; `${TM_SELECTED_TEXT:default}` inserts the default, as any empty variable does. A variable croft does not know becomes a placeholder holding its name.
+When nothing is selected, `$TM_SELECTED_TEXT` is empty and `${TM_SELECTED_TEXT:default}` inserts the default. Unknown variables become placeholders holding their names.
 
-Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker for choices (`${1|a,b|}` inserts `a`), and live mirroring of a repeated stop.
+Repeated stops mirror typing, deletion and paste. In `<${1:div}>$2</$1>`, changing `div` updates both tags. Each bare `$1` inherits the first placeholder's default text. Press `Tab` to advance the group or `Esc` to end the session. Mirrored fields insert punctuation literally and stop deletion at the field boundaries.
+
+Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice such as `${1|a,b|}` inserts the first option without opening a picker. `croft import-vscode` warns about both limitations.
 
 * The settings paths are the same on macOS and Linux. A new `config.json` starts empty, and the settings hub stays open after `Enter`.
 
@@ -408,8 +410,6 @@ Not supported yet: transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}`, a picker 
 * Project snippets on a shared prefix still show in completion. Their file changes apply whether made in croft or by a `git pull`.
 
 * Snippet bodies: continuation lines are re-indented to the caret. Language-server completions that arrive as snippets expand the same way.
-
-* Repeated stops are not mirrored: in `${1:x} = ${1:x}`, typing at the first leaves the second as `x`. Transforms are left unexpanded.
 
 ## Explorer (file tree)
 

@@ -220,6 +220,195 @@ fn replacing_an_outer_placeholder_drops_the_stops_nested_in_it() {
     assert_eq!(e.selection_text(), "x");
 }
 
+/// #914: repeated tab stops mirror live via multi-cursor across same-line and
+/// multi-line occurrences, keep later stop offsets exact, support bare repeats
+/// inheriting the placeholder default, and collapse mirror carets on Tab/Esc.
+#[test]
+fn snippet_repeated_stops_mirror_live_and_shift_later_stops() {
+    // 1. Same-line repeated placeholder + following stops (`<div class="box">hi</div>`).
+    let mut e = editor_with("");
+    e.expand_snippet("<${1:div} class=\"${2:box}\">${3:hi}</$1>$0", 0);
+    assert_eq!(e.lines[0], "<div class=\"box\">hi</div>");
+    assert!(e.has_multi_cursor(), "repeated $1 places a mirror caret");
+    assert_eq!(e.selection_text(), "div");
+    for c in "section".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "<section class=\"box\">hi</section>");
+    assert!(e.snippet_next(), "advance to $2");
+    assert!(!e.has_multi_cursor(), "single $2 collapses mirror carets");
+    assert_eq!(e.selection_text(), "box");
+    e.insert_str("card");
+    assert!(e.snippet_next(), "advance to $3");
+    assert_eq!(e.selection_text(), "hi");
+    e.insert_str("hello");
+    assert!(e.snippet_next(), "advance to $0");
+    assert_eq!(e.lines[0], "<section class=\"card\">hello</section>");
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 37));
+    assert!(!e.snippet_active());
+
+    // 2. Multi-line repeated stop with indentation + paste into mirrors + Esc cancel.
+    let mut e = editor_with("    ");
+    (e.cursor_row, e.cursor_col) = (0, 4);
+    e.expand_snippet("if ${1:cond}:\n\tprint($1)\n\t$2", 0);
+    assert_eq!(
+        e.lines,
+        vec!["    if cond:", "        print(cond)", "        "]
+    );
+    assert!(e.has_multi_cursor());
+    e.paste_str("ready", false);
+    assert_eq!(
+        e.lines,
+        vec!["    if ready:", "        print(ready)", "        "]
+    );
+    assert!(e.snippet_next(), "advance to $2 on line 2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 8));
+
+    // 3. Repeated final stop without `$0` gets implicit `$0` so Tab exits cleanly.
+    let mut e = editor_with("");
+    e.expand_snippet("$1 = $1", 0);
+    assert!(e.has_multi_cursor());
+    assert!(e.snippet_active());
+    for c in "val".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "val = val");
+    assert!(e.snippet_next());
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 9));
+    assert!(!e.snippet_active());
+
+    // 4. Cancelling a snippet while on a mirrored stop collapses its mirror carets.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x} = ${1:x} + 1", 0);
+    assert!(e.has_multi_cursor());
+    e.cancel_snippet();
+    assert!(!e.snippet_active());
+    assert!(!e.has_multi_cursor());
+
+    // 5. $TM_CURRENT_WORD resolves the word under or right before the caret.
+    let mut e = editor_with("total");
+    (e.cursor_row, e.cursor_col) = (0, 5);
+    e.expand_snippet(" -> $TM_CURRENT_WORD", 0);
+    assert_eq!(e.lines[0], "total -> total");
+
+    // 6. Clearing adjacent mirror placeholders (`${1:x}$1 ${2:next}`) keeps
+    // both logical occurrences alive for subsequent typing and Tab navigation.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    assert_eq!(e.lines[0], "xx next");
+    assert!(e.has_multi_cursor());
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.has_multi_cursor(), "coincident mirror caret preserved");
+    // Extra backspace at empty start stays a no-op and keeps both occurrences.
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    for c in "ab".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "abab next");
+    assert!(e.snippet_next(), "Tab still advances to $2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "next");
+
+    // Backspace then immediate Tab (leaving $1 empty) also reaches $2.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+
+    // Initially empty adjacent mirrors (`$1$1 ${2:next}`) mirror typing and Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("$1$1 ${2:next}", 0);
+    assert!(e.has_multi_cursor());
+    for c in "hi".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "hihi next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+#[test]
+fn snippet_mirrors_preserve_surrounding_punctuation() {
+    let mut e = editor_with("");
+    e.auto_close_pairs = true;
+    e.expand_snippet("f(${1:x}) = $1; ${2:next}", 0);
+    e.multi_delete_forward();
+    e.multi_backspace();
+    e.multi_delete_forward();
+    assert_eq!(e.lines, ["f() = ; next"]);
+    e.multi_insert_char('(');
+    assert_eq!(e.lines, ["f(() = (; next"]);
+    e.multi_backspace();
+    e.multi_insert_char('z');
+    assert_eq!(e.lines, ["f(z) = z; next"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+/// A multiline paste changes the row and column of every following stop.
+#[test]
+fn snippet_mirrors_multiline_paste_and_undo_as_one_edit() {
+    let mut e = editor_with("");
+    e.expand_snippet("let ${1:x} = $1; ${2:end}$0", 0);
+    e.paste_str("α\r\nβ", false);
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "end");
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 6));
+    assert!(e.snippet_next());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["let x = x; end"]);
+    assert!(e.redo());
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+}
+
+/// Skipping an outer stop visits its mirrored inner stops. Overwriting it
+/// discards every nested selection, leaving the next independent stop.
+#[test]
+fn snippet_nested_mirrors_follow_skips_and_replacements() {
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    assert_eq!(e.lines, ["box(x) box(x) done"]);
+    assert!(e.snippet_next());
+    assert!(e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "x");
+    e.multi_insert_char('名');
+    e.multi_insert_char('前');
+    assert_eq!(e.lines, ["box(名前) box(名前) done"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    e.multi_insert_char('n');
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    assert_eq!(e.lines, ["n n done"]);
+    assert!(!e.has_multi_cursor());
+}
+
+#[test]
+fn snippet_mirrors_selected_text_at_the_beginning_of_the_replaced_range() {
+    let mut e = editor_with("a 🎯 b");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 3),
+    });
+    e.cursor_col = 3;
+    e.expand_snippet("${1:$TM_SELECTED_TEXT}/$1$0", 0);
+    assert_eq!(e.lines, ["a 🎯/🎯 b"]);
+    assert_eq!(e.selection_text(), "🎯");
+    e.multi_insert_char('x');
+    assert_eq!(e.lines, ["a x/x b"]);
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
+}
+
 /// On-type formatting (#254) keys off real keystrokes only: the typed
 /// paths (`insert_char`, auto-pairs included, and `insert_newline`)
 /// record the trigger, while paste/snippet insertion through

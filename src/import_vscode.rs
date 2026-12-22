@@ -1220,6 +1220,29 @@ pub fn convert_snippets(doc: &Value, language: Option<&str>, report: &mut Report
             continue;
         }
         let mut out = entry.clone();
+        // Warn when a snippet uses a VS Code regex transform (`${1/.../.../}`
+        // or `${VAR/.../.../}`), which croft does not expand yet (#914). The
+        // snippet is still imported so its surrounding text and stops work.
+        let joined_body = match entry.get("body") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(lines)) => lines
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let limits = crate::snippets::import_limitations(&joined_body);
+        if limits.transform {
+            report.warnings.push(format!(
+                "snippet {name:?} uses a regex transform (`${{.../.../}}`), which croft leaves unexpanded"
+            ));
+        }
+        if limits.choice {
+            report.warnings.push(format!(
+                "snippet {name:?} includes a choice. croft inserts the first option without a picker"
+            ));
+        }
         // croft carries the language in a `scope` field; VS Code carries it
         // in the FILE NAME for per-language snippets, so it is recovered here
         // or the snippet would silently widen to every language.
@@ -2879,6 +2902,33 @@ mod tests {
             !joined.contains('{') && !joined.contains('}'),
             "no literal placeholder braces: {joined}"
         );
+    }
+
+    /// #914: importing a VS Code snippet with a regex transform still imports
+    /// the snippet but reports a warning instead of breaking silently.
+    #[test]
+    fn snippet_transforms_warn_during_vscode_import() {
+        let doc = json!({
+            "Class": {
+                "prefix": "cls",
+                "body": ["class ${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}:", "    $0"]
+            },
+            "Mirror": {
+                "prefix": "mir",
+                "body": "${1:x} = ${1:x} + 1 # $TM_FILENAME"
+            },
+            "Colors": { "prefix": "colors", "body": "${1|red,blue|}" }
+        });
+        let mut report = Report::default();
+        convert_snippets(&doc, Some("python"), &mut report);
+        assert!(report.snippets.contains_key("Class"));
+        assert!(report.snippets.contains_key("Mirror"));
+        assert!(report.snippets.contains_key("Colors"));
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+        assert!(report.warnings[1].contains("Colors"));
+        assert!(report.warnings[1].contains("first option"));
+        assert!(report.warnings[0].contains("Class"));
+        assert!(report.warnings[0].contains("transform"));
     }
 
     /// #1178: snippets inherit language scope from their filename unless

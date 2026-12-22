@@ -279,19 +279,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// An in-progress snippet expansion: the caret is cycling the tab stops of a
-/// just-expanded snippet. See [`Editor::expand_snippet`].
+/// Each stop includes all its occurrences, in document order. Ranges
+/// use char columns and can cross line boundaries (#914).
+type SnippetStopGroup = Vec<EditorSelection>;
+
+/// The original ranges of the current stop and the stops still to visit.
+/// Changes to a group are folded into the later ranges when Tab advances.
 #[derive(Debug, Clone)]
 struct SnippetSession {
-    /// Start `(row, col)` of the current stop's placeholder.
-    anchor: (usize, usize),
-    /// Placeholder length (chars) of the current stop, selected on landing.
-    cur_len: usize,
-    /// The placeholder's text on landing, to tell an edit from a plain Tab
-    /// when the replacement happens to be the same length.
-    cur_text: String,
-    /// Remaining stops to visit, in order: `(row, col, placeholder_len)`.
-    stops: std::collections::VecDeque<(usize, usize, usize)>,
+    current: SnippetStopGroup,
+    stops: std::collections::VecDeque<SnippetStopGroup>,
 }
 
 // Counts `rebuild_hidden_ranges` calls so a test can pin that the fold lookup
