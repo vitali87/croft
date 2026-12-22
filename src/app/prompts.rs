@@ -1430,6 +1430,8 @@ impl App {
                         "toggle:inline_blame" => self.toggle_inline_blame(),
                         "toggle:indent_guides" => self.toggle_indent_guides(),
                         "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:word_wrap" => self.cycle_word_wrap_default(),
+                        "toggle:minimap" => self.toggle_minimap(),
                         "toggle:render_whitespace" => self.toggle_render_whitespace(),
                         "toggle:line_numbers" => self.cycle_line_numbers(),
                         "toggle:vim_mode" => self.toggle_vim_mode(),
