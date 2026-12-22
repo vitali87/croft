@@ -682,7 +682,8 @@ fn render_output(output: &serde_json::Value, mut out: OutputSink<'_>, dim: Style
     match otype {
         "stream" => {
             let text = output.get("text").map(joined).unwrap_or_default();
-            push_capped_ansi_lines(&text, &mut out, dim, dim, theme);
+            let collapsed = crate::notebook_kernel::collapse_stream_text(&text, true);
+            push_capped_ansi_lines(&collapsed, &mut out, dim, dim, theme);
         }
         "error" => {
             let err = Style::default().fg(theme.ui(ERR));

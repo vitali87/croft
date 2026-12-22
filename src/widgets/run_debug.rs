@@ -334,6 +334,8 @@ pub enum DebugRowKind {
     /// coloured by type.
     Variable {
         reference: i64,
+        /// Container that supplied this row. A leaf's own reference is zero.
+        parent_ref: i64,
         expandable: bool,
         expanded: bool,
         name: String,
@@ -2002,6 +2004,7 @@ mod tests {
         let variable = |indent, name: &str, reference| DebugRow {
             indent,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference,
                 expandable: reference != 0,
                 expanded: reference != 0,
@@ -2101,6 +2104,7 @@ mod tests {
         let var = |name: String| DebugRow {
             indent: 1,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,
@@ -2379,6 +2383,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 0,
                     expandable: false,
                     expanded: false,
@@ -2391,6 +2396,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 9,
                     expandable: true,
                     expanded: false,

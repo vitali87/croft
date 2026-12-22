@@ -317,7 +317,15 @@ impl App {
     }
 
     pub(super) fn close_input_prompt(&mut self) {
-        if self.input_prompt.take().is_some() {
+        if let Some(prompt) = self.input_prompt.take() {
+            // Escape and an outside click both dismiss the prompt. A
+            // submitted or finished request has already been retired.
+            if let crate::widgets::input_prompt::InputPurpose::NotebookInput { path, cell_id } =
+                prompt.purpose
+                && let Some(run) = self.notebook_kernels.get_mut(&path)
+            {
+                run.answer_input(&cell_id, None);
+            }
             self.overlays.popup_clear.request();
             self.overlays.activity.mark_dirty();
             self.overlays.welcome.mark_dirty();
@@ -425,6 +433,21 @@ impl App {
             InputPurpose::AddWatch => {
                 self.close_input_prompt();
                 self.add_watch_expression(value);
+            }
+            InputPurpose::SetDebugVariable(target) => {
+                self.close_input_prompt();
+                let name = target.name.clone();
+                if self
+                    .debug
+                    .sessions
+                    .focused_mut()
+                    .is_some_and(|s| s.set_variable(target, &value))
+                {
+                    self.status = format!("Setting {name}…");
+                } else {
+                    self.status =
+                        format!("Could not set {name}. Check the paused frame and try again.");
+                }
             }
             InputPurpose::StashMessage { kind } => {
                 self.close_input_prompt();
@@ -713,6 +736,12 @@ impl App {
                     .map_or(value, |p| p.value.clone());
                 self.close_input_prompt();
                 self.answer_input(value);
+            }
+            InputPurpose::NotebookInput { path, cell_id } => {
+                if let Some(run) = self.notebook_kernels.get_mut(&path) {
+                    run.answer_input(&cell_id, Some(value));
+                }
+                self.close_input_prompt();
             }
             InputPurpose::AddRemoteName => {
                 // First step: capture the name, then re-prompt for the URL.
@@ -1778,19 +1807,14 @@ impl App {
         match kind {
             PromptKind::Create(create_kind) => {
                 let name = prompt.buffer.trim().to_string();
-                if let Err(msg) = crate::widgets::file_tree::validate_new_name(&name) {
-                    if let Some(p) = self.prompt.as_mut() {
-                        p.error = Some(msg.to_string());
-                    }
-                    return;
-                }
                 let target_dir = prompt.target_dir.clone();
+                let root = self.roots.owning_root(&target_dir).unwrap_or(&target_dir);
                 let result = match create_kind {
                     CreateKind::File => {
-                        crate::widgets::file_tree::create_file_in(&target_dir, &name)
+                        crate::widgets::file_tree::create_file_in(root, &target_dir, &name)
                     }
                     CreateKind::Folder => {
-                        crate::widgets::file_tree::create_folder_in(&target_dir, &name)
+                        crate::widgets::file_tree::create_folder_in(root, &target_dir, &name)
                     }
                 };
                 match result {
@@ -1802,14 +1826,7 @@ impl App {
                                 format!("Created folder {}", self.status_path(&path))
                             }
                         };
-                        if let Some(idx) = self.tree.index_of_dir(&target_dir) {
-                            self.tree.refresh_children(idx);
-                            if let Some(new_idx) =
-                                self.tree.nodes.iter().position(|n| n.path == path)
-                            {
-                                self.tree.select(new_idx);
-                            }
-                        }
+                        self.tree.refresh_and_reveal(&path);
                         if create_kind == CreateKind::File {
                             // A tab of its own: `open` reloads the ACTIVE tab
                             // in place, discarding its unsaved edits.
@@ -1838,7 +1855,8 @@ impl App {
                 let parent = prompt.target_dir.clone();
                 // Validate now, while the prompt can still show the error;
                 // the rename itself may wait on the servers' edit (#610).
-                match crate::widgets::file_tree::rename_target(&parent, &old_path, &new_name) {
+                let root = self.roots.owning_root(&old_path).unwrap_or(&parent);
+                match crate::widgets::file_tree::rename_target(root, &old_path, &new_name) {
                     Ok(target) => {
                         self.prompt = None;
                         if target != old_path {
