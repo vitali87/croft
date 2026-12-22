@@ -328,6 +328,7 @@ impl App {
     /// Discovering the new root is the caller's.
     pub(super) fn reset_testing_to(&mut self, root: PathBuf) {
         self.active_test_root = root.clone();
+        self.coverage_install = None;
         self.test_worker.set_root(root);
         self.testing.reset();
         // The old root's run will never report its end (#856).
@@ -427,7 +428,7 @@ impl App {
                 self.status = format!(
                     "Coverage needs {tool}: run \"Testing: Install Coverage Tool\" ({install})"
                 );
-                self.coverage_install = Some(install);
+                self.coverage_install = Some((tool, install));
                 changed = true;
             }
             Some(CoverageError::NoReport) => {
@@ -442,6 +443,7 @@ impl App {
         }
         let fresh = self.testing.take_coverage_fresh();
         if fresh {
+            self.coverage_install = None;
             self.coverage_at = Some(std::time::SystemTime::now());
             if let Some(pct) = self.testing.coverage.as_ref().and_then(|c| c.percent()) {
                 self.status = format!("Coverage: {pct:.0}% of lines");
@@ -504,21 +506,36 @@ impl App {
         }
     }
 
+    /// Recompute the pending coverage install command against the active test
+    /// root so a retry picks up a `.venv` created by an earlier attempt (#973).
+    pub(super) fn resolve_coverage_install(&mut self) -> Option<(&'static str, String)> {
+        let (tool, stored) = self.coverage_install.clone()?;
+        let command =
+            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root)
+                .unwrap_or(stored);
+        self.coverage_install = Some((tool, command.clone()));
+        Some((tool, command))
+    }
+
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
-        let Some(command) = self.coverage_install.clone() else {
+        let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
         match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
             Ok(mut term) => {
+                let uid = term.uid();
                 term.set_manual_name(Some(String::from("coverage install")));
                 term.write_input(format!("{command}\r").as_bytes());
                 self.insert_terminal(term);
                 self.show_terminal = true;
                 self.focus_pane(Pane::Terminal);
                 self.status = format!("Installing: {command}");
+                // Track the install pane's completion so "Installing: ..."
+                // settles to finished/failed once the command exits (#973).
+                self.await_pane_outcome(uid, format!("{tool} install"));
             }
             Err(e) => self.status = format!("Could not open a terminal: {e}"),
         }
