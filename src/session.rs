@@ -310,6 +310,23 @@ pub(crate) struct PairTuning {
     /// Total seconds one turn may take (default 600).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timeout: Option<u64>,
+    /// Sampler settings, sent only when set: each wire receives just the
+    /// fields it supports (see `pair::local::request`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) top_p: Option<f64>,
+    /// Non-standard on the OpenAI wire: sent there only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) top_k: Option<u32>,
+    /// Best effort, not a determinism guarantee; OpenAI wire only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) seed: Option<u64>,
+    /// OpenAI wire only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) frequency_penalty: Option<f64>,
 }
 
 pub(crate) fn write_pair_record(path: &Path, record: &PairRecord) -> Result<()> {
@@ -520,6 +537,9 @@ mod tests {
                 max_tokens: Some(16000),
                 reasoning: Some("low".into()),
                 timeout: Some(3600),
+                temperature: Some(0.0),
+                seed: Some(7),
+                ..Default::default()
             },
         };
         write_pair_record(&path, &record).unwrap();
@@ -529,6 +549,12 @@ mod tests {
         assert_eq!(v["max_tokens"], 16000);
         assert_eq!(v["reasoning"], "low");
         assert_eq!(v["timeout"], 3600);
+        assert_eq!(v["temperature"], 0.0);
+        assert_eq!(v["seed"], 7);
+        assert!(
+            v.get("top_k").is_none(),
+            "unset sampler fields stay out of the record"
+        );
         assert_eq!(read_pair_record(&path), Some(record));
         std::fs::write(
             &path,

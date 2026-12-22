@@ -328,15 +328,17 @@ impl DapSession {
 
     /// Show another thread's stack (#264): a goroutine other than the one
     /// that hit the breakpoint. Stepping then applies to it, as in VS Code.
-    /// Only while stopped: a running thread has no stack to show.
-    pub fn select_thread(&mut self, thread_id: i64) {
+    /// Only while stopped: a running thread has no stack to show. Returns
+    /// `true` when the selected thread changed.
+    pub fn select_thread(&mut self, thread_id: i64) -> bool {
         if self.phase != SessionPhase::Stopped || self.stopped_thread == Some(thread_id) {
-            return;
+            return false;
         }
         self.stopped_thread = Some(thread_id);
         self.known_thread = Some(thread_id);
         self.clear_inspection();
         let _ = self.active().send(stack_trace_request(thread_id));
+        true
     }
 
     /// Load scopes for `frame_id` and fetch each scope's variables. Called when a

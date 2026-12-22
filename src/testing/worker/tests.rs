@@ -61,6 +61,54 @@ fn run_all_of(root: &Path) -> Vec<(String, TestStatus)> {
     collect_responses(root, None, run_all).0
 }
 
+/// Failure details travel with the same worker response stream as cases.
+/// A later run without a traceback must not pick up old OUTPUT lines.
+#[cfg(unix)]
+#[test]
+fn stream_failure_details_only_for_the_matching_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(
+        root.join("test_sum.py"),
+        "def test_sum():\n    assert 4 == 5\n",
+    )
+    .unwrap();
+    for traceback in [true, false] {
+        let responses = run_raw(root, None, |root, tx| {
+            let mut script = String::from("test_sum.py::test_sum FAILED [100%]\n");
+            if traceback {
+                script.push_str("________ test_sum ________\nE   assert 4 == 5\ntest_sum.py:2: AssertionError\n");
+            }
+            let mut cmd = Command::new("printf");
+            cmd.current_dir(root)
+                .stdout(Stdio::piped())
+                .arg("%s")
+                .arg(script);
+            run_streaming(tx, cmd, one(parse_pytest_line));
+        });
+        let mut panel = TestingPanel::new();
+        for response in responses {
+            match response {
+                TestResponse::Case(c) => panel.apply_case(c),
+                TestResponse::Failure(name, detail) => panel.set_failure(name, detail),
+                _ => {}
+            }
+        }
+        let name = "test_sum.py::test_sum";
+        assert_eq!(panel.failed_names(), [name]);
+        assert_eq!(
+            panel.failure_reason(name),
+            traceback.then_some("assert 4 == 5")
+        );
+        if traceback {
+            assert_eq!(
+                panel.failure(name).unwrap().site,
+                Some((root.join("test_sum.py"), 2))
+            );
+        }
+    }
+}
+
 /// A root that is a package with `members` beside it (#1508).
 fn package_and_workspace() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
