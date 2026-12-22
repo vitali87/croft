@@ -87,11 +87,11 @@ fn poll_classifies_a_secondary_root_against_the_root_that_owns_it() {
     // after it. Without this the primary's own row is "changed" too and
     // would set `finder_relevant` on its own, hiding the secondary entirely.
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(secondary.join("a.rs"), b"fn main() {}").unwrap();
     app.fs_watch.force_poll_due();
-    let poll = app.fs_watch.poll(&mut app.tree, &[]);
+    let poll = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     assert!(
         poll.dirs_changed,
@@ -127,11 +127,11 @@ fn the_poll_splits_a_compact_row_and_the_setting_unfolds_it() {
         "a screen reader hears the row as shown"
     );
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(src.join("main/Other.java"), "").unwrap();
     app.fs_watch.force_poll_due();
-    assert!(app.fs_watch.poll(&mut app.tree, &[]).dirs_changed);
+    assert!(app.fs_watch.poll(&mut app.tree, &[], &[]).dirs_changed);
     let label = |app: &App, path: &Path| app.tree.nodes[app.tree.row_of(path).unwrap()].label();
     assert_eq!(label(&app, &src), "src/main");
     assert_eq!(label(&app, &src.join("main/java")), "java/com/acme");
@@ -3624,6 +3624,71 @@ fn the_tree_breakpoint_section_follows_changes_without_duplicating() {
         &app.run_debug.debug_rows[0].kind,
         DebugRowKind::Header { title } if title == "CALL STACK"
     ));
+}
+
+/// #969: both prompts reveal the result and a nested rename goes through
+/// the normal open-tab and history updates, including a move up one level.
+#[test]
+fn nested_explorer_prompts_reveal_and_retarget_the_open_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (mut app, _hist) = app_with_history(&root);
+    new_file_prompt(&mut app, &root);
+    type_into_prompt(&mut app, "pkg/src/app.txt");
+    app.commit_prompt();
+    let first = root.join("pkg/src/app.txt");
+    assert_eq!(app.editor.path.as_deref(), Some(first.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, first);
+    crate::history::record_in(&app.history_root, &first, b"version", 1_000).unwrap();
+
+    app.open_rename_prompt(first.clone());
+    app.prompt.as_mut().unwrap().buffer = "../../../escape.txt".into();
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
+    assert!(first.exists());
+    app.prompt.as_mut().unwrap().buffer = "../lib/main.txt".into();
+    app.commit_prompt();
+    let moved = root.join("pkg/lib/main.txt");
+    assert!(!first.exists());
+    assert!(moved.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(moved.as_path()));
+    assert_eq!(app.tree.nodes[app.tree.selected].path, moved);
+    assert_eq!(
+        crate::history::entries_in(&app.history_root, &moved).len(),
+        1
+    );
+}
+
+/// #969: creating beside an open file outside the workspace uses that file's
+/// parent directory as the boundary instead of the unrelated workspace root.
+#[test]
+fn create_prompt_allows_siblings_beside_outside_workspace_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_dir = outside.path().canonicalize().unwrap();
+    let outside_file = outside_dir.join("note.txt");
+    std::fs::write(&outside_file, "hi\n").unwrap();
+
+    let (mut app, _hist) = app_with_history(ws.path());
+    app.editor.open_pinned(&outside_file).unwrap();
+    app.focus_pane(Pane::Editor);
+
+    let target_dir = app.palette_create_target_dir();
+    assert_eq!(target_dir, outside_dir);
+
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "sibling.txt");
+    app.commit_prompt();
+    assert!(app.prompt.is_none());
+    let created = outside_dir.join("sibling.txt");
+    assert!(created.is_file());
+    assert_eq!(app.editor.path.as_deref(), Some(created.as_path()));
+
+    // Escaping above the outside target directory is still refused.
+    new_file_prompt(&mut app, &target_dir);
+    type_into_prompt(&mut app, "../escape.txt");
+    app.commit_prompt();
+    assert!(app.prompt.as_ref().unwrap().error.is_some());
 }
 
 /// Renaming files and moving folders preserves local history entries and

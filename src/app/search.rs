@@ -1060,13 +1060,11 @@ impl App {
                     // file (or one that saturated in the parser) was clamped
                     // above, and the clamped truth is the useful signal.
                     let last_line = self.editor.lines.len().max(1);
-                    self.status = if let Some(why) = self.editor.hex_routed_because() {
-                        // Its own viewer declined the file: say why, as the
-                        // Explorer does, line hint or not (#2711).
-                        format!(
-                            "Opened {} in the hex viewer: {why}",
-                            self.status_path(&path)
-                        )
+                    self.status = if let Some(status) =
+                        self.editor.fallback_open_status(self.status_path(&path))
+                    {
+                        // Explain a viewer refusal even with a line hint (#2711, #1003).
+                        status
                     } else {
                         match hint {
                             Some(hint) => match hint.end {

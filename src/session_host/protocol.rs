@@ -135,6 +135,34 @@ pub enum Control {
     /// echoed back on [`Control::SetSizeMode`] so remote clients stay locked
     /// 1:1 with the real PTY grid.
     PtySize { cols: u16, rows: u16 },
+    /// Host to one specific client, on registration and whenever its write
+    /// control changes (#1044): that client's own participant id and whether
+    /// its keystrokes currently reach the PTY. Pre-existing clients ignore
+    /// unknown control variants without poisoning the stream.
+    SelfRole { id: u64, control: bool },
+    /// Host to a read-only client: an actionable input frame was dropped
+    /// server-side because the client lacks write control (#1044).
+    InputRejected,
+    /// Read-only client to host: ask the current control holder for write
+    /// control (or take control immediately when the roster is vacant, #1044).
+    #[serde(rename = "request_control")]
+    RequestWrite,
+    /// Host to the requesting client: the control request was forwarded to
+    /// the inner croft for the current control holder to grant or deny (#1044).
+    #[serde(rename = "control_request_pending")]
+    RequestPending,
+    /// Host to privileged inner channels: read-only participant `id` (`name`)
+    /// requested write control (#1044).
+    #[serde(rename = "control_requested")]
+    WriteRequested { id: u64, name: String },
+    /// Control holder or privileged inner channel to host: explicitly deny
+    /// participant `id`'s pending write-control request (#1044).
+    #[serde(rename = "deny_control")]
+    DenyWrite { id: u64 },
+    /// Host to the requesting client: the holder denied its request for write
+    /// control (#1044).
+    #[serde(rename = "control_denied")]
+    RequestDenied,
 }
 
 /// One attached client as reported in [`Control::Presence`].
