@@ -236,6 +236,7 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         ephemeral: false,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
+        pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
     })
@@ -2352,6 +2353,77 @@ fn readonly_participant_receives_role_input_feedback_and_can_request_control() {
     );
 
     // Clean exit.
+    owner.send(&encode_bytes_frame(&[0x04]));
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Exit { .. })));
+    let _ = server.join();
+}
+
+/// #1044: a read-only participant's `RequestWrite` sent before the inner
+/// channel finishes authenticating must be replayed once `Control::Inner`
+/// registers, and cleared once denied or granted so later channels do not
+/// receive a stale request.
+#[test]
+fn pending_control_request_replays_to_late_inner_channel_and_clears_after_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ro-late.mux.sock");
+    let token = "ro-late-token";
+    let sock_srv = socket.clone();
+    let server = std::thread::spawn(move || {
+        serve_with_token(&sock_srv, None, &[String::from("/bin/cat")], token)
+    });
+    wait_alive(&socket);
+
+    let mut owner = TestClient::connect(&socket, "owner", 80, 24);
+    owner.read_until(|f| matches!(f, Frame::Control(Control::Presence { .. })));
+
+    let mut guest = TestClient::connect(&socket, "browser", 80, 24);
+    let guest_frames = guest.read_until(|f| {
+        matches!(f, Frame::Control(Control::Presence { participants }) if participants.len() == 2)
+    });
+    let guest_id = guest_frames
+        .iter()
+        .find_map(|f| match f {
+            Frame::Control(Control::SelfRole { id, control: false }) => Some(*id),
+            _ => None,
+        })
+        .expect("guest receives SelfRole(control=false)");
+
+    // Guest requests control before any inner channel has connected.
+    guest.send(&encode_control_frame(&Control::RequestWrite));
+    guest.read_until(|f| matches!(f, Frame::Control(Control::RequestPending)));
+
+    // An inner channel connecting afterward receives the pending request.
+    let mut inner = InnerChannel::connect(&socket, token).expect("late inner channel connects");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_req = Vec::new();
+    while Instant::now() < deadline && got_req.is_empty() {
+        let _ = inner.drain_typing();
+        got_req.extend(inner.next_control_request());
+        if got_req.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(got_req, vec![(guest_id, String::from("browser"))]);
+
+    // Denying clears the pending request so a subsequent inner channel sees nothing.
+    assert!(inner.deny_control(guest_id));
+    guest.read_until(|f| matches!(f, Frame::Control(Control::RequestDenied)));
+
+    let mut inner2 = InnerChannel::connect(&socket, token).expect("second inner channel connects");
+    // Synchronize on `inner2` having registered by sending typing from `owner`.
+    owner.send(&encode_bytes_frame(b"hi\n"));
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    let mut saw_typing = false;
+    while Instant::now() < deadline2 && !saw_typing {
+        if !inner2.drain_typing().is_empty() {
+            saw_typing = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_typing, "second inner channel should receive typing");
+    assert_eq!(inner2.next_control_request(), None);
+
     owner.send(&encode_bytes_frame(&[0x04]));
     owner.read_until(|f| matches!(f, Frame::Control(Control::Exit { .. })));
     let _ = server.join();

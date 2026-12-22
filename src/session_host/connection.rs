@@ -125,10 +125,14 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     if my_id.is_none() && token == host.token =>
                 {
                     privileged = true;
-                    host.privileged.lock().unwrap().push(Arc::clone(&tx));
-                    // Catch the channel up on who is currently typing: a
-                    // writer change announced before this registration would
-                    // otherwise never be repeated for the same writer.
+                    let pending_requests = {
+                        let mut channels = host.privileged.lock().unwrap();
+                        channels.push(Arc::clone(&tx));
+                        host.pending_control_requests.lock().unwrap().clone()
+                    };
+                    // Catch the channel up on who is currently typing and any
+                    // pending write-control requests: events announced before
+                    // this registration would otherwise never be repeated.
                     let current = *host.last_writer.lock().unwrap();
                     if let Some(id) = current {
                         write_frame_bounded(
@@ -136,6 +140,15 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                             &encode_control_frame(&Control::Typing { id }),
                             Instant::now() + WRITE_FRAME_DEADLINE,
                         );
+                    }
+                    for (id, name) in pending_requests {
+                        if !write_frame_bounded(
+                            &mut tx.lock().unwrap(),
+                            &encode_control_frame(&Control::WriteRequested { id, name }),
+                            Instant::now() + WRITE_FRAME_DEADLINE,
+                        ) {
+                            break;
+                        }
                     }
                 }
                 Frame::Control(Control::SilentObserve { client_id, repaint })
@@ -206,6 +219,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     }
                     my_id = Some(id);
                     for ghost in displaced {
+                        clear_pending_control_request(host, ghost.id);
                         ghost.outbox.kill();
                         shutdown_now(ghost.fd);
                     }
@@ -345,6 +359,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                     // ghost's client thread so it deregisters (finding
                     // itself already gone) rather than lingering.
                     for ghost in displaced {
+                        clear_pending_control_request(host, ghost.id);
                         ghost.outbox.kill();
                         shutdown_now(ghost.fd);
                     }
@@ -450,6 +465,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         }
                     };
                     if changed {
+                        clear_pending_control_request(host, id);
                         update_presence(host);
                         apply_winsize(host, true);
                     }
@@ -546,11 +562,8 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         .is_none_or(|t| t.elapsed() >= CONTROL_REQUEST_COOLDOWN)
                     {
                         last_control_request = Some(Instant::now());
+                        record_and_notify_control_request(host, id, name);
                         outbox.push(&encode_control_frame(&Control::RequestPending));
-                        notify_privileged(
-                            host,
-                            &encode_control_frame(&Control::WriteRequested { id, name }),
-                        );
                     }
                 }
                 Frame::Control(Control::DenyWrite { id: target }) => {
@@ -582,6 +595,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                 && !host.swapping.load(Ordering::SeqCst);
             (was_silent, should_end)
         };
+        clear_pending_control_request(host, id);
         if !was_silent {
             apply_winsize(host, false);
             update_presence(host);
@@ -620,6 +634,41 @@ pub(super) fn notify_privileged(host: &Host, frame: &[u8]) {
     });
 }
 
+/// Record a pending write-control request and broadcast it under `privileged`
+/// so a concurrently registering `Control::Inner` channel receives the request
+/// exactly once (either via this broadcast or on registration replay) (#1044).
+fn record_and_notify_control_request(host: &Host, id: u64, name: String) {
+    let frame = encode_control_frame(&Control::WriteRequested {
+        id,
+        name: name.clone(),
+    });
+    let mut channels = host.privileged.lock().unwrap();
+    {
+        let mut pending = host.pending_control_requests.lock().unwrap();
+        if let Some(entry) = pending.iter_mut().find(|(pid, _)| *pid == id) {
+            entry.1 = name;
+        } else {
+            pending.push((id, name));
+        }
+    }
+    channels.retain(|tx| {
+        write_frame_bounded(
+            &mut tx.lock().unwrap(),
+            &frame,
+            Instant::now() + WRITE_FRAME_DEADLINE,
+        )
+    });
+}
+
+/// Drop any pending write-control request for `id` once granted, denied, or
+/// disconnected (#1044).
+fn clear_pending_control_request(host: &Host, id: u64) {
+    host.pending_control_requests
+        .lock()
+        .unwrap()
+        .retain(|(pid, _)| *pid != id);
+}
+
 /// Notify `target` that its write-control request was denied (#1044).
 pub(super) fn deny_control_request(
     host: &Host,
@@ -639,6 +688,7 @@ pub(super) fn deny_control_request(
             .find(|c| c.id == target && !c.silent && !c.control)
             .map(|c| Arc::clone(&c.outbox))
     };
+    clear_pending_control_request(host, target);
     if let Some(outbox) = outbox {
         outbox.push(&encode_control_frame(&Control::RequestDenied));
     }
@@ -685,6 +735,9 @@ pub(super) fn set_control(
                 id: target,
                 control: grant,
             }));
+    }
+    if grant {
+        clear_pending_control_request(host, target);
     }
     update_presence(host);
     if grant {
