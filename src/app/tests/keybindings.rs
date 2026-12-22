@@ -1487,6 +1487,7 @@ fn the_cmd_k_status_lines_are_translated() {
 fn a_multiline_paste_confirm_disarms_a_pending_cmd_k_chord() {
     let (mut app, _tmp) = plain_paste_app();
     app.cmd_k_leader = Some(CmdKLeader {
+        key: crate::keymap::Chord::parse("cmd+k").unwrap(),
         at: std::time::Instant::now(),
         label: String::from("Cmd+K"),
     });
@@ -2850,10 +2851,10 @@ fn a_macros_file_written_outside_croft_is_reloaded_live() {
 // ---- Keyboard Shortcuts editor (#612, #1482, #2874, #852) ------------------
 
 /// #612, #2874: recording a shortcut rejects plain typing, cancels on Escape,
-/// stale prompt timeout, or click away, writes valid chords immediately, and
+/// stale prompt timeout, or click away, waits for Enter before writing, and
 /// suppresses a redundant config-watch reload of the file croft just wrote.
 #[test]
-fn recording_a_shortcut_applies_immediately_skips_self_reload_and_cancels_cleanly() {
+fn recording_a_shortcut_waits_for_enter_skips_self_reload_and_cancels_cleanly() {
     use crate::widgets::command_palette::Command;
     let tmp = tempfile::tempdir().unwrap();
     let mut app = App::new(tmp.path().to_path_buf()).unwrap();
@@ -2927,6 +2928,12 @@ fn recording_a_shortcut_applies_immediately_skips_self_reload_and_cancels_cleanl
         KeyModifiers::CONTROL | KeyModifiers::ALT,
     ))
     .unwrap();
+    assert!(
+        !app.keybindings_file.exists(),
+        "a free chord also waits for Enter"
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     let recorded = app.status.clone();
     assert!(recorded.starts_with("ctrl+alt+j now runs"), "{recorded}");
     let written = std::fs::read_to_string(&app.keybindings_file).unwrap();
@@ -2961,8 +2968,7 @@ fn recording_1482(tmp: &std::path::Path, cmd: crate::widgets::command_palette::C
 
 /// #1482: recording a chord owned by another built-in or user binding asks
 /// before reassigning, cancels on Esc/other key/click away, keeps the question
-/// open across key auto-repeats, while free chords and a command's own
-/// built-in chord apply immediately.
+/// open across key auto-repeats. Free shortcuts also wait for Enter (#938).
 #[test]
 fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_click() {
     use crate::widgets::command_palette::Command;
@@ -3020,14 +3026,17 @@ fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_cl
         .unwrap();
     assert_eq!(app.keymap.command_for(slash), Some(Command::TransformUpper));
 
-    // Free chord and a command's own built-in chord apply without confirming.
+    // A free chord and the built-in chord already belonging to this
+    // command still wait for Enter, without a conflict warning.
     let tmp_free = tempfile::tempdir().unwrap();
     let mut app = recording_1482(tmp_free.path(), Command::TransformUpper);
     app.handle_key(ctrl_alt_j).unwrap();
-    assert!(!matches!(
-        app.shortcut_capture,
-        Some(ShortcutCapture::Confirming { .. })
-    ));
+    assert!(
+        matches!(&app.shortcut_capture, Some(ShortcutCapture::Confirming { owners, .. }) if owners.is_empty())
+    );
+    assert!(!app.keybindings_file.exists());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         app.status,
         "ctrl+alt+j now runs \u{201c}Transform to Uppercase\u{201d}"
@@ -3035,13 +3044,10 @@ fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_cl
     let mut app = recording_1482(tmp_free.path(), Command::ToggleLineComment);
     app.handle_key(slash).unwrap();
     assert!(
-        !matches!(
-            app.shortcut_capture,
-            Some(ShortcutCapture::Confirming { .. })
-        ),
-        "{}",
-        app.status
+        matches!(&app.shortcut_capture, Some(ShortcutCapture::Confirming { owners, .. }) if owners.is_empty())
     );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     assert_eq!(
         app.keymap.command_for(slash),
         Some(Command::ToggleLineComment)
@@ -3052,6 +3058,8 @@ fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_cl
     let tmp_user = tempfile::tempdir().unwrap();
     let mut app = recording_1482(tmp_user.path(), Command::ToggleLiveRun);
     app.handle_key(ctrl_alt_j).unwrap();
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
     let before = std::fs::read_to_string(&app.keybindings_file).unwrap();
     app.shortcut_capture = Some(ShortcutCapture::Recording {
         cmd: Command::TransformUpper,
@@ -3082,6 +3090,102 @@ fn recording_a_taken_chord_asks_before_stealing_and_handles_cancel_repeat_and_cl
     assert_eq!(
         app.keymap.command_for(ctrl_alt_j),
         Some(Command::ToggleLiveRun)
+    );
+}
+
+/// The modal and its screen reader text survive a status change. An
+/// external keymap edit during confirmation needs a fresh confirmation.
+#[test]
+fn shortcut_recorder_shows_save_conflict_and_rechecks_edits() {
+    use crate::command_registry::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = recording_1482(tmp.path(), Command::TransformUpper);
+    let save = key(KeyCode::Char('s'), mod_key_1482());
+    let accept = key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(draw_screen(&mut app, 88, 24).contains("Transform to Uppercase"));
+    app.handle_key(save).unwrap();
+    app.status = String::from("Background update");
+    let modal = draw_screen(&mut app, 88, 24);
+    for needle in [
+        "Reassign Keyboard Shortcut",
+        "Transform to Uppercase",
+        "File: Save",
+        "Enter reassigns",
+    ] {
+        assert!(modal.contains(needle), "{needle}: {modal}");
+    }
+    assert!(app.modal_a11y().unwrap().1.contains("File: Save"));
+    assert!(!app.keybindings_file.exists());
+    let changed = r#"[{"key":"mod+s","command":"toggle_word_wrap"}]"#;
+    std::fs::write(&app.keybindings_file, changed).unwrap();
+    app.handle_key(accept).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&app.keybindings_file).unwrap(),
+        changed
+    );
+    assert!(
+        app.shortcut_capture_text()
+            .unwrap()
+            .0
+            .contains(Command::ToggleWordWrap.title())
+    );
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.keymap.command_for(save), Some(Command::ToggleWordWrap));
+    assert!(app.shortcut_capture.is_none());
+}
+
+/// A K prefix alone never writes a row, its repeated key is ignored and
+/// the new command coexists with the built-in shortcut for this picker.
+#[test]
+fn keyboard_shortcuts_record_execute_and_reset_a_two_key_sequence() {
+    use crate::command_registry::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let cmd = Command::OpenSettingsEditor;
+    let mut app = recording_1482(tmp.path(), cmd);
+    let leader = key(KeyCode::Char('k'), mod_key_1482());
+    let second = key(KeyCode::Char('x'), mod_key_1482());
+    let enter = key(KeyCode::Enter, KeyModifiers::NONE);
+    app.handle_key(leader).unwrap();
+    let mut repeat = leader;
+    repeat.kind = crossterm::event::KeyEventKind::Repeat;
+    app.handle_key(repeat).unwrap();
+    assert!(draw_screen(&mut app, 75, 18).contains("Press the second key"));
+    assert!(!app.keybindings_file.exists());
+    app.handle_key(second).unwrap();
+    assert!(!app.keybindings_file.exists());
+    app.handle_key(enter).unwrap();
+    let m = crate::keymap::mod_key_name().to_lowercase();
+    let expected = format!("{m}+k {m}+x");
+    assert_eq!(
+        app.keymap.chord_for(cmd).as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(app.keymap.command_for(leader), None);
+    app.handle_key(leader).unwrap();
+    app.handle_key(second).unwrap();
+    assert!(app.settings_editor.take().is_some());
+    app.handle_key(leader).unwrap();
+    app.handle_key(key(KeyCode::Char('s'), mod_key_1482()))
+        .unwrap();
+    let picker = app
+        .list_picker
+        .as_mut()
+        .expect("the shortcut editor stays reachable");
+    for c in cmd.title().chars() {
+        picker.push_char(c);
+    }
+    assert!(picker.selected_row().unwrap().label.contains("(yours)"));
+    let filter = picker.query.clone();
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    let picker = app.list_picker.as_ref().unwrap();
+    assert_eq!(picker.query, filter);
+    assert_eq!(app.keymap.chord_for(cmd), None);
+    assert!(
+        !std::fs::read_to_string(&app.keybindings_file)
+            .unwrap()
+            .contains(&expected)
     );
 }
 

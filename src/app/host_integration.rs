@@ -1197,10 +1197,8 @@ impl App {
                 self.sync_open_file_poll_mtime();
                 self.status = if crate::rebase_todo::is_todo(path) {
                     String::from(crate::rebase_todo::HINT)
-                } else if let Some(why) = self.editor.hex_routed_because() {
-                    // Its own viewer declined the file: say why, as the
-                    // Explorer does (#2711).
-                    format!("Opened {} in the hex viewer: {why}", path.display())
+                } else if let Some(status) = self.editor.fallback_open_status(path.display()) {
+                    status
                 } else {
                     format!("Opened {}", path.display())
                 };

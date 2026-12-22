@@ -2276,6 +2276,67 @@ fn tab_expands_user_snippets_variables_scopes_and_array_prefixes() {
     assert!(!tab_after("App.jsx", "ifm").contains("__main__"));
 }
 
+/// #914: end-to-end snippet expansion with `$TM_FILENAME` and repeated `$1`
+/// mirrors typing, Backspace, and paste across both occurrences, and Tab / Esc
+/// collapses the mirror carets cleanly.
+#[test]
+fn snippet_with_variables_and_repeated_stop_mirrors_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_with_open_file(tmp.path(), "t.py", "");
+    app.snippets = crate::snippets::SnippetSet::from_json(
+        r#"{ "Mirror": { "prefix": "mirror", "body": "${1:x} = ${1:x} + 1  # $TM_FILENAME", "scope": "python" } }"#,
+    );
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "x = x + 1  # t.py");
+    assert!(app.editor.snippet_active());
+    assert!(app.editor.has_multi_cursor());
+
+    // Type `countx`, then Backspace the `x` — both occurrences mirror live.
+    for c in "countx".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(app.editor.lines[0], "count = count + 1  # t.py");
+
+    // Tab advances to the implicit `$0` at the end and collapses mirror carets.
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
+    assert_eq!((app.editor.cursor_row, app.editor.cursor_col), (0, 25));
+
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    app.expand_snippet("$1 = $1 + 1", 0);
+    app.handle_paste("stock");
+    assert_eq!(app.editor.lines[0], "stock = stock + 1");
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.has_multi_cursor());
+
+    // Esc mid-snippet cancels the session and collapses the mirror carets too.
+    app.editor.lines = vec![String::new()];
+    (app.editor.cursor_row, app.editor.cursor_col) = (0, 0);
+    for c in "mirror".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.editor.has_multi_cursor());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.editor.snippet_active());
+    assert!(!app.editor.has_multi_cursor());
+}
+
 /// #1484: repo snippets load from `.vscode/*.code-snippets` and
 /// `.croft/snippets.json`, respect language scope and folder rules, and reload
 /// when the workspace root changes.

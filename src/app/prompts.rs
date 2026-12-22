@@ -798,6 +798,18 @@ impl App {
                     move |root| crate::git::delete_remote_tag(root, &remote, &name),
                 );
             }
+            InputPurpose::ForceDeleteBranch { root, name, tip } => {
+                self.close_input_prompt();
+                if self.scm_root() != root {
+                    self.status = format!("Repository changed. Kept branch '{name}'");
+                    return;
+                }
+                if self.repo_git_busy() {
+                    return;
+                }
+                let r = crate::git::force_delete_branch(&root, &name, &tip);
+                self.run_scm_op("branch -D", r, "Deleted branch", "Delete branch");
+            }
             InputPurpose::ViewerConsent { key, path } => {
                 // The user allowed the viewer's extension; record it and
                 // resume the open that asked. The viewer is looked up first:
@@ -1000,7 +1012,13 @@ impl App {
                     && let Some(action) = q.actions.get(index).cloned()
                 {
                     self.status = format!("{}: {}", q.server, action.title);
-                    let _ = q.reply.send(Some(action));
+                    match q.reply {
+                        LspAnswer::Message(reply) => {
+                            let _ = reply.send(Some(action));
+                        }
+                        LspAnswer::Edit(edit) if index == 1 => self.commit_server_edit(*edit),
+                        LspAnswer::Edit(_) => {}
+                    }
                 }
             }
             ListPurpose::AgentLaneFile => {
@@ -1424,6 +1442,8 @@ impl App {
                         "toggle:inline_blame" => self.toggle_inline_blame(),
                         "toggle:indent_guides" => self.toggle_indent_guides(),
                         "toggle:bracket_colors" => self.toggle_bracket_colors(),
+                        "toggle:word_wrap" => self.cycle_word_wrap_default(),
+                        "toggle:minimap" => self.toggle_minimap(),
                         "toggle:render_whitespace" => self.toggle_render_whitespace(),
                         "toggle:line_numbers" => self.cycle_line_numbers(),
                         "toggle:vim_mode" => self.toggle_vim_mode(),
@@ -1589,6 +1609,9 @@ impl App {
     }
 
     pub(super) fn handle_list_picker_key(&mut self, key: KeyEvent) {
+        if self.reset_picker_shortcut(key) {
+            return;
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) => {
                 self.dismiss_list_picker();

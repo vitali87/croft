@@ -1626,12 +1626,7 @@ impl App {
                 self.status = format!("Language Mode: {}", self.editor.language_label());
             }
             MenuAction::SetLineEnding(eol) => {
-                if self.editor.eol != eol {
-                    self.editor.eol = eol;
-                    // The content is unchanged but the on-disk bytes will differ:
-                    // mark dirty so the user saves to apply the new EOL.
-                    self.editor.mark_dirty();
-                }
+                self.editor.set_line_ending(eol);
                 self.status = format!("End of Line: {}", eol.label());
             }
             MenuAction::SetEncoding(enc) => {

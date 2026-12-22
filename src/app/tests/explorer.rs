@@ -87,11 +87,11 @@ fn poll_classifies_a_secondary_root_against_the_root_that_owns_it() {
     // after it. Without this the primary's own row is "changed" too and
     // would set `finder_relevant` on its own, hiding the secondary entirely.
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(secondary.join("a.rs"), b"fn main() {}").unwrap();
     app.fs_watch.force_poll_due();
-    let poll = app.fs_watch.poll(&mut app.tree, &[]);
+    let poll = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     assert!(
         poll.dirs_changed,
@@ -127,11 +127,11 @@ fn the_poll_splits_a_compact_row_and_the_setting_unfolds_it() {
         "a screen reader hears the row as shown"
     );
     app.fs_watch.force_poll_due();
-    let _ = app.fs_watch.poll(&mut app.tree, &[]);
+    let _ = app.fs_watch.poll(&mut app.tree, &[], &[]);
 
     std::fs::write(src.join("main/Other.java"), "").unwrap();
     app.fs_watch.force_poll_due();
-    assert!(app.fs_watch.poll(&mut app.tree, &[]).dirs_changed);
+    assert!(app.fs_watch.poll(&mut app.tree, &[], &[]).dirs_changed);
     let label = |app: &App, path: &Path| app.tree.nodes[app.tree.row_of(path).unwrap()].label();
     assert_eq!(label(&app, &src), "src/main");
     assert_eq!(label(&app, &src.join("main/java")), "java/com/acme");
@@ -152,6 +152,7 @@ fn dir_node(path: &Path) -> crate::widgets::file_tree::Node {
         expanded: false,
         loaded: false,
         folded: 0,
+        symlink: None,
     }
 }
 
@@ -430,6 +431,25 @@ fn explorer_context_menu_and_actions_cover_copy_find_terminal_side_and_linux_fol
     assert!(app.show_terminal);
     assert!(app.focus == Pane::Terminal);
     assert!(app.status.contains("Opened terminal in"));
+
+    // 4b) With a deferred Zen terminal session, Open in Integrated Terminal
+    //     restores the saved panel first instead of overwriting it.
+    let session_file = tmp.path().join("terminal-sessions.json");
+    app.terminal_session_path = session_file.clone();
+    app.terminals[0].set_manual_name(Some(String::from("saved-pane")));
+    app.save_terminal_session();
+    let saved_count = app.terminals.len();
+    let mut zen = App::new(root.clone()).unwrap();
+    zen.terminal_session_path = session_file;
+    zen.terminal_restore_respawns = true;
+    zen.terminal_session_unrestored = true;
+    zen.open_in_integrated_terminal(src.clone());
+    assert!(!zen.terminal_session_unrestored);
+    assert_eq!(zen.terminals.len(), saved_count + 1);
+    assert!(
+        zen.terminals.iter().any(|t| t.label() == "saved-pane"),
+        "saved terminal pane must be restored before inserting new pane"
+    );
 
     // 5) Multi-selection Copy Path & Copy Relative Path join paths with `\n`.
     app.dispatch_menu_action(
