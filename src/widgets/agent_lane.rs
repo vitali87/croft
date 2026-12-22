@@ -197,14 +197,29 @@ impl AgentLanePanel {
             })
             .sum();
         // The unreviewed count is something to act on, so it keeps its
-        // amber after the label.
-        let mut tail = Vec::new();
-        if total > 0 {
-            tail.push(Span::styled(
-                format!("  {total}"),
-                Style::default().fg(cx.theme.ui(COLOR_DOT)),
-            ));
-        }
+        let mut tail_buf = [0u8; 24];
+        let mut tail_slice: [Span<'_>; 1] = [Span::raw("")];
+        let tail: &[Span<'_>] = if total > 0 {
+            let mut i = tail_buf.len();
+            let mut v = total;
+            loop {
+                i -= 1;
+                tail_buf[i] = b'0' + (v % 10) as u8;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            i -= 2;
+            tail_buf[i] = b' ';
+            tail_buf[i + 1] = b' ';
+            // SAFETY: ASCII spaces and digits.
+            let s = unsafe { std::str::from_utf8_unchecked(&tail_buf[i..]) };
+            tail_slice[0] = Span::styled(s, Style::default().fg(cx.theme.ui(COLOR_DOT)));
+            &tail_slice
+        } else {
+            &[]
+        };
         let header_row = Rect {
             x: inner.x,
             y: inner.y,
