@@ -64,7 +64,7 @@ class CiRunners(unittest.TestCase):
         self.assertIn(
             "github.event.pull_request.head.repo.full_name == github.repository", scan
         )
-        self.assertIn("runs-on: ubuntu-latest", scan)
+        self.assertIn("runs-on: ubuntu-24.04-arm", scan)
         self.assertIn("id-token: write", scan)
         self.assertIn("project-key: vitali87_croft", scan)
         self.assertNotIn("cargo ", scan)
