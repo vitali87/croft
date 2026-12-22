@@ -1320,6 +1320,51 @@ fn split_shares_bom_line_endings_and_save_point() {
     );
 }
 
+/// Splitting a CRLF file or pinning a line ending from the status bar keeps
+/// `detected_eol` and `eol_override` in sync across split panes, so a save or
+/// `.editorconfig` refresh in a sibling pane never silently reverts the EOL.
+#[test]
+fn split_preserves_detected_eol_and_manual_override_across_editorconfig_refresh() {
+    use crate::widgets::editor::LineEnding;
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Splitting an existing CRLF file and saving from the new split pane
+    // must keep CRLF on disk instead of reverting to Editor::default()'s LF.
+    let crlf_file = tmp.path().join("crlf.txt");
+    std::fs::write(&crlf_file, "alpha\r\nbeta").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&crlf_file).unwrap();
+    app.focus_pane(Pane::Editor);
+    app.split_editor();
+    type_keys(&mut app, "!");
+    app.save();
+    assert_eq!(std::fs::read(&crlf_file).unwrap(), b"!alpha\r\nbeta");
+
+    // 2. Pinning LF from the status bar on an already-LF file in one split
+    // propagates `eol_override` to the sibling so a subsequent `.editorconfig`
+    // setting `end_of_line = crlf` does not flip the sibling pane.
+    let lf_file = tmp.path().join("lf.txt");
+    std::fs::write(&lf_file, "one\ntwo").unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open_pinned(&lf_file).unwrap();
+    app.split_editor();
+    app.dispatch_menu_action(
+        MenuAction::SetLineEnding(LineEnding::Lf),
+        tmp.path().to_path_buf(),
+    );
+    app.focus_editor_group(true);
+    std::fs::write(
+        tmp.path().join(".editorconfig"),
+        "[*]\nend_of_line = crlf\n",
+    )
+    .unwrap();
+    app.refresh_open_tabs_editorconfig();
+    assert_eq!(app.editor.eol, LineEnding::Lf);
+    type_keys(&mut app, "x");
+    app.save();
+    assert_eq!(std::fs::read(&lf_file).unwrap(), b"xone\ntwo");
+}
+
 /// #1020: editing in a split pane and closing that pane with Cmd+W keeps the
 /// edits alive in the surviving pane instead of dropping them, and only prompts
 /// when closing the last surviving view.
