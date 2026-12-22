@@ -1699,11 +1699,14 @@ pub struct App {
     /// The `files_encoding` default (#1432) as last applied, for a folder
     /// added to the workspace later.
     files_encoding: Option<crate::file_encoding::Charset>,
-    /// Preformatted so rendering a Python status item never stats a file.
+    /// Preformatted fallback label so rendering a Python status item never
+    /// stats a file.
     python_interpreter_status: String,
-    /// Discovered/selected Python interpreters cached for the primary
-    /// workspace root (#1373).
-    pub(super) python_interpreters: Vec<crate::python_env::PythonInterpreter>,
+    /// Per-root preformatted status-bar labels for multi-root workspaces (#1373).
+    python_interpreter_statuses: std::collections::HashMap<PathBuf, String>,
+    /// Discovered/selected Python interpreters cached per workspace root (#1373).
+    pub(super) python_interpreters_by_root:
+        std::collections::HashMap<PathBuf, Vec<crate::python_env::PythonInterpreter>>,
     /// Off-UI-thread Python interpreter discovery job for `(root, list)` (#1373).
     python_interpreter_job:
         Option<crate::jobs::Job<(PathBuf, Vec<crate::python_env::PythonInterpreter>)>>,
@@ -4086,7 +4089,8 @@ impl App {
             files_associations_roots: Vec::new(),
             files_encoding: None,
             python_interpreter_status: String::from(" python3 "),
-            python_interpreters: Vec::new(),
+            python_interpreter_statuses: std::collections::HashMap::new(),
+            python_interpreters_by_root: std::collections::HashMap::new(),
             python_interpreter_job: None,
             python_interpreter_setting: None,
             pending_python_interpreters: Vec::new(),
@@ -4813,8 +4817,9 @@ impl App {
         let root = app.workspace_root().to_path_buf();
         app.watch_project_snippets();
         app.load_saved_python_interpreter_for_root(&root);
+        app.cache_python_status_for(&root);
         if !cfg!(test) {
-            app.kick_python_interpreter_discovery();
+            app.kick_python_interpreter_discovery_for(&root);
         }
         app.agent_ledger = app.load_agent_ledger(&root);
         app.sync_agent_lane_decorations();

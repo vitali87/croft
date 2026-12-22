@@ -2364,6 +2364,8 @@ impl App {
         }
         self.tree.add_root(path.clone());
         crate::file_encoding::set_workspace_default(&path, self.files_encoding);
+        self.load_saved_python_interpreter_for_root(&path);
+        self.cache_python_status_for(&path);
         self.reload_project_snippets();
         self.git_extra
             .push((path.clone(), GitWorker::spawn(path.clone())));
@@ -2389,6 +2391,9 @@ impl App {
         self.tree.remove_root(&path);
         self.install_file_associations(self.files_associations.clone());
         crate::file_encoding::set_workspace_default(&path, None);
+        crate::python_env::clear_workspace(&path);
+        self.python_interpreters_by_root.remove(&path);
+        self.python_interpreter_statuses.remove(&path);
         self.snippets = load_all_snippets(self.roots.iter());
         // The removed folder's review queue goes with it (#345). Its rows
         // leave the tree, so no stale DOT renders — but the status chip
@@ -2650,15 +2655,17 @@ impl App {
             crate::file_encoding::set_workspace_default(root, None);
             crate::python_env::clear_workspace(root);
         }
-        self.python_interpreters.clear();
+        self.python_interpreters_by_root.clear();
+        self.python_interpreter_statuses.clear();
         self.python_interpreter_status = String::from(" python3 ");
         self.python_interpreter_job = None;
         self.roots.replace_primary(new_root.clone());
         // The old repository's snippets go, the new one's apply (#1484).
         self.reload_project_snippets();
         self.load_saved_python_interpreter_for_root(&new_root);
+        self.cache_python_status_for(&new_root);
         if !cfg!(test) {
-            self.kick_python_interpreter_discovery();
+            self.kick_python_interpreter_discovery_for(&new_root);
         }
         // A panel the user never touched — the startup default, one unnamed
         // shell with no input ever typed and no launched program — is swapped

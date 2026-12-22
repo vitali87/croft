@@ -1532,7 +1532,7 @@ impl App {
             && crate::proc::find::runnable(&saved)
         {
             crate::python_env::set_workspace_explicit(root, Some(saved));
-            self.cache_python_status();
+            self.cache_python_status_for(root);
         }
     }
 
@@ -1558,17 +1558,21 @@ impl App {
             Some(expanded)
         });
         crate::python_env::set_user_default(resolved);
-        self.cache_python_status();
+        let roots: Vec<PathBuf> = self.roots.iter().map(Path::to_path_buf).collect();
+        for root in &roots {
+            self.cache_python_status_for(root);
+        }
         if !cfg!(test) {
-            self.kick_python_interpreter_discovery();
+            let active = self.active_workspace_root();
+            self.kick_python_interpreter_discovery_for(&active);
         }
         self.restart_python_language_servers();
     }
 
     /// Discover Poetry / Pipenv / Hatch / pyenv / conda / venv interpreters
-    /// for the primary workspace root off the UI thread (#1373).
-    pub(super) fn kick_python_interpreter_discovery(&mut self) {
-        let root = self.workspace_root().to_path_buf();
+    /// for `root` off the UI thread (#1373).
+    pub(super) fn kick_python_interpreter_discovery_for(&mut self, root: &Path) {
+        let root = root.to_path_buf();
         let saved = crate::python_env::explicit_interpreter(&root);
         let user_setting = self
             .python_interpreter_setting
@@ -1597,7 +1601,7 @@ impl App {
         let Some(job) = self.python_interpreter_job.as_ref() else {
             return false;
         };
-        let (root, list) = match job.poll() {
+        let (root, mut list) = match job.poll() {
             crate::jobs::Poll::Done(result) => result,
             crate::jobs::Poll::Pending => return false,
             crate::jobs::Poll::Died => {
@@ -1606,7 +1610,7 @@ impl App {
             }
         };
         self.python_interpreter_job = None;
-        if root != self.workspace_root() {
+        if !self.roots.iter().any(|r| r == root) {
             return false;
         }
         let prev_lsp_env = crate::python_env::lsp_env_for_root(&root);
@@ -1619,16 +1623,12 @@ impl App {
             .then(|| interp.path.clone())
         });
         crate::python_env::set_workspace_discovered(&root, discovered_external);
-        self.python_interpreters = list;
         // The user may have entered a path while we were still discovering.
         if let Some(active) = crate::python_env::explicit_interpreter(&root)
-            && self
-                .python_interpreters
-                .first()
-                .is_none_or(|row| row.path != active)
+            && list.first().is_none_or(|row| row.path != active)
         {
-            self.python_interpreters.retain(|i| i.path != active);
-            self.python_interpreters.insert(
+            list.retain(|i| i.path != active);
+            list.insert(
                 0,
                 crate::python_env::describe_interpreter(
                     active,
@@ -1636,10 +1636,13 @@ impl App {
                 ),
             );
         }
-        self.cache_python_status();
-        if self.list_picker.as_ref().is_some_and(|p| {
-            p.purpose == crate::widgets::list_picker::ListPurpose::PythonInterpreter
-        }) {
+        self.python_interpreters_by_root.insert(root.clone(), list);
+        self.cache_python_status_for(&root);
+        if self.active_workspace_root_path() == root.as_path()
+            && self.list_picker.as_ref().is_some_and(|p| {
+                p.purpose == crate::widgets::list_picker::ListPurpose::PythonInterpreter
+            })
+        {
             // A slow probe can finish while the user is already searching.
             // Keep the selected path even if discovery inserted a row above it.
             let selected = self
@@ -1648,7 +1651,7 @@ impl App {
                 .and_then(|p| p.selected_row())
                 .and_then(|row| row.id.parse::<usize>().ok())
                 .and_then(|i| self.pending_python_interpreters.get(i).cloned());
-            let rows = self.python_interpreter_rows();
+            let rows = self.python_interpreter_rows_for(&root);
             if let Some(picker) = self.list_picker.as_mut() {
                 let preferred = selected
                     .as_ref()
@@ -1703,11 +1706,12 @@ impl App {
     pub(super) fn open_python_interpreter_picker(&mut self) {
         use crate::widgets::list_picker::{ListPicker, ListPurpose};
         self.poll_python_interpreters();
+        let root = self.active_workspace_root();
         // Keep the path entry usable even if an environment tool hangs.
         if !cfg!(test) && self.python_interpreter_job.is_none() {
-            self.kick_python_interpreter_discovery();
+            self.kick_python_interpreter_discovery_for(&root);
         }
-        let rows = self.python_interpreter_rows();
+        let rows = self.python_interpreter_rows_for(&root);
         let picker = ListPicker::new(
             ListPurpose::PythonInterpreter,
             "Python: Select Interpreter",
@@ -1716,40 +1720,44 @@ impl App {
         self.open_list_picker(picker, "No Python interpreters found");
     }
 
-    fn python_interpreter_rows(&mut self) -> Vec<crate::widgets::list_picker::ListRow> {
+    fn python_interpreter_rows_for(
+        &mut self,
+        root: &Path,
+    ) -> Vec<crate::widgets::list_picker::ListRow> {
         use crate::widgets::list_picker::ListRow;
-        let root = self.workspace_root().to_path_buf();
         let active =
-            crate::python_env::resolve_workspace_python(&root, std::env::var_os("PATH").as_deref());
+            crate::python_env::resolve_workspace_python(root, std::env::var_os("PATH").as_deref());
         let mut rows = vec![ListRow {
             id: String::from("enter_path"),
             label: String::from("Enter interpreter path\u{2026}"),
         }];
-        if crate::python_env::explicit_interpreter(&root).is_some() {
+        if crate::python_env::explicit_interpreter(root).is_some() {
             rows.push(ListRow {
                 id: String::from("auto"),
                 label: String::from("Use auto-detected interpreter (clear workspace override)"),
             });
         }
         let mut targets = Vec::new();
-        for interp in &self.python_interpreters {
-            let is_active = active.as_ref() == Some(&interp.path);
-            let id = targets.len().to_string();
-            targets.push(interp.path.clone());
-            rows.push(ListRow {
-                id,
-                label: interp.picker_label(is_active),
-            });
+        if let Some(interpreters) = self.python_interpreters_by_root.get(root) {
+            for interp in interpreters {
+                let is_active = active.as_ref() == Some(&interp.path);
+                let id = targets.len().to_string();
+                targets.push(interp.path.clone());
+                rows.push(ListRow {
+                    id,
+                    label: interp.picker_label(is_active),
+                });
+            }
         }
         self.pending_python_interpreters = targets;
         rows
     }
 
-    /// Persist (or clear with `None`) the workspace's Python interpreter
-    /// choice, update the cached status-bar label, and restart Python language
-    /// servers (#1373).
+    /// Persist (or clear with `None`) the active workspace folder's Python
+    /// interpreter choice, update its cached status-bar label, and restart
+    /// Python language servers (#1373).
     pub(super) fn select_python_interpreter(&mut self, chosen: Option<PathBuf>) {
-        let root = self.workspace_root().to_path_buf();
+        let root = self.active_workspace_root();
         match chosen {
             Some(path) => {
                 if !crate::proc::find::runnable(&path) {
@@ -1772,9 +1780,13 @@ impl App {
                     crate::python_env::InterpreterSource::SavedWorkspace,
                 );
                 let label = desc.status_label();
-                self.python_interpreters.retain(|i| i.path != path);
-                self.python_interpreters.insert(0, desc);
-                self.cache_python_status();
+                let list = self
+                    .python_interpreters_by_root
+                    .entry(root.clone())
+                    .or_default();
+                list.retain(|i| i.path != path);
+                list.insert(0, desc);
+                self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
                 self.status = format!("Python interpreter: {label}");
             }
@@ -1789,11 +1801,11 @@ impl App {
                     }
                 }
                 crate::python_env::set_workspace_explicit(&root, None);
-                self.python_interpreters.clear();
-                self.cache_python_status();
+                self.python_interpreters_by_root.remove(&root);
+                self.cache_python_status_for(&root);
                 self.restart_python_language_servers();
                 if !cfg!(test) {
-                    self.kick_python_interpreter_discovery();
+                    self.kick_python_interpreter_discovery_for(&root);
                 }
                 self.status = String::from("Python interpreter: auto-detect");
             }
@@ -1813,7 +1825,7 @@ impl App {
             if p.is_absolute() {
                 p
             } else {
-                self.workspace_root().join(p)
+                self.active_workspace_root_path().join(p)
             }
         };
         if expanded.is_dir() {
@@ -1827,17 +1839,25 @@ impl App {
         expanded
     }
 
+    /// Cached status-bar chip for the active workspace folder (#1373).
+    #[cfg(test)]
+    pub(super) fn python_status_for_active_root(&self) -> &str {
+        let root = self.active_workspace_root_path();
+        self.python_interpreter_statuses
+            .get(root)
+            .map(String::as_str)
+            .unwrap_or(&self.python_interpreter_status)
+    }
+
     /// Only update this label when discovery or selection changes.
-    fn cache_python_status(&mut self) {
-        let active = crate::python_env::resolve_workspace_python(
-            self.workspace_root(),
-            std::env::var_os("PATH").as_deref(),
-        );
+    pub(super) fn cache_python_status_for(&mut self, root: &Path) {
+        let active =
+            crate::python_env::resolve_workspace_python(root, std::env::var_os("PATH").as_deref());
         let label = active
             .map(|path| {
-                self.python_interpreters
-                    .iter()
-                    .find(|i| i.path == path)
+                self.python_interpreters_by_root
+                    .get(root)
+                    .and_then(|list| list.iter().find(|i| i.path == path))
                     .map(|i| i.status_label())
                     .unwrap_or_else(|| {
                         crate::python_env::describe_interpreter(
@@ -1848,7 +1868,12 @@ impl App {
                     })
             })
             .unwrap_or_else(|| String::from("python3"));
-        self.python_interpreter_status = format!(" {label} ");
+        let formatted = format!(" {label} ");
+        if root == self.workspace_root() {
+            self.python_interpreter_status = formatted.clone();
+        }
+        self.python_interpreter_statuses
+            .insert(root.to_path_buf(), formatted);
     }
 
     /// Run `command` on every configured ssh host and report what differs

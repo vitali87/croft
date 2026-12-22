@@ -2115,8 +2115,18 @@ impl App {
         } else {
             None
         };
-        let python_seg =
-            (lang_label == "Python").then_some(self.python_interpreter_status.as_str());
+        let python_seg = (lang_label == "Python").then(|| {
+            let root = self
+                .editor
+                .path
+                .as_deref()
+                .and_then(|p| self.roots.owning_root(p))
+                .unwrap_or_else(|| self.roots.primary());
+            self.python_interpreter_statuses
+                .get(root)
+                .map(String::as_str)
+                .unwrap_or(&self.python_interpreter_status)
+        });
         #[derive(Clone, Copy)]
         enum RightSeg {
             Position,

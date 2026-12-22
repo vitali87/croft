@@ -768,6 +768,90 @@ fn select_python_interpreter_overrides_venv_persists_and_shows_status_chip() {
     crate::python_env::clear_workspace(&ws);
 }
 
+#[test]
+fn select_python_interpreter_targets_active_workspace_folder_in_multi_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let primary = tmp
+        .path()
+        .join("primary")
+        .canonicalize()
+        .unwrap_or_else(|_| {
+            std::fs::create_dir_all(tmp.path().join("primary")).unwrap();
+            tmp.path().join("primary").canonicalize().unwrap()
+        });
+    let secondary = tmp.path().join("secondary");
+    std::fs::create_dir_all(&secondary).unwrap();
+    let secondary = secondary.canonicalize().unwrap();
+
+    let primary_py = make_venv_of(&primary, ".venv", "3.10.2");
+    let secondary_py = make_venv_of(&secondary, ".venv", "3.11.4");
+    let alt_env_py = make_venv_of(tmp.path(), "alt-sec", "3.12.5");
+    let primary_script = primary.join("main.py");
+    let secondary_script = secondary.join("worker.py");
+    std::fs::write(&primary_script, "print('p')\n").unwrap();
+    std::fs::write(&secondary_script, "print('s')\n").unwrap();
+
+    let mut app = App::new(primary.clone()).unwrap();
+    app.config_dir = cfg.clone();
+    app.add_workspace_folder(secondary.clone());
+
+    // Open secondary folder's Python file and select an override.
+    app.editor.open_pinned(&secondary_script).unwrap();
+    app.select_python_interpreter(Some(alt_env_py.clone()));
+
+    // Secondary folder gets the override; primary folder keeps its own `.venv`.
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    assert_eq!(super::project_python_for(&primary, &primary), primary_py);
+    assert_eq!(
+        App::run_spec_for(&secondary_script, &secondary)
+            .unwrap()
+            .program,
+        alt_env_py.to_string_lossy()
+    );
+
+    // Status chip follows the active file's owning folder.
+    assert!(
+        app.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+    app.editor.open_pinned(&primary_script).unwrap();
+    assert!(
+        app.python_status_for_active_root().contains("3.10 (.venv)"),
+        "{}",
+        app.python_status_for_active_root()
+    );
+
+    // Re-adding the secondary folder in a fresh App restores its saved choice.
+    crate::python_env::clear_workspace(&secondary);
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        secondary_py
+    );
+    let mut app2 = App::new(primary.clone()).unwrap();
+    app2.config_dir = cfg;
+    app2.add_workspace_folder(secondary.clone());
+    assert_eq!(
+        super::project_python_for(&secondary, &secondary),
+        alt_env_py
+    );
+    app2.editor.open_pinned(&secondary_script).unwrap();
+    assert!(
+        app2.python_status_for_active_root()
+            .contains("3.12 (alt-sec)"),
+        "{}",
+        app2.python_status_for_active_root()
+    );
+
+    crate::python_env::clear_workspace(&primary);
+    crate::python_env::clear_workspace(&secondary);
+}
+
 /// #864: `debuggee_python_note` refuses interpreters below debugpy's 3.10
 /// floor, notes 3.10–3.13 with the 3.14 attach floor, stays silent for 3.14+
 /// or unreadable versions, and F5 refuses an under-floor `.venv` before
