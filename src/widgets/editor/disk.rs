@@ -1533,7 +1533,7 @@ impl Editor {
 
     /// Whether [`Self::document_text`] ends in a newline: the file has one
     /// and the buffer is not empty, which a save writes as nothing.
-    pub(super) fn sends_final_newline(&self) -> bool {
+    pub(crate) fn sends_final_newline(&self) -> bool {
         self.final_newline
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }
@@ -1919,18 +1919,10 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
-/// Open nonblocking before checking the descriptor. A replacement FIFO
-/// must never stall the editor, even if the path was a regular file earlier.
-pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Read bounded text bytes from an already-opened file descriptor, verifying
+/// it is a regular file within `MAX_FILE_BYTES`.
+pub fn read_regular_text_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err(std::io::Error::other(
@@ -1945,6 +1937,19 @@ pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// Open nonblocking before checking the descriptor. A replacement FIFO
+/// must never stall the editor, even if the path was a regular file earlier.
+pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    read_regular_text_file(opts.open(path)?)
 }
 
 /// A file's text decoded the way the editor decodes it on open (a byte-order

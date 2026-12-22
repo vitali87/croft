@@ -2891,12 +2891,15 @@ pub struct App {
     /// so the seq alone cannot tell tabs apart.
     on_type_request: Option<FileRequest>,
     code_action_request_id: Option<u64>,
+    /// Resolve and execute on the document that offered the action, even
+    /// if a tab switch happened while the server was working (#1001).
+    code_action_path: Option<PathBuf>,
     /// True when the in-flight code-action request is a `codeAction/resolve`
     /// (the reply is one resolved action to apply directly) rather than the
     /// initial `textDocument/codeAction` (whose reply opens the picker).
     code_action_pending_resolve: bool,
-    /// The open buffers' `edit_seq`s when the code-action (or resolve)
-    /// request whose edits are pending went out (#1151).
+    /// The open buffers' `edit_seq`s at the original code-action request.
+    /// Resolving later must not move this baseline (#1151).
     code_action_baseline: Vec<(PathBuf, u64)>,
     /// The actions from the in-flight `textDocument/codeAction` reply, indexed
     /// by the row `id` the Quick Fix [`ListPicker`] presents.
@@ -3726,7 +3729,7 @@ struct LspQuestion {
     server: String,
     text: String,
     actions: Vec<lsp_types::MessageActionItem>,
-    reply: tokio::sync::oneshot::Sender<Option<lsp_types::MessageActionItem>>,
+    reply: LspAnswer,
 }
 
 /// An accepted completion waiting on the auto-import its server sends only
@@ -4648,6 +4651,7 @@ impl App {
             column_select_mode: built.column_select_mode,
             on_type_request: None,
             code_action_request_id: None,
+            code_action_path: None,
             code_action_pending_resolve: false,
             code_action_baseline: Vec::new(),
             pending_code_actions: Vec::new(),
