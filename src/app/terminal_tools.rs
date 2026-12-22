@@ -1548,7 +1548,7 @@ impl App {
         if self.terminal_find.is_some() {
             return;
         }
-        let opts = self.search.opts;
+        let opts = self.terminal_find_opts;
         let sel = self.terminal().selection_text();
         let initial = if !sel.is_empty() && !sel.contains('\n') {
             sel
@@ -1557,6 +1557,7 @@ impl App {
         };
         let lines = find_texts(self.terminal().find_lines());
         let mut state = crate::widgets::editor_find::EditorFind::new(initial.clone(), opts);
+        state.show_selection_chip = false;
         state.set_match_count(crate::find::count_matches(&lines, &initial, opts), false);
         self.terminal_find = Some(state);
         self.terminal_find_pane = self.active_terminal;
@@ -1614,7 +1615,7 @@ impl App {
     pub(super) fn close_terminal_find(&mut self) {
         if self.terminal_find.take().is_some() {
             self.terminal_find_match = None;
-            let opts = self.search.opts;
+            let opts = self.terminal_find_opts;
             // Clear every pane, not just the active one: the close may be
             // the pane-binding invariant firing after `active_terminal`
             // already moved off the pane that owns the highlight.
@@ -1625,10 +1626,38 @@ impl App {
         }
     }
 
+    /// Flip one of the terminal find bar's mode toggles (`Aa`, `ab`, `.*`),
+    /// from a chip click or `Alt+C` / `Alt+W` / `Alt+R` (#947).
+    pub(super) fn toggle_terminal_find_opt(
+        &mut self,
+        toggle: crate::widgets::search::SearchToggle,
+    ) {
+        use crate::widgets::search::SearchToggle;
+        let Some(state) = self.terminal_find.as_mut() else {
+            return;
+        };
+        if toggle == SearchToggle::PreserveCase {
+            return;
+        }
+        let on = toggle.flip(&mut state.opts);
+        let name = toggle.name();
+        self.terminal_find_opts = state.opts;
+        let query = state.query.clone();
+        let caret = state.caret();
+        self.status = format!("Find in terminal: {name} {}", if on { "on" } else { "off" });
+        self.terminal_find_set_query(query);
+        if let Some(state) = self.terminal_find.as_mut() {
+            state.set_caret(caret);
+        }
+    }
+
     /// Re-run the terminal search after the query changed: recount,
     /// re-highlight every occurrence, and re-anchor on the most recent match.
     pub(super) fn terminal_find_set_query(&mut self, new_query: String) {
-        let opts = self.search.opts;
+        let opts = self
+            .terminal_find
+            .as_ref()
+            .map_or(self.terminal_find_opts, |s| s.opts);
         let lines = find_texts(self.terminal().find_lines());
         let count = crate::find::count_matches(&lines, &new_query, opts);
         if let Some(state) = self.terminal_find.as_mut() {
@@ -1728,6 +1757,10 @@ impl App {
     }
 
     pub(super) fn handle_terminal_find_key(&mut self, key: KeyEvent) {
+        if let Some(toggle) = search_toggle_for_key(key) {
+            self.toggle_terminal_find_opt(toggle);
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let by_word = key
             .modifiers

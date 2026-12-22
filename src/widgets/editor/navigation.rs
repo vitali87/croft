@@ -245,12 +245,40 @@ impl Editor {
     /// `forward-word` and VS Code's "Cursor Word Right" command.
     pub fn move_word_right(&mut self) {
         loop {
-            let chars: Vec<char> = self.lines[self.cursor_row].chars().collect();
-            while self.cursor_col < chars.len() && !word_char_at(&chars, self.cursor_col) {
-                self.cursor_col += 1;
-            }
-            if self.cursor_col < chars.len() {
-                break;
+            let line = &self.lines[self.cursor_row];
+            if line.is_ascii() {
+                let bytes = line.as_bytes();
+                let mut col = self.cursor_col.min(bytes.len());
+                while col < bytes.len()
+                    && !(bytes[col].is_ascii_alphanumeric() || bytes[col] == b'_')
+                {
+                    col += 1;
+                }
+                if col < bytes.len() {
+                    while col < bytes.len()
+                        && (bytes[col].is_ascii_alphanumeric() || bytes[col] == b'_')
+                    {
+                        col += 1;
+                    }
+                    self.cursor_col = col;
+                    self.ensure_cursor_col_visible();
+                    self.end_caret_action();
+                    return;
+                }
+                self.cursor_col = col;
+            } else {
+                let chars: Vec<char> = line.chars().collect();
+                while self.cursor_col < chars.len() && !word_char_at(&chars, self.cursor_col) {
+                    self.cursor_col += 1;
+                }
+                if self.cursor_col < chars.len() {
+                    while self.cursor_col < chars.len() && word_char_at(&chars, self.cursor_col) {
+                        self.cursor_col += 1;
+                    }
+                    self.ensure_cursor_col_visible();
+                    self.end_caret_action();
+                    return;
+                }
             }
             if self.cursor_row + 1 < self.lines.len() {
                 self.cursor_row += 1;
@@ -261,12 +289,6 @@ impl Editor {
                 return;
             }
         }
-        let chars: Vec<char> = self.lines[self.cursor_row].chars().collect();
-        while self.cursor_col < chars.len() && word_char_at(&chars, self.cursor_col) {
-            self.cursor_col += 1;
-        }
-        self.ensure_cursor_col_visible();
-        self.end_caret_action();
     }
 
     /// Word-step left (Option+Left on macOS). Symmetric to `move_word_right`:
@@ -274,13 +296,40 @@ impl Editor {
     /// back over the preceding word run, landing on its first char.
     pub fn move_word_left(&mut self) {
         loop {
-            let chars: Vec<char> = self.lines[self.cursor_row].chars().collect();
-            self.cursor_col = self.cursor_col.min(chars.len());
-            while self.cursor_col > 0 && !word_char_at(&chars, self.cursor_col - 1) {
-                self.cursor_col -= 1;
-            }
-            if self.cursor_col > 0 {
-                break;
+            let line = &self.lines[self.cursor_row];
+            if line.is_ascii() {
+                let bytes = line.as_bytes();
+                let mut col = self.cursor_col.min(bytes.len());
+                while col > 0 && !(bytes[col - 1].is_ascii_alphanumeric() || bytes[col - 1] == b'_')
+                {
+                    col -= 1;
+                }
+                if col > 0 {
+                    while col > 0
+                        && (bytes[col - 1].is_ascii_alphanumeric() || bytes[col - 1] == b'_')
+                    {
+                        col -= 1;
+                    }
+                    self.cursor_col = col;
+                    self.ensure_cursor_col_visible();
+                    self.end_caret_action();
+                    return;
+                }
+                self.cursor_col = 0;
+            } else {
+                let chars: Vec<char> = line.chars().collect();
+                self.cursor_col = self.cursor_col.min(chars.len());
+                while self.cursor_col > 0 && !word_char_at(&chars, self.cursor_col - 1) {
+                    self.cursor_col -= 1;
+                }
+                if self.cursor_col > 0 {
+                    while self.cursor_col > 0 && word_char_at(&chars, self.cursor_col - 1) {
+                        self.cursor_col -= 1;
+                    }
+                    self.ensure_cursor_col_visible();
+                    self.end_caret_action();
+                    return;
+                }
             }
             if self.cursor_row > 0 {
                 self.cursor_row -= 1;
@@ -291,12 +340,6 @@ impl Editor {
                 return;
             }
         }
-        let chars: Vec<char> = self.lines[self.cursor_row].chars().collect();
-        while self.cursor_col > 0 && word_char_at(&chars, self.cursor_col - 1) {
-            self.cursor_col -= 1;
-        }
-        self.ensure_cursor_col_visible();
-        self.end_caret_action();
     }
 
     pub fn scroll_left_by(&mut self, n: usize) {
@@ -700,13 +743,14 @@ impl Editor {
         }
         let (first, end) = self.minimap_span();
         let total = (end - first).max(1) as u64;
+        let mut merge_scratch = Vec::new();
         for (i, line) in self.lines[first..end].iter().enumerate() {
             let y0 = (i as u64 * content_h as u64 / total) as u32;
             if y0 >= h {
                 break;
             }
             let y1 = (((i as u64 + 1) * content_h as u64 / total) as u32).clamp(y0 + 1, h);
-            let merged = merge_overlay(
+            let merged = merge_overlay_into(
                 self.highlights
                     .get(first + i)
                     .map(Vec::as_slice)
@@ -715,6 +759,7 @@ impl Editor {
                     .get(first + i)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
+                &mut merge_scratch,
             );
             let mut si = 0usize;
             for (col, (byte, ch)) in (0_u32..).zip(line.char_indices()) {
@@ -1108,6 +1153,17 @@ pub(crate) fn word_char_at(chars: &[char], i: usize) -> bool {
 /// any non-word chars, then over the word before them (`move_word_left`'s
 /// stop within a line), moved back to a grapheme boundary.
 pub(super) fn word_start_before(line: &str, col: usize) -> usize {
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut i = col.min(bytes.len());
+        while i > 0 && !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i -= 1;
+        }
+        while i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i -= 1;
+        }
+        return i;
+    }
     let chars: Vec<char> = line.chars().collect();
     let mut i = col.min(chars.len());
     while i > 0 && !word_char_at(&chars, i - 1) {
@@ -1123,6 +1179,17 @@ pub(super) fn word_start_before(line: &str, col: usize) -> usize {
 /// any non-word chars, then to the end of the word after them
 /// (`move_word_right`'s stop within a line), on to a grapheme boundary.
 pub(super) fn word_end_after(line: &str, col: usize) -> usize {
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut i = col.min(bytes.len());
+        while i < bytes.len() && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return i;
+    }
     let chars: Vec<char> = line.chars().collect();
     let mut i = col.min(chars.len());
     while i < chars.len() && !word_char_at(&chars, i) {

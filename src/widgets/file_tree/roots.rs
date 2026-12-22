@@ -10,6 +10,7 @@ impl FileTree {
     pub fn set_root(&mut self, new_root: PathBuf) {
         self.canon_roots.borrow_mut().clear();
         self.root = new_root.clone();
+        self.root_paths_cache = vec![new_root.clone()];
         self.nodes = vec![Node {
             path: new_root,
             depth: 0,
@@ -53,6 +54,7 @@ impl FileTree {
         if self.root_paths().any(|r| r == path) {
             return;
         }
+        self.root_paths_cache.push(path.clone());
         self.nodes.push(Node {
             path,
             depth: 0,
@@ -88,6 +90,7 @@ impl FileTree {
             .map(|off| start + 1 + off)
             .unwrap_or(self.nodes.len());
         self.nodes.drain(start..end);
+        self.root_paths_cache.retain(|r| r != path);
         self.canon_roots.borrow_mut().remove(path);
         // Prune marks by VISIBILITY, not path prefix: a nested workspace
         // root keeps its own depth-0 section when an ancestor root is
@@ -102,10 +105,7 @@ impl FileTree {
     /// Every workspace root in display order: the depth-0 section rows.
     /// The first is always the primary root.
     pub fn root_paths(&self) -> impl Iterator<Item = &Path> {
-        self.nodes
-            .iter()
-            .filter(|n| n.depth == 0)
-            .map(|n| n.path.as_path())
+        self.root_paths_cache.iter().map(PathBuf::as_path)
     }
 
     /// The root owning `path`, by longest prefix over the tree's own root

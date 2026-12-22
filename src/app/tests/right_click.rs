@@ -262,6 +262,7 @@ fn the_debug_row_menus() {
     app.show_tree = true;
     let row = |kind| DebugRow { indent: 0, kind };
     let variable = |name: &str, evaluate: Option<&str>| DebugRowKind::Variable {
+        parent_ref: 1,
         reference: 0,
         expandable: false,
         expanded: false,
@@ -731,6 +732,7 @@ fn shift_f10_in_sidebar_views_matches_right_click_or_stays_closed() {
                 title: "VARIABLES".into(),
             }),
             row(DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,

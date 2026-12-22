@@ -71,7 +71,10 @@ pub(super) fn plot(
             }
         }
     }
-    out.write_all(crate::plot::text(&dataset, kind, title, width, rows).as_bytes())?;
+    let use_color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    out.write_all(
+        crate::plot::text_styled(&dataset, kind, title, width, rows, use_color).as_bytes(),
+    )?;
     out.flush().context("writing the chart")
 }
 

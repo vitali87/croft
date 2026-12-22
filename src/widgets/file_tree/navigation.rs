@@ -233,6 +233,19 @@ impl FileTree {
         true
     }
 
+    /// A nested creation or move may have added several directories.
+    /// Refresh the nearest listed ancestor before walking down to the leaf.
+    pub fn refresh_and_reveal(&mut self, path: &Path) {
+        if let Some(idx) = path
+            .ancestors()
+            .skip(1)
+            .find_map(|dir| self.index_of_dir(dir))
+        {
+            self.refresh_children(idx);
+        }
+        self.reveal_path(path);
+    }
+
     /// Scroll so the currently-selected row is in view. Caller invokes this
     /// after `selected` is set programmatically (vs. via a keystroke that
     /// already scrolls in `scroll_to`).

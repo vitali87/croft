@@ -395,9 +395,7 @@ pub(super) fn run_coverage(root: &Path, tx: &EpochTx, scope: Option<&CoverageSco
             let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             run_vitest(tx, root, &args)
         }
-        Runner::Jest => run_streaming(tx, js_cmd(root, "jest", &args), |line| {
-            parse_jest_json(root, line)
-        }),
+        Runner::Jest => run_jest(tx, root, js_cmd(root, "jest", &args)),
         Runner::Cargo => run_streaming(tx, cargo_cmd(root, &args), one(parse_test_line)),
         Runner::Go => run_go(tx, root, &args),
         Runner::Codeql => None,
