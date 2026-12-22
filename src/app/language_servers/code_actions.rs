@@ -53,6 +53,7 @@ impl App {
             self.status = String::from("No language server for this file");
             return;
         };
+        self.code_action_path = Some(path.clone());
         let id = lsp.request_code_action(path, sr, sc, er, ec, diagnostics);
         self.code_action_request_id = Some(id);
         self.code_action_pending_resolve = false;
@@ -73,6 +74,14 @@ impl App {
         };
         let (items, unsupported) = (reply.items, reply.unsupported);
         let was_resolve = std::mem::take(&mut self.code_action_pending_resolve);
+        if self
+            .code_action_path
+            .as_ref()
+            .is_some_and(|p| Some(p) != self.editor.path.as_ref())
+        {
+            self.status = String::from("Quick fix cancelled: active file changed");
+            return true;
+        }
         if unsupported {
             // No code-action server, but a seated navigator can still take
             // the diagnostic under the caret (#374).
@@ -162,43 +171,18 @@ impl App {
         &mut self,
         item: crate::lsp::manager::CodeActionItem,
     ) {
-        let mut applied = false;
-        if let Some(file) = self.stale_edit_target(&self.code_action_baseline, &item.edits) {
-            self.status = format!(
-                "Quick fix cancelled: {file} changed while the server was working; try it again"
-            );
-            return;
-        }
-        if !item.edits.is_empty() {
-            match self.apply_rename_edits(&item.edits) {
-                Ok((files, occ)) => {
-                    applied = true;
-                    self.status = format!(
-                        "{}: changed {occ} edit(s) across {files} file(s)",
-                        item.title
-                    );
-                }
-                Err(e) => {
-                    self.status = format!("Quick fix failed: {e}");
-                    return;
-                }
-            }
-        }
-        if let Some(cmd) = item.command
-            && let (Some(path), Some(lsp)) = (self.editor.path.clone(), self.lsp.manager.as_mut())
-        {
-            lsp.execute_command(path, cmd.command, cmd.arguments);
-            // A command-only action (gopls's "Browse documentation") does
-            // its work in the server, and anything it has to show arrives
-            // as a message; claiming a fix was applied was wrong (#1599).
-            if !applied {
-                self.status = format!("Ran {}", item.title);
-            }
-            applied = true;
-        }
-        if !applied {
-            self.status = format!("Quick fix had no effect: {}", item.title);
-        }
+        self.submit_server_edit(
+            item.server,
+            Some(item.title),
+            item.edits,
+            EditOrigin::Action {
+                path: self
+                    .code_action_path
+                    .clone()
+                    .or_else(|| self.editor.path.clone()),
+                command: item.command,
+            },
+        );
     }
 
     /// Send a resolve-only action for `codeAction/resolve`; the resolved item
@@ -220,7 +204,6 @@ impl App {
         let id = lsp.request_code_action_resolve(path, item.server, action);
         self.code_action_request_id = Some(id);
         self.code_action_pending_resolve = true;
-        self.code_action_baseline = self.edit_seqs_in_every_group();
         self.status = String::from("Resolving quick fix");
     }
 }

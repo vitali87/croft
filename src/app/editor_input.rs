@@ -1110,6 +1110,10 @@ impl App {
             self.editor.clear_selection();
             return;
         }
+        if matches!(key.code, KeyCode::Esc) && key.modifiers.is_empty() && self.http_run.is_some() {
+            self.cancel_http_request();
+            return;
+        }
 
         // Shift+<motion> extends selection in the motion's direction.
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2601,6 +2605,10 @@ impl App {
     #[cold]
     #[inline(never)]
     pub(super) fn handle_paste(&mut self, s: &str) {
+        if self.shortcut_capture.take().is_some() {
+            self.status = String::from("Shortcut unchanged");
+            return;
+        }
         let _turn = crate::proc::UiTurn::enter();
         if self.screencast.is_on() {
             self.screencast.pasted(std::time::Instant::now());
