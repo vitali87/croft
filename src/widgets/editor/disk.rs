@@ -252,16 +252,16 @@ impl Editor {
             self.force_text = false;
             self.force_log = false;
         }
-        // Why a `.sarif` file is showing as text, when it is: the text path
-        // below reports it instead of a bare "Opened".
-        let mut sarif_refusal = None;
+        // Why a `.sarif` or over-grid-cap CSV/TSV file is showing as text,
+        // when it is: the text path below reports it instead of a bare "Opened".
+        let mut text_refusal = None;
         if !self.force_text {
             // SARIF results viewer (#577). A log that does not load (bad
             // JSON, another SARIF version) opens as text with the reason.
             if crate::sarif::view::extension_is_sarif(ext) {
                 match self.open_sarif(path) {
                     Ok(()) => return Ok(()),
-                    Err(e) => sarif_refusal = Some(e.to_string()),
+                    Err(e) => text_refusal = Some(e.to_string()),
                 }
             }
             // Rendered ANSI log (#257): a colour-bearing log paints through
@@ -360,12 +360,30 @@ impl Editor {
                     return Ok(());
                 }
                 // Same fall-through for a workbook/CSV that does not parse
-                // as its extension claims (#174) — but ONLY for parse
-                // failures. A SIZE refusal ("too large") is a deliberate
-                // cap, and rerouting it into the text path would silently
-                // bypass the guard the cap exists to enforce (#188 review).
+                // as its extension claims (#174). Binary workbooks keep their
+                // size refusal (#188 review); plain-text CSV/TSV files over
+                // the 25 MB grid cap fall through to the text editor with an
+                // explicit notice (#1003), still bounded by the 50 MB text cap.
                 match self.open_sheet(path) {
                     Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
+                    Err(e)
+                        if refusal(&e) == Some(Refusal::PastCap)
+                            && matches!(
+                                crate::sheet::sheet_kind_from_ext(ext),
+                                Some(crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv)
+                            ) =>
+                    {
+                        let kind_label = if ext.eq_ignore_ascii_case("tsv") {
+                            "TSV"
+                        } else {
+                            "CSV"
+                        };
+                        text_refusal = Some(format!(
+                            "{kind_label} over {} MB grid limit",
+                            crate::sheet::CSV_BYTES_CAP / (1024 * 1024)
+                        ));
+                        self.route_note = Some((path.to_path_buf(), e.to_string()));
+                    }
                     other => return other,
                 }
             }
@@ -511,7 +529,7 @@ impl Editor {
             }
             _ => {}
         }
-        self.load_text(path, &bytes, sarif_refusal)
+        self.load_text(path, &bytes, text_refusal)
     }
 
     /// A file that does not exist yet, in a folder that does: an empty text
@@ -540,7 +558,7 @@ impl Editor {
         &mut self,
         path: &Path,
         bytes: &[u8],
-        sarif_refusal: Option<String>,
+        text_refusal: Option<String>,
     ) -> Result<()> {
         // Decode with the file's BOM-declared encoding if it has one, else
         // the one the user last picked for it, the `.editorconfig` charset or
@@ -698,10 +716,11 @@ impl Editor {
         // this a restore-then-reload keeps rendering the stale diff.
         self.clear_viewers();
         self.markdown_preview = kept_preview;
-        self.status = match sarif_refusal {
-            Some(why) => format!("Opened {} as text: {why}", path.display()),
-            None => format!("Opened {}", path.display()),
-        };
+        self.route_note = None;
+        self.text_refusal = text_refusal;
+        self.status = self
+            .fallback_open_status(path.display())
+            .unwrap_or_else(|| format!("Opened {}", path.display()));
         // The buffer now matches disk; bump the edit seq so the LSP doc sync
         // sees the new content (an external reload lands here too, and without
         // the bump the server keeps analysing the old text and never sends

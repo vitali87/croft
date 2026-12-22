@@ -339,6 +339,9 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Reason for opening this file as text (e.g. the CSV grid size cap).
+    /// Kept apart from transient save and navigation messages (#1003).
+    text_refusal: Option<String>,
     /// The `edit_seq` at which `App::sync_provenance` last considered THIS
     /// buffer for a persisted map (#349), so the history read happens once
     /// per buffer generation rather than per tick. Per tab, because
@@ -1272,6 +1275,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
             stop_line: None,
