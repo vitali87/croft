@@ -259,6 +259,9 @@ pub struct DapSession {
     pending_evals: std::collections::HashMap<i64, (String, String, u64)>,
     /// Only the latest completion request for this frame can open the list.
     pending_completion: Option<i64>,
+    /// Adapters such as debugpy and vscode-js-debug emit zero-based
+    /// `CompletionItem.start` offsets even when `columnsStartAt1` is true.
+    zero_based_completions: bool,
     /// Distinguishes frames, including across simultaneous debug sessions.
     inspection: u64,
     pending_scopes: Option<i64>,
