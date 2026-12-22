@@ -2600,6 +2600,23 @@ fn search_cancel_on_leave_reopen_race_and_crash_recovery() {
     app.submit_search_query();
     assert!(app.search.run > run4);
     assert_eq!(app.search.progress, SearchProgress::Running);
+
+    // Truncated scan keeps partial hits visible, refuses Replace All, and does
+    // not auto-rerun on sidebar revisit.
+    let run5 = app.search.run;
+    tx.send(SearchEvent::Truncated(run5)).unwrap();
+    assert!(app.drain_search_results());
+    assert_eq!(app.search.progress, SearchProgress::Truncated);
+    app.run_search_replace_all();
+    assert!(app.pending_replace_all.is_none());
+    assert!(app.status.contains("too many matches"), "{}", app.status);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let screen = screen_text(&term);
+    assert!(
+        screen.contains("0+ results"),
+        "truncated caption missing:\n{screen}"
+    );
 }
 
 /// #2608 & #2612: changing the workspace root retargets Search, clears prior

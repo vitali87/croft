@@ -39,27 +39,33 @@ fn regex_mentions_newline(pattern: &str) -> bool {
             };
             match next {
                 b'n' | b'r' => return true,
-                b'x' => {
-                    if let Some(hex) = pattern.get(i + 2..i + 4)
-                        && (hex.eq_ignore_ascii_case("0a") || hex.eq_ignore_ascii_case("0d"))
-                    {
-                        return true;
-                    }
-                    i += 2;
-                }
-                b'u' => {
+                b'x' | b'u' | b'U' => {
                     if bytes.get(i + 2) == Some(&b'{') {
                         if let Some(close) = bytes[i + 3..].iter().position(|&b| b == b'}') {
                             let hex = &pattern[i + 3..i + 3 + close];
-                            if u32::from_str_radix(hex, 16).is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
+                            if !hex.is_empty()
+                                && hex.len() <= 6
+                                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                                && u32::from_str_radix(hex, 16)
+                                    .is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
                             {
                                 return true;
                             }
+                            i += 4 + close;
+                            continue;
                         }
-                    } else if let Some(hex) = pattern.get(i + 2..i + 6)
-                        && (hex.eq_ignore_ascii_case("000a") || hex.eq_ignore_ascii_case("000d"))
-                    {
-                        return true;
+                    } else {
+                        let width = match next {
+                            b'x' => 2,
+                            b'u' => 4,
+                            _ => 8,
+                        };
+                        if let Some(hex) = pattern.get(i + 2..i + 2 + width)
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            && u32::from_str_radix(hex, 16).is_ok_and(|cp| cp == 0x0a || cp == 0x0d)
+                        {
+                            return true;
+                        }
                     }
                     i += 2;
                 }

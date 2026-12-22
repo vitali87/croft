@@ -8,7 +8,8 @@ use crate::widgets::picker_rows::{PickerMouse, answer_mouse};
 /// A Search Editor tab's label (#615): not a file on disk, so it names the
 /// query rather than a path the save path could clobber.
 pub(super) fn search_editor_label(query: &str) -> PathBuf {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     PathBuf::from(if q.is_empty() {
         String::from("Search Editor")
     } else {
@@ -32,7 +33,8 @@ pub(super) const FILE_INDEX_THREAD: &str = "file-index";
 
 /// A query as the status line quotes it, shortened.
 pub(super) fn header_query_for_status(query: &str) -> String {
-    let q: String = query.chars().take(40).collect();
+    let single = query.replace("\r\n", "\n").replace(['\n', '\r'], "↵");
+    let q: String = single.chars().take(40).collect();
     format!("\u{201c}{q}\u{201d}")
 }
 
@@ -109,6 +111,10 @@ impl App {
                 }
                 SearchEvent::Done(run) if run == self.search.run => {
                     self.search.progress = SearchProgress::Finished;
+                    applied = true;
+                }
+                SearchEvent::Truncated(run) if run == self.search.run => {
+                    self.search.progress = SearchProgress::Truncated;
                     applied = true;
                 }
                 SearchEvent::Cancelled(run) if run == self.search.run => {
@@ -450,6 +456,14 @@ impl App {
         }
         match self.search.progress {
             SearchProgress::Finished => {}
+            // Results stopped at the multi-line hit cap: replacing only the
+            // partial list would silently rewrite a subset of matching files.
+            SearchProgress::Truncated => {
+                self.status = String::from(
+                    "Replace All: too many matches — narrow the search before replacing",
+                );
+                return;
+            }
             // Hits stream in batches; replacing before Done would silently
             // miss files found after confirmation (#124 review).
             SearchProgress::Running => {

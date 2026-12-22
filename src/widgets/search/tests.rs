@@ -948,21 +948,40 @@ fn a_click_after_a_wheel_step_meets_the_drawn_rows() {
     assert_eq!(panel.hit_at_y(y), drawn, "the row drawn there");
 }
 
-/// #1175: empty queries match nothing, pasted newlines are dropped, trailing
-/// spaces in a query are honoured during Replace All, and multi-file
+/// #1175 / #1005: empty queries match nothing, ordinary pasted newlines are
+/// dropped at the input boundary, deliberate Ctrl+Enter newlines and trailing
+/// spaces in a query are honoured during search and Replace All, and multi-file
 /// replacement rewrites every distinct hit file.
 #[test]
 fn replace_all_and_query_whitespace_handling() {
     let tmp = srch_workspace();
     assert!(search_workspace(tmp.path(), "", SearchOpts::default()).is_empty());
-    assert_eq!(
-        search_workspace(tmp.path(), "returned\n", SearchOpts::default()).len(),
-        1
-    );
 
     let mut panel = SearchPanel::new(tmp.path().to_path_buf());
+    panel.insert_str("returned\n");
+    assert_eq!(panel.query, "returned");
+    panel.run_query();
+    assert_eq!(panel.hits.len(), 1);
+    panel.clear_all();
     panel.replace = "x".into();
     assert_eq!(panel.replace_all_on_disk(), 0);
+
+    // Deliberate trailing newline via Ctrl+Enter matches only at line end.
+    let boundary_tmp = TempDir::new().unwrap();
+    write(&boundary_tmp.path().join("f.txt"), "foo\nfoobar\n");
+    let mut boundary_panel = SearchPanel::new(boundary_tmp.path().to_path_buf());
+    boundary_panel.insert_str("foo");
+    boundary_panel.insert_query_break();
+    assert_eq!(boundary_panel.query, "foo\n");
+    boundary_panel.replace = "baz\n".into();
+    boundary_panel.run_query();
+    assert_eq!(boundary_panel.hits.len(), 1);
+    assert_eq!(boundary_panel.count_replacements(&HashSet::new()), (1, 1));
+    assert_eq!(boundary_panel.replace_all_on_disk(), 1);
+    assert_eq!(
+        fs::read_to_string(boundary_tmp.path().join("f.txt")).unwrap(),
+        "baz\nfoobar\n"
+    );
 
     panel.query = "return ".into();
     panel.replace = "yield ".into();

@@ -102,7 +102,11 @@ fn collect_until_done(
                 saw_done = true;
                 break;
             }
-            Ok(SearchEvent::Cancelled(run) | SearchEvent::Crashed(run)) => last_run = Some(run),
+            Ok(
+                SearchEvent::Cancelled(run)
+                | SearchEvent::Crashed(run)
+                | SearchEvent::Truncated(run),
+            ) => last_run = Some(run),
             Err(_) => break,
         }
     }
@@ -820,7 +824,8 @@ fn search_worker_loop_streams_batches_and_handles_empty_query() {
                 done_events += 1;
                 break;
             }
-            Ok(SearchEvent::Cancelled(_) | SearchEvent::Crashed(_)) | Err(_) => break,
+            Ok(SearchEvent::Cancelled(_) | SearchEvent::Crashed(_) | SearchEvent::Truncated(_))
+            | Err(_) => break,
         }
     }
     assert_eq!(total, 4, "every match across all files must arrive");
@@ -1828,4 +1833,58 @@ fn zero_width_fancy_regex_counts_unicode_positions() {
     collect_matches_in_text(Path::new("u.txt"), "éa\n", "(?=.)", opts, &mut hits);
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].matches, 2);
+}
+
+#[test]
+fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
+    let rx = SearchOpts {
+        use_regex: true,
+        ..SearchOpts::default()
+    };
+    assert!(is_multiline_query(r"a\x{0A}b", rx));
+    assert!(is_multiline_query(r"a\x{0d}b", rx));
+    assert!(is_multiline_query(r"a\U0000000Ab", rx));
+    assert!(is_multiline_query(r"a\U{a}b", rx));
+    assert!(!is_multiline_query(r"a\\x{0A}b", rx));
+
+    let mut hits = Vec::new();
+    collect_matches_in_text(Path::new("m.txt"), "a\nb\n", r"a\x{0A}b", rx, &mut hits);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].multiline.is_some());
+    assert_eq!(
+        replace_in_text("a\nb\n", r"a\x{0A}b", "ab", rx),
+        Some((String::from("ab\n"), 1))
+    );
+
+    // Deliberate boundary newlines stay intact across search and replace.
+    let lit = SearchOpts::default();
+    let mut boundary_hits = Vec::new();
+    collect_matches_in_text(
+        Path::new("b.txt"),
+        "foo\nfoobar\n",
+        "foo\n",
+        lit,
+        &mut boundary_hits,
+    );
+    assert_eq!(boundary_hits.len(), 1);
+    assert_eq!(boundary_hits[0].line_no, 1);
+    assert_eq!(
+        replace_in_text("foo\nfoobar\n", "foo\n", "bar\n", lit),
+        Some((String::from("bar\nfoobar\n"), 1))
+    );
+
+    // HitBudget caps broad dotall matches before allocating unbounded hits.
+    let matcher = build_matcher("(?s).", rx).unwrap();
+    let budget = HitBudget::new(5);
+    let mut capped = Vec::new();
+    collect_multiline(
+        Path::new("big.txt"),
+        &"x".repeat(50),
+        &matcher,
+        None,
+        Some(&budget),
+        &mut capped,
+    );
+    assert_eq!(capped.len(), 5);
+    assert!(budget.is_truncated());
 }
