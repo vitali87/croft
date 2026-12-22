@@ -562,8 +562,7 @@ pub(super) fn client_thread(host: &Host, mut stream: UnixStream) {
                         .is_none_or(|t| t.elapsed() >= CONTROL_REQUEST_COOLDOWN)
                     {
                         last_control_request = Some(Instant::now());
-                        record_and_notify_control_request(host, id, name);
-                        outbox.push(&encode_control_frame(&Control::RequestPending));
+                        record_and_notify_control_request(host, id, name, &outbox);
                     }
                 }
                 Frame::Control(Control::DenyWrite { id: target }) => {
@@ -634,10 +633,11 @@ pub(super) fn notify_privileged(host: &Host, frame: &[u8]) {
     });
 }
 
-/// Record a pending write-control request and broadcast it under `privileged`
-/// so a concurrently registering `Control::Inner` channel receives the request
-/// exactly once (either via this broadcast or on registration replay) (#1044).
-fn record_and_notify_control_request(host: &Host, id: u64, name: String) {
+/// Record a pending write-control request, queue the guest's `RequestPending`
+/// acknowledgement, and broadcast `WriteRequested` under `privileged` so a
+/// concurrently registering `Control::Inner` channel receives the request
+/// exactly once and no fast denial/grant can outrace `RequestPending` (#1044).
+fn record_and_notify_control_request(host: &Host, id: u64, name: String, outbox: &Outbox) {
     let frame = encode_control_frame(&Control::WriteRequested {
         id,
         name: name.clone(),
@@ -651,6 +651,7 @@ fn record_and_notify_control_request(host: &Host, id: u64, name: String) {
             pending.push((id, name));
         }
     }
+    outbox.push(&encode_control_frame(&Control::RequestPending));
     channels.retain(|tx| {
         write_frame_bounded(
             &mut tx.lock().unwrap(),
