@@ -13,11 +13,20 @@ use serde_json::Value;
 
 /// The room kept for the answer under `limit`: the reply cap the turn will
 /// ask for (`local::reply_cap`: the explicit cap, else the model's own
-/// output room, else 8192), or a quarter of a window too small for it. The
-/// request's `max_tokens` is capped at this same number, so prompt plus
-/// answer never exceeds the window.
+/// output room, else 8192), or a quarter of a window too small for it. It is
+/// what the history is trimmed to leave free; the request's `max_tokens` may
+/// use all of the room [`reply_room`] finds.
 pub(crate) fn reserve(limit: usize, reply_cap: u64) -> usize {
     (reply_cap as usize).min(limit / 4)
+}
+
+/// The most the reply may ask for: whatever the window has left after the
+/// prompt (`used`), never less than the `reserve` the history was trimmed
+/// for. A short prompt in a big window leaves room for a long answer, and
+/// thinking counts against the reply, so a quarter of the window is not a
+/// ceiling.
+pub(crate) fn reply_room(limit: usize, used: usize, reserve: usize) -> usize {
+    limit.saturating_sub(used).max(reserve)
 }
 
 /// Estimated tokens for `text`.
