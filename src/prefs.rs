@@ -208,6 +208,35 @@ pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// Default for soft wrapping. Auto preserves the original Markdown-only
+/// behaviour for old configs and languages without a specific preference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WordWrap {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl WordWrap {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::Auto,
+        }
+    }
+}
+
 /// The settings one language may override (#1440). Each is unset unless a
 /// `languages.<id>` block names it, and an unset one falls back to the
 /// global setting of the same name. Any other key in a block is ignored.
@@ -217,6 +246,8 @@ pub struct LanguagePrefs {
     pub format_on_save: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_on_type: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_wrap: Option<WordWrap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_whitespace: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,6 +260,7 @@ pub struct LanguagePrefs {
 pub const LANGUAGE_KEYS: &[&str] = &[
     "format_on_save",
     "format_on_type",
+    "word_wrap",
     "render_whitespace",
     "disable_inlay_hints",
     "disable_auto_close_pairs",
@@ -410,6 +442,9 @@ pub struct Prefs {
     /// this; Esc and a mouse click still collapse either way.
     #[serde(default)]
     pub multi_cursor_persist: bool,
+    /// Default soft wrapping, overridden by languages and per-tab Alt+Z.
+    #[serde(default)]
+    pub word_wrap: WordWrap,
     /// Whitespace rendering mode (#133): "selection" (VS Code's default,
     /// also what the empty string an older config deserializes to means),
     /// "all", or "none". Parsed by `WhitespaceMode::from_pref`.
@@ -647,6 +682,10 @@ pub struct Prefs {
     /// make croft run a command or post to a URL.
     #[serde(default)]
     pub notifications: Vec<NotificationSink>,
+    /// Timeout in seconds for `.http`/`.rest` requests (#1086). Unset (`None`)
+    /// uses the 30 s built-in default; `Some(0)` disables the timeout.
+    #[serde(default)]
+    pub http_request_timeout_secs: Option<u64>,
     /// The file as it was read, kept so a save rewrites only what changed.
     #[serde(skip)]
     pub(crate) source: SourceDoc,
@@ -1582,6 +1621,14 @@ pub fn save_multi_cursor_persist_in(config_dir: &Path, enabled: bool) -> Result<
     let path = prefs_file_in(config_dir);
     let mut prefs = Prefs::load_for_update(&path)?;
     prefs.multi_cursor_persist = enabled;
+    prefs.save(&path)
+}
+
+/// Persist the default in the active profile. Alt+Z is local to a tab.
+pub fn save_word_wrap_in(config_dir: &Path, mode: WordWrap) -> Result<()> {
+    let path = prefs_file_in(config_dir);
+    let mut prefs = Prefs::load_for_update(&path)?;
+    prefs.word_wrap = mode;
     prefs.save(&path)
 }
 

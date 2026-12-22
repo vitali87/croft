@@ -91,7 +91,9 @@ pub enum DapEvent {
     /// panels.
     InspectionUpdated,
     /// An `evaluate` request resolved. `context` is the request context
-    /// (`repl` / `watch` / `hover`), `expression` the input, `result` the value.
+    /// (`repl` / `watch` / `hover`), `expression` the input, `result` the value,
+    /// and `variables_ref` is non-zero when the result is an expandable
+    /// structured value (#1405).
     Evaluated {
         context: String,
         expression: String,
@@ -99,6 +101,9 @@ pub enum DapEvent {
         /// False when the adapter rejected the expression (`success: false`),
         /// so a watch row can render `<not available>` instead of the error.
         success: bool,
+        /// Non-zero when the adapter returned a `variablesReference` whose
+        /// children can be fetched with a `variables` request (#1405).
+        variables_ref: i64,
     },
     /// A `setVariable` or `setExpression` request resolved (#976).
     VariableSet {
@@ -240,9 +245,9 @@ pub struct DapSession {
     /// it asked for, so the response (which echoes only `request_seq`) can be
     /// filed under the right reference.
     pending_var_refs: std::collections::HashMap<i64, i64>,
-    /// In-flight `evaluate` requests: request `seq` -> (context, expression), so
+    /// In-flight `evaluate` requests: request `seq` -> (context, expression, inspection), so
     /// the response can be turned into an [`DapEvent::Evaluated`].
-    pending_evals: std::collections::HashMap<i64, (String, String)>,
+    pending_evals: std::collections::HashMap<i64, (String, String, u64)>,
     /// Distinguishes frames, including across simultaneous debug sessions.
     inspection: u64,
     pending_scopes: Option<i64>,

@@ -1102,6 +1102,32 @@ fn save_notify_reads_every_text_document_sync_shape() {
 // Pure response normalisation and data helpers
 // ---------------------------------------------------------------------------
 
+/// #1528: honour both ways servers mark obsolete items and default the
+/// key to the label only when the server omits sortText.
+#[test]
+fn completion_ranking_metadata_survives_normalisation() {
+    let convert = |raw| into_item(serde_json::from_value(raw).unwrap());
+    let item = convert(serde_json::json!({
+        "label":"trim_left", "sortText":"7fffffff", "tags":[1], "preselect":true
+    }));
+    assert!(item.preselect && item.deprecated);
+    assert_eq!(item.sort_text.as_deref(), Some("7fffffff"));
+    let legacy = convert(serde_json::json!({"label":"trim_right", "deprecated":true}));
+    assert!(legacy.deprecated && !legacy.preselect);
+    assert_eq!(legacy.sort_text.as_deref(), Some("trim_right"));
+    let caps = build_client_capabilities()
+        .text_document
+        .unwrap()
+        .completion
+        .unwrap()
+        .completion_item
+        .unwrap();
+    assert_eq!(
+        caps.tag_support.unwrap().value_set,
+        [lsp_types::CompletionItemTag::DEPRECATED]
+    );
+}
+
 /// #1527: completion items keep documentation and `labelDetails`
 /// signature/description, trim blank qualifiers, and leave both `None` on a
 /// bare item.
@@ -2033,27 +2059,43 @@ fn code_action_items_normalise_edits_filter_disabled_and_flag_resolve() {
             ..Default::default()
         }),
     ];
-    let items = code_action_items(&resp, "ruff");
+    let items = code_action_items(&resp, "ruff", true);
     assert_eq!(items.len(), 3, "the disabled action must be filtered out");
     assert_eq!(items[0].title, "Run fix");
     assert_eq!(items[0].server, "ruff");
-    assert!(items[0].edits.is_empty());
+    assert!(items[0].edits.as_ref().unwrap().is_empty());
     assert_eq!(items[0].command.as_ref().unwrap().command, "fix.run");
     assert!(!items[0].needs_resolve);
 
     assert_eq!(items[1].title, "Add import 'os'");
     assert!(items[1].is_preferred);
-    assert_eq!(items[1].edits.len(), 1);
-    assert_eq!(items[1].edits[0].1[0].new_text, "import os\n");
+    assert!(matches!(items[1].edits.as_deref().unwrap(),
+        [WorkspaceEditOp::TextEdits { edits, .. }] if edits[0].new_text == "import os\n"));
     assert!(!items[1].needs_resolve);
 
     assert_eq!(items[2].title, "Import symbol");
-    assert!(items[2].edits.is_empty());
+    assert!(items[2].edits.as_ref().unwrap().is_empty());
     assert!(items[2].command.is_none());
     assert!(
         items[2].needs_resolve,
         "an action with data but no edit/command must be marked for resolve"
     );
+}
+
+#[test]
+fn a_refactor_with_data_and_a_command_resolves_first_only_on_a_resolving_server() {
+    let resp: CodeActionResponse = serde_json::from_value(serde_json::json!([{
+        "title": "Move to a new file", "kind": "refactor.move",
+        "data": {"cacheId": 2},
+        "command": {"title": "Done", "command": "_typescript.didApplyRefactoring"}
+    }]))
+    .unwrap();
+    let item = code_action_items(&resp, "vtsls", true).pop().unwrap();
+    assert!(item.needs_resolve);
+    let raw = item.resolve_action.unwrap();
+    assert_eq!(raw["data"]["cacheId"], 2);
+    assert_eq!(raw["command"]["command"], "_typescript.didApplyRefactoring");
+    assert!(!code_action_items(&resp, "other", false)[0].needs_resolve);
 }
 
 /// #533: `DiagnosticResultIds` drops files when a report omits `result_id` and
@@ -5734,4 +5776,124 @@ CAPABILITIES = {"completionProvider": {"triggerCharacters": ["."]}, "referencesP
     assert!(state.clients.contains_key(&(Language::TYPESCRIPT, other)));
     assert_eq!(logged_pids(&root, "vtsls", 3).len(), 3);
     handle.block_on(state.shutdown_all());
+}
+
+#[test]
+fn client_capabilities_declare_apply_edit_and_resource_operations() {
+    let caps = build_client_capabilities();
+    let ws = caps.workspace.expect("workspace capabilities");
+    assert_eq!(ws.apply_edit, Some(true));
+    let we = ws.workspace_edit.expect("workspace_edit capabilities");
+    assert_eq!(we.document_changes, Some(true));
+    let ops = we.resource_operations.expect("resource_operations");
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Create));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Rename));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Delete));
+}
+
+#[test]
+fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new_file = tmp.path().join("extracted.ts");
+    let new_uri = Url::from_file_path(&new_file).unwrap();
+    let edit = WorkspaceEdit {
+        changes: Some(std::collections::HashMap::from([(
+            new_uri.clone(),
+            vec![TextEdit {
+                range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: String::from("should be ignored when document_changes is present"),
+            }],
+        )])),
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(lsp_types::CreateFile {
+                uri: new_uri.clone(),
+                options: Some(lsp_types::CreateFileOptions {
+                    overwrite: Some(true),
+                    ignore_if_exists: None,
+                }),
+                annotation_id: None,
+            })),
+            DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: new_uri,
+                    version: None,
+                },
+                edits: vec![OneOf::Left(TextEdit {
+                    range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    new_text: String::from("export const x = 1;\n"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+    let ops = parse_workspace_edit_ops(&edit).expect("parse ops");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(
+        &ops[0],
+        WorkspaceEditOp::CreateFile { path, overwrite: true, .. } if path == &new_file
+    ));
+    assert!(matches!(
+        &ops[1],
+        WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
+    ));
+}
+
+#[test]
+fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    let capability_support = manager.capability_support.clone();
+
+    // 1. UI queues sequence-aware edit (epoch 1), then queues a sequence-less
+    //    approval proposal check (epoch 2) before epoch 1 finishes on the worker.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    manager.change_doc(path.clone(), String::from("proposal\n"));
+
+    let cmd1 = rx.try_recv().expect("epoch 1 queued");
+    let (seq1, epoch1) = match cmd1 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq1, Some(5));
+    let cmd2 = rx.try_recv().expect("epoch 2 queued");
+    let (seq2, epoch2) = match cmd2 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq2, None);
+    assert!(epoch2 > epoch1);
+
+    // 2. Epoch 1 completes on the worker while epoch 2 is still queued/sending.
+    //    The hold must remain active so proposal-based edits cannot apply.
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(1), seq1, epoch1);
+    assert!(
+        manager.has_pending_doc_sync(&path, 5),
+        "older sequence-aware completion must not clear a newer untracked proposal hold"
+    );
+    assert!(
+        !manager.document_version_matches(&path, 1, 5),
+        "document_version_matches must remain false while the proposal hold is active"
+    );
+
+    // 3. After the proposal closes, a newer sequence-aware sync (epoch 3)
+    //    completes and restores correspondence.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    let cmd3 = rx.try_recv().expect("epoch 3 queued");
+    let (seq3, epoch3) = match cmd3 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert!(epoch3 > epoch2);
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
+    assert!(!manager.has_pending_doc_sync(&path, 5));
+    assert!(manager.document_version_matches(&path, 3, 5));
 }

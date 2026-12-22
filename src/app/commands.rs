@@ -1399,6 +1399,8 @@ impl App {
                 let n = self.watch_exprs.len();
                 self.watch_exprs.clear();
                 self.watch_vals.clear();
+                self.watch_refs.clear();
+                self.watch_expanded.clear();
                 self.watch_prev.clear();
                 self.status = format!(
                     "Removed {n} watch expression{}",
@@ -2405,6 +2407,7 @@ impl App {
             Cmd::SendHttpRequest => self.send_http_request_under_caret(),
             Cmd::CopyHttpRequestAsCurl => self.copy_http_request_as_curl(),
             Cmd::SwitchHttpEnvironment => self.open_http_environment_picker(),
+            Cmd::CancelHttpRequest => self.cancel_http_request(),
             Cmd::AskNavigator => {
                 let (range, selection) = match self.editor.selection_rows() {
                     Some(rows) => (rows, self.editor.selection_text()),
