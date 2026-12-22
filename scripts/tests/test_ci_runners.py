@@ -46,3 +46,33 @@ class CiRunners(unittest.TestCase):
             self.assertNotIn("secrets.", self.jobs[name])
             self.assertNotIn(": write", self.jobs[name])
         self.assertIn("runs-on: ubuntu-latest", self.jobs["android"])
+
+    def test_sonar_upload_uses_oidc_only_after_the_unprivileged_report(self):
+        workflow = WORKFLOW.with_name("sonarcloud.yml").read_text()
+        clippy, scan = workflow.split("\n  sonarcloud:\n")
+        gate = self.jobs["release-hygiene"].split("runs-on: &linux-runner ", 1)[1]
+        self.assertIn("runs-on: " + gate.split("}}", 1)[0] + "}}", clippy)
+        self.assertNotIn("id-token:", clippy)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("|| true", clippy)
+        self.assertIn("cargo clippy --locked --all-targets", clippy)
+        self.assertIn("path: clippy-report.json", clippy)
+        self.assertIn("if-no-files-found: error", clippy)
+        self.assertIn("name: sonar-clippy", clippy)
+        self.assertIn("name: sonar-clippy", scan)
+        self.assertIn("needs: clippy", scan)
+        self.assertIn(
+            "github.event.pull_request.head.repo.full_name == github.repository", scan
+        )
+        self.assertIn("runs-on: ubuntu-latest", scan)
+        self.assertIn("id-token: write", scan)
+        self.assertIn("project-key: vitali87_croft", scan)
+        self.assertNotIn("cargo ", scan)
+        self.assertNotIn("continue-on-error", workflow)
+        self.assertLess(
+            scan.index("actions/download-artifact@"), scan.index("sonarqube-auth-action@")
+        )
+        self.assertLess(
+            scan.index("sonarqube-auth-action@"), scan.index("sonarqube-scan-action@")
+        )
+        self.assertIn("sonar.qualitygate.wait=true", scan)
