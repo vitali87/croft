@@ -24,8 +24,9 @@ pub(super) type ColumnBoxCarets = (
 
 /// A single keystroke to fan out across every multi-cursor caret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CaretEdit {
+pub(super) enum CaretEdit<'a> {
     Insert(char),
+    Paste(&'a str),
     Backspace,
     DeleteForward,
 }
@@ -480,11 +481,29 @@ impl Editor {
         self.recompute_highlights();
     }
 
+    /// A single paste is one undo step across all mirrors (#914).
+    pub(super) fn multi_insert_str(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.multi_apply(CaretEdit::Paste(&normalize_newlines(s)));
+        }
+    }
+
     /// Apply `edit` at the primary caret and every secondary caret as a
     /// single undo step, which a typed character extends when it continues
     /// a typing burst. Carets are processed bottom-to-top so an edit never
     /// shifts the coordinates of a caret still to be processed.
-    pub(super) fn multi_apply(&mut self, edit: CaretEdit) {
+    pub(super) fn multi_apply(&mut self, edit: CaretEdit<'_>) {
+        // A mirror is edited only by replacing or extending it. With no
+        // selection the caret is at its end. A deletion beyond the field
+        // would remove different surrounding text at each occurrence.
+        if let Some(session) = &self.snippet
+            && !self.selection.is_some_and(|s| s.has_area())
+            && (edit == CaretEdit::DeleteForward
+                || (edit == CaretEdit::Backspace
+                    && (self.cursor_row, self.cursor_col) <= session.current[0].anchor))
+        {
+            return;
+        }
         self.multi_vertical_goals.clear();
         // A Backspace right after a keystroke that paired at every caret
         // takes both sides of each empty pair, as one caret's does (#1597).
@@ -506,6 +525,7 @@ impl Editor {
         // records no undo step, as one caret's type-over does.
         if let CaretEdit::Insert(c) = edit
             && self.auto_close_pairs
+            && !self.snippet_active()
             && self.types_over_at_every_caret(c)
         {
             for (row, col) in self.caret_places() {
@@ -526,9 +546,11 @@ impl Editor {
         self.pin_on_edit();
         let kind = match edit {
             CaretEdit::Insert(_) => EditKind::MultiInsertChar,
-            CaretEdit::Backspace | CaretEdit::DeleteForward => EditKind::MultiEdit,
+            CaretEdit::Backspace | CaretEdit::DeleteForward | CaretEdit::Paste(_) => {
+                EditKind::MultiEdit
+            }
         };
-        if !burst {
+        if !burst || matches!(edit, CaretEdit::Paste(_)) {
             self.break_undo_coalescing();
         }
         self.push_undo(kind);
@@ -536,13 +558,20 @@ impl Editor {
         let primary = self
             .selection
             .unwrap_or_else(|| EditorSelection::new(self.cursor_row, self.cursor_col));
-        let mut items: Vec<(bool, EditorSelection)> = Vec::with_capacity(self.carets.len() + 1);
-        items.push((true, primary));
-        for s in &self.carets {
-            items.push((false, *s));
+        let mut items: Vec<(usize, bool, EditorSelection)> =
+            Vec::with_capacity(self.carets.len() + 1);
+        items.push((0, true, primary));
+        for (idx, s) in self.carets.iter().enumerate() {
+            items.push((idx + 1, false, *s));
         }
-        // Descending by start so the lowest caret is edited first.
-        items.sort_by_key(|item| std::cmp::Reverse(item.1.normalised().0));
+        // Descending by start (and original order when adjacent snippet mirror
+        // carets coincide) so the rightmost logical occurrence is edited first.
+        items.sort_by_key(|&(idx, _, sel)| {
+            (
+                std::cmp::Reverse(sel.normalised().0),
+                std::cmp::Reverse(idx),
+            )
+        });
         // Clear so the per-caret raw ops can't see stale carets.
         self.carets.clear();
 
@@ -561,8 +590,8 @@ impl Editor {
         // A selection a surround kept (#1597) has its anchor placed the same
         // way: it sits after the later edits too.
         type Place = (usize, usize);
-        let mut placed: Vec<(bool, Place, Option<Place>, bool)> = Vec::new();
-        for (is_primary, sel) in items {
+        let mut placed: Vec<(usize, bool, Place, Option<Place>, bool)> = Vec::new();
+        for (idx, is_primary, sel) in items {
             if sel.has_area() {
                 self.selection = Some(sel);
             } else {
@@ -583,6 +612,7 @@ impl Editor {
                 .filter(|s| s.has_area())
                 .map(|s| place(self, s.anchor));
             placed.push((
+                idx,
                 is_primary,
                 place(self, (self.cursor_row, self.cursor_col)),
                 anchor,
@@ -598,9 +628,9 @@ impl Editor {
         };
         let mut new_primary = EditorSelection::new(self.cursor_row, self.cursor_col);
         let mut primary_kept = false;
-        let mut new_secondary: Vec<EditorSelection> = Vec::new();
+        let mut new_secondary: Vec<(usize, EditorSelection)> = Vec::new();
         let mut paired_places: Vec<(usize, usize)> = Vec::new();
-        for (is_primary, head, anchor, paired) in placed {
+        for (idx, is_primary, head, anchor, paired) in placed {
             let head = resolve(self, head);
             if paired {
                 paired_places.push(head);
@@ -613,7 +643,7 @@ impl Editor {
                 new_primary = sel;
                 primary_kept = anchor.is_some();
             } else {
-                new_secondary.push(sel);
+                new_secondary.push((idx, sel));
             }
         }
         self.cursor_row = new_primary.head.0.min(last);
@@ -621,14 +651,23 @@ impl Editor {
         if primary_kept {
             self.selection = Some(new_primary);
         }
-        // Carets an edit brought together are one caret from here on: kept
-        // apart, the next key edited the same spot twice (one Backspace
-        // deleting two line breaks).
-        let primary = (self.cursor_row, self.cursor_col);
-        new_secondary.sort_unstable_by_key(|s| (s.head, s.anchor));
-        new_secondary.dedup();
-        new_secondary.retain(|s| s.head != primary);
-        self.carets = new_secondary;
+        if self.snippet.is_some() {
+            // Preserve logical mirror occurrences even when clearing adjacent
+            // placeholders (`${1:x}$1`) brings their carets to the same spot.
+            new_secondary.sort_by_key(|&(idx, _)| idx);
+            self.carets = new_secondary.into_iter().map(|(_, s)| s).collect();
+        } else {
+            // Carets an edit brought together are one caret from here on: kept
+            // apart, the next key edited the same spot twice (one Backspace
+            // deleting two line breaks).
+            let primary = (self.cursor_row, self.cursor_col);
+            let mut deduped: Vec<EditorSelection> =
+                new_secondary.into_iter().map(|(_, s)| s).collect();
+            deduped.sort_unstable_by_key(|s| (s.head, s.anchor));
+            deduped.dedup();
+            deduped.retain(|s| s.head != primary);
+            self.carets = deduped;
+        }
         self.recompute_highlights();
         if !paired_places.is_empty() {
             self.multi_auto_pair = Some((self.edit_seq, self.caret_places(), paired_places));
@@ -684,13 +723,15 @@ impl Editor {
     /// quote replaced every Ctrl+D selection and `)` doubled the closer.
     /// `pairs_armed` lets Backspace take both sides of an empty pair the
     /// last keystroke inserted. Returns true when a pair was inserted.
-    pub(super) fn apply_caret_edit_raw(&mut self, edit: CaretEdit, pairs_armed: bool) -> bool {
+    pub(super) fn apply_caret_edit_raw(&mut self, edit: CaretEdit<'_>, pairs_armed: bool) -> bool {
         match edit {
             CaretEdit::Insert(c) => {
                 if self.lines.is_empty() {
                     self.lines.push(String::new());
                 }
-                let action = match self.auto_close_pairs {
+                // Adjacent text can differ between mirrors. Insert the
+                // literal character everywhere, so the occurrences agree.
+                let action = match self.auto_close_pairs && !self.snippet_active() {
                     true => self.pair_action(c),
                     false => PairAction::Plain,
                 };
@@ -746,6 +787,9 @@ impl Editor {
                         self.auto_closers_seq = self.edit_seq;
                     }
                 }
+            }
+            CaretEdit::Paste(text) => {
+                self.insert_text_raw(text, crate::provenance::Seat::Me);
             }
             CaretEdit::Backspace => {
                 let row = self.cursor_row;

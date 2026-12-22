@@ -310,7 +310,7 @@ pub fn is_path_under_noise_dir(path: &Path) -> bool {
 ///      log files DO get opened (the user's lsp.log lives at
 ///      `~/.croft/lsp.log` but `~/Library/Logs/*` is a reasonable
 ///      Cmd+P target too).
-fn macos_blocked_paths() -> Vec<PathBuf> {
+pub(crate) fn macos_blocked_paths() -> Vec<PathBuf> {
     match std::env::var_os("HOME") {
         Some(home) => macos_blocked_paths_for(&PathBuf::from(home)),
         None => Vec::new(),
@@ -404,6 +404,65 @@ impl Drop for ThreadCollector {
     }
 }
 
+/// Check a followed link at its boundary. Never let an alias of a protected
+/// directory, or a link to a workspace ancestor such as `/`, turn one repo's
+/// index or search into a walk of the user's entire machine. The walker
+/// handles loops inside a linked directory.
+pub(crate) fn linked_target(path: &Path, root: &Path, blocked: &[PathBuf]) -> Option<PathBuf> {
+    let target = path.canonicalize().ok()?;
+    if target.parent().is_none()
+        || root.starts_with(&target)
+        || blocked
+            .iter()
+            .any(|b| target.starts_with(b) || b.starts_with(&target))
+    {
+        return None;
+    }
+    Some(target)
+}
+
+/// Maximum times one canonical directory target may be expanded via symlinks
+/// during a single index or search walk (#985). Permits a handful of explicit
+/// aliases to the same shared directory while preventing a symlink DAG
+/// (`d0/{a,b} -> d1/... -> d24`) from exploding exponentially (`2^N`).
+const MAX_LINKED_DIR_PER_TARGET: usize = 4;
+
+/// Total symlinked directory expansions allowed across one walk.
+const MAX_LINKED_DIR_EXPANSIONS: usize = 2_048;
+
+/// Thread-safe traversal budget for followed symlinked directories (#985).
+pub(crate) struct LinkedDirBudget {
+    state: Mutex<(std::collections::HashMap<PathBuf, usize>, usize)>,
+}
+
+impl LinkedDirBudget {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((std::collections::HashMap::new(), 0)),
+        })
+    }
+
+    /// Admit a canonical symlink target into traversal. File symlinks are
+    /// leaves and always admitted; directory symlinks are bounded both per
+    /// canonical target and globally across the walk.
+    pub(crate) fn admit(&self, target: &Path) -> bool {
+        if !target.is_dir() {
+            return true;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1 >= MAX_LINKED_DIR_EXPANSIONS {
+            return false;
+        }
+        let count = guard.0.entry(target.to_path_buf()).or_insert(0);
+        if *count >= MAX_LINKED_DIR_PER_TARGET {
+            return false;
+        }
+        *count += 1;
+        guard.1 += 1;
+        true
+    }
+}
+
 /// [`build_file_index`] with the blocked-path set injected, so tests drive
 /// the macOS exclusion rules against a fake home without mutating `$HOME`.
 fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<FileEntry> {
@@ -414,12 +473,17 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
     // (either `b` descends from `root` or `root` already lies inside `b`).
     // Cuts 22 `Path::starts_with` checks per walked entry to 0 for normal repos.
     let active_blocked: Vec<PathBuf> = blocked
-        .into_iter()
+        .iter()
         .filter(|b| b.starts_with(root) || root.starts_with(b))
+        .cloned()
         .collect();
+    let link_root = root.to_path_buf();
+    let link_budget = LinkedDirBudget::new();
     let walker = WalkBuilder::new(root)
         .git_ignore(true)
         .require_git(false)
+        // Preserve workspace-relative aliases. `ignore` skips cycles (#985).
+        .follow_links(true)
         // .hidden(false) so user dot-dirs (.croft, .cursor, .config,
         // .continue, .databridge) ARE walked - the user explicitly
         // wants to Cmd+P into them. NOISE_DIR_NAMES below prunes the
@@ -439,6 +503,19 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                 .any(|r| has_component_run(entry.path(), r, root_depth))
             {
                 return false;
+            }
+            if entry.path_is_symlink() {
+                // The fast path's active subset only covers lexical children.
+                // A link can land anywhere, including a normally pruned tree.
+                let Some(target) = linked_target(entry.path(), &link_root, &blocked) else {
+                    return false;
+                };
+                if is_noise_path_under_root(&target, &link_root) {
+                    return false;
+                }
+                if !link_budget.admit(&target) {
+                    return false;
+                }
             }
             // Hard-skip macOS app-data containers so readdir does not
             // trip a TCC consent prompt on every launch. starts_with
@@ -462,7 +539,10 @@ fn build_file_index_with_blocked(root: &Path, blocked: Vec<PathBuf>) -> Vec<File
                 Ok(e) => e,
                 Err(_) => return WalkState::Continue,
             };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
+            if !entry
+                .file_type()
+                .is_some_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()))
+            {
                 return WalkState::Continue;
             }
             let path = entry.path().to_path_buf();
@@ -843,6 +923,85 @@ mod tests {
             assert!(!has_noise_path_run(Path::new(p), proj), "{p}");
             assert!(!is_path_under_noise_dir(Path::new(p)), "{p}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_file_index_follows_symlinks_skips_blocked_targets_and_survives_cycles() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("ws");
+        let shared = outer.path().join("shared_lib");
+        let blocked = outer.path().join("blocked_dir");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        std::fs::write(shared.join("helpers.py"), "SHARED_MARKER = 1\n").unwrap();
+        std::fs::write(blocked.join("secret.txt"), "secret\n").unwrap();
+        std::fs::write(root.join("target.txt"), "hello\n").unwrap();
+
+        symlink(&shared, root.join("shared")).unwrap();
+        symlink(root.join("target.txt"), root.join("link.txt")).unwrap();
+        symlink(
+            outer.path().join("does-not-exist"),
+            root.join("dangling.txt"),
+        )
+        .unwrap();
+        symlink(&root, root.join("self_loop")).unwrap();
+        symlink(outer.path(), root.join("parent_loop")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/secret"), "hidden").unwrap();
+        symlink(root.join(".git"), root.join("repo-data")).unwrap();
+        symlink(&blocked, root.join("to_blocked")).unwrap();
+
+        let blocked_canon = std::fs::canonicalize(&blocked).unwrap();
+        let idx = build_file_index_with_blocked(&root, vec![blocked_canon]);
+        let rels: Vec<&str> = idx.iter().map(|e| e.rel.as_str()).collect();
+        assert!(rels.contains(&"shared/helpers.py"), "{rels:?}");
+        assert!(rels.contains(&"link.txt"), "{rels:?}");
+        assert!(rels.contains(&"target.txt"), "{rels:?}");
+        assert!(!rels.contains(&"dangling.txt"), "{rels:?}");
+        assert!(
+            !rels
+                .iter()
+                .any(|r| r.contains("secret") || r.starts_with("parent_loop/")),
+            "{rels:?}"
+        );
+        assert!(
+            !rels.iter().any(|r| r.contains("to_blocked")),
+            "symlink pointing to blocked dir must be skipped: {rels:?}"
+        );
+    }
+
+    /// A 24-level symlink DAG (`d0/{a,b} -> d1/... -> d24`) has no ancestor
+    /// cycles and would produce `2^24` aliases without a linked-directory
+    /// expansion budget (#985).
+    #[cfg(unix)]
+    #[test]
+    fn build_file_index_bounds_symlink_dag_expansion() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let dag = tmp.path().join("dag");
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..=24 {
+            std::fs::create_dir_all(dag.join(format!("d{i}"))).unwrap();
+        }
+        for i in 0..24 {
+            let next = dag.join(format!("d{}", i + 1));
+            symlink(&next, dag.join(format!("d{i}/a"))).unwrap();
+            symlink(&next, dag.join(format!("d{i}/b"))).unwrap();
+        }
+        std::fs::write(dag.join("d24/leaf.txt"), "marker\n").unwrap();
+        symlink(dag.join("d0"), root.join("d0")).unwrap();
+
+        let idx = build_file_index_with_blocked(&root, Vec::new());
+        assert!(
+            !idx.is_empty() && idx.len() <= 64,
+            "DAG expansion must be tightly bounded, got {} entries",
+            idx.len()
+        );
     }
 
     /// `ascii_char_mask` rejects non-matching paths in one bitwise check while

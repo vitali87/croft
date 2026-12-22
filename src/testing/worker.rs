@@ -30,6 +30,7 @@ mod cargo_tests;
 mod commands;
 mod control;
 mod coverage;
+pub(crate) use coverage::refresh_coverage_install;
 mod discovery;
 mod go_and_codeql;
 mod handle;

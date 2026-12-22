@@ -347,11 +347,10 @@ fn resolve_workspace_handles_directories_files_new_files_and_code_workspaces() {
     assert!(resolve_workspace(&bad, None).is_err());
 }
 
-/// #1193: relative `--open-file` paths resolve against the cwd when present
-/// there, otherwise against the workspace root; absolute paths stay as given
-/// and missing files are anchored to the workspace.
+/// #1193, #1035: relative files belong to the workspace, even if the
+/// launching shell can see a different file with the same name.
 #[test]
-fn resolve_workspace_anchors_relative_open_file_under_cwd_or_workspace() {
+fn resolve_workspace_anchors_relative_open_file_under_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path().join("rn");
     std::fs::create_dir_all(ws.join("pkg")).unwrap();
@@ -365,22 +364,20 @@ fn resolve_workspace_anchors_relative_open_file_under_cwd_or_workspace() {
     assert_eq!(root, ws.canonicalize().unwrap());
     assert_eq!(open, Some(util), "from another directory");
 
-    // Existing file under cwd beats a same-named file under workspace.
+    // A matching file in the shell directory must never take precedence.
     std::fs::write(dir.path().join("notes.md"), "").unwrap();
     std::fs::write(ws.join("notes.md"), "").unwrap();
     let (_, open, _) =
         resolve_workspace_from(Path::new("rn"), Some(PathBuf::from("notes.md")), dir.path())
             .unwrap();
-    assert_eq!(
-        open,
-        Some(dir.path().join("notes.md").canonicalize().unwrap())
-    );
+    assert_eq!(open, Some(root.join("notes.md")));
 
-    // Absolute path stays untouched; missing relative path anchors to workspace.
-    let abs = ws.join("notes.md").canonicalize().unwrap();
+    // An absolute path can still explicitly open a file outside the workspace.
+    let abs = dir.path().join("notes.md").canonicalize().unwrap();
     let (_, open, _) =
         resolve_workspace_from(Path::new("rn"), Some(abs.clone()), dir.path()).unwrap();
     assert_eq!(open, Some(abs));
+    std::fs::write(dir.path().join("new.rs"), "unrelated").unwrap();
     let (root, open, _) =
         resolve_workspace_from(Path::new("rn"), Some(PathBuf::from("new.rs")), dir.path()).unwrap();
     assert_eq!(open, Some(root.join("new.rs")));
@@ -413,6 +410,9 @@ fn split_launch_location_parses_file_line_col_and_preserves_literal_paths() {
     let proj = root.join("proj");
     std::fs::create_dir_all(proj.join("src")).unwrap();
     std::fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    // A second tree in the shell directory must not capture the position.
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), "wrong project").unwrap();
     let (_, open_file, at) =
         split_launch_location(&proj, Some(PathBuf::from("src/main.rs:1:4")), &root);
     assert_eq!(open_file, Some(proj.join("src/main.rs")));
@@ -426,6 +426,14 @@ fn split_launch_location_parses_file_line_col_and_preserves_literal_paths() {
     assert_eq!(path, ws_file);
     assert_eq!(open_file, Some(proj.join("src/main.rs")));
     assert_eq!(at, Some((9, 0)));
+
+    // When the literal name exists in the workspace, a positional suffix
+    // that would match a file in the shell directory stays literal.
+    std::fs::write(proj.join("src/main.rs:10"), "literal").unwrap();
+    let (path, open_file, at) =
+        split_launch_location(&ws_file, Some(PathBuf::from("src/main.rs:10")), &root);
+    let (_, open, _) = resolve_workspace_from(&path, open_file, &root).unwrap();
+    assert_eq!((open, at), (Some(proj.join("src/main.rs:10")), None));
 
     // Negative cases: literal `a:1`, `.`, explicit `--open-file`, missing files.
     assert_eq!(
@@ -445,6 +453,35 @@ fn split_launch_location_parses_file_line_col_and_preserves_literal_paths() {
     );
     let (_, open, _) = resolve_workspace_from(Path::new("nope.txt:9"), None, &root).unwrap();
     assert_eq!(open, Some(root.join("nope.txt:9")));
+
+    // Single-pass launch resolution matches the split + resolve semantics.
+    let launch =
+        resolve_launch_workspace(&proj, Some(PathBuf::from("src/main.rs:1:4")), &root).unwrap();
+    assert_eq!(
+        (
+            launch.root,
+            launch.open_file,
+            launch.folders,
+            launch.open_at
+        ),
+        (
+            proj.clone(),
+            Some(proj.join("src/main.rs")),
+            Vec::new(),
+            Some((0, 3))
+        )
+    );
+    let launch =
+        resolve_launch_workspace(&ws_file, Some(PathBuf::from("src/main.rs:10")), &root).unwrap();
+    assert_eq!(
+        (launch.root, launch.open_file, launch.open_at),
+        (proj.clone(), Some(proj.join("src/main.rs:10")), None)
+    );
+    let launch = resolve_launch_workspace(Path::new("big.txt:150"), None, &root).unwrap();
+    assert_eq!(
+        (launch.root, launch.open_file, launch.open_at),
+        (root.clone(), Some(root.join("big.txt")), Some((149, 0)))
+    );
     assert!(resolve_workspace_from(Path::new("nope/x.txt:9"), None, &root).is_err());
 }
 
