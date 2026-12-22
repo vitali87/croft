@@ -674,6 +674,7 @@ impl Editor {
         self.selection = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.last_edit_kind = None;
         // A same-path reload (the FS-sync sweep after another pane saves the
         // file, an agent or formatter rewriting it, a revert) keeps the
@@ -870,6 +871,7 @@ impl Editor {
         }
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.selection = None;
         self.provenance = crate::provenance::Provenance::new();
         self.folded.clear();
@@ -931,6 +933,7 @@ impl Editor {
         // OLD encoding, silently discarding the re-decode.
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll = 0;
