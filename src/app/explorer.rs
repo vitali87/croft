@@ -415,6 +415,21 @@ impl App {
         paths
     }
 
+    /// Ancestor `.editorconfig` paths for open tabs, polled separately from
+    /// open files so ordinary file reloads never wipe pending config diffs
+    /// and startup skips statting them before the first frame (#992).
+    pub(super) fn polled_editorconfig_paths(&self) -> Vec<PathBuf> {
+        let mut editorconfigs = std::collections::BTreeSet::new();
+        for p in self.open_tab_paths() {
+            for dir in p.ancestors().skip(1) {
+                if !editorconfigs.insert(dir.join(".editorconfig")) {
+                    break;
+                }
+            }
+        }
+        editorconfigs.into_iter().collect()
+    }
+
     /// Every file backing an open tab, across all editor groups. The poll
     /// stats these, so a background tab in a dir that carries no watch still
     /// sees an external write.
@@ -606,12 +621,16 @@ impl App {
             return false;
         }
         let open_paths = self.polled_open_file_paths();
-        let poll = self.fs_watch.poll(&mut self.tree, &open_paths);
+        let ec_paths = self.polled_editorconfig_paths();
+        let poll = self.fs_watch.poll(&mut self.tree, &open_paths, &ec_paths);
         // Any directory change can also be a write to a file open in some
         // tab (background or active), so sweep all tabs whenever the poll
         // saw activity, not only when the active file's own stat moved.
         if poll.open_file_changed || poll.dirs_changed {
             self.reload_open_file_after_external_change();
+        }
+        if poll.editorconfig_changed {
+            self.refresh_open_tabs_editorconfig();
         }
         if poll.dirs_changed {
             self.refresh_git_status_debounced();
@@ -1610,6 +1629,16 @@ impl App {
         // events never get here: `FsWatch::drain` drops them (#898).
         if drain.got_any {
             self.reload_open_file_after_external_change();
+            if drain
+                .changed_files
+                .iter()
+                .chain(&drain.created_files)
+                .chain(&drain.moved_in)
+                .chain(&drain.vanished)
+                .any(|path| path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")))
+            {
+                self.refresh_open_tabs_editorconfig();
+            }
             // An open diff view follows the file the same way a buffer does
             // (#471): an agent rewriting the working file, or a save from a
             // sibling tab, re-diffs it in place.

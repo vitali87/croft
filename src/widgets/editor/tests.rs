@@ -18745,6 +18745,87 @@ fn editorconfig_save_final_newline_empty_idempotent_and_undo() {
     assert_eq!(ue.lines, ["one"], "second undo removes the typing");
 }
 
+/// #992: adding, editing, or deleting `.editorconfig` after a file is already
+/// open reaches that buffer on refresh and on save, while explicit status-bar
+/// overrides (`set_indent_style`, `set_line_ending`) remain above it.
+#[test]
+fn editorconfig_refreshes_for_already_open_buffers_on_refresh_and_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shop = tmp.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let cart = shop.join("cart.py");
+    std::fs::write(&cart, "def total():\n    return 1\n").unwrap();
+
+    let mut e = Editor::new();
+    e.open(&cart).unwrap();
+    assert_eq!(e.indent_style().label(), "Spaces: 4");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Add `.editorconfig` after the file is already open.
+    let ec = tmp.path().join(".editorconfig");
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 2\n",
+    )
+    .unwrap();
+
+    // Refresh updates indent and EOL without reopening.
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.indent_style().label(), "Spaces: 2");
+    assert_eq!(e.eol, LineEnding::Crlf);
+    assert!(
+        !e.refresh_editorconfig(),
+        "second refresh with no disk change is a no-op"
+    );
+
+    // Save re-resolves even without a prior manual refresh call.
+    let mut e2 = Editor::new();
+    e2.open(&cart).unwrap();
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 3\n",
+    )
+    .unwrap();
+    e2.lines = vec!["sku = 1   ".to_string(), "next = 2".to_string()];
+    e2.final_newline = false;
+    e2.cursor_row = 1;
+    e2.cursor_col = 0;
+    e2.save_to_disk().unwrap();
+    assert_eq!(e2.indent_style().label(), "Spaces: 3");
+    assert_eq!(e2.eol, LineEnding::Crlf);
+    assert_eq!(
+        std::fs::read(&cart).unwrap(),
+        b"sku = 1\r\nnext = 2\r\n",
+        "save must apply freshly edited trim, final newline, and end_of_line"
+    );
+
+    // Until the file is saved, removing the rule restores the original EOL.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Explicit status-bar overrides outrank `.editorconfig` across refreshes.
+    e.set_indent_style(IndentStyle {
+        width: 8,
+        use_spaces: false,
+    });
+    e.set_line_ending(LineEnding::Lf);
+    std::fs::write(
+        &ec,
+        "root = true\n[*.py]\nindent_size = 2\nend_of_line = crlf\n",
+    )
+    .unwrap();
+    e.refresh_editorconfig();
+    assert_eq!(e.indent_style().label(), "Tab Size: 8");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Deleting `.editorconfig` restores detected indent and detected EOL on tabs without overrides.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e2.refresh_editorconfig());
+    assert_eq!(e2.indent_style().label(), "Spaces: 4");
+    assert_eq!(e2.eol, LineEnding::Crlf, "honor the last successful save");
+}
+
 // ---- Trim Final Newlines (files.trimFinalNewlines) ----
 
 /// `trim_final_newlines` strips trailing blank lines, keeps at least one line

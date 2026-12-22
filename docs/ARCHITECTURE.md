@@ -464,7 +464,7 @@ src/
     │   ├── brackets.rs      brackets: matching pairs, jumping and selecting to the matching bracket, and highlighting the pair at the caret
     │   ├── comments.rs      comment toggling: line and block comments for each language, JSX comments, and the comment tokens each language uses
     │   ├── diff_view.rs     the diff and merge views: side-by-side and inline diffs, unnumbered patch headers, the three-way merge panes and their accept chips, merge conflicts, and a file as it was at a commit
-    │   ├── disk.rs          opening, reloading and saving a file: reading and decoding it, line endings and encodings, outside changes and conflicts, write protection, and the cleanups on save
+    │   ├── disk.rs          opening, reloading and saving a file: reading and decoding it, line endings and encodings, outside changes and conflicts, write protection, live EditorConfig rules, and the cleanups on save
     │   ├── folding.rs       folding and indent guides: fold ranges from indentation, language servers and #region markers, hidden lines, and the guides drawn at each indent
     │   ├── gutter.rs        the gutter and its marks: breakpoints, bookmarks, git change marks and blame, the overview ruler, line numbers, and keeping marks on their lines as text moves
     │   ├── highlighting.rs  syntax colouring: highlight passes on and off the UI thread, carrying colours across an edit, bracket-pair colours and colour swatches

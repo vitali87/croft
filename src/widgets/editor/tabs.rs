@@ -169,7 +169,17 @@ impl EditorTabs {
         self.editors[self.active].focused = false;
         self.active = idx;
         self.editors[self.active].focused = true;
+        self.editors[self.active].refresh_editorconfig();
         true
+    }
+
+    /// Re-resolve `.editorconfig` for every open tab in this group (#992).
+    pub fn refresh_editorconfig_all(&mut self) -> bool {
+        let mut changed = false;
+        for ed in &mut self.editors {
+            changed |= ed.refresh_editorconfig();
+        }
+        changed
     }
 
     /// [`Editor::trim_auto_indent`] over every tab (#956): the active one
@@ -336,6 +346,7 @@ impl EditorTabs {
                 // isn't mistaken for an external content change on the next
                 // FS-sync sweep.
                 e.mark_synced_with_disk();
+                e.refresh_editorconfig();
             }
         }
     }
@@ -477,6 +488,7 @@ impl EditorTabs {
         for (i, ed) in self.editors.iter_mut().enumerate() {
             ed.focused = i == self.active;
         }
+        self.editors[self.active].refresh_editorconfig();
         true
     }
 
@@ -1064,6 +1076,7 @@ impl EditorTabs {
                 for (i, ed) in self.editors.iter_mut().enumerate() {
                     ed.focused = i == new_idx;
                 }
+                self.editors[new_idx].refresh_editorconfig();
                 return Ok(());
             }
             self.select(idx);
