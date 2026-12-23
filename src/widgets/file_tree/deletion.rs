@@ -134,7 +134,7 @@ impl TrashReceipt {
         match self {
             #[cfg(any(test, target_os = "macos", target_os = "android"))]
             Self::Path { path, info, .. } => {
-                move_exact(path, dest)?;
+                let _ = move_exact(path, dest)?;
                 if let Some(info) = info {
                     let _ = std::fs::remove_file(info);
                 }

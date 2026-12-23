@@ -3999,7 +3999,10 @@ fn explorer_undo_keeps_successes_and_failures_separate_after_partial_move() {
     // occupies the second's destination before it can be applied.
     app.explorer_undo.record_moves(
         "Move",
-        vec![(old.clone(), a.clone()), (old.clone(), b.clone())],
+        vec![
+            crate::app::explorer_undo::PendingMoveStamp::capture(old.clone()).into_moved(a.clone()),
+            crate::app::explorer_undo::PendingMoveStamp::capture(old.clone()).into_moved(b.clone()),
+        ],
     );
     app.undo_explorer_op();
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
@@ -4337,4 +4340,166 @@ fn new_file_prompt_caret_editing_and_paste_routing() {
         !app.editor.lines.join("\n").contains("lib.rs"),
         "paste must not fall through to the editor behind"
     );
+}
+
+/// #984: Explorer Undo/Redo reverts and reapplies LSP reference edits from
+/// `finish_file_move`, refreshes the moved file's stamp after self-edits,
+/// refuses undo when an importer changed externally, and reconciles older
+/// history stamps after verified cross-device undo without masking external edits.
+#[test]
+fn explorer_undo_reverts_lsp_reference_edits_refreshes_moved_stamps_and_reconciles_cross_device_moves()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let util = root.join("util.py");
+    let helpers = root.join("helpers.py");
+    let main_py = root.join("main.py");
+    let open_py = root.join("open_caller.py");
+    std::fs::write(&util, "# module util\n").unwrap();
+    std::fs::write(&main_py, "import util\n").unwrap();
+    std::fs::write(&open_py, "from util import x\n").unwrap();
+
+    let mut app = App::new(root.clone()).unwrap();
+    let trash_dir = tempfile::tempdir().unwrap();
+    app.explorer_trash_dir = Some(trash_dir.path().to_path_buf());
+    app.editor.open_pinned(&open_py).unwrap();
+
+    let pending = PendingFileMove {
+        request_id: 1,
+        op: FileMove::Rename {
+            parent: root.clone(),
+            old: util.clone(),
+            new_name: String::from("helpers.py"),
+        },
+        renames: vec![crate::lsp::manager::FileRenameOp {
+            old: util.clone(),
+            new: helpers.clone(),
+            is_dir: false,
+        }],
+        deadline: std::time::Instant::now(),
+        baseline: app.edit_seqs_in_every_group(),
+    };
+    let edits = vec![
+        // Edit inside the moved closed file itself (must not invalidate undo stamp).
+        (
+            util.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 9),
+                end: (0, 13),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+        // Closed importer on disk.
+        (
+            main_py.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 7),
+                end: (0, 11),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+        // Open importer buffer.
+        (
+            open_py.clone(),
+            vec![crate::widgets::editor::TextSpanEdit {
+                start: (0, 5),
+                end: (0, 9),
+                new_text: String::from("helpers"),
+                utf16: false,
+            }],
+        ),
+    ];
+    app.finish_file_move(pending, edits);
+    assert!(helpers.exists() && !util.exists());
+    assert_eq!(
+        std::fs::read_to_string(&helpers).unwrap(),
+        "# module helpers\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main_py).unwrap(),
+        "import helpers\n"
+    );
+    assert_eq!(app.editor.lines[0], "from helpers import x");
+
+    // External edit to an importer blocks undo without moving the file back.
+    std::fs::write(&main_py, "import helpers  # user edit\n").unwrap();
+    app.undo_explorer_op();
+    assert!(app.status.starts_with("Undo failed:"), "{}", app.status);
+    assert!(helpers.exists() && !util.exists());
+
+    // Restore importer and verify Undo reverts both path and all reference edits.
+    std::fs::write(&main_py, "import helpers\n").unwrap();
+    app.undo_explorer_op();
+    assert!(util.exists() && !helpers.exists(), "{}", app.status);
+    assert_eq!(std::fs::read_to_string(&util).unwrap(), "# module util\n");
+    assert_eq!(std::fs::read_to_string(&main_py).unwrap(), "import util\n");
+    assert_eq!(app.editor.lines[0], "from util import x");
+
+    // Redo moves back to `helpers.py` and reapplies every reference edit.
+    app.redo_explorer_op();
+    assert!(helpers.exists() && !util.exists(), "{}", app.status);
+    assert_eq!(
+        std::fs::read_to_string(&helpers).unwrap(),
+        "# module helpers\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main_py).unwrap(),
+        "import helpers\n"
+    );
+    assert_eq!(app.editor.lines[0], "from helpers import x");
+
+    // Cross-device undo reconciles chained older rename + create stamps.
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let created = root.join("fresh.txt");
+    std::fs::write(&created, "hello\n").unwrap();
+    app.explorer_undo
+        .record_created("New File", std::slice::from_ref(&created));
+    assert!(app.run_file_move(FileMove::Rename {
+        parent: root.clone(),
+        old: created.clone(),
+        new_name: String::from("renamed.txt"),
+    }));
+    let renamed = root.join("renamed.txt");
+    assert!(app.run_file_move(FileMove::Paste {
+        dest_dir: sub.clone(),
+        paths: vec![renamed.clone()],
+    }));
+    let moved = sub.join("renamed.txt");
+    assert!(moved.exists());
+
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    app.undo_explorer_op();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(renamed.exists() && !moved.exists(), "{}", app.status);
+
+    // Next Undo (rename) and following Undo (create -> Trash) both succeed.
+    app.undo_explorer_op();
+    assert!(created.exists() && !renamed.exists(), "{}", app.status);
+    app.undo_explorer_op();
+    assert!(!created.exists(), "{}", app.status);
+
+    // A genuine external edit before a cross-device move must STILL block older undo.
+    let guarded = root.join("guarded.txt");
+    std::fs::write(&guarded, "v1\n").unwrap();
+    app.explorer_undo
+        .record_created("New File", std::slice::from_ref(&guarded));
+    std::fs::write(&guarded, "v2 external edit\n").unwrap();
+    assert!(app.run_file_move(FileMove::Paste {
+        dest_dir: sub.clone(),
+        paths: vec![guarded.clone()],
+    }));
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(true);
+    app.undo_explorer_op();
+    crate::widgets::file_tree::FORCE_CROSS_DEVICE_MOVE.set(false);
+    assert!(guarded.exists());
+    app.undo_explorer_op();
+    assert!(
+        app.status.starts_with("Undo failed:"),
+        "external edit before cross-device move must still refuse trashing: {}",
+        app.status
+    );
+    assert!(guarded.exists());
 }

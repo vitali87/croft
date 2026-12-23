@@ -1906,10 +1906,11 @@ impl App {
             if let Some(parent) = src.parent() {
                 affected.insert(parent.to_path_buf());
             }
+            let pending = super::explorer_undo::PendingMoveStamp::capture(src.clone());
             match crate::widgets::file_tree::move_into(&dest_dir, src) {
                 Ok(p) => {
                     if &p != src {
-                        moved_entries.push((src.clone(), p.clone()));
+                        moved_entries.push(pending.into_moved(p.clone()));
                     }
                     placed.push(p);
                 }
@@ -3303,8 +3304,33 @@ impl App {
                     "{moved_status}; references not updated: {file} changed while the server was working"
                 );
             } else {
+                let mut seen = std::collections::HashSet::new();
+                let before: Vec<(PathBuf, Vec<u8>)> = edits
+                    .iter()
+                    .filter(|(_, e)| !e.is_empty())
+                    .filter_map(|(path, _)| {
+                        if !seen.insert(path.clone()) {
+                            return None;
+                        }
+                        self.effective_file_bytes(path)
+                            .ok()
+                            .map(|bytes| (path.clone(), bytes))
+                    })
+                    .collect();
                 match self.apply_rename_edits(&edits) {
                     Ok((files, _)) => {
+                        let ref_edits: Vec<_> = before
+                            .into_iter()
+                            .filter_map(|(path, before_bytes)| {
+                                let after_bytes = self.effective_file_bytes(&path).ok()?;
+                                (after_bytes != before_bytes).then_some(explorer_undo::RefEdit {
+                                    path,
+                                    current: after_bytes,
+                                    target: before_bytes,
+                                })
+                            })
+                            .collect();
+                        self.explorer_undo.attach_move_ref_edits(ref_edits);
                         self.status =
                             format!("{moved_status}, references updated in {files} file(s)");
                     }
@@ -3335,11 +3361,14 @@ impl App {
                     return false;
                 }
                 let root = self.roots.owning_root(&old).unwrap_or(&parent);
+                let pending_stamp = explorer_undo::PendingMoveStamp::capture(old.clone());
                 match crate::widgets::file_tree::rename_in(root, &old, &new_name) {
                     Ok(new_path) => {
                         if new_path != old {
-                            self.explorer_undo
-                                .record_moves("Rename", vec![(old.clone(), new_path.clone())]);
+                            self.explorer_undo.record_moves(
+                                "Rename",
+                                vec![pending_stamp.into_moved(new_path.clone())],
+                            );
                         }
                         self.status = format!("Renamed to {}", self.status_path(&new_path));
                         if new_path.parent() != Some(&parent)
@@ -3378,6 +3407,8 @@ impl App {
         let mut moved_entries = Vec::new();
         let mut errors: Vec<String> = Vec::new();
         for src in paths {
+            let pending_stamp = matches!(mode, ExplorerClipMode::Cut)
+                .then(|| explorer_undo::PendingMoveStamp::capture(src.clone()));
             let result = match mode {
                 ExplorerClipMode::Cut => {
                     let parent = src
@@ -3394,8 +3425,10 @@ impl App {
                     // Every tab, not just the active one: a background tab of
                     // a moved file kept the old path and recreated it on save.
                     if matches!(mode, ExplorerClipMode::Cut) {
-                        if &p != src {
-                            moved_entries.push((src.clone(), p.clone()));
+                        if &p != src
+                            && let Some(stamp) = pending_stamp
+                        {
+                            moved_entries.push(stamp.into_moved(p.clone()));
                         }
                         self.rename_open_path_everywhere(src, &p);
                         self.rename_review_boxes_path(src, &p);
@@ -3447,6 +3480,14 @@ impl App {
         }
         errors.is_empty()
     }
+}
+
+/// Remap `path` across `renames` for Explorer undo/redo reference updates.
+pub(super) fn moved_path_for_undo(
+    path: &Path,
+    renames: &[crate::lsp::manager::FileRenameOp],
+) -> PathBuf {
+    moved_path(path, renames)
 }
 
 /// Map a screen row to the tree row that should be highlighted as a drop

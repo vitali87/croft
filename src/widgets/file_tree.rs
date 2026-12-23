@@ -36,9 +36,11 @@ use listing::*;
 pub use move_and_copy::copy_into;
 pub use move_and_copy::is_descendant_or_same;
 pub use move_and_copy::is_directly_in;
-pub(crate) use move_and_copy::move_exact;
 pub use move_and_copy::move_into;
 pub use move_and_copy::unique_destination_in;
+#[cfg(test)]
+pub(crate) use move_and_copy::{FORCE_CROSS_DEVICE_MOVE, move_exact_cross_device};
+pub(crate) use move_and_copy::{MoveKind, move_exact};
 pub use new_and_rename::create_file_in;
 pub use new_and_rename::create_folder_in;
 pub use new_and_rename::create_target_dir_for;

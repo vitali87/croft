@@ -12,7 +12,7 @@ const LIMIT: usize = 50;
 
 /// A file at the same path may have been replaced by a different file.
 /// Compare links themselves so a dangling symlink still blocks a restore.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Stamp {
     #[cfg(unix)]
     identity: (u64, u64),
@@ -67,6 +67,64 @@ impl Stamp {
     }
 }
 
+/// Metadata captured from a source path *before* a forward move so that if a
+/// later cross-device undo recreates the item with a fresh inode/mtime, Croft
+/// can prove no external edit occurred before refreshing matching older stamps.
+pub(super) struct PendingMoveStamp {
+    pub(super) old: PathBuf,
+    prior_stamp: Option<Stamp>,
+    prior_trash_stamp: Option<Stamp>,
+}
+
+impl PendingMoveStamp {
+    pub(super) fn capture(old: PathBuf) -> Self {
+        let prior_stamp = Stamp::read(&old).ok();
+        let prior_trash_stamp = prior_stamp
+            .as_ref()
+            .filter(|s| s.kind.is_dir())
+            .and_then(|_| Stamp::for_trash(&old).ok());
+        Self {
+            old,
+            prior_stamp,
+            prior_trash_stamp,
+        }
+    }
+
+    pub(super) fn into_moved(self, new: PathBuf) -> RecordedMove {
+        RecordedMove {
+            old: self.old,
+            new,
+            prior_stamp: self.prior_stamp,
+            prior_trash_stamp: self.prior_trash_stamp,
+        }
+    }
+}
+
+pub(super) struct RecordedMove {
+    pub(super) old: PathBuf,
+    pub(super) new: PathBuf,
+    prior_stamp: Option<Stamp>,
+    prior_trash_stamp: Option<Stamp>,
+}
+
+/// An LSP import/reference edit applied alongside an Explorer rename or move,
+/// stored as a bidirectional transition so Undo and Redo keep references valid.
+pub(super) struct RefEdit {
+    pub(super) path: PathBuf,
+    pub(super) current: Vec<u8>,
+    pub(super) target: Vec<u8>,
+}
+
+impl RefEdit {
+    fn flipped(self, path: PathBuf) -> Self {
+        Self {
+            path,
+            current: self.target,
+            target: self.current,
+        }
+    }
+}
+
 struct Entry {
     path: PathBuf,
     stamp: Option<Stamp>,
@@ -85,6 +143,14 @@ impl Entry {
             stamp: Stamp::for_trash(&path).ok(),
             path,
         }
+    }
+
+    fn refresh(&mut self) {
+        self.stamp = if self.stamp.as_ref().is_some_and(|s| s.contents.is_some()) {
+            Stamp::for_trash(&self.path).ok()
+        } else {
+            Stamp::read(&self.path).ok()
+        };
     }
 
     fn check(&self) -> io::Result<()> {
@@ -156,7 +222,12 @@ impl Destination {
 }
 
 enum Step {
-    Move(Entry, Destination),
+    Move {
+        from: Entry,
+        to: Destination,
+        prior_stamp: Option<Stamp>,
+        prior_trash_stamp: Option<Stamp>,
+    },
     Trash(Entry),
     Restore(TrashReceipt, Destination),
 }
@@ -164,7 +235,7 @@ enum Step {
 impl Step {
     fn check(&self) -> io::Result<()> {
         match self {
-            Self::Move(from, to) => {
+            Self::Move { from, to, .. } => {
                 from.check()?;
                 to.check(Some(&from.path))
             }
@@ -177,6 +248,7 @@ impl Step {
 struct Operation {
     label: &'static str,
     steps: Vec<Step>,
+    ref_edits: Vec<RefEdit>,
 }
 
 impl Operation {
@@ -186,6 +258,14 @@ impl Operation {
             Step::Restore(receipt, _) => Some(receipt),
             _ => None,
         }))
+    }
+
+    fn refresh_move_stamps(&mut self) {
+        for step in &mut self.steps {
+            if let Step::Move { from, .. } = step {
+                from.refresh();
+            }
+        }
     }
 
     fn title(&self) -> String {
@@ -227,7 +307,14 @@ impl ExplorerUndoStack {
         if steps.is_empty() {
             return;
         }
-        self.record_inverse(Direction::Forward, Operation { label, steps });
+        self.record_inverse(
+            Direction::Forward,
+            Operation {
+                label,
+                steps,
+                ref_edits: Vec::new(),
+            },
+        );
     }
 
     fn record_inverse(&mut self, direction: Direction, mut op: Operation) {
@@ -252,14 +339,91 @@ impl ExplorerUndoStack {
         }
     }
 
-    pub(super) fn record_moves(&mut self, label: &'static str, paths: Vec<(PathBuf, PathBuf)>) {
+    pub(super) fn record_moves(&mut self, label: &'static str, moves: Vec<RecordedMove>) {
         self.push(
             label,
-            paths
+            moves
                 .into_iter()
-                .map(|(old, new)| Step::Move(Entry::new(new), Destination::new(old)))
+                .map(|m| Step::Move {
+                    from: Entry::new(m.new),
+                    to: Destination::new(m.old),
+                    prior_stamp: m.prior_stamp,
+                    prior_trash_stamp: m.prior_trash_stamp,
+                })
                 .collect(),
         );
+    }
+
+    /// Attach LSP reference updates produced by `finish_file_move` to the move
+    /// just recorded, and refresh the move's file stamps so edits inside moved
+    /// files do not invalidate an immediate Undo (#984).
+    pub(super) fn attach_move_ref_edits(&mut self, ref_edits: Vec<RefEdit>) {
+        if let Some(op) = self.undo.back_mut() {
+            op.refresh_move_stamps();
+            op.ref_edits = ref_edits;
+        }
+    }
+
+    /// When a verified cross-device undo/redo copies an entry back to `dest`,
+    /// walk remaining operations newest-to-oldest and update stamps along that
+    /// item's history chain *only* where they still match the pre-move
+    /// `prior_stamp` captured before Croft moved it. Genuine external edits
+    /// made before the move therefore remain detected.
+    fn reconcile_cross_device_move(
+        &mut self,
+        direction: Direction,
+        dest: &Path,
+        prior_stamp: Option<&Stamp>,
+        prior_trash_stamp: Option<&Stamp>,
+        new_stamp: Option<&Stamp>,
+        new_trash_stamp: Option<&Stamp>,
+    ) {
+        let stack = match direction {
+            Direction::Undo => &mut self.undo,
+            Direction::Redo => &mut self.redo,
+            Direction::Forward => return,
+        };
+        let mut tracked_path = dest.to_path_buf();
+        for op in stack.iter_mut().rev() {
+            for step in &mut op.steps {
+                match step {
+                    Step::Move {
+                        from,
+                        to,
+                        prior_stamp: step_prior,
+                        prior_trash_stamp: step_prior_trash,
+                    } if from.path == tracked_path
+                        && prior_stamp.is_some()
+                        && from.stamp.as_ref() == prior_stamp =>
+                    {
+                        from.stamp = new_stamp.cloned();
+                        if step_prior.as_ref() == prior_stamp {
+                            *step_prior = new_stamp.cloned();
+                        }
+                        if prior_trash_stamp.is_some()
+                            && step_prior_trash.as_ref() == prior_trash_stamp
+                        {
+                            *step_prior_trash = new_trash_stamp.cloned();
+                        }
+                        tracked_path = to.path.clone();
+                    }
+                    Step::Trash(entry) if entry.path == tracked_path => {
+                        let is_dir_trash =
+                            entry.stamp.as_ref().is_some_and(|s| s.contents.is_some());
+                        if is_dir_trash {
+                            if prior_trash_stamp.is_some()
+                                && entry.stamp.as_ref() == prior_trash_stamp
+                            {
+                                entry.stamp = new_trash_stamp.cloned();
+                            }
+                        } else if prior_stamp.is_some() && entry.stamp.as_ref() == prior_stamp {
+                            entry.stamp = new_stamp.cloned();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub(super) fn record_created(&mut self, label: &'static str, paths: &[PathBuf]) {
@@ -294,6 +458,136 @@ enum Direction {
 }
 
 impl App {
+    /// Current effective bytes of `path` as seen by the user: the open buffer's
+    /// disk-encoded bytes when open in a text tab, otherwise the bytes on disk.
+    pub(super) fn effective_file_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if let Some(group) = self.buffer_group(path)
+            && let Some(idx) = group.find_buffer_tab(path)
+        {
+            let ed = &group.editors[idx];
+            if !ed.has_non_text_view() {
+                return Ok(ed
+                    .bytes_for_disk()
+                    .unwrap_or_else(|| ed.content_for_disk().into_bytes()));
+            }
+        }
+        fs::read(path)
+    }
+
+    fn check_ref_edits(&self, ref_edits: &[RefEdit]) -> io::Result<()> {
+        for edit in ref_edits {
+            let open_dirty = self
+                .buffer_group(&edit.path)
+                .and_then(|g| g.find_buffer_tab(&edit.path).map(|i| g.editors[i].dirty));
+            if !matches!(open_dirty, Some(true))
+                && self.is_collab_guest()
+                && collab_file_key(&self.tree.root, &edit.path).is_some()
+            {
+                return Err(io::Error::other(format!(
+                    "only the session owner can write {}",
+                    edit.path.display()
+                )));
+            }
+            let now = self.effective_file_bytes(&edit.path)?;
+            if now != edit.current {
+                return Err(io::Error::other(format!(
+                    "{} changed since the operation",
+                    edit.path.display()
+                )));
+            }
+            if matches!(open_dirty, Some(false)) && fs::read(&edit.path)? != edit.current {
+                return Err(io::Error::other(format!(
+                    "{} changed on disk since the operation",
+                    edit.path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_ref_edits(
+        &mut self,
+        ref_edits: Vec<RefEdit>,
+        renames: &[crate::lsp::manager::FileRenameOp],
+    ) -> io::Result<Vec<RefEdit>> {
+        let mut flipped = Vec::with_capacity(ref_edits.len());
+        let mut disk_written: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let mut changed_files = BTreeSet::new();
+        for edit in ref_edits {
+            let path = explorer::moved_path_for_undo(&edit.path, renames);
+            let open_dirty = self
+                .buffer_group(&path)
+                .and_then(|g| g.find_buffer_tab(&path).map(|i| g.editors[i].dirty));
+            if matches!(open_dirty, Some(true)) {
+                let text = String::from_utf8(edit.target.clone()).map_err(|_| {
+                    io::Error::other(format!("cannot decode {} as UTF-8", path.display()))
+                })?;
+                let applied = self
+                    .editor_layout
+                    .all_groups_mut(&mut self.editor)
+                    .find_map(|group| {
+                        let idx = group.find_buffer_tab(&path)?;
+                        let ed = &mut group.editors[idx];
+                        let normalized = text.replace("\r\n", "\n");
+                        let had_newline = ed.sends_final_newline();
+                        let end = if had_newline {
+                            (ed.lines.len(), 0)
+                        } else {
+                            let row = ed.lines.len().saturating_sub(1);
+                            (row, ed.lines[row].chars().count())
+                        };
+                        let (new_text, add_final_newline) =
+                            if !had_newline && normalized.ends_with('\n') && normalized.len() > 1 {
+                                (normalized[..normalized.len() - 1].to_string(), true)
+                            } else {
+                                (normalized, false)
+                            };
+                        let span = crate::widgets::editor::TextSpanEdit {
+                            start: (0, 0),
+                            end,
+                            new_text,
+                            utf16: false,
+                        };
+                        let count = ed.apply_span_edits(&[span]);
+                        if add_final_newline {
+                            ed.set_final_newline(true);
+                        }
+                        Some(count)
+                    });
+                if applied.is_none() {
+                    return Err(io::Error::other(format!(
+                        "{} disappeared during reference update",
+                        path.display()
+                    )));
+                }
+            } else {
+                if let Err(err) = crate::prefs::replace_file_contents(&path, &edit.target) {
+                    for (prev_path, prev_bytes) in disk_written.into_iter().rev() {
+                        let _ = crate::prefs::replace_file_contents(&prev_path, &prev_bytes);
+                    }
+                    return Err(err.error);
+                }
+                disk_written.push((path.clone(), edit.current.clone()));
+                changed_files.insert(path.clone());
+            }
+            flipped.push(edit.flipped(path));
+        }
+        if !changed_files.is_empty() {
+            let paths = changed_files.iter().map(PathBuf::as_path).collect();
+            let mut reloaded = Vec::new();
+            for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+                reloaded.extend(group.reload_paths_after_internal_write(&paths, &|_| false));
+            }
+            self.fs_watch.sync_reloaded_file_mtimes(&reloaded);
+            self.forward_disk_changes_to_lsp(&fs_watch::FsDrain {
+                changed_files,
+                ..Default::default()
+            });
+        }
+        self.sync_symbol_views();
+        Ok(flipped)
+    }
+
     pub(super) fn undo_explorer_op(&mut self) {
         let Some(op) = self.explorer_undo.undo.back() else {
             self.status = String::from("Nothing to undo");
@@ -343,6 +637,7 @@ impl App {
             Operation {
                 label: "Delete",
                 steps,
+                ref_edits: Vec::new(),
             },
             Direction::Forward,
         );
@@ -356,7 +651,7 @@ impl App {
                 .map(|p| {
                     fs::create_dir_all(dir)?;
                     let out = file_tree::unique_destination_in(dir, p);
-                    file_tree::move_exact(p, &out)?;
+                    let _ = file_tree::move_exact(p, &out)?;
                     Ok(TrashReceipt::at(out, None))
                 })
                 .collect();
@@ -377,7 +672,10 @@ impl App {
             Direction::Undo => "Undo",
             Direction::Redo => "Redo",
         };
-        if let Err(e) = op.check() {
+        if let Err(e) = op
+            .check()
+            .and_then(|()| self.check_ref_edits(&op.ref_edits))
+        {
             self.status = format!("{verb} failed: {e}");
             match direction {
                 Direction::Undo => self.explorer_undo.undo.push_back(op),
@@ -386,7 +684,11 @@ impl App {
             }
             return;
         }
-        let Operation { label, steps } = op;
+        let Operation {
+            label,
+            steps,
+            ref_edits,
+        } = op;
         let paths: Vec<_> = steps
             .iter()
             .filter_map(|step| match step {
@@ -410,23 +712,52 @@ impl App {
         let mut unavailable = false;
         for step in steps {
             let outcome = match &step {
-                Step::Move(from, to) => file_tree::move_exact(&from.path, &to.path).map(|()| {
-                    self.rename_open_path_everywhere(&from.path, &to.path);
-                    self.rename_review_boxes_path(&from.path, &to.path);
-                    crate::history::move_path(&self.history_root, &from.path, &to.path);
-                    renames.push(crate::lsp::manager::FileRenameOp {
-                        old: from.path.clone(),
-                        new: to.path.clone(),
-                        is_dir: to.path.is_dir(),
-                    });
-                    affected.extend(from.path.parent().map(Path::to_owned));
-                    affected.extend(to.path.parent().map(Path::to_owned));
-                    select.push(to.path.clone());
-                    Step::Move(
-                        Entry::new(to.path.clone()),
-                        Destination::new(from.path.clone()),
-                    )
-                }),
+                Step::Move {
+                    from,
+                    to,
+                    prior_stamp,
+                    prior_trash_stamp,
+                } => {
+                    let next_prior = from.stamp.clone();
+                    let next_prior_trash = next_prior
+                        .as_ref()
+                        .filter(|s| s.kind.is_dir())
+                        .and_then(|_| Stamp::for_trash(&from.path).ok());
+                    file_tree::move_exact(&from.path, &to.path).map(|kind| {
+                        if kind == file_tree::MoveKind::Copied {
+                            let new_stamp = Stamp::read(&to.path).ok();
+                            let new_trash_stamp = new_stamp
+                                .as_ref()
+                                .filter(|s| s.kind.is_dir())
+                                .and_then(|_| Stamp::for_trash(&to.path).ok());
+                            self.explorer_undo.reconcile_cross_device_move(
+                                direction,
+                                &to.path,
+                                prior_stamp.as_ref(),
+                                prior_trash_stamp.as_ref(),
+                                new_stamp.as_ref(),
+                                new_trash_stamp.as_ref(),
+                            );
+                        }
+                        self.rename_open_path_everywhere(&from.path, &to.path);
+                        self.rename_review_boxes_path(&from.path, &to.path);
+                        crate::history::move_path(&self.history_root, &from.path, &to.path);
+                        renames.push(crate::lsp::manager::FileRenameOp {
+                            old: from.path.clone(),
+                            new: to.path.clone(),
+                            is_dir: to.path.is_dir(),
+                        });
+                        affected.extend(from.path.parent().map(Path::to_owned));
+                        affected.extend(to.path.parent().map(Path::to_owned));
+                        select.push(to.path.clone());
+                        Step::Move {
+                            from: Entry::new(to.path.clone()),
+                            to: Destination::new(from.path.clone()),
+                            prior_stamp: next_prior,
+                            prior_trash_stamp: next_prior_trash,
+                        }
+                    })
+                }
                 Step::Trash(entry) => {
                     trashed
                         .next()
@@ -440,11 +771,14 @@ impl App {
                             Step::Restore(receipt, Destination::new(entry.path.clone()))
                         })
                 }
-                Step::Restore(receipt, to) => receipt.restore(&to.path).map(|()| {
-                    affected.extend(to.path.parent().map(Path::to_owned));
-                    select.push(to.path.clone());
-                    Step::Trash(Entry::created(to.path.clone()))
-                }),
+                Step::Restore(receipt, to) => to
+                    .check(None)
+                    .and_then(|()| receipt.restore(&to.path))
+                    .map(|()| {
+                        affected.extend(to.path.parent().map(Path::to_owned));
+                        select.push(to.path.clone());
+                        Step::Trash(Entry::created(to.path.clone()))
+                    }),
             };
             match outcome {
                 Ok(reverse) => inverse.push(reverse),
@@ -454,32 +788,46 @@ impl App {
                 }
             }
         }
+        let mut inverse_ref_edits = Vec::new();
+        let mut ref_edit_note = None;
+        if failure.is_none() && !ref_edits.is_empty() {
+            match self.apply_ref_edits(ref_edits, &renames) {
+                Ok(flipped) => {
+                    inverse_ref_edits = flipped;
+                }
+                Err(e) => {
+                    ref_edit_note = Some(format!("could not update references: {e}"));
+                }
+            }
+        }
         if !renames.is_empty()
             && let Some(lsp) = self.lsp.manager.as_mut()
         {
             lsp.did_rename_files(renames);
         }
         let count = inverse.len();
-        let history = &mut self.explorer_undo;
         if !remaining.is_empty() {
             let rest = Operation {
                 label,
                 steps: remaining,
+                ref_edits: Vec::new(),
             };
             match direction {
-                Direction::Undo => history.undo.push_back(rest),
-                Direction::Redo => history.redo.push_back(rest),
+                Direction::Undo => self.explorer_undo.undo.push_back(rest),
+                Direction::Redo => self.explorer_undo.redo.push_back(rest),
                 Direction::Forward => {}
             }
         }
         if count > 0 {
-            history.record_inverse(
-                direction,
-                Operation {
-                    label,
-                    steps: inverse,
-                },
-            );
+            let mut inverse_op = Operation {
+                label,
+                steps: inverse,
+                ref_edits: inverse_ref_edits,
+            };
+            if !inverse_op.ref_edits.is_empty() {
+                inverse_op.refresh_move_stamps();
+            }
+            self.explorer_undo.record_inverse(direction, inverse_op);
             self.sync_open_file_poll_mtime();
             self.tree
                 .refresh_dirs(&affected.into_iter().collect::<Vec<_>>());
@@ -501,6 +849,8 @@ impl App {
             } else {
                 format!("Moved {count} items to Trash")
             }
+        } else if let Some(note) = ref_edit_note {
+            format!("{verb} {label} complete; {note}")
         } else {
             format!("{verb} {label} complete")
         };

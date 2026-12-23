@@ -1441,6 +1441,26 @@ fn move_exact_refuses_an_occupied_path_or_dangling_link() {
         assert!(move_exact(&src, &dest).is_err());
         assert!(dest.is_symlink() && src.exists());
     }
+
+    // Cross-device staged move must refuse an occupied destination without
+    // truncating it or leaving staging files behind, and must succeed cleanly
+    // once the destination is free.
+    std::fs::remove_file(&dest).unwrap();
+    std::fs::write(&dest, "keep-me").unwrap();
+    assert!(move_exact_cross_device(&src, &dest).is_err());
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "keep-me");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".croft-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover stage files: {leftovers:?}");
+
+    std::fs::remove_file(&dest).unwrap();
+    move_exact_cross_device(&src, &dest).unwrap();
+    assert!(!src.exists());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "one");
 }
 
 /// #1174: `unique_destination_in` and `move_into` handle clean moves, collision
