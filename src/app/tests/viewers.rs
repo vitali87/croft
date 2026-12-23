@@ -333,6 +333,53 @@ fn media_file_opens_as_an_info_card_and_save_refuses() {
     assert!(e.hex.is_some(), "junk media falls to hex");
 }
 
+/// #1590: identify recordings by content even when renamed or larger than
+/// the editor buffer cap. TypeScript shares the transport stream suffix.
+#[test]
+fn media_magic_routes_renamed_files_and_preserves_typescript() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut e = crate::widgets::editor::Editor::new();
+    for (name, bytes) in [
+        ("movie", b"\x1a\x45\xdf\xa3\x84webm".as_slice()),
+        ("renamed.bin", b"OggS\0\0OpusHead"),
+        ("capture.mkv", b"\x1a\x45\xdf\xa3\x88matroska"),
+        ("music.oga", b"OggS\0\0\x01vorbis"),
+        ("track.aif", b"FORM\0\0\0\0AIFF"),
+        ("large.bin", b"RIFF\0\0\0\0AVI "),
+    ] {
+        let path = tmp.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        if name == "large.bin" {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(64 << 20)
+                .unwrap();
+        }
+        e.open(&path).unwrap();
+        assert!(
+            e.markdown_preview.as_ref().is_some_and(|md| md.media),
+            "{name}"
+        );
+        assert!(e.save_to_disk().is_err());
+    }
+    let ts = tmp.path().join("film.ts");
+    let mut data = vec![0; 188 * 3];
+    for i in [0, 188, 376] {
+        data[i] = 0x47;
+        data[i + 3] = 0x10;
+    }
+    std::fs::write(&ts, data).unwrap();
+    e.open(&ts).unwrap();
+    assert!(e.markdown_preview.as_ref().is_some_and(|md| md.media));
+    let source = tmp.path().join("source.ts");
+    std::fs::write(&source, "export const count = 42;").unwrap();
+    e.open(&source).unwrap();
+    assert!(e.markdown_preview.is_none() && e.hex.is_none());
+    assert_eq!(e.lines[0], "export const count = 42;");
+}
+
 /// #181 / #200 / #1979: `.docx` and Word 97-2003 `.doc` open as read-only
 /// rendered previews whose saves refuse, while HTML-named `.doc` falls back to
 /// text and truncated compound `.doc` falls back to hex.

@@ -273,7 +273,11 @@ impl Editor {
             }
             // Media (#183): header-probed info card; junk with a media
             // extension falls through to the binary path.
-            if crate::media::extension_is_media(ext) && self.open_media_preview(path).is_ok() {
+            // A TypeScript source must not pay for a media probe. Transport
+            // streams use the signature check below on the normal read.
+            let media_ext =
+                crate::media::extension_is_media(ext) && !ext.eq_ignore_ascii_case("ts");
+            if media_ext && self.open_media_preview(path).is_ok() {
                 return Ok(());
             }
             // SQLite (#182): by extension here, by magic below.
@@ -395,6 +399,14 @@ impl Editor {
             // BINARY file opens fine (#172). Only text — which the
             // editor genuinely must hold in memory — keeps the guard.
             let head = read_file_head(path)?;
+            if !self.force_text
+                && crate::media::has_media_magic(&head)
+                && self
+                    .open_media_preview_from_bytes(path, &head, meta.len())
+                    .is_ok()
+            {
+                return Ok(());
+            }
             // A gzip is judged by what it decompresses to, not by its own
             // size (#1469): a 60 MiB rotated log can hold far less than
             // the decompressed-size cap.
@@ -440,6 +452,14 @@ impl Editor {
             anyhow::bail!("File too large ({} bytes)", meta.len());
         }
         let bytes = std::fs::read(path)?;
+        if !self.force_text
+            && crate::media::has_media_magic(&bytes)
+            && self
+                .open_media_preview_from_bytes(path, &bytes, bytes.len() as u64)
+                .is_ok()
+        {
+            return Ok(());
+        }
         // Content routing (#174): the extension gave no answer, or lied
         // and fell through above. Try the sniffed kind's viewer; any
         // failure falls back to the text/binary path below, whose hex
