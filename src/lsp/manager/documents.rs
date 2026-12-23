@@ -482,8 +482,15 @@ impl WorkerState {
             self.change_doc_with_seq(path, text, edit_seq, epoch).await;
             return;
         }
-        self.open_untracked_doc_with_seq(path, text, edit_seq, epoch)
-            .await;
+        self.open_untracked_doc_with_seq(
+            path,
+            text,
+            edit_seq,
+            epoch,
+            cache_generation,
+            semantic_tokens_tx,
+        )
+        .await;
     }
 
     async fn open_untracked_doc_with_seq(
@@ -492,6 +499,8 @@ impl WorkerState {
         text: String,
         edit_seq: Option<u64>,
         epoch: u64,
+        cache_generation: Option<u64>,
+        semantic_tokens_tx: Option<&std_mpsc::Sender<SemanticTokensUpdate>>,
     ) {
         let Some(lang) = path_to_language(&path) else {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
@@ -647,7 +656,7 @@ impl WorkerState {
         if !self.docs.contains_key(&path) {
             if self.should_reopen_missing_doc(&path) {
                 self.reconcile_eslint().await;
-                self.open_untracked_doc_with_seq(path, text, edit_seq, epoch)
+                self.open_untracked_doc_with_seq(path, text, edit_seq, epoch, None, None)
                     .await;
                 return;
             }
@@ -772,6 +781,9 @@ impl WorkerState {
         epoch: u64,
     ) {
         let Some(doc) = self.docs.get(&path) else {
+            if self.should_reopen_missing_doc(&path) {
+                self.restarts.restarted.store(true, Ordering::Relaxed);
+            }
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };

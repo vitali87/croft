@@ -21633,7 +21633,7 @@ fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_
     // Single-row selection replacement stays eligible for single-line patch.
     ed.lines = vec!["alpha".into(), "bravo".into(), "charlie".into()];
     let seq_single_sel = ed.edit_seq;
-    ed.selection = Some(Selection {
+    ed.selection = Some(EditorSelection {
         anchor: (0, 1),
         head: (0, 4),
     });
@@ -21646,7 +21646,7 @@ fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_
     // Multiline selection replacement MUST invalidate single-line patch even
     // when more than one line remains in the buffer.
     let seq_multi_sel = ed.edit_seq;
-    ed.selection = Some(Selection {
+    ed.selection = Some(EditorSelection {
         anchor: (0, 1),
         head: (1, 2),
     });
