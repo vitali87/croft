@@ -18,6 +18,7 @@ impl FileTree {
             expanded: true,
             loaded: false,
             folded: 0,
+            symlink: None,
         }];
         self.selected = 0;
         self.scroll = 0;
@@ -62,6 +63,7 @@ impl FileTree {
             expanded: true,
             loaded: false,
             folded: 0,
+            symlink: None,
         });
         let idx = self.nodes.len() - 1;
         self.load_children(idx);

@@ -29,6 +29,7 @@ pub const RUNNER_THREAD: &str = "test-runner";
 mod commands;
 mod control;
 mod coverage;
+pub(crate) use coverage::refresh_coverage_install;
 mod discovery;
 mod go_and_codeql;
 mod handle;
@@ -114,6 +115,8 @@ pub enum TestRequest {
 pub enum TestResponse {
     Started(Activity),
     Case(TestCase),
+    /// A failure from this run, matched by its full test name.
+    Failure(String, crate::testing::failure_site::Failure),
     /// A cargo build-status line (e.g. "Compiling ratatui v0.29") to show as
     /// live progress while the test binary compiles, so a multi-minute
     /// discovery doesn't look frozen behind a static "Discovering tests".

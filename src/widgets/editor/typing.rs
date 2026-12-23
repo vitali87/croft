@@ -548,6 +548,10 @@ impl Editor {
     /// text. Pasting a loop into a nested Python block left its body at the
     /// clipboard's absolute indentation, outside the block.
     pub fn paste_str(&mut self, s: &str, reindent: bool) {
+        if self.snippet_active() && self.has_multi_cursor() {
+            self.multi_insert_str(s);
+            return;
+        }
         let text = normalize_newlines(s);
         let (sr, sc) = match self.selection.filter(|sel| sel.has_area()) {
             Some(sel) => sel.normalised().0,
@@ -605,6 +609,15 @@ impl Editor {
     /// the step of the edit that accepted it (#928).
     pub fn insert_str_as_in(&mut self, s: &str, seat: crate::provenance::Seat, group: Option<u64>) {
         let text = normalize_newlines(s);
+        self.pin_on_edit();
+        self.push_undo_step(EditKind::Paste, group);
+        self.insert_text_raw(&text, seat);
+        self.recompute_highlights();
+    }
+
+    /// Paste normalized text at one selection. The caller records undo and
+    /// updates highlighting once for the entire edit, including mirrors.
+    pub(super) fn insert_text_raw(&mut self, text: &str, seat: crate::provenance::Seat) {
         // The span a one-line insert replaces, for the tracked auto-closers
         // (#986): text pasted inside an auto-closed pair keeps its closer
         // one to type over, as a typed character does.
@@ -617,8 +630,6 @@ impl Editor {
             None => Some((self.cursor_row, self.cursor_col, 0)),
         }
         .filter(|_| !text.contains('\n'));
-        self.pin_on_edit();
-        self.push_undo_step(EditKind::Paste, group);
         // A selection is deleted FIRST, and the map has to learn about that
         // deletion separately: without this, the lines below a multi-line
         // selection keep their old indices while the buffer's lines shift up,
@@ -648,7 +659,7 @@ impl Editor {
             let row = self.cursor_row.min(self.lines.len() - 1);
             let byte = self.byte_index(row, self.cursor_col);
             if !text.contains('\n') {
-                self.lines[row].insert_str(byte, &text);
+                self.lines[row].insert_str(byte, text);
                 self.cursor_col += if text.is_ascii() {
                     text.len()
                 } else {
@@ -712,7 +723,6 @@ impl Editor {
         // an argument about arithmetic: cheap, and it holds across every path
         // into this function at once instead of one proof per path.
         self.provenance.truncate(self.lines.len());
-        self.recompute_highlights();
     }
 
     pub(super) fn insert_char_raw(&mut self, c: char) {

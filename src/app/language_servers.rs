@@ -22,6 +22,8 @@ mod rename;
 mod rust_analyzer;
 mod selection;
 mod semantic;
+mod server_edits;
+pub(super) use server_edits::{EditOrigin, LspAnswer};
 mod sync;
 mod typing;
 mod workspace_edits;

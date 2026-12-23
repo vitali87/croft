@@ -40,7 +40,7 @@ pub(super) fn run_all_with(runner: Runner, root: &Path, tx: &EpochTx) -> bool {
         ),
         Runner::Jest => {
             let cmd = js_cmd(root, "jest", &["--json"]);
-            run_streaming(tx, cmd, |line| parse_jest_json(root, line))
+            run_jest(tx, root, cmd)
         }
         Runner::Cargo => {
             let cmd = cargo_cmd(root, &["test", "--no-fail-fast", "--color=never"]);
@@ -268,7 +268,7 @@ pub(super) fn run_one_case(root: &Path, tx: &EpochTx, runner: Runner, name: &str
         Runner::Vitest => run_vitest(tx, root, &vitest_one_args(name)),
         Runner::Jest => {
             let cmd = js_cmd(root, "jest", &jest_one_args(name));
-            run_streaming(tx, cmd, |line| parse_jest_json(root, line))
+            run_jest(tx, root, cmd)
         }
         Runner::Cargo => {
             let mut args = cargo_one_args(name);
@@ -350,7 +350,7 @@ pub(super) fn run_filter_in(
             let scoped = scope_js_pattern(root, pattern, file, suite);
             let pat = scoped.as_deref().unwrap_or(pattern);
             let cmd = js_cmd(root, "jest", &jest_filter_args(pat, suite));
-            run_streaming(tx, cmd, |line| parse_jest_json(root, line))
+            run_jest(tx, root, cmd)
         }
         Runner::Cargo => {
             let anchored;

@@ -220,6 +220,195 @@ fn replacing_an_outer_placeholder_drops_the_stops_nested_in_it() {
     assert_eq!(e.selection_text(), "x");
 }
 
+/// #914: repeated tab stops mirror live via multi-cursor across same-line and
+/// multi-line occurrences, keep later stop offsets exact, support bare repeats
+/// inheriting the placeholder default, and collapse mirror carets on Tab/Esc.
+#[test]
+fn snippet_repeated_stops_mirror_live_and_shift_later_stops() {
+    // 1. Same-line repeated placeholder + following stops (`<div class="box">hi</div>`).
+    let mut e = editor_with("");
+    e.expand_snippet("<${1:div} class=\"${2:box}\">${3:hi}</$1>$0", 0);
+    assert_eq!(e.lines[0], "<div class=\"box\">hi</div>");
+    assert!(e.has_multi_cursor(), "repeated $1 places a mirror caret");
+    assert_eq!(e.selection_text(), "div");
+    for c in "section".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "<section class=\"box\">hi</section>");
+    assert!(e.snippet_next(), "advance to $2");
+    assert!(!e.has_multi_cursor(), "single $2 collapses mirror carets");
+    assert_eq!(e.selection_text(), "box");
+    e.insert_str("card");
+    assert!(e.snippet_next(), "advance to $3");
+    assert_eq!(e.selection_text(), "hi");
+    e.insert_str("hello");
+    assert!(e.snippet_next(), "advance to $0");
+    assert_eq!(e.lines[0], "<section class=\"card\">hello</section>");
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 37));
+    assert!(!e.snippet_active());
+
+    // 2. Multi-line repeated stop with indentation + paste into mirrors + Esc cancel.
+    let mut e = editor_with("    ");
+    (e.cursor_row, e.cursor_col) = (0, 4);
+    e.expand_snippet("if ${1:cond}:\n\tprint($1)\n\t$2", 0);
+    assert_eq!(
+        e.lines,
+        vec!["    if cond:", "        print(cond)", "        "]
+    );
+    assert!(e.has_multi_cursor());
+    e.paste_str("ready", false);
+    assert_eq!(
+        e.lines,
+        vec!["    if ready:", "        print(ready)", "        "]
+    );
+    assert!(e.snippet_next(), "advance to $2 on line 2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 8));
+
+    // 3. Repeated final stop without `$0` gets implicit `$0` so Tab exits cleanly.
+    let mut e = editor_with("");
+    e.expand_snippet("$1 = $1", 0);
+    assert!(e.has_multi_cursor());
+    assert!(e.snippet_active());
+    for c in "val".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "val = val");
+    assert!(e.snippet_next());
+    assert!(!e.has_multi_cursor());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 9));
+    assert!(!e.snippet_active());
+
+    // 4. Cancelling a snippet while on a mirrored stop collapses its mirror carets.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x} = ${1:x} + 1", 0);
+    assert!(e.has_multi_cursor());
+    e.cancel_snippet();
+    assert!(!e.snippet_active());
+    assert!(!e.has_multi_cursor());
+
+    // 5. $TM_CURRENT_WORD resolves the word under or right before the caret.
+    let mut e = editor_with("total");
+    (e.cursor_row, e.cursor_col) = (0, 5);
+    e.expand_snippet(" -> $TM_CURRENT_WORD", 0);
+    assert_eq!(e.lines[0], "total -> total");
+
+    // 6. Clearing adjacent mirror placeholders (`${1:x}$1 ${2:next}`) keeps
+    // both logical occurrences alive for subsequent typing and Tab navigation.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    assert_eq!(e.lines[0], "xx next");
+    assert!(e.has_multi_cursor());
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.has_multi_cursor(), "coincident mirror caret preserved");
+    // Extra backspace at empty start stays a no-op and keeps both occurrences.
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    for c in "ab".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "abab next");
+    assert!(e.snippet_next(), "Tab still advances to $2");
+    assert!(!e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "next");
+
+    // Backspace then immediate Tab (leaving $1 empty) also reaches $2.
+    let mut e = editor_with("");
+    e.expand_snippet("${1:x}$1 ${2:next}", 0);
+    e.multi_backspace();
+    assert_eq!(e.lines[0], " next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+
+    // Initially empty adjacent mirrors (`$1$1 ${2:next}`) mirror typing and Tab.
+    let mut e = editor_with("");
+    e.expand_snippet("$1$1 ${2:next}", 0);
+    assert!(e.has_multi_cursor());
+    for c in "hi".chars() {
+        e.multi_insert_char(c);
+    }
+    assert_eq!(e.lines[0], "hihi next");
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+#[test]
+fn snippet_mirrors_preserve_surrounding_punctuation() {
+    let mut e = editor_with("");
+    e.auto_close_pairs = true;
+    e.expand_snippet("f(${1:x}) = $1; ${2:next}", 0);
+    e.multi_delete_forward();
+    e.multi_backspace();
+    e.multi_delete_forward();
+    assert_eq!(e.lines, ["f() = ; next"]);
+    e.multi_insert_char('(');
+    assert_eq!(e.lines, ["f(() = (; next"]);
+    e.multi_backspace();
+    e.multi_insert_char('z');
+    assert_eq!(e.lines, ["f(z) = z; next"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "next");
+}
+
+/// A multiline paste changes the row and column of every following stop.
+#[test]
+fn snippet_mirrors_multiline_paste_and_undo_as_one_edit() {
+    let mut e = editor_with("");
+    e.expand_snippet("let ${1:x} = $1; ${2:end}$0", 0);
+    e.paste_str("α\r\nβ", false);
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "end");
+    assert_eq!((e.cursor_row, e.cursor_col), (2, 6));
+    assert!(e.snippet_next());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["let x = x; end"]);
+    assert!(e.redo());
+    assert_eq!(e.lines, ["let α", "β = α", "β; end"]);
+}
+
+/// Skipping an outer stop visits its mirrored inner stops. Overwriting it
+/// discards every nested selection, leaving the next independent stop.
+#[test]
+fn snippet_nested_mirrors_follow_skips_and_replacements() {
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    assert_eq!(e.lines, ["box(x) box(x) done"]);
+    assert!(e.snippet_next());
+    assert!(e.has_multi_cursor());
+    assert_eq!(e.selection_text(), "x");
+    e.multi_insert_char('名');
+    e.multi_insert_char('前');
+    assert_eq!(e.lines, ["box(名前) box(名前) done"]);
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    let mut e = editor_with("");
+    e.expand_snippet("${1:box(${2:x})} $1 ${3:done}$0", 0);
+    e.multi_insert_char('n');
+    assert!(e.snippet_next());
+    assert_eq!(e.selection_text(), "done");
+    assert_eq!(e.lines, ["n n done"]);
+    assert!(!e.has_multi_cursor());
+}
+
+#[test]
+fn snippet_mirrors_selected_text_at_the_beginning_of_the_replaced_range() {
+    let mut e = editor_with("a 🎯 b");
+    e.selection = Some(EditorSelection {
+        anchor: (0, 2),
+        head: (0, 3),
+    });
+    e.cursor_col = 3;
+    e.expand_snippet("${1:$TM_SELECTED_TEXT}/$1$0", 0);
+    assert_eq!(e.lines, ["a 🎯/🎯 b"]);
+    assert_eq!(e.selection_text(), "🎯");
+    e.multi_insert_char('x');
+    assert_eq!(e.lines, ["a x/x b"]);
+    assert!(e.snippet_next());
+    assert_eq!((e.cursor_row, e.cursor_col), (0, 5));
+}
+
 /// On-type formatting (#254) keys off real keystrokes only: the typed
 /// paths (`insert_char`, auto-pairs included, and `insert_newline`)
 /// record the trigger, while paste/snippet insertion through
@@ -3815,23 +4004,160 @@ fn a_wide_glyph_that_would_straddle_the_cell_edge_is_left_out() {
 }
 
 #[test]
-fn oversized_csv_keeps_its_size_refusal_instead_of_silently_opening() {
-    // #188 review: the parse-failure fallthrough must not swallow
-    // the sheet viewer's SIZE refusal — pre-#174 an over-cap CSV
-    // errored loudly, and rerouting it into the text/binary path
-    // silently bypassed the cap.
+fn oversized_csv_falls_back_with_explicit_note_while_oversized_xlsx_refuses() {
+    // #1003: plain-text CSV/TSV files between the 25 MB grid cap and the 50 MB
+    // text cap open as text with an explicit status note rather than dead-ending;
+    // binary files wearing .csv open in hex with the cap note, and binary
+    // workbooks (.xlsx) still keep their hard size refusal.
     let tmp = tempfile::tempdir().unwrap();
-    let p = tmp.path().join("big.csv");
-    let f = std::fs::File::create(&p).unwrap();
-    f.set_len(26 * 1024 * 1024).unwrap(); // sparse: over the 25MB cap
-    drop(f);
+
+    // 1. Plain-text CSV past CSV_BYTES_CAP opens in text editor with note.
+    let txt_csv = tmp.path().join("sales.csv");
+    {
+        use std::io::Write as _;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&txt_csv).unwrap());
+        let line = b"1,2026-01-01,customer_name,sku_12345,10,99.95\n";
+        let mut written = 0u64;
+        while written <= crate::sheet::CSV_BYTES_CAP {
+            w.write_all(line).unwrap();
+            written += line.len() as u64;
+        }
+        w.flush().unwrap();
+    }
     let mut e = Editor::new();
-    let err = e.open(&p).unwrap_err().to_string();
+    e.open(&txt_csv).unwrap();
+    assert!(e.sheet.is_none() && e.hex.is_none());
+    assert!(
+        e.status.contains("as text: CSV over 25 MB grid limit"),
+        "expected explicit text fallback note: {}",
+        e.status
+    );
+    assert!(e.lines[0].starts_with("1,2026-01-01"));
+
+    // 2. Binary/NUL-padded .csv past CSV_BYTES_CAP opens in hex with cap note.
+    let bin_csv = tmp.path().join("sparse.csv");
+    let f = std::fs::File::create(&bin_csv).unwrap();
+    f.set_len(26 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut e_bin = Editor::new();
+    e_bin.open(&bin_csv).unwrap();
+    assert!(e_bin.sheet.is_none() && e_bin.hex.is_some());
+    assert!(
+        e_bin.status.contains("CSV/TSV too large"),
+        "hex fallback must carry cap note: {}",
+        e_bin.status
+    );
+
+    // 3. Oversized .xlsx still errors loudly.
+    let big_xlsx = tmp.path().join("huge.xlsx");
+    let f = std::fs::File::create(&big_xlsx).unwrap();
+    f.set_len(51 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut e_xlsx = Editor::new();
+    let err = e_xlsx.open(&big_xlsx).unwrap_err().to_string();
     assert!(
         err.contains("too large"),
-        "size refusal must surface: {err}"
+        "xlsx keeps the size refusal: {err}"
     );
-    assert!(e.sheet.is_none() && e.hex.is_none());
+}
+
+/// #1003: a cell edit survives hot exit without changing the quoted
+/// bytes of its neighbours or the original delimiter and line endings.
+#[test]
+fn csv_european_edit_and_backup_preserve_untouched_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("kunden.csv");
+    let prefix = "\u{feff}sep=;\r\nName;Stadt;Betrag\r\n\"Müller; Hans\";Berlin;\"1.234,50\"\r\n\"Schmidt, Anna\";München;\"99,00\"\r\n";
+    std::fs::write(&path, format!("{prefix}Klein;Hamburg;\"12,30\"\r\n")).unwrap();
+    let mut e = Editor::new();
+    e.open(&path).unwrap();
+    let view = e.sheet.as_mut().unwrap();
+    assert_eq!(view.sheets[0].cell(2, 2), "12,30");
+    view.sheets[0].set_cell(2, 2, "12,40".into());
+    view.dirty = true;
+    let (text, cells) = e.sheet_backup().unwrap();
+    let mut restored = Editor::new();
+    restored.open(&path).unwrap();
+    restored.restore_sheet_edits(text.as_deref(), &cells, false);
+    assert_eq!(
+        restored.sheet.as_ref().unwrap().sheets[0].cell(2, 2),
+        "12,40"
+    );
+    restored.sheet_save(false, true).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(prefix), "{saved:?}");
+    let reopened = crate::sheet::open_sheet(&path).unwrap();
+    assert_eq!(reopened.sheets[0].cell(2, 2), "12,40");
+
+    // Replacing the disk file with a comma CSV before recovery must still
+    // parse the semicolon backup using its own BOM, sep=, and delimiter.
+    std::fs::write(&path, "a,b\n1,2\n").unwrap();
+    let mut replaced = Editor::new();
+    replaced.open(&path).unwrap();
+    assert_eq!(replaced.sheet.as_ref().unwrap().delim, b',');
+    replaced.restore_sheet_edits(text.as_deref(), &cells, false);
+    let rview = replaced.sheet.as_ref().unwrap();
+    assert_eq!(rview.delim, b';');
+    assert!(rview.has_utf8_bom);
+    assert_eq!(rview.sep_header.as_deref(), Some("sep=;"));
+    assert_eq!(rview.sheets[0].headers, ["Name", "Stadt", "Betrag"]);
+    assert_eq!(rview.sheets[0].cell(2, 2), "12,40");
+
+    // Same when the semicolon backup had no `sep=` directive (pure sniffed `;`).
+    let plain_path = tmp.path().join("plain_semi.csv");
+    std::fs::write(&plain_path, "Item;Price\nBolt;1,23\nNut;2,34\n").unwrap();
+    let mut e2 = Editor::new();
+    e2.open(&plain_path).unwrap();
+    let v2 = e2.sheet.as_mut().unwrap();
+    v2.sheets[0].set_cell(0, 1, "1,99".into());
+    v2.dirty = true;
+    let (text2, cells2) = e2.sheet_backup().unwrap();
+    std::fs::write(&plain_path, "x,y\n9,8\n").unwrap();
+    let mut r2 = Editor::new();
+    r2.open(&plain_path).unwrap();
+    assert_eq!(r2.sheet.as_ref().unwrap().delim, b',');
+    r2.restore_sheet_edits(text2.as_deref(), &cells2, false);
+    let rv2 = r2.sheet.as_ref().unwrap();
+    assert_eq!(rv2.delim, b';');
+    assert!(!rv2.has_utf8_bom);
+    assert_eq!(rv2.sep_header, None);
+    assert_eq!(rv2.sheets[0].headers, ["Item", "Price"]);
+    assert_eq!(rv2.sheets[0].cell(0, 1), "1,99");
+}
+
+/// #1003: embedded newlines/tabs show visibly in cells and the selected cell's
+/// full value appears in the sheet status bar.
+#[test]
+fn sheet_status_bar_shows_selected_multiline_cell_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("quoted.csv");
+    std::fs::write(&p, "id,name,comment\n2,Ann,\"multi\nline\tnote\"\n").unwrap();
+    let mut e = Editor::new();
+    e.open(&p).unwrap();
+    let view = e.sheet.as_mut().unwrap();
+    view.sheets[0].cur_row = 0;
+    view.sheets[0].cur_col = 2;
+    let area = Rect::new(0, 0, 80, 6);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    render_sheet(
+        view,
+        Some(&p),
+        area,
+        &mut buf,
+        Color::Reset,
+        crate::theme::Theme::default(),
+    );
+    let row = |y: u16| -> String { (0..area.width).map(|x| buf[(x, y)].symbol()).collect() };
+    assert!(
+        row(2).contains("multi\u{23ce}line\u{2192}note"),
+        "grid cell shows visible markers: {}",
+        row(2)
+    );
+    assert!(
+        row(5).contains("comment: multi\u{23ce}line\u{2192}note"),
+        "status bar shows selected cell full value: {}",
+        row(5)
+    );
 }
 
 #[test]
@@ -17208,6 +17534,34 @@ fn landed_syntax_and_semantic_passes_hold_no_spare_capacity() {
     }
 }
 
+/// #850: crossing the size boundary skips the wait even if the previous
+/// pass was fast. Check the handoff itself, independent of machine speed.
+#[test]
+fn large_edits_leave_highlighting_to_the_worker_after_a_fast_pass() {
+    let mut text = String::from("fn main() { let s = \"(x)\"; }\n// [ignored] ");
+    text.push_str(&"a".repeat(HIGHLIGHT_ASYNC_MIN_BYTES - 1 - text.len()));
+    let mut e = editor_with(&text);
+    e.set_language(Some(LangKind::Rust));
+    let before = e.highlight_generation();
+    e.highlight_budget = Some(std::time::Duration::from_secs(10));
+    e.highlight_cost = std::time::Duration::ZERO;
+    e.cursor_col = 3;
+    e.insert_char('x');
+    assert!(e.highlight_pending());
+    assert_eq!(e.highlight_generation(), before);
+    e.insert_char('y');
+    assert_eq!(e.highlight_generation(), before);
+    e.await_highlight_pass(None);
+    assert!(!e.highlight_pending());
+    assert!(e.protected_current);
+
+    let mut fresh = editor_with(&e.lines.join("\n"));
+    fresh.set_language(Some(LangKind::Rust));
+    assert_eq!(span_tuples(&e.highlights), span_tuples(&fresh.highlights));
+    assert_eq!(e.bracket_colors, fresh.bracket_colors);
+    assert_eq!(e.protected_ranges, fresh.protected_ranges);
+}
+
 /// Async highlight passes coalesce edits made mid-pass into one follow-up pass,
 /// carry spans in the interim, and drop passes for a language the buffer left.
 #[test]
@@ -17340,6 +17694,7 @@ fn random_edits_keep_carried_colors_sound_and_settle_on_a_fresh_pass() {
             "{kind:?}: settled colors are a whole-buffer pass's"
         );
         assert_eq!(e.bracket_colors, fresh.bracket_colors, "{kind:?}");
+        assert_eq!(e.protected_ranges, fresh.protected_ranges, "{kind:?}");
     }
 }
 
@@ -18556,6 +18911,87 @@ fn editorconfig_save_final_newline_empty_idempotent_and_undo() {
     assert_eq!(ue.lines, ["one"], "second undo removes the typing");
 }
 
+/// #992: adding, editing, or deleting `.editorconfig` after a file is already
+/// open reaches that buffer on refresh and on save, while explicit status-bar
+/// overrides (`set_indent_style`, `set_line_ending`) remain above it.
+#[test]
+fn editorconfig_refreshes_for_already_open_buffers_on_refresh_and_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shop = tmp.path().join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let cart = shop.join("cart.py");
+    std::fs::write(&cart, "def total():\n    return 1\n").unwrap();
+
+    let mut e = Editor::new();
+    e.open(&cart).unwrap();
+    assert_eq!(e.indent_style().label(), "Spaces: 4");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Add `.editorconfig` after the file is already open.
+    let ec = tmp.path().join(".editorconfig");
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 2\n",
+    )
+    .unwrap();
+
+    // Refresh updates indent and EOL without reopening.
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.indent_style().label(), "Spaces: 2");
+    assert_eq!(e.eol, LineEnding::Crlf);
+    assert!(
+        !e.refresh_editorconfig(),
+        "second refresh with no disk change is a no-op"
+    );
+
+    // Save re-resolves even without a prior manual refresh call.
+    let mut e2 = Editor::new();
+    e2.open(&cart).unwrap();
+    std::fs::write(
+        &ec,
+        "root = true\n[*]\ntrim_trailing_whitespace = true\ninsert_final_newline = true\nend_of_line = crlf\n[*.py]\nindent_style = space\nindent_size = 3\n",
+    )
+    .unwrap();
+    e2.lines = vec!["sku = 1   ".to_string(), "next = 2".to_string()];
+    e2.final_newline = false;
+    e2.cursor_row = 1;
+    e2.cursor_col = 0;
+    e2.save_to_disk().unwrap();
+    assert_eq!(e2.indent_style().label(), "Spaces: 3");
+    assert_eq!(e2.eol, LineEnding::Crlf);
+    assert_eq!(
+        std::fs::read(&cart).unwrap(),
+        b"sku = 1\r\nnext = 2\r\n",
+        "save must apply freshly edited trim, final newline, and end_of_line"
+    );
+
+    // Until the file is saved, removing the rule restores the original EOL.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e.refresh_editorconfig());
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Explicit status-bar overrides outrank `.editorconfig` across refreshes.
+    e.set_indent_style(IndentStyle {
+        width: 8,
+        use_spaces: false,
+    });
+    e.set_line_ending(LineEnding::Lf);
+    std::fs::write(
+        &ec,
+        "root = true\n[*.py]\nindent_size = 2\nend_of_line = crlf\n",
+    )
+    .unwrap();
+    e.refresh_editorconfig();
+    assert_eq!(e.indent_style().label(), "Tab Size: 8");
+    assert_eq!(e.eol, LineEnding::Lf);
+
+    // Deleting `.editorconfig` restores detected indent and detected EOL on tabs without overrides.
+    std::fs::remove_file(&ec).unwrap();
+    assert!(e2.refresh_editorconfig());
+    assert_eq!(e2.indent_style().label(), "Spaces: 4");
+    assert_eq!(e2.eol, LineEnding::Crlf, "honor the last successful save");
+}
+
 // ---- Trim Final Newlines (files.trimFinalNewlines) ----
 
 /// `trim_final_newlines` strips trailing blank lines, keeps at least one line
@@ -19676,7 +20112,7 @@ fn every_route_opens_the_view_it_opens_today() {
         r#"pic.svg: [] Opened <dir>/pic.svg"#,
         r#"data.csv: ["sheet"] Opened <dir>/data.csv (CSV)"#,
         r#"data.xlsx: [] Opened <dir>/data.xlsx"#,
-        r#"big.csv: error: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
+        r#"big.csv: ["hex"] Opened <dir>/big.csv in the hex viewer: Spreadsheet open failed: CSV/TSV too large (26214401 bytes)"#,
         r#"book: ["sheet"] Opened <dir>/book (XLSX)"#,
         r#"big.zip: ["hex"] Opened <dir>/big.zip in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,
         r#"bundle: ["hex"] Opened <dir>/bundle in the hex viewer: Archive open failed: zip too large to list (8388609 bytes)"#,

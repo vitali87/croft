@@ -334,6 +334,8 @@ pub enum DebugRowKind {
     /// coloured by type.
     Variable {
         reference: i64,
+        /// Container that supplied this row. A leaf's own reference is zero.
+        parent_ref: i64,
         expandable: bool,
         expanded: bool,
         name: String,
@@ -346,7 +348,8 @@ pub enum DebugRowKind {
     /// A watch expression (#112). `available` false renders `<not available>`
     /// (the adapter rejected it); `changed` highlights a value that differs
     /// from the previous stop; `pending` shows a placeholder until the
-    /// evaluate response lands.
+    /// evaluate response lands; `reference > 0` (`expandable`) draws a chevron
+    /// and expands its children like a variable (#1405).
     Watch {
         /// Index into the App's expression list — carried IN the row so the
         /// remove `✕` maps to the right expression even when `debug_scroll`
@@ -358,6 +361,16 @@ pub enum DebugRowKind {
         available: bool,
         changed: bool,
         pending: bool,
+        reference: i64,
+        expandable: bool,
+        expanded: bool,
+    },
+    /// An expandable structured REPL evaluation result in the Debug Console (#1405).
+    ReplResult {
+        reference: i64,
+        expanded: bool,
+        expression: String,
+        value: String,
     },
     /// The trailing "+ Add Expression" affordance row of the WATCH section.
     WatchAdd,
@@ -409,6 +422,7 @@ enum RowKey<'a> {
     Scope(&'a str, usize),
     Variable(&'a str, Option<&'a str>, u8),
     Watch(&'a str),
+    ReplResult(&'a str, i64),
     WatchAdd,
     Breakpoint(&'a std::path::Path, usize),
 }
@@ -426,6 +440,11 @@ fn row_key(row: &DebugRow) -> RowKey<'_> {
             ..
         } => RowKey::Variable(name, evaluate_name.as_deref(), row.indent),
         K::Watch { expression, .. } => RowKey::Watch(expression),
+        K::ReplResult {
+            expression,
+            reference,
+            ..
+        } => RowKey::ReplResult(expression, *reference),
         K::WatchAdd => RowKey::WatchAdd,
         K::Breakpoint { path, line, .. } => RowKey::Breakpoint(path, *line),
     }
@@ -559,6 +578,9 @@ pub struct RunDebugPanel {
     /// against it: the screen shows it until the next frame, while a key or
     /// wheel step read in the same burst has already moved `debug_scroll`.
     pub last_debug_scroll: usize,
+    /// Changes only when a rebuilt row is actually painted. A stationary
+    /// pointer can now be over a different object or an updated value.
+    pub(crate) hint_revision: u64,
     /// The tree's scrollbar lane, empty while the rows fit (#962).
     pub last_scrollbar: Rect,
     /// The rows those were, when a rebuild has replaced them since (#2751):
@@ -616,6 +638,7 @@ impl RunDebugPanel {
             last_debug_row_y0: 0,
             last_debug_rows_shown: 0,
             last_debug_scroll: 0,
+            hint_revision: 0,
             last_scrollbar: Rect::default(),
             replaced_debug_rows: None,
             console_tail: Vec::new(),
@@ -1113,7 +1136,13 @@ impl RunDebugPanel {
             .min(self.debug_rows.len().saturating_sub(rows_area_h));
         self.scroll_row_cursor_into_view();
         self.last_debug_scroll = self.debug_scroll;
-        self.replaced_debug_rows = None;
+        if self
+            .replaced_debug_rows
+            .take()
+            .is_some_and(|old| old != self.debug_rows)
+        {
+            self.hint_revision = self.hint_revision.wrapping_add(1);
+        }
 
         let bar = scrollbar::vertical_metrics(
             Rect::new(right - 1, y, u16::from(inner.width > 1), rows_area_h as u16),
@@ -1305,12 +1334,28 @@ impl RunDebugPanel {
                     available,
                     changed,
                     pending,
+                    expandable,
+                    expanded,
+                    ..
                 } => {
                     let indent = (row.indent as u16) * 2;
                     let mut x = inner.x + indent;
                     // Text clips three cells early: the remove `\u{2715}` owns
                     // the right edge, and a long value ran under it.
                     let right = right.saturating_sub(3);
+                    let chev = if *expandable {
+                        if *expanded { "▾ " } else { "▸ " }
+                    } else {
+                        "  "
+                    };
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        chev,
+                        Style::default().fg(cx.theme.ui(DBG_CHEV)),
+                    );
                     x = put_clipped(
                         buf,
                         x,
@@ -1367,6 +1412,56 @@ impl RunDebugPanel {
                         self.watch_remove_rects
                             .push((row_y, rx, *index, expression.clone()));
                     }
+                }
+                DebugRowKind::ReplResult {
+                    expanded,
+                    expression,
+                    value,
+                    ..
+                } => {
+                    let indent = (row.indent as u16) * 2;
+                    let mut x = inner.x + indent;
+                    let chev = if *expanded { "▾ " } else { "▸ " };
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        chev,
+                        Style::default().fg(cx.theme.ui(DBG_CHEV)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        "❯ ",
+                        Style::default().fg(cx.theme.ui(DBG_ACCENT)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        expression,
+                        Style::default().fg(cx.theme.ui(DBG_NAME)),
+                    );
+                    x = put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        " = ",
+                        Style::default().fg(cx.theme.ui(DBG_EQ)),
+                    );
+                    put_clipped(
+                        buf,
+                        x,
+                        row_y,
+                        right,
+                        value,
+                        Style::default().fg(value_color("", cx.theme)),
+                    );
                 }
                 DebugRowKind::Breakpoint { index, .. } => {
                     let indent = (row.indent as u16) * 2;
@@ -2002,6 +2097,7 @@ mod tests {
         let variable = |indent, name: &str, reference| DebugRow {
             indent,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference,
                 expandable: reference != 0,
                 expanded: reference != 0,
@@ -2101,6 +2197,7 @@ mod tests {
         let var = |name: String| DebugRow {
             indent: 1,
             kind: DebugRowKind::Variable {
+                parent_ref: 1,
                 reference: 0,
                 expandable: false,
                 expanded: false,
@@ -2379,6 +2476,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 0,
                     expandable: false,
                     expanded: false,
@@ -2391,6 +2489,7 @@ mod tests {
             DebugRow {
                 indent: 2,
                 kind: DebugRowKind::Variable {
+                    parent_ref: 1,
                     reference: 9,
                     expandable: true,
                     expanded: false,
@@ -2476,6 +2575,9 @@ mod tests {
                 available,
                 changed,
                 pending,
+                reference: 0,
+                expandable: false,
+                expanded: false,
             },
         };
         let mut panel = RunDebugPanel::new();

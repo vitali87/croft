@@ -635,3 +635,189 @@ fn a_real_kernel_matplotlib_figure_becomes_an_inline_image() {
         "{outputs:?}"
     );
 }
+
+/// #972: notebook `input()` / `getpass()` open croft's input prompt (masked
+/// for passwords), submit `Request::InputReply` (including blank answers), and
+/// Esc sends `Request::Interrupt` so the cell never hangs; `\r` progress
+/// updates coalesce into a single stream output and line.
+#[test]
+fn notebook_stdin_prompt_and_carriage_return_progress_coalesce() {
+    use crate::notebook_kernel::{Event, NotebookRun, Request};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("nb.ipynb");
+    std::fs::write(&path, NOTEBOOK_355).unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    app.editor.open(&path).unwrap();
+    let (run, kernel, requests) = NotebookRun::for_test();
+    app.notebook_kernels.insert(path.clone(), run);
+
+    kernel
+        .send(Event::Ready {
+            kernel: "python3".into(),
+            display: "Python 3".into(),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    click_first_cell_glyph(&mut app, &mut term);
+
+    let cell_id = match requests.try_recv().expect("execute request") {
+        Request::Execute { id, .. } => id,
+        other => panic!("expected Execute, got {other:?}"),
+    };
+
+    // 1) Progress loop emits 5 `\r` stream chunks + trailing `\n`.
+    for p in [0, 25, 50, 75, 100] {
+        kernel
+            .send(Event::Output {
+                id: cell_id.clone(),
+                output: serde_json::json!({
+                    "output_type": "stream",
+                    "name": "stdout",
+                    "text": format!("\rprogress {p}%"),
+                }),
+            })
+            .unwrap();
+    }
+    kernel
+        .send(Event::Output {
+            id: cell_id.clone(),
+            output: serde_json::json!({
+                "output_type": "stream",
+                "name": "stdout",
+                "text": "\n",
+            }),
+        })
+        .unwrap();
+
+    // 2) Kernel asks for plain `input('your name? ')`.
+    kernel
+        .send(Event::Input {
+            id: cell_id.clone(),
+            prompt: String::from("your name? "),
+            password: false,
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+
+    let prompt = app.input_prompt.as_ref().expect("input prompt opened");
+    assert_eq!(prompt.title, "Notebook input · your name?");
+    assert!(!prompt.masked);
+    for c in "alice".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    match requests.try_recv().expect("input_reply sent") {
+        Request::InputReply { id, value } => {
+            assert_eq!(id, cell_id);
+            assert_eq!(value, "alice");
+        }
+        other => panic!("expected InputReply, got {other:?}"),
+    }
+
+    // Do not replace another open dialog. With no new events, the
+    // next tick after closing it must still present the waiting request.
+    use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+    app.open_input_prompt(InputPrompt::new(InputPurpose::GoToLine, "Jump", ""));
+    let ask = || Event::Input {
+        id: cell_id.clone(),
+        prompt: "Again".into(),
+        password: false,
+    };
+    kernel.send(ask()).unwrap();
+    app.poll_notebook_kernels();
+    assert_eq!(app.input_prompt.as_ref().unwrap().title, "Jump");
+    app.close_input_prompt();
+    assert!(app.poll_notebook_kernels());
+    app.submit_input_prompt();
+    assert!(
+        matches!(requests.try_recv().unwrap(),Request::InputReply {value,..} if value.is_empty())
+    );
+    kernel.send(ask()).unwrap();
+    app.poll_notebook_kernels();
+    app.input_prompt.as_mut().unwrap().push_str(" hello ");
+    app.submit_input_prompt();
+    assert!(
+        matches!(requests.try_recv().unwrap(),Request::InputReply {value,..} if value == " hello ")
+    );
+
+    // 3) Kernel asks for password (`getpass()`), and Esc interrupts instead of hanging.
+    kernel
+        .send(Event::Input {
+            id: cell_id.clone(),
+            prompt: String::from("Password: "),
+            password: true,
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    let pw = app.input_prompt.as_ref().expect("password prompt opened");
+    assert_eq!(pw.title, "Notebook input · Password:");
+    assert!(pw.masked, "password prompt must mask input");
+    assert!(app.screencast_hides_typing());
+    app.focus_pane(Pane::Editor);
+    app.start_macro_recording(None);
+    for c in "sample-secret".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE))
+            .unwrap();
+    }
+    assert_eq!(app.input_prompt.as_ref().unwrap().value, "sample-secret");
+    assert!(
+        app.macro_recording
+            .as_ref()
+            .unwrap()
+            .recorded
+            .key_events()
+            .is_empty()
+    );
+    app.stop_macro_recording();
+    let frame = draw_terminal(&mut app, 120, 30);
+    assert!(find_painted(&frame, "sample-secret", 0..120).is_none());
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(
+        matches!(requests.try_recv(), Ok(Request::Interrupt)),
+        "Esc on notebook input must interrupt the kernel instead of leaving the cell hung"
+    );
+
+    kernel.send(ask()).unwrap();
+    app.poll_notebook_kernels();
+    draw(&mut app, 120, 30);
+    left_click(&mut app, 0, 0);
+    assert!(app.input_prompt.is_none());
+    assert!(matches!(requests.try_recv(), Ok(Request::Interrupt)));
+
+    // 4) Cell finishes -> saved `.ipynb` has ONE merged stream output with `progress 100%\n`.
+    kernel
+        .send(Event::Done {
+            id: cell_id.clone(),
+            execution_count: Some(1),
+            status: String::from("ok"),
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    let doc: serde_json::Value = serde_json::from_str(&app.editor.lines.join("\n")).unwrap();
+    let outputs = doc["cells"][0]["outputs"].as_array().unwrap();
+    assert_eq!(
+        outputs.len(),
+        1,
+        "consecutive stdout progress chunks must collapse to one output: {outputs:?}"
+    );
+    assert_eq!(outputs[0]["text"], serde_json::json!(["progress 100%\n"]));
+    // A delayed input event for a completed run must not prompt again.
+    kernel
+        .send(Event::Input {
+            id: cell_id,
+            prompt: "old".into(),
+            password: false,
+        })
+        .unwrap();
+    app.poll_notebook_kernels();
+    assert!(app.input_prompt.is_none());
+}
