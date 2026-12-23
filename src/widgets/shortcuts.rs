@@ -27,6 +27,24 @@ pub struct ShortcutGroup {
     pub entries: &'static [ShortcutEntry],
 }
 
+impl ShortcutEntry {
+    const fn new(keys: &'static str, description: &'static str, handler: &'static str) -> Self {
+        Self {
+            keys,
+            description,
+            handler,
+        }
+    }
+}
+
+const fn platform_keys(mac: &'static str, other: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        other
+    }
+}
+
 pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
     ShortcutGroup {
         title: "Global",
@@ -82,11 +100,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_file_finder_key",
             },
             #[cfg(not(target_os = "macos"))]
-            ShortcutEntry {
-                keys: "Ctrl+E",
-                description: "Quick Open from the editor",
-                handler: "",
-            },
+            ShortcutEntry::new("Ctrl+E", "Quick Open from the editor", ""),
             ShortcutEntry {
                 keys: "Cmd/Ctrl+Shift+P",
                 description: "Command Palette: fuzzy-search and run any named command",
@@ -143,11 +157,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "",
             },
             #[cfg(not(target_os = "macos"))]
-            ShortcutEntry {
-                keys: "Ctrl+T",
-                description: "Go to Symbol in Workspace from the editor",
-                handler: "",
-            },
+            ShortcutEntry::new("Ctrl+T", "Go to Symbol in Workspace from the editor", ""),
             ShortcutEntry {
                 keys: "Cmd/Ctrl+P then #",
                 description: "Go to a symbol anywhere in the workspace (Quick Open, then #)",
@@ -409,11 +419,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_replace_key",
             },
             #[cfg(not(target_os = "macos"))]
-            ShortcutEntry {
-                keys: "Ctrl+H",
-                description: "Replace in current file",
-                handler: "is_editor_replace_key",
-            },
+            ShortcutEntry::new("Ctrl+H", "Replace in current file", "is_editor_replace_key"),
             ShortcutEntry {
                 keys: "Arrows / Home / End",
                 description: "Navigate; clears any active selection",
@@ -590,11 +596,7 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_editor_redo_key",
             },
             #[cfg(not(target_os = "macos"))]
-            ShortcutEntry {
-                keys: "Ctrl+Y",
-                description: "Redo",
-                handler: "is_editor_redo_key",
-            },
+            ShortcutEntry::new("Ctrl+Y", "Redo", "is_editor_redo_key"),
             ShortcutEntry {
                 keys: "Cmd/Ctrl+A",
                 description: "Select the entire buffer",
@@ -680,15 +682,11 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Go Forward: return along the trail Go Back walked",
                 handler: "is_navigate_forward_key",
             },
-            ShortcutEntry {
-                keys: if cfg!(target_os = "macos") {
-                    "Ctrl+T"
-                } else {
-                    "Alt+T"
-                },
-                description: "Transpose the characters around the cursor",
-                handler: "is_transpose_key",
-            },
+            ShortcutEntry::new(
+                platform_keys("Ctrl+T", "Alt+T"),
+                "Transpose the characters around the cursor",
+                "is_transpose_key",
+            ),
             ShortcutEntry {
                 keys: "Cmd+Shift+\\",
                 description: "Go to the matching bracket",
@@ -996,24 +994,16 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 description: "Delete N lines",
                 handler: "",
             },
-            ShortcutEntry {
-                keys: if cfg!(target_os = "macos") {
-                    "Cmd+y y"
-                } else {
-                    "Super+y y"
-                },
-                description: "Yank (copy) the current line",
-                handler: "",
-            },
-            ShortcutEntry {
-                keys: if cfg!(target_os = "macos") {
-                    "Cmd+N Cmd+y y"
-                } else {
-                    "Super+N Super+y y"
-                },
-                description: "Yank N lines",
-                handler: "",
-            },
+            ShortcutEntry::new(
+                platform_keys("Cmd+y y", "Super+y y"),
+                "Yank (copy) the current line",
+                "",
+            ),
+            ShortcutEntry::new(
+                platform_keys("Cmd+N Cmd+y y", "Super+N Super+y y"),
+                "Yank N lines",
+                "",
+            ),
             ShortcutEntry {
                 keys: "Cmd+o",
                 description: "Open a new line below, inheriting indent",
