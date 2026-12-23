@@ -2003,18 +2003,49 @@ impl App {
         }
     }
 
+    pub(super) fn open_problem_hit(&mut self, hit: crate::widgets::problems::ProblemHit) {
+        use crate::widgets::problems::ProblemHit;
+        match hit {
+            ProblemHit::Header(path) => self.problems.toggle_collapse(&path),
+            ProblemHit::Diagnostic {
+                path,
+                line,
+                col,
+                col_utf16,
+            } => {
+                // An LSP diagnostic's column is UTF-16. A build tool's
+                // column has already been converted to characters.
+                let opened = if col_utf16 {
+                    self.open_at_utf16(&path, line, col)
+                } else {
+                    self.open_at(&path, line as usize, col as usize)
+                };
+                if let Err(e) = opened {
+                    self.status = format!("Open failed: {e}");
+                }
+            }
+        }
+    }
+
     /// Keyboard handling for the PROBLEMS view while it owns the panel pane:
-    /// arrow / page keys scroll the list, Escape hands focus back to the editor.
-    /// Keys while the PROBLEMS tab owns the panel pane. Plain typing goes
-    /// to the free-text filter (VS Code's Problems filter box), so Esc
-    /// clears the filter first and only hands the pane back once it is
-    /// already empty, mirroring the Remote panel's filter behaviour.
+    /// arrow and page keys select a row. Enter opens its location and
+    /// keeps the panel focused. Typing edits the filter. Escape clears
+    /// that filter first, then returns focus to the editor.
     pub(super) fn handle_problems_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Up => self.problems.scroll_up(1),
-            KeyCode::Down => self.problems.scroll_down(1),
-            KeyCode::PageUp => self.problems.scroll_up(10),
-            KeyCode::PageDown => self.problems.scroll_down(10),
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                self.problems.move_selection(
+                    matches!(key.code, KeyCode::Down | KeyCode::PageDown),
+                    matches!(key.code, KeyCode::PageUp | KeyCode::PageDown),
+                );
+            }
+            KeyCode::Enter => {
+                if let Some(hit) = self.problems.selected_hit() {
+                    self.open_problem_hit(hit);
+                    // Keep Down, Enter available for the next problem.
+                    self.set_bottom_panel_tab(BottomPanelTab::Problems);
+                }
+            }
             KeyCode::Left if !self.problems.text_filter.is_empty() => {
                 self.problems.move_filter_caret(|t, c| {
                     crate::widgets::line_edit::caret_left(t, c, key_walks_by_word(key))

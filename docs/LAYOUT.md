@@ -128,6 +128,7 @@ The aggregated workspace diagnostics view. The tab carries an orange count badge
 * **Text filter:** with the tab focused, typing filters the list by a case-insensitive substring of the message or the file path.
   * It composes with the severity filter and is shown beside the toolbar's severity chip.
   * `Backspace` pops a character. `Esc` clears the filter before handing focus back to the editor.
+* **F8** and **Shift+F8** jump to the next and previous problem matching the filters. Add Alt to stay in the current file. Navigation wraps at the end of the list and reveals the destination in a collapsed group.
 * **Hints** stay out of the list and its count, as in VS Code. The editor shows them instead:
   * Code a server marks unnecessary (unused names, unreachable code) is faded.
   * Deprecated code is struck through.
@@ -166,7 +167,8 @@ A new message too long for the room beside the status bar's Ln/Col and file fact
 
 #### Keyboard and mouse
 
-* **PROBLEMS or OUTPUT focused:** the arrow / page keys scroll the list. The mouse wheel scrolls it from anywhere.
+* In **PROBLEMS**, Up, Down, Page Up and Page Down select a diagnostic or related location. Enter opens it and keeps focus in the list. Enter on a folded header reopens the group.
+* In **OUTPUT**, the arrow and page keys scroll the list. The mouse wheel scrolls either view.
 * **`Esc`** returns focus to the editor. In PROBLEMS the first `Esc` clears the text filter; it returns focus once the filter is empty.
 * **`Cmd`/`Ctrl`+`Shift`+`M`** shows PROBLEMS and **`Cmd`/`Ctrl`+`Shift`+`U`** shows OUTPUT, as in VS Code.
 * **`Cmd`+`Shift`+`T`** brings TERMINAL forward.
@@ -746,7 +748,7 @@ Click a segment to change it:
 
 ## Screencast Mode
 
-For recording a demo, a talk or a pull request GIF. `Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
+For recording a demo, a talk or a pull request GIF. `Ctrl+Shift+F8` (or the palette's **Developer: Toggle Screencast Mode**, as in VS Code) shows every key you press as a key cap in a box at the bottom of the screen, gone a moment after the last one.
 
 * **Commands:** a palette pick or a `keybindings.json` chord is named beside its key (`Enter  View: Toggle Zen Mode`), so a viewer sees what ran after the palette has closed.
 * **Clicks:** a click lights the cell it landed on, since a terminal recording has no mouse pointer.

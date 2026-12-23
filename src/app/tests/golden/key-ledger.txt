@@ -52,6 +52,7 @@ editor | alt+delete | tabs=*● main.rs text=15L#bb0bf786
 editor | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:8
 editor | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 editor | alt+f12 | status="No language server for this file"
+editor | alt+f8 | status="No matching problems in this file"
 editor | alt+f9 | status="Start debugging first to set exception breakpoints"
 editor | alt+l | -
 editor | alt+left | caret=4:4
@@ -65,6 +66,7 @@ editor | alt+shift+c | -
 editor | alt+shift+down | tabs=*● main.rs text=16L#321d831e caret=5:8
 editor | alt+shift+f | -
 editor | alt+shift+f12 | -
+editor | alt+shift+f8 | status="No matching problems in this file"
 editor | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 editor | alt+shift+i | status="Select the lines to put cursors at the ends of"
 editor | alt+shift+left | -
@@ -263,6 +265,7 @@ editor | ctrl+shift+enter | tabs=*● main.rs text=16L#2fdf5584 caret=4:4 status
 editor | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
 editor | ctrl+shift+f12 | -
 editor | ctrl+shift+f5 | +input("Program" "" @0)
+editor | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 editor | ctrl+shift+g | caret=14:0 status="Bottom of file"
 editor | ctrl+shift+h | focus=side side=Search search="" @Replace:0 replace="" hits=0@0
 editor | ctrl+shift+j | focus=panel panel=Terminal+max
@@ -271,7 +274,7 @@ editor | ctrl+shift+l | caret=4:13 sel=4:8-4:13 carets=1:35-1:40,5:7-5:12,6:19-6
 editor | ctrl+shift+m | focus=panel panel=Problems
 editor | ctrl+shift+n | -
 editor | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-editor | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+editor | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 editor | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 editor | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 editor | ctrl+shift+r | focus=side side=Remote
@@ -311,6 +314,7 @@ editor | f4 | status="No navigator comments in this file"
 editor | f5 | +input("Program" "" @0)
 editor | f6 | focus=panel
 editor | f7 | status="No changes in this file"
+editor | f8 | status="No problems"
 editor | f9 | marks=5/- status="Breakpoint set at line 5"
 editor | home | caret=4:4
 editor | left | caret=4:7
@@ -336,7 +340,7 @@ editor | shift+f12 | -
 editor | shift+f4 | status="No navigator comments in this file"
 editor | shift+f5 | status="Debug session stopped"
 editor | shift+f7 | status="No changes in this file"
-editor | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+editor | shift+f8 | status="No problems"
 editor | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 editor | shift+home | caret=4:4 sel=4:8-4:4
 editor | shift+insert | tabs=*● main.rs text=15L#ebaedc8c caret=4:12 status="Pasted 4 chars"
@@ -363,6 +367,7 @@ selection | alt+delete | tabs=*● main.rs text=15L#bb0bf786 caret=4:8 sel=-
 selection | alt+down | tabs=*● main.rs text=15L#1cf61342 caret=5:13 sel=5:8-5:13
 selection | alt+f | status="Align Cursors (Pad Front) needs more than one caret"
 selection | alt+f12 | status="No language server for this file"
+selection | alt+f8 | status="No matching problems in this file"
 selection | alt+f9 | status="Start debugging first to set exception breakpoints"
 selection | alt+l | -
 selection | alt+left | caret=4:8 sel=-
@@ -376,6 +381,7 @@ selection | alt+shift+c | -
 selection | alt+shift+down | tabs=*● main.rs text=16L#321d831e caret=5:13 sel=5:8-5:13
 selection | alt+shift+f | -
 selection | alt+shift+f12 | -
+selection | alt+shift+f8 | status="No matching problems in this file"
 selection | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 selection | alt+shift+i | caret=4:26 sel=- status="1 cursors at line ends"
 selection | alt+shift+left | -
@@ -574,6 +580,7 @@ selection | ctrl+shift+enter | tabs=*● main.rs text=16L#2fdf5584 caret=4:4 sel
 selection | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
 selection | ctrl+shift+f12 | -
 selection | ctrl+shift+f5 | +input("Program" "" @0)
+selection | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 selection | ctrl+shift+g | caret=14:0 sel=- status="Bottom of file"
 selection | ctrl+shift+h | focus=side side=Search search="" @Replace:0 replace="" hits=0@0
 selection | ctrl+shift+j | focus=panel panel=Terminal+max
@@ -582,7 +589,7 @@ selection | ctrl+shift+l | carets=1:35-1:40,5:7-5:12,6:19-6:24 status="Selected 
 selection | ctrl+shift+m | focus=panel panel=Problems
 selection | ctrl+shift+n | -
 selection | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-selection | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+selection | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 selection | ctrl+shift+pagedown | status="Move: the editor is already the last tab"
 selection | ctrl+shift+pageup | status="Move: the editor is already the first tab"
 selection | ctrl+shift+r | focus=side side=Remote
@@ -622,6 +629,7 @@ selection | f4 | status="No navigator comments in this file"
 selection | f5 | +input("Program" "" @0)
 selection | f6 | focus=panel
 selection | f7 | status="No changes in this file"
+selection | f8 | status="No problems"
 selection | f9 | marks=5/- status="Breakpoint set at line 5"
 selection | home | caret=4:4 sel=-
 selection | left | caret=4:12 sel=-
@@ -647,7 +655,7 @@ selection | shift+f12 | -
 selection | shift+f4 | status="No navigator comments in this file"
 selection | shift+f5 | status="Debug session stopped"
 selection | shift+f7 | status="No changes in this file"
-selection | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+selection | shift+f8 | status="No problems"
 selection | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 selection | shift+home | caret=4:4 sel=4:8-4:4
 selection | shift+insert | tabs=*● main.rs text=15L#968f684c caret=4:12 sel=- status="Pasted 4 chars"
@@ -674,6 +682,7 @@ explorer | alt+delete | +input("Move 'main.rs' to Trash?" "" @0)
 explorer | alt+down | -
 explorer | alt+f | -
 explorer | alt+f12 | -
+explorer | alt+f8 | status="No matching problems in this file"
 explorer | alt+f9 | status="Start debugging first to set exception breakpoints"
 explorer | alt+l | -
 explorer | alt+left | -
@@ -687,6 +696,7 @@ explorer | alt+shift+c | status="Copied path: <root>/main.rs" clip="<root>/main.
 explorer | alt+shift+down | -
 explorer | alt+shift+f | -
 explorer | alt+shift+f12 | -
+explorer | alt+shift+f8 | status="No matching problems in this file"
 explorer | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 explorer | alt+shift+i | -
 explorer | alt+shift+left | -
@@ -884,6 +894,7 @@ explorer | ctrl+shift+enter | focus=editor status="Opened <root>/main.rs"
 explorer | ctrl+shift+f | side=Search search="" @Query:0 hits=0@0
 explorer | ctrl+shift+f12 | -
 explorer | ctrl+shift+f5 | +input("Program" "" @0)
+explorer | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 explorer | ctrl+shift+g | -
 explorer | ctrl+shift+h | side=Search search="" @Replace:0 replace="" hits=0@0
 explorer | ctrl+shift+j | focus=panel panel=Terminal+max
@@ -892,7 +903,7 @@ explorer | ctrl+shift+l | -
 explorer | ctrl+shift+m | focus=panel panel=Problems
 explorer | ctrl+shift+n | +prompt("New Folder in ." "")
 explorer | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-explorer | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+explorer | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 explorer | ctrl+shift+pagedown | tree=./+,.vscode/,docs/,main.rs > main.rs marked=.,.vscode,docs,main.rs
 explorer | ctrl+shift+pageup | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | ctrl+shift+r | side=Remote
@@ -931,6 +942,7 @@ explorer | f4 | -
 explorer | f5 | +input("Program" "" @0)
 explorer | f6 | focus=editor
 explorer | f7 | -
+explorer | f8 | status="No problems"
 explorer | f9 | marks=5/- status="Breakpoint set at line 5"
 explorer | home | tree=./+,.vscode/,docs/,main.rs > .
 explorer | left | -
@@ -956,7 +968,7 @@ explorer | shift+f12 | -
 explorer | shift+f4 | -
 explorer | shift+f5 | status="Debug session stopped"
 explorer | shift+f7 | -
-explorer | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+explorer | shift+f8 | status="No problems"
 explorer | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 explorer | shift+home | tree=./+,.vscode/,docs/,main.rs > . marked=.
 explorer | shift+insert | status="Explorer clipboard is empty"
@@ -983,6 +995,7 @@ terminal | alt+delete | typed=0:"\u{1b}[3;3~"
 terminal | alt+down | typed=0:"\u{1b}[1;3B"
 terminal | alt+f | typed=0:"\u{1b}f"
 terminal | alt+f12 | typed=0:"\u{1b}[24;3~"
+terminal | alt+f8 | status="No matching problems in this file"
 terminal | alt+f9 | status="Start debugging first to set exception breakpoints"
 terminal | alt+l | typed=0:"\u{1b}l"
 terminal | alt+left | typed=0:"\u{1b}b"
@@ -996,6 +1009,7 @@ terminal | alt+shift+c | typed=0:"\u{1b}C"
 terminal | alt+shift+down | typed=0:"\u{1b}[1;4B"
 terminal | alt+shift+f | typed=0:"\u{1b}F"
 terminal | alt+shift+f12 | typed=0:"\u{1b}[24;4~"
+terminal | alt+shift+f8 | status="No matching problems in this file"
 terminal | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 terminal | alt+shift+i | typed=0:"\u{1b}I"
 terminal | alt+shift+left | typed=0:"\u{1b}[1;4D"
@@ -1194,6 +1208,7 @@ terminal | ctrl+shift+enter | typed=0:"\r"
 terminal | ctrl+shift+f | focus=side side=Search search="" @Query:0 hits=0@0
 terminal | ctrl+shift+f12 | typed=0:"\u{1b}[24;6~"
 terminal | ctrl+shift+f5 | +input("Program" "" @0)
+terminal | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 terminal | ctrl+shift+g | typed=0:"\u{7}"
 terminal | ctrl+shift+h | +history("All " @0 > #0)
 terminal | ctrl+shift+j | panel=Terminal+max
@@ -1202,7 +1217,7 @@ terminal | ctrl+shift+l | typed=0:"\u{c}"
 terminal | ctrl+shift+m | panel=Problems
 terminal | ctrl+shift+n | typed=0:"\u{e}"
 terminal | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-terminal | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+terminal | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 terminal | ctrl+shift+pagedown | -
 terminal | ctrl+shift+pageup | -
 terminal | ctrl+shift+r | focus=side side=Remote
@@ -1242,6 +1257,7 @@ terminal | f4 | typed=0:"\u{1b}OS"
 terminal | f5 | typed=0:"\u{1b}[15~"
 terminal | f6 | focus=side
 terminal | f7 | typed=0:"\u{1b}[18~"
+terminal | f8 | status="No problems"
 terminal | f9 | typed=0:"\u{1b}[20~"
 terminal | home | typed=0:"\u{1b}[H"
 terminal | left | typed=0:"\u{1b}[D"
@@ -1267,7 +1283,7 @@ terminal | shift+f12 | typed=0:"\u{1b}[24;2~"
 terminal | shift+f4 | typed=0:"\u{1b}[1;2S"
 terminal | shift+f5 | status="Debug session stopped"
 terminal | shift+f7 | typed=0:"\u{1b}[18;2~"
-terminal | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+terminal | shift+f8 | status="No problems"
 terminal | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 terminal | shift+home | -
 terminal | shift+insert | typed=0:"CLIP"
@@ -1294,6 +1310,7 @@ search | alt+delete | -
 search | alt+down | search="total" @Query:5 hits=4@1
 search | alt+f | -
 search | alt+f12 | -
+search | alt+f8 | status="No matching problems in this file"
 search | alt+f9 | status="Start debugging first to set exception breakpoints"
 search | alt+l | -
 search | alt+left | search="total" @Query:0 hits=4@0
@@ -1307,6 +1324,7 @@ search | alt+shift+c | -
 search | alt+shift+down | search="total" @Query:5 hits=4@1
 search | alt+shift+f | -
 search | alt+shift+f12 | -
+search | alt+shift+f8 | status="No matching problems in this file"
 search | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 search | alt+shift+i | -
 search | alt+shift+left | search="total" @Query:0 hits=4@0
@@ -1505,6 +1523,7 @@ search | ctrl+shift+enter | focus=editor caret=1:35 status="Opened main.rs at li
 search | ctrl+shift+f | search="total" @Query:5 sel=0-5 hits=4@0
 search | ctrl+shift+f12 | -
 search | ctrl+shift+f5 | +input("Program" "" @0)
+search | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 search | ctrl+shift+g | status="Search: unhandled Ctrl+G"
 search | ctrl+shift+h | search="total" @Replace:0 replace="" hits=4@0
 search | ctrl+shift+j | focus=panel panel=Terminal+max search="total" hits=4@0
@@ -1513,7 +1532,7 @@ search | ctrl+shift+l | status="Search: unhandled Ctrl+L"
 search | ctrl+shift+m | focus=panel panel=Problems search="total" hits=4@0
 search | ctrl+shift+n | status="Search: unhandled Ctrl+N"
 search | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-search | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+search | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 search | ctrl+shift+pagedown | -
 search | ctrl+shift+pageup | -
 search | ctrl+shift+r | side=Remote search="total" hits=4@0
@@ -1553,6 +1572,7 @@ search | f4 | -
 search | f5 | +input("Program" "" @0)
 search | f6 | focus=editor search="total" hits=4@0
 search | f7 | -
+search | f8 | status="No problems"
 search | f9 | marks=5/- status="Breakpoint set at line 5"
 search | home | search="total" @Query:0 hits=4@0
 search | left | search="total" @Query:4 hits=4@0
@@ -1578,7 +1598,7 @@ search | shift+f12 | -
 search | shift+f4 | -
 search | shift+f5 | status="Debug session stopped"
 search | shift+f7 | -
-search | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+search | shift+f8 | status="No problems"
 search | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 search | shift+home | search="total" @Query:0 hits=4@0
 search | shift+insert | status="Cmd+V: pasted into search field" search="totalCLIP" @Query:9 hits=0@0
@@ -1605,6 +1625,7 @@ scm | alt+delete | -
 scm | alt+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+f | -
 scm | alt+f12 | -
+scm | alt+f8 | status="No matching problems in this file"
 scm | alt+f9 | status="Start debugging first to set exception breakpoints"
 scm | alt+l | -
 scm | alt+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
@@ -1618,6 +1639,7 @@ scm | alt+shift+c | -
 scm | alt+shift+down | scm="Ship it"@7 +focus +list sel=0 multi=0 StagedModified:docs/notes.md Untracked:todo.txt
 scm | alt+shift+f | -
 scm | alt+shift+f12 | -
+scm | alt+shift+f8 | status="No matching problems in this file"
 scm | alt+shift+f9 | +prompt("Add Logpoint · line 5" "")
 scm | alt+shift+i | -
 scm | alt+shift+left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
@@ -1816,6 +1838,7 @@ scm | ctrl+shift+enter | status="Commit ok; push failed: no remote to publish th
 scm | ctrl+shift+f | side=Search search="" @Query:0 hits=0@0 scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+f12 | -
 scm | ctrl+shift+f5 | +input("Program" "" @0)
+scm | ctrl+shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)" +screencast
 scm | ctrl+shift+g | -
 scm | ctrl+shift+h | side=Search search="" @Replace:0 replace="" hits=0@0 scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+j | focus=panel panel=Terminal+max scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1824,7 +1847,7 @@ scm | ctrl+shift+l | -
 scm | ctrl+shift+m | focus=panel panel=Problems scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | ctrl+shift+n | -
 scm | ctrl+shift+o | status="Go to Symbol: 0 symbols — Esc to close" +go_to_symbol("" @0 > "")
-scm | ctrl+shift+p | status="Command Palette: 440 commands — Esc to close" +palette("" @0 > "Move Line Up")
+scm | ctrl+shift+p | status="Command Palette: 443 commands — Esc to close" +palette("" @0 > "Move Line Up")
 scm | ctrl+shift+pagedown | -
 scm | ctrl+shift+pageup | -
 scm | ctrl+shift+r | side=Remote scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
@@ -1864,6 +1887,7 @@ scm | f4 | -
 scm | f5 | +input("Program" "" @0)
 scm | f6 | focus=editor scm="Ship it"@7 StagedModified:docs/notes.md Untracked:todo.txt
 scm | f7 | -
+scm | f8 | status="No problems"
 scm | f9 | marks=5/- status="Breakpoint set at line 5"
 scm | home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | left | scm="Ship it"@6 +focus StagedModified:docs/notes.md Untracked:todo.txt
@@ -1889,7 +1913,7 @@ scm | shift+f12 | -
 scm | shift+f4 | -
 scm | shift+f5 | status="Debug session stopped"
 scm | shift+f7 | -
-scm | shift+f8 | status="Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)" +screencast
+scm | shift+f8 | status="No problems"
 scm | shift+f9 | +prompt("Add Conditional Breakpoint · line 5" "")
 scm | shift+home | scm="Ship it"@0 +focus StagedModified:docs/notes.md Untracked:todo.txt
 scm | shift+insert | scm="Ship itCLIP"@11 +focus StagedModified:docs/notes.md Untracked:todo.txt
@@ -1916,6 +1940,7 @@ palette | alt+delete | -
 palette | alt+down | ~palette("" @0 > "Move Line Down")
 palette | alt+f | ~palette("f" @1 > "Quick Fix")
 palette | alt+f12 | -
+palette | alt+f8 | -
 palette | alt+f9 | -
 palette | alt+l | ~palette("l" @1 > "View: Toggle Primary Side Bar")
 palette | alt+left | -
@@ -1929,6 +1954,7 @@ palette | alt+shift+c | ~palette("C" @1 > "Cut")
 palette | alt+shift+down | ~palette("" @0 > "Move Line Down")
 palette | alt+shift+f | ~palette("F" @1 > "Quick Fix")
 palette | alt+shift+f12 | -
+palette | alt+shift+f8 | -
 palette | alt+shift+f9 | -
 palette | alt+shift+i | ~palette("I" @1 > "Replace in File")
 palette | alt+shift+left | -
@@ -2129,6 +2155,7 @@ palette | ctrl+shift+enter | tabs=*● main.rs text=15L#614ba9a0 caret=3:8 statu
 palette | ctrl+shift+f | -
 palette | ctrl+shift+f12 | -
 palette | ctrl+shift+f5 | -
+palette | ctrl+shift+f8 | -
 palette | ctrl+shift+f9 | -
 palette | ctrl+shift+g | -
 palette | ctrl+shift+h | -
@@ -2178,6 +2205,7 @@ palette | f4 | -
 palette | f5 | -
 palette | f6 | -
 palette | f7 | -
+palette | f8 | -
 palette | f9 | -
 palette | home | -
 palette | left | -
@@ -2230,6 +2258,7 @@ confirm | alt+delete | -
 confirm | alt+down | -
 confirm | alt+f | -
 confirm | alt+f12 | -
+confirm | alt+f8 | -
 confirm | alt+f9 | -
 confirm | alt+l | -
 confirm | alt+left | -
@@ -2243,6 +2272,7 @@ confirm | alt+shift+c | -
 confirm | alt+shift+down | -
 confirm | alt+shift+f | -
 confirm | alt+shift+f12 | -
+confirm | alt+shift+f8 | -
 confirm | alt+shift+f9 | -
 confirm | alt+shift+i | -
 confirm | alt+shift+left | -
@@ -2443,6 +2473,7 @@ confirm | ctrl+shift+enter | tabs=*main.rs files=27L#afbd942b +quit -unsaved
 confirm | ctrl+shift+f | -
 confirm | ctrl+shift+f12 | -
 confirm | ctrl+shift+f5 | -
+confirm | ctrl+shift+f8 | -
 confirm | ctrl+shift+f9 | -
 confirm | ctrl+shift+g | -
 confirm | ctrl+shift+h | -
@@ -2492,6 +2523,7 @@ confirm | f4 | -
 confirm | f5 | -
 confirm | f6 | -
 confirm | f7 | -
+confirm | f8 | -
 confirm | f9 | -
 confirm | home | -
 confirm | left | -

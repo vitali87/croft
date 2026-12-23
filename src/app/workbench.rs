@@ -1422,11 +1422,11 @@ impl App {
         false
     }
 
-    /// Developer: Toggle Screencast Mode (VS Code's; Shift+F8 here): the
+    /// Developer: Toggle Screencast Mode (VS Code's; Ctrl+Shift+F8 here): the
     /// keys pressed show on screen for a recording until it is toggled off.
     pub(super) fn toggle_screencast_mode(&mut self) {
         self.status = String::from(if self.screencast.toggle() {
-            "Screencast Mode on: the keys you press show at the bottom (Shift+F8 to stop)"
+            "Screencast Mode on: the keys you press show at the bottom (Ctrl+Shift+F8 to stop)"
         } else {
             "Screencast Mode off"
         });
