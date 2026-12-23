@@ -288,7 +288,7 @@ src/
 │   │   ├── view.rs             the view: its keys, button, paused-state tree, clicks, row menu and errors
 │   │   ├── watches.rs          watch expressions: adding, removing and evaluating them
 │   ├── diff_merge.rs    diff editor upkeep and navigation, merge conflicts and the three-way merge editor, the history scrubber, local history and the who-wrote-this lens
-│   ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
+│   ├── editor_input.rs  editor keys, vim mode, macros, multi-cursor movement, word edits and line commands, typing toggles, copy, cut and paste routing and the clipboard, and reading dropped file paths out of a paste
 │   ├── editor_layout.rs the tree of editor groups: splitting, moving focus between and collapsing them, and each group's rectangle; the focused group's tabs live in `App::editor`
 │   ├── editor_tabs.rs   tabs and editor groups, tab menus and pickers, Go Back/Forward, bookmarks, shared split buffers, symbol tabs, and moving or copying an editor into a new window
 │   ├── explorer.rs      the file tree (keys, type-to-jump, context actions for paths, search, terminals and side editors, cut, copy and paste, rename and move with server fixes, delete, drag targets), Explorer sections, workspace folders and .code-workspace files, re-rooting, file watching and outside changes, zoxide jump
@@ -479,10 +479,10 @@ src/
     │   ├── gutter.rs        the gutter and its marks: breakpoints, bookmarks, git change marks and blame, the overview ruler, line numbers, and keeping marks on their lines as text moves
     │   ├── highlighting.rs  syntax colouring: background passes with a zero wait from 200 KB, carrying colours across an edit, bracket-pair colours and colour swatches
     │   ├── language.rs      language and indentation settings: picking a buffer's language, detecting and setting its indentation, whitespace display and rulers
-    │   ├── line_commands.rs whole-line commands: move, duplicate, delete, join and sort lines, indent and dedent, trim whitespace, replace in place, and converting indentation
+    │   ├── line_commands.rs whole-line commands: move, duplicate, delete, join and sort lines, indent and dedent selected row blocks, trim whitespace, replace in place, and converting indentation
     │   ├── lsp_overlays.rs  what language servers report, laid over the text: semantic tokens, inlay hints, links, colours, occurrences, diagnostics, inline values, code lenses and ghost text
     │   ├── mouse.rs         the mouse in the editor: clicks, double and triple clicks, drags, and what lies under the pointer (a word, a diagnostic, a hover region)
-    │   ├── multi_cursor.rs  several carets at once: adding carets, selecting occurrences, box and column selection, and applying an edit or a mirrored paste at every caret
+    │   ├── multi_cursor.rs  several carets at once: adding carets, selecting occurrences, box and column selection, and distributing clipboard lines and applying word deletion, Tab or a mirrored edit to each caret
     │   ├── navigation.rs    moving the caret and the view: arrows, words, Home and End, pages, Go to Line, scrolling, the minimap and the scrollbar
     │   ├── on_enter.rs      what Enter does: auto-indent, continuing comments and lists, the per-language Enter rules (Markdown, YAML and others), and re-indenting a paste
     │   ├── render.rs        drawing the editor: each row's text, colours and overlays, the caret, selections and search matches, diagnostics, and how wide each character is drawn

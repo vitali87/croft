@@ -905,30 +905,12 @@ impl App {
             self.editor.column_select(rows, cols);
             return;
         }
-        // Add Cursor Above / Below (Cmd+Opt+Up / Down, Ctrl+Alt+Up / Down):
-        // ahead of the multi-cursor collapse below so repeating the chord adds
-        // another caret instead of collapsing the existing extra carets first.
-        if self.editor.has_multi_cursor()
-            && !key.modifiers.contains(KeyModifiers::SHIFT)
-            && key.modifiers.contains(KeyModifiers::ALT)
-            && (key.modifiers.contains(KeyModifiers::SUPER)
-                || key.modifiers.contains(KeyModifiers::CONTROL))
-            && matches!(key.code, KeyCode::Up | KeyCode::Down)
-        {
-            match key.code {
-                KeyCode::Up => self.editor.add_cursor_above(),
-                KeyCode::Down => self.editor.add_cursor_below(),
-                _ => unreachable!(),
-            }
-            return;
-        }
-        // While multi-cursor mode is live, printable typing / backspace /
-        // delete fan out to every caret and Esc collapses back to one cursor.
-        // Any other key collapses the carets and falls through to normal
-        // single-cursor handling (e.g. an arrow moves just the primary).
-        // With `multi_cursor_persist` on, movement and Enter act on every
-        // caret instead; Esc and a mouse click still collapse.
+        // Handle vertical line commands before any fall-through can
+        // discard carets. Movement and Enter also keep them by default.
         if self.editor.has_multi_cursor() {
+            if self.handle_vertical_line_key(key) {
+                return;
+            }
             // Vim Normal and Visual modes own their keys (Enter included), so
             // the preference never reaches into them.
             if self.multi_cursor_persist
@@ -943,7 +925,7 @@ impl App {
                     return;
                 }
             }
-            if is_editor_paste_key(key) && self.editor.snippet_active() {
+            if is_editor_paste_key(key) {
                 let text = self.clipboard_text();
                 self.paste_clipboard_into_editor(text.as_deref());
                 return;
@@ -956,6 +938,18 @@ impl App {
                 KeyCode::Esc => {
                     self.editor.collapse_carets();
                     self.status = String::from("Cursors collapsed");
+                    return;
+                }
+                KeyCode::Tab if key.modifiers.is_empty() => {
+                    self.editor.multi_tab();
+                    return;
+                }
+                KeyCode::BackTab | KeyCode::Tab if KeyModifiers::SHIFT.contains(key.modifiers) => {
+                    self.editor.dedent_lines();
+                    return;
+                }
+                KeyCode::Backspace | KeyCode::Delete if is_word_modifier(key.modifiers) => {
+                    self.editor.multi_delete_word(key.code == KeyCode::Delete);
                     return;
                 }
                 KeyCode::Backspace => {
@@ -1161,36 +1155,8 @@ impl App {
         // The command modifier: Cmd (SUPER) on macOS, Ctrl on Linux / Termux.
         let cmd = key.modifiers.contains(KeyModifiers::SUPER)
             || key.modifiers.contains(KeyModifiers::CONTROL);
-        // The word modifier for ←/→, Backspace and Delete: Option (Alt) on
-        // macOS, Ctrl on Linux as in VS Code there (#909). Ctrl with Cmd
-        // held is not it: Cmd with these keys is no word chord on macOS.
-        let word = alt
-            || key.modifiers.contains(KeyModifiers::CONTROL)
-                && !key.modifiers.contains(KeyModifiers::SUPER);
-        // VS Code "Add Cursor Above/Below" (Cmd+Opt+Up / Cmd+Opt+Down). Must
-        // come before the plain-Alt move-line check so the cmd+alt combo is
-        // routed here, not there.
-        if cmd && alt && !shift && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.add_cursor_above(),
-                KeyCode::Down => self.editor.add_cursor_below(),
-                _ => unreachable!(),
-            }
-            return;
-        }
-        // Copy Line Up/Down: Shift+Alt+Up/Down (VS Code's), or
-        // Cmd/Ctrl+Shift+Up/Down when `column_select_mode` is `shift_alt`,
-        // which gives Shift+Alt+arrows to Column Select.
-        let copy_line = match self.column_select_mode {
-            crate::prefs::ColumnSelectMode::VsCode => shift && alt,
-            crate::prefs::ColumnSelectMode::ShiftAlt => shift && cmd && !alt,
-        };
-        if copy_line && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.duplicate_lines_up(),
-                KeyCode::Down => self.editor.duplicate_lines_down(),
-                _ => unreachable!(),
-            }
+        let word = is_word_modifier(key.modifiers);
+        if self.handle_vertical_line_key(key) {
             return;
         }
         // Expand / Shrink Selection (#254): Shift+Alt+Right/Left, VS Code's
@@ -1207,15 +1173,6 @@ impl App {
                 self.expand_selection();
             } else {
                 self.shrink_selection();
-            }
-            return;
-        }
-        // VS Code "Move Line Up/Down" (Alt+Up / Alt+Down, no Shift, no Cmd).
-        if alt && !shift && !cmd && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            match key.code {
-                KeyCode::Up => self.editor.move_lines_up(),
-                KeyCode::Down => self.editor.move_lines_down(),
-                _ => unreachable!(),
             }
             return;
         }
@@ -3119,6 +3076,30 @@ impl App {
         }
     }
 
+    /// Add a cursor or copy/move every selected line block. Column
+    /// selection gets first refusal on configurable Shift chords.
+    fn handle_vertical_line_key(&mut self, key: KeyEvent) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let cmd = key
+            .modifiers
+            .intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL);
+        let copy = match self.column_select_mode {
+            crate::prefs::ColumnSelectMode::VsCode => shift && alt,
+            crate::prefs::ColumnSelectMode::ShiftAlt => shift && cmd && !alt,
+        };
+        match key.code {
+            KeyCode::Up if cmd && alt && !shift => self.editor.add_cursor_above(),
+            KeyCode::Down if cmd && alt && !shift => self.editor.add_cursor_below(),
+            KeyCode::Up if copy => self.editor.duplicate_lines_up(),
+            KeyCode::Down if copy => self.editor.duplicate_lines_down(),
+            KeyCode::Up if alt && !shift && !cmd => self.editor.move_lines_up(),
+            KeyCode::Down if alt && !shift && !cmd => self.editor.move_lines_down(),
+            _ => return false,
+        }
+        true
+    }
+
     /// The `(rows, cols)` a column-select key moves the box head (#1560): an
     /// arrow moves one row or column and PageUp/PageDown one screen, on
     /// Cmd/Ctrl+Shift+Alt (`column_select_mode` `vscode`, the default) or on
@@ -3491,6 +3472,13 @@ pub(super) fn is_plain_letter(key: KeyEvent, letter: char) -> bool {
     !(key.modifiers.contains(KeyModifiers::CONTROL)
         || key.modifiers.contains(KeyModifiers::SUPER)
         || key.modifiers.contains(KeyModifiers::ALT))
+}
+
+/// Option on macOS or Ctrl without Cmd on Linux (#909). Single and
+/// multi-caret word deletion use the same modifier.
+fn is_word_modifier(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::ALT)
+        || modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::SUPER)
 }
 
 /// The multi-caret motion `key` asks for when `multi_cursor_persist` is on,
