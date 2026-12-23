@@ -237,7 +237,7 @@ including Cargo build scripts and ESLint plugins.
 | --- | --- |
 | `tsconfig.json` | `tsc --noEmit`, including referenced projects |
 | ESLint configuration or an `eslint` dependency in `package.json` | The project's `node_modules/.bin/eslint --format stylish --no-color .` |
-| `pyproject.toml`, `ruff.toml`, `.ruff.toml`, `ty.toml`, `setup.cfg` or `setup.py` | `ruff check --output-format=concise .` and `ty check --output-format concise .` when available |
+| `pyproject.toml`, `ruff.toml`, `.ruff.toml`, `ty.toml`, `setup.cfg` or `setup.py` | `ruff check --no-fix --output-format=concise .` and `ty check --output-format concise .` when available |
 | `Cargo.toml` | `cargo check --workspace --message-format=short` |
 | `go.mod` | `go vet ./...` |
 

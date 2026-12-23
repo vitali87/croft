@@ -2405,11 +2405,12 @@ fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting()
     )
     .unwrap();
     std::fs::write(py_dir.path().join("app.py"), "import os\nx: int = 'bad'\n").unwrap();
+    std::fs::write(py_dir.path().join("broken.py"), "def f(\n").unwrap();
     let venv_bin = py_dir.path().join(".venv/bin");
     std::fs::create_dir_all(&venv_bin).unwrap();
     std::fs::write(
         venv_bin.join("ruff"),
-        "#!/bin/sh\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\nexit 1\n",
+        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
     )
     .unwrap();
     std::fs::set_permissions(
@@ -2436,10 +2437,10 @@ fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting()
     );
     assert_eq!(
         app.status,
-        "Whole-project check: 2 problems (ruff: 1, ty: 1)"
+        "Whole-project check: 3 problems (ruff: 2, ty: 1)"
     );
-    assert_eq!(app.project_check_count(), 2);
-    assert_eq!(app.problems.total_count(), 2);
+    assert_eq!(app.project_check_count(), 3);
+    assert_eq!(app.problems.total_count(), 3);
 
     // 3. Stderr diagnostics (`cargo check --message-format=short` and `go vet`)
     // are scanned and merged cleanly, and a failing companion tool never reads clean.
