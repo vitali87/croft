@@ -358,6 +358,72 @@ fn start_debugging_and_reverse_request_protocol() {
     assert!(ok["message"].is_null());
 }
 
+/// DAP counts columns and replacement spans in UTF-16 units. Adapters use
+/// either zero-based or one-based `start` independently of where the
+/// replacement range ends, and omitted `start` replaces `length` units before
+/// the caret.
+#[test]
+fn repl_completions_preserve_suffixes_utf16_and_adapter_insert_text() {
+    let req = completions_request("a\n🙂.it + 1", 6, 17);
+    assert_eq!(
+        req["arguments"],
+        json!({"frameId":17,"text":"a\n🙂.it + 1","line":2,"column":6})
+    );
+    for (zero_based, start) in [(true, 3), (false, 4)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items(…)","text":"items()","start":start,"length":2,"selectionStart":6},
+                {"label":""},{"type":"field"}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].apply("a\n🙂.it + 1", 6),
+            Some(("a\n🙂.items() + 1".into(), 10))
+        );
+    }
+    // Mid-identifier completion extending past the caret preserves surrounding text.
+    for (zero_based, start) in [(true, 4), (false, 5)] {
+        let items = parse_completions(
+            &json!({"success":true,"body":{"targets":[
+                {"label":"items","text":"items","start":start,"length":5}
+            ]}}),
+            zero_based,
+        );
+        assert_eq!(
+            items[0].apply("sum(items)", 6),
+            Some(("sum(items)".into(), 9))
+        );
+    }
+    // Omitted start with non-zero length (e.g. lldb-dap) replaces the prefix before the caret.
+    let prefix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"items","length":2}]}}),
+        false,
+    );
+    assert_eq!(
+        prefix[0].apply("sum(it)", 6),
+        Some(("sum(items)".into(), 9))
+    );
+    let suffix = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"ems","text":""}]}}),
+        false,
+    );
+    assert_eq!(suffix[0].apply("it+1", 2), Some(("items+1".into(), 5)));
+    let bad = parse_completions(
+        &json!({"success":true,"body":{"targets":[{"label":"bad","start":2,"length":1}]}}),
+        false,
+    );
+    assert_eq!(bad[0].apply("🙂", 1), None);
+    assert!(
+        parse_completions(
+            &json!({"success":false,"body":{"targets":[{"label":"ignored"}]}}),
+            false,
+        )
+        .is_empty()
+    );
+}
+
 /// Builds control, exception-filter, stack-trace, evaluate, and step-in-target
 /// messages and parses evaluate and step-in-target responses (#1543).
 #[test]
@@ -2232,6 +2298,129 @@ fn delve_expands_evaluates_and_steps() {
         Some("8")
     );
     s.disconnect();
+}
+
+/// #1405: `evaluate` responses preserve `body.variablesReference` so structured
+/// Watch and Debug Console results can expand into children, while leaf values
+/// and failed evaluations carry `variables_ref: 0`.
+#[test]
+fn evaluate_response_preserves_variables_reference() {
+    let structured = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 10,
+        "success": true,
+        "body": {
+            "result": "[{'name': 'ann'}]",
+            "variablesReference": 7
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&structured), 7);
+
+    let leaf = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 11,
+        "success": true,
+        "body": {
+            "result": "42",
+            "variablesReference": 0
+        }
+    });
+    assert_eq!(parse_evaluate_variables_ref(&leaf), 0);
+
+    let failed = json!({
+        "type": "response",
+        "command": "evaluate",
+        "request_seq": 12,
+        "success": false,
+        "message": "NameError",
+        "body": { "variablesReference": 99 }
+    });
+    let mut session = DapSession::launch_with(
+        "sh",
+        &[String::from("-c"), String::from("sleep 10")],
+        Path::new("."),
+        json!({"type": "request", "command": "launch", "arguments": {}}),
+        BTreeMap::new(),
+    )
+    .expect("sh spawns");
+    session.selected_frame = Some(10);
+    session.pending_evals.insert(
+        10,
+        (
+            String::from("watch"),
+            String::from("data[\"users\"]"),
+            session.inspection,
+        ),
+    );
+    session.pending_evals.insert(
+        11,
+        (String::from("watch"), String::from("n"), session.inspection),
+    );
+    session.pending_evals.insert(
+        12,
+        (
+            String::from("watch"),
+            String::from("missing"),
+            session.inspection,
+        ),
+    );
+    let mut out = Vec::new();
+    session.handle_message(structured, false, &mut out);
+    session.handle_message(leaf, false, &mut out);
+    session.handle_message(failed, false, &mut out);
+    session.pending_evals.insert(
+        13,
+        (
+            String::from("repl"),
+            String::from("orders"),
+            session.inspection,
+        ),
+    );
+    session.load_frame(10);
+    session.handle_message(
+        json!({
+            "type":"response", "command":"evaluate", "success":true,
+            "request_seq":13, "body":{"result":"[1]", "variablesReference": 7}
+        }),
+        false,
+        &mut out,
+    );
+    session.disconnect();
+    assert_eq!(
+        out,
+        vec![
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("data[\"users\"]"),
+                result: String::from("[{'name': 'ann'}]"),
+                success: true,
+                variables_ref: 7,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("n"),
+                result: String::from("42"),
+                success: true,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("watch"),
+                expression: String::from("missing"),
+                result: String::from("NameError"),
+                success: false,
+                variables_ref: 0,
+            },
+            DapEvent::Evaluated {
+                context: String::from("repl"),
+                expression: String::from("orders"),
+                result: String::from("[1]"),
+                success: true,
+                variables_ref: 0,
+            },
+        ]
+    );
 }
 
 /// End to end against a real delve: stopping a session at a breakpoint,

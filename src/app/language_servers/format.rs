@@ -11,7 +11,7 @@ const FORMAT_WAITS_FOR_CHECK: &str = "Formatting waits: an approval check is rea
 
 /// Compare two paths for identity, falling back to canonical paths when one
 /// side went through a symlink (such as macOS `/var` vs `/private/var`).
-fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(super) fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b
         || a.canonicalize()
             .ok()
@@ -141,7 +141,13 @@ impl App {
         self.format_request_buffer = None;
         self.format_request_held_path = None;
         self.format_request_selection = false;
-        self.format_request_id.take().is_some()
+        let pending = self.format_request_id.take().is_some();
+        if self.source_save.take().is_some() {
+            self.code_action_request_id = None;
+            self.code_action_pending_resolve = false;
+            return true;
+        }
+        pending
     }
 
     /// Whether a format-on-save is waiting on the LSP reply for another tab
@@ -149,9 +155,10 @@ impl App {
     /// Selection sent now would replace that request, and the save would
     /// lose its formatting, so it waits instead.
     fn format_on_save_in_flight_elsewhere(&self, path: &Path, buffer_id: Option<u64>) -> bool {
-        self.format_request_id.is_some()
-            && self.save_after_format.is_some()
-            && !self.pending_format_save_matches(path, buffer_id)
+        self.source_save.is_some()
+            || self.format_request_id.is_some()
+                && self.save_after_format.is_some()
+                && !self.pending_format_save_matches(path, buffer_id)
     }
 
     /// Put the target tab's own text on the server right before a format
@@ -162,7 +169,7 @@ impl App {
     /// from `sync_lsp` until the reply lands, and the primary's text goes
     /// back then. A request still in flight is replaced by the new one, so
     /// its hold ends here.
-    fn send_format_target_text(
+    pub(super) fn send_format_target_text(
         &mut self,
         path: &Path,
         buffer_id: Option<u64>,
@@ -179,12 +186,12 @@ impl App {
         let Some(lsp) = self.lsp.manager.as_mut() else {
             return;
         };
-        if self.lsp.last_seen.contains_key(path) {
-            lsp.change_doc(path.to_path_buf(), text);
-        } else {
-            lsp.open_doc(path.to_path_buf(), text);
-        }
         let seen = if held { u64::MAX } else { seq };
+        if self.lsp.last_seen.contains_key(path) {
+            lsp.change_doc_seq(path.to_path_buf(), text, seen);
+        } else {
+            lsp.open_doc_seq(path.to_path_buf(), text, seen);
+        }
         self.lsp.last_seen.insert(path.to_path_buf(), seen);
         self.format_request_held_path = held.then(|| path.to_path_buf());
     }
@@ -300,7 +307,9 @@ impl App {
         }
         // A range reply cannot complete a whole-document save, even
         // when both requests target the same tab.
-        if self.format_request_id.is_some() && self.save_after_format.is_some() {
+        if (self.source_save.is_some() || self.format_request_id.is_some())
+            && self.save_after_format.is_some()
+        {
             self.status = String::from(FORMAT_WAITS_FOR_SAVE);
             return;
         }
@@ -405,7 +414,12 @@ impl App {
                     .is_some_and(|deadline| now >= deadline);
             if overdue {
                 let secs = FORMAT_ON_SAVE_TIMEOUT.as_secs();
-                self.save_without_formatting(&format!("the formatter did not answer in {secs} s"));
+                let who = if self.source_save.is_some() {
+                    "a source action"
+                } else {
+                    "the formatter"
+                };
+                self.save_without_formatting(&format!("{who} did not answer in {secs} s"));
             }
             return overdue;
         };

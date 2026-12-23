@@ -298,6 +298,22 @@ impl App {
                 ),
             },
             ListRow {
+                id: String::from("toggle:word_wrap"),
+                label: format!(
+                    "Editor: Word Wrap: {}{}",
+                    self.word_wrap.label(),
+                    prov("word_wrap")
+                ),
+            },
+            ListRow {
+                id: String::from("toggle:minimap"),
+                label: format!(
+                    "Editor: Minimap: {}{}",
+                    on_off(self.minimap.visible),
+                    prov("layout")
+                ),
+            },
+            ListRow {
                 id: String::from("toggle:render_whitespace"),
                 label: format!(
                     "Editor: Render Whitespace: {}{}",
@@ -437,6 +453,20 @@ impl App {
         );
     }
 
+    /// Change the saved default from the Settings hub. The palette's
+    /// Toggle Word Wrap command still applies to the active tab alone.
+    pub(super) fn cycle_word_wrap_default(&mut self) {
+        self.word_wrap = self.word_wrap.next();
+        self.apply_view_prefs();
+        self.status = format!("Word wrap default: {}", self.word_wrap.label());
+        if !cfg!(test) || self.config_dir != crate::paths::config_dir() {
+            self.report_unsaved_setting(crate::prefs::save_word_wrap_in(
+                &self.config_dir,
+                self.word_wrap,
+            ));
+        }
+    }
+
     /// Backing `Prefs` key, human label, next JSON value, and next display
     /// string for every persisted toggle row in [`Self::open_settings_view`]
     /// (#1055). Session-only toggles (`code_lens`, `terminal_suggestions`)
@@ -508,6 +538,27 @@ impl App {
                     "Bracket Pair Colorization",
                     serde_json::Value::Bool(!next),
                     on_off(next),
+                ))
+            }
+            "toggle:word_wrap" => {
+                let next = self.word_wrap.next().label();
+                Some(("word_wrap", "Word Wrap", next.into(), next.to_string()))
+            }
+            "toggle:minimap" => {
+                if crate::config_layers::layer_of(&self.settings_provenance, "layout")
+                    <= crate::config_layers::LayerKind::User
+                {
+                    return None; // Use the normal Customize Layout toggle.
+                }
+                // An override of layout replaces the whole object. Keep
+                // the rest of the winning layer's chrome choices intact.
+                let mut layout = self.merged_settings_for_hub().prefs.layout;
+                layout.minimap = !self.minimap.visible;
+                Some((
+                    "layout",
+                    "Minimap",
+                    serde_json::to_value(layout).ok()?,
+                    on_off(layout.minimap),
                 ))
             }
             "toggle:render_whitespace" => {
@@ -723,6 +774,13 @@ impl App {
         self.config_watch.set_paths(watch_paths);
         self.settings_provenance = merged.provenance;
         self.apply_merged_settings(&merged.prefs);
+        if row_id == "toggle:minimap" {
+            // Other layout keys normally take effect on the next launch.
+            self.minimap.visible = merged.prefs.layout.minimap;
+            if !self.minimap.visible {
+                self.disable_minimap_image();
+            }
+        }
         self.status = if already_there {
             format!("{name}: {val_label} (saved to {target_label})")
         } else {
@@ -1354,107 +1412,6 @@ impl App {
         );
     }
 
-    /// Bind `cmd` to the chord `key` in keybindings.json (#612) and reload.
-    /// Plain typing cannot be a shortcut (it would stop being typing), so
-    /// only function keys and Cmd/Ctrl/Alt chords are accepted, the same rule
-    /// the keymap itself applies.
-    pub(super) fn record_shortcut(
-        &mut self,
-        cmd: crate::widgets::command_palette::Command,
-        key: KeyEvent,
-    ) {
-        if key.code == KeyCode::Esc {
-            self.status = String::from("Shortcut unchanged");
-            return;
-        }
-        if !is_rebindable_chord(key) {
-            self.status = String::from(
-                "A shortcut needs a function key or Cmd/Ctrl/Alt; press Keyboard Shortcuts again to retry",
-            );
-            return;
-        }
-        // The command the chord runs now: a user binding, else a built-in
-        // shortcut no user binding has taken (#1482). Taking it from that
-        // command waits for Enter, so a slip of the finger cannot silently
-        // cost a shortcut like Toggle Line Comment's.
-        let chord = crate::keymap::Chord::from_event(key);
-        // A built-in chord can be shared (F7 is both Merge: Next Conflict
-        // and Go to Next Change), and a user binding takes it from all of
-        // them, so every other owner is named.
-        let owners: Vec<_> = match self.keymap.command_for(key) {
-            Some(bound) => vec![bound],
-            None => crate::keymap::builtin_commands_on(chord),
-        }
-        .into_iter()
-        .filter(|c| *c != cmd)
-        .collect();
-        if !owners.is_empty() {
-            self.status = format!(
-                "{} is {}'s shortcut: Enter to give it to \u{201c}{}\u{201d}, Esc to cancel",
-                chord.to_config_string(),
-                quoted_titles(&owners),
-                cmd.title()
-            );
-            self.shortcut_capture = Some(ShortcutCapture::Confirming {
-                cmd,
-                chord: key,
-                owners,
-            });
-            return;
-        }
-        self.write_shortcut(cmd, key, &[]);
-    }
-
-    /// Write `key` as `cmd`'s shortcut in keybindings.json (#612) and
-    /// reload; `previous` are the other commands the chord ran until now.
-    pub(super) fn write_shortcut(
-        &mut self,
-        cmd: crate::widgets::command_palette::Command,
-        key: KeyEvent,
-        previous: &[crate::widgets::command_palette::Command],
-    ) {
-        let chord = crate::keymap::Chord::from_event(key).to_config_string();
-        let path = self.keybindings_file.clone();
-        // Only a missing file starts fresh: one that exists but cannot be
-        // read would otherwise be overwritten with this single binding.
-        let src = match std::fs::read_to_string(&path) {
-            Ok(s) => Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                self.status = format!("Could not read {}: {e}", path.display());
-                return;
-            }
-        };
-        let Some(text) = crate::keymap::rebind_text(src.as_deref(), cmd.id(), &chord) else {
-            self.status = format!(
-                "{} does not parse; fix it before recording a shortcut",
-                path.display()
-            );
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Loaded just below, so it is croft's own write: the config watch
-        // must not reload it and replace the message saying what the
-        // shortcut now runs (#2874).
-        if let Err(e) = crate::config_sync::write_own(&path, text) {
-            self.status = format!("Could not write {}: {e}", path.display());
-            return;
-        }
-        let (map, _) = crate::keymap::Keymap::load_with_warnings(&path);
-        self.keymap = map;
-        self.status = if previous.is_empty() {
-            format!("{chord} now runs \u{201c}{}\u{201d}", cmd.title())
-        } else {
-            format!(
-                "{chord} now runs \u{201c}{}\u{201d} (it ran {})",
-                cmd.title(),
-                quoted_titles(previous)
-            )
-        };
-    }
-
     /// Apply croft's own config files that changed on disk outside croft
     /// (#262): a file that arrived by config sync, or was written by another
     /// tool. Returns true when something was reloaded, for a redraw.
@@ -1529,6 +1486,9 @@ impl App {
     pub(super) fn reload_config_for_path(&mut self, path: &std::path::Path) {
         // Applied now, so the config watch does not reload it a second time.
         self.config_watch.note(path);
+        if path.file_name() == Some(std::ffi::OsStr::new(".editorconfig")) {
+            self.refresh_open_tabs_editorconfig();
+        }
         if path == crate::keymap::keybindings_path() {
             // The non-reporting loader: this path needs the warnings itself
             // for the status summary below, and `load` would print each one to
@@ -1803,6 +1763,7 @@ impl App {
         }
         crate::lsp::config::set_user_args(&p.lsp);
         self.format_on_save = p.format_on_save;
+        self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
         self.language_formatters = p.language_formatters.clone();
         self.format_on_type = p.format_on_type;
@@ -1811,7 +1772,7 @@ impl App {
         self.auto_save = p.auto_save;
         self.auto_save_on_focus_change = p.auto_save_on_focus_change;
         self.copy_on_select = p.copy_on_select;
-        self.multi_cursor_persist = p.multi_cursor_persist;
+        self.multi_cursor_persist = p.multi_cursor_persist.0;
         self.apply_project_excludes(p);
         self.tree.set_compact_folders(!p.disable_compact_folders);
         self.apply_file_associations(p);
@@ -1833,8 +1794,10 @@ impl App {
         // Live like every other pref here (#363): editing a group in
         // config.json takes effect on the next fleet run without a restart.
         self.fleet_groups = p.fleet_groups.clone();
+        self.fleet_timeout_secs = p.fleet_timeout_secs;
         self.code_scanning = p.code_scanning;
         self.multiline_paste_warning = p.terminal_multiline_paste_warning;
+        self.http_request_timeout_secs = p.http_request_timeout_secs;
         let was_excluded = std::mem::replace(
             &mut self.remote_offer_excluded,
             p.remote_offer_excluded_hosts.clone(),
@@ -1902,6 +1865,7 @@ impl App {
         self.editor.blame_enabled = self.inline_blame_enabled;
         self.indent_guides_enabled = !p.disable_indent_guides;
         self.home_walks_rows = p.home_walks_wrapped_rows;
+        self.word_wrap = p.word_wrap;
         self.bracket_colors_enabled = !p.disable_bracket_colors;
         self.whitespace_mode =
             crate::widgets::editor::WhitespaceMode::from_pref(&p.render_whitespace);

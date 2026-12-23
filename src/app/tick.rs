@@ -461,6 +461,7 @@ impl App {
     /// - active CodeQL query runs (`M:SS` elapsed clock)
     /// - active terminal asciicast recordings (`M:SS` elapsed clock)
     /// - agent auto-approval countdowns (`M:SS` remaining)
+    /// - elapsed time for an in-flight HTTP request (one second)
     /// - visible F8 performance HUD 1-second samples
     /// - unanswered manual approval checks crossing `CHECK_PATIENCE` (one-shot)
     /// - active SSH workspace offers crossing `SSH_OFFER_TTL` (one-shot)
@@ -474,6 +475,10 @@ impl App {
         let codeql = self.codeql_jobs.run.as_ref().map_or(0u128, |(_, since)| {
             u128::from(since.elapsed().as_secs()) + 1
         });
+        let http = self
+            .http_run
+            .as_ref()
+            .map_or(0u128, |run| u128::from(run.started.elapsed().as_secs()) + 1);
         let cast = self
             .recording
             .as_ref()
@@ -539,5 +544,6 @@ impl App {
             | ((collab_labels & 0x3f) << 52)
             | ((progress_tick & 0xffff) << 36)
             | ((connect_tick & 0xffff) << 20)
+            | (http & 0xf_ffff)
     }
 }

@@ -298,6 +298,11 @@ const SETTINGS: &[SettingMap] = &[
         convert: as_bool,
     },
     SettingMap {
+        vscode: "editor.codeActionsOnSave",
+        croft: "code_actions_on_save",
+        convert: |v| v.is_object().then(|| v.clone()),
+    },
+    SettingMap {
         vscode: "editor.defaultFormatter",
         croft: "default_formatter",
         convert: as_string,
@@ -361,6 +366,19 @@ const SETTINGS: &[SettingMap] = &[
         vscode: "workbench.editor.enablePreviewFromQuickOpen",
         croft: "quick_open_preview",
         convert: as_bool,
+    },
+    SettingMap {
+        vscode: "editor.wordWrap",
+        croft: "word_wrap",
+        convert: |v| match v.as_str()? {
+            "on" | "off" => Some(v.clone()),
+            _ => None,
+        },
+    },
+    SettingMap {
+        vscode: "editor.minimap.enabled",
+        croft: "layout",
+        convert: |v| Some(serde_json::json!({"minimap": v.as_bool()?})),
     },
     SettingMap {
         vscode: "editor.renderWhitespace",
@@ -581,6 +599,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.commentLine", "toggle_line_comment"),
     ("editor.action.blockComment", "toggle_block_comment"),
     ("editor.action.quickFix", "quick_fix"),
+    ("editor.action.sourceAction", "source_action"),
+    ("editor.action.organizeImports", "organize_imports"),
     ("editor.action.peekDefinition", "peek_definition"),
     ("editor.action.referenceSearch.trigger", "peek_references"),
     ("editor.action.revealDefinition", "go_to_definition"),
@@ -1220,6 +1240,29 @@ pub fn convert_snippets(doc: &Value, language: Option<&str>, report: &mut Report
             continue;
         }
         let mut out = entry.clone();
+        // Warn when a snippet uses a VS Code regex transform (`${1/.../.../}`
+        // or `${VAR/.../.../}`), which croft does not expand yet (#914). The
+        // snippet is still imported so its surrounding text and stops work.
+        let joined_body = match entry.get("body") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(lines)) => lines
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let limits = crate::snippets::import_limitations(&joined_body);
+        if limits.transform {
+            report.warnings.push(format!(
+                "snippet {name:?} uses a regex transform (`${{.../.../}}`), which croft leaves unexpanded"
+            ));
+        }
+        if limits.choice {
+            report.warnings.push(format!(
+                "snippet {name:?} includes a choice. croft inserts the first option without a picker"
+            ));
+        }
         // croft carries the language in a `scope` field; VS Code carries it
         // in the FILE NAME for per-language snippets, so it is recovered here
         // or the snippet would silently widen to every language.
@@ -1577,6 +1620,24 @@ pub fn apply_into_dirs(
             };
             let mut changed = false;
             for (key, value) in &report.settings {
+                // The minimap is one member of layout, not a request to
+                // replace the user's other Customize Layout settings.
+                if key == "layout"
+                    && let (Some(Value::Object(current)), Some(incoming)) =
+                        (existing.get_mut(key), value.get("minimap"))
+                {
+                    match current.get("minimap") {
+                        Some(kept) if kept != incoming => report.conflicts.push(format!(
+                            "config.json layout.minimap: kept {kept}, VS Code had {incoming}"
+                        )),
+                        Some(_) => {}
+                        None => {
+                            current.insert("minimap".into(), incoming.clone());
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 if key == "languages"
                     && let (Some(Value::Object(current)), Value::Object(imported)) =
                         (existing.get_mut(key), value)
@@ -1833,6 +1894,48 @@ mod tests {
             .collect();
         mapped.insert("files.autoSave");
         assert_eq!(documented, mapped);
+    }
+
+    /// #946: import the simple wrap modes and merge the minimap flag
+    /// without overwriting existing layout settings or an explicit choice.
+    #[test]
+    fn imports_wrap_and_minimap_into_an_existing_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"layout":{"status_bar":false}}"#).unwrap();
+        let mut report = Report::default();
+        convert_settings(
+            &json!({
+                "editor.wordWrap":"on",
+                "[markdown]":{"editor.wordWrap":"off"},
+                "editor.minimap.enabled":false,
+            }),
+            &mut report,
+        );
+        assert!(report.unmapped_settings.is_empty());
+        apply_into(dir.path(), &mut report).unwrap();
+        let prefs = crate::prefs::Prefs::load(&path).unwrap();
+        assert_eq!(prefs.word_wrap, crate::prefs::WordWrap::On);
+        assert_eq!(
+            prefs.languages["markdown"].word_wrap,
+            Some(crate::prefs::WordWrap::Off)
+        );
+        assert!(!prefs.layout.minimap && !prefs.layout.status_bar);
+
+        let mut other = Report::default();
+        convert_settings(
+            &json!({"editor.minimap.enabled":true,"editor.wordWrap":"bounded"}),
+            &mut other,
+        );
+        assert!(
+            other
+                .unmapped_settings
+                .iter()
+                .any(|s| s.contains("bounded"))
+        );
+        apply_into(dir.path(), &mut other).unwrap();
+        assert!(other.conflicts.iter().any(|s| s.contains("layout.minimap")));
+        assert!(!crate::prefs::Prefs::load(&path).unwrap().layout.minimap);
     }
 
     /// #1010, #1400, #1432, #1524: scalar/negated/list setting conversions
@@ -2879,6 +2982,33 @@ mod tests {
             !joined.contains('{') && !joined.contains('}'),
             "no literal placeholder braces: {joined}"
         );
+    }
+
+    /// #914: importing a VS Code snippet with a regex transform still imports
+    /// the snippet but reports a warning instead of breaking silently.
+    #[test]
+    fn snippet_transforms_warn_during_vscode_import() {
+        let doc = json!({
+            "Class": {
+                "prefix": "cls",
+                "body": ["class ${TM_FILENAME_BASE/(.*)/${1:/pascalcase}/}:", "    $0"]
+            },
+            "Mirror": {
+                "prefix": "mir",
+                "body": "${1:x} = ${1:x} + 1 # $TM_FILENAME"
+            },
+            "Colors": { "prefix": "colors", "body": "${1|red,blue|}" }
+        });
+        let mut report = Report::default();
+        convert_snippets(&doc, Some("python"), &mut report);
+        assert!(report.snippets.contains_key("Class"));
+        assert!(report.snippets.contains_key("Mirror"));
+        assert!(report.snippets.contains_key("Colors"));
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+        assert!(report.warnings[1].contains("Colors"));
+        assert!(report.warnings[1].contains("first option"));
+        assert!(report.warnings[0].contains("Class"));
+        assert!(report.warnings[0].contains("transform"));
     }
 
     /// #1178: snippets inherit language scope from their filename unless

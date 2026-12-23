@@ -193,7 +193,17 @@ impl App {
         ) else {
             return false;
         };
-        self.land_rename(reply.edits);
+        if let Some(ops) = reply.ops {
+            let baseline = std::mem::take(&mut self.rename_baseline);
+            self.submit_server_edit(
+                reply.server,
+                Some(String::from("Rename")),
+                ops,
+                server_edits::EditOrigin::Rename { baseline },
+            );
+        } else {
+            self.land_rename(reply.edits);
+        }
         true
     }
 

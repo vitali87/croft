@@ -276,6 +276,43 @@ impl ClientState {
                     })
                 }
             })
+            // `workspace/applyEdit` (#1001): vtsls updates imports on file
+            // rename and runs command-based refactors ("Move to a new file")
+            // through this server-to-client request.
+            .request::<lsp_types::request::ApplyWorkspaceEdit, _>(|this, params| {
+                log_file::log(&format!(
+                    "lsp[{}] workspace/applyEdit label={:?}",
+                    this.name, params.label
+                ));
+                let (reply, applied) = tokio::sync::oneshot::channel();
+                let _ = this.progress_tx.send_to_ui(ServerUpdate {
+                    server: this.name.clone(),
+                    event: ServerEvent::ApplyEdit {
+                        label: params.label,
+                        edit: params.edit,
+                        reply,
+                    },
+                });
+                async move {
+                    match applied.await {
+                        Ok(Ok(())) => Ok(lsp_types::ApplyWorkspaceEditResponse {
+                            applied: true,
+                            failure_reason: None,
+                            failed_change: None,
+                        }),
+                        Ok(Err(reason)) => Ok(lsp_types::ApplyWorkspaceEditResponse {
+                            applied: false,
+                            failure_reason: Some(reason),
+                            failed_change: None,
+                        }),
+                        Err(_) => Ok(lsp_types::ApplyWorkspaceEditResponse {
+                            applied: false,
+                            failure_reason: Some(String::from("workspace edit cancelled")),
+                            failed_change: None,
+                        }),
+                    }
+                }
+            })
             .notification::<Progress>(|this, params| {
                 let ProgressParamsValue::WorkDone(work) = params.value;
                 let key = progress_token_key(&params.token);
@@ -1112,11 +1149,12 @@ impl LspRequests {
         uri: Url,
         line: u32,
         character: u32,
+        context: Option<lsp_types::SignatureHelpContext>,
     ) -> Result<Option<lsp_types::SignatureHelp>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/signatureHelp")>(
                 lsp_types::SignatureHelpParams {
-                    context: None,
+                    context,
                     text_document_position_params: position_params(uri, line, character),
                     work_done_progress_params: WorkDoneProgressParams::default(),
                 },
@@ -1678,6 +1716,7 @@ impl LspRequests {
         uri: Url,
         range: Range,
         diagnostics: Vec<LspDiagnostic>,
+        only: Option<&str>,
     ) -> Result<Option<CodeActionResponse>> {
         self.server
             .request::<lsp_types::lsp_request!("textDocument/codeAction")>(CodeActionParams {
@@ -1685,7 +1724,7 @@ impl LspRequests {
                 range,
                 context: CodeActionContext {
                     diagnostics,
-                    only: None,
+                    only: only.map(|kind| vec![lsp_types::CodeActionKind::from(kind.to_owned())]),
                     trigger_kind: None,
                 },
                 work_done_progress_params: WorkDoneProgressParams::default(),
@@ -2402,6 +2441,62 @@ mod tests {
             block_on(reply).expect("answered"),
             json!({ "success": false })
         );
+    }
+
+    #[test]
+    fn apply_workspace_edit_forwards_to_app_and_returns_applied_or_reason() {
+        let (mut router, rx) = router_with_updates("vtsls");
+        let reply = request(
+            &mut router,
+            "workspace/applyEdit",
+            json!({
+                "label": "Update imports",
+                "edit": {
+                    "changes": {
+                        "file:///tmp/index.ts": [{
+                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } },
+                            "newText": "cart"
+                        }]
+                    }
+                }
+            }),
+        );
+        match rx.try_recv().expect("forwarded").event {
+            ServerEvent::ApplyEdit { label, edit, reply } => {
+                assert_eq!(label.as_deref(), Some("Update imports"));
+                assert!(edit.changes.is_some());
+                reply.send(Ok(())).unwrap();
+            }
+            other => panic!("expected ApplyEdit, got {other:?}"),
+        }
+        assert_eq!(
+            block_on(reply).expect("answered"),
+            json!({ "applied": true })
+        );
+
+        let reply = request(
+            &mut router,
+            "workspace/applyEdit",
+            json!({ "edit": { "changes": {} } }),
+        );
+        match rx.try_recv().expect("forwarded").event {
+            ServerEvent::ApplyEdit { reply, .. } => {
+                reply.send(Err(String::from("outside workspace"))).unwrap();
+            }
+            other => panic!("expected ApplyEdit, got {other:?}"),
+        }
+        let val = block_on(reply).expect("answered");
+        assert_eq!(val["applied"], json!(false));
+        assert_eq!(val["failureReason"], json!("outside workspace"));
+
+        let reply = request(
+            &mut router,
+            "workspace/applyEdit",
+            json!({ "edit": { "changes": {} } }),
+        );
+        drop(rx.try_recv().expect("forwarded"));
+        let val = block_on(reply).expect("answered");
+        assert_eq!(val["applied"], json!(false));
     }
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
