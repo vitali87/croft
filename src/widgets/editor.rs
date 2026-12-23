@@ -57,6 +57,7 @@ mod undo;
 mod viewers;
 mod wrap;
 use crate::ansi_text::ansi_color_to_tui;
+pub use crate::prefs::IndentPrefs;
 use crate::text_edit::{
     apply_char_span_edits, char_byte, char_span_edits, map_through_span_edits,
     position_after_span_edits, view_top_after_span_edits,
@@ -116,6 +117,7 @@ pub use wrap::CommentBox;
 pub use wrap::CommentFocus;
 pub use wrap::CommentHit;
 pub(crate) use wrap::NAVIGATOR_ACCENT;
+pub(super) use wrap::wrap_segments;
 use wrap::*;
 
 /// An image drawn with half blocks (#1591): `rows` × `cols` cells, each a
@@ -456,8 +458,12 @@ pub struct Editor {
     /// replaces the one under the caret instead of pushing it along. Mirrored
     /// from the app's single global switch, like `auto_close_pairs`.
     pub overwrite: bool,
-    /// The global on-save clean-ups (#1657), set by the app before each save.
+    /// The global/per-language on-save clean-ups (#1657, #1553), set by the app
+    /// before each save and when settings change.
     pub save_cleanup: SaveCleanup,
+    /// Configured indentation defaults (`tab_size`, `insert_spaces`,
+    /// `detect_indentation`, #1553), synced by the app per language.
+    pub indent_prefs: IndentPrefs,
     /// Auto-closing TAGS (VS Code's `html.autoClosingTags` /
     /// `javascript.autoClosingTags`, filling the "no tag auto-close" gap
     /// in `src/vscode_extensions.rs`): typing `>` at the end of an opening
@@ -736,9 +742,10 @@ pub struct Editor {
     /// `App` can map a click on a pinned header to a jump.
     sticky_click_rows: Vec<(u16, u32)>,
     /// Anchor of an in-progress column (box) selection (VS Code's Shift+Alt+drag),
-    /// as a `(row, col)` buffer position. `Some` while the box drag is live; each
-    /// drag rebuilds `carets` from the rectangle between it and the pointer.
-    box_anchor: Option<(usize, usize)>,
+    /// as `(row, visual_col, scroll_col)` (#1118). `Some` while the box drag is
+    /// live; storing the starting `scroll_col` keeps the anchor anchored to its
+    /// original column if horizontal scrolling changes mid-drag.
+    box_anchor: Option<(usize, usize, usize)>,
     /// The keyboard column selection (#1560) the carets were last built
     /// from: the box's anchor and head, and the primary caret and caret
     /// count it left. The next column-select key grows this box while the
@@ -1149,9 +1156,8 @@ pub struct Editor {
     /// The PDF preview's work running off the UI thread (#2824): a page
     /// being rendered, the page count, a page's links for a waiting click.
     pub pdf_jobs: PdfJobs,
-    /// Deferred media header probe spawned after the first frame when launch
-    /// opened a file whose audio metadata sits past the initial 512 KiB head
-    /// window (#1111).
+    /// Cancellable post-frame job for extra header reads, optional stream
+    /// metadata and the video poster (#1111, #1590).
     pub(super) media_probe: Option<crate::jobs::Job<(PathBuf, Option<crate::media::MediaInfo>)>>,
     /// Read-only spreadsheet preview for `.csv` / `.tsv` / `.xlsx` / etc.
     /// Mutually exclusive with `image` and the text path; none of the
@@ -1309,6 +1315,7 @@ impl Editor {
             auto_close_pairs: true,
             overwrite: false,
             save_cleanup: SaveCleanup::default(),
+            indent_prefs: IndentPrefs::default(),
             auto_close_tags: true,
             auto_pair_at: None,
             auto_closers: Vec::new(),

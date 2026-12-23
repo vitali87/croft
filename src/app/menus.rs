@@ -31,6 +31,13 @@ pub(super) fn shortcut_for(action: &MenuAction) -> Option<&'static str> {
         MenuAction::RevealInFinder(_) => Some("⌥⌘R"),
         MenuAction::CopyTabPath(_) => Some("⌥⌘C"),
         MenuAction::CopyTabRelativePath(_) => Some("⌥⇧⌘C"),
+        MenuAction::CopyExplorerPaths {
+            relative: false, ..
+        } => Some("⌥⌘C"),
+        MenuAction::CopyExplorerPaths { relative: true, .. } => Some("⌥⇧⌘C"),
+        MenuAction::FindInFolder(_) => Some("⇧⌥F"),
+        MenuAction::OpenToSide(_) => Some("⌃Enter"),
+        MenuAction::OpenInTerminal(_) => None,
         MenuAction::RevealInExplorer(_) => Some("⌘K E"),
         MenuAction::Delete { .. } => Some("⌫"),
         MenuAction::CloseTab(_) => Some("⌘W"),
@@ -194,6 +201,9 @@ pub(super) fn menu_action_command(
         MenuAction::CopyIntoNewWindow(_) => Cmd::CopyEditorToNewWindow,
         MenuAction::RevealInExplorer(_) => Cmd::RevealActiveFileInExplorer,
         MenuAction::RunCommand(cmd) => *cmd,
+        MenuAction::EditorCopy => Cmd::EditorCopy,
+        MenuAction::EditorCut => Cmd::EditorCut,
+        MenuAction::EditorPaste => Cmd::EditorPaste,
         _ => return None,
     })
 }
@@ -1319,6 +1329,12 @@ impl App {
             }
             MenuAction::CopyTabPath(path) => self.copy_path_to_clipboard(path),
             MenuAction::CopyTabRelativePath(path) => self.copy_relative_path_to_clipboard(path),
+            MenuAction::CopyExplorerPaths { paths, relative } => {
+                self.copy_paths_to_clipboard(paths, relative)
+            }
+            MenuAction::FindInFolder(folder) => self.find_in_folder(folder),
+            MenuAction::OpenInTerminal(dir) => self.open_in_integrated_terminal(dir),
+            MenuAction::OpenToSide(file) => self.open_file_to_side(file),
             MenuAction::RevealInExplorer(path) => self.reveal_in_explorer(path),
             MenuAction::CloseTab(idx) => self.request_close_tab(idx),
             MenuAction::CloseOtherTabs(keep_idx) => self.close_other_tabs(keep_idx),

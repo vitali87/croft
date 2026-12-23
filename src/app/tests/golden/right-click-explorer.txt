@@ -3,8 +3,13 @@ opens at (7, 2), Panel, keyed, row 0 lit
 New File goes in <ws>/src
   New File  =>  Create(File)
   New Folder  =>  Create(Folder)
+  Open Containing Folder  =>  RevealInFinder("<ws>/src")
+  Find in Folder…  =>  FindInFolder("<ws>/src")
+  Open in Integrated Terminal  =>  OpenInTerminal("<ws>/src")
   Cut  =>  Cut(["<ws>/src"])
   Copy  =>  Copy(["<ws>/src"])
+  Copy Path  =>  CopyTabPath("<ws>/src")
+  Copy Relative Path  =>  CopyTabRelativePath("<ws>/src")
   Rename  =>  Rename("<ws>/src")
   Make root  =>  MakeRoot("<ws>/src")
   Delete  =>  Delete { paths: ["<ws>/src"] }
@@ -15,8 +20,13 @@ opens at (7, 4), Panel, keyed, row 0 lit
 New File goes in <ws>
   New File  =>  Create(File)
   New Folder  =>  Create(Folder)
+  Open Containing Folder  =>  RevealInFinder("<ws>/README.md")
+  Open to the Side  =>  OpenToSide("<ws>/README.md")
+  Open in Integrated Terminal  =>  OpenInTerminal("<ws>")
   Cut  =>  Cut(["<ws>/README.md"])
   Copy  =>  Copy(["<ws>/README.md"])
+  Copy Path  =>  CopyTabPath("<ws>/README.md")
+  Copy Relative Path  =>  CopyTabRelativePath("<ws>/README.md")
   Rename  =>  Rename("<ws>/README.md")
   Select for Compare  =>  SelectForCompare("<ws>/README.md")
   Delete  =>  Delete { paths: ["<ws>/README.md"] }
@@ -27,8 +37,11 @@ opens at (7, 3), Panel, keyed, row 0 lit
 New File goes in <ws>
   New File  =>  Create(File)
   New Folder  =>  Create(Folder)
+  Open Containing Folder  =>  RevealInFinder("<ws>/notes.txt")
   Cut  =>  Cut(["<ws>/notes.txt", "<ws>/README.md"])
   Copy  =>  Copy(["<ws>/notes.txt", "<ws>/README.md"])
+  Copy Path  =>  CopyExplorerPaths { paths: ["<ws>/notes.txt", "<ws>/README.md"], relative: false }
+  Copy Relative Path  =>  CopyExplorerPaths { paths: ["<ws>/notes.txt", "<ws>/README.md"], relative: true }
   Compare Selected  =>  CompareWithSelected { anchor: "<ws>/notes.txt", other: "<ws>/README.md" }
   Delete 2 items  =>  Delete { paths: ["<ws>/notes.txt", "<ws>/README.md"] }
 keys: Tree

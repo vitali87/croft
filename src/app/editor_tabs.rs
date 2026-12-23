@@ -2087,6 +2087,116 @@ impl App {
         self.return_focus_for_closed_edit_waits();
     }
 
+    /// Locate an open dirty plain-text buffer tab matching `path` across all
+    /// editor groups, returning `(group_dfs_index, tab_index)`.
+    fn find_dirty_buffer_tab(&self, path: &Path) -> Option<(usize, usize)> {
+        let active_dfs = self.editor_layout.active_dfs_index();
+        if let Some(tab) = self.editor.find_buffer_tab(path)
+            && self.editor.editors[tab].dirty
+        {
+            return Some((active_dfs, tab));
+        }
+        for dfs in 0..self.editor_layout.leaf_count() {
+            if dfs == active_dfs {
+                continue;
+            }
+            if let Some(group) = self.editor_layout.group_ref_at_dfs(dfs)
+                && let Some(tab) = group.find_buffer_tab(path)
+                && group.editors[tab].dirty
+            {
+                return Some((dfs, tab));
+            }
+        }
+        None
+    }
+
+    fn side_target_group(&self) -> usize {
+        let synth = ratatui::layout::Rect::new(0, 0, 10_000, 10_000);
+        self.editor_layout
+            .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Right)
+            .or_else(|| {
+                self.editor_layout
+                    .neighbor_leaf_in_dir(synth, 1, editor_layout::Dir::Left)
+            })
+            .unwrap_or_else(|| {
+                let active = self.editor_layout.active_dfs_index();
+                let count = self.editor_layout.leaf_count();
+                (active + 1) % count
+            })
+    }
+
+    /// Open `path` in an adjacent editor group, creating a right-hand split if
+    /// the editor is currently unsplit (VS Code's "Open to the Side", #1028).
+    /// When `path` already has an unsaved buffer open, moves or focuses that
+    /// live buffer instead of loading a stale disk copy beside it.
+    pub(super) fn open_file_to_side(&mut self, path: PathBuf) {
+        if let Some((dirty_dfs, dirty_tab)) = self.find_dirty_buffer_tab(&path) {
+            if self.editor_layout.is_split() {
+                let target = self.side_target_group();
+                if self.editor_layout.active_dfs_index() != dirty_dfs {
+                    let current = std::mem::take(&mut self.editor);
+                    self.editor = self.editor_layout.refocus_to_dfs(current, dirty_dfs);
+                }
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if dirty_dfs != target && self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(Some(target), editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            } else {
+                self.editor.select(dirty_tab);
+                self.editor.pin_active();
+                if self.editor.tab_count() > 1 {
+                    self.move_active_editor_to_group(None, editor_layout::Dir::Right);
+                } else {
+                    self.focus_pane(Pane::Editor);
+                }
+            }
+            self.sync_run_debug_if_file_changed();
+            self.sync_open_file_poll_mtime();
+            self.status = self.editor.status.clone();
+            return;
+        }
+        if self.editor_layout.is_split() {
+            let target = self.side_target_group();
+            let active = self.editor_layout.active_dfs_index();
+            if active != target {
+                let current = std::mem::take(&mut self.editor);
+                self.editor = self.editor_layout.refocus_to_dfs(current, target);
+            }
+            if let Err(e) = self.editor.open_pinned(&path) {
+                let current = std::mem::take(&mut self.editor);
+                self.editor = self.editor_layout.refocus_to_dfs(current, active);
+                self.status = format!("Error: {e}");
+                return;
+            }
+        } else if self.editor.path.as_ref() == Some(&path)
+            && self.editor.diff.is_none()
+            && self.editor.symbol_view.is_none()
+        {
+            // Splitting the current document also preserves its view position.
+            self.split_editor();
+            if !self.editor_layout.is_split() {
+                return;
+            }
+            self.editor.pin_active();
+        } else {
+            let mut group = EditorTabs::default();
+            if let Err(e) = group.open_pinned(&path) {
+                self.status = format!("Error: {e}");
+                return;
+            }
+            let existing = std::mem::replace(&mut self.editor, group);
+            self.editor_layout
+                .split_active(existing, editor_layout::SplitDir::Horizontal, true);
+        }
+        self.sync_run_debug_if_file_changed();
+        self.sync_open_file_poll_mtime();
+        self.status = self.editor.status.clone();
+        self.focus_pane(Pane::Editor);
+    }
+
     /// Copy `path` (an editor tab's absolute path) to the system clipboard via
     /// the NSPasteboard-first wrapper (OSC 52 fallback on a remote host). Shared
     /// by the tab context menu and the `Cmd+Opt+C` chord. Matches VS Code's
@@ -2102,9 +2212,48 @@ impl App {
     /// the workspace) fall back to the absolute path so the clipboard never
     /// holds a misleading `../../` walk or an empty string.
     pub(super) fn copy_relative_path_to_clipboard(&mut self, path: PathBuf) {
-        let text = relative_clipboard_text(&path, self.workspace_root());
+        let root = self
+            .roots
+            .owning_root(&path)
+            .unwrap_or_else(|| self.workspace_root());
+        let text = relative_clipboard_text(&path, root);
         let landing = self.copy_where_pasted(&text);
         self.status = format!("Copied relative path: {text}{}", landing.note());
+    }
+
+    /// Copy one or more Explorer paths to the clipboard, newline-joined when
+    /// multiple entries are selected (#1028).
+    pub(super) fn copy_paths_to_clipboard(&mut self, paths: Vec<PathBuf>, relative: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            let path = paths.into_iter().next().unwrap();
+            if relative {
+                self.copy_relative_path_to_clipboard(path);
+            } else {
+                self.copy_path_to_clipboard(path);
+            }
+            return;
+        }
+        let joined: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                if relative {
+                    let root = self
+                        .roots
+                        .owning_root(p)
+                        .unwrap_or_else(|| self.workspace_root());
+                    relative_clipboard_text(p, root)
+                } else {
+                    p.display().to_string()
+                }
+            })
+            .collect();
+        let text = joined.join("\n");
+        let landing = self.copy_where_pasted(&text);
+        let kind = if relative { "relative " } else { "" };
+        self.status = format!("Copied {} {kind}paths{}", paths.len(), landing.note());
     }
 
     /// File: Reveal Active File in Explorer View (`Cmd+K E`): the active
@@ -2139,16 +2288,18 @@ impl App {
         };
     }
 
-    /// Reveal `path` in macOS Finder by spawning `open -R`, which selects the
-    /// entry inside its containing folder. Fire-and-forget: `open` hands off to
-    /// LaunchServices and returns immediately, so the TUI never blocks. Only
-    /// reachable on a local macOS session because `maybe_add_reveal_in_finder`
-    /// withholds the menu entry everywhere else; the `cfg` guard keeps the call
-    /// out of non-macOS builds entirely.
+    /// Reveal `path` in the OS file manager: `open -R` on local macOS (selects
+    /// the entry in Finder) or `xdg-open` on the containing folder on local
+    /// Linux (#1028). Fire-and-forget so the TUI never blocks. Only reachable
+    /// on local sessions because the menu and shortcuts withhold the entry over
+    /// SSH.
     pub(super) fn reveal_in_finder(&mut self, path: PathBuf) {
+        if self.session.is_remote {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
-            self.status = if std::process::Command::new("open")
+            self.status = if crate::proc::command("open")
                 .arg("-R")
                 .arg(&path)
                 .stdin(std::process::Stdio::null())
@@ -2162,7 +2313,23 @@ impl App {
                 String::from("Could not reveal in Finder")
             };
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let dir = path.parent().unwrap_or(path.as_path());
+            self.status = if crate::proc::command("xdg-open")
+                .arg(dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                String::from("Opened containing folder")
+            } else {
+                String::from("Could not open containing folder")
+            };
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = path;
         }

@@ -15,27 +15,27 @@ caret: hidden
 06|    ▏     R│   Auto save                         Off                                     default          │      ⡠⠛⠛⠛⠛⠛|
 07|   ▏       │   Auto save on focus change         Off                                     default          │      ⢲⣦⣤⡤⠤⠤|
 08|    ▏       │   Build column units                (default)                               default          │      ⠊⠉⠁   |
-09|   ▏       │   Code scanning                     off                                     default          │            |
-10|    ▏       │   CodeQL executable                 (default)                               default          │            |
-11|   ▏       │   Color depth                       Terminal default                        default          │            |
-12|    ▏       │   Column selection                  vscode                                  default          │            |
-13|   ▏       │   Files excluded from sync          []                                      default          │            |
-14|    ▏       │   Settings sync exclusions          []                                      default          │            |
-15|    ▏       │   Copy on selection                 Off                                     default          │            |
-16|    ▏       │   Default formatter                 (default)                               default          │            |
-17|    ▏       │   Diff whitespace                   (default)                               default          │            |
-18|    ▏       │   Auto closing pairs                On                                      default          │            |
-19|    ▏       │   Bracket pair colors               On                                      default          │            |
-20|    ▏       │   Compact folders                   On                                      default          │            |
-21|    ▏       │   Indent guides                     On                                      default          │            |
-22|    ▏       │   Inlay hints                       On                                      default          │    ━       |
-23|    ▏       │   Inline blame                      On                                      default          │            |
-24|    ▏       │   Inline debug values               On                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
-25|    ▏       │   Log highlighting                  On                                      default          │           |
-26|    ▏       │   Reindent pasted text              On                                      default          │▔▔▔Grouped▔▔|
-27|    ▏       │   Proactive navigator               On                                      default          │            |
-28|    ▏       │   Quick suggestions                 On                                      default          │            |
-29|    ▏       │   Remote session offers             On                                      default          │            |
+09|   ▏       │   Code actions on save              {}                                      default          │            |
+10|    ▏       │   Code scanning                     off                                     default          │            |
+11|   ▏       │   CodeQL executable                 (default)                               default          │            |
+12|    ▏       │   Color depth                       Terminal default                        default          │            |
+13|   ▏       │   Column selection                  vscode                                  default          │            |
+14|    ▏       │   Files excluded from sync          []                                      default          │            |
+15|    ▏       │   Settings sync exclusions          []                                      default          │            |
+16|    ▏       │   Copy on selection                 Off                                     default          │            |
+17|    ▏       │   Default formatter                 (default)                               default          │            |
+18|    ▏       │   Detect indentation                On                                      default          │            |
+19|    ▏       │   Diff whitespace                   (default)                               default          │            |
+20|    ▏       │   Auto closing pairs                On                                      default          │            |
+21|    ▏       │   Bracket pair colors               On                                      default          │            |
+22|    ▏       │   Compact folders                   On                                      default          │    ━       |
+23|    ▏       │   Indent guides                     On                                      default          │            |
+24|    ▏       │   Inlay hints                       On                                      default          │▁▁▁▁▁▁▁▁▁▁▁▁|
+25|    ▏       │   Inline blame                      On                                      default          │           |
+26|    ▏       │   Inline debug values               On                                      default          │▔▔▔Grouped▔▔|
+27|    ▏       │   Log highlighting                  On                                      default          │            |
+28|    ▏       │   Reindent pasted text              On                                      default          │            |
+29|    ▏       │   Proactive navigator               On                                      default          │            |
 30|    ▏       │ auto_save · Default Off                                                                      │            |
 31|    ▏       │ Save edited files after a short pause in typing.                                             │            |
 32|    ▏       │                                                                                              │            |

@@ -141,19 +141,23 @@ Workspace files (4–6 above) are repo-controlled input: cloning a repo must
 never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
-`theme`, `format_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
-which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
+`theme`, `format_on_save`, `code_actions_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
+which croft runs only when it has it), `tab_size`, `insert_spaces`, `detect_indentation`, `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `word_wrap`, `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
-per-language editor keys; see below), `files_encoding`.
+per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
+Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
 `mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
+
+## Fleet Run
+
+Set `fleet_timeout_secs` in your user settings to change the 30-second limit per host. Use `0` for no deadline. The **Terminal: Fleet Run** prompt accepts an optional duration, for example `web,db [2m]: uptime` or `localhost [0]: make test`. Use seconds (`45` or `45s`), minutes or hours, up to 24 hours per run. The override applies only to that run. Press `c` in the Fleet tab to cancel and keep partial output. SSH runs in a remote terminal with empty stdin. After cancellation or a timeout, check the host before retrying since detached processes can outlive the connection.
 
 ## The `.vscode/settings.json` subset
 
@@ -166,9 +170,15 @@ setting means the same thing on either path.
 
 | VS Code | croft |
 |---------|-------|
+| `json.schemas` | `json_schemas` |
+| `yaml.schemas` | `yaml_schemas` |
 | `editor.formatOnSave` | `format_on_save` |
+| `editor.codeActionsOnSave` | `code_actions_on_save` |
 | `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
+| `editor.tabSize` | `tab_size` (1–16, unset keeps croft's language default) |
+| `editor.insertSpaces` | `insert_spaces` |
+| `editor.detectIndentation` | `detect_indentation` |
 | `files.insertFinalNewline` | `insert_final_newline` |
 | `files.trimTrailingWhitespace` | `trim_trailing_whitespace` |
 | `files.trimFinalNewlines` | `trim_final_newlines` |
@@ -210,6 +220,54 @@ set them.
 The mapped values sit **below** `.croft/config.json` in the chain, so a
 croft-native workspace file always wins over the VS Code one.
 
+## Project ESLint
+
+Open a JavaScript, JSX, TypeScript or TSX file in a project with ESLint
+installed in `node_modules`. Croft looks for `eslint.config.js` and its
+module or TypeScript variants, a legacy `.eslintrc` file, or an
+`eslintConfig` object in `package.json`. It also finds dependencies
+installed higher up in the same workspace folder.
+
+ESLint can run the project's code, configuration and plugins. Choose
+**Run ESLint for this session** only in a project you trust. Keeping it
+off or pressing Esc leaves vtsls running. Restart all language servers
+to reconsider the choice. Croft provisions the language server and
+uses the project's own ESLint and plugins.
+
+After approval, lint errors appear alongside type diagnostics in Problems.
+Use Quick Fix for the rule under the caret, Source Action for the whole
+file, or `source.fixAll.eslint` below to apply safe fixes on explicit save.
+The ESLint version installed in the project determines which configuration
+formats it supports.
+
+## Source actions on save
+
+To run language server actions before formatting a file, set
+`code_actions_on_save` globally or for a language. Croft also reads
+`editor.codeActionsOnSave` in `.vscode/settings.json`.
+
+```json
+{
+  "code_actions_on_save": {
+    "source.fixAll.eslint": "explicit",
+    "source.organizeImports": "always"
+  },
+  "languages": {
+    "typescript": { "code_actions_on_save": { "source.addMissingImports": true } }
+  }
+}
+```
+
+- `"explicit"` and `true` apply to Save and Save All. `"always"` adds
+  focus-change saves. A delayed auto-save skips this work.
+- `"never"` and `false` disable a kind. A language overrides each kind
+  individually. All kinds start disabled.
+- Fix All runs first, followed by other requested kinds and Organize
+  Imports. Each request sees the previous action's changes. The server
+  must support the requested kind.
+- Saving applies only text edits to the saving tab. Use **Source Action…**
+  to review actions that run a command or change other files.
+
 ## Per-language settings
 
 `languages` overrides a few editor settings for one language, keyed by VS
@@ -229,7 +287,9 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 }
 ```
 
-- A block may set `format_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
+- A block may set `tab_size`, `insert_spaces`, `detect_indentation`,
+  `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`,
+  `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
   `disable_inlay_hints` and `disable_auto_close_pairs`; any other key in it
   is ignored.
 - Blocks merge across layers a setting at a time: a workspace's
@@ -244,6 +304,23 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 - `"[javascript][typescript]"` sets both.
 - A key inside a block that croft has only globally, or not at all, is
   listed by `import-vscode` with its block, as `[python] editor.rulers`.
+
+## Indentation
+
+Three settings control default indentation when no `.editorconfig` rule or
+status-bar override is active.
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `tab_size` | unset (2 for YAML, 4 otherwise) | indentation width in spaces (1–16) |
+| `insert_spaces` | `true` | Tab and Enter insert spaces by default. Set to `false` to insert a literal tab |
+| `detect_indentation` | `true` | when `true`, existing indentation in a file overrides `tab_size` / `insert_spaces`. When `false`, the settings apply even to indented files |
+
+- `.editorconfig` (`indent_style`, `indent_size`, `tab_width`) still wins over
+  both detection and settings, and the status-bar indent picker overrides
+  everything for the current tab.
+- All three may be set per language inside `languages.<id>` (or VS Code's
+  `"[<id>]"` blocks).
 
 ## Clean-up on save
 
@@ -288,12 +365,55 @@ The Command Palette hints and the F1 shortcuts list show the default
 scheme; in `shift_alt` mode, rebind or check the table above. Column
 Selection Mode (plain `Shift`+arrows) works in both.
 
+## Language server settings
+
+Use `lsp.<server>.settings` in your user config to send a server the
+sections it reads. Changes take effect on reload, including removal.
+Each server sees only its own object. For example, to run Clippy on check
+and enable one Cargo feature, use the following settings.
+
+```json
+{
+  "lsp": {
+    "rust-analyzer": {
+      "settings": {
+        "rust-analyzer": {
+          "cargo": { "features": ["logging"] },
+          "check": { "command": "clippy" }
+        }
+      }
+    }
+  }
+}
+```
+
+`croft import-vscode` expands dotted keys such as `rust-analyzer.cargo.features`
+and `python.analysis.typeCheckingMode` into sections for their respective
+servers. Only your own settings may supply arbitrary server options. A
+workspace can associate schemas through `json_schemas` and `yaml_schemas`,
+or the corresponding VS Code keys. Relative paths start at the workspace root.
+
+```json
+{
+  "json_schemas": [{ "fileMatch": ["app.json"], "url": "./schema.json" }],
+  "yaml_schemas": { "./deployment.schema.json": "deploy/*.yaml" }
+}
+```
+
+The JSON server loads schemas on demand for package, TypeScript, JavaScript,
+ESLint, Prettier, Babel and Composer configuration files. Croft caches those
+downloads for a day and keeps the last valid copy if a refresh fails. An
+explicit file match takes priority. To skip the default associations, set
+`json.schemaDownload.enable` to `false` in the JSON server's settings,
+as in `{"lsp":{"vscode-json-language-server":{"settings":{"json":{"schemaDownload":{"enable":false}}}}}}`.
+YAML uses its server's own SchemaStore discovery.
+
 ## Language server arguments
 
 `lsp.<server>.args` adds command-line arguments to a language server, after
 the ones croft starts it with. They apply the next time the server starts
 (the Restart Language Server command does it at once) and only from your own
-`config.json`, `config.synced.json` or `config.local.json`: a repository's
+`config.json` or `config.local.json`. A repository's
 layers cannot choose what a server is run with.
 
 ```json
@@ -428,6 +548,24 @@ A file without one opens in, first to last:
 `croft remote <host>` pushes your `keybindings.json`, `snippets.json`,
 `triggers.json`, `matchers.json` and `macros.json` to the remote's
 `~/.config/croft/` on connect, only when their content differs (#262).
+
+### Dev containers
+
+`croft devcontainer` sends the same five files and the filtered
+`config.synced.json` layer on each attach, before `postAttachCommand`.
+The receiver runs as `remoteUser` or the container's default user. It
+writes to that user's croft config directory, respecting `XDG_CONFIG_HOME`.
+A dismissed terminal warning stays dismissed for this terminal session.
+MCP consent, tool fingerprints and the original `config.json` stay on the host.
+
+Existing files that differ on first attach and files edited in the container
+are kept. To accept the host copy, move the container copy aside and
+reattach. Croft checks again on each attach. Deleting a file on the host
+does not delete a container copy.
+
+To opt out, add `"devcontainer"` to `config_sync_excluded_hosts`.
+`config_sync_excluded_files` applies here too. Excluding `config.synced.json`
+also keeps the terminal warning preference local.
 
 ### Theme and editor toggles
 

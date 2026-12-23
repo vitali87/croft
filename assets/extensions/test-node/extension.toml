@@ -1,0 +1,14 @@
+# Built-in Node.js test runner (`node --test`, Node 20+).
+# Detection matches `node --test` in package.json scripts or `node:test`
+# imports in workspace test files. Disabling this extension stops the Testing
+# view from detecting `node:test` projects.
+id = "test-node"
+name = "Node Test Runner"
+description = "Discover and run JavaScript/TypeScript tests with Node's built-in `node --test` runner in the Testing view."
+builtin = true
+api_version = 1
+
+[[test_runners]]
+id = "test-node"
+label = "node:test"
+kind = "node-test"

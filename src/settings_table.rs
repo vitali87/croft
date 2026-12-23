@@ -128,8 +128,12 @@ pub static SETTINGS: &[Setting] = &[
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),
+    workspace("code_actions_on_save"),
     workspace("default_formatter").values(Values::OptionalText),
     workspace("language_formatters"),
+    workspace("tab_size").values(Values::OptionalNumber),
+    workspace("insert_spaces"),
+    workspace("detect_indentation"),
     workspace("insert_final_newline"),
     workspace("trim_trailing_whitespace"),
     workspace("trim_final_newlines"),
@@ -169,6 +173,8 @@ pub static SETTINGS: &[Setting] = &[
     // `crate::prefs::LANGUAGE_KEYS`; any other key in a block is dropped.
     workspace("languages"),
     user("lsp"),
+    workspace("json_schemas"),
+    workspace("yaml_schemas"),
     workspace("files_encoding"),
     workspace("disable_log_highlight"),
     user("disable_secret_redaction"),
@@ -178,6 +184,7 @@ pub static SETTINGS: &[Setting] = &[
     user("config_sync_excluded_hosts"),
     user("config_sync_excluded_files"),
     user("fleet_groups"),
+    user("fleet_timeout_secs").values(Values::OptionalNumber),
     // An enum: free text such as `enabled` was saved and then ignored.
     user("code_scanning").values(Values::OneOf(&["off", "on", "prompt"])),
     user("lane_agent").values(Values::OptionalText),
@@ -213,8 +220,12 @@ build_column_unit | Build column units | Interpret compiler column numbers as di
 column_select_mode | Column selection | Choose the shortcuts for rectangular selections.
 diff_ignore_whitespace | Diff whitespace | Ignore indentation or all whitespace changes in new diffs.
 format_on_save | Format on save | Run the formatter before writing a file.
+code_actions_on_save | Code actions on save | Run language server source actions before formatting and saving a file.
 default_formatter | Default formatter | Set the extension ID to use when formatting a document.
 language_formatters | Language formatters | Choose a formatter extension for each language.
+tab_size | Tab size | Set the default indentation width in spaces (1-16).
+insert_spaces | Insert spaces | Insert spaces instead of a literal tab when pressing Tab.
+detect_indentation | Detect indentation | Sniff each file's existing indentation width and style when opening it.
 insert_final_newline | Insert final newline | End saved files with a line break.
 trim_trailing_whitespace | Trim trailing whitespace | Remove spaces and tabs at the ends of lines on save.
 trim_final_newlines | Trim final newlines | Remove empty lines at the end of a file on save.
@@ -247,6 +258,8 @@ disable_compact_folders | Compact folders | Show a chain of single-child folders
 files_associations | File associations | Choose a language for each filename pattern.
 languages | Language overrides | Override editor settings for individual languages.
 lsp | Language servers | Set extra startup arguments for each language server.
+json_schemas | JSON schemas | Associate JSON files with schema URLs or inline schemas.
+yaml_schemas | YAML schemas | Associate YAML file globs with schema URLs.
 files_encoding | File encoding | Choose how to read files without a byte order mark.
 disable_log_highlight | Log highlighting | Color dates, numbers, paths and severity levels in the log viewer.
 disable_secret_redaction | Secret redaction | Mask detected secrets in terminal output.
@@ -256,6 +269,7 @@ remote_offer_excluded_hosts | Remote offer exclusions | Skip the remote session 
 config_sync_excluded_hosts | Settings sync exclusions | Keep local settings off matching remote hosts.
 config_sync_excluded_files | Files excluded from sync | Choose which settings files to keep on this machine.
 fleet_groups | Fleet groups | Group SSH hosts under a name for fleet commands.
+fleet_timeout_secs | Fleet timeout | Set the per-host timeout in seconds for Terminal: Fleet Run. Zero disables the deadline.
 code_scanning | Code scanning | Choose when to load GitHub code scanning results.
 lane_agent | Worktree agent | Choose the agent to start in each new worktree lane.
 color_depth | Color depth | Use the terminal's color support or choose a palette size.
@@ -357,7 +371,7 @@ mod tests {
             assert!(seen.insert(key), "duplicate help key: {key}");
             assert!(setting(key).is_some(), "help for unknown setting: {key}");
         }
-        assert_eq!(seen.len(), 66);
+        assert_eq!(seen.len(), 73);
     }
 
     /// An optional setting is `null` by default and a declared optional
