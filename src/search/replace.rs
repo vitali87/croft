@@ -37,11 +37,12 @@ pub(super) fn replace_in_line(
     full: Option<&Pattern>,
     replacement: &str,
     opts: SearchOpts,
-) -> (String, usize) {
+) -> Option<(String, usize)> {
     let mut out = String::with_capacity(line.len());
     let mut last = 0;
     let mut count = 0;
-    for m in match_spans(line, matcher) {
+    for span in try_match_spans(line, matcher) {
+        let m = span.ok()?;
         let (start, end) = (m.start(), m.end());
         out.push_str(&line[last..start]);
         let expanded = full
@@ -57,7 +58,7 @@ pub(super) fn replace_in_line(
         last = end;
     }
     out.push_str(&line[last..]);
-    (out, count)
+    Some((out, count))
 }
 
 /// The leading context a result row keeps before its first match when that
@@ -337,13 +338,7 @@ pub fn replace_in_text(
         }
         // Multi-line queries explicitly cross line breaks (#1005): run over the
         // whole text using the exact same matcher the multi-line search used.
-        return Some(replace_in_line(
-            content,
-            &matcher,
-            full.as_ref(),
-            replacement,
-            opts,
-        ));
+        return replace_in_line(content, &matcher, full.as_ref(), replacement, opts);
     }
     // Line by line, exactly as the search matched: over the whole file,
     // `[^;]*`, `\s` or `\W` ran across line breaks, so Replace All deleted
@@ -355,7 +350,7 @@ pub fn replace_in_text(
             .strip_suffix("\r\n")
             .or_else(|| piece.strip_suffix('\n'))
             .unwrap_or(piece);
-        let (line, n) = replace_in_line(body, &matcher, full.as_ref(), replacement, opts);
+        let (line, n) = replace_in_line(body, &matcher, full.as_ref(), replacement, opts)?;
         out.push_str(&line);
         out.push_str(&piece[body.len()..]);
         count += n;

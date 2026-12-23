@@ -2854,6 +2854,16 @@ fn a_small_context_window_caps_the_reply_it_asks_for() {
     assert_eq!(context::reserve(400_000, 65_536), 65_536);
 }
 
+/// The reply may use what the window has left after the prompt, not only the
+/// quarter kept for trimming: a 10k prompt in a 128k window leaves room for a
+/// 40k reply, and a window that is nearly full still keeps the reserve.
+#[test]
+fn the_reply_may_use_the_room_the_prompt_leaves() {
+    assert_eq!(context::reply_room(128_000, 10_000, 32_000), 118_000);
+    assert_eq!(context::reply_room(128_000, 100_000, 32_000), 32_000);
+    assert_eq!(context::reply_room(4096, 5000, 1024), 1024);
+}
+
 /// A failed model-list fetch does not stand forever, and the picker's list
 /// replaces it.
 #[test]

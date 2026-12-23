@@ -135,12 +135,16 @@ impl SearchPanel {
             return report;
         }
         for path in self.replacement_targets(skip, &mut report) {
-            if let Ok(content) = std::fs::read_to_string(&path)
-                && let Some((_, n)) = replace_in_text(&content, needle, &self.replace, self.opts)
-                && n > 0
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| replace_in_text(&content, needle, &self.replace, self.opts))
             {
-                report.replaced += n;
-                report.rewritten.push(path);
+                Some((_, n)) if n > 0 => {
+                    report.replaced += n;
+                    report.rewritten.push(path);
+                }
+                Some(_) => {}
+                None => report.failed.push(path),
             }
         }
         report

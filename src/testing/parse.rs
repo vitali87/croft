@@ -236,7 +236,7 @@ pub fn parse_pytest_collect_line(line: &str) -> Option<String> {
 /// The extensions a JS/TS test file can carry. A vitest ID's first ` > `
 /// segment is always the test file, so requiring one of these excludes chrome
 /// that happens to contain the separator.
-const JS_TEST_EXTS: [&str; 6] = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs"];
+const JS_TEST_EXTS: [&str; 8] = [".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".mts", ".cts"];
 
 pub(crate) fn is_js_test_file(segment: &str) -> bool {
     JS_TEST_EXTS.iter().any(|e| segment.ends_with(e))
@@ -344,7 +344,7 @@ pub fn parse_vitest_tap_line(line: &str) -> Option<TestCase> {
 /// that document parses to nothing. vitest's `json` reporter writes the same
 /// jest-compatible document, which is how a vitest projects run is read
 /// (#1504).
-pub fn parse_jest_json(root: &std::path::Path, line: &str) -> Vec<TestCase> {
+pub fn parse_jest_json(root: &std::path::Path, line: &str) -> Vec<(TestCase, Option<String>)> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
         return Vec::new();
     };
@@ -375,10 +375,22 @@ pub fn parse_jest_json(root: &std::path::Path, line: &str) -> Vec<TestCase> {
                 segs.extend(anc.iter().filter_map(|t| t.as_str()));
             }
             segs.push(title);
-            out.push(TestCase {
-                name: segs.join("::"),
-                status,
-            });
+            let message = a["failureMessages"]
+                .as_array()
+                .and_then(|messages| {
+                    messages
+                        .iter()
+                        .filter_map(|m| m.as_str())
+                        .find(|s| !s.trim().is_empty())
+                })
+                .map(str::to_string);
+            out.push((
+                TestCase {
+                    name: segs.join("::"),
+                    status,
+                },
+                message,
+            ));
         }
     }
     out
@@ -854,7 +866,12 @@ mod tests {
         let cases: Vec<(String, TestStatus)> =
             parse_jest_json(std::path::Path::new("/w/vp"), report)
                 .into_iter()
-                .map(|c| (c.name, c.status))
+                .map(|(c, message)| {
+                    if c.status == TestStatus::Failed {
+                        assert_eq!(message.as_deref(), Some("expected 'b' to be 'a'"));
+                    }
+                    (c.name, c.status)
+                })
                 .collect();
         assert_eq!(
             cases,
@@ -893,7 +910,10 @@ mod tests {
         // stdout with testResults[].name (absolute file) and
         // assertionResults[] {title, ancestorTitles, status}.
         let blob = r#"{"numTotalTests":4,"success":false,"testResults":[{"name":"/proj/tests/math.test.js","assertionResults":[{"ancestorTitles":["math"],"fullName":"math adds","status":"passed","title":"adds"},{"ancestorTitles":["math"],"fullName":"math subtracts wrong","status":"failed","title":"subtracts wrong"},{"ancestorTitles":["math"],"fullName":"math skipped case","status":"pending","title":"skipped case"},{"ancestorTitles":[],"fullName":"top level works","status":"passed","title":"top level works"}]}]}"#;
-        let cases = parse_jest_json(Path::new("/proj"), blob);
+        let cases: Vec<_> = parse_jest_json(Path::new("/proj"), blob)
+            .into_iter()
+            .map(|(case, _)| case)
+            .collect();
         assert_eq!(cases.len(), 4);
         assert_eq!(cases[0].name, "tests/math.test.js::math::adds");
         assert_eq!(cases[0].status, TestStatus::Passed);
