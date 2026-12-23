@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "croft-software"
-version = "0.2.293"
+version = "0.2.294"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
