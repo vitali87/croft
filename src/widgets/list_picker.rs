@@ -438,10 +438,14 @@ pub fn render_list_picker(
     };
     Widget::render(Clear, rect, buf);
     let title = Span::styled(
-        format!(
-            " {} — Esc to close, ↑/↓ navigate, Enter select ",
-            picker.title
-        ),
+        if picker.purpose == ListPurpose::KeyboardShortcuts {
+            format!(" {} — Enter record, Del reset, Esc close ", picker.title)
+        } else {
+            format!(
+                " {} — Esc to close, ↑/↓ navigate, Enter select ",
+                picker.title
+            )
+        },
         Style::default()
             .fg(theme.ui(Color::Rgb(0xff, 0xff, 0xff)))
             .add_modifier(Modifier::BOLD),

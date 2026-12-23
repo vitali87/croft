@@ -849,6 +849,16 @@ impl App {
         false
     }
 
+    /// Re-resolve `.editorconfig` for every open tab across every split group (#992).
+    pub(super) fn refresh_open_tabs_editorconfig(&mut self) -> bool {
+        let mut changed = false;
+        for group in self.editor_layout.all_groups_mut(&mut self.editor) {
+            changed |= group.refresh_editorconfig_all();
+        }
+        self.sync_editorconfig_poll_mtimes();
+        changed
+    }
+
     /// Move keyboard focus to the editor group in the given physical
     /// column (`true` = left, `false` = right). Hoists the active group
     /// through `editor_layout` so the focused group is always `editor`, keeping

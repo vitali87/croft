@@ -18,6 +18,7 @@ pub(super) const CMD_K_MISS_NOTE_FOR: std::time::Duration = std::time::Duration:
 /// An armed `Cmd+K` leader: when it was pressed, and how it reads in the
 /// status bar while croft waits for the second key (`Ctrl+K`, `Cmd+K`).
 pub(super) struct CmdKLeader {
+    pub(super) key: crate::keymap::Chord,
     pub(super) at: std::time::Instant,
     pub(super) label: String,
 }
@@ -38,7 +39,7 @@ impl App {
     /// unless another message has replaced it since. True when either went,
     /// so the frame without it is drawn.
     pub(super) fn expire_cmd_k(&mut self, now: std::time::Instant) -> bool {
-        let mut changed = false;
+        let mut changed = self.expire_shortcut_capture(now);
         if self
             .cmd_k_leader
             .as_ref()
@@ -733,6 +734,12 @@ impl App {
         } else {
             key
         };
+        let key = latin_for_layout(
+            key,
+            self.cmd_k_leader
+                .as_ref()
+                .is_some_and(|leader| leader.at.elapsed() <= CMD_K_LEADER_TIMEOUT),
+        );
         self.editor.sync_occurrence_word_sel();
 
         // A key press means the status message has been seen: the right-hand
@@ -772,6 +779,9 @@ impl App {
         let capture = self.macro_recording.is_some()
             && !self.macro_replaying
             && self.focus == Pane::Editor
+            // Passwords, including a notebook getpass(), must never be
+            // recorded into a replayable macro.
+            && !self.screencast_hides_typing()
             && self.message_card.is_none();
         let palette_before = self.command_palette.is_some();
         // Esc Esc leaves Zen Mode (#1585), counting only Escapes in the
@@ -877,35 +887,8 @@ impl App {
         // Keyboard Shortcuts editor (#612): the next key is the new chord.
         // Only the key that answers the prompt: once the user has clicked
         // away or let it sit, a later Cmd+S must save, not become a binding.
-        match self.shortcut_capture.take() {
-            Some(ShortcutCapture::Recording { cmd, since })
-                if since.elapsed() < SHORTCUT_RECORD_WINDOW =>
-            {
-                self.record_shortcut(cmd, key);
-                return Ok(());
-            }
-            // A chord that was taken (#1482): Enter reassigns it, any other
-            // key keeps both shortcuts as they were. The recorded chord's own
-            // key repeat, from holding it a moment too long, is not an answer.
-            Some(ShortcutCapture::Confirming { cmd, chord, owners }) => {
-                if key.kind == KeyEventKind::Repeat
-                    && crate::keymap::Chord::from_event(key)
-                        == crate::keymap::Chord::from_event(chord)
-                {
-                    self.shortcut_capture =
-                        Some(ShortcutCapture::Confirming { cmd, chord, owners });
-                    return Ok(());
-                }
-                if key.code == KeyCode::Enter && key.modifiers.is_empty() {
-                    self.write_shortcut(cmd, chord, &owners);
-                } else {
-                    self.status = String::from("Shortcut unchanged");
-                }
-                return Ok(());
-            }
-            // A recording left to sit past its window is dropped, and this
-            // key does what it would anyway.
-            Some(ShortcutCapture::Recording { .. }) | None => {}
+        if self.capture_shortcut_key(key) {
+            return Ok(());
         }
         self.hover.popup = None;
         self.hover.diagnostic = None;
@@ -929,7 +912,19 @@ impl App {
                     // Mode names it.
                     let secret =
                         screencast::types_a_character(key) && self.screencast_hides_typing();
-                    let ran = self.handle_cmd_k_chord(key);
+                    let chord = crate::keymap::Shortcut {
+                        leader: Some(leader.key),
+                        key: crate::keymap::Chord::from_event(key),
+                    };
+                    let ran = if let Some(cmd) =
+                        self.keymap.shortcut_command(chord, self.key_context())
+                        && (self.focus != Pane::Terminal || cmd.skips_the_shell())
+                    {
+                        self.run_command(cmd);
+                        true
+                    } else {
+                        self.handle_cmd_k_chord(key)
+                    };
                     if !ran {
                         let second = if secret { "\u{2022}" } else { &second };
                         self.status = cmd_k_miss_text(&leader.label, second);
@@ -1438,6 +1433,7 @@ impl App {
         // except in a focused shell and the vim-mode editor (`ctrl_k_leads`).
         if is_cmd_k_leader_key(key, self.ctrl_k_leads_here()) {
             self.cmd_k_leader = Some(CmdKLeader {
+                key: crate::keymap::Chord::from_event(key),
                 at: std::time::Instant::now(),
                 label: screencast::key_label(key, cfg!(target_os = "macos"))
                     .unwrap_or_else(|| String::from("Cmd+K")),
@@ -3239,11 +3235,12 @@ pub(super) fn is_rebindable_chord(key: KeyEvent) -> bool {
 }
 
 /// Whether a key should keep an active snippet tab-stop session alive: plain
-/// typing (an unmodified char), Backspace, and Tab (which advances the session).
-/// Every other key ends it so Tab reverts to indenting.
+/// typing (an unmodified char), Backspace, Delete, and Tab (which advances the
+/// session). Every other key ends it so Tab reverts to indenting.
 pub(super) fn snippet_key_continues(key: KeyEvent) -> bool {
     match key.code {
-        KeyCode::Tab | KeyCode::Backspace => true,
+        KeyCode::Tab => key.modifiers.is_empty(),
+        KeyCode::Backspace | KeyCode::Delete => key.modifiers.is_empty(),
         KeyCode::Char(_) => !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER),
@@ -3714,6 +3711,44 @@ pub(super) fn jump_to_tab_index(key: KeyEvent) -> Option<usize> {
         return None;
     }
     Some((d - 1) as usize)
+}
+
+/// The Latin key under a Russian (ЙЦУКЕН) letter: the same physical key on
+/// the US layout.
+fn latin_under_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+    let lower = c.to_lowercase().next()?;
+    let at = RU.chars().position(|r| r == lower)?;
+    let latin = EN.chars().nth(at)?;
+    Some(if c != lower {
+        latin.to_ascii_uppercase()
+    } else {
+        latin
+    })
+}
+
+/// `key` as the US layout would have sent it, for a Russian layout that sends
+/// the Cyrillic letter even with Ctrl, Alt or Cmd held, so `Ctrl+л` is
+/// `Ctrl+k`. A bare letter is left alone (it is text) unless it answers a
+/// `Cmd+K` leader, whose second key is a command key whatever the layout.
+pub(super) fn latin_for_layout(key: KeyEvent, second_of_chord: bool) -> KeyEvent {
+    let KeyCode::Char(c) = key.code else {
+        return key;
+    };
+    let held = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+    if !(held || second_of_chord) {
+        return key;
+    }
+    match latin_under_russian(c) {
+        Some(latin) => KeyEvent {
+            code: KeyCode::Char(latin),
+            ..key
+        },
+        None => key,
+    }
 }
 
 /// `key` as VS Code means it on a terminal without the kitty keyboard

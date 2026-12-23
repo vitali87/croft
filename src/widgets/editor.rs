@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::highlight::{
     HiSpan, LangKind, LangRegistry, compute_line_starts, decode_semantic_tokens, language_label,
 };
-use crate::packed_lines::PackedLines;
+use crate::packed_lines::{CarryBase, PackedLines};
 pub use crate::sheet::SheetCellEdit;
 pub use crate::text_edit::TextSpanEdit;
 use crate::widgets::scrollbar;
@@ -74,6 +74,7 @@ pub use disk::SaveOutcome;
 pub use disk::decode_blob;
 pub use disk::is_permission_denied;
 pub use disk::read_regular_text_bytes;
+pub use disk::read_regular_text_file;
 pub use disk::read_text_for_listing;
 use disk::*;
 pub use gutter::GitMark;
@@ -243,7 +244,9 @@ enum EditKind {
 #[derive(Clone, Debug)]
 struct Snapshot {
     /// Packed (#1707): a step held as a `Vec<String>` cost twice its text.
-    /// Splits share this allocation until a peer rebases a step.
+    /// Shared via `Arc` so taking a snapshot right before an edit reuses the
+    /// highlighter's packed copy with zero bytes copied, and splits share this
+    /// allocation until a peer rebases a step.
     lines: std::sync::Arc<PackedLines>,
     /// Whether that text ended in a newline: a language server's edit can
     /// add or remove it (#911), and an undo brings it back with the text.
@@ -277,19 +280,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// An in-progress snippet expansion: the caret is cycling the tab stops of a
-/// just-expanded snippet. See [`Editor::expand_snippet`].
+/// Each stop includes all its occurrences, in document order. Ranges
+/// use char columns and can cross line boundaries (#914).
+type SnippetStopGroup = Vec<EditorSelection>;
+
+/// The original ranges of the current stop and the stops still to visit.
+/// Changes to a group are folded into the later ranges when Tab advances.
 #[derive(Debug, Clone)]
 struct SnippetSession {
-    /// Start `(row, col)` of the current stop's placeholder.
-    anchor: (usize, usize),
-    /// Placeholder length (chars) of the current stop, selected on landing.
-    cur_len: usize,
-    /// The placeholder's text on landing, to tell an edit from a plain Tab
-    /// when the replacement happens to be the same length.
-    cur_text: String,
-    /// Remaining stops to visit, in order: `(row, col, placeholder_len)`.
-    stops: std::collections::VecDeque<(usize, usize, usize)>,
+    current: SnippetStopGroup,
+    stops: std::collections::VecDeque<SnippetStopGroup>,
 }
 
 // Counts `rebuild_hidden_ranges` calls so a test can pin that the fold lookup
@@ -339,6 +339,9 @@ pub struct Editor {
     /// reach no fresh status line clear it too - `open_hex`'s same-path
     /// refresh, and a listing that succeeds and thereby disproves it.
     route_note: Option<(std::path::PathBuf, String)>,
+    /// Reason for opening this file as text (e.g. the CSV grid size cap).
+    /// Kept apart from transient save and navigation messages (#1003).
+    text_refusal: Option<String>,
     /// The `edit_seq` at which `App::sync_provenance` last considered THIS
     /// buffer for a persisted map (#349), so the history read happens once
     /// per buffer generation rather than per tick. Per tab, because
@@ -622,10 +625,12 @@ pub struct Editor {
     /// Scroll hint produced by the latest `Editor::render` pass, consumed once
     /// by `CroftScreen::draw_with_scroll`.
     pending_scroll_hint: Option<crate::ansi_backend::ScrollHint>,
-    /// Cached longest-line width in CHARACTERS. Recomputing it every frame is
-    /// O(total chars), so it is invalidated (set `None`) only when the buffer
-    /// content changes (`open`/`mark_buffer_changed`) and recomputed lazily.
-    hscroll_content_cols: Option<(usize, usize, usize)>,
+    /// Cached longest-line width in CHARACTERS, keyed by `(width, tab_cells)`.
+    /// Two slots avoid thrashing when `render` probes both a provisional and
+    /// final text width on the same frame. Recomputing it every frame is
+    /// O(total chars), so it is invalidated only when buffer content, tab
+    /// width, or inlay hints change.
+    hscroll_content_cols: [Option<(usize, usize, usize)>; 2],
     /// Visual-row layout captured by the most recent render: one entry per
     /// painted screen row, each `(logical_line, char_start, char_end)`. In
     /// soft-wrap mode a logical line spans several entries; otherwise there is
@@ -634,6 +639,10 @@ pub struct Editor {
     /// cursor and clicks land on the right cell regardless of wrapping.
     /// Comment-box rows appear inline as `VisRow::Box` entries.
     last_wrap_rows: Vec<VisRow>,
+    /// Reusable per-frame render scratch (`RowCells`, span merge/shift buffers,
+    /// overview ruler ticks, search match ranges), kept across frames so
+    /// steady-state renders do zero allocations (#2062).
+    render_scratch: render::RenderScratch,
     pub last_gutter_width: u16,
     pub selection: Option<EditorSelection>,
     /// Secondary carets for multi-cursor editing (VS Code "Change All
@@ -849,10 +858,17 @@ pub struct Editor {
     /// status-bar override always wins over this.
     detected_indent: Option<IndentStyle>,
     /// Properties from the `.editorconfig` files covering this buffer's
-    /// path, resolved on open. They outrank `detected_indent` (a project
-    /// that states its style must beat a guess at it) but not the manual
-    /// status-bar `indent_override`, which is the user overruling both.
+    /// path, resolved on open and refreshed on activation, save, and
+    /// `.editorconfig` changes (#992). They outrank `detected_indent` (a
+    /// project that states its style must beat a guess at it) but not the
+    /// manual status-bar `indent_override`, which is the user overruling both.
     editorconfig: crate::editorconfig::Props,
+    /// Line ending sniffed from the file's content when loaded, so removing
+    /// `end_of_line` from `.editorconfig` restores the file's own style (#992).
+    detected_eol: LineEnding,
+    /// Explicit line-ending choice made from the status bar, which outranks
+    /// `.editorconfig` the same way `indent_override` does (#992).
+    eol_override: Option<LineEnding>,
     /// Line-ending style, detected on open and applied on save. Surfaced in the
     /// status bar; the user can switch it there.
     pub eol: LineEnding,
@@ -894,7 +910,7 @@ pub struct Editor {
     /// by `\n`), from the same highlight pass as `bracket_colors`. Quote
     /// auto-pairing reads it to see a string or block comment an earlier
     /// line opened, which a scan of the caret's line alone cannot (#844).
-    protected_ranges: Vec<(usize, usize)>,
+    protected_ranges: std::sync::Arc<Vec<(usize, usize)>>,
     /// Whether `protected_ranges` describes the text as it is now. Byte
     /// ranges are not carried through edits the way spans are (#850), so an
     /// edit leaves them stale until the next pass over the edited text lands.
@@ -943,9 +959,11 @@ pub struct Editor {
     /// trailers and line coverage, set by the app when a run lands. Each
     /// line paints only while it still matches the text that ran.
     pub live_run: Option<crate::live_run::View>,
+    /// User or language default, kept separate from a tab's Alt+Z override.
+    wrap_default: crate::prefs::WordWrap,
     /// Per-tab override for soft-wrap (VS Code "View: Toggle Word Wrap",
     /// Alt+Z). `None` means follow the language default (`wrap_enabled`
-    /// wraps Markdown only); `Some(true)`/`Some(false)` force it on/off for
+    /// wraps Markdown only in auto mode); `Some(true)`/`Some(false)` force it on/off for
     /// this buffer. Reset to `None` on every `open` so each file starts at
     /// its language default.
     wrap_override: Option<bool>,
@@ -967,9 +985,14 @@ pub struct Editor {
     highlight_requests: u64,
     /// The text `highlights` and `bracket_colors` describe, line for line:
     /// what an edit is diffed against to carry them over. Packed (#1707):
-    /// a second `Vec<String>` of a large file cost twice its text. Shared via
-    /// `Arc` with `syntax_tree` so keeping the parsed tree costs no second copy.
-    highlight_base: std::sync::Arc<PackedLines>,
+    /// a second `Vec<String>` of a large file cost twice its text. Held in a
+    /// [`CarryBase`] so single-line typing never clones or memmoves the shared
+    /// `Arc<PackedLines>` retained in `syntax_tree`.
+    highlight_base: CarryBase,
+    /// Tracks whether all edits since the previous `recompute_highlights`
+    /// touched only a single logical line in place, letting `carry_highlights`
+    /// skip the O(file) prefix/suffix scan.
+    carry_hint: CarryHint,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1010,8 +1033,7 @@ pub struct Editor {
     /// re-decodes the old batch against the new text: its positions are the
     /// old text's, and until the server answers (a big file can take long, or
     /// never) they would colour the wrong characters.
-    semantic_base: PackedLines,
-    semantic_carry_brackets: BracketColors,
+    semantic_base: CarryBase,
     /// The batch was decoded during a launch's first frame, which does not
     /// get the copy of the text that carrying needs: `Some(edit_seq)` it was
     /// decoded at, until [`Self::settle_semantic_carry`] builds it.
@@ -1037,13 +1059,17 @@ pub struct Editor {
     /// positions and `data` describe text that has changed (#1030).
     diagnostics_seq: u64,
     /// Decoded per-logical-line underline runs `(start_char, end_char,
-    /// severity)`, recomputed from `diagnostics` whenever they or the buffer
-    /// change. The render loop paints a coloured underline over each run.
-    diagnostic_spans: Vec<Vec<(usize, usize, crate::lsp::manager::DiagnosticSeverity)>>,
+    /// severity)`, sparse by line so recomputation and overview-ruler scans
+    /// stay O(diagnostics) instead of O(lines).
+    diagnostic_spans: std::collections::BTreeMap<
+        usize,
+        Vec<(usize, usize, crate::lsp::manager::DiagnosticSeverity)>,
+    >,
     /// Per-logical-line runs of tagged diagnostics `(start_char, end_char,
     /// tags)` (#1522): Unnecessary code is drawn faded and Deprecated code
     /// struck through, on top of (or, for a hint, instead of) an underline.
-    diagnostic_tag_spans: Vec<Vec<(usize, usize, crate::lsp::manager::DiagnosticTags)>>,
+    diagnostic_tag_spans:
+        std::collections::BTreeMap<usize, Vec<(usize, usize, crate::lsp::manager::DiagnosticTags)>>,
     /// Inlay hints for the loaded file, retained with their raw LSP UTF-16
     /// positions so `inlay_spans` can be re-decoded against the buffer after
     /// each edit. `inlay_path` guards a stale batch from annotating the wrong
@@ -1062,12 +1088,12 @@ pub struct Editor {
     /// idle-caret request answers.
     occurrences: Vec<(usize, usize, usize, bool)>,
     /// Decoded per-logical-line virtual-cell runs `(char_col, label,
-    /// swatch)`, sorted by column: LSP inlay hints (swatch `None`, dim
-    /// italic) and document-color swatches (#254: a `■` whose fg IS the
-    /// color). The render loop splices each label into the row at its
-    /// anchor; every overlay painter, the caret, and mouse mapping
+    /// swatch)`, sorted by column and stored sparsely by line: LSP inlay hints
+    /// (swatch `None`, dim italic) and document-color swatches (#254: a `■`
+    /// whose fg IS the color). The render loop splices each label into the row
+    /// at its anchor; every overlay painter, the caret, and mouse mapping
     /// translate buffer columns past them.
-    inlay_spans: Vec<Vec<(usize, String, Option<Color>)>>,
+    inlay_spans: std::collections::HashMap<usize, Vec<(usize, String, Option<Color>)>>,
     /// The server's resolved document links (#254): raw UTF-16 ranges +
     /// target URIs, path-stamped like `inlay_path`. Consulted by the
     /// Ctrl+click dispatch BEFORE firing Go to Definition.
@@ -1249,6 +1275,7 @@ impl Editor {
             lines: Vec::new(),
             provenance: crate::provenance::Provenance::new(),
             route_note: None,
+            text_refusal: None,
             provenance_synced_seq: None,
             breakpoints: std::collections::HashMap::new(),
             stop_line: None,
@@ -1326,8 +1353,9 @@ impl Editor {
             last_text_rows: 0,
             last_scroll_frame: None,
             pending_scroll_hint: None,
-            hscroll_content_cols: None,
+            hscroll_content_cols: [None; 2],
             last_wrap_rows: Vec::new(),
+            render_scratch: render::RenderScratch::default(),
             last_gutter_width: 0,
             selection: None,
             carets: Vec::new(),
@@ -1375,6 +1403,8 @@ impl Editor {
             indent_override: None,
             detected_indent: None,
             editorconfig: crate::editorconfig::Props::default(),
+            detected_eol: LineEnding::Lf,
+            eol_override: None,
             eol: LineEnding::Lf,
             encoding: encoding_rs::UTF_8,
             bom: false,
@@ -1385,7 +1415,7 @@ impl Editor {
             rulers: Vec::new(),
             show_bracket_colors: true,
             bracket_colors: Vec::new(),
-            protected_ranges: Vec::new(),
+            protected_ranges: std::sync::Arc::new(Vec::new()),
             protected_current: false,
             show_color_swatches: true,
             color_swatches: Vec::new(),
@@ -1397,12 +1427,14 @@ impl Editor {
             diff_ws_default: crate::widgets::diff::DiffWhitespace::default(),
             inline_values: std::collections::BTreeMap::new(),
             live_run: None,
+            wrap_default: crate::prefs::WordWrap::Auto,
             wrap_override: None,
             highlights: Vec::new(),
             log_spans: std::collections::HashMap::new(),
             highlight_job: None,
             highlight_requests: 0,
-            highlight_base: std::sync::Arc::new(PackedLines::default()),
+            highlight_base: CarryBase::default(),
+            carry_hint: CarryHint::None,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
@@ -1410,8 +1442,7 @@ impl Editor {
             highlight_generation: 0,
             semantic_overlay: Vec::new(),
             semantic_data: Vec::new(),
-            semantic_base: PackedLines::default(),
-            semantic_carry_brackets: Vec::new(),
+            semantic_base: CarryBase::default(),
             semantic_carry_pending: None,
             semantic_exact: false,
             semantic_legend: None,
@@ -1420,14 +1451,14 @@ impl Editor {
             diagnostics: Vec::new(),
             diagnostics_path: None,
             diagnostics_seq: 0,
-            diagnostic_spans: Vec::new(),
-            diagnostic_tag_spans: Vec::new(),
+            diagnostic_spans: std::collections::BTreeMap::new(),
+            diagnostic_tag_spans: std::collections::BTreeMap::new(),
             inlay_hints: Vec::new(),
             inlay_path: None,
             step_marks: Vec::new(),
             step_path: None,
             occurrences: Vec::new(),
-            inlay_spans: Vec::new(),
+            inlay_spans: std::collections::HashMap::new(),
             doc_links: Vec::new(),
             doc_links_path: None,
             color_infos: Vec::new(),
@@ -1478,12 +1509,17 @@ impl Editor {
         self.search_highlight = term.filter(|s| !s.is_empty());
     }
 
-    fn mark_buffer_changed(&mut self) {
+    fn mark_buffer_changed_inner(&mut self, single_row: Option<usize>) {
         self.mark_dirty();
         self.last_edit_at = Some(std::time::Instant::now());
         self.last_edit_pos = Some((self.cursor_row, self.cursor_col));
         self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.hscroll_content_cols = None;
+        self.carry_hint = match (self.carry_hint, single_row) {
+            (CarryHint::None, Some(row)) => CarryHint::Single(row),
+            (CarryHint::Single(prev), Some(row)) if prev == row => CarryHint::Single(row),
+            _ => CarryHint::Many,
+        };
+        self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.occurrences.clear();
         // Link ranges were measured against the pre-edit text; an edit shifts
@@ -1501,7 +1537,11 @@ impl Editor {
         self.lossy_save_armed = false;
         // Marks follow their lines through every edit (inserts, deletes,
         // pastes, joins); see `sync_bookmarks_to_buffer`.
-        self.sync_bookmarks_to_buffer();
+        self.sync_bookmarks_to_buffer_inner(single_row);
+    }
+
+    fn mark_buffer_changed(&mut self) {
+        self.mark_buffer_changed_inner(None);
     }
 
     /// Like [`Self::mark_buffer_changed`] when only logical line `row` was
@@ -1512,7 +1552,7 @@ impl Editor {
     /// quadratically per inserted character.
     pub(super) fn mark_single_line_changed(&mut self, row: usize) {
         let prev_seq = self.edit_seq;
-        self.mark_buffer_changed();
+        self.mark_buffer_changed_inner(Some(row));
         if !self.bookmark_sync_paused {
             self.update_wrap_fenwick_line(row, prev_seq);
         }
@@ -1598,6 +1638,17 @@ impl Editor {
     }
 }
 
+/// Hint for [`highlighting::carry_highlights_base`] describing whether edits
+/// since the previous highlight carry touched only a single logical line in
+/// place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CarryHint {
+    #[default]
+    None,
+    Single(usize),
+    Many,
+}
+
 /// What a background syntax pass computed, and for which text.
 struct HighlightPass {
     kind: LangKind,
@@ -1614,7 +1665,7 @@ struct HighlightPass {
     spans: Vec<Vec<HiSpan>>,
     brackets: BracketColors,
     /// Byte ranges of the strings and comments the grammar found (#844).
-    protected: Vec<(usize, usize)>,
+    protected: std::sync::Arc<Vec<(usize, usize)>>,
     cost: std::time::Duration,
 }
 

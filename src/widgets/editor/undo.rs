@@ -156,10 +156,15 @@ impl Editor {
     }
 
     pub(super) fn snapshot(&self) -> Snapshot {
-        let lines = PackedLines::from(&self.lines[..]);
+        // Reuse the highlighter's packed snapshot via Arc when it matches
+        // `self.lines`, avoiding a multi-MB copy on the first edit of a step.
+        let lines = self
+            .highlight_base
+            .shared_if_matching(&self.lines)
+            .unwrap_or_else(|| std::sync::Arc::new(PackedLines::from(&self.lines[..])));
         let bytes = lines.heap_bytes();
         Snapshot {
-            lines: std::sync::Arc::new(lines),
+            lines,
             bytes,
             final_newline: self.final_newline,
             cursor_row: self.cursor_row,
@@ -296,7 +301,41 @@ impl Editor {
     /// Replace the buffer state with a snapshot (shared by undo/redo), clamping
     /// the caret into the restored buffer and refreshing highlights.
     pub(super) fn restore_snapshot(&mut self, snap: Snapshot) {
-        self.lines = snap.lines.iter().map(String::from).collect();
+        // Patch only the changed line band instead of reallocating all N
+        // individual `String`s on a single-line undo/redo in a large file.
+        let prefix = self
+            .lines
+            .iter()
+            .zip(snap.lines.iter())
+            .take_while(|(cur, old)| cur.as_str() == *old)
+            .count();
+        if prefix != self.lines.len() || prefix != snap.lines.len() {
+            let room = self.lines.len().min(snap.lines.len()) - prefix;
+            let suffix = self
+                .lines
+                .iter()
+                .rev()
+                .zip(snap.lines.iter().rev())
+                .take(room)
+                .take_while(|(cur, old)| cur.as_str() == *old)
+                .count();
+            let cur_end = self.lines.len() - suffix;
+            let snap_end = snap.lines.len() - suffix;
+            if cur_end - prefix == snap_end - prefix {
+                for (dst, src) in self.lines[prefix..cur_end]
+                    .iter_mut()
+                    .zip(snap.lines.lines_in(prefix..snap_end))
+                {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+            } else {
+                self.lines.splice(
+                    prefix..cur_end,
+                    snap.lines.lines_in(prefix..snap_end).map(String::from),
+                );
+            }
+        }
         self.final_newline = snap.final_newline;
         // The map that described this text comes back with it (#349): an
         // undo re-credits the lines it restores to the seats that wrote
@@ -332,7 +371,7 @@ impl Editor {
         // the snapshot above, so this is not `mark_buffer_changed` (which would
         // force it true and lose an undo back to a saved state).
         self.edit_seq = self.edit_seq.wrapping_add(1);
-        self.hscroll_content_cols = None;
+        self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         // Undo / redo move whole lines back and forth; marks follow them.
         self.sync_bookmarks_to_buffer();

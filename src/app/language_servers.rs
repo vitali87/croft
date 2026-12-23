@@ -22,6 +22,8 @@ mod rename;
 mod rust_analyzer;
 mod selection;
 mod semantic;
+mod server_edits;
+pub(super) use server_edits::{EditOrigin, LspAnswer};
 mod sync;
 mod typing;
 mod workspace_edits;
@@ -30,6 +32,7 @@ mod workspace_symbols;
 pub(super) use breadcrumbs::breadcrumb_symbol_chain;
 #[cfg(test)]
 pub(super) use breadcrumbs::sibling_symbols;
+pub(super) use breadcrumbs::{BreadcrumbCacheKey, StickyCacheKey};
 pub(super) use hover_text::compose_hover;
 pub(super) use hover_text::format_diagnostics;
 pub(super) use outline::syntax_kind_of;

@@ -1331,6 +1331,21 @@ fn breadcrumb_symbol_chain_and_sibling_symbols_computation() {
     assert!(sibling_symbols(&grouped, 9).is_empty());
 }
 
+#[test]
+fn breadcrumbs_mark_an_external_launch_path_as_absolute() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    let external = dir.path().join("notes.txt");
+    std::fs::write(&external, "outside").unwrap();
+    let mut app = App::new(workspace).unwrap();
+    assert!(app.open_file_at_launch(&external));
+    let crumbs = app.build_breadcrumbs();
+    assert!(crumbs[0].label.starts_with(std::path::MAIN_SEPARATOR));
+    assert_eq!(crumbs.last().unwrap().label, "notes.txt");
+    assert_eq!(crumbs.len(), app.breadcrumb_targets().len());
+}
+
 /// #1608: `build_breadcrumbs`, file/folder/symbol crumb pickers, keyboard bar
 /// traversal (`Ctrl+Shift+.`, Left/Right clamping, cross-pane focus, empty
 /// status, and narrow-bar clipping).
