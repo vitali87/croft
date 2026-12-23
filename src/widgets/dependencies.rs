@@ -265,7 +265,7 @@ impl DependenciesPanel {
             cx.theme,
             !self.collapsed,
             &self.header,
-            Vec::new(),
+            &[],
             crate::widgets::hover::contains(header_row, cx.pointer),
         );
         self.last_header_row = header_y;

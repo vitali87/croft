@@ -41,6 +41,12 @@ pub enum InputPurpose {
     ArchiveExtract {
         member: String,
     },
+    /// Answer a Jupyter notebook kernel `input_request` (`input()`,
+    /// `getpass()`, `pdb`, #972).
+    NotebookInput {
+        path: PathBuf,
+        cell_id: String,
+    },
     /// Name a new worktree lane (#348): the typed value becomes the branch
     /// `agent/<slug>` and a sibling directory beside the repo.
     NewWorktreeLane,
@@ -211,9 +217,18 @@ pub enum InputPurpose {
         remote: String,
         name: String,
     },
+    /// Confirm force-deleting unmerged local branch `name` (`git branch -D`, #988).
+    ForceDeleteBranch {
+        root: std::path::PathBuf,
+        name: String,
+        tip: String,
+    },
     /// Add a debugger watch expression (#112): submitting appends it to the
     /// App's watch list and re-evaluates at the current stop.
     AddWatch,
+    /// Set a paused debugger variable's value via DAP `setVariable` /
+    /// `setExpression` (#976).
+    SetDebugVariable(crate::dap::session::VariableTarget),
     /// First-run consent for an extension-contributed viewer (#485 review):
     /// the same gate a sidecar passes, since both spawn a program from a
     /// manifest. Carries the viewer's key and the file, so allowing resumes
@@ -526,6 +541,11 @@ impl InputPrompt {
     /// field is a no-op the caller treats as "keep waiting"). A confirm's
     /// answer is always the empty value.
     pub fn submit_value(&self) -> Option<String> {
+        // The kernel receives an exact line, including leading and trailing
+        // spaces and an empty response.
+        if matches!(self.purpose, InputPurpose::NotebookInput { .. }) {
+            return Some(self.value.clone());
+        }
         let v = self.value.trim();
         (self.allow_blank || self.confirm || !v.is_empty()).then(|| v.to_string())
     }

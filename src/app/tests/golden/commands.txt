@@ -500,8 +500,9 @@
 497 | IgnoreComment | navigator_ignore_comment | Navigator: Ignore Comment |  | Shift+F4 | Shift+F4 |
 498 | CompareActiveFileWithSaved | compare_active_file_with_saved | File: Compare Active File with Saved |  | Cmd+K Cmd+D | Ctrl+K Ctrl+D |
 499 | CompareActiveFileWithClipboard | compare_active_file_with_clipboard | File: Compare Active File with Clipboard |  | Cmd+K Cmd+C | Ctrl+K Ctrl+C |
-500 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
-501 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
+500 | CancelHttpRequest | http_cancel_request | HTTP: Cancel Request |  | Esc | Esc |
+501 | ExplorerUndo | explorer_undo | Explorer: Undo File Operation |  | Cmd+Z in Explorer | Ctrl+Z in Explorer |
+502 | ExplorerRedo | explorer_redo | Explorer: Redo File Operation |  | Cmd+Shift+Z in Explorer | Ctrl+Shift+Z in Explorer |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar
