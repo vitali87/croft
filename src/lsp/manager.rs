@@ -433,6 +433,7 @@ enum Cmd {
         end_line: u32,
         end_char: u32,
         diagnostics: Vec<Diagnostic>,
+        only: Option<String>,
     },
     ResolveCodeAction {
         request_id: u64,

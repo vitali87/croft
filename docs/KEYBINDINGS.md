@@ -682,6 +682,8 @@ Regex transforms such as `${TM_FILENAME/(.*)\\..+$/$1/}` stay literal. A choice 
 | `Esc` | Clear the selection, or collapse multi-cursors back to one |
 | `Ctrl`+`Space` | Trigger Suggest: open the completion list at the caret; typing filters, `Enter` / `Tab` accepts, `Esc` closes. Command id: `trigger_suggest`. `"disable_quick_suggestions": true` stops it opening by itself |
 | `Cmd`+`.` / `Ctrl`+`.` | Quick Fix: pick one of the language server's code actions at the cursor (auto-import, fix-all, organize imports, refactors); also on the editor right-click menu |
+| `Shift`+`Alt`+`O` | Organize Imports in the active file |
+| `Shift`+`Alt`+`S` | Source Action… opens the language server's file-wide actions, including Fix All and Remove Unused Imports when available |
 | `Cmd`+`Enter` / `Ctrl`+`Enter` (in a `.http`/`.rest` file; iTerm2 maps `Cmd+Enter` to fullscreen and never delivers it, so use `Ctrl+Enter` there) | Send the request under the caret; the response opens as a tab. Palette: **HTTP: Send Request Under Caret**, **HTTP: Cancel Request** (`Esc` or click the status-bar `Sending` chip while in flight), **HTTP: Copy Request as curl**, **HTTP: Switch Environment**. Default timeout is 30 s; change it with `http_request_timeout_secs` (`0` = no timeout) or a per-request `# @timeout <secs>` comment |
 | `Cmd`+`.` / `Ctrl`+`.` inside a merge conflict | Resolve Merge Conflict picker: Accept Current / Accept Incoming / Accept Both (palette: "Merge Conflict: Accept Current / Incoming / Both"). Each conflict's header row has the same buttons |
 | `F7` / `Shift`+`F7` in a buffer with conflicts | Jump to the next / previous conflict, wrapping. Clicking a MERGE CONFLICTS entry in Source Control opens the three-way merge editor |

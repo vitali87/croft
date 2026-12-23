@@ -303,7 +303,7 @@ src/
 │   ├── language_servers/ the language server feature files, beside language_servers.rs; each file's `//!` doc says what it holds
 │   │   ├── breadcrumbs.rs       breadcrumbs with absolute paths outside the workspace, their pickers, and the sticky-scroll headers
 │   │   ├── capabilities.rs      the active file's language and which features its server supports
-│   │   ├── code_actions.rs      Quick Fix: resolve deferred edits before running commands on their originating server
+│   │   ├── code_actions.rs      Quick Fix, Source Action and Organize Imports, including resolution before a follow-up command
 │   │   ├── code_lens.rs         CodeLens: requesting, landing, running and toggling lenses
 │   │   ├── decorations.rs       document links, folding ranges, colors and Change Color Presentation
 │   │   ├── format.rs            Format Document and Selection, Prettier, and format-on-save
@@ -320,6 +320,7 @@ src/
 │   │   ├── selection.rs         Expand and Shrink Selection, and occurrence highlights
 │   │   ├── semantic.rs          semantic tokens, their refresh, and the background syntax pass landing
 │   │   ├── server_edits.rs      workspace/applyEdit and code actions: validate ordered text edits and file operations, confirm destructive changes and report the outcome
+│   │   ├── source_save.rs       per-language source actions on save, run in sequence on the saving tab before formatting
 │   │   ├── sync.rs              keeping servers in step with the open files, their diagnostics, and restarts
 │   │   ├── typing.rs            on-type formatting, linked editing, parameter-hint triggers and snippet items
 │   │   ├── workspace_edits.rs   applying workspace edits to buffers and files, and refusing stale ones
@@ -434,7 +435,7 @@ src/
 │   ├── manager.rs            the language-server manager: the `LspManager` type, its constructor and the command enum, the worker's and each server's state, and the helpers several features share; each feature lives in a file in `manager/` below
 │   ├── manager/              the language-server manager's feature files, beside manager.rs; each file's `//!` doc says what it holds
 │   │   ├── capabilities.rs      what croft tells a server it can do: the client capabilities sent at initialize, and the standard semantic token types and modifiers it declares
-│   │   ├── code_actions.rs      code actions: look up fixes with matching diagnostics, resolve data and retain ordered workspace operations before a command
+│   │   ├── code_actions.rs      code actions: filter by source kind when requested, match diagnostics, resolve data and retain ordered workspace operations
 │   │   ├── completion.rs        completion and its kin: completion lists and resolving an item, trigger characters, signature help, and inline (ghost text) completion
 │   │   ├── decorations.rs       what servers lay over the text besides tokens: inlay hints, document links, code lenses, folding ranges, and document colours and their presentations
 │   │   ├── diagnostics.rs       diagnostics: the problems servers report, pushed or pulled per document and for the whole workspace, with their result ids, debounce and timeouts

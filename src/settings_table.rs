@@ -120,6 +120,7 @@ pub static SETTINGS: &[Setting] = &[
     user("mcp_tool_fingerprints"),
     user("layout").applies(Applies::NextStart),
     workspace("format_on_save"),
+    workspace("code_actions_on_save"),
     workspace("default_formatter").values(Values::OptionalText),
     workspace("language_formatters"),
     workspace("insert_final_newline"),

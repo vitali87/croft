@@ -557,6 +557,16 @@ pub const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
                 handler: "is_quick_fix_key",
             },
             ShortcutEntry {
+                keys: "Shift+Alt+S",
+                description: "Source Action…: choose a file-wide language server action",
+                handler: "",
+            },
+            ShortcutEntry {
+                keys: "Shift+Alt+O",
+                description: "Organize Imports in the active file",
+                handler: "",
+            },
+            ShortcutEntry {
                 keys: "Cmd/Ctrl+C / Ctrl+Insert",
                 description: "Copy the selection (native system clipboard; OSC 52 fallback on remote)",
                 handler: "is_editor_copy_key",

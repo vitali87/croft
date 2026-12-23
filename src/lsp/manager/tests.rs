@@ -8,6 +8,17 @@ use lsp_types::{
 use std::time::{Duration, Instant};
 
 impl LspManager {
+    /// Exercise the app-to-server request and resolve cycle with a single
+    /// isolated server instead of spawning any installed Python tools.
+    pub(crate) fn set_python_stub_for_test(&self, root: &Path, body: &str) -> bool {
+        let Some(python) = python_for_stub_server() else {
+            return false;
+        };
+        let registry = python_stub_worker(&python, root, "stub", body).registry;
+        self.cmd_tx.send(Cmd::ReplaceRegistry { registry }).unwrap();
+        true
+    }
+
     /// Test seam for App-level completion tests: swap the completion
     /// reply channel for one the test holds, so a reply lands in
     /// `drain_completion` at a chosen moment, as a slow server's does.

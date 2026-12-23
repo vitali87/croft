@@ -131,7 +131,7 @@ Workspace files (4–6 above) are repo-controlled input: cloning a repo must
 never change what croft trusts or executes. They are limited to an explicit
 allowlist — appearance and editor/terminal behavior:
 
-`theme`, `format_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
+`theme`, `format_on_save`, `code_actions_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
 which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
 `word_wrap`, `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
@@ -157,6 +157,7 @@ setting means the same thing on either path.
 | VS Code | croft |
 |---------|-------|
 | `editor.formatOnSave` | `format_on_save` |
+| `editor.codeActionsOnSave` | `code_actions_on_save` |
 | `editor.defaultFormatter` | `default_formatter` (an extension id such as `biomejs.biome`; inside a `"[typescript]"` block it sets that language's entry in `language_formatters`) |
 | `editor.formatOnType` | `format_on_type` |
 | `files.insertFinalNewline` | `insert_final_newline` |
@@ -200,6 +201,34 @@ set them.
 The mapped values sit **below** `.croft/config.json` in the chain, so a
 croft-native workspace file always wins over the VS Code one.
 
+## Source actions on save
+
+To run language server actions before formatting a file, set
+`code_actions_on_save` globally or for a language. Croft also reads
+`editor.codeActionsOnSave` in `.vscode/settings.json`.
+
+```json
+{
+  "code_actions_on_save": {
+    "source.fixAll.eslint": "explicit",
+    "source.organizeImports": "always"
+  },
+  "languages": {
+    "typescript": { "code_actions_on_save": { "source.addMissingImports": true } }
+  }
+}
+```
+
+- `"explicit"` and `true` apply to Save and Save All. `"always"` adds
+  focus-change saves. A delayed auto-save skips this work.
+- `"never"` and `false` disable a kind. A language overrides each kind
+  individually. All kinds start disabled.
+- Fix All runs first, followed by other requested kinds and Organize
+  Imports. Each request sees the previous action's changes. The server
+  must support the requested kind.
+- Saving applies only text edits to the saving tab. Use **Source Action…**
+  to review actions that run a command or change other files.
+
 ## Per-language settings
 
 `languages` overrides a few editor settings for one language, keyed by VS
@@ -219,7 +248,7 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 }
 ```
 
-- A block may set `format_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
+- A block may set `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
   `disable_inlay_hints` and `disable_auto_close_pairs`; any other key in it
   is ignored.
 - Blocks merge across layers a setting at a time: a workspace's

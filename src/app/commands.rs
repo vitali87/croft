@@ -1168,6 +1168,8 @@ impl App {
             Cmd::SearchFromTerminal => self.search_from_last_terminal_command(),
             Cmd::RestoreSnapshot => self.restore_history_snapshot(),
             Cmd::QuickFix => self.start_code_action(),
+            Cmd::SourceAction => self.start_source_action(ActionMenu::Source),
+            Cmd::OrganizeImports => self.start_source_action(ActionMenu::OrganizeImports),
             Cmd::ReplaceInFile => self.open_editor_replace(),
             Cmd::ToggleFindInSelection => self.toggle_editor_find_in_selection(),
             // The accept/navigate commands serve both merge flows: the
