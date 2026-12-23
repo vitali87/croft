@@ -1386,6 +1386,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: true,
             source_map: Vec::new(),
@@ -1512,6 +1517,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: Some(path.to_path_buf()),
             media: false,
             source_map: Vec::new(),
@@ -3026,6 +3036,7 @@ impl Editor {
     /// Markdown: Toggle Preview (Cmd/Ctrl+Shift+V). Returns false when the
     /// active tab is not a Markdown text buffer (the caller reports why).
     pub fn toggle_markdown_preview(&mut self) -> bool {
+        self.commit_notebook_edit();
         if let Some(md) = self.markdown_preview.take() {
             // Back to the source where the preview was (#619).
             if let Some(line) = md.source_line_at_top() {
@@ -3082,6 +3093,11 @@ impl Editor {
             wrap_key: (0, 0),
             last_area: Rect::default(),
             notebook: false,
+            notebook_cells: Vec::new(),
+            notebook_selected: 0,
+            notebook_editing: None,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map,
@@ -3095,6 +3111,130 @@ impl Editor {
             built_inline_images: allow_inline_images,
         });
         true
+    }
+
+    /// Include a pending cell in hot-exit recovery without closing its editor.
+    pub(crate) fn text_with_notebook_edit(&self) -> String {
+        let text = self.lines.join("\n");
+        if let Some(ed) = self
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())
+            && ed.dirty
+            && let Some((mut next, _)) = crate::notebook_edit::apply_cell_editor(&text, ed)
+        {
+            // The editor tracks the final newline separately from its lines.
+            if next.ends_with('\n') {
+                next.pop();
+            }
+            return next;
+        }
+        text
+    }
+
+    /// Pending dirty inline cell draft when the backing JSON is temporarily
+    /// invalid and cannot overlay it, so session capture can preserve it
+    /// separately rather than dropping pending source (#1048).
+    pub(crate) fn unapplied_notebook_draft(&self) -> Option<String> {
+        let ed = self
+            .markdown_preview
+            .as_ref()
+            .and_then(|m| m.notebook_editing.as_ref())?;
+        if !ed.dirty {
+            return None;
+        }
+        let text = self.lines.join("\n");
+        crate::notebook_edit::apply_cell_editor(&text, ed)
+            .is_none()
+            .then(|| ed.text())
+    }
+
+    /// Commit one source change on top of the latest outputs, not the JSON
+    /// that was current when the user entered the cell.
+    pub(crate) fn commit_notebook_edit(&mut self) -> bool {
+        let Some(ed) = self
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.take())
+        else {
+            return false;
+        };
+        let mut committed_idx = None;
+        if ed.dirty {
+            let text = self.lines.join("\n");
+            let Some((next, idx)) = crate::notebook_edit::apply_cell_editor(&text, &ed) else {
+                self.markdown_preview.as_mut().unwrap().notebook_editing = Some(ed);
+                return false;
+            };
+            committed_idx = Some(idx);
+            // The undo snapshot should restore the state of the backing file.
+            self.set_dirty(ed.backing_dirty);
+            self.replace_all_lines(next.lines().map(str::to_string).collect());
+        }
+        self.rebuild_notebook_preview();
+        if let (Some(idx), Some(md)) = (committed_idx, self.markdown_preview.as_mut())
+            && !md.notebook_cells.is_empty()
+        {
+            md.notebook_selected = idx.min(md.notebook_cells.len() - 1);
+        }
+        true
+    }
+
+    /// Rehighlight the cell on a keystroke. Re-parsing the notebook and
+    /// decoding all its image outputs for every character is prohibitive.
+    pub(crate) fn refresh_notebook_edit(&mut self) {
+        let Some(md) = self.markdown_preview.as_mut() else {
+            return;
+        };
+        let Some(ed) = md.notebook_editing.as_mut() else {
+            return;
+        };
+        let start = ed.first_edit_line;
+        let end = start + ed.rendered_len;
+        let new = ed.render_lines(self.theme, &mut self.registry);
+        if new.len() != ed.rendered_len {
+            let shift = |line: &mut usize| {
+                if *line >= end {
+                    *line = *line - ed.rendered_len + new.len();
+                }
+            };
+            for (a, b) in &mut md.notebook_cells {
+                shift(a);
+                shift(b);
+            }
+            for img in &mut md.images {
+                shift(&mut img.first_line);
+            }
+            for run in &mut md.runnables {
+                shift(&mut run.first_line);
+            }
+        }
+        ed.rendered_len = new.len();
+        md.lines.splice(start..end, new);
+        md.wrap_key = (0, 0);
+        ed.reveal_caret = true;
+        ed.dirty = ed.text() != ed.original;
+        ed.edit_rev = ed.edit_rev.wrapping_add(1);
+        ed.last_edit_at = Some(std::time::Instant::now());
+        let dirty = ed.dirty || ed.backing_dirty;
+        self.set_dirty(dirty);
+    }
+
+    /// Replace the notebook's backing JSON lines while an inline cell editor
+    /// may be open (kernel outputs, kernelspec selection): records the backing
+    /// file as dirty independently of the draft so reverting the draft or
+    /// undoing a source commit never clears an unsaved backing change (#1048).
+    pub(crate) fn replace_notebook_backing_lines(&mut self, lines: Vec<String>) {
+        if let Some(ed) = self
+            .markdown_preview
+            .as_mut()
+            .and_then(|md| md.notebook_editing.as_mut())
+        {
+            let before = ed.backing_dirty;
+            ed.backing_dirty = true;
+            self.set_dirty(before);
+        }
+        self.replace_all_lines(lines);
     }
 
     /// Build (or rebuild) the rendered notebook view (#180) over the
@@ -3113,7 +3253,7 @@ impl Editor {
     pub(crate) fn apply_notebook_outputs(&mut self, doc: &serde_json::Value, running: Vec<usize>) {
         let text = crate::notebook_kernel::render(doc);
         self.notebook_running = running;
-        self.replace_all_lines(text.split('\n').map(str::to_string).collect());
+        self.replace_notebook_backing_lines(text.lines().map(str::to_string).collect());
         if let Some(scroll) = self
             .markdown_preview
             .as_ref()
@@ -3127,6 +3267,49 @@ impl Editor {
     }
 
     fn show_notebook(&mut self, doc: &serde_json::Value, has_images: bool) -> bool {
+        let prev_selected = self
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook)
+            .map_or(0, |m| m.notebook_selected);
+        let mut prev_editing = self
+            .markdown_preview
+            .as_mut()
+            .filter(|m| m.notebook)
+            .and_then(|m| m.notebook_editing.take());
+        let prev_area = self
+            .markdown_preview
+            .as_ref()
+            .filter(|m| m.notebook)
+            .map_or(Rect::default(), |m| m.last_area);
+        let cell_total = doc
+            .get("cells")
+            .and_then(|cs| cs.as_array())
+            .map_or(0, Vec::len);
+        let mut selected = if cell_total == 0 {
+            0
+        } else {
+            prev_selected.min(cell_total - 1)
+        };
+        if let Some(ed) = prev_editing.as_mut() {
+            match crate::notebook_edit::reconcile_cell_target(doc, ed) {
+                crate::notebook_edit::CellTarget::Index(new_idx) => {
+                    ed.cell_index = new_idx;
+                    ed.original_cell_count = cell_total;
+                    ed.detached = false;
+                    selected = new_idx;
+                }
+                crate::notebook_edit::CellTarget::Detached { insert_at } => {
+                    if ed.dirty {
+                        ed.detached = true;
+                        ed.cell_index = insert_at;
+                        ed.original_cell_count = cell_total;
+                    } else {
+                        prev_editing = None;
+                    }
+                }
+            }
+        }
         let base = self
             .path
             .as_ref()
@@ -3139,16 +3322,24 @@ impl Editor {
         } else {
             None
         };
-        let Some((lines, images, runnables)) = crate::notebook::render_value(
-            doc,
-            self.theme,
-            &mut self.registry,
-            base.as_deref(),
-            scratch.as_deref().unwrap_or(Path::new("")),
-            &self.notebook_running,
-        ) else {
+        let Some((lines, images, runnables, notebook_cells, edit_first_line)) =
+            crate::notebook::render_with_cells(
+                doc,
+                self.theme,
+                &mut self.registry,
+                base.as_deref(),
+                scratch.as_deref().unwrap_or(Path::new("")),
+                &self.notebook_running,
+                (cell_total > 0).then_some(selected),
+                prev_editing.as_ref(),
+            )
+        else {
             return false;
         };
+        if let (Some(ed), Some(line)) = (prev_editing.as_mut(), edit_first_line) {
+            ed.first_edit_line = line;
+            ed.rendered_len = ed.lines.len();
+        }
         self.markdown_preview = Some(crate::markdown::MarkdownPreview {
             rows: Vec::new(),
             selection: None,
@@ -3161,8 +3352,13 @@ impl Editor {
             runnables,
             run_rows: Vec::new(),
             wrap_key: (0, 0),
-            last_area: Rect::default(),
+            last_area: prev_area,
             notebook: true,
+            notebook_cells,
+            notebook_selected: selected,
+            notebook_editing: prev_editing,
+            notebook_pending_d: false,
+            notebook_pending_reveal: None,
             doc_path: None,
             media: false,
             source_map: Vec::new(),
@@ -3179,10 +3375,10 @@ impl Editor {
     }
 
     /// Rebuild the notebook view (#180) from the buffer, keeping its
-    /// scroll. A document that no longer parses drops to the raw text
-    /// (#199 review): keeping the stale render would repaint and re-fail
-    /// every frame.
-    pub(super) fn rebuild_notebook_preview(&mut self) {
+    /// scroll, selected cell, and active inline cell editor (#1048). A
+    /// document that no longer parses drops to the raw text (#199 review):
+    /// keeping the stale render would repaint and re-fail every frame.
+    pub fn rebuild_notebook_preview(&mut self) {
         let scroll = self.markdown_preview.as_ref().map_or(0, |m| m.scroll);
         if self.build_notebook_preview() {
             if let Some(md) = self.markdown_preview.as_mut() {
@@ -3561,7 +3757,15 @@ impl Editor {
         if text_area.width == 0 {
             return;
         }
-        let para = Paragraph::new(Text::from(md.lines.clone())).wrap(Wrap { trim: false });
+        let mut painted = md.lines.clone();
+        if let Some(ed) = &md.notebook_editing {
+            let start = ed.first_edit_line;
+            ed.fit_lines(
+                &mut painted[start..start + ed.rendered_len],
+                text_area.width,
+            );
+        }
+        let para = Paragraph::new(Text::from(painted)).wrap(Wrap { trim: false });
         let total = para.line_count(text_area.width);
         let max_scroll = total.saturating_sub(inner.height as usize) as u16;
         md.scroll = md.scroll.min(max_scroll);
@@ -3570,32 +3774,22 @@ impl Editor {
         // (built_seq, width) - blank lines never wrap, so the prefix
         // line_count is exact.
         if md.wrap_key != (md.built_seq, text_area.width) {
-            let visual_row = |first_line: usize| {
-                let prefix: Vec<Line> = md.lines[..first_line].to_vec();
-                Paragraph::new(Text::from(prefix))
-                    .wrap(Wrap { trim: false })
-                    .line_count(text_area.width)
-            };
-            md.anchor_rows = md
-                .images
-                .iter()
-                .map(|img| visual_row(img.first_line))
-                .collect();
-            // Same mapping for the play glyphs (#353); a glyph line can
-            // wrap, but its first visual row is where the glyph paints.
-            md.run_rows = md
-                .runnables
-                .iter()
-                .map(|r| visual_row(r.first_line))
-                .collect();
             // Scroll sync (#619): each built line's first visual row. A
             // paragraph wraps line by line, so per-line counts sum exactly.
             let mut row = 0usize;
             md.row_of_line = md
                 .lines
                 .iter()
-                .map(|l| {
+                .enumerate()
+                .map(|(i, l)| {
                     let here = row;
+                    // Editing lines are clipped horizontally to one visual row.
+                    if md.notebook_editing.as_ref().is_some_and(|ed| {
+                        (ed.first_edit_line..ed.first_edit_line + ed.rendered_len).contains(&i)
+                    }) {
+                        row += 1;
+                        return here;
+                    }
                     row += Paragraph::new(Text::from(vec![l.clone()]))
                         .wrap(Wrap { trim: false })
                         .line_count(text_area.width)
@@ -3603,7 +3797,30 @@ impl Editor {
                     here
                 })
                 .collect();
+            let visual_row = |i: usize| md.row_of_line.get(i).copied().unwrap_or(row);
+            md.anchor_rows = md
+                .images
+                .iter()
+                .map(|img| visual_row(img.first_line))
+                .collect();
+            md.run_rows = md
+                .runnables
+                .iter()
+                .map(|run| visual_row(run.first_line))
+                .collect();
             md.wrap_key = (md.built_seq, text_area.width);
+        }
+        if let Some(idx) = md.notebook_pending_reveal.take() {
+            md.reveal_notebook_cell(idx, usize::from(text_area.height), max_scroll);
+        }
+        if let Some(ed) = md.notebook_editing.as_mut()
+            && (std::mem::take(&mut ed.reveal_caret) || md.last_area != text_area)
+            && let Some(&row) = md.row_of_line.get(ed.first_edit_line + ed.cursor_row)
+        {
+            let height = usize::from(text_area.height).max(1);
+            md.scroll = usize::from(md.scroll)
+                .clamp((row + 1).saturating_sub(height), row)
+                .min(usize::from(max_scroll)) as u16;
         }
         if let Some(line) = md.scroll_to_source.take()
             && let Some(row) = md.row_for_source_line(line)

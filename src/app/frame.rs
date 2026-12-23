@@ -2551,6 +2551,11 @@ impl App {
         if self.focus == Pane::Editor && pane_caret {
             let pos = if self.editor.diff.is_some() {
                 self.editor.diff_caret_screen_pos()
+            } else if let Some(md) = self.editor.markdown_preview.as_ref()
+                && md.notebook
+                && md.notebook_editing.is_some()
+            {
+                md.notebook_caret_screen_pos()
             } else {
                 self.editor.cursor_screen_pos()
             };

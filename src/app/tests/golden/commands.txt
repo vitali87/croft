@@ -506,6 +506,18 @@
 503 | EditorCut | cut | Cut |  | Cmd+X | Ctrl+X |
 504 | EditorCopy | copy | Copy |  | Cmd+C | Ctrl+C |
 505 | EditorPaste | paste | Paste |  | Cmd+V | Ctrl+V |
+506 | NotebookEditCell | notebook_edit_cell | Notebook: Edit Cell |  | Enter in notebook | Enter in notebook |
+507 | NotebookInsertCodeAbove | notebook_insert_code_above | Notebook: Insert Code Cell Above |  | A in notebook | A in notebook |
+508 | NotebookInsertCodeBelow | notebook_insert_code_below | Notebook: Insert Code Cell Below |  | B in notebook | B in notebook |
+509 | NotebookInsertMarkdownAbove | notebook_insert_markdown_above | Notebook: Insert Markdown Cell Above |  | Shift+A in notebook | Shift+A in notebook |
+510 | NotebookInsertMarkdownBelow | notebook_insert_markdown_below | Notebook: Insert Markdown Cell Below |  | Shift+B in notebook | Shift+B in notebook |
+511 | NotebookDeleteCell | notebook_delete_cell | Notebook: Delete Cell |  | D D in notebook | D D in notebook |
+512 | NotebookMoveCellUp | notebook_move_cell_up | Notebook: Move Cell Up |  | Shift+↑ in notebook | Shift+↑ in notebook |
+513 | NotebookMoveCellDown | notebook_move_cell_down | Notebook: Move Cell Down |  | Shift+↓ in notebook | Shift+↓ in notebook |
+514 | NotebookChangeCellToCode | notebook_change_cell_to_code | Notebook: Change Cell to Code |  | Y in notebook | Y in notebook |
+515 | NotebookChangeCellToMarkdown | notebook_change_cell_to_markdown | Notebook: Change Cell to Markdown |  | M in notebook | M in notebook |
+516 | NotebookClearCellOutputs | notebook_clear_cell_outputs | Notebook: Clear Cell Outputs |  | C in notebook | C in notebook |
+517 | NotebookClearAllOutputs | notebook_clear_all_outputs | Notebook: Clear All Outputs |  | Shift+C in notebook | Shift+C in notebook |
 # Customize Layout, in the popup's order
 layout | CustomizeLayout
 layout | ToggleActivityBar

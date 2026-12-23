@@ -1505,6 +1505,27 @@ impl App {
                 let target = self.palette_create_target_dir();
                 self.open_create_prompt(CreateKind::Folder, target);
             }
+            Cmd::Undo | Cmd::Redo if self.is_notebook_view() => {
+                self.notebook_history(matches!(cmd, Cmd::Redo));
+            }
+            Cmd::SelectAll
+                if self
+                    .editor
+                    .markdown_preview
+                    .as_ref()
+                    .is_some_and(|m| m.notebook_editing.is_some()) =>
+            {
+                self.focus_pane(Pane::Editor);
+                if let Some(ed) = self
+                    .editor
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    ed.select_all();
+                    self.editor.refresh_notebook_edit();
+                }
+            }
             Cmd::Undo => {
                 self.status = if self.editor.undo() {
                     String::from("Undo")
@@ -1696,13 +1717,14 @@ impl App {
                 None => self.status = String::from("No file in the active tab"),
             },
             Cmd::NotebookRunAll => {
-                let text = self.editor.lines.join("\n");
                 if self
                     .editor
                     .markdown_preview
                     .as_ref()
                     .is_some_and(|m| m.notebook)
                 {
+                    self.editor.commit_notebook_edit();
+                    let text = self.editor.lines.join("\n");
                     self.run_notebook_cells(crate::notebook_kernel::code_cells(&text));
                 } else {
                     self.status = String::from("Run All works on a notebook's rendered view");
@@ -1715,6 +1737,30 @@ impl App {
                 self.notebook_kernel_request(crate::notebook_kernel::Request::Restart)
             }
             Cmd::NotebookSelectKernel => self.select_notebook_kernel(),
+            Cmd::NotebookEditCell => self.notebook_start_edit(None),
+            Cmd::NotebookInsertCodeAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertCodeBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookInsertMarkdownAbove => {
+                self.notebook_insert_cell(true, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookInsertMarkdownBelow => {
+                self.notebook_insert_cell(false, crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookDeleteCell => self.notebook_delete_cell(),
+            Cmd::NotebookMoveCellUp => self.notebook_move_cell(-1),
+            Cmd::NotebookMoveCellDown => self.notebook_move_cell(1),
+            Cmd::NotebookChangeCellToCode => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Code)
+            }
+            Cmd::NotebookChangeCellToMarkdown => {
+                self.notebook_change_cell_type(crate::notebook_edit::CellKind::Markdown)
+            }
+            Cmd::NotebookClearCellOutputs => self.notebook_clear_cell_outputs(),
+            Cmd::NotebookClearAllOutputs => self.notebook_clear_all_outputs(),
             Cmd::RestartLanguageServers => self.restart_language_servers(),
             Cmd::RestartLanguageServersForFile => self.restart_language_servers_for_file(),
             Cmd::TestingRunWithCoverage => self.run_all_tests_with_coverage(),

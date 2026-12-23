@@ -2185,7 +2185,21 @@ impl App {
         // A notebook cell runs in its kernel straight away, as in Jupyter:
         // no pane, no confirm.
         if let Some(cell) = block.kernel_cell {
+            let count_before = self
+                .editor
+                .markdown_preview
+                .as_ref()
+                .map_or(0, |m| m.notebook_cells.len());
+            self.editor.commit_notebook_edit();
             let text = self.editor.lines.join("\n");
+            let count_after = crate::notebook::parse(&text)
+                .map_or(0, |doc| doc["cells"].as_array().map_or(0, Vec::len));
+            if count_after != count_before {
+                self.status = String::from(
+                    "The notebook changed while the cell was selected; run the cell again",
+                );
+                return;
+            }
             if let Some(cell) = crate::notebook_kernel::code_cell(&text, cell) {
                 self.run_notebook_cells(vec![cell]);
             }
@@ -2455,7 +2469,7 @@ impl App {
         let text = self.editor.lines.join("\n");
         if let Some(next) = crate::notebook_kernel::set_kernelspec(&text, &spec) {
             self.editor
-                .replace_all_lines(next.split('\n').map(str::to_string).collect());
+                .replace_notebook_backing_lines(next.lines().map(str::to_string).collect());
         }
         if !self.notebook_kernels.contains_key(&path) {
             self.status = format!("Kernel: {} (starts on the next run)", spec.display);
@@ -2517,6 +2531,651 @@ impl App {
         } else {
             self.status = String::from("The kernel had stopped: the next run starts it again");
         }
+    }
+
+    /// True when the active tab is showing a rendered Jupyter notebook (#1048).
+    pub(super) fn is_notebook_view(&self) -> bool {
+        self.editor
+            .markdown_preview
+            .as_ref()
+            .is_some_and(|m| m.notebook)
+    }
+
+    /// Keep other splits showing the same notebook path in step with a
+    /// structural edit so the shared kernel run's positional finished targets
+    /// match every rendered split (#1048). Returns `false` when a sibling split
+    /// holds divergent unsaved edits that cannot be overwritten.
+    fn sync_notebook_splits(&mut self, before_lines: &[String]) -> bool {
+        let Some(path) = self.editor.path.clone() else {
+            return true;
+        };
+        let active_id = self.editor.tab_id;
+        let lines = self.editor.lines.clone();
+        let dirty = self.editor.dirty;
+        let mut all_synced = true;
+        for ed in self
+            .editor_layout
+            .all_groups_mut(&mut self.editor)
+            .flat_map(|g| g.editors.iter_mut())
+        {
+            if ed.tab_id == active_id || ed.path.as_ref() != Some(&path) || ed.has_non_text_view() {
+                continue;
+            }
+            let has_dirty_inline = ed
+                .markdown_preview
+                .as_ref()
+                .is_some_and(|m| m.notebook_editing.as_ref().is_some_and(|nb| nb.dirty));
+            if has_dirty_inline
+                || (ed.dirty && (ed.markdown_preview.is_none() || ed.lines != before_lines))
+            {
+                all_synced = false;
+                continue;
+            }
+            if ed.lines != lines {
+                ed.seed_unsaved(lines.clone(), dirty);
+                if let Some(nb) = ed
+                    .markdown_preview
+                    .as_mut()
+                    .and_then(|m| m.notebook_editing.as_mut())
+                {
+                    nb.backing_dirty = dirty;
+                }
+                if ed.markdown_preview.as_ref().is_some_and(|m| m.notebook) {
+                    ed.rebuild_notebook_preview();
+                }
+            }
+        }
+        all_synced
+    }
+
+    /// Remap positional finished display targets in the active notebook's
+    /// kernel run after a structural cell change (#1048). Synchronizes sibling
+    /// notebook splits first, or retires positional targets if any split
+    /// retains a divergent unsaved document.
+    fn remap_notebook_finished(
+        &mut self,
+        before_lines: &[String],
+        map: impl FnMut(usize) -> Option<usize>,
+    ) {
+        let all_synced = self.sync_notebook_splits(before_lines);
+        if let Some(path) = self.editor.path.as_ref()
+            && let Some(run) = self.notebook_kernels.get_mut(path)
+        {
+            if all_synced {
+                run.remap_finished_indices(map);
+            } else {
+                run.forget_positional_finished();
+            }
+        }
+    }
+
+    /// A cell has local undo until committed. The outer JSON history then
+    /// takes it back as one edit, independently of the kernel's output.
+    pub(super) fn notebook_history(&mut self, redo: bool) {
+        if let Some(ed) = self
+            .editor
+            .markdown_preview
+            .as_mut()
+            .and_then(|m| m.notebook_editing.as_mut())
+        {
+            if if redo { ed.redo() } else { ed.undo() } {
+                self.editor.refresh_notebook_edit();
+            }
+        } else {
+            if !self.notebook_can_reorder() {
+                return;
+            }
+            let before_lines = self.editor.lines.clone();
+            if if redo {
+                self.editor.redo()
+            } else {
+                self.editor.undo()
+            } {
+                self.sync_notebook_splits(&before_lines);
+                if let Some(path) = self.editor.path.as_ref()
+                    && let Some(run) = self.notebook_kernels.get_mut(path)
+                {
+                    run.forget_positional_finished();
+                }
+                self.editor.rebuild_notebook_preview();
+            }
+        }
+    }
+
+    /// Open the inline cell editor on `cell_idx` (or the currently selected
+    /// cell when `None`) (#1048).
+    pub(super) fn notebook_start_edit(&mut self, cell_idx: Option<usize>) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Edit Cell works on a notebook's rendered view");
+            return;
+        }
+        self.focus_pane(Pane::Editor);
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let Some(doc) = crate::notebook::parse(&text) else {
+            return;
+        };
+        let count = doc["cells"].as_array().map_or(0, Vec::len);
+        if count == 0 {
+            self.status = String::from("Notebook has no cells — press a or b to insert one");
+            return;
+        }
+        let idx = cell_idx
+            .unwrap_or_else(|| {
+                self.editor
+                    .markdown_preview
+                    .as_ref()
+                    .map_or(0, |m| m.notebook_selected)
+            })
+            .min(count - 1);
+        let Some((kind, source)) = crate::notebook_edit::cell_info(&doc, idx) else {
+            return;
+        };
+        let lang = match kind {
+            crate::notebook_edit::CellKind::Code => crate::notebook_edit::notebook_lang(&doc),
+            crate::notebook_edit::CellKind::Markdown => Some(crate::highlight::LangKind::Markdown),
+            crate::notebook_edit::CellKind::Raw => None,
+        };
+        let mut ed =
+            crate::notebook_edit::NotebookCellEditor::from_source(idx, kind, lang, &source);
+        ed.cell_id = crate::notebook_edit::cell_id(&doc, idx);
+        ed.original_cell_count = count;
+        ed.original_match_count = crate::notebook_edit::matching_cell_count(&doc, kind, &source);
+        ed.backing_dirty = self.editor.dirty;
+        if let Some(md) = self.editor.markdown_preview.as_mut() {
+            md.notebook_selected = idx;
+            md.notebook_pending_d = false;
+            md.notebook_editing = Some(ed);
+        }
+        self.editor.rebuild_notebook_preview();
+        if let Some(md) = self.editor.markdown_preview.as_mut() {
+            md.scroll_notebook_cell_into_view(idx);
+        }
+        self.status = format!(
+            "Editing {} cell {} — Esc to commit, Shift+Enter to run",
+            kind.label(),
+            idx + 1
+        );
+    }
+
+    /// Select notebook cell `idx`, rebuilding the highlight and scrolling it
+    /// into view (#1048).
+    pub(super) fn notebook_select_cell(&mut self, idx: usize) {
+        let Some(md) = self.editor.markdown_preview.as_mut().filter(|m| m.notebook) else {
+            return;
+        };
+        let count = md.notebook_cells.len();
+        if count == 0 {
+            return;
+        }
+        let clamped = idx.min(count - 1);
+        md.notebook_pending_d = false;
+        if md.notebook_selected != clamped {
+            md.notebook_selected = clamped;
+            self.editor.rebuild_notebook_preview();
+        }
+        if let Some(md) = self.editor.markdown_preview.as_mut() {
+            md.scroll_notebook_cell_into_view(clamped);
+        }
+    }
+
+    /// Pre-4.5 notebooks have no stable cell IDs. Keep positions fixed
+    /// until the queue drains, so a late result cannot land in a neighbor.
+    fn notebook_can_reorder(&mut self) -> bool {
+        let busy = !self.editor.notebook_running.is_empty()
+            || self
+                .editor
+                .path
+                .as_ref()
+                .and_then(|p| self.notebook_kernels.get(p))
+                .is_some_and(|run| !run.running_indices().is_empty());
+        if !busy {
+            return true;
+        }
+        self.status =
+            String::from("Wait for the queued cells to finish before changing notebook structure");
+        false
+    }
+
+    /// Insert a new code or Markdown cell above or below the selected cell as
+    /// one undoable edit (#1048).
+    pub(super) fn notebook_insert_cell(
+        &mut self,
+        above: bool,
+        kind: crate::notebook_edit::CellKind,
+    ) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Insert Cell works on a notebook's rendered view");
+            return;
+        }
+        if !self.notebook_can_reorder() {
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let count = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_cells.len());
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        let at = if count == 0 {
+            0
+        } else if above {
+            sel.min(count)
+        } else {
+            (sel + 1).min(count)
+        };
+        if let Some((next, inserted_idx)) = crate::notebook_edit::insert_cell(&text, at, kind) {
+            let before_lines = self.editor.lines.clone();
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(&before_lines, |i| {
+                Some(if i >= inserted_idx { i + 1 } else { i })
+            });
+            if let Some(md) = self.editor.markdown_preview.as_mut() {
+                md.notebook_selected = inserted_idx;
+            }
+            self.editor.rebuild_notebook_preview();
+            if let Some(md) = self.editor.markdown_preview.as_mut() {
+                md.scroll_notebook_cell_into_view(inserted_idx);
+            }
+            self.status = format!("Inserted {} cell {}", kind.label(), inserted_idx + 1);
+        }
+    }
+
+    /// Delete the selected notebook cell as one undoable edit (#1048).
+    pub(super) fn notebook_delete_cell(&mut self) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Delete Cell works on a notebook's rendered view");
+            return;
+        }
+        if !self.notebook_can_reorder() {
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        if let Some((next, next_sel)) = crate::notebook_edit::delete_cell(&text, sel) {
+            let before_lines = self.editor.lines.clone();
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(&before_lines, |i| match i.cmp(&sel) {
+                std::cmp::Ordering::Less => Some(i),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(i - 1),
+            });
+            if let Some(md) = self.editor.markdown_preview.as_mut() {
+                md.notebook_selected = next_sel;
+                md.notebook_pending_d = false;
+            }
+            self.editor.rebuild_notebook_preview();
+            self.status = format!("Deleted cell {}", sel + 1);
+        }
+    }
+
+    /// Move the selected notebook cell up (`delta = -1`) or down (`delta = 1`)
+    /// as one undoable edit (#1048).
+    pub(super) fn notebook_move_cell(&mut self, delta: isize) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Move Cell works on a notebook's rendered view");
+            return;
+        }
+        if !self.notebook_can_reorder() {
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        if let Some((next, new_idx)) = crate::notebook_edit::move_cell(&text, sel, delta) {
+            let before_lines = self.editor.lines.clone();
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.remap_notebook_finished(&before_lines, |i| {
+                Some(if i == sel {
+                    new_idx
+                } else if i == new_idx {
+                    sel
+                } else {
+                    i
+                })
+            });
+            if let Some(md) = self.editor.markdown_preview.as_mut() {
+                md.notebook_selected = new_idx;
+            }
+            self.editor.rebuild_notebook_preview();
+            if let Some(md) = self.editor.markdown_preview.as_mut() {
+                md.scroll_notebook_cell_into_view(new_idx);
+            }
+            self.status = format!("Moved cell to position {}", new_idx + 1);
+        }
+    }
+
+    /// Change the selected cell between Code and Markdown as one undoable edit (#1048).
+    pub(super) fn notebook_change_cell_type(&mut self, kind: crate::notebook_edit::CellKind) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Change Cell Type works on a notebook's rendered view");
+            return;
+        }
+        if !self.notebook_can_reorder() {
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        if let Some(next) = crate::notebook_edit::change_cell_type(&text, sel, kind) {
+            let before_lines = self.editor.lines.clone();
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            if kind != crate::notebook_edit::CellKind::Code {
+                self.remap_notebook_finished(&before_lines, |i| (i != sel).then_some(i));
+            } else {
+                let _ = self.sync_notebook_splits(&before_lines);
+            }
+            self.editor.rebuild_notebook_preview();
+            self.status = format!("Changed cell {} to {}", sel + 1, kind.label());
+        } else if kind == crate::notebook_edit::CellKind::Code
+            && crate::notebook::parse(&text)
+                .is_some_and(|doc| doc["cells"][sel].get("attachments").is_some())
+        {
+            self.status = String::from("Move the cell's attachments before converting it to code");
+        }
+    }
+
+    /// Clear outputs and execution count of the selected code cell (#1048).
+    pub(super) fn notebook_clear_cell_outputs(&mut self) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Clear Cell Outputs works on a notebook's rendered view");
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        if let Some(next) = crate::notebook_edit::clear_cell_outputs(&text, sel) {
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.editor.rebuild_notebook_preview();
+            self.status = format!("Cleared outputs of cell {}", sel + 1);
+        } else {
+            self.status = String::from("Cell has no outputs to clear");
+        }
+    }
+
+    /// Clear outputs and execution counts of every code cell in the notebook (#1048).
+    pub(super) fn notebook_clear_all_outputs(&mut self) {
+        if !self.is_notebook_view() {
+            self.status = String::from("Clear All Outputs works on a notebook's rendered view");
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let text = self.editor.lines.join("\n");
+        if let Some(next) = crate::notebook_edit::clear_all_outputs(&text) {
+            self.editor
+                .replace_all_lines(next.lines().map(str::to_string).collect());
+            self.editor.rebuild_notebook_preview();
+            self.status = String::from("Cleared all notebook outputs");
+        } else {
+            self.status = String::from("Notebook has no outputs to clear");
+        }
+    }
+
+    /// Commit any active cell edit, run the selected code cell in the kernel,
+    /// and optionally advance selection to the next cell (Jupyter `Shift+Enter`, #1048).
+    pub(super) fn notebook_run_selected_cell(&mut self, advance: bool) {
+        if !self.is_notebook_view() {
+            return;
+        }
+        self.editor.commit_notebook_edit();
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        let text = self.editor.lines.join("\n");
+        let count = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_cells.len());
+        if let Some(cell) = crate::notebook_kernel::code_cell(&text, sel) {
+            self.run_notebook_cells(vec![cell]);
+        }
+        if advance && sel + 1 < count {
+            self.notebook_select_cell(sel + 1);
+        }
+    }
+
+    /// Handle a key event while a rendered Jupyter notebook is active (#1048).
+    /// Returns `true` when consumed; `false` when the active preview is not a
+    /// notebook (so plain Markdown/doc/media previews keep their existing path).
+    pub(super) fn handle_notebook_key(&mut self, key: KeyEvent) -> bool {
+        use crate::notebook_edit::{CellCaretMove, CellKind};
+        let is_editing = match self.editor.markdown_preview.as_ref() {
+            Some(md) if md.notebook => md.notebook_editing.is_some(),
+            _ => return false,
+        };
+
+        // --- Edit mode (typing inside a cell in place) ---
+        if is_editing {
+            if matches!(key.code, KeyCode::Esc) {
+                self.editor.commit_notebook_edit();
+                self.status = String::from("Committed cell edit");
+                return true;
+            }
+            if matches!(key.code, KeyCode::Enter)
+                && (key.modifiers.contains(KeyModifiers::SHIFT)
+                    || key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SUPER))
+            {
+                let advance = key.modifiers.contains(KeyModifiers::SHIFT);
+                self.notebook_run_selected_cell(advance);
+                return true;
+            }
+            if is_editor_undo_key(key) || is_editor_redo_key(key) {
+                self.notebook_history(is_editor_redo_key(key));
+                return true;
+            }
+            if is_editor_paste_key(key) {
+                let contents = self.clipboard_text();
+                self.paste_clipboard_into_editor(contents.as_deref());
+                return true;
+            }
+            if is_editor_copy_key(key) {
+                self.copy_editor_selection();
+                return true;
+            }
+            if is_editor_cut_key(key) {
+                self.cut_editor_selection();
+                return true;
+            }
+            let Some(ed) = self
+                .editor
+                .markdown_preview
+                .as_mut()
+                .and_then(|md| md.notebook_editing.as_mut())
+            else {
+                return false;
+            };
+            let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+            if is_editor_select_all_key(key) {
+                ed.select_all();
+            } else {
+                let plain = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT);
+                match key.code {
+                    KeyCode::Left => ed.move_cursor(CellCaretMove::Left, shift),
+                    KeyCode::Right => ed.move_cursor(CellCaretMove::Right, shift),
+                    KeyCode::Up => ed.move_cursor(CellCaretMove::Up, shift),
+                    KeyCode::Down => ed.move_cursor(CellCaretMove::Down, shift),
+                    KeyCode::Home => ed.move_cursor(CellCaretMove::Home, shift),
+                    KeyCode::End => ed.move_cursor(CellCaretMove::End, shift),
+                    KeyCode::Enter => ed.insert_newline(),
+                    KeyCode::Tab if plain => ed.insert_str("    "),
+                    KeyCode::Backspace => {
+                        ed.backspace();
+                    }
+                    KeyCode::Delete => {
+                        ed.delete_forward();
+                    }
+                    KeyCode::Char(c) if plain => ed.insert_str(c.encode_utf8(&mut [0; 4])),
+                    _ => return true,
+                }
+            }
+            self.editor.refresh_notebook_edit();
+            return true;
+        }
+
+        if is_editor_undo_key(key) || is_editor_redo_key(key) {
+            self.notebook_history(is_editor_redo_key(key));
+            return true;
+        }
+        let pending_d = self
+            .editor
+            .markdown_preview
+            .as_mut()
+            .is_some_and(|m| std::mem::replace(&mut m.notebook_pending_d, false));
+        if pending_d {
+            if matches!(key.code, KeyCode::Char('d'))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && !key.modifiers.contains(KeyModifiers::SUPER)
+            {
+                self.notebook_delete_cell();
+                return true;
+            }
+            self.status.clear();
+        }
+        if matches!(key.code, KeyCode::Enter) {
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::SUPER)
+            {
+                self.notebook_run_selected_cell(key.modifiers.contains(KeyModifiers::SHIFT));
+            } else {
+                self.notebook_start_edit(None);
+            }
+            return true;
+        }
+        if matches!(key.code, KeyCode::Up)
+            && (key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT))
+        {
+            self.notebook_move_cell(-1);
+            return true;
+        }
+        if matches!(key.code, KeyCode::Down)
+            && (key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT))
+        {
+            self.notebook_move_cell(1);
+            return true;
+        }
+        let page = self.editor.text_rows() as i32;
+        let sel = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_selected);
+        let cell_count = self
+            .editor
+            .markdown_preview
+            .as_ref()
+            .map_or(0, |m| m.notebook_cells.len());
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k')
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::SUPER) =>
+            {
+                if sel > 0 {
+                    self.notebook_select_cell(sel - 1);
+                } else {
+                    self.editor.scroll_markdown_preview(-1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j')
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::SUPER) =>
+            {
+                if sel + 1 < cell_count {
+                    self.notebook_select_cell(sel + 1);
+                } else {
+                    self.editor.scroll_markdown_preview(1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.editor.scroll_markdown_preview(-page);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.editor.scroll_markdown_preview(page);
+            }
+            KeyCode::Home => {
+                self.notebook_select_cell(0);
+                self.editor.scroll_markdown_preview(i16::MIN as i32);
+            }
+            KeyCode::End => {
+                if cell_count > 0 {
+                    self.notebook_select_cell(cell_count - 1);
+                }
+                self.editor.scroll_markdown_preview(i16::MAX as i32);
+            }
+            KeyCode::Char(c)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
+            {
+                let shift = key.modifiers.contains(KeyModifiers::SHIFT) || c.is_ascii_uppercase();
+                match (c.to_ascii_lowercase(), shift) {
+                    ('a' | 'b', _) => self.notebook_insert_cell(
+                        c.eq_ignore_ascii_case(&'a'),
+                        if shift {
+                            CellKind::Markdown
+                        } else {
+                            CellKind::Code
+                        },
+                    ),
+                    ('d', false) => {
+                        if let Some(md) = self.editor.markdown_preview.as_mut() {
+                            md.notebook_pending_d = true;
+                        }
+                        self.status = String::from("Press d again to delete cell");
+                    }
+                    ('m', false) => self.notebook_change_cell_type(CellKind::Markdown),
+                    ('y', false) => self.notebook_change_cell_type(CellKind::Code),
+                    ('c', false) => self.notebook_clear_cell_outputs(),
+                    ('c', true) => self.notebook_clear_all_outputs(),
+                    _ => {
+                        self.status = String::from(
+                            "Press Enter to edit cell (a/b insert, dd delete, m/y type, Shift+Enter run)",
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Cmd+Enter in a Markdown SOURCE buffer (#353): the fence under the

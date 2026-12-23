@@ -1939,8 +1939,53 @@ fn scm_list_on(app: &mut App, path: &str) {
     );
 }
 
+/// A middle code cell can move either way. The second result makes
+/// clearing all outputs observably different from clearing one. Use a
+/// pre-ID notebook so two independent insertions produce comparable text.
+fn notebook_at(app: &mut App, selected: usize) {
+    open_new(
+        app,
+        "cells.ipynb",
+        r#"{"nbformat":4,"nbformat_minor":4,"metadata":{},"cells":[
+        {"cell_type":"markdown","source":["Top"],"metadata":{}},
+        {"cell_type":"code","source":["1"],"metadata":{},"execution_count":1,"outputs":[]},
+        {"cell_type":"code","source":["2"],"metadata":{},"execution_count":2,"outputs":[]}
+    ]}"#,
+        (0, 0),
+    );
+    app.notebook_select_cell(selected);
+}
+
 /// The places beyond the ledger's own contexts.
 const PROOF_PLACES: &[ProofPlace] = &[
+    ProofPlace {
+        context: Context {
+            name: "notebook code cell",
+            repo: false,
+            setup: |app| notebook_at(app, 1),
+        },
+        commands: &[
+            Command::NotebookEditCell,
+            Command::NotebookInsertCodeAbove,
+            Command::NotebookInsertCodeBelow,
+            Command::NotebookInsertMarkdownAbove,
+            Command::NotebookInsertMarkdownBelow,
+            Command::NotebookDeleteCell,
+            Command::NotebookMoveCellUp,
+            Command::NotebookMoveCellDown,
+            Command::NotebookChangeCellToMarkdown,
+            Command::NotebookClearCellOutputs,
+            Command::NotebookClearAllOutputs,
+        ],
+    },
+    ProofPlace {
+        context: Context {
+            name: "notebook Markdown cell",
+            repo: false,
+            setup: |app| notebook_at(app, 0),
+        },
+        commands: &[Command::NotebookChangeCellToCode],
+    },
     ProofPlace {
         context: Context {
             name: "trailing whitespace and blank lines",
