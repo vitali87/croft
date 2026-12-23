@@ -2157,6 +2157,7 @@ impl App {
             }
             Cmd::ProblemsToggleScope => {
                 self.problems.scope = self.problems.scope.next();
+                self.configure_language_servers();
                 // Rebuild rather than filter in the panel: the badge counts
                 // the same list, so both follow the scope from one place.
                 self.rebuild_problems();

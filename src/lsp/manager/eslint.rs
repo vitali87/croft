@@ -40,6 +40,24 @@ fn package_has_eslint_config(package: &Path) -> bool {
     data.get("eslintConfig").is_some_and(Value::is_object)
 }
 
+/// The explicit whole-project command can also lint a package that
+/// declares ESLint before a standalone configuration file exists.
+pub(crate) fn workspace_uses_eslint(root: &Path) -> bool {
+    if config_in(root).is_some() {
+        return true;
+    }
+    let package = root.join("package.json");
+    let Some(raw) = crate::config_layers::read_layer_file(&package, &mut Vec::new()) else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    ["dependencies", "devDependencies"]
+        .iter()
+        .any(|key| data.get(key).and_then(|d| d.get("eslint")).is_some())
+}
+
 fn config_in(dir: &Path) -> Option<PathBuf> {
     if let Some(path) = CONFIGS
         .iter()

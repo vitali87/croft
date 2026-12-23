@@ -348,6 +348,17 @@ impl WorkerState {
             self.change_doc_with_seq(path, text, edit_seq, epoch).await;
             return;
         }
+        self.open_untracked_doc_with_seq(path, text, edit_seq, epoch)
+            .await;
+    }
+
+    async fn open_untracked_doc_with_seq(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    ) {
         let Some(lang) = path_to_language(&path) else {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
@@ -443,6 +454,27 @@ impl WorkerState {
         self.change_doc_with_seq(path, text, None, 0).await;
     }
 
+    /// Whether a `ChangeDoc` for an untracked `path` should promote to an open:
+    /// true when its `(server_language, project_root)` now has running servers,
+    /// or when a previous server on that key failed to respawn and still has
+    /// restart budget left (so an open tab whose resent `didOpen` also failed
+    /// reconnects once the server becomes available without re-probing
+    /// languages that never had a server installed) (#1013).
+    fn should_reopen_missing_doc(&self, path: &Path) -> bool {
+        let Some(lang) = path_to_language(path) else {
+            return false;
+        };
+        let root = project_root_for_roots(path, lang, &self.workspace_root, &self.extra_roots);
+        let key = self.client_key(lang, &root);
+        match self.clients.get(&key) {
+            Some(clients) if !clients.is_empty() => true,
+            Some(_) => {
+                !self.restarts.gave_up.contains(&key) && self.restarts.attempts.contains_key(&key)
+            }
+            None => false,
+        }
+    }
+
     pub(super) async fn change_doc_with_seq(
         &mut self,
         path: PathBuf,
@@ -450,8 +482,17 @@ impl WorkerState {
         edit_seq: Option<u64>,
         epoch: u64,
     ) {
-        let Some(doc) = self.docs.get(&path) else {
+        if !self.docs.contains_key(&path) {
+            if self.should_reopen_missing_doc(&path) {
+                self.reconcile_eslint().await;
+                self.open_untracked_doc_with_seq(path, text, edit_seq, epoch)
+                    .await;
+                return;
+            }
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
+            return;
+        }
+        let Some(doc) = self.docs.get(&path) else {
             return;
         };
         let force_full = doc.force_full_sync;

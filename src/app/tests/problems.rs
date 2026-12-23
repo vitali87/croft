@@ -2337,3 +2337,182 @@ fn the_startup_check_looks_for_tsconfig_on_its_own_thread() {
     );
     assert_eq!(app.problems.total_count(), 1);
 }
+
+/// #1013: Problems: Check Whole Project recognises Python (`pyproject.toml` /
+/// `ruff.toml` / `setup.cfg`), Rust (`Cargo.toml`), Go (`go.mod`), and ESLint
+/// (`package.json` with `eslint` dep or eslint config) workspaces, runs all
+/// matching checkers, scans stderr as well as stdout, and reports per tool.
+#[cfg(unix)]
+#[test]
+fn whole_project_check_supports_python_rust_go_eslint_and_multi_tool_reporting() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. Marker detection for Rust, Go, and ESLint workspaces.
+    let rust_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rust_dir.path().join("Cargo.toml"),
+        "[package]\nname=\"d\"\n",
+    )
+    .unwrap();
+    let Some(crate::app::ProjectCheck::Run(rust_tools)) =
+        App::project_check_command(rust_dir.path())
+    else {
+        panic!("Cargo.toml must resolve to a cargo check run");
+    };
+    assert_eq!(rust_tools.len(), 1);
+    assert_eq!(rust_tools[0].label, "cargo");
+    assert_eq!(
+        rust_tools[0].commands[0].1,
+        vec!["check", "--workspace", "--message-format=short"]
+    );
+
+    let go_dir = tempfile::tempdir().unwrap();
+    std::fs::write(go_dir.path().join("go.mod"), "module example.com/d\n").unwrap();
+    let Some(crate::app::ProjectCheck::Run(go_tools)) = App::project_check_command(go_dir.path())
+    else {
+        panic!("go.mod must resolve to go vet");
+    };
+    assert_eq!(go_tools.len(), 1);
+    assert_eq!(go_tools[0].label, "go");
+    assert_eq!(go_tools[0].commands[0].1, vec!["vet", "./..."]);
+
+    // Plain package.json without eslint must not falsely trigger ESLint.
+    let plain_js = tempfile::tempdir().unwrap();
+    std::fs::write(plain_js.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
+    assert!(App::project_check_command(plain_js.path()).is_none());
+
+    // package.json with eslint in devDependencies triggers ESLint.
+    let eslint_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        eslint_dir.path().join("package.json"),
+        r#"{"devDependencies":{"eslint":"^9.0.0"}}"#,
+    )
+    .unwrap();
+    let Some(crate::app::ProjectCheck::Run(eslint_tools)) =
+        App::project_check_command(eslint_dir.path())
+    else {
+        panic!("package.json with eslint must resolve to eslint");
+    };
+    assert_eq!(eslint_tools.len(), 1);
+    assert_eq!(eslint_tools[0].label, "eslint");
+
+    // 2. End-to-end Python workspace with both `.venv/bin/ruff` and `.venv/bin/ty`:
+    // both tools run and report per-tool counts into PROBLEMS.
+    let py_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        py_dir.path().join("pyproject.toml"),
+        "[project]\nname='p'\n",
+    )
+    .unwrap();
+    std::fs::write(py_dir.path().join("app.py"), "import os\nx: int = 'bad'\n").unwrap();
+    std::fs::write(py_dir.path().join("broken.py"), "def f(\n").unwrap();
+    let venv_bin = py_dir.path().join(".venv/bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::fs::write(
+        venv_bin.join("ruff"),
+        "#!/bin/sh\ncase \" $* \" in *\" --no-fix \"*) ;; *) echo \"missing --no-fix\" >&2; exit 2;; esac\ncase \" $* \" in *\" --no-fix-only \"*) ;; *) echo \"missing --no-fix-only\" >&2; exit 2;; esac\necho \"app.py:1:8: F401 [*] 'os' imported but unused\"\necho \"broken.py:2:1: invalid-syntax: unexpected EOF while parsing\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        venv_bin.join("ruff"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::fs::write(
+        venv_bin.join("ty"),
+        "#!/bin/sh\necho \"app.py:2:10: error[invalid-assignment] Object of type 'str' is not assignable to 'int'\"\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(venv_bin.join("ty"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut app = App::new(py_dir.path().to_path_buf()).unwrap();
+    app.run_command(crate::widgets::command_palette::Command::ProblemsCheckProject);
+    crate::test_budget::await_spawned(
+        std::time::Duration::from_secs(15),
+        "python multi-tool whole-project check",
+        || {
+            app.drain_project_check();
+            app.project_check.is_none()
+        },
+    );
+    assert_eq!(
+        app.status,
+        "Whole-project check: 3 problems (ruff: 2, ty: 1)"
+    );
+    assert_eq!(app.project_check_count(), 3);
+    assert_eq!(app.problems.total_count(), 3);
+
+    // 3. Stderr diagnostics (`cargo check --message-format=short` and `go vet`)
+    // are scanned and merged cleanly, and a failing companion tool never reads clean.
+    let multi_dir = tempfile::tempdir().unwrap();
+    std::fs::write(multi_dir.path().join("main.go"), "package main\n").unwrap();
+    std::fs::create_dir_all(multi_dir.path().join("src")).unwrap();
+    std::fs::write(multi_dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut multi_app = App::new(multi_dir.path().to_path_buf()).unwrap();
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![
+            (
+                "cargo",
+                "",
+                "src/main.rs:1:11: error[E0308]: mismatched types\n",
+                false,
+            ),
+            (
+                "go",
+                "",
+                "./main.go:1:1: fmt.Printf format %d has arg s of wrong type string\n",
+                false,
+            ),
+        ],
+    );
+    assert_eq!(
+        multi_app.status,
+        "Whole-project check: 2 problems (cargo: 1, go: 1)"
+    );
+    assert_eq!(multi_app.problems.total_count(), 2);
+
+    assert!(multi_app.problems.workspace_reported);
+    // An automatic TypeScript refresh owns only TypeScript's slice.
+    multi_app.apply_project_check_results(multi_dir.path(), Vec::new(), false);
+    assert_eq!(multi_app.project_check_count(), 2);
+    assert_eq!(multi_app.problems.total_count(), 2);
+
+    // Clean tool + failing tool with 0 total problems must not claim "no problems".
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![
+            ("ruff", "", "", true),
+            ("ty", "", "error: invalid ty.toml\n", false),
+        ],
+    );
+    assert_eq!(
+        multi_app.status,
+        "Whole-project check finished with errors (ruff: 0, ty: failed)"
+    );
+    assert!(!multi_app.problems.workspace_reported);
+    multi_app.finish_project_check_tools_for_test(
+        multi_dir.path(),
+        vec![("ruff", "", "", true), ("ty", "", "", true)],
+    );
+    assert!(multi_app.problems.workspace_reported);
+    multi_app.forget_build_problems();
+    assert!(!multi_app.problems.workspace_reported);
+}
+
+#[test]
+fn toggling_problems_scope_reconfigures_ty_without_writing_a_user_override() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = App::new(root.path().to_path_buf()).unwrap();
+    app.problems.scope = crate::widgets::problems::ProblemScope::OpenFiles;
+    app.lsp.settings = Default::default();
+    assert!(!app.scoped_lsp_settings().contains_key("ty"));
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert_eq!(
+        app.scoped_lsp_settings()["ty"]["ty"]["diagnosticMode"],
+        "workspace"
+    );
+    app.run_command(crate::widgets::command_palette::Command::ProblemsToggleScope);
+    assert!(!app.scoped_lsp_settings().contains_key("ty"));
+    assert!(app.lsp.settings.is_empty());
+}

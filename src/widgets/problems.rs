@@ -233,6 +233,9 @@ pub struct ProblemsPanel {
     /// are BUILT, not here, so the panel's counts and rows stay one
     /// projection of one list; this field only records the choice.
     pub scope: ProblemScope,
+    /// An actual workspace report or a completed explicit project check
+    /// is required before an empty list means that no problems were found.
+    pub workspace_reported: bool,
 
     pub last_area: Rect,
     pub last_scrollbar: Rect,
@@ -277,6 +280,7 @@ impl ProblemsPanel {
             text_filter_caret: None,
             group_by_file: true,
             scope: ProblemScope::default(),
+            workspace_reported: false,
             last_area: Rect::default(),
             last_scrollbar: Rect::default(),
             fixing: None,
@@ -734,7 +738,10 @@ impl ProblemsPanel {
             // be a lie: unopened files may well have errors. Say what was
             // actually searched (#256).
             let empty_msg = match self.scope {
-                ProblemScope::WholeProject => "No problems have been detected in the workspace.",
+                ProblemScope::WholeProject if !self.workspace_reported => {
+                    "No workspace report yet. Run Check Whole Project"
+                }
+                ProblemScope::WholeProject => "No problems in the latest workspace report.",
                 ProblemScope::OpenFiles => {
                     "No problems in the open files. Switch scope to Whole Project to see the rest."
                 }
@@ -1212,6 +1219,10 @@ mod tests {
         );
 
         p.scope = ProblemScope::WholeProject;
+        let pending = render(&mut p, 90, 6);
+        assert!(pending.contains("No workspace report yet"), "{pending}");
+        assert!(!pending.contains("No problems"), "{pending}");
+        p.workspace_reported = true;
         let text = render(&mut p, 90, 6);
         assert!(text.contains("No problems"), "empty state: {text:?}");
         assert!(text.contains("workspace"), "unscoped keeps its wording");

@@ -1763,9 +1763,6 @@ impl App {
         }
         crate::lsp::config::set_user_args(&p.lsp);
         self.lsp.settings = crate::lsp::settings::from_prefs(p, self.workspace_root());
-        if let Some(manager) = &self.lsp.manager {
-            manager.configure(&self.lsp.settings);
-        }
         self.format_on_save = p.format_on_save;
         self.code_actions_on_save = p.code_actions_on_save.clone();
         self.default_formatter = p.default_formatter.clone();
@@ -1919,6 +1916,7 @@ impl App {
         self.set_host_accents(&p.host_accents);
         let old = std::mem::replace(&mut self.applied_settings, p.clone());
         self.apply_changed_startup_settings(&old, p);
+        self.configure_language_servers();
     }
 
     /// The settings a reload applied only at the next start before #2907,

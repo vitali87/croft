@@ -34,6 +34,7 @@ pub(super) async fn worker_loop(
         inlay_refresh,
         diagnostic_refresh,
         diagnostics_tx: tx.diagnostics.clone(),
+        workspace_report_tx: tx.workspace_report.clone(),
         progress_tx: tx.progress.clone(),
         restarts: ServerRestarts::reporting_to(servers_restarted),
         in_flight_decorations: HashMap::new(),
@@ -65,16 +66,31 @@ pub(super) async fn worker_loop(
             }
             Cmd::Configure(settings) => {
                 if settings != state.settings {
+                    // ty 0.0.82 asks for its diagnostic mode once, at startup.
+                    // Restart only keys served by ty when that mode changes.
+                    // The existing restart path reopens unsaved documents.
+                    let restart_ty = crate::lsp::settings::ty_diagnostic_mode(&settings)
+                        != crate::lsp::settings::ty_diagnostic_mode(&state.settings);
                     state.settings = settings;
                     state.reconcile_eslint().await;
-                    for client in state.clients.values().flatten() {
-                        let next = state.settings.get(client.name.as_str());
-                        if let Err(e) = client.client.lock().await.configure(next) {
-                            log_file::log(&format!(
-                                "lsp[{}] configuration failed: {e}",
-                                client.name
-                            ));
+                    let mut restart = Vec::new();
+                    for (key, clients) in &state.clients {
+                        if restart_ty && clients.iter().any(|c| c.name == "ty") {
+                            restart.push(key.clone());
+                            continue;
                         }
+                        for client in clients {
+                            let next = state.settings.get(client.name.as_str());
+                            if let Err(e) = client.client.lock().await.configure(next) {
+                                log_file::log(&format!(
+                                    "lsp[{}] configuration failed: {e}",
+                                    client.name
+                                ));
+                            }
+                        }
+                    }
+                    for key in restart {
+                        state.restart_key(key).await;
                     }
                     // Pull-only diagnostics also depend on schema associations.
                     state.diagnostic_refresh.store(true, Ordering::Relaxed);
