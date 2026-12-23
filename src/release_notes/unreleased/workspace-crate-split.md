@@ -1,0 +1,1 @@
+refactor: Split the single-crate `croft-software` build into a 6-crate Cargo workspace (`croft-software-ts-pack`, `croft-software-core`, `croft-software-formats`, `croft-software-lang`, `croft-software-widgets`, and the root `croft-software` binary) so independent layers compile in parallel and incremental rebuilds only recompile affected crates.

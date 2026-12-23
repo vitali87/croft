@@ -46,7 +46,7 @@ jobs:
       # incomplete report must fail here, before the scanner receives it.
       - name: Generate the Clippy report
         run: |
-          cargo clippy --locked --all-targets --message-format=json > clippy-report.json
+          cargo clippy --workspace --locked --all-targets --message-format=json > clippy-report.json
           tail -n 1 clippy-report.json | jq -e '.reason == "build-finished" and .success'
       - name: Upload only the Clippy report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,63 @@
+[package]
+name = "croft-software-widgets"
+version = "0.2.285"
+edition = "2024"
+description = "Interactive ratatui UI widgets, test runner views, notebook controller, and terminal pane host for croft-software"
+license = "MIT"
+repository = "https://github.com/vitali87/croft"
+homepage = "https://croft.software"
+
+[features]
+test-hooks = [
+    "croft-software-core/test-hooks",
+    "croft-software-formats/test-hooks",
+    "croft-software-lang/test-hooks",
+]
+
+[dependencies]
+croft-software-core = { workspace = true }
+croft-software-formats = { workspace = true }
+croft-software-lang = { workspace = true }
+alacritty_terminal = { workspace = true }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+crossterm = { workspace = true }
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
+ignore = { workspace = true }
+image = { workspace = true }
+libc = { workspace = true }
+lsp-types = { workspace = true }
+memchr = { workspace = true }
+portable-pty = { workspace = true }
+pulldown-cmark = { workspace = true }
+ratatui = { workspace = true }
+regex = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+similar = { workspace = true }
+tar = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tree-sitter = { workspace = true }
+unicode-ident = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+trash = { workspace = true }
+
+[dev-dependencies]
+croft-software-core = { workspace = true, features = ["test-hooks"] }
+croft-software-formats = { workspace = true, features = ["test-hooks"] }
+croft-software-lang = { workspace = true, features = ["test-hooks"] }
+bzip2 = { workspace = true }
+lzma-rs = { workspace = true }
+pretty_assertions = { workspace = true }
+ruzstd = { workspace = true }
+tempfile = { workspace = true }

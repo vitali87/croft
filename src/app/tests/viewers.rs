@@ -389,8 +389,8 @@ fn docx_and_word97_doc_render_read_only_and_fall_back() {
     assert_eq!(std::fs::read(&docx).unwrap(), before);
 
     // Word 97 .doc opens rendered, hides field codes, and refuses saves.
-    let fixture =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/word97/testdata/report.doc");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/croft-software-formats/src/word97/testdata/report.doc");
     let doc = tmp.path().join("report.doc");
     std::fs::copy(&fixture, &doc).unwrap();
     app.editor.open(&doc).unwrap();
