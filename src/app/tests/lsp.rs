@@ -5084,6 +5084,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
     let crate::app::language_servers::LspState {
         manager,
         last_seen,
+        last_seen_tab,
         synced,
         semantic_generation_seen,
         diagnostics,
@@ -5098,6 +5099,7 @@ fn a_workspace_switch_leaves_the_language_servers_fresh_for_the_new_root() {
         "a manager runs at the new root"
     );
     assert!(last_seen.is_empty());
+    assert!(last_seen_tab.is_empty());
     assert!(synced.is_none(), "the new servers have been sent nothing");
     assert!(semantic_generation_seen.is_empty());
     assert!(

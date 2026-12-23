@@ -46,6 +46,80 @@ pub(super) fn compute_incremental_change(
     ))
 }
 
+/// Locate the byte range `(start, end)` (excluding `\n`) of 0-based logical
+/// line `row` in `text`, returning `None` if `row` is out of bounds.
+pub(super) fn line_byte_range(text: &str, row: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    if row > 0 {
+        let mut iter = memchr::memchr_iter(b'\n', bytes);
+        for _ in 0..row {
+            start = iter.next()? + 1;
+        }
+    }
+    let end = memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |off| start + off);
+    Some((start, end))
+}
+
+/// Compute the minimal single LSP `TextDocumentSyncKind::INCREMENTAL` UTF-16
+/// range edit transforming single-line `old_line` into `new_line` on 0-based
+/// line `row` in O(line_len). Both inputs must contain no `\n`. Returns `None`
+/// when `old_line == new_line`.
+pub(super) fn compute_line_incremental_change(
+    row: u32,
+    old_line: &str,
+    new_line: &str,
+) -> Option<(lsp_types::Range, String)> {
+    if old_line == new_line {
+        return None;
+    }
+    let ob = old_line.as_bytes();
+    let nb = new_line.as_bytes();
+    let min_len = ob.len().min(nb.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !old_line.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+
+    let max_suffix = min_len - prefix;
+    let mut suffix = 0usize;
+    while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_line.is_char_boundary(ob.len() - suffix)
+            || !new_line.is_char_boundary(nb.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = ob.len() - suffix;
+    let new_end = nb.len() - suffix;
+    let head = &old_line[..prefix];
+    let start_col = if head.is_ascii() {
+        head.len()
+    } else {
+        head.encode_utf16().count()
+    } as u32;
+    let replaced = &old_line[prefix..old_end];
+    let delta_col = if replaced.is_ascii() {
+        replaced.len()
+    } else {
+        replaced.encode_utf16().count()
+    } as u32;
+    Some((
+        lsp_types::Range {
+            start: Position::new(row, start_col),
+            end: Position::new(row, start_col + delta_col),
+        },
+        new_line[prefix..new_end].to_string(),
+    ))
+}
+
 /// Convert UTF-8 boundary byte offset `byte` in `text` to an LSP UTF-16 `Position`.
 fn position_at_byte(text: &str, byte: usize) -> Position {
     let head = &text.as_bytes()[..byte];
@@ -170,15 +244,19 @@ impl LspManager {
             text,
             edit_seq: None,
             epoch,
+            cache_generation: None,
         });
     }
 
     /// Open `path` at editor sequence `edit_seq`, recording it as queued
     /// synchronously so stale server edits cannot slip in before the worker
-    /// processes the open (#1001).
+    /// processes the open (#1001). Also allocates an earlier semantic-token
+    /// generation so the worker can asynchronously load cached tokens off the
+    /// UI thread while guaranteeing any live server reply supersedes them.
     pub fn open_doc_seq(&self, path: PathBuf, text: String, edit_seq: u64) {
         #[cfg(test)]
         self.record_synced_text(&path, &text);
+        let cache_generation = Some(self.next_semantic_generation());
         let mut epoch = 0;
         if let Ok(mut support) = self.capability_support.lock() {
             let state = support.document_versions.entry(path.clone()).or_default();
@@ -191,6 +269,7 @@ impl LspManager {
             text,
             edit_seq: Some(edit_seq),
             epoch,
+            cache_generation,
         });
     }
 
@@ -234,6 +313,48 @@ impl LspManager {
         });
     }
 
+    /// Queue a single-line in-place change at editor sequence `edit_seq`,
+    /// avoiding a whole-document join on the UI thread and full-document diff
+    /// on the worker.
+    pub fn change_doc_line_seq(&self, path: PathBuf, row: usize, line: String, edit_seq: u64) {
+        #[cfg(test)]
+        self.record_synced_line(&path, row, &line);
+        let mut epoch = 0;
+        if let Ok(mut support) = self.capability_support.lock() {
+            let state = support.document_versions.entry(path.clone()).or_default();
+            state.queue_epoch = state.queue_epoch.saturating_add(1);
+            epoch = state.queue_epoch;
+            state.queued_seq = Some(edit_seq);
+        }
+        let _ = self.cmd_tx.send(Cmd::ChangeDocLine {
+            path,
+            row,
+            line,
+            edit_seq: Some(edit_seq),
+            epoch,
+        });
+    }
+
+    /// Persist a clean buffer's whole-document semantic tokens to the on-disk
+    /// cache off the UI thread using the worker's already-synced text at `seq`.
+    pub fn store_semantic_cache(
+        &self,
+        path: PathBuf,
+        seq: u64,
+        legend: Arc<Vec<String>>,
+        data: Vec<u32>,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let _ = self.cmd_tx.send(Cmd::StoreSemanticCache {
+            path,
+            seq,
+            legend,
+            data,
+        });
+    }
+
     /// Notify the servers a document was written to disk. rust-analyzer only
     /// re-runs its check-on-save (`cargo check`, the source of most Rust
     /// PROBLEMS entries) on `textDocument/didSave`.
@@ -267,6 +388,16 @@ impl LspManager {
     pub(super) fn record_synced_text(&self, path: &Path, text: &str) {
         if let Ok(mut texts) = self.synced_texts.lock() {
             texts.insert(path.to_path_buf(), text.to_string());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_synced_line(&self, path: &Path, row: usize, line: &str) {
+        if let Ok(mut texts) = self.synced_texts.lock()
+            && let Some(doc) = texts.get_mut(path)
+            && let Some((start, end)) = line_byte_range(doc, row)
+        {
+            doc.replace_range(start..end, line);
         }
     }
 
@@ -330,7 +461,8 @@ impl WorkerState {
 
     #[cfg(test)]
     pub(super) async fn open_doc(&mut self, path: PathBuf, text: String) {
-        self.open_doc_with_seq(path, text, None, 0).await;
+        self.open_doc_with_seq(path, text, None, 0, None, None)
+            .await;
     }
 
     pub(super) async fn open_doc_with_seq(
@@ -339,6 +471,8 @@ impl WorkerState {
         text: String,
         edit_seq: Option<u64>,
         epoch: u64,
+        cache_generation: Option<u64>,
+        semantic_tokens_tx: Option<&std_mpsc::Sender<SemanticTokensUpdate>>,
     ) {
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
@@ -351,6 +485,33 @@ impl WorkerState {
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         };
+        // Load cached semantic tokens on Tokio's blocking pool BEFORE
+        // `ensure_clients` (which may spend hundreds of ms booting a cold
+        // server), keeping disk I/O and hashing off the UI thread while
+        // painting cached colours on the very next frame.
+        if let (Some(seq), Some(generation), Some(sem_tx)) =
+            (edit_seq, cache_generation, semantic_tokens_tx)
+            && text.len() <= crate::lsp::semantic_cache::MAX_CACHE_TEXT_BYTES
+        {
+            let cache_path = path.clone();
+            let cache_text = text.clone();
+            let sem_tx = sem_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Some((legend, data)) =
+                    crate::lsp::semantic_cache::load(&cache_path, &cache_text)
+                {
+                    let _ = sem_tx.send_to_ui(SemanticTokensUpdate {
+                        path: cache_path,
+                        seq,
+                        generation,
+                        data,
+                        legend,
+                        is_full: true,
+                        from_cache: true,
+                    });
+                }
+            });
+        }
         let project_root =
             project_root_for_roots(&path, lang, &self.workspace_root, &self.extra_roots);
         let clients = self.ensure_clients(lang, &project_root).await;
@@ -428,6 +589,7 @@ impl WorkerState {
                 server_language,
                 project_root,
                 version: 0,
+                last_seq: edit_seq,
                 last_text: text,
                 force_full_sync: !all_ok,
             },
@@ -457,6 +619,9 @@ impl WorkerState {
             compute_incremental_change(&doc.last_text, &text)
         };
         if !force_full && incremental.is_none() {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                doc.last_seq = edit_seq;
+            }
             Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
             return;
         }
@@ -484,6 +649,7 @@ impl WorkerState {
             _ => {
                 if let Some(doc) = self.docs.get_mut(&path) {
                     doc.version = version;
+                    doc.last_seq = edit_seq;
                     doc.last_text = text;
                     doc.force_full_sync = true;
                 }
@@ -518,7 +684,148 @@ impl WorkerState {
         if all_ok {
             if let Some(doc) = self.docs.get_mut(&path) {
                 doc.version = version;
+                doc.last_seq = edit_seq;
                 doc.last_text = text;
+                doc.force_full_sync = false;
+            }
+            Self::mark_doc_synced(
+                &self.capability_support,
+                &path,
+                Some(version),
+                edit_seq,
+                epoch,
+            );
+        } else {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                if any_ok {
+                    doc.version = version;
+                }
+                doc.last_seq = edit_seq;
+                doc.last_text = text;
+                doc.force_full_sync = true;
+            }
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
+        }
+        let pulls = self
+            .clients
+            .get(&key)
+            .map(|cs| document_pull_targets(cs.iter(), &path, &uri, &self.capability_support))
+            .unwrap_or_default();
+        spawn_document_pulls(pulls, self.diagnostics_tx.clone(), DOCUMENT_PULL_DEBOUNCE);
+    }
+
+    pub(super) async fn change_doc_line_with_seq(
+        &mut self,
+        path: PathBuf,
+        row: usize,
+        line: String,
+        edit_seq: Option<u64>,
+        epoch: u64,
+    ) {
+        let Some(doc) = self.docs.get(&path) else {
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
+            return;
+        };
+        let Some((start, end)) = line_byte_range(&doc.last_text, row) else {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                doc.force_full_sync = true;
+                doc.last_seq = None;
+            }
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
+            return;
+        };
+        let force_full = doc.force_full_sync;
+        let incremental = if force_full {
+            None
+        } else {
+            compute_line_incremental_change(row as u32, &doc.last_text[start..end], &line)
+        };
+        if !force_full && incremental.is_none() {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                doc.last_seq = edit_seq;
+            }
+            Self::mark_doc_synced(&self.capability_support, &path, None, edit_seq, epoch);
+            return;
+        }
+        let version = doc.version + 1;
+        let key: ClientKey = doc.client_key();
+        let Ok(uri) = Url::from_file_path(&path) else {
+            Self::invalidate_doc_sync(
+                &self.capability_support,
+                &path,
+                edit_seq.is_none().then_some(epoch),
+            );
+            return;
+        };
+        let arcs: Vec<(String, Arc<TokioMutex<LspClient>>, bool)> = match self.clients.get(&key) {
+            Some(cs) if !cs.is_empty() => cs
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.client.clone(),
+                        c.supports_incremental_sync,
+                    )
+                })
+                .collect(),
+            _ => {
+                if let Some(doc) = self.docs.get_mut(&path) {
+                    doc.version = version;
+                    doc.last_seq = edit_seq;
+                    doc.last_text.replace_range(start..end, &line);
+                    doc.force_full_sync = true;
+                }
+                Self::invalidate_doc_sync(
+                    &self.capability_support,
+                    &path,
+                    edit_seq.is_none().then_some(epoch),
+                );
+                return;
+            }
+        };
+        // Update `doc.last_text` in place once, and only clone full text if a
+        // server does not support incremental sync or needs a full resync.
+        let need_full = force_full || arcs.iter().any(|(_, _, inc)| !inc);
+        let full_text = if let Some(doc) = self.docs.get_mut(&path) {
+            doc.last_text.replace_range(start..end, &line);
+            doc.last_seq = edit_seq;
+            need_full.then(|| doc.last_text.clone())
+        } else {
+            None
+        };
+        let mut all_ok = true;
+        let mut any_ok = false;
+        for (name, client_arc, supports_inc) in arcs {
+            let mut client = client_arc.lock().await;
+            let res = if !force_full
+                && supports_inc
+                && let Some((range, ref delta)) = incremental
+            {
+                client.did_change_incremental(uri.clone(), version, range, delta.clone())
+            } else if let Some(ref full) = full_text {
+                client.did_change_full(uri.clone(), version, full.clone())
+            } else {
+                continue;
+            };
+            match res {
+                Ok(()) => any_ok = true,
+                Err(e) => {
+                    all_ok = false;
+                    log_file::log(&format!("lsp[{name}] did_change failed: {e}"));
+                }
+            }
+        }
+        if all_ok {
+            if let Some(doc) = self.docs.get_mut(&path) {
+                doc.version = version;
                 doc.force_full_sync = false;
             }
             Self::mark_doc_synced(
@@ -547,6 +854,27 @@ impl WorkerState {
             .map(|cs| document_pull_targets(cs.iter(), &path, &uri, &self.capability_support))
             .unwrap_or_default();
         spawn_document_pulls(pulls, self.diagnostics_tx.clone(), DOCUMENT_PULL_DEBOUNCE);
+    }
+
+    pub(super) fn store_semantic_cache(
+        &self,
+        path: PathBuf,
+        seq: u64,
+        legend: Arc<Vec<String>>,
+        data: Vec<u32>,
+    ) {
+        let Some(doc) = self.docs.get(&path) else {
+            return;
+        };
+        if doc.last_seq != Some(seq)
+            || doc.last_text.len() > crate::lsp::semantic_cache::MAX_CACHE_TEXT_BYTES
+        {
+            return;
+        }
+        let text = doc.last_text.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::lsp::semantic_cache::store(&path, &text, &legend, &data);
+        });
     }
 
     pub(super) async fn save_doc(&mut self, path: PathBuf, text: String) {
@@ -825,5 +1153,82 @@ mod incremental_change_tests {
         assert_eq!(erange.end, Position::new(0, 11));
         assert_eq!(etext, "🚀");
         assert_eq!(apply_lsp_edit(old, erange, &etext), new_emoji);
+    }
+
+    #[test]
+    fn line_incremental_matches_full_diff_across_ascii_and_utf16() {
+        let doc = "fn main() {\n    let s = \"🦀a\";\n}\n";
+        let (s, e) = line_byte_range(doc, 1).unwrap();
+        assert_eq!(&doc[s..e], "    let s = \"🦀a\";");
+
+        let cases = [
+            "    let s = \"🦀b\";",
+            "    let s = \"🚀a\";",
+            "    let s = \"🦀ab\";",
+            "",
+            "    let s = \"🦀a\"; // comment",
+        ];
+        for new_line in cases {
+            let mut expected = doc.to_string();
+            expected.replace_range(s..e, new_line);
+
+            let (line_range, line_text) =
+                compute_line_incremental_change(1, &doc[s..e], new_line).unwrap();
+            let (full_range, full_text) = compute_incremental_change(doc, &expected).unwrap();
+            assert_eq!(line_range, full_range);
+            assert_eq!(line_text, full_text);
+            assert_eq!(apply_lsp_edit(doc, line_range, &line_text), expected);
+        }
+        assert!(compute_line_incremental_change(1, &doc[s..e], &doc[s..e]).is_none());
+        assert!(line_byte_range(doc, 99).is_none());
+    }
+
+    #[test]
+    fn editor_single_line_patch_tracks_same_row_edits_and_invalidates_on_structural_changes() {
+        let mut ed = crate::widgets::editor::Editor::new();
+        ed.lines = vec!["fn main() {".into(), "    let x = 1;".into(), "}".into()];
+        let seq0 = ed.edit_seq;
+        ed.cursor_row = 1;
+        ed.cursor_col = 13;
+
+        // Typing two characters on row 1 stays eligible from seq0.
+        ed.insert_char('2');
+        let seq1 = ed.edit_seq;
+        assert_eq!(
+            ed.lsp_single_line_patch(seq0),
+            Some((1, String::from("    let x = 12;")))
+        );
+        ed.insert_char('3');
+        assert_eq!(
+            ed.lsp_single_line_patch(seq0),
+            Some((1, String::from("    let x = 123;")))
+        );
+        assert_eq!(
+            ed.lsp_single_line_patch(seq1),
+            Some((1, String::from("    let x = 123;")))
+        );
+        // Unknown/stale baseline (e.g. u64::MAX after approval hold) forces full sync.
+        assert_eq!(ed.lsp_single_line_patch(u64::MAX), None);
+
+        // Moving to another row and typing invalidates seq0/seq1, only valid from seq_before_row2.
+        let seq_before_row0 = ed.edit_seq;
+        ed.cursor_row = 0;
+        ed.cursor_col = 0;
+        ed.insert_char(' ');
+        assert_eq!(ed.lsp_single_line_patch(seq0), None);
+        assert_eq!(
+            ed.lsp_single_line_patch(seq_before_row0),
+            Some((0, String::from(" fn main() {")))
+        );
+
+        // Structural edit (newline) invalidates single-line fast path.
+        let seq_before_nl = ed.edit_seq;
+        ed.multi_newline();
+        assert_eq!(ed.lsp_single_line_patch(seq_before_nl), None);
+
+        // Undo invalidates single-line fast path.
+        let seq_before_undo = ed.edit_seq;
+        assert!(ed.undo());
+        assert_eq!(ed.lsp_single_line_patch(seq_before_undo), None);
     }
 }

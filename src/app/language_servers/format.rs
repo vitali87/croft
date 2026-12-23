@@ -186,6 +186,9 @@ impl App {
             lsp.open_doc_seq(path.to_path_buf(), text, seen);
         }
         self.lsp.last_seen.insert(path.to_path_buf(), seen);
+        if held {
+            self.lsp.last_seen_tab.remove(path);
+        }
         self.format_request_held_path = held.then(|| path.to_path_buf());
     }
 

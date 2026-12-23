@@ -4016,3 +4016,159 @@ fn index_hunk_actions_refuse_a_filtered_file() {
         "index untouched"
     );
 }
+
+#[test]
+fn native_repo_discovery_and_refs_handle_subdirs_worktrees_detached_and_packed_refs() {
+    let outside = TempDir::new().unwrap();
+    assert_eq!(
+        native::lookup_repo_dirs(outside.path()),
+        native::RepoLookup::NotInRepo
+    );
+    assert_eq!(native::current_branch(outside.path()), Some(None));
+    assert_eq!(repo_toplevel(outside.path()), None);
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let canon_root = root.canonicalize().unwrap();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    let sub = root.join("nested/dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "init"]);
+    let tip = git_in(root, &["rev-parse", "refs/heads/main"]);
+
+    assert_eq!(repo_toplevel(&sub), Some(canon_root.clone()));
+    assert_eq!(
+        native::current_branch(&sub),
+        Some(Some(String::from("main")))
+    );
+    assert_eq!(native::default_branch(&sub), Some(String::from("main")));
+    assert_eq!(
+        native::local_branch_tip(&sub, "main"),
+        Some(Some(tip.clone()))
+    );
+    assert_eq!(native::local_branch_tip(&sub, "no-such-branch"), Some(None));
+
+    // Packed refs must resolve identically to loose refs.
+    git_in(root, &["pack-refs", "--all"]);
+    assert_eq!(
+        native::local_branch_tip(&sub, "main"),
+        Some(Some(tip.clone()))
+    );
+    assert_eq!(native::default_branch(&sub), Some(String::from("main")));
+
+    // Linked worktree with `.git` file (`gitdir:`) + `commondir`.
+    let wt_parent = TempDir::new().unwrap();
+    let wt = wt_parent.path().join("wt-feat");
+    git_in(
+        root,
+        &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()],
+    );
+    assert_eq!(repo_toplevel(&wt), Some(wt.canonicalize().unwrap()));
+    assert_eq!(
+        native::current_branch(&wt),
+        Some(Some(String::from("feat")))
+    );
+    assert_eq!(
+        native::local_branch_tip(&wt, "main"),
+        Some(Some(tip.clone()))
+    );
+
+    // Detached HEAD must resolve as `Some(None)` (definitive detached, no fork).
+    git_in(&wt, &["checkout", "-q", "--detach", &tip]);
+    assert_eq!(native::current_branch(&wt), Some(None));
+    assert_eq!(current_branch(&wt), None);
+}
+
+#[test]
+fn native_filter_attr_precheck_detects_gitattributes_and_info_attributes() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/a.txt"), "plain\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "init"]);
+
+    // Only assert the negative fast-path when the host's global/system git
+    // config does not itself declare a filter/include/attributesFile.
+    let host_has_global_filter_or_include =
+        native::config_may_contain(root, &[b"attributesfile", b"filter", b"include"]);
+    if !host_has_global_filter_or_include {
+        assert!(!native::may_have_filter_attr(root, "sub/a.txt"));
+        // Adding a non-filter .gitattributes still keeps the fast path active.
+        std::fs::write(root.join(".gitattributes"), "*.txt text eol=lf\n").unwrap();
+        assert!(!native::may_have_filter_attr(root, "sub/a.txt"));
+    }
+
+    // Any `filter` rule in ancestor `.gitattributes` or `.git/info/attributes`
+    // immediately disables the skip so `git check-attr` handles it accurately.
+    std::fs::write(root.join(".gitattributes"), "*.dat filter=lfs\n").unwrap();
+    assert!(native::may_have_filter_attr(root, "sub/a.txt"));
+    std::fs::remove_file(root.join(".gitattributes")).unwrap();
+
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/attributes"), "*.bin filter=custom\n").unwrap();
+    assert!(native::may_have_filter_attr(root, "sub/a.txt"));
+
+    // Parent-traversal paths conservatively fall back.
+    assert!(native::may_have_filter_attr(root, "../outside.txt"));
+}
+
+#[test]
+fn cat_file_batch_serves_head_rev_subdir_and_invalidates_on_index_mutation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    git_in(root, &["init", "-q", "-b", "main"]);
+    git_in(root, &["config", "user.email", "t@e"]);
+    git_in(root, &["config", "user.name", "t"]);
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "sub-v1\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-q", "-m", "c1"]);
+
+    assert_eq!(read_file_at_head(root, "a.txt").as_deref(), Ok("v1\n"));
+    assert_eq!(
+        read_file_at_rev(&sub, "HEAD", "b.txt").as_deref(),
+        Ok("sub-v1\n")
+    );
+    assert_eq!(
+        read_bytes_at_index(root, "a.txt").unwrap(),
+        Some(b"v1\n".to_vec())
+    );
+    assert_eq!(read_bytes_at_index(root, "untracked.txt").unwrap(), None);
+    assert!(read_file_at_head(root, "does-not-exist.txt").is_err());
+
+    // Mutate the index while the persistent `cat-file --batch` worker is warm;
+    // the index stamp check must respawn the worker so staged bytes are fresh.
+    std::fs::write(root.join("a.txt"), "v2-staged\n").unwrap();
+    git_in(root, &["add", "a.txt"]);
+    assert_eq!(
+        read_bytes_at_index(root, "a.txt").unwrap(),
+        Some(b"v2-staged\n".to_vec())
+    );
+    assert_eq!(
+        read_file_at_stage(root, "a.txt", 0).as_deref(),
+        Ok("v2-staged\n")
+    );
+    // HEAD is still v1 until commit.
+    assert_eq!(read_file_at_head(root, "a.txt").as_deref(), Ok("v1\n"));
+
+    // Committing updates HEAD immediately on the warm worker.
+    git_in(root, &["commit", "-q", "-m", "c2"]);
+    assert_eq!(
+        read_file_at_head(root, "a.txt").as_deref(),
+        Ok("v2-staged\n")
+    );
+    assert_eq!(
+        read_file_at_rev(root, "HEAD~1", "a.txt").as_deref(),
+        Ok("v1\n")
+    );
+}

@@ -55,7 +55,19 @@ pub(super) async fn worker_loop(
                 text,
                 edit_seq,
                 epoch,
-            } => state.open_doc_with_seq(path, text, edit_seq, epoch).await,
+                cache_generation,
+            } => {
+                state
+                    .open_doc_with_seq(
+                        path,
+                        text,
+                        edit_seq,
+                        epoch,
+                        cache_generation,
+                        Some(&tx.semantic_tokens),
+                    )
+                    .await
+            }
             Cmd::RestartServersFor { path } => state.restart_servers_for(&path).await,
             Cmd::ReplaceRegistry { registry } => state.replace_registry(registry).await,
             Cmd::ProbeInstalledServers { lang } => state.probe_installed_servers(lang).await,
@@ -142,6 +154,12 @@ pub(super) async fn worker_loop(
                     )
                     .await
             }
+            Cmd::StoreSemanticCache {
+                path,
+                seq,
+                legend,
+                data,
+            } => state.store_semantic_cache(path, seq, legend, data),
             Cmd::RequestInlayHints {
                 path,
                 start_line,
@@ -195,6 +213,17 @@ pub(super) async fn worker_loop(
                 edit_seq,
                 epoch,
             } => state.change_doc_with_seq(path, text, edit_seq, epoch).await,
+            Cmd::ChangeDocLine {
+                path,
+                row,
+                line,
+                edit_seq,
+                epoch,
+            } => {
+                state
+                    .change_doc_line_with_seq(path, row, line, edit_seq, epoch)
+                    .await
+            }
             Cmd::SaveDoc { path, text } => state.save_doc(path, text).await,
             Cmd::CloseDoc { path } => state.close_doc(path).await,
             Cmd::RequestCompletion {

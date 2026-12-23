@@ -994,6 +994,12 @@ pub struct Editor {
     /// touched only a single logical line in place, letting `carry_highlights`
     /// skip the O(file) prefix/suffix scan.
     carry_hint: CarryHint,
+    /// Tracks `(base_seq, last_seq, row)` when every edit from `base_seq`
+    /// through `last_seq` modified only logical line `row` in place (with
+    /// `lines.len() > 1`, so `sends_final_newline()` cannot change), allowing
+    /// `App::sync_lsp` to send an O(line_len) single-line patch instead of
+    /// joining the entire document on every keystroke.
+    lsp_single_line_edit: Option<(u64, u64, usize)>,
     /// Retained tree-sitter parse tree and the exact packed source text it was
     /// parsed from, enabling incremental `Tree::edit` reparsing, O(1) theme
     /// restyling, instant viewport window scrolling, and zero-reparse outline
@@ -1436,6 +1442,7 @@ impl Editor {
             highlight_requests: 0,
             highlight_base: CarryBase::default(),
             carry_hint: CarryHint::None,
+            lsp_single_line_edit: None,
             syntax_tree: None,
             highlight_window: None,
             highlight_cost: std::time::Duration::ZERO,
@@ -1514,11 +1521,21 @@ impl Editor {
         self.mark_dirty();
         self.last_edit_at = Some(std::time::Instant::now());
         self.last_edit_pos = Some((self.cursor_row, self.cursor_col));
+        let prev_seq = self.edit_seq;
         self.edit_seq = self.edit_seq.wrapping_add(1);
         self.carry_hint = match (self.carry_hint, single_row) {
             (CarryHint::None, Some(row)) => CarryHint::Single(row),
             (CarryHint::Single(prev), Some(row)) if prev == row => CarryHint::Single(row),
             _ => CarryHint::Many,
+        };
+        self.lsp_single_line_edit = match (self.lsp_single_line_edit, single_row) {
+            (Some((base, prev_last, prev_row)), Some(row))
+                if self.lines.len() > 1 && prev_last == prev_seq && prev_row == row =>
+            {
+                Some((base, self.edit_seq, row))
+            }
+            (_, Some(row)) if self.lines.len() > 1 => Some((prev_seq, self.edit_seq, row)),
+            _ => None,
         };
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
@@ -1539,6 +1556,23 @@ impl Editor {
         // Marks follow their lines through every edit (inserts, deletes,
         // pastes, joins); see `sync_bookmarks_to_buffer`.
         self.sync_bookmarks_to_buffer_inner(single_row);
+    }
+
+    /// If every edit from `prev_seq` up to `self.edit_seq` modified only a
+    /// single logical line in place (keeping `self.lines.len() > 1` so
+    /// `sends_final_newline()` cannot change), returns `(row, new_line)` so
+    /// LSP sync can send an O(line_len) patch instead of joining the entire
+    /// document on every keystroke.
+    pub fn lsp_single_line_patch(&self, prev_seq: u64) -> Option<(usize, String)> {
+        let (base, last, row) = self.lsp_single_line_edit?;
+        if last != self.edit_seq || self.lines.len() <= 1 {
+            return None;
+        }
+        let span = last.wrapping_sub(base);
+        if span == 0 || prev_seq.wrapping_sub(base) >= span {
+            return None;
+        }
+        Some((row, self.lines.get(row)?.clone()))
     }
 
     fn mark_buffer_changed(&mut self) {

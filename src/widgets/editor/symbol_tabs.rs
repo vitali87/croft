@@ -212,6 +212,7 @@ impl Editor {
         self.detected_indent = src.detected_indent;
         self.indent_override = src.indent_override;
         self.edit_seq = src.edit_seq;
+        self.lsp_single_line_edit = None;
         self.lines.clone_from(&src.lines);
         self.sync_split_from(src);
         self.preview = !self.dirty;
@@ -227,6 +228,7 @@ impl Editor {
             || self.undo_step_id != src.undo_step_id
             || self.save_seq != src.save_seq;
         self.apply_sibling_lines(&src.lines, None, (src.cursor_row, src.cursor_col));
+        self.lsp_single_line_edit = None;
         if new_step {
             self.undo_stack.clone_from(&src.undo_stack);
             self.redo_stack.clone_from(&src.redo_stack);
