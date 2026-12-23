@@ -233,7 +233,9 @@ fn recorder_script(prefix: &str) -> String {
 log = open(sys.argv[1], "a")
 while (msg := read_msg()) is not None:
     method = msg.get("method", "")
-    if method == "textDocument/didSave":
+    if method == "textDocument/didOpen" and globals().get("LOG_LANGUAGE_ID"):
+        log.write(method + " " + msg["params"]["textDocument"]["languageId"] + "\n")
+    elif method == "textDocument/didSave":
         log.write(method + " " + json.dumps(msg["params"].get("text")) + "\n")
     else:
         log.write(method + "\n")
@@ -702,6 +704,13 @@ fn a_rustup_proxy_without_the_component_is_not_the_server_croft_starts() {
 #[test]
 fn client_capabilities_advertise_required_protocol_features() {
     let caps = build_client_capabilities();
+    assert_eq!(
+        caps.text_document
+            .as_ref()
+            .and_then(|d| d.hover.as_ref())
+            .and_then(|h| h.content_format.as_deref()),
+        Some(&[MarkupKind::Markdown, MarkupKind::PlainText][..])
+    );
 
     // window: workDoneProgress, showDocument, showMessage.messageActionItem (#1599)
     let window = caps.window.expect("window capabilities must be set");
@@ -1093,6 +1102,32 @@ fn save_notify_reads_every_text_document_sync_shape() {
 // Pure response normalisation and data helpers
 // ---------------------------------------------------------------------------
 
+/// #1528: honour both ways servers mark obsolete items and default the
+/// key to the label only when the server omits sortText.
+#[test]
+fn completion_ranking_metadata_survives_normalisation() {
+    let convert = |raw| into_item(serde_json::from_value(raw).unwrap());
+    let item = convert(serde_json::json!({
+        "label":"trim_left", "sortText":"7fffffff", "tags":[1], "preselect":true
+    }));
+    assert!(item.preselect && item.deprecated);
+    assert_eq!(item.sort_text.as_deref(), Some("7fffffff"));
+    let legacy = convert(serde_json::json!({"label":"trim_right", "deprecated":true}));
+    assert!(legacy.deprecated && !legacy.preselect);
+    assert_eq!(legacy.sort_text.as_deref(), Some("trim_right"));
+    let caps = build_client_capabilities()
+        .text_document
+        .unwrap()
+        .completion
+        .unwrap()
+        .completion_item
+        .unwrap();
+    assert_eq!(
+        caps.tag_support.unwrap().value_set,
+        [lsp_types::CompletionItemTag::DEPRECATED]
+    );
+}
+
 /// #1527: completion items keep documentation and `labelDetails`
 /// signature/description, trim blank qualifiers, and leave both `None` on a
 /// bare item.
@@ -1139,7 +1174,11 @@ fn completion_item_preserves_documentation_and_label_details() {
         let item: lsp_types::CompletionItem = serde_json::from_value(raw).unwrap();
         let ours = into_item(item);
         assert_eq!(ours.detail.as_deref(), expected_detail, "{label} detail");
-        assert_eq!(ours.documentation.as_deref(), expected_doc, "{label} doc");
+        assert_eq!(
+            ours.documentation.as_ref().map(|d| d.value.as_str()),
+            expected_doc,
+            "{label} doc"
+        );
     }
 }
 
@@ -1332,7 +1371,15 @@ fn hover_text_normalises_all_contents_variants() {
                 language: "rust".into(),
                 value: "fn foo()".into(),
             })),
-            Some("fn foo()"),
+            Some("```rust\nfn foo()\n```"),
+        ),
+        (
+            "literal embedded fence",
+            HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
+                language: "md".into(),
+                value: "```".into(),
+            })),
+            Some("````md\n```\n````"),
         ),
         (
             "scalar plain string",
@@ -1349,7 +1396,7 @@ fn hover_text_normalises_all_contents_variants() {
                     value: "line two".into(),
                 }),
             ]),
-            Some("line one\n\nline two"),
+            Some("line one\n\n```rust\nline two\n```"),
         ),
         (
             "blank markup is None",
@@ -1362,7 +1409,11 @@ fn hover_text_normalises_all_contents_variants() {
         ("empty array is None", HoverContents::Array(vec![]), None),
     ];
     for (label, contents, expected) in cases {
-        assert_eq!(hover_text(&contents).as_deref(), expected, "{label}");
+        assert_eq!(
+            hover_text(&contents).as_ref().map(|m| m.value.as_str()),
+            expected,
+            "{label}"
+        );
     }
 }
 
@@ -2008,27 +2059,43 @@ fn code_action_items_normalise_edits_filter_disabled_and_flag_resolve() {
             ..Default::default()
         }),
     ];
-    let items = code_action_items(&resp, "ruff");
+    let items = code_action_items(&resp, "ruff", true);
     assert_eq!(items.len(), 3, "the disabled action must be filtered out");
     assert_eq!(items[0].title, "Run fix");
     assert_eq!(items[0].server, "ruff");
-    assert!(items[0].edits.is_empty());
+    assert!(items[0].edits.as_ref().unwrap().is_empty());
     assert_eq!(items[0].command.as_ref().unwrap().command, "fix.run");
     assert!(!items[0].needs_resolve);
 
     assert_eq!(items[1].title, "Add import 'os'");
     assert!(items[1].is_preferred);
-    assert_eq!(items[1].edits.len(), 1);
-    assert_eq!(items[1].edits[0].1[0].new_text, "import os\n");
+    assert!(matches!(items[1].edits.as_deref().unwrap(),
+        [WorkspaceEditOp::TextEdits { edits, .. }] if edits[0].new_text == "import os\n"));
     assert!(!items[1].needs_resolve);
 
     assert_eq!(items[2].title, "Import symbol");
-    assert!(items[2].edits.is_empty());
+    assert!(items[2].edits.as_ref().unwrap().is_empty());
     assert!(items[2].command.is_none());
     assert!(
         items[2].needs_resolve,
         "an action with data but no edit/command must be marked for resolve"
     );
+}
+
+#[test]
+fn a_refactor_with_data_and_a_command_resolves_first_only_on_a_resolving_server() {
+    let resp: CodeActionResponse = serde_json::from_value(serde_json::json!([{
+        "title": "Move to a new file", "kind": "refactor.move",
+        "data": {"cacheId": 2},
+        "command": {"title": "Done", "command": "_typescript.didApplyRefactoring"}
+    }]))
+    .unwrap();
+    let item = code_action_items(&resp, "vtsls", true).pop().unwrap();
+    assert!(item.needs_resolve);
+    let raw = item.resolve_action.unwrap();
+    assert_eq!(raw["data"]["cacheId"], 2);
+    assert_eq!(raw["command"]["command"], "_typescript.didApplyRefactoring");
+    assert!(!code_action_items(&resp, "other", false)[0].needs_resolve);
 }
 
 /// #533: `DiagnosticResultIds` drops files when a report omits `result_id` and
@@ -4549,7 +4616,7 @@ fn manager_requests_against_python_lsp() {
     assert_eq!(hover_res.request_id, hover_id);
     let hover = hover_res.text.expect("hover text for the greet call");
     assert!(
-        hover.contains("greet"),
+        hover.value.contains("greet"),
         "hover over the greet call should name the function, got: {hover:?}"
     );
 
@@ -4903,7 +4970,8 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
     let text = "export const App = () => <div />;\n";
     std::fs::write(&file, text).expect("write app.tsx");
     let script = root.join("fake_lsp.py");
-    std::fs::write(&script, recorder_script("")).expect("write fake server");
+    std::fs::write(&script, recorder_script("LOG_LANGUAGE_ID = True\n"))
+        .expect("write fake server");
     let running_log = root.join("running.log");
     let sibling_log = root.join("sibling.log");
     let sibling_bin = root.join("fake-sibling-bin");
@@ -4939,7 +5007,7 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
         );
     }
     let mut state = late_install_worker(&root, registry);
-    let key: ClientKey = (Language::TSX, root.clone());
+    let key: ClientKey = (Language::TYPESCRIPT, root.clone());
     let runtime = LspRuntime::new().expect("runtime");
     let handle = runtime.handle().clone();
 
@@ -4958,14 +5026,10 @@ fn a_late_installed_server_starts_for_every_language_it_serves() {
         vec!["fake-running", "fake-sibling"],
         "the server must start on the typescriptreact root too"
     );
-    assert!(
-        !state
-            .clients
-            .contains_key(&(Language::TYPESCRIPT, root.clone())),
-        "no typescript file is open, so no typescript root starts"
-    );
+    assert_eq!(state.clients.len(), 1, "both languages use the family root");
     crate::test_budget::await_spawned(Duration::from_secs(5), "sibling didOpen", || {
-        std::fs::read_to_string(&sibling_log).is_ok_and(|s| s.contains("textDocument/didOpen"))
+        std::fs::read_to_string(&sibling_log)
+            .is_ok_and(|s| s.contains("textDocument/didOpen typescriptreact"))
     });
     let running = std::fs::read_to_string(&running_log).unwrap_or_default();
     assert_eq!(
@@ -5444,4 +5508,294 @@ fn semantic_tokens_delta_support_and_edit_splicing() {
         ),
         None
     );
+}
+
+/// #1061: TypeScript, TSX, JavaScript, and JSX belong to the `typescript`
+/// server family and share one server instance per project root
+/// during both prewarm and document opens/edits, while still sending each
+/// file's exact `languageId` (`typescript`, `typescriptreact`, `javascript`,
+/// `javascriptreact`) and sharing capabilities + restart/retire semantics.
+#[cfg(unix)]
+#[test]
+fn ts_js_family_shares_one_server_instance_across_prewarm_open_change_and_restart() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    std::fs::write(root.join("tsconfig.json"), "{}\n").unwrap();
+    let ts_file = root.join("util.ts");
+    let tsx_file = root.join("Widget.tsx");
+    let js_file = root.join("app.js");
+    let jsx_file = root.join("View.jsx");
+    std::fs::write(&ts_file, "export const A = 1;\n").unwrap();
+    std::fs::write(&tsx_file, "import { A } from './util';\n").unwrap();
+    std::fs::write(&js_file, "export const B = 2;\n").unwrap();
+    std::fs::write(&jsx_file, "export const C = <div/>;\n").unwrap();
+
+    let script = root.join("fake_vtsls.py");
+    std::fs::write(
+        &script,
+        recorder_script(
+            r#"import os, sys
+open(sys.argv[2], "a").write(str(os.getpid()) + "\n")
+LOG_LANGUAGE_ID = True
+CAPABILITIES = {"completionProvider": {"triggerCharacters": ["."]}, "referencesProvider": True}
+"#,
+        ),
+    )
+    .expect("write fake server");
+    let log_path = root.join("vtsls.log");
+    let pids_path = root.join("vtsls.pids");
+
+    let mut registry = ServerRegistry::new();
+    for lang in [
+        Language::TYPESCRIPT,
+        Language::TSX,
+        Language::JAVASCRIPT,
+        Language::JSX,
+    ] {
+        registry.register(
+            lang,
+            ServerConfig {
+                name: "vtsls",
+                command: python.display().to_string(),
+                args: vec![
+                    script.display().to_string(),
+                    log_path.display().to_string(),
+                    pids_path.display().to_string(),
+                ],
+                language: Language::TYPESCRIPT,
+                initialization_options: None,
+                provision: None,
+            },
+        );
+    }
+    let mut state = late_install_worker(&root, registry);
+    let capability_support = state.capability_support.clone();
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Prewarm with tsconfig.json spawns ONE server, not four.
+    handle.block_on(state.prewarm_root(root.clone()));
+    assert_eq!(
+        state.clients.len(),
+        1,
+        "prewarm must hold one shared client slot for the TS/JS family"
+    );
+    assert!(
+        state
+            .clients
+            .contains_key(&(Language::TYPESCRIPT, root.clone()))
+    );
+
+    // 2. Open .ts, edit it (unsaved), then open .tsx, .js, .jsx: ALL go to the
+    //    exact same server process, each with its real languageId.
+    handle.block_on(state.open_doc(ts_file.clone(), String::from("export const A = 1;\n")));
+    handle.block_on(state.change_doc(
+        ts_file.clone(),
+        String::from("export const A = 1;\nexport const TAX = 0.2;\n"),
+    ));
+    handle.block_on(state.open_doc(
+        tsx_file.clone(),
+        String::from("import { TAX } from './util';\n"),
+    ));
+    handle.block_on(state.open_doc(js_file.clone(), String::from("export const B = 2;\n")));
+    handle.block_on(state.open_doc(jsx_file.clone(), String::from("export const C = <div/>;\n")));
+
+    let pids = logged_pids(&root, "vtsls", 1);
+    assert_eq!(
+        pids.len(),
+        1,
+        "opening .ts/.tsx/.js/.jsx must reuse the single shared server process: {pids:?}"
+    );
+    assert_eq!(state.clients.len(), 1);
+
+    crate::test_budget::await_spawned(
+        Duration::from_secs(10),
+        "four didOpen and an unsaved change",
+        || {
+            std::fs::read_to_string(&log_path).is_ok_and(|s| {
+                s.matches("textDocument/didOpen ").count() >= 4
+                    && s.contains("textDocument/didChange")
+            })
+        },
+    );
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    for id in [
+        "typescript",
+        "typescriptreact",
+        "javascript",
+        "javascriptreact",
+    ] {
+        assert_eq!(
+            logged
+                .matches(&format!("textDocument/didOpen {id}\n"))
+                .count(),
+            1,
+            "{logged}"
+        );
+    }
+
+    // Capabilities published once under the family key cover sibling lookups.
+    {
+        let support = capability_support.lock().unwrap();
+        assert_eq!(support.references.get(&Language::TYPESCRIPT), Some(&true));
+        assert_eq!(
+            support
+                .completion_triggers
+                .get(&(Language::TYPESCRIPT, root.clone()))
+                .map(String::as_str),
+            Some(".")
+        );
+    }
+
+    let mut manager = LspManager::new(root.clone()).unwrap();
+    manager.capability_support = capability_support;
+    for file in [&ts_file, &tsx_file, &js_file, &jsx_file] {
+        assert_eq!(manager.completion_triggers(file).as_deref(), Some("."));
+    }
+    assert_eq!(
+        manager.language_supports(Language::TSX, |s| &s.references),
+        Some(true)
+    );
+
+    // 3. Restarting for Widget.tsx restarts the shared server and drops all
+    //    four family docs cleanly.
+    handle.block_on(state.restart_servers_for(&tsx_file));
+    let pids_after = logged_pids(&root, "vtsls", 2);
+    assert_eq!(pids_after.len(), 2, "restart spawns one replacement server");
+    assert!(process_exits(pids_after[0]), "old shared server exited");
+    assert!(state.docs.is_empty(), "all family docs cleared for reopen");
+
+    // An independent project still gets a separate server.
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("tsconfig.json"), "{}").unwrap();
+    handle.block_on(state.prewarm_root(other.clone()));
+    assert_eq!(state.clients.len(), 2);
+    assert!(state.clients.contains_key(&(Language::TYPESCRIPT, other)));
+    assert_eq!(logged_pids(&root, "vtsls", 3).len(), 3);
+    handle.block_on(state.shutdown_all());
+}
+
+#[test]
+fn client_capabilities_declare_apply_edit_and_resource_operations() {
+    let caps = build_client_capabilities();
+    let ws = caps.workspace.expect("workspace capabilities");
+    assert_eq!(ws.apply_edit, Some(true));
+    let we = ws.workspace_edit.expect("workspace_edit capabilities");
+    assert_eq!(we.document_changes, Some(true));
+    let ops = we.resource_operations.expect("resource_operations");
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Create));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Rename));
+    assert!(ops.contains(&lsp_types::ResourceOperationKind::Delete));
+}
+
+#[test]
+fn parse_workspace_edit_ops_preserves_order_and_prefers_document_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let new_file = tmp.path().join("extracted.ts");
+    let new_uri = Url::from_file_path(&new_file).unwrap();
+    let edit = WorkspaceEdit {
+        changes: Some(std::collections::HashMap::from([(
+            new_uri.clone(),
+            vec![TextEdit {
+                range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: String::from("should be ignored when document_changes is present"),
+            }],
+        )])),
+        document_changes: Some(DocumentChanges::Operations(vec![
+            DocumentChangeOperation::Op(lsp_types::ResourceOp::Create(lsp_types::CreateFile {
+                uri: new_uri.clone(),
+                options: Some(lsp_types::CreateFileOptions {
+                    overwrite: Some(true),
+                    ignore_if_exists: None,
+                }),
+                annotation_id: None,
+            })),
+            DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri: new_uri,
+                    version: None,
+                },
+                edits: vec![OneOf::Left(TextEdit {
+                    range: lsp_types::Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    new_text: String::from("export const x = 1;\n"),
+                })],
+            }),
+        ])),
+        change_annotations: None,
+    };
+    let ops = parse_workspace_edit_ops(&edit).expect("parse ops");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(
+        &ops[0],
+        WorkspaceEditOp::CreateFile { path, overwrite: true, .. } if path == &new_file
+    ));
+    assert!(matches!(
+        &ops[1],
+        WorkspaceEditOp::TextEdits { path, edits, .. } if path == &new_file && edits.len() == 1 && edits[0].new_text == "export const x = 1;\n"
+    ));
+}
+
+#[test]
+fn older_sequence_sync_completion_does_not_clear_newer_untracked_proposal_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lib.rs");
+    let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+    let mut manager = LspManager::new(dir.path().to_path_buf()).unwrap();
+    manager.cmd_tx = tx;
+    let capability_support = manager.capability_support.clone();
+
+    // 1. UI queues sequence-aware edit (epoch 1), then queues a sequence-less
+    //    approval proposal check (epoch 2) before epoch 1 finishes on the worker.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    manager.change_doc(path.clone(), String::from("proposal\n"));
+
+    let cmd1 = rx.try_recv().expect("epoch 1 queued");
+    let (seq1, epoch1) = match cmd1 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq1, Some(5));
+    let cmd2 = rx.try_recv().expect("epoch 2 queued");
+    let (seq2, epoch2) = match cmd2 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert_eq!(seq2, None);
+    assert!(epoch2 > epoch1);
+
+    // 2. Epoch 1 completes on the worker while epoch 2 is still queued/sending.
+    //    The hold must remain active so proposal-based edits cannot apply.
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(1), seq1, epoch1);
+    assert!(
+        manager.has_pending_doc_sync(&path, 5),
+        "older sequence-aware completion must not clear a newer untracked proposal hold"
+    );
+    assert!(
+        !manager.document_version_matches(&path, 1, 5),
+        "document_version_matches must remain false while the proposal hold is active"
+    );
+
+    // 3. After the proposal closes, a newer sequence-aware sync (epoch 3)
+    //    completes and restores correspondence.
+    manager.change_doc_seq(path.clone(), String::from("real v1\n"), 5);
+    let cmd3 = rx.try_recv().expect("epoch 3 queued");
+    let (seq3, epoch3) = match cmd3 {
+        Cmd::ChangeDoc {
+            edit_seq, epoch, ..
+        } => (edit_seq, epoch),
+        _ => panic!("expected ChangeDoc"),
+    };
+    assert!(epoch3 > epoch2);
+    WorkerState::mark_doc_synced(&capability_support, &path, Some(3), seq3, epoch3);
+    assert!(!manager.has_pending_doc_sync(&path, 5));
+    assert!(manager.document_version_matches(&path, 3, 5));
 }

@@ -1750,6 +1750,136 @@ fn a_remote_tag_is_not_deleted_after_source_control_moved_repos() {
     );
 }
 
+/// #988: Merge, Rebase, Delete Branch, and Create Branch from tailor the
+/// branch picker's title, status hint, branch filter, and Create-row
+/// availability; deleting an unmerged branch prompts to force-delete with `-D`.
+#[test]
+fn branch_picker_adapts_per_purpose_and_confirms_force_delete_of_unmerged_branch() {
+    use crate::widgets::input_prompt::InputPurpose;
+    use crate::widgets::scm_menu::ScmAction;
+
+    let tmp = make_committed_repo();
+    git_ok(tmp.path(), &["switch", "-c", "spike"]);
+    std::fs::write(tmp.path().join("spike.txt"), "unmerged work\n").unwrap();
+    git_ok(tmp.path(), &["add", "spike.txt"]);
+    git_ok(tmp.path(), &["commit", "-m", "unmerged spike commit"]);
+    git_ok(tmp.path(), &["switch", "main"]);
+
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+
+    // Merge picker: titled "Merge Branch", hides current branch `main`, hides Create row.
+    app.dispatch_scm_action(ScmAction::Merge);
+    {
+        let p = app.branch_picker.as_ref().expect("Merge opens picker");
+        assert_eq!(p.title, "Merge Branch");
+        assert!(!p.allow_create);
+        assert!(
+            p.branches.iter().all(|b| !b.is_current),
+            "Merge must omit current branch: {:?}",
+            p.branches
+        );
+        assert!(app.status.starts_with("Merge branch:"), "{}", app.status);
+    }
+    type_keys(&mut app, "release/2.0");
+    assert_eq!(app.branch_picker.as_ref().unwrap().row_count(), 0);
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.branch_picker.is_none());
+    assert_eq!(
+        app.branch_purpose,
+        crate::app::BranchPurpose::Checkout,
+        "closing a non-checkout picker resets branch_purpose to Checkout"
+    );
+
+    for (action, title, hide_current) in [
+        (ScmAction::Rebase, "Rebase onto Branch", true),
+        (ScmAction::CreateBranchFrom, "Create Branch from", false),
+    ] {
+        app.dispatch_scm_action(action);
+        let p = app.branch_picker.as_ref().unwrap();
+        assert_eq!(p.title, title);
+        assert!(!p.allow_create);
+        assert_eq!(p.branches.iter().any(|b| b.is_current), !hide_current);
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+    }
+
+    // Delete picker: titled "Delete Branch", omits `main`, offers force-delete on unmerged `spike`.
+    app.dispatch_scm_action(ScmAction::DeleteBranch);
+    {
+        let p = app.branch_picker.as_ref().expect("Delete opens picker");
+        assert_eq!(p.title, "Delete Branch");
+        assert!(!p.allow_create);
+        assert!(p.branches.iter().all(|b| !b.is_current && !b.is_remote));
+        assert!(app.status.starts_with("Delete branch:"), "{}", app.status);
+    }
+    type_keys(&mut app, "spike");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.branch_picker.is_none());
+    let prompt = app
+        .input_prompt
+        .as_ref()
+        .expect("unmerged branch delete must open force-delete confirmation");
+    assert!(
+        matches!(
+            &prompt.purpose,
+            InputPurpose::ForceDeleteBranch { name, .. } if name == "spike"
+        ),
+        "unexpected prompt purpose: {:?}",
+        prompt.purpose
+    );
+    assert!(
+        prompt.title.contains("not fully merged"),
+        "{}",
+        prompt.title
+    );
+
+    // Cancelling with Esc keeps the branch intact.
+    app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(
+        crate::git::list_branches(tmp.path())
+            .unwrap()
+            .iter()
+            .any(|b| b.checkout_name == "spike"),
+        "cancelling force-delete must keep the branch"
+    );
+
+    // A different commit at the same name was never confirmed.
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "spike");
+    git_ok(tmp.path(), &["branch", "-f", "spike", "main"]);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        app.status.contains("changed while confirming"),
+        "{}",
+        app.status
+    );
+    assert!(crate::git::local_branch_tip(tmp.path(), "spike").is_some());
+    git_ok(tmp.path(), &["branch", "-f", "spike", "spike@{1}"]);
+
+    // Confirming with Enter runs `git branch -D spike`.
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "spike");
+    assert!(app.input_prompt.is_some());
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.input_prompt.is_none());
+    assert!(
+        app.status.starts_with("Deleted branch spike"),
+        "unexpected status after force delete: {}",
+        app.status
+    );
+    assert!(
+        !crate::git::list_branches(tmp.path())
+            .unwrap()
+            .iter()
+            .any(|b| b.checkout_name == "spike"),
+        "confirmed force-delete must remove the unmerged branch"
+    );
+}
+
 // ---- A commit's hooks run off the UI thread (#1153) ----
 
 /// A committed repo with `seed.txt` changed and a `pre-commit` hook that
@@ -6400,15 +6530,18 @@ fn a_failed_scm_op_names_the_operation_and_git_s_error_line() {
     );
     one_line(&app);
 
-    app.dispatch_scm_action(ScmAction::DeleteBranch);
-    assert!(app.branch_picker.is_some());
-    assert_eq!(app.branch_purpose, crate::app::BranchPurpose::Delete);
-    type_keys(&mut app, "main");
-    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
-        .unwrap();
+    // A non-current local branch checked out in a linked worktree cannot be
+    // deleted; Delete Branch still lists it and surfaces git's `error:` line.
+    let wt_dir = tempfile::tempdir().unwrap();
+    let wt_path = wt_dir.path().join("busy-wt");
+    git_ok(
+        tmp.path(),
+        &["worktree", "add", "-b", "busy", wt_path.to_str().unwrap()],
+    );
+    pick_branch_858(&mut app, ScmAction::DeleteBranch, "busy");
     assert!(
         app.status
-            .starts_with("Delete branch failed: error: cannot delete branch 'main'"),
+            .starts_with("Delete branch failed: error: cannot delete branch 'busy'"),
         "{:?}",
         app.status
     );
@@ -7438,6 +7571,87 @@ fn branch_picker_filters_remote_heads_tracks_picked_remote_and_handles_slash_rem
     assert_eq!(git_ok(&clone, &["branch", "--show-current"]), "main");
 }
 
+/// Remote bases stay selectable when their local copies are behind
+/// (#988). The checkout picker keeps its separate de-duplication rule.
+#[test]
+fn branch_picker_merges_the_fetched_upstream_even_with_a_local_copy() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, clone) = clone_with_two_remotes();
+    let upstream = tmp.path().join("up");
+    std::fs::write(upstream.join("teammate.txt"), "from upstream\n").unwrap();
+    git_ok(&upstream, &["add", "teammate.txt"]);
+    git_ok(&upstream, &["commit", "-m", "teammate"]);
+    git_ok(&clone, &["fetch", "origin"]);
+    let mut app = App::new(clone.clone()).unwrap();
+    for action in [
+        ScmAction::Rebase,
+        ScmAction::CreateBranchFrom,
+        ScmAction::Merge,
+    ] {
+        app.dispatch_scm_action(action);
+        let picker = app.branch_picker.as_ref().unwrap();
+        assert_eq!(
+            picker.selected_existing_branch().as_deref(),
+            Some("origin/main")
+        );
+        assert!(!picker.branches.iter().any(|b| b.display.ends_with("/HEAD")));
+        if action == ScmAction::Merge {
+            app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+        } else {
+            app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(clone.join("teammate.txt")).unwrap(),
+        "from upstream\n"
+    );
+    assert_eq!(
+        git_ok(&clone, &["rev-parse", "HEAD"]),
+        git_ok(&upstream, &["rev-parse", "HEAD"])
+    );
+}
+
+/// Selecting a local branch that shares its name with a tag passes
+/// `refs/heads/<name>` so Merge, Rebase, and Create Branch From act on the
+/// branch rather than resolving to the tag (#988).
+#[test]
+fn branch_picker_disambiguates_branch_from_same_named_tag() {
+    use crate::widgets::scm_menu::ScmAction;
+    let (tmp, _) = repo_with_seed("base\n");
+    let repo = tmp.path();
+    git_ok(repo, &["tag", "release"]);
+    git_ok(repo, &["switch", "-c", "release"]);
+    std::fs::write(repo.join("release.txt"), "from branch\n").unwrap();
+    git_ok(repo, &["add", "release.txt"]);
+    git_ok(repo, &["commit", "-m", "release branch commit"]);
+    let branch_tip = git_ok(repo, &["rev-parse", "refs/heads/release"]);
+    git_ok(repo, &["switch", "main"]);
+
+    let mut app = App::new(repo.to_path_buf()).unwrap();
+    app.dispatch_scm_action(ScmAction::Merge);
+    let picker = app.branch_picker.as_mut().unwrap();
+    for ch in "release".chars() {
+        picker.push_char(ch);
+    }
+    assert_eq!(
+        picker.selected_existing_branch().as_deref(),
+        Some("release")
+    );
+    assert_eq!(
+        picker.selected_existing_ref().as_deref(),
+        Some("refs/heads/release")
+    );
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("release.txt")).unwrap(),
+        "from branch\n"
+    );
+    assert_eq!(git_ok(repo, &["rev-parse", "HEAD"]), branch_tip);
+}
+
 /// A modified file whose tab has unsaved edits, opened from Source Control
 /// (#1572): `seed.txt` is `a = 2` on disk against `a = 1` at HEAD, and its
 /// open tab reads `# a = 2`.
@@ -7535,7 +7749,7 @@ fn unsaved_file_scm_diff_shows_buffer_reuses_tab_and_gates_hunk_actions() {
 fn scm_diff_finds_unsaved_copy_in_inactive_split_and_reuses_clean_tab() {
     let (_tmp, _f, mut app, idx) = scm_app_with_an_unsaved_modified_file();
     app.split_editor();
-    assert!(!app.editor.dirty, "the active group's copy is clean");
+    assert!(app.editor.dirty, "the split shares the live edits");
     app.open_source_control_entry(idx);
     let diff = app.editor.diff.as_ref().expect("a diff view is open");
     assert_eq!(

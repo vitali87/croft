@@ -80,6 +80,10 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                 will_save_wait_until: Some(false),
                 did_save: Some(true),
             }),
+            hover: Some(lsp_types::HoverClientCapabilities {
+                dynamic_registration: Some(false),
+                content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+            }),
             completion: Some(CompletionClientCapabilities {
                 dynamic_registration: Some(false),
                 context_support: Some(true),
@@ -92,6 +96,9 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
                     commit_characters_support: Some(false),
                     documentation_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                     deprecated_support: Some(true),
+                    tag_support: Some(lsp_types::TagSupport {
+                        value_set: vec![lsp_types::CompletionItemTag::DEPRECATED],
+                    }),
                     preselect_support: Some(true),
                     insert_replace_support: Some(false),
                     label_details_support: Some(true),
@@ -291,6 +298,19 @@ pub(super) fn build_client_capabilities() -> ClientCapabilities {
         // but declaring support is correct and future-proofs the path for
         // servers that do.
         workspace: Some(WorkspaceClientCapabilities {
+            // Server-initiated workspace edits (`workspace/applyEdit`, #1001):
+            // vtsls updates imports after file renames and performs command-based
+            // refactors ("Move to a new file") through this request.
+            apply_edit: Some(true),
+            workspace_edit: Some(lsp_types::WorkspaceEditClientCapabilities {
+                document_changes: Some(true),
+                resource_operations: Some(vec![
+                    lsp_types::ResourceOperationKind::Create,
+                    lsp_types::ResourceOperationKind::Rename,
+                    lsp_types::ResourceOperationKind::Delete,
+                ]),
+                ..Default::default()
+            }),
             // Same re-pull contract for hints: rust-analyzer sends
             // `workspace/inlayHint/refresh` after a config change or when its
             // analysis upgrades, and croft re-requests for the visible editors.

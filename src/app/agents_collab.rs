@@ -1101,12 +1101,14 @@ impl App {
         let ok = match verb {
             ParticipantVerb::Grant => channel.set_control(id, true),
             ParticipantVerb::Revoke => channel.set_control(id, false),
+            ParticipantVerb::Deny => channel.deny_control(id),
             ParticipantVerb::Kick => channel.kick(id),
         };
         self.status = if ok {
             match verb {
                 ParticipantVerb::Grant => format!("Granted write control to {name}"),
                 ParticipantVerb::Revoke => format!("Revoked write control from {name}"),
+                ParticipantVerb::Deny => format!("Denied write control request from {name}"),
                 ParticipantVerb::Kick => format!("Disconnected {name}"),
             }
         } else {
@@ -1303,9 +1305,7 @@ impl App {
                 String::from("Reattached to the session")
             };
         } else if after > before && before > 0 {
-            self.status = format!(
-                "A participant attached read-only ({after} attached). Manage via Session: Participants (Cmd+K A)"
-            );
+            self.status = format!("A participant attached read-only ({after} attached)");
         } else if after < before && after > 0 {
             self.status = format!("A participant detached ({after} attached)");
         }
@@ -1314,23 +1314,49 @@ impl App {
         }
     }
 
-    /// Drain typing attribution from the session host: when the typing
-    /// participant changes, hand the shared cursor over (stash the previous
-    /// typist's caret, restore the new one's).
+    /// Drain typing attribution and write-control requests from the session
+    /// host: when the typing participant changes, hand the shared cursor over
+    /// (stash the previous typist's caret, restore the new one's); when a
+    /// read-only participant requests control, notify the holder and offer a
+    /// Grant / Deny picker (#1044).
     pub(super) fn poll_session_typing(&mut self) -> bool {
         let Some(channel) = self.session_channel.as_mut() else {
             return false;
         };
         let typists = channel.drain_typing();
-        if typists.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for id in typists {
             if self.session_typist != Some(id) {
                 self.apply_typist_change(id);
                 changed = true;
             }
+        }
+        if !self.popup_open()
+            && let Some((id, name)) = self
+                .session_channel
+                .as_mut()
+                .and_then(|c| c.next_control_request())
+        {
+            use crate::widgets::list_picker::{ListPicker, ListPurpose, ListRow};
+            let name: String = name.chars().filter(|c| !c.is_control()).take(48).collect();
+            // Enter may already be on its way to the editor when an unsolicited
+            // request arrives. Sharing write access needs a deliberate choice.
+            let picker = ListPicker::new(
+                ListPurpose::SessionParticipantAction,
+                format!("{name} wants write control"),
+                vec![
+                    ListRow {
+                        id: format!("deny:{id}"),
+                        label: String::from("Deny"),
+                    },
+                    ListRow {
+                        id: format!("grant:{id}"),
+                        label: String::from("Grant write control"),
+                    },
+                ],
+            );
+            self.open_list_picker(picker, "No actions");
+            changed = true;
         }
         changed
     }
@@ -2032,14 +2058,29 @@ impl App {
             self.status = format!("{} is mid-turn; wait for it to finish", host.name());
             return;
         }
-        let Some(file) = self
+        let key = self
             .editor
             .path
             .as_ref()
-            .and_then(|p| collab_file_key(&self.tree.root, p))
-        else {
-            self.status = String::from("Ask Navigator: no active workspace file");
-            return;
+            .and_then(|p| collab_file_key(&self.tree.root, p));
+        let file = match key {
+            Some(f) => f,
+            // Outside the workspace (a system header, a dependency): only a
+            // selection can be asked about; it goes out read-only under its
+            // absolute path, which no workspace key can be.
+            None if !selection.is_empty() => match self.editor.path.as_ref() {
+                Some(p) => p.to_string_lossy().into_owned(),
+                None => {
+                    self.status = String::from("Ask Navigator: no active file");
+                    return;
+                }
+            },
+            None => {
+                self.status = String::from(
+                    "Ask Navigator: this file is outside the workspace; select a fragment to ask about it",
+                );
+                return;
+            }
         };
         let scope = if range.0 == range.1 {
             format!("line {}", range.0 + 1)
@@ -4883,6 +4924,7 @@ pub(super) fn agent_ledger_key(root: &Path) -> String {
 pub(super) enum ParticipantVerb {
     Grant,
     Revoke,
+    Deny,
     Kick,
 }
 
@@ -4971,6 +5013,7 @@ pub(super) fn parse_participant_action(id: &str) -> Option<(ParticipantVerb, u64
     let verb = match verb {
         "grant" => ParticipantVerb::Grant,
         "revoke" => ParticipantVerb::Revoke,
+        "deny" => ParticipantVerb::Deny,
         "kick" => ParticipantVerb::Kick,
         _ => return None,
     };

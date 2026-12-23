@@ -1119,46 +1119,73 @@ impl SearchPanel {
             // replacement (capture refs honoured) in green beside it — the
             // bad-pattern catch before Replace All commits anything.
             let preview = self.replace_open && !self.replace.is_empty();
-            let mut chunks = split_for_highlight(&hit.line_text, needle, self.opts);
+            let mut match_spans: Vec<(usize, usize)> = Vec::new();
+            crate::find::with_cached_find(needle, self.opts, |compiled| {
+                if let Some(c) = compiled {
+                    c.visit_byte_spans(&hit.line_text, &mut |s, e| match_spans.push((s, e)));
+                }
+            });
             // A match past the row's edge was clipped away with everything
             // after it (#860): drop leading context so it shows.
-            if let Some(first) = chunks.iter().position(|(_, is_match)| *is_match) {
+            let mut first_expanded: Option<String> = None;
+            let mut trimmed_lead: Option<String> = None;
+            if let Some(&(first_s, first_e)) = match_spans.first() {
                 let prefix_w: usize = spans.iter().map(Span::width).sum();
                 let avail = usize::from(row_width).saturating_sub(prefix_w);
-                let matched = &chunks[first].0;
+                let matched = &hit.line_text[first_s..first_e];
                 let mut need = matched.width();
                 if preview {
-                    need += expand_replacement(matched, needle, &self.replace, self.opts).width();
+                    let expanded = expand_replacement(matched, needle, &self.replace, self.opts);
+                    need += expanded.width();
+                    first_expanded = Some(expanded);
                 }
-                let lead: String = chunks[..first].iter().map(|(t, _)| t.as_str()).collect();
-                if let Some(kept) = trim_leading_context(&lead, avail, need) {
-                    chunks.splice(..first, std::iter::once((kept, false)));
-                }
+                let lead = &hit.line_text[..first_s];
+                trimmed_lead = trim_leading_context(lead, avail, need);
             }
-            for (chunk, is_match) in chunks {
-                if is_match && preview {
-                    let new_text = expand_replacement(&chunk, needle, &self.replace, self.opts);
-                    spans.push(Span::styled(
-                        chunk,
-                        Style::default()
-                            .fg(cx.theme.ui(Color::Rgb(0x8b, 0x93, 0xa5)))
-                            .add_modifier(Modifier::CROSSED_OUT),
-                    ));
-                    spans.push(Span::styled(
-                        new_text,
-                        Style::default()
-                            .fg(cx.theme.ui(Color::Rgb(0xb6, 0xee, 0xc4)))
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    continue;
+            if match_spans.is_empty() {
+                spans.push(Span::styled(hit.line_text.as_str(), plain_style));
+            } else {
+                let mut pos = 0usize;
+                for (mi, &(ms, me)) in match_spans.iter().enumerate() {
+                    if mi == 0 {
+                        if let Some(kept) = trimmed_lead.take() {
+                            spans.push(Span::styled(kept, plain_style));
+                        } else if ms > 0 {
+                            spans.push(Span::styled(&hit.line_text[..ms], plain_style));
+                        }
+                    } else if ms > pos {
+                        spans.push(Span::styled(&hit.line_text[pos..ms], plain_style));
+                    }
+                    let matched = &hit.line_text[ms..me];
+                    if preview {
+                        let new_text = if mi == 0 {
+                            first_expanded.take().unwrap_or_else(|| {
+                                expand_replacement(matched, needle, &self.replace, self.opts)
+                            })
+                        } else {
+                            expand_replacement(matched, needle, &self.replace, self.opts)
+                        };
+                        spans.push(Span::styled(
+                            matched,
+                            Style::default()
+                                .fg(cx.theme.ui(Color::Rgb(0x8b, 0x93, 0xa5)))
+                                .add_modifier(Modifier::CROSSED_OUT),
+                        ));
+                        spans.push(Span::styled(
+                            new_text,
+                            Style::default()
+                                .fg(cx.theme.ui(Color::Rgb(0xb6, 0xee, 0xc4)))
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        let active = std::mem::take(&mut active_pending);
+                        spans.push(Span::styled(matched, match_style(active)));
+                    }
+                    pos = me;
                 }
-                let style = if is_match {
-                    let active = std::mem::take(&mut active_pending);
-                    match_style(active)
-                } else {
-                    plain_style
-                };
-                spans.push(Span::styled(chunk, style));
+                if pos < hit.line_text.len() {
+                    spans.push(Span::styled(&hit.line_text[pos..], plain_style));
+                }
             }
             let line = Line::from(spans);
             buf.set_line(inner.x, y, &line, row_width);
