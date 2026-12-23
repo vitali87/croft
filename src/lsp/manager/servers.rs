@@ -478,8 +478,13 @@ impl WorkerState {
         }
         self.ensure_clients(key.0, &key.1).await;
         // `retire_key` forgot this group's documents; notify the app to send
-        // fresh opens even when the replacement client list came back empty so
-        // open tabs recover once a server starts later (#1013).
+        // fresh opens even when the replacement client list came back empty,
+        // and mark the empty key in `attempts` (with zero spent retries) so if
+        // that resent open also fails, a later edit still re-probes within the
+        // restart budget and reopens the tab once the server is available (#1013).
+        if !expected.is_empty() && self.clients.get(&key).is_some_and(Vec::is_empty) {
+            self.restarts.attempts.entry(key.clone()).or_default();
+        }
         self.restarts.restarted.store(true, Ordering::Relaxed);
         let msg = if expected.is_empty() {
             format!("Started the language servers for {}", key.1.display())

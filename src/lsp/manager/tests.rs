@@ -6337,4 +6337,39 @@ fn restart_key_notifies_restarted_when_respawn_is_empty() {
         state.restarts.restarted.load(Ordering::Relaxed),
         "restart_key must notify the app to resend opens even when respawn is empty"
     );
+
+    // Simulate the app clearing `last_seen` and resending `open_doc` while
+    // initialization still fails: the app re-records `file` in `last_seen`
+    // even though the worker could not open it yet.
+    state.restarts.restarted.store(false, Ordering::Relaxed);
+    handle.block_on(state.open_doc(file.clone(), String::from("x = 1\n")));
+    assert!(!state.docs.contains_key(&file));
+    assert!(state.clients.get(&key).is_some_and(Vec::is_empty));
+
+    // Once the server becomes available again, the next edit arrives from the
+    // app as `change_doc` (not `open_doc`) and must reconnect the tab.
+    std::fs::write(&script, recorder_script("")).unwrap();
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 2\n")));
+    assert_eq!(
+        state.clients.get(&key).map(Vec::len),
+        Some(1),
+        "subsequent change_doc must respawn the recovered server"
+    );
+    assert!(
+        state.restarts.restarted.load(Ordering::Relaxed),
+        "server recovery must also notify the app to resend any other open tabs"
+    );
+    let doc = state
+        .docs
+        .get(&file)
+        .expect("tab must be tracked again after server recovers");
+    assert_eq!(doc.version, 0);
+    assert_eq!(doc.last_text, "x = 2\n");
+
+    // Subsequent edits continue over normal incremental/full `didChange`.
+    handle.block_on(state.change_doc(file.clone(), String::from("x = 3\n")));
+    let doc = state.docs.get(&file).expect("doc remains tracked");
+    assert_eq!(doc.version, 1);
+    assert_eq!(doc.last_text, "x = 3\n");
+    handle.block_on(state.shutdown_all());
 }
