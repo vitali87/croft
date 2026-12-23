@@ -118,15 +118,16 @@ pub(crate) fn snapshot_file_in_resolved(
     alias.is_file().then_some(alias)
 }
 
+/// Return the canonical store path for `abs_path` (see [`resolve_path`]).
+pub(crate) fn resolved_path(abs_path: &Path) -> PathBuf {
+    resolve_path(abs_path)
+}
+
 /// Canonical path used as the store key for `abs_path` so symlinks and
 /// symlinked ancestor directories share history with their target (#983).
 /// Falls back to canonicalising the deepest existing ancestor when the leaf
 /// does not exist yet (such as the old path after a rename/move or synthetic
 /// paths in unit tests).
-pub(crate) fn resolved_path(abs_path: &Path) -> PathBuf {
-    resolve_path(abs_path)
-}
-
 fn resolve_path(abs_path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(abs_path) {
         return canon;
