@@ -74,7 +74,8 @@ pub use roster::sole_detach_target;
 pub use roster::stale_client_notice;
 pub use roster::stale_client_notice_on_change;
 use roster::*;
-pub(crate) use server::poll_accept_ready;
+pub(crate) use server::ShutdownSignal;
+pub(crate) use server::accept_loop;
 pub use server::serve_with_options;
 #[cfg(test)]
 pub(crate) use server::serve_with_token;
@@ -231,7 +232,7 @@ struct Host {
     farewells: Mutex<Vec<(Arc<Outbox>, u64)>>,
     /// Signals host teardown to background watcher and kill-escalation threads
     /// so they exit immediately once the inner child has been reaped.
-    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    shutdown: ShutdownSignal,
 }
 
 /// The inner croft's privileged handle to its session host: lets the

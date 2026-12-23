@@ -377,7 +377,7 @@ struct Pane {
     /// returned to reattaching clients in [`Control::PaneInfo`].
     osc_token: Option<String>,
     /// Signals host teardown to background watcher and kill-escalation threads.
-    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    shutdown: crate::session_host::ShutdownSignal,
 }
 
 impl Pane {
@@ -449,17 +449,11 @@ impl Pane {
         unsafe {
             libc::kill(pid, libc::SIGHUP);
         }
-        let shutdown = Arc::clone(&self.shutdown);
+        let shutdown = self.shutdown.clone();
         std::thread::spawn(move || {
-            let (lock, cv) = &*shutdown;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cv
-                .wait_timeout_while(guard, Duration::from_secs(2), |stopped| !*stopped)
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard {
+            if shutdown.wait_timeout(Duration::from_secs(2)) {
                 return;
             }
-            drop(guard);
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -545,7 +539,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         }
     });
 
-    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let shutdown = crate::session_host::ShutdownSignal::new();
     let pane = Arc::new(Pane {
         model_tx: Mutex::new(Some(model_tx)),
         client: Mutex::new(None),
@@ -555,7 +549,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
         input: Mutex::new(input),
         pid,
         osc_token,
-        shutdown: Arc::clone(&shutdown),
+        shutdown: shutdown.clone(),
     });
 
     // Shell output: forward to the attached client's non-blocking outbox FIRST
@@ -590,23 +584,10 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
     let accept_thread = {
         let pane = Arc::clone(&pane);
         std::thread::spawn(move || {
-            let wake_r = accept_wake_r;
-            while crate::session_host::poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let pane = Arc::clone(&pane);
-                        std::thread::spawn(move || client_thread(&pane, stream));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
+            crate::session_host::accept_loop(listener, accept_wake_r, move |stream| {
+                let pane = Arc::clone(&pane);
+                std::thread::spawn(move || client_thread(&pane, stream));
+            });
         })
     };
 
@@ -618,18 +599,9 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
 
     let idle_thread = {
         let pane = Arc::clone(&pane);
-        let shutdown = Arc::clone(&shutdown);
+        let shutdown = shutdown.clone();
         std::thread::spawn(move || {
-            loop {
-                let (lock, cv) = &*shutdown;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let (guard, _) = cv
-                    .wait_timeout_while(guard, Duration::from_secs(60), |stopped| !*stopped)
-                    .unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    return;
-                }
-                drop(guard);
+            while !shutdown.wait_timeout(Duration::from_secs(60)) {
                 let alone = *pane.alone_since.lock().unwrap();
                 if alone.is_some_and(|t| t.elapsed() >= IDLE_LIMIT) {
                     pane.kill();
@@ -640,12 +612,7 @@ pub fn serve(spec: &PaneSpec) -> Result<i32> {
     };
 
     let wait_result = child.wait().context("waiting on the pane's shell");
-    {
-        let (lock, cv) = &*shutdown;
-        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        cv.notify_all();
-    }
+    shutdown.trigger();
     drop(accept_wake_w);
     let code_result = wait_result.map(|status| status.exit_code() as i32);
     if let Ok(code) = code_result {

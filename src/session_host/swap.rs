@@ -14,6 +14,30 @@ pub(super) fn image_identity(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// Spawn a background watcher that polls `current_exe` every 30 s until
+/// `shutdown` fires or the executable's `(dev, ino)` changes, then runs
+/// `on_replaced` once with the resolved binary path.
+fn spawn_image_replacement_watcher(
+    shutdown: ShutdownSignal,
+    on_replaced: impl FnOnce(&Path) + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    let exe = std::env::current_exe().ok()?;
+    let start = image_identity(&exe)?;
+    Some(std::thread::spawn(move || {
+        while !shutdown.wait_timeout(Duration::from_secs(30)) {
+            // A missing file (mid-replace) reads as "not yet": the next
+            // tick sees the settled state.
+            let Some(now) = image_identity(&exe) else {
+                continue;
+            };
+            if now != start {
+                on_replaced(&exe);
+                return;
+            }
+        }
+    }))
+}
+
 /// Watch this process's own binary path for replacement; when it happens,
 /// re-exec into the updated image carrying the live session along (#238),
 /// falling back to the #241 stale marker if the exec cannot happen. Resolved
@@ -23,35 +47,14 @@ pub(super) fn image_identity(path: &Path) -> Option<(u64, u64)> {
 pub(super) fn spawn_stale_image_watcher(
     host: Arc<Host>,
     handoff: HandoffFds,
-    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    shutdown: ShutdownSignal,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let exe = std::env::current_exe().ok()?;
-    let start = image_identity(&exe)?;
-    Some(std::thread::spawn(move || {
-        loop {
-            let (lock, cv) = &*shutdown;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cv
-                .wait_timeout_while(guard, Duration::from_secs(30), |stopped| !*stopped)
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                return;
-            }
-            drop(guard);
-            // A missing file (mid-replace) reads as "not yet": the next
-            // tick sees the settled state.
-            let Some(now) = image_identity(&exe) else {
-                continue;
-            };
-            if now != start {
-                let err = swap_to_new_image(&host, &exe, &handoff);
-                // Reached only when the exec failed: fall back to the
-                // visible marker so the staleness is at least surfaced.
-                let _ = std::fs::write(stale_marker_path(&host.socket), format!("{err:#}"));
-                return;
-            }
-        }
-    }))
+    spawn_image_replacement_watcher(shutdown, move |exe| {
+        let err = swap_to_new_image(&host, exe, &handoff);
+        // Reached only when the exec failed: fall back to the
+        // visible marker so the staleness is at least surfaced.
+        let _ = std::fs::write(stale_marker_path(&host.socket), format!("{err:#}"));
+    })
 }
 
 /// The #241 behavior, kept for hosts that cannot hand their session off
@@ -59,30 +62,11 @@ pub(super) fn spawn_stale_image_watcher(
 /// surface it via the marker only.
 pub(super) fn spawn_marker_only_watcher(
     socket: PathBuf,
-    shutdown: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    shutdown: ShutdownSignal,
 ) -> Option<std::thread::JoinHandle<()>> {
-    let exe = std::env::current_exe().ok()?;
-    let start = image_identity(&exe)?;
-    Some(std::thread::spawn(move || {
-        loop {
-            let (lock, cv) = &*shutdown;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cv
-                .wait_timeout_while(guard, Duration::from_secs(30), |stopped| !*stopped)
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                return;
-            }
-            drop(guard);
-            let Some(now) = image_identity(&exe) else {
-                continue;
-            };
-            if now != start {
-                let _ = std::fs::write(stale_marker_path(&socket), b"");
-                return;
-            }
-        }
-    }))
+    spawn_image_replacement_watcher(shutdown, move |_| {
+        let _ = std::fs::write(stale_marker_path(&socket), b"");
+    })
 }
 
 /// Environment contract between a swapping host and its successor image:

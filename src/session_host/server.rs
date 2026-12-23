@@ -166,7 +166,7 @@ pub(super) fn run_host(
 ) -> Result<i32> {
     let child_pid = child.process_id();
     let initial_size = master.current_size().unwrap_or((80, 24));
-    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let shutdown = ShutdownSignal::new();
     let host = Arc::new(Host {
         clients: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(0),
@@ -184,7 +184,7 @@ pub(super) fn run_host(
         pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
-        shutdown: Arc::clone(&shutdown),
+        shutdown: shutdown.clone(),
     });
     let (accept_wake_r, accept_wake_w) =
         std::io::pipe().context("creating session-host accept wake pipe")?;
@@ -207,9 +207,9 @@ pub(super) fn run_host(
             });
         match handoff {
             Some(handoff) => {
-                spawn_stale_image_watcher(Arc::clone(&host), handoff, Arc::clone(&shutdown))
+                spawn_stale_image_watcher(Arc::clone(&host), handoff, shutdown.clone())
             }
-            None => spawn_marker_only_watcher(socket.to_path_buf(), Arc::clone(&shutdown)),
+            None => spawn_marker_only_watcher(socket.to_path_buf(), shutdown.clone()),
         }
     };
 
@@ -234,24 +234,10 @@ pub(super) fn run_host(
     let accept_thread = {
         let host = Arc::clone(&host);
         std::thread::spawn(move || {
-            use std::os::fd::AsRawFd;
-            let wake_r = accept_wake_r;
-            while poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let host = Arc::clone(&host);
-                        std::thread::spawn(move || client_thread(&host, stream));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
+            accept_loop(listener, accept_wake_r, move |stream| {
+                let host = Arc::clone(&host);
+                std::thread::spawn(move || client_thread(&host, stream));
+            });
         })
     };
 
@@ -277,12 +263,7 @@ pub(super) fn run_host(
 
     let wait_result = child.wait_code();
     exiting.store(true, Ordering::SeqCst);
-    {
-        let (lock, cv) = &*shutdown;
-        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *stopped = true;
-        cv.notify_all();
-    }
+    shutdown.trigger();
     drop(accept_wake_w);
     if let Ok(code) = wait_result {
         broadcast(&host, &encode_control_frame(&Control::Exit { code }));
@@ -302,6 +283,58 @@ pub(super) fn run_host(
     }
     let _ = owner_token_thread.join();
     wait_result
+}
+
+/// Shared shutdown signal for host background watchers and kill-escalation timers.
+#[derive(Clone, Default)]
+pub(crate) struct ShutdownSignal(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl ShutdownSignal {
+    /// Create an untriggered shutdown signal.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the host as shutting down and wake every waiting thread.
+    pub(crate) fn trigger(&self) {
+        let (lock, cv) = &*self.0;
+        let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        cv.notify_all();
+    }
+
+    /// Wait up to `duration` for shutdown; returns `true` if shutdown was triggered.
+    pub(crate) fn wait_timeout(&self, duration: Duration) -> bool {
+        let (lock, cv) = &*self.0;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = cv
+            .wait_timeout_while(guard, duration, |stopped| !*stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+
+/// Accept connections from `listener` until `wake_r` closes or signals shutdown,
+/// leaving `listener`'s file status flags untouched for exec handoff.
+pub(crate) fn accept_loop(
+    listener: std::os::unix::net::UnixListener,
+    wake_r: std::io::PipeReader,
+    mut on_client: impl FnMut(UnixStream),
+) {
+    use std::os::fd::AsRawFd;
+    while poll_accept_ready(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+        match listener.accept() {
+            Ok((stream, _)) => on_client(stream),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(_) => break,
+        }
+    }
 }
 
 /// Block until `listener_fd` is ready to accept a connection (`true`) or
@@ -361,17 +394,11 @@ pub(super) fn terminate_child(host: &Host) {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    let shutdown = Arc::clone(&host.shutdown);
+    let shutdown = host.shutdown.clone();
     std::thread::spawn(move || {
-        let (lock, cv) = &*shutdown;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (guard, _) = cv
-            .wait_timeout_while(guard, Duration::from_secs(2), |stopped| !*stopped)
-            .unwrap_or_else(|e| e.into_inner());
-        if *guard {
+        if shutdown.wait_timeout(Duration::from_secs(2)) {
             return;
         }
-        drop(guard);
         if unsafe { libc::kill(pid, 0) } == 0 {
             unsafe {
                 libc::kill(pid, libc::SIGKILL);

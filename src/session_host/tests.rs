@@ -280,7 +280,7 @@ fn bare_host(socket: &Path) -> Arc<Host> {
         pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
-        shutdown: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+        shutdown: ShutdownSignal::new(),
     })
 }
 
@@ -2618,15 +2618,11 @@ fn accept_poll_and_image_watcher_exit_cleanly_on_shutdown() {
         "poll_accept_ready must preserve listener file status flags for exec handoff"
     );
 
-    let shutdown = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-    let watcher = spawn_marker_only_watcher(socket, Arc::clone(&shutdown))
-        .expect("marker watcher should spawn");
+    let shutdown = ShutdownSignal::new();
+    let watcher =
+        spawn_marker_only_watcher(socket, shutdown.clone()).expect("marker watcher should spawn");
     let started = Instant::now();
-    {
-        let (lock, cv) = &*shutdown;
-        *lock.lock().unwrap() = true;
-        cv.notify_all();
-    }
+    shutdown.trigger();
     watcher.join().unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(2),
