@@ -269,7 +269,14 @@ impl EditorTabs {
             let Some(path) = ed.path.clone() else {
                 continue;
             };
-            if !paths.contains(path.as_path()) || skip(&path) {
+            // Replace All writes each resolved target once, while a tab
+            // may be open under any of its workspace aliases (#985).
+            if skip(&path)
+                || !(paths.contains(path.as_path())
+                    || path
+                        .canonicalize()
+                        .is_ok_and(|p| paths.contains(p.as_path())))
+            {
                 continue;
             }
             if ed.reload_from_disk().is_ok() {
@@ -994,7 +1001,17 @@ impl EditorTabs {
         ) {
             (false, _) => MoveLanding::Twin(idx),
             (true, false) => MoveLanding::Replace(idx),
-            (true, true) => MoveLanding::Clash(idx),
+            (true, true) => {
+                // Mirrored views of one shared text buffer (#1020) carry the
+                // exact same unsaved content and collapse cleanly onto the
+                // target tab instead of reporting a conflict.
+                let twin = &self.editors[idx];
+                if moved.split_text() && twin.split_text() && moved.same_document(twin) {
+                    MoveLanding::Twin(idx)
+                } else {
+                    MoveLanding::Clash(idx)
+                }
+            }
         }
     }
 

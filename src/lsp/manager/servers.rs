@@ -398,6 +398,10 @@ impl WorkerState {
                     if doc.client_key() == key {
                         support.document_servers.remove(path);
                         support.document_clients.remove(path);
+                        if let Some(state) = support.document_versions.get_mut(path) {
+                            state.wire_version = None;
+                            state.synced_seq = None;
+                        }
                     }
                 }
             }
@@ -501,6 +505,10 @@ impl WorkerState {
                 if doc.client_key() == *key {
                     support.document_servers.remove(path);
                     support.document_clients.remove(path);
+                    if let Some(state) = support.document_versions.get_mut(path) {
+                        state.wire_version = None;
+                        state.synced_seq = None;
+                    }
                 }
             }
             support.completion_triggers.remove(key);
@@ -1024,7 +1032,7 @@ impl WorkerState {
     pub(super) async fn pick_server(
         &mut self,
         path: &Path,
-        supports: fn(&ManagedClient) -> bool,
+        supports: impl Fn(&ManagedClient) -> bool,
     ) -> Result<(String, Arc<TokioMutex<LspClient>>), NoServer> {
         let doc = self.docs.get(path).ok_or(NoServer::Unknown)?;
         let key = doc.client_key();

@@ -180,6 +180,7 @@ pub(super) fn run_host(
         ephemeral,
         privileged: Mutex::new(Vec::new()),
         last_writer: Mutex::new(None),
+        pending_control_requests: Mutex::new(Vec::new()),
         swapping: AtomicBool::new(false),
         farewells: Mutex::new(Vec::new()),
     });

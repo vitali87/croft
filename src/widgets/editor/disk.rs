@@ -252,16 +252,16 @@ impl Editor {
             self.force_text = false;
             self.force_log = false;
         }
-        // Why a `.sarif` file is showing as text, when it is: the text path
-        // below reports it instead of a bare "Opened".
-        let mut sarif_refusal = None;
+        // Why a `.sarif` or over-grid-cap CSV/TSV file is showing as text,
+        // when it is: the text path below reports it instead of a bare "Opened".
+        let mut text_refusal = None;
         if !self.force_text {
             // SARIF results viewer (#577). A log that does not load (bad
             // JSON, another SARIF version) opens as text with the reason.
             if crate::sarif::view::extension_is_sarif(ext) {
                 match self.open_sarif(path) {
                     Ok(()) => return Ok(()),
-                    Err(e) => sarif_refusal = Some(e.to_string()),
+                    Err(e) => text_refusal = Some(e.to_string()),
                 }
             }
             // Rendered ANSI log (#257): a colour-bearing log paints through
@@ -360,12 +360,30 @@ impl Editor {
                     return Ok(());
                 }
                 // Same fall-through for a workbook/CSV that does not parse
-                // as its extension claims (#174) — but ONLY for parse
-                // failures. A SIZE refusal ("too large") is a deliberate
-                // cap, and rerouting it into the text path would silently
-                // bypass the guard the cap exists to enforce (#188 review).
+                // as its extension claims (#174). Binary workbooks keep their
+                // size refusal (#188 review); plain-text CSV/TSV files over
+                // the 25 MB grid cap fall through to the text editor with an
+                // explicit notice (#1003), still bounded by the 50 MB text cap.
                 match self.open_sheet(path) {
                     Err(e) if refusal(&e) == Some(Refusal::NotItsFormat) => {}
+                    Err(e)
+                        if refusal(&e) == Some(Refusal::PastCap)
+                            && matches!(
+                                crate::sheet::sheet_kind_from_ext(ext),
+                                Some(crate::sheet::SheetKind::Csv | crate::sheet::SheetKind::Tsv)
+                            ) =>
+                    {
+                        let kind_label = if ext.eq_ignore_ascii_case("tsv") {
+                            "TSV"
+                        } else {
+                            "CSV"
+                        };
+                        text_refusal = Some(format!(
+                            "{kind_label} over {} MB grid limit",
+                            crate::sheet::CSV_BYTES_CAP / (1024 * 1024)
+                        ));
+                        self.route_note = Some((path.to_path_buf(), e.to_string()));
+                    }
                     other => return other,
                 }
             }
@@ -511,7 +529,7 @@ impl Editor {
             }
             _ => {}
         }
-        self.load_text(path, &bytes, sarif_refusal)
+        self.load_text(path, &bytes, text_refusal)
     }
 
     /// A file that does not exist yet, in a folder that does: an empty text
@@ -540,7 +558,7 @@ impl Editor {
         &mut self,
         path: &Path,
         bytes: &[u8],
-        sarif_refusal: Option<String>,
+        text_refusal: Option<String>,
     ) -> Result<()> {
         // Decode with the file's BOM-declared encoding if it has one, else
         // the one the user last picked for it, the `.editorconfig` charset or
@@ -674,6 +692,7 @@ impl Editor {
         self.selection = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.last_edit_kind = None;
         // A same-path reload (the FS-sync sweep after another pane saves the
         // file, an agent or formatter rewriting it, a revert) keeps the
@@ -697,10 +716,11 @@ impl Editor {
         // this a restore-then-reload keeps rendering the stale diff.
         self.clear_viewers();
         self.markdown_preview = kept_preview;
-        self.status = match sarif_refusal {
-            Some(why) => format!("Opened {} as text: {why}", path.display()),
-            None => format!("Opened {}", path.display()),
-        };
+        self.route_note = None;
+        self.text_refusal = text_refusal;
+        self.status = self
+            .fallback_open_status(path.display())
+            .unwrap_or_else(|| format!("Opened {}", path.display()));
         // The buffer now matches disk; bump the edit seq so the LSP doc sync
         // sees the new content (an external reload lands here too, and without
         // the bump the server keeps analysing the old text and never sends
@@ -870,6 +890,7 @@ impl Editor {
         }
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.selection = None;
         self.provenance = crate::provenance::Provenance::new();
         self.folded.clear();
@@ -931,6 +952,7 @@ impl Editor {
         // OLD encoding, silently discarding the re-decode.
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_step_id = undo::next_undo_step_id();
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         self.scroll = 0;
@@ -1542,7 +1564,7 @@ impl Editor {
 
     /// Whether [`Self::document_text`] ends in a newline: the file has one
     /// and the buffer is not empty, which a save writes as nothing.
-    pub(super) fn sends_final_newline(&self) -> bool {
+    pub(crate) fn sends_final_newline(&self) -> bool {
         self.final_newline
             && (self.lines.len() > 1 || self.lines.first().is_some_and(|l| !l.is_empty()))
     }
@@ -1965,18 +1987,10 @@ pub fn decode_blob(bytes: &[u8], enc: &'static encoding_rs::Encoding) -> Option<
     Some(enc.decode(bytes).0.into_owned())
 }
 
-/// Open nonblocking before checking the descriptor. A replacement FIFO
-/// must never stall the editor, even if the path was a regular file earlier.
-pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Read bounded text bytes from an already-opened file descriptor, verifying
+/// it is a regular file within `MAX_FILE_BYTES`.
+pub fn read_regular_text_file(file: std::fs::File) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return Err(std::io::Error::other(
@@ -1991,6 +2005,19 @@ pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+/// Open nonblocking before checking the descriptor. A replacement FIFO
+/// must never stall the editor, even if the path was a regular file earlier.
+pub fn read_regular_text_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    read_regular_text_file(opts.open(path)?)
 }
 
 /// A file's text decoded the way the editor decodes it on open (a byte-order

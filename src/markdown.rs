@@ -1499,6 +1499,7 @@ struct Renderer<'r> {
     bold: u32,
     italic: u32,
     strike: u32,
+    underline: u32,
     link: u32,
     heading: Option<HeadingLevel>,
     /// Ordered-list counters (`Some(next)`) or bullets (`None`), by depth.
@@ -1574,6 +1575,9 @@ impl Renderer<'_> {
         }
         if self.strike > 0 {
             style = style.add_modifier(Modifier::CROSSED_OUT);
+        }
+        if self.underline > 0 {
+            style = style.add_modifier(Modifier::UNDERLINED);
         }
         if self.link > 0 {
             style = style
@@ -2087,6 +2091,7 @@ pub fn render_markdown_mapped_at_width(
         bold: 0,
         italic: 0,
         strike: 0,
+        underline: 0,
         link: 0,
         heading: None,
         list_stack: Vec::new(),
@@ -2362,6 +2367,10 @@ pub fn render_markdown_mapped_at_width(
                 TagEnd::Table => r.end_table(),
                 _ => {}
             },
+            Event::InlineHtml(tag) if tag.eq_ignore_ascii_case("<u>") => r.underline += 1,
+            Event::InlineHtml(tag) if tag.eq_ignore_ascii_case("</u>") => {
+                r.underline = r.underline.saturating_sub(1)
+            }
             Event::Text(text) => {
                 if r.suppress_inline {
                 } else if let Some((_, buf)) = r.code_block.as_mut() {
