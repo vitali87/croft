@@ -5770,6 +5770,158 @@ export default [{rules:{eqeqeq:'error','no-debugger':'error','no-unused-vars':'e
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn eslint_restart_and_reconciliation_drop_ineligible_linter_without_restarting_vtsls() {
+    let Some(python) = python_for_stub_server() else {
+        eprintln!("SKIPPED: python3 not on PATH");
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().canonicalize().expect("canonicalize");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let eslint_pkg = root.join("node_modules/eslint");
+    std::fs::create_dir_all(&eslint_pkg).unwrap();
+    std::fs::write(eslint_pkg.join("package.json"), "{}").unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    let nested_cfg = src.join(".eslintrc.json");
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    let file = src.join("a.js");
+    std::fs::write(&file, "const x = 1;\n").unwrap();
+
+    let script = root.join("fake_lsp.py");
+    std::fs::write(&script, recorder_script("CAPABILITIES = {}\n")).unwrap();
+    let vtsls_log = root.join("vtsls.log");
+    let eslint_log = root.join("eslint.log");
+
+    let mut registry = ServerRegistry::new();
+    for (name, log) in [
+        ("vtsls", &vtsls_log),
+        ("vscode-eslint-language-server", &eslint_log),
+    ] {
+        for lang in [
+            Language::TYPESCRIPT,
+            Language::TSX,
+            Language::JAVASCRIPT,
+            Language::JSX,
+        ] {
+            registry.register(
+                lang,
+                ServerConfig {
+                    name,
+                    command: python.display().to_string(),
+                    args: vec![script.display().to_string(), log.display().to_string()],
+                    language: Language::TYPESCRIPT,
+                    initialization_options: None,
+                    provision: None,
+                },
+            );
+        }
+    }
+
+    let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel();
+    let restarted = Arc::new(AtomicBool::new(false));
+    let (diag_tx, _diag_rx) = std_mpsc::channel();
+    let (prog_tx, prog_rx) = std_mpsc::channel();
+    let mut state = WorkerState {
+        workspace_root: root.clone(),
+        eslint: eslint::Projects::new(cmd_tx.downgrade()),
+        settings: Default::default(),
+        extra_roots: Vec::new(),
+        registry,
+        clients: HashMap::new(),
+        docs: HashMap::new(),
+        capability_support: Arc::new(StdMutex::new(LangCapabilitySupport::default())),
+        semantic_refresh: Arc::new(AtomicBool::new(false)),
+        inlay_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+        diagnostics_tx: diag_tx,
+        progress_tx: prog_tx,
+        restarts: ServerRestarts::reporting_to(restarted),
+        in_flight_decorations: HashMap::new(),
+    };
+    let key: ClientKey = (Language::TYPESCRIPT, root.clone());
+    let runtime = LspRuntime::new().expect("runtime");
+    let handle = runtime.handle().clone();
+
+    // 1. Opening src/a.js finds src/.eslintrc.json and prompts with project + package scope.
+    handle.block_on(state.open_doc(file.clone(), "const x = 1;\n".into()));
+    let names = |s: &WorkerState| -> Vec<String> {
+        s.clients[&key].iter().map(|c| c.name.clone()).collect()
+    };
+    assert_eq!(names(&state), vec!["vtsls"]);
+    let (text, actions, reply) = match prog_rx.try_recv().expect("consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    assert!(text.contains("src/.eslintrc.json"), "{text}");
+    assert!(text.contains("node_modules/eslint"), "{text}");
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("AllowEslint command")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+
+    // 2. Removing config and calling restart_key keeps vtsls without marking restart incomplete.
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.restart_key(key.clone()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert!(
+        !state.restarts.incomplete.contains_key(&key),
+        "intentionally excluded ESLint must not mark vtsls restart incomplete"
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    handle.block_on(state.restart_dead_servers());
+    assert_eq!(state.clients[&key][0].pid, vtsls_pid);
+
+    // 3. Re-approving on a recreated config and then deleting it retires only ESLint on next open.
+    std::fs::write(&nested_cfg, "{}").unwrap();
+    handle.block_on(state.open_doc(file.clone(), "const x = 2;\n".into()));
+    let (_, actions, reply) = match prog_rx.try_recv().expect("re-consent prompt").event {
+        ServerEvent::Question {
+            text,
+            actions,
+            reply,
+        } => (text, actions, reply),
+        other => panic!("expected question, got {other:?}"),
+    };
+    reply.send(Some(actions[1].clone())).unwrap();
+    let cmd = handle
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), cmd_rx.recv()).await })
+        .expect("second AllowEslint")
+        .expect("channel open");
+    match cmd {
+        Cmd::AllowEslint { project, lang } => handle.block_on(state.enable_eslint(project, lang)),
+        _ => panic!("expected AllowEslint"),
+    }
+    assert_eq!(
+        names(&state),
+        vec!["vtsls", "vscode-eslint-language-server"]
+    );
+    let vtsls_pid = state.clients[&key][0].pid;
+    std::fs::remove_file(&nested_cfg).unwrap();
+    handle.block_on(state.open_doc(file, "const x = 3;\n".into()));
+    assert_eq!(names(&state), vec!["vtsls"]);
+    assert_eq!(
+        state.clients[&key][0].pid, vtsls_pid,
+        "retiring ineligible ESLint must keep vtsls running"
+    );
+    handle.block_on(state.shutdown_all());
+}
+
 /// #1061: TypeScript, TSX, JavaScript, and JSX belong to the `typescript`
 /// server family and share one server instance per project root
 /// during both prewarm and document opens/edits, while still sending each

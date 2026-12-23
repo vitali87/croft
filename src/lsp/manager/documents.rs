@@ -340,6 +340,7 @@ impl WorkerState {
         edit_seq: Option<u64>,
         epoch: u64,
     ) {
+        self.reconcile_eslint().await;
         // The app re-sends every tab after a restart (#694). A document whose
         // servers did not restart is still open there, and a second didOpen
         // would break the protocol, so it goes out as a full-text change.

@@ -66,6 +66,7 @@ pub(super) async fn worker_loop(
             Cmd::Configure(settings) => {
                 if settings != state.settings {
                     state.settings = settings;
+                    state.reconcile_eslint().await;
                     for client in state.clients.values().flatten() {
                         let next = state.settings.get(client.name.as_str());
                         if let Err(e) = client.client.lock().await.configure(next) {
@@ -135,6 +136,7 @@ pub(super) async fn worker_loop(
                     state.publish_running_servers();
                 }
                 state.extra_roots = roots;
+                state.reconcile_eslint().await;
             }
             Cmd::RequestWorkspaceDiagnostics => state.request_workspace_diagnostics(),
             Cmd::RequestSemanticTokens {

@@ -2084,9 +2084,12 @@ mod tests {
     #[test]
     fn a_folder_registration_is_valid_for_an_immutable_project_root() {
         let (mut router, _) = router_with_updates("vscode-eslint-language-server");
-        let response=futures::executor::block_on(request(&mut router,"client/registerCapability",
-            json!({"registrations":[{"id":"folders","method":"workspace/didChangeWorkspaceFolders","registerOptions":{}}]})
-        )).unwrap();
+        let response = block_on(request(
+            &mut router,
+            "client/registerCapability",
+            json!({"registrations":[{"id":"folders","method":"workspace/didChangeWorkspaceFolders","registerOptions":{}}]}),
+        ))
+        .unwrap();
         assert_eq!(response, serde_json::Value::Null);
     }
 
