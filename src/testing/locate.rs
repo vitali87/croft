@@ -48,6 +48,24 @@ pub fn find_test_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> 
     {
         return js_source(root, full_name);
     }
+    find_rust_test_source(root, full_name, None)
+}
+
+/// Resolve a Rust test within a Cargo target whose crate root is `target_source`
+/// (e.g. `pkg/src/lib.rs` or `pkg/tests/api.rs`). Searches `target_source`'s
+/// directory and ranks candidates by module-path match first so submodule tests
+/// beat same-named functions in the crate root, using `target_source` (and its
+/// sibling submodule tree for non-`lib`/`main` targets) only to break ties.
+pub fn find_cargo_test_source(target_source: &Path, test_name: &str) -> Option<(PathBuf, u32)> {
+    let search_root = target_source.parent().unwrap_or(target_source);
+    find_rust_test_source(search_root, test_name, Some(target_source))
+}
+
+fn find_rust_test_source(
+    root: &Path,
+    full_name: &str,
+    target_source: Option<&Path>,
+) -> Option<(PathBuf, u32)> {
     let mut segments: Vec<&str> = full_name.split("::").collect();
     let leaf = segments.pop()?;
     // Module segments minus the conventional `tests` wrapper: these are what a
@@ -64,7 +82,12 @@ pub fn find_test_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> 
         .memory_map(MmapChoice::never())
         .build();
 
-    let mut best: Option<(PathBuf, u32, usize)> = None; // (path, line, score)
+    let target_subdir = target_source.and_then(|src| {
+        let stem = src.file_stem()?.to_str()?;
+        (!matches!(stem, "lib" | "main" | "mod")).then(|| src.with_extension(""))
+    });
+
+    let mut best: Option<(PathBuf, u32, (usize, bool, bool))> = None; // (path, line, rank)
     // `require_git(false)`: an extracted tarball or vendored drop has no
     // .git, but its .gitignore still marks the generated trees. target/ and
     // node_modules/ are skipped unconditionally — build output can define a
@@ -87,10 +110,17 @@ pub fn find_test_source(root: &Path, full_name: &str) -> Option<(PathBuf, u32)> 
             continue;
         }
         let Some(line1) = sink.0 else { continue };
-        let score = path_score(path, &module);
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let mod_score = path_score(rel, &module);
+        let is_target = target_source.is_some_and(|src| path == src);
+        let in_target = is_target
+            || target_subdir
+                .as_deref()
+                .is_some_and(|dir| path.starts_with(dir));
+        let rank = (mod_score, in_target, is_target);
         let line0 = line1.saturating_sub(1) as u32;
-        if best.as_ref().is_none_or(|(_, _, s)| score > *s) {
-            best = Some((path.to_path_buf(), line0, score));
+        if best.as_ref().is_none_or(|(_, _, s)| rank > *s) {
+            best = Some((path.to_path_buf(), line0, rank));
         }
     }
     best.map(|(p, l, _)| (p, l))
@@ -914,6 +944,53 @@ mod tests {
         assert!(
             path.ends_with("src/lib.rs"),
             "an ignored dir must never win the jump target, got {path:?}"
+        );
+    }
+
+    /// Qualified Cargo test jumps rank submodules ahead of same-named functions
+    /// in the crate root (even when the crate directory matches the module name),
+    /// while breaking ties toward the target's own crate root and submodule tree.
+    #[test]
+    fn find_cargo_test_source_ranks_submodules_over_crate_root_and_breaks_ties() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("math");
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::create_dir_all(pkg.join("tests/api")).unwrap();
+        std::fs::create_dir_all(pkg.join("tests/other")).unwrap();
+
+        let lib_rs = pkg.join("src/lib.rs");
+        let math_rs = pkg.join("src/math.rs");
+        let api_rs = pkg.join("tests/api.rs");
+        let other_rs = pkg.join("tests/other.rs");
+        let api_sub_rs = pkg.join("tests/api/sub.rs");
+        let other_sub_rs = pkg.join("tests/other/sub.rs");
+
+        std::fs::write(&lib_rs, "mod math;\nmod tests {\n    fn adds() {}\n}\n").unwrap();
+        std::fs::write(&math_rs, "mod tests {\n    fn adds() {}\n}\n").unwrap();
+        std::fs::write(&api_rs, "fn adds() {}\n").unwrap();
+        std::fs::write(&other_rs, "fn adds() {}\n").unwrap();
+        std::fs::write(&api_sub_rs, "fn adds() {}\n").unwrap();
+        std::fs::write(&other_sub_rs, "fn adds() {}\n").unwrap();
+
+        assert_eq!(
+            find_cargo_test_source(&lib_rs, "math::tests::adds"),
+            Some((math_rs.clone(), 1)),
+            "submodule match must beat same-named crate-root function"
+        );
+        assert_eq!(
+            find_cargo_test_source(&lib_rs, "tests::adds"),
+            Some((lib_rs.clone(), 2)),
+            "crate root must win ties when there is no submodule segment"
+        );
+        assert_eq!(
+            find_cargo_test_source(&api_rs, "adds"),
+            Some((api_rs.clone(), 0)),
+            "integration target root must beat sibling integration tests"
+        );
+        assert_eq!(
+            find_cargo_test_source(&api_rs, "sub::adds"),
+            Some((api_sub_rs, 0)),
+            "target's own submodule tree must beat both crate root and sibling trees"
         );
     }
 

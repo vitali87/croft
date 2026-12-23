@@ -53,6 +53,8 @@ impl SourceControlPanel {
         self.last_list_area = Rect::default();
         self.last_scrollbar = Rect::default();
         self.last_row_actions = None;
+        self.clipped.clear();
+        let mut clipped: Vec<usize> = Vec::new();
         self.header_refresh_btn = Rect::default();
         self.last_branch_area = Rect::default();
         self.header_more_btn = Rect::default();
@@ -729,8 +731,18 @@ impl SourceControlPanel {
                         if let Some(dir) = dir {
                             spans.push(Span::styled(format!(" {dir}"), path_style.fg(t.muted())));
                         }
-                        buf.set_line(text_x, row_y, &Line::from(spans), text_w);
+                        let line = Line::from(spans);
+                        if line.width() > usize::from(text_w) {
+                            clipped.push(*entry_idx);
+                        }
+                        buf.set_line(text_x, row_y, &line, text_w);
+                        if line.width() > usize::from(text_w) {
+                            crate::widgets::surface::mark_clipped(buf, text_x, row_y, text_w);
+                        }
                     } else if text_w > 0 {
+                        if unicode_width::UnicodeWidthStr::width(path_str) > usize::from(text_w) {
+                            clipped.push(*entry_idx);
+                        }
                         let path_para = Paragraph::new(path_str).style(path_style);
                         path_para.render(
                             Rect {
@@ -741,6 +753,9 @@ impl SourceControlPanel {
                             },
                             buf,
                         );
+                        if unicode_width::UnicodeWidthStr::width(path_str) > usize::from(text_w) {
+                            crate::widgets::surface::mark_clipped(buf, text_x, row_y, text_w);
+                        }
                     }
                     if show_actions {
                         let action_fg = tones.map_or_else(
@@ -792,6 +807,7 @@ impl SourceControlPanel {
                 }
             }
         }
+        self.clipped = clipped;
         if let Some(metrics) = scrollbar_metrics {
             scrollbar::render_vertical_on_chrome(buf, metrics, cx.focused, cx.theme);
         }

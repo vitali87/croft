@@ -1,1 +1,0 @@
-fix: refresh `.editorconfig` rules for already-open tabs when switching tabs, saving files, or saving/modifying `.editorconfig` on disk while preserving explicit per-tab status-bar indentation and EOL overrides

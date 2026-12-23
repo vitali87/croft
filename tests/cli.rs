@@ -331,7 +331,15 @@ case "$1" in
   esac ;;
   top) [ "$DOCKER_TOP" = fail ] && exit 1
     echo 'UID PID PPID C STIME TTY TIME CMD'; echo "$DOCKER_TOP" ;;
-  exec) case "$*" in *uname*) echo x86_64 ;; *fail-hook*) exit 23 ;; esac ;;
+  exec) case "$*" in
+    *uname*) echo x86_64 ;;
+    *fail-hook*) exit 23 ;;
+    *--receive-config)
+      [ "$DOCKER_TOP" = fail-sync ] && exit 27
+      export HOME="$HOME/container home"
+      export XDG_CONFIG_HOME="$HOME/custom config"
+      exec "$CROFT_DEVCONTAINER_BINARY" devcontainer --receive-config ;;
+  esac ;;
 esac
 "#,
     )
@@ -352,9 +360,200 @@ fn run_devcontainer(tmp: &std::path::Path, args: &[&str], top: &str) -> Assert {
         .env("DOCKER_LOG", tmp.join("docker.log"))
         .env("DOCKER_TOP", top)
         .env_remove("DOCKER_CONTENT_TRUST")
-        .env("CROFT_DEVCONTAINER_BINARY", "/bin/true")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("CROFT_DEVCONTAINER_BINARY", env!("CARGO_BIN_EXE_croft"))
         .timeout(std::time::Duration::from_secs(30))
         .assert()
+}
+
+/// A fake Docker forwards the batch to a real receiver with a different
+/// HOME and XDG config directory. Run twice to exercise container reuse.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_as_remote_user_and_preserves_container_edits() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    fs::write(
+        home.join("ws/.devcontainer/devcontainer.json"),
+        r#"{"image":"ubuntu","remoteUser":"dev"}"#,
+    )
+    .unwrap();
+    let host = home.join(".config/croft");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&host).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{
+        // Only the appearance should cross.
+        "theme": "light", "mcp_consented": ["private-server"],
+        "suppress_terminal_warning": true,
+        "config_sync_excluded_files": ["matchers.json"],
+    }"#,
+    )
+    .unwrap();
+    fs::write(remote.join("config.json"), "{}").unwrap();
+    fs::write(remote.join("macros.json"), "from image").unwrap();
+    for name in ["keybindings", "snippets", "macros", "matchers", "triggers"] {
+        fs::write(host.join(format!("{name}.json")), "[]\n").unwrap();
+    }
+    run_devcontainer(home, &[], "").success();
+    let read = |name: &str| fs::read_to_string(remote.join(name)).unwrap();
+    assert_eq!(read("config.json"), "{}");
+    let layer: serde_json::Value = serde_json::from_str(&read("config.synced.json")).unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(read("macros.json"), "from image");
+    assert!(!remote.join("matchers.json").exists());
+    for name in ["triggers.json", "keybindings.json", "snippets.json"] {
+        assert_eq!(read(name), "[]\n");
+        assert_eq!(
+            fs::metadata(remote.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(log.contains("exec -i -u dev -w /workspaces/before-the-edit c0ffee000001 /usr/local/bin/croft devcontainer --receive-config"), "{log}");
+    assert!(
+        log.contains("exec -it -e CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+    assert!(!log.contains("private-server"));
+
+    fs::write(remote.join("snippets.json"), "container edit").unwrap();
+    fs::write(host.join("snippets.json"), "host edit").unwrap();
+    fs::write(host.join("keybindings.json"), "[{}]").unwrap();
+    run_devcontainer(home, &[], "").success();
+    assert_eq!(read("snippets.json"), "container edit");
+    assert_eq!(read("keybindings.json"), "[{}]");
+
+    fs::remove_file(remote.join("snippets.json")).unwrap();
+    fs::write(
+        host.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["DevContainer"],"suppress_terminal_warning":true}"#,
+    )
+    .unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config") && !log.contains("DISMISS_TERMINAL_WARNING"));
+    assert!(!remote.join("snippets.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn devcontainer_config_receiver_failure_still_opens_the_workspace() {
+    let tmp = devcontainer_with_a_stale_container();
+    let host = tmp.path().join(".config/croft");
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(host.join("triggers.json"), "[]").unwrap();
+    let out = run_devcontainer(tmp.path(), &[], "fail-sync").success();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("config sync failed"));
+    let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
+    assert!(log.contains("exec -it"), "{log}");
+}
+
+/// #1209 review fix: `croft devcontainer` activates the selected host profile
+/// (global `<config>/profile` or workspace `.croft/profile`), sends profiled
+/// settings/shortcuts/snippets from that profile, keeps shared files from the
+/// base config dir, and honors exclusions saved in the selected profile.
+#[cfg(unix)]
+#[test]
+fn devcontainer_syncs_selected_host_profile_and_honors_its_exclusions() {
+    use std::fs;
+    let tmp = devcontainer_with_a_stale_container();
+    let home = tmp.path();
+    let host = home.join(".config/croft");
+    let work = host.join("profiles/work");
+    let optout = host.join("profiles/optout");
+    let remote = home.join("container home/custom config/croft");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&optout).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+
+    // Default profile has different values and no exclusions.
+    fs::write(host.join("config.json"), r#"{"theme":"dark"}"#).unwrap();
+    fs::write(host.join("keybindings.json"), "default-keys\n").unwrap();
+    fs::write(host.join("snippets.json"), "default-snippets\n").unwrap();
+    fs::write(host.join("triggers.json"), "shared-triggers\n").unwrap();
+
+    // Global selected profile "work" overrides profiled files and excludes snippets.
+    fs::write(host.join("profile"), "work\n").unwrap();
+    fs::write(
+        work.join("config.json"),
+        r#"{"theme":"light","suppress_terminal_warning":true,"config_sync_excluded_files":["snippets.json"]}"#,
+    )
+    .unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys\n").unwrap();
+    fs::write(work.join("snippets.json"), "work-snippets\n").unwrap();
+
+    run_devcontainer(home, &[], "").success();
+    let layer: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(remote.join("config.synced.json")).unwrap())
+            .unwrap();
+    assert_eq!(layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(remote.join("keybindings.json")).unwrap(),
+        "work-keys\n"
+    );
+    assert!(
+        !remote.join("snippets.json").exists(),
+        "profile exclusion must block snippets.json"
+    );
+    assert_eq!(
+        fs::read_to_string(remote.join("triggers.json")).unwrap(),
+        "shared-triggers\n"
+    );
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(
+        log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
+
+    // When the container user also has an active profile selected, profiled
+    // files install into that profile directory while shared files stay in the
+    // base container config dir.
+    let container_prof = remote.join("profiles/cprof");
+    fs::create_dir_all(&container_prof).unwrap();
+    fs::write(remote.join("profile"), "cprof\n").unwrap();
+    fs::write(work.join("keybindings.json"), "work-keys-v2\n").unwrap();
+    run_devcontainer(home, &[], "").success();
+    let prof_layer: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(container_prof.join("config.synced.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prof_layer, serde_json::json!({"theme":"light"}));
+    assert_eq!(
+        fs::read_to_string(container_prof.join("keybindings.json")).unwrap(),
+        "work-keys-v2\n"
+    );
+    assert!(
+        !container_prof.join("triggers.json").exists(),
+        "shared triggers.json belongs in the base container config dir"
+    );
+
+    // Workspace `.croft/profile` selecting an opt-out profile disables sync.
+    fs::write(
+        optout.join("config.json"),
+        r#"{"config_sync_excluded_hosts":["devcontainer"]}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("ws/.croft")).unwrap();
+    fs::write(home.join("ws/.croft/profile"), "optout\n").unwrap();
+    fs::remove_file(home.join("docker.log")).unwrap();
+    run_devcontainer(home, &[], "").success();
+    let log = fs::read_to_string(home.join("docker.log")).unwrap();
+    assert!(!log.contains("--receive-config"), "{log}");
+    assert!(
+        !log.contains("CROFT_DEVCONTAINER_DISMISS_TERMINAL_WARNING=1"),
+        "{log}"
+    );
 }
 
 /// `postAttachCommand` runs inside the mounted workspace before `exec -it` on

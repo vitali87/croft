@@ -2167,7 +2167,7 @@ impl App {
             let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let sink = hits.clone();
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            crate::search::search_workspace_streaming_filtered(
+            let truncated = crate::search::search_workspace_streaming_filtered(
                 &root,
                 &query,
                 opts,
@@ -2181,7 +2181,7 @@ impl App {
                 },
             );
             let all = hits.lock().map(|h| h.clone()).unwrap_or_default();
-            let _ = tx.send(all);
+            let _ = tx.send((all, truncated));
         });
         self.search_editor_job = Some((label, header, rx));
         self.status = format!(
@@ -2195,7 +2195,7 @@ impl App {
         let Some((_, _, rx)) = self.search_editor_job.as_ref() else {
             return false;
         };
-        let Ok(hits) = rx.try_recv() else {
+        let Ok((hits, truncated)) = rx.try_recv() else {
             return false;
         };
         let (label, header, _) = self.search_editor_job.take().expect("checked");
@@ -2212,7 +2212,11 @@ impl App {
             landed = true;
         });
         if landed {
-            self.status = format!("Search Editor: {} result(s)", hits.len());
+            self.status = if truncated {
+                format!("Search Editor: {}+ result(s) (limit reached)", hits.len())
+            } else {
+                format!("Search Editor: {} result(s)", hits.len())
+            };
         }
         landed
     }

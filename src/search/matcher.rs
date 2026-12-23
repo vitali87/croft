@@ -29,11 +29,26 @@ pub(super) fn is_multiline_query(query: &str, opts: SearchOpts) -> bool {
 }
 
 /// Escape-aware scan for newline matchers in a regex pattern (#1005).
+/// Tracks `(?x)` free-spacing comments and `[...]` character classes so
+/// flag-like text inside a comment or character class does not trigger
+/// whole-file matching.
 fn regex_mentions_newline(pattern: &str) -> bool {
     let bytes = pattern.as_bytes();
     let mut i = 0;
+    let mut class_depth: usize = 0;
+    let mut class_start = false;
+    let mut verbose = false;
+    let mut verbose_stack: Vec<bool> = Vec::new();
     while i < bytes.len() {
-        if bytes[i] == b'\\' {
+        let b = bytes[i];
+        if verbose && class_depth == 0 && b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' {
+            class_start = false;
             let Some(&next) = bytes.get(i + 1) else {
                 break;
             };
@@ -75,20 +90,70 @@ fn regex_mentions_newline(pattern: &str) -> bool {
             }
             continue;
         }
-        // Inline dotall flag `(?s)` / `(?is)` / `(?ms:...)` (before any `-`).
-        if bytes[i] == b'(' && bytes.get(i + 1) == Some(&b'?') {
-            let mut j = i + 2;
-            let mut neg = false;
-            while let Some(&b) = bytes.get(j) {
-                match b {
-                    b'-' => neg = true,
-                    b's' if !neg => return true,
-                    b'i' | b'm' | b's' | b'R' | b'U' | b'u' | b'x' => {}
-                    b':' | b')' => break,
-                    _ => break,
-                }
-                j += 1;
+        if class_depth > 0 {
+            if b == b'[' && bytes.get(i + 1) != Some(&b':') {
+                class_depth += 1;
+                class_start = true;
+            } else if b == b']' && !class_start {
+                class_depth -= 1;
+            } else {
+                class_start = false;
             }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            class_depth = 1;
+            class_start = true;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            // Inline flags `(?s)`, `(?is)`, `(?ms:...)`, `(?x)`, `(?-x:...)`.
+            if bytes.get(i + 1) == Some(&b'?') {
+                let mut j = i + 2;
+                let mut neg = false;
+                let mut next_verbose = verbose;
+                let mut dotall_on = false;
+                let mut ended_flags = None;
+                while let Some(&fb) = bytes.get(j) {
+                    match fb {
+                        b'-' => neg = true,
+                        b's' if !neg => dotall_on = true,
+                        b'x' => next_verbose = !neg,
+                        b'i' | b'm' | b's' | b'R' | b'U' | b'u' => {}
+                        b':' | b')' => {
+                            ended_flags = Some(fb);
+                            break;
+                        }
+                        _ => break,
+                    }
+                    j += 1;
+                }
+                if let Some(delim) = ended_flags {
+                    if dotall_on {
+                        return true;
+                    }
+                    if delim == b')' {
+                        verbose = next_verbose;
+                    } else {
+                        verbose_stack.push(verbose);
+                        verbose = next_verbose;
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            verbose_stack.push(verbose);
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            if let Some(prev) = verbose_stack.pop() {
+                verbose = prev;
+            }
+            i += 1;
+            continue;
         }
         i += 1;
     }
@@ -105,12 +170,13 @@ pub(super) fn pattern_flags(opts: SearchOpts, multiline: bool) -> &'static str {
     }
 }
 
-/// Non-overlapping UTF-8 spans, shared by list, count and replacement. An
-/// empty match adjacent to the previous match is suppressed, as in regex.
-pub(super) fn match_spans<'a>(
+/// Non-overlapping UTF-8 spans, yielding `Err(())` if the fallback regex
+/// engine aborts on a match error (e.g., backtracking limit) so Replace All
+/// can fail closed instead of committing a partial rewrite.
+pub(super) fn try_match_spans<'a>(
     text: &'a str,
     matcher: &'a SearchMatcher,
-) -> impl Iterator<Item = Match> + 'a {
+) -> impl Iterator<Item = Result<Match, ()>> + 'a {
     let mut pos = Some(0);
     let mut previous = None;
     std::iter::from_fn(move || {
@@ -119,11 +185,22 @@ pub(super) fn match_spans<'a>(
             let m = match matcher {
                 // The caller already has UTF-8. Validating the entire file
                 // again at every match would make this quadratic.
-                SearchMatcher::Fancy(re) => {
-                    let m = re.find_from_pos(text, at).ok()??;
-                    Match::new(m.start(), m.end())
-                }
-                SearchMatcher::Fast(re) => re.find_at(text.as_bytes(), at).ok()??,
+                SearchMatcher::Fancy(re) => match re.find_from_pos(text, at) {
+                    Ok(Some(m)) => Match::new(m.start(), m.end()),
+                    Ok(None) => return None,
+                    Err(_) => {
+                        pos = None;
+                        return Some(Err(()));
+                    }
+                },
+                SearchMatcher::Fast(re) => match re.find_at(text.as_bytes(), at) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => return None,
+                    Err(_) => {
+                        pos = None;
+                        return Some(Err(()));
+                    }
+                },
             };
             let (start, end) = (m.start(), m.end());
             if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
@@ -136,10 +213,19 @@ pub(super) fn match_spans<'a>(
             };
             if start != end || previous != Some(start) {
                 previous = Some(end);
-                return Some(m);
+                return Some(Ok(m));
             }
         }
     })
+}
+
+/// Non-overlapping UTF-8 spans, shared by list, count and highlighting. An
+/// empty match adjacent to the previous match is suppressed, as in regex.
+pub(super) fn match_spans<'a>(
+    text: &'a str,
+    matcher: &'a SearchMatcher,
+) -> impl Iterator<Item = Match> + 'a {
+    try_match_spans(text, matcher).map_while(Result::ok)
 }
 
 /// The search's matcher: ripgrep's own engine, or, for a pattern it can't

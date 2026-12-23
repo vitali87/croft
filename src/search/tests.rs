@@ -1887,4 +1887,20 @@ fn multiline_braced_hex_escapes_boundary_newlines_and_hit_budget() {
     );
     assert_eq!(capped.len(), 5);
     assert!(budget.is_truncated());
+
+    // Flag-like text inside (?x) comments or [...] character classes must not
+    // opt into whole-file matching, whereas an active (?s) outside them does.
+    assert!(!is_multiline_query(r"(?x)foo # (?s) comment", rx));
+    assert!(!is_multiline_query(r"(?x:foo # (?s))", rx));
+    assert!(!is_multiline_query(r"[(?s)]", rx));
+    assert!(is_multiline_query(r"(?x)(?s)foo # comment", rx));
+    assert!(is_multiline_query(r"[\n]", rx));
+
+    // A fallback regex backtracking error aborts replacement instead of
+    // returning a partial rewrite.
+    let backtrack_text = format!("hit\n{}!\n", "a".repeat(40));
+    assert_eq!(
+        replace_in_text(&backtrack_text, r"hit|((a+)\2)+b", "X", rx),
+        None
+    );
 }

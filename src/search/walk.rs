@@ -250,7 +250,8 @@ pub fn search_workspace_streaming_skipping<F>(
 
 /// Like `search_workspace_streaming_skipping` but also honours a `PathFilter`
 /// (VS Code's "files to include" / "files to exclude" glob inputs). A file is
-/// searched only when `filter.allows(root, path)` returns true.
+/// searched only when `filter.allows(root, path)` returns true. Returns `true`
+/// if results hit the multi-line match limit and were truncated.
 pub fn search_workspace_streaming_filtered<F>(
     root: &Path,
     query: &str,
@@ -259,11 +260,13 @@ pub fn search_workspace_streaming_filtered<F>(
     skip: &HashSet<PathBuf>,
     filter: &PathFilter,
     on_batch: F,
-) where
+) -> bool
+where
     F: FnMut(Vec<SearchHit>) + Send + Clone,
 {
     let budget = Arc::new(HitBudget::new(MAX_MULTILINE_HITS));
     search_workspace_streaming_bounded(root, query, opts, cancel, skip, filter, &budget, on_batch);
+    budget.is_truncated()
 }
 
 #[allow(clippy::too_many_arguments)]
