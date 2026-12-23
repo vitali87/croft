@@ -7079,6 +7079,59 @@ fn multi_cursor_word_deletion_merges_overlaps_before_modifying_text() {
 }
 
 #[test]
+fn multi_cursor_word_deletion_includes_line_joins_and_respects_symbol_clip() {
+    // Primary deletes the word on row 1 while an extra caret at (1, 0) joins
+    // row 1 onto row 0: both ranges must run without indexing a removed row.
+    let mut e = editor_with("keep\nword");
+    e.set_selections(&[EditorSelection::new(1, 4), EditorSelection::new(1, 0)]);
+    e.multi_delete_word(false);
+    assert_eq!(e.lines, ["keep"]);
+    assert_eq!(e.caret_places(), vec![(0, 4)]);
+    assert!(!e.has_multi_cursor());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["keep", "word"]);
+
+    // Forward mirror: extra caret at end of row 0 joins row 1 while primary
+    // deletes the word on row 0.
+    let mut e = editor_with("word\nkeep");
+    e.set_selections(&[EditorSelection::new(0, 0), EditorSelection::new(0, 4)]);
+    e.multi_delete_word(true);
+    assert_eq!(e.lines, ["keep"]);
+    assert_eq!(e.caret_places(), vec![(0, 0)]);
+    assert!(!e.has_multi_cursor());
+    assert!(e.undo());
+    assert_eq!(e.lines, ["word", "keep"]);
+
+    // Overlapping newline selection and boundary caret merge into one join.
+    let mut e = editor_with("keep\nword");
+    e.set_selections(&[
+        EditorSelection {
+            anchor: (0, 2),
+            head: (1, 0),
+        },
+        EditorSelection::new(1, 0),
+    ]);
+    e.multi_delete_word(false);
+    assert_eq!(e.lines, ["keword"]);
+    assert_eq!(e.caret_places(), vec![(0, 2)]);
+
+    // A symbol tab's first line still refuses to join above its clip.
+    let mut e = editor_with("outside\nword\nafter");
+    e.symbol_view = Some(crate::symbol_range::SymbolView::new(
+        String::from("word"),
+        e.lines.join("\n"),
+        1,
+        1,
+        e.edit_seq,
+        None,
+    ));
+    e.set_selections(&[EditorSelection::new(1, 4), EditorSelection::new(1, 0)]);
+    e.multi_delete_word(false);
+    assert_eq!(e.lines, ["outside", "", "after"]);
+    assert_eq!(e.caret_places(), vec![(1, 0)]);
+}
+
+#[test]
 fn multi_backspace_deletes_at_every_caret() {
     let mut e = editor_with("ab ab ab");
     e.cursor_row = 0;

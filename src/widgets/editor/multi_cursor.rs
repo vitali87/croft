@@ -504,19 +504,35 @@ impl Editor {
 
     /// Compute deletion ranges before the first edit changes word boundaries.
     /// Merging overlapping selections keeps two carets in one word from
-    /// deleting into its neighbour. Plain Delete/Backspace still handles a
-    /// line join (and symbol boundaries) when the range stays empty.
+    /// deleting into its neighbour, and representing line-boundary joins here
+    /// keeps a boundary caret from removing a row before another range on that
+    /// row is deleted.
     fn select_words_for_delete(&mut self, forward: bool) {
+        let (clip_first, clip_end) = self.symbol_clip().unwrap_or((0, self.lines.len()));
+        let clip_end = clip_end.min(self.lines.len());
         let mut ranges = self.caret_selections();
         for s in &mut ranges {
             let (row, col) = s.head;
             if !s.has_area()
                 && let Some(line) = self.lines.get(row)
             {
-                s.anchor.1 = if forward {
-                    word_end_after(line, col)
+                let len = line.chars().count();
+                let col = col.min(len);
+                s.head = (row, col);
+                s.anchor = if forward {
+                    if col < len {
+                        (row, word_end_after(line, col))
+                    } else if row + 1 < clip_end {
+                        (row + 1, 0)
+                    } else {
+                        (row, col)
+                    }
+                } else if col > 0 {
+                    (row, word_start_before(line, col))
+                } else if row > clip_first {
+                    (row - 1, self.line_char_len(row - 1))
                 } else {
-                    word_start_before(line, col)
+                    (row, col)
                 };
             }
         }
@@ -610,11 +626,14 @@ impl Editor {
         for (idx, s) in self.carets.iter().enumerate() {
             items.push((idx + 1, false, *s));
         }
-        // Descending by start (and original order when adjacent snippet mirror
-        // carets coincide) so the rightmost logical occurrence is edited first.
+        // Descending by start, then end (so a selection at `(r, c)..` runs
+        // before a touching bare caret at `(r, c)`), and original order when
+        // adjacent snippet mirror carets coincide.
         items.sort_by_key(|&(idx, _, sel)| {
+            let (start, end) = sel.normalised();
             (
-                std::cmp::Reverse(sel.normalised().0),
+                std::cmp::Reverse(start),
+                std::cmp::Reverse(end),
                 std::cmp::Reverse(idx),
             )
         });
