@@ -389,6 +389,7 @@ impl Editor {
         // the snapshot above, so this is not `mark_buffer_changed` (which would
         // force it true and lose an undo back to a saved state).
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         self.hscroll_content_cols = [None; 2];
         self.wrap_total_cache.clear();
         // Undo / redo move whole lines back and forth; marks follow them.

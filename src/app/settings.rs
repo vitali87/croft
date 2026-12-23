@@ -1710,6 +1710,7 @@ impl App {
                 lsp.close_doc(path.clone());
             }
             self.lsp.last_seen.remove(&path);
+            self.lsp.last_seen_tab.remove(&path);
             dropped_any |= self.lsp.diagnostics.remove(&path).is_some();
             self.code_lens_requested.remove(&path);
         }

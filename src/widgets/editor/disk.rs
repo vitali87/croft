@@ -746,6 +746,7 @@ impl Editor {
         // the bump the server keeps analysing the old text and never sends
         // fresh semantic tokens — codeberg issue #39).
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         // A same-path reload diffs the marks across the new text; opening a
         // different file only clamps its marks and seeds its shadow.
         self.sync_bookmarks_to_buffer();
@@ -993,6 +994,7 @@ impl Editor {
         self.git_baseline_for = None;
         self.git_index_for = None;
         self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.lsp_single_line_edit = None;
         self.sync_bookmarks_to_buffer();
         self.recompute_highlights();
         Ok(())
