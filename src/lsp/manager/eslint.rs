@@ -30,6 +30,16 @@ pub(super) struct Project {
     modules: PathBuf,
 }
 
+fn package_has_eslint_config(package: &Path) -> bool {
+    let Some(text) = crate::config_layers::read_layer_file(package, &mut Vec::new()) else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    data.get("eslintConfig").is_some_and(Value::is_object)
+}
+
 /// The explicit whole-project command can also lint a package that
 /// declares ESLint before a standalone configuration file exists.
 pub(crate) fn workspace_uses_eslint(root: &Path) -> bool {
@@ -57,22 +67,49 @@ fn config_in(dir: &Path) -> Option<PathBuf> {
         return Some(path);
     }
     let package = dir.join("package.json");
-    let text = crate::config_layers::read_layer_file(&package, &mut Vec::new())?;
-    let data: Value = serde_json::from_str(&text).ok()?;
-    data.get("eslintConfig")
-        .is_some_and(Value::is_object)
-        .then_some(package)
+    package_has_eslint_config(&package).then_some(package)
+}
+
+fn config_is_present(path: &Path) -> bool {
+    if path.file_name().and_then(|n| n.to_str()) == Some("package.json") {
+        package_has_eslint_config(path)
+    } else {
+        path.is_file()
+    }
+}
+
+fn owner_of<'a>(target: &Path, primary: &'a Path, extra: &'a [PathBuf]) -> Option<&'a Path> {
+    std::iter::once(primary)
+        .chain(extra.iter().map(PathBuf::as_path))
+        .filter(|dir| target.starts_with(dir))
+        .max_by_key(|dir| dir.components().count())
+}
+
+fn display_relative(path: &Path, primary: &Path, extra: &[PathBuf]) -> String {
+    let base = owner_of(path, primary, extra).unwrap_or(primary);
+    path.strip_prefix(base)
+        .ok()
+        .filter(|r| !r.as_os_str().is_empty())
+        .map(|r| r.display().to_string())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        })
 }
 
 impl Project {
-    /// The dependency may be hoisted in a monorepo. Neither search can
-    /// walk above the workspace folder that owns this project.
-    fn find(root: &Path, primary: &Path, extra: &[PathBuf]) -> Option<Self> {
-        let owner = std::iter::once(primary)
-            .chain(extra.iter().map(PathBuf::as_path))
-            .filter(|dir| root.starts_with(dir))
-            .max_by_key(|dir| dir.components().count())?;
-        let dirs = || root.ancestors().take_while(|p| p.starts_with(owner));
+    /// The dependency may be hoisted in a monorepo, and a legacy or nested
+    /// config may sit in a subdirectory below the project root. Neither
+    /// search can walk above the workspace folder that owns this project.
+    fn find_from(root: &Path, start: &Path, primary: &Path, extra: &[PathBuf]) -> Option<Self> {
+        let owner = owner_of(root, primary, extra)?;
+        let search_start = if start.starts_with(root) { start } else { root };
+        let dirs = || {
+            search_start
+                .ancestors()
+                .take_while(|p| p.starts_with(owner))
+        };
         let modules = dirs()
             .map(|d| d.join("node_modules"))
             .find(|m| m.join("eslint/package.json").is_file())?;
@@ -82,6 +119,37 @@ impl Project {
             modules,
             config,
         })
+    }
+
+    fn find_for_file(root: &Path, file: &Path, primary: &Path, extra: &[PathBuf]) -> Option<Self> {
+        let start = file
+            .parent()
+            .filter(|p| p.starts_with(root))
+            .unwrap_or(root);
+        Self::find_from(root, start, primary, extra)
+    }
+
+    /// Convenience entry point searching directly from `root`.
+    #[cfg(test)]
+    fn find(root: &Path, primary: &Path, extra: &[PathBuf]) -> Option<Self> {
+        Self::find_from(root, root, primary, extra)
+    }
+
+    fn is_valid_under(&self, primary: &Path, extra: &[PathBuf]) -> bool {
+        let Some(owner) = owner_of(&self.root, primary, extra) else {
+            return false;
+        };
+        self.config.starts_with(owner)
+            && self.modules.starts_with(owner)
+            && config_is_present(&self.config)
+            && self.modules.join("eslint/package.json").is_file()
+    }
+
+    fn consent_prompt(&self, primary: &Path, extra: &[PathBuf]) -> String {
+        let project = display_relative(&self.root, primary, extra);
+        let config = display_relative(&self.config, primary, extra);
+        let package = display_relative(&self.modules.join("eslint"), primary, extra);
+        format!("Run ESLint for {project} using {config} and {package}?")
     }
 
     /// The VS Code ESLint server pulls an unsectioned object. Supply its
@@ -118,11 +186,18 @@ impl Projects {
         }
     }
 
-    pub(super) fn allowed(&self, name: &str, root: &Path) -> bool {
+    pub(super) fn allowed(
+        &self,
+        name: &str,
+        root: &Path,
+        primary: &Path,
+        extra: &[PathBuf],
+    ) -> bool {
         name != SERVER
-            || self.approved.get(root).is_some_and(|project| {
-                project.config.is_file() && project.modules.join("eslint/package.json").is_file()
-            })
+            || self
+                .approved
+                .get(root)
+                .is_some_and(|project| project.is_valid_under(primary, extra))
     }
 
     pub(super) fn defaults(&self, name: &str, root: &Path) -> Option<Value> {
@@ -134,6 +209,24 @@ impl Projects {
 }
 
 impl WorkerState {
+    fn eslint_disabled_by_setting(&self) -> bool {
+        self.settings
+            .get(SERVER)
+            .and_then(|s| s.get("validate"))
+            .and_then(Value::as_str)
+            == Some("off")
+    }
+
+    pub(super) fn eslint_allowed(&self, name: &str, root: &Path) -> bool {
+        if name != SERVER {
+            return true;
+        }
+        !self.eslint_disabled_by_setting()
+            && self
+                .eslint
+                .allowed(name, root, &self.workspace_root, &self.extra_roots)
+    }
+
     pub(super) fn offer_eslint(&mut self, lang: Language, root: &Path, file: &Path) {
         if !file.starts_with(root)
             || self.eslint.asked.contains(root)
@@ -142,16 +235,13 @@ impl WorkerState {
                 .for_language(lang)
                 .iter()
                 .any(|s| s.name == SERVER)
-            || self
-                .settings
-                .get(SERVER)
-                .and_then(|s| s.get("validate"))
-                .and_then(Value::as_str)
-                == Some("off")
+            || self.eslint_disabled_by_setting()
         {
             return;
         }
-        let Some(project) = Project::find(root, &self.workspace_root, &self.extra_roots) else {
+        let Some(project) =
+            Project::find_for_file(root, file, &self.workspace_root, &self.extra_roots)
+        else {
             return;
         };
         let Some(worker) = self.eslint.worker.clone() else {
@@ -160,10 +250,7 @@ impl WorkerState {
         let lang = self.registry.server_language(lang);
         self.eslint.asked.insert(project.root.clone());
         let (reply, answer) = oneshot::channel();
-        let config = project
-            .config
-            .strip_prefix(&self.workspace_root)
-            .unwrap_or(&project.config);
+        let prompt = project.consent_prompt(&self.workspace_root, &self.extra_roots);
         let actions = ["Keep ESLint off", ALLOW]
             .into_iter()
             .map(|title| lsp_types::MessageActionItem {
@@ -174,7 +261,7 @@ impl WorkerState {
         let _ = self.progress_tx.send_to_ui(ServerUpdate {
             server: "ESLint".into(),
             event: ServerEvent::Question {
-                text: format!("Run project code and plugins from {}?", config.display()),
+                text: prompt,
                 actions,
                 reply,
             },
@@ -191,8 +278,17 @@ impl WorkerState {
     }
 
     pub(super) async fn enable_eslint(&mut self, project: Project, lang: Language) {
-        if Project::find(&project.root, &self.workspace_root, &self.extra_roots).as_ref()
-            != Some(&project)
+        let start = project.config.parent().unwrap_or(&project.root);
+        if self.eslint_disabled_by_setting()
+            || !project.is_valid_under(&self.workspace_root, &self.extra_roots)
+            || Project::find_from(
+                &project.root,
+                start,
+                &self.workspace_root,
+                &self.extra_roots,
+            )
+            .as_ref()
+                != Some(&project)
         {
             return;
         }
@@ -200,6 +296,87 @@ impl WorkerState {
         // Reuse the late-install path. It syncs already open, possibly
         // edited documents only to the new client, then pulls diagnostics.
         self.probe_installed_servers(lang).await;
+    }
+
+    /// Retire running ESLint clients and revoke approvals whose config,
+    /// package, workspace boundary, or settings are no longer eligible.
+    pub(super) async fn reconcile_eslint(&mut self) {
+        let has_running = self.clients.values().flatten().any(|c| c.name == SERVER);
+        if self.eslint.approved.is_empty() && !has_running {
+            return;
+        }
+        let disabled = self.eslint_disabled_by_setting();
+        let invalid_roots: Vec<PathBuf> = self
+            .eslint
+            .approved
+            .iter()
+            .filter(|(_, project)| {
+                disabled || !project.is_valid_under(&self.workspace_root, &self.extra_roots)
+            })
+            .map(|(root, _)| root.clone())
+            .collect();
+        for root in &invalid_roots {
+            self.eslint.approved.remove(root);
+            self.eslint.asked.remove(root);
+        }
+        let keys: Vec<ClientKey> = self
+            .clients
+            .iter()
+            .filter(|((_, root), clients)| {
+                clients.iter().any(|c| c.name == SERVER) && !self.eslint_allowed(SERVER, root)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut changed = false;
+        for key in keys {
+            let mut retired = Vec::new();
+            if let Some(clients) = self.clients.get_mut(&key) {
+                let mut kept = Vec::with_capacity(clients.len());
+                for managed in clients.drain(..) {
+                    if managed.name == SERVER {
+                        retired.push(managed);
+                    } else {
+                        kept.push(managed);
+                    }
+                }
+                *clients = kept;
+            }
+            if retired.is_empty() {
+                continue;
+            }
+            changed = true;
+            if let Some(expected) = self.restarts.incomplete.get_mut(&key) {
+                expected.retain(|name| name != SERVER);
+                if expected.is_empty() {
+                    self.restarts.incomplete.remove(&key);
+                }
+            }
+            for (path, doc) in &self.docs {
+                if doc.client_key() != key {
+                    continue;
+                }
+                for pulled in [false, true] {
+                    let _ = self.diagnostics_tx.send_to_ui(DiagnosticsUpdate {
+                        path: path.clone(),
+                        server: SERVER.into(),
+                        diagnostics: Vec::new(),
+                        pulled,
+                    });
+                }
+            }
+            for managed in retired {
+                let mut client = managed.client.lock().await;
+                if !client.has_exited() {
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(3), client.shutdown())
+                            .await;
+                }
+            }
+            self.publish_capabilities_for_key(&key);
+        }
+        if changed {
+            self.publish_running_servers();
+        }
     }
 }
 
@@ -254,34 +431,89 @@ mod tests {
     }
 
     #[test]
-    fn the_linter_requires_consent_and_disappears_when_the_config_is_removed() {
+    fn project_detection_discovers_nested_file_configs_and_disambiguates_consent_prompts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        dependency(root);
+        let nested_cfg = src.join(".eslintrc.json");
+        fs::write(&nested_cfg, "{}").unwrap();
+        let file = src.join("a.js");
+        fs::write(&file, "").unwrap();
+
+        // A root-only lookup misses src/.eslintrc.json, while file-anchored lookup finds it.
+        assert!(Project::find(root, root, &[]).is_none());
+        let found = Project::find_for_file(root, &file, root, &[]).unwrap();
+        assert_eq!(found.root, root);
+        assert_eq!(found.config, nested_cfg);
+        assert_eq!(found.modules, root.join("node_modules"));
+
+        // Sibling projects sharing an ancestor config produce distinct prompts.
+        fs::write(root.join("eslint.config.js"), "").unwrap();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+        dependency(&pkg_a);
+        dependency(&pkg_b);
+        let proj_a = Project::find(&pkg_a, root, &[]).unwrap();
+        let proj_b = Project::find(&pkg_b, root, &[]).unwrap();
+        let prompt_a = proj_a.consent_prompt(root, &[]);
+        let prompt_b = proj_b.consent_prompt(root, &[]);
+        assert_ne!(prompt_a, prompt_b);
+        assert!(prompt_a.contains("packages/a"), "{prompt_a}");
+        assert!(
+            prompt_a.contains("packages/a/node_modules/eslint"),
+            "{prompt_a}"
+        );
+        assert!(prompt_b.contains("packages/b"), "{prompt_b}");
+        assert!(
+            prompt_b.contains("packages/b/node_modules/eslint"),
+            "{prompt_b}"
+        );
+    }
+
+    #[test]
+    fn the_linter_requires_consent_and_disappears_when_config_or_owner_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let nested = root.join("packages/web");
+        fs::create_dir_all(&nested).unwrap();
         dependency(root);
         let config = root.join("eslint.config.js");
         fs::write(&config, "").unwrap();
         let registry = ServerRegistry::with_defaults();
         let mut projects = Projects::default();
-        let names = |p: &Projects, ext: &str| {
+        let names = |p: &Projects, target: &Path, extra: &[PathBuf], ext: &str| {
             registry
                 .for_extension(ext)
                 .iter()
-                .filter(|s| p.allowed(s.name, root))
+                .filter(|s| p.allowed(s.name, target, root, extra))
                 .map(|s| s.name)
                 .collect::<Vec<_>>()
         };
         for ext in ["ts", "js", "tsx", "jsx"] {
-            assert_eq!(names(&projects, ext), ["vtsls"]);
+            assert_eq!(names(&projects, root, &[], ext), ["vtsls"]);
         }
         projects
             .approved
             .insert(root.into(), Project::find(root, root, &[]).unwrap());
+        projects
+            .approved
+            .insert(nested.clone(), Project::find(&nested, root, &[]).unwrap());
         for ext in ["ts", "js", "tsx", "jsx"] {
-            assert_eq!(names(&projects, ext), ["vtsls", SERVER]);
+            assert_eq!(names(&projects, root, &[], ext), ["vtsls", SERVER]);
         }
-        assert!(!projects.allowed(SERVER, &root.join("sub")));
+        // Adding nested as its own workspace root revokes eligibility for hoisted root package/config.
+        assert_eq!(names(&projects, &nested, &[], "ts"), ["vtsls", SERVER]);
+        assert_eq!(
+            names(&projects, &nested, std::slice::from_ref(&nested), "ts"),
+            ["vtsls"]
+        );
+        assert!(!projects.allowed(SERVER, &root.join("sub"), root, &[]));
         assert!(projects.defaults("vtsls", root).is_none());
         fs::remove_file(config).unwrap();
-        assert_eq!(names(&projects, "ts"), ["vtsls"]);
+        assert_eq!(names(&projects, root, &[], "ts"), ["vtsls"]);
     }
 }

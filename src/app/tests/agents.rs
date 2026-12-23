@@ -111,6 +111,7 @@ fn collab_participant_actions_rows_and_caret_colors() {
         ("grant:3", Some((ParticipantVerb::Grant, 3))),
         ("revoke:0", Some((ParticipantVerb::Revoke, 0))),
         ("kick:12", Some((ParticipantVerb::Kick, 12))),
+        ("deny:5", Some((ParticipantVerb::Deny, 5))),
         ("grant:", None),
         ("promote:1", None),
         ("grant", None),
@@ -1314,6 +1315,7 @@ fn fix_with_navigator_lands_on_the_diagnostic_and_refuses_without_a_seat() {
     let make_action = || {
         vec![crate::lsp::manager::CodeActionItem {
             title: String::from("Remove unused import"),
+            kind: None,
             server: String::from("rust-analyzer"),
             edits: Ok(Vec::new()),
             command: None,
@@ -2930,6 +2932,10 @@ fn closing_a_lane_guards_dirty_tabs_and_sheets_then_closes_clean_tabs_and_pane()
     app.editor.insert_str("edited ");
     app.split_editor();
     app.editor.open_pinned(&main_file).unwrap();
+    // A split inherits the edits. Close that duplicate to keep this
+    // exercise specific to the lane tab in the unfocused group.
+    let shared = app.editor.find_buffer_tab(&lane_file).unwrap();
+    app.request_close_tab(shared);
     assert!(!app.editor.editors.iter().any(|e| e.dirty));
     app.active_scm_root = lane.clone();
     app.close_worktree_lane();

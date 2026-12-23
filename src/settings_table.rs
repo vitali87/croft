@@ -138,6 +138,7 @@ pub static SETTINGS: &[Setting] = &[
     workspace("quick_open_preview"),
     user("vim_mode"),
     user("multi_cursor_persist"),
+    workspace("word_wrap").values(Values::OneOf(&["auto", "on", "off"])),
     workspace("render_whitespace").values(Values::OneOf(&["selection", "all", "none"])),
     workspace("rulers"),
     workspace("word_based_suggestions").values(Values::OneOf(&[
@@ -172,6 +173,7 @@ pub static SETTINGS: &[Setting] = &[
     user("config_sync_excluded_hosts"),
     user("config_sync_excluded_files"),
     user("fleet_groups"),
+    user("fleet_timeout_secs").values(Values::OptionalNumber),
     // An enum: free text such as `enabled` was saved and then ignored.
     user("code_scanning").values(Values::OneOf(&["off", "on", "prompt"])),
     user("lane_agent").values(Values::OptionalText),
@@ -192,6 +194,7 @@ pub static SETTINGS: &[Setting] = &[
         .applies(Applies::NextStart)
         .values(Values::Language),
     user("notifications"),
+    user("http_request_timeout_secs").values(Values::OptionalNumber),
 ];
 
 /// The row for `key`, if it is a setting.

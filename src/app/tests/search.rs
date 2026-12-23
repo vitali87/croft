@@ -1575,6 +1575,61 @@ fn replace_all_requires_confirmation_and_esc_cancels() {
     assert!(app.status.contains("replaced 2 occurrence"));
 }
 
+/// Search can read links to another project, but bulk writes only reach
+/// targets in explicit workspace roots. Open aliases refresh together.
+#[cfg(unix)]
+#[test]
+fn replace_all_names_external_links_and_rechecks_targets_on_confirmation() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let other = tmp.path().join("shared");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let local = root.join("local.txt");
+    let alias = root.join("alias.txt");
+    let remote = other.join("original.txt");
+    std::fs::write(&local, "red\n").unwrap();
+    std::fs::write(&remote, "red\n").unwrap();
+    symlink(&local, &alias).unwrap();
+    symlink(&remote, root.join("external.txt")).unwrap();
+    let mut app = App::new(root.clone()).unwrap();
+    app.editor.open_pinned(&alias).unwrap();
+    app.search.query = "red".into();
+    app.search.replace = "redder".into();
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((1, 1, 1)));
+    let notice = app.replace_all_skip_notice(1);
+    assert!(
+        notice.contains("external.txt") && notice.contains("outside"),
+        "{notice}"
+    );
+    app.confirm_pending_replace_all();
+    assert_eq!(app.editor.lines[0], "redder");
+    assert_eq!(std::fs::read_to_string(&remote).unwrap(), "red\n");
+    assert!(
+        app.status.contains("outside the workspace"),
+        "{}",
+        app.status
+    );
+
+    // Explicitly add the second root, then change a target after the count.
+    app.search.roots.push(other.clone());
+    app.search.run_query();
+    app.search.progress = SearchProgress::Finished;
+    app.run_search_replace_all();
+    assert_eq!(app.pending_replace_all, Some((2, 2, 0)));
+    let new_target = tmp.path().join("not-in-either.txt");
+    std::fs::write(&new_target, "red\n").unwrap();
+    std::fs::remove_file(root.join("external.txt")).unwrap();
+    symlink(&new_target, root.join("external.txt")).unwrap();
+    app.confirm_pending_replace_all();
+    assert_eq!(std::fs::read_to_string(&new_target).unwrap(), "red\n");
+    assert!(app.status.contains("outside the workspace"));
+}
+
 /// #1052: when Replace All rewrites an open clean tab alongside a skipped dirty
 /// tab (or non-UTF-8 file), the dirty file stays untouched on disk, the open
 /// clean tab reloads immediately as part of Replace All, a subsequent
@@ -1734,6 +1789,58 @@ fn editor_find_in_diff_counts_highlights_and_cycles_columns() {
         app.editor_find.as_ref().and_then(|s| s.match_index),
         Some(1)
     );
+}
+
+#[test]
+fn diff_find_keeps_active_match_and_bar_index_in_sync_across_whitespace_toggle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = App::new(tmp.path().to_path_buf()).unwrap();
+    let f1 = tmp.path().join("a.txt");
+    let f2 = tmp.path().join("b.txt");
+    // Wrapping the body in an `if` shifts indentation so Ignore Whitespace
+    // realigns display rows and changes where occurrences land.
+    std::fs::write(&f1, "needle top\nwork()\nneedle bottom\n").unwrap();
+    std::fs::write(
+        &f2,
+        "needle top\nif ready {\n    work()\n    needle bottom\n}\n",
+    )
+    .unwrap();
+    app.editor.open_diff(&f1, &f2).unwrap();
+    app.focus = Pane::Editor;
+    let backend = ratatui::backend::TestBackend::new(120, 30);
+    let mut term = ratatui::Terminal::new(backend).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+
+    app.open_editor_find();
+    app.editor_find_set_query(String::from("needle"));
+    // Advance to the last occurrence ("needle bottom" on the right side).
+    let total = app.editor_find.as_ref().unwrap().match_count;
+    assert!(total >= 4, "expected >=4 matches, got {total}");
+    for _ in 1..total {
+        app.editor_find_jump_next();
+    }
+    let before = app.editor.diff.as_ref().unwrap().find.active.unwrap();
+    assert_eq!(before.side, crate::widgets::diff::DiffSide::Right);
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(total));
+
+    // Toggle Ignore Whitespace (Off -> Leading): active highlight and find bar
+    // match_index must agree on the same realigned occurrence.
+    app.diff_cycle_whitespace_mode();
+    let diff = app.editor.diff.as_ref().unwrap();
+    let after = diff.find.active.expect("active match preserved");
+    let hits = diff.find_matches("needle", diff.find.opts);
+    let expected_pos = hits.iter().position(|&m| m == after).unwrap();
+    assert_eq!(after.side, before.side);
+    assert_eq!(
+        app.editor_find.as_ref().unwrap().match_index,
+        Some(expected_pos + 1),
+        "find bar match_index must agree with active highlight after realignment"
+    );
+    assert_eq!(app.diff_find_current_pos(), expected_pos);
+
+    // Find Next wraps cleanly from the synchronized position to match 1.
+    app.editor_find_jump_next();
+    assert_eq!(app.editor_find.as_ref().unwrap().match_index, Some(1));
 }
 
 #[test]

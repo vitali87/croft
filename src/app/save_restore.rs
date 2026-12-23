@@ -275,6 +275,10 @@ impl App {
                 if new {
                     self.status =
                         format!("New file {}: saving creates it", self.status_path(&path));
+                } else if let Some(status) =
+                    self.editor.fallback_open_status(self.status_path(&path))
+                {
+                    self.status = status;
                 }
                 // Launch is not a user focus gesture: collapsing here would
                 // hide the sidebar before the user has interacted at all
@@ -366,6 +370,7 @@ impl App {
                 dirty,
                 unsaved_text,
                 sheet_cells: Vec::new(),
+                sheet_formulas: Vec::new(),
                 workbook_coordinates: false,
             });
         }
@@ -414,6 +419,7 @@ impl App {
                     dirty: true,
                     unsaved_text: unsaved,
                     sheet_cells: Vec::new(),
+                    sheet_formulas: Vec::new(),
                     workbook_coordinates: false,
                 });
             }
@@ -462,6 +468,11 @@ impl App {
             if has_cells && !unapplied.is_empty() {
                 let mut kept = tab.clone();
                 kept.sheet_cells = unapplied;
+                kept.sheet_formulas.retain(|(sheet, row, col, _)| {
+                    kept.sheet_cells
+                        .iter()
+                        .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                });
                 left.push(kept);
             }
         }
@@ -692,8 +703,12 @@ impl App {
         if ed.sheet.is_some() {
             // A grid's edits go back into the grid (#1593); the text side
             // of a sheet tab is never its content.
-            let unapplied =
-                ed.restore_sheet_edits(unsaved, &tab.sheet_cells, tab.workbook_coordinates);
+            let unapplied = ed.restore_sheet_edits_with_formulas(
+                unsaved,
+                &tab.sheet_cells,
+                &tab.sheet_formulas,
+                tab.workbook_coordinates,
+            );
             return Some((ed, unapplied));
         }
         if tab.dirty && !tab.sheet_cells.is_empty() {
@@ -1050,7 +1065,7 @@ impl App {
         // reports a disk conflict, as two split panes of a live file do.
         let settled = self.sync_symbol_views();
         let mirrored: Vec<PathBuf> = self
-            .symbol_view_paths()
+            .shared_buffer_paths()
             .into_iter()
             .filter(|p| !self.symbol_path_is_live(p))
             .collect();
@@ -2108,8 +2123,10 @@ impl App {
     }
 
     /// Close the focused group's tab at `idx`: at once when it holds nothing
-    /// unsaved, through the prompt when it does.
+    /// unsaved (or another open view mirrors the same unsaved edits, #1020),
+    /// through the prompt when it does.
     pub(super) fn request_close_tab(&mut self, idx: usize) {
+        self.sync_symbol_views();
         let path = self.editor.tab_path(idx);
         self.guard_unsaved(UnsavedExit::CloseTab { idx, path });
     }
@@ -2244,7 +2261,7 @@ impl App {
                     && other.dirty
                     && other.path.is_some()
                     && other.path == ed.path
-                    && other.lines == ed.lines
+                    && other.same_document(ed)
             })
     }
 
@@ -2660,6 +2677,12 @@ impl App {
                     let all = unapplied.len() == buffer.tab.sheet_cells.len();
                     let mut kept = buffer.clone();
                     kept.tab.sheet_cells = unapplied;
+                    kept.tab.sheet_formulas.retain(|(sheet, row, col, _)| {
+                        kept.tab
+                            .sheet_cells
+                            .iter()
+                            .any(|(s, r, c, _)| s == sheet && r == row && c == col)
+                    });
                     held.push(kept);
                     if all {
                         continue;
@@ -2953,6 +2976,7 @@ impl App {
         }
         match self.editor.revert_as_undo_step() {
             Ok(()) => {
+                self.sync_symbol_views();
                 self.sync_open_file_poll_mtime();
                 self.status = format!("Reverted {name}");
             }

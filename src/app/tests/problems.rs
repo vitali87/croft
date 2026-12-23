@@ -198,14 +198,17 @@ fn sync_markdown_lint_handles_split_panes_equal_seq_and_inactive_groups() {
     );
     assert!(!app.sync_markdown_lint(), "and it stays settled");
 
-    // Bring the left pane to the exact same edit_seq with harmless text.
+    // Make an independent edit before the next sync (#1020). Ordinary
+    // typing now mirrors, but divergent edits with matching counters are
+    // still possible when two updates arrive between ticks.
     let seq_bad = app.editor.edit_seq;
-    app.focus_editor_group(true);
-    app.editor.cursor_row = 2;
-    app.editor.cursor_col = 5;
-    while app.editor.edit_seq < seq_bad {
-        app.editor.insert_char('!');
+    let left = app.editor_layout.inactive_groups_mut().next().unwrap();
+    left.cursor_row = 2;
+    left.cursor_col = 5;
+    while left.edit_seq < seq_bad {
+        left.insert_char('!');
     }
+    app.focus_editor_group(true);
     assert_eq!(app.editor.edit_seq, seq_bad, "same seq, different text");
     assert!(!app.editor.lines.iter().any(|l| l.starts_with("#B")));
 

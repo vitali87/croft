@@ -112,6 +112,19 @@ flat keys on the matching platform only:
 A remote croft is a real Linux build, so the `"linux"` block is also what
 applies over `croft remote`.
 
+## Word wrap and the minimap
+
+In **Preferences → Open Settings**, search for **Word Wrap** or **Minimap**.
+Word Wrap cycles through `auto` (wrap Markdown only), `on` and `off`.
+Set `"word_wrap": "on"` to wrap long lines by default. A language block
+can override this. Alt+Z toggles wrapping for the active tab until you
+reopen the file or change its default.
+
+The Minimap row and Customize Layout share `layout.minimap` in your user
+settings. To start with the minimap hidden, set `"layout": {"minimap": false}`.
+The profile importer maps VS Code's `editor.minimap.enabled` there and
+keeps any existing choice. Workspace files cannot change your layout.
+
 ## What workspace layers may set
 
 Workspace files (4–6 above) are repo-controlled input: cloning a repo must
@@ -120,17 +133,21 @@ allowlist — appearance and editor/terminal behavior:
 
 `theme`, `format_on_save`, `code_actions_on_save`, `default_formatter`, `language_formatters` (the formatter a project names,
 which croft runs only when it has it), `insert_final_newline`, `trim_trailing_whitespace`, `trim_final_newlines`, `format_on_type`, `auto_save`, `auto_save_on_focus_change`,
-`render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
+`word_wrap`, `render_whitespace`, `rulers`, `word_based_suggestions`, `disable_inline_blame`, `disable_auto_close_pairs`, `disable_paste_reindent`, `disable_quick_suggestions`,
 `disable_inline_values`, `disable_save_before_debug`, `quick_open_preview`, `disable_bracket_colors`, `disable_indent_guides`, `line_numbers`,
 `disable_inlay_hints`, `copy_on_select`, `disable_log_highlight`, `explorer_views`,
 `disable_compact_folders`, `files_exclude`, `search_exclude`, `files_associations`, `languages` (only its
 per-language editor keys; see below), `files_encoding`, `json_schemas` and `yaml_schemas`.
 
-Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `code_scanning`, `lane_agent`,
-`mcp_tool_fingerprints`, `host_accents`, `notifications`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
+Everything else — `disabled_extensions`, `mcp_consented`, `disable_remote_offer`, `remote_offer_excluded_hosts`, `config_sync_excluded_hosts`, `config_sync_excluded_files`, `fleet_groups`, `fleet_timeout_secs`, `code_scanning`, `lane_agent`,
+`mcp_tool_fingerprints`, `host_accents`, `notifications`, `http_request_timeout_secs`, `screen_reader`, `screen_reader_command`, `software_cursor_blink`, `codeql_cli_path`, `locale`, `terminal_multiline_paste_warning`,
 `disable_secret_redaction` (a repo cannot turn off the masking of secrets in your terminal), and any future key not explicitly
 allowlisted — is ignored from workspace layers with a visible warning.
 Extending the allowlist is a deliberate review decision, not a default.
+
+## Fleet Run
+
+Set `fleet_timeout_secs` in your user settings to change the 30-second limit per host. Use `0` for no deadline. The **Terminal: Fleet Run** prompt accepts an optional duration, for example `web,db [2m]: uptime` or `localhost [0]: make test`. Use seconds (`45` or `45s`), minutes or hours, up to 24 hours per run. The override applies only to that run. Press `c` in the Fleet tab to cancel and keep partial output. SSH runs in a remote terminal with empty stdin. After cancellation or a timeout, check the host before retrying since detached processes can outlive the connection.
 
 ## The `.vscode/settings.json` subset
 
@@ -155,6 +172,7 @@ setting means the same thing on either path.
 | `files.autoSave: "afterDelay"` | `auto_save: true` |
 | `files.autoSave: "onFocusChange"` / `"onWindowChange"` | `auto_save_on_focus_change: true` |
 | `files.autoSave: "off"` | both auto-save modes off |
+| `editor.wordWrap` | `word_wrap` (`on` or `off`) |
 | `editor.renderWhitespace` | `render_whitespace` (`none` / `selection` / `all`; VS Code's `boundary` and `trailing` have no croft mode and map to `none`) |
 | `editor.rulers` | `rulers` (columns such as `[80, 100]`; the object form `{ "column": 100, "color": … }` keeps its column, and croft draws every ruler in one colour) |
 | `editor.wordBasedSuggestions` | `word_based_suggestions` (`off` / `currentDocument` / `matchingDocuments` / `allDocuments`; the older `true` / `false` map to `matchingDocuments` / `off`) |
@@ -285,7 +303,7 @@ Code's language id (`python`, `c`, `cpp`, `rust`, `markdown`,
 }
 ```
 
-- A block may set `format_on_save`, `code_actions_on_save`, `format_on_type`, `render_whitespace`,
+- A block may set `format_on_save`, `code_actions_on_save`, `format_on_type`, `word_wrap`, `render_whitespace`,
   `disable_inlay_hints` and `disable_auto_close_pairs`; any other key in it
   is ignored.
 - Blocks merge across layers a setting at a time: a workspace's
@@ -316,6 +334,19 @@ All). All are off by default, as in VS Code, and need no `.editorconfig`:
   wins over the setting for its files, whether it turns the clean-up on or
   off.
 - All three appear in **Preferences: Open Settings (UI)**.
+
+## HTTP requests
+
+`http_request_timeout_secs` sets a deadline in whole seconds for a `.http` or
+`.rest` request. The default is 30. Use `0` to disable the deadline. Positive
+values are capped at 86,400 seconds (one day). This setting applies to the
+next request and belongs in your user settings.
+
+Put `# @timeout 120` above the request line in a `###` block for a two-minute
+deadline on that request alone. The last valid directive in the block wins.
+To stop waiting, press `Esc` in the editor, click **Sending** in the status bar
+or run **HTTP: Cancel Request**. Cancelling disconnects the client. The
+server may already have acted on the request.
 
 ## Column Select chords
 
@@ -514,6 +545,24 @@ A file without one opens in, first to last:
 `croft remote <host>` pushes your `keybindings.json`, `snippets.json`,
 `triggers.json`, `matchers.json` and `macros.json` to the remote's
 `~/.config/croft/` on connect, only when their content differs (#262).
+
+### Dev containers
+
+`croft devcontainer` sends the same five files and the filtered
+`config.synced.json` layer on each attach, before `postAttachCommand`.
+The receiver runs as `remoteUser` or the container's default user. It
+writes to that user's croft config directory, respecting `XDG_CONFIG_HOME`.
+A dismissed terminal warning stays dismissed for this terminal session.
+MCP consent, tool fingerprints and the original `config.json` stay on the host.
+
+Existing files that differ on first attach and files edited in the container
+are kept. To accept the host copy, move the container copy aside and
+reattach. Croft checks again on each attach. Deleting a file on the host
+does not delete a container copy.
+
+To opt out, add `"devcontainer"` to `config_sync_excluded_hosts`.
+`config_sync_excluded_files` applies here too. Excluding `config.synced.json`
+also keeps the terminal warning preference local.
 
 ### Theme and editor toggles
 

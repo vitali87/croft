@@ -3,13 +3,10 @@
 
 use super::*;
 
-/// How long one host gets in a fleet run (#363).
-///
-/// A ceiling on the CONNECT and a wall-clock bound on the whole thing: the
-/// issue's criterion is that a host which times out shows red without
-/// delaying the others, and only the second bound delivers that for a host
-/// that connects and then hangs.
-pub(super) const FLEET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Default per-host timeout for a fleet run (#363, #1040). Can be overridden
+/// via `fleet_timeout_secs` in config.json (`0` = no limit) or per-run via
+/// `hosts [60s]: command`.
+pub(super) const FLEET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What "open shell here" types for a fleet target (#363): nothing for
 /// localhost (the pane is already a shell there), `docker exec -it` for a
@@ -249,7 +246,10 @@ impl App {
     pub(super) fn say_why_test_runs_ended(&mut self) -> bool {
         let mut changed = false;
         if self.testing.take_refusal() {
-            self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+            self.status = crate::testing::registry::no_runner_status_for(
+                &self.extensions_dir(),
+                &self.active_test_root,
+            );
             changed = true;
         }
         if self.testing.take_cancelled() {
@@ -300,7 +300,10 @@ impl App {
         {
             return true;
         }
-        self.status = String::from(crate::testing::NO_RUNNER_STATUS);
+        self.status = crate::testing::registry::no_runner_status_for(
+            &self.extensions_dir(),
+            &self.active_test_root,
+        );
         false
     }
 
@@ -328,6 +331,7 @@ impl App {
     /// Discovering the new root is the caller's.
     pub(super) fn reset_testing_to(&mut self, root: PathBuf) {
         self.active_test_root = root.clone();
+        self.coverage_install = None;
         self.test_worker.set_root(root);
         self.testing.reset();
         // The old root's run will never report its end (#856).
@@ -339,6 +343,67 @@ impl App {
         self.pending_test_debug = None;
         // Its names belong to the old project (#1535).
         self.last_test_run = None;
+        self.sync_test_failure_diagnostics();
+    }
+
+    /// Replace this runner's diagnostics, retaining any reports from
+    /// language servers and any cases outside a scoped rerun.
+    fn sync_test_failure_diagnostics(&mut self) -> bool {
+        use crate::lsp::manager::{Diagnostic, DiagnosticSeverity};
+        let mut by_file = std::collections::BTreeMap::<PathBuf, Vec<Diagnostic>>::new();
+        for name in self.testing.failed_names() {
+            let Some(failure) = self.testing.failure(&name) else {
+                continue;
+            };
+            let Some((file, line)) = &failure.site else {
+                continue;
+            };
+            let row = line.saturating_sub(1);
+            by_file.entry(file.clone()).or_default().push(Diagnostic {
+                start_line: row,
+                start_char: 0,
+                end_line: row,
+                end_char: u16::MAX as u32,
+                severity: DiagnosticSeverity::Error,
+                message: format!("{}: {}", crate::testing::leaf_name(&name), failure.reason),
+                tags: Default::default(),
+                code: None,
+                origin: None,
+            });
+        }
+        let mut affected = Vec::new();
+        for (path, sources) in &mut self.lsp.diagnostics {
+            if let Some(old) = sources.get(TEST_RUNNER_DIAG_SOURCE) {
+                if by_file.get(path) == Some(old) {
+                    by_file.remove(path);
+                } else {
+                    sources.remove(TEST_RUNNER_DIAG_SOURCE);
+                    if !by_file.contains_key(path) {
+                        affected.push(path.clone());
+                    }
+                }
+            }
+        }
+        self.lsp
+            .diagnostics
+            .retain(|_, sources| !sources.is_empty());
+        for (file, diags) in by_file {
+            affected.push(file.clone());
+            self.lsp
+                .diagnostics
+                .entry(file)
+                .or_default()
+                .insert(TEST_RUNNER_DIAG_SOURCE.into(), diags);
+        }
+        if affected.is_empty() {
+            return false;
+        }
+        for path in &affected {
+            self.show_merged_diagnostics(path);
+        }
+        self.rebuild_problems();
+        self.refresh_problems_badge();
+        true
     }
 
     /// Run everything with the runner's coverage tool (#263). Results
@@ -366,7 +431,7 @@ impl App {
                 self.status = format!(
                     "Coverage needs {tool}: run \"Testing: Install Coverage Tool\" ({install})"
                 );
-                self.coverage_install = Some(install);
+                self.coverage_install = Some((tool, install));
                 changed = true;
             }
             Some(CoverageError::NoReport) => {
@@ -381,6 +446,7 @@ impl App {
         }
         let fresh = self.testing.take_coverage_fresh();
         if fresh {
+            self.coverage_install = None;
             self.coverage_at = Some(std::time::SystemTime::now());
             if let Some(pct) = self.testing.coverage.as_ref().and_then(|c| c.percent()) {
                 self.status = format!("Coverage: {pct:.0}% of lines");
@@ -443,21 +509,36 @@ impl App {
         }
     }
 
+    /// Recompute the pending coverage install command against the active test
+    /// root so a retry picks up a `.venv` created by an earlier attempt (#973).
+    pub(super) fn resolve_coverage_install(&mut self) -> Option<(&'static str, String)> {
+        let (tool, stored) = self.coverage_install.clone()?;
+        let command =
+            crate::testing::worker::refresh_coverage_install(tool, &self.active_test_root)
+                .unwrap_or(stored);
+        self.coverage_install = Some((tool, command.clone()));
+        Some((tool, command))
+    }
+
     /// Install the runner's coverage tool in a terminal pane, where its
     /// output and any prompt are visible.
     pub(super) fn install_coverage_tool(&mut self) {
-        let Some(command) = self.coverage_install.clone() else {
+        let Some((tool, command)) = self.resolve_coverage_install() else {
             self.status = String::from("No coverage tool is missing");
             return;
         };
         match crate::widgets::terminal::PtyTerminal::new(&self.active_test_root) {
             Ok(mut term) => {
+                let uid = term.uid();
                 term.set_manual_name(Some(String::from("coverage install")));
                 term.write_input(format!("{command}\r").as_bytes());
                 self.insert_terminal(term);
                 self.show_terminal = true;
                 self.focus_pane(Pane::Terminal);
                 self.status = format!("Installing: {command}");
+                // Track the install pane's completion so "Installing: ..."
+                // settles to finished/failed once the command exits (#973).
+                self.await_pane_outcome(uid, format!("{tool} install"));
             }
             Err(e) => self.status = format!("Could not open a terminal: {e}"),
         }
@@ -489,6 +570,9 @@ impl App {
         // "Running …" status (#856).
         let finished = self.testing.take_finished();
         let mut changed = self.announce_test_run_end(finished);
+        if finished.is_some() {
+            changed |= self.sync_test_failure_diagnostics();
+        }
         self.speak_test_run_end(finished, changed);
         if let Some(ok) = finished
             && self.testing.watch.finished(ok) == WatchNotice::NewlyRed
@@ -588,11 +672,31 @@ impl App {
     /// a whole-workspace walk, so it runs on a background thread and the jump
     /// lands via the drain in [`Self::sync_explorer_panels`].
     pub(super) fn jump_to_test_source(&mut self, name: String) {
+        if let Some(failure) = self.testing.failure(&name)
+            && let Some((file, line)) = &failure.site
+        {
+            let status = format!(
+                "Failed {}: {}",
+                crate::testing::leaf_name(&name),
+                failure.reason
+            );
+            self.go_to_definition(file.clone(), line.saturating_sub(1), 0);
+            self.status = status;
+            return;
+        }
         let root = self.active_test_root.clone();
+        let cargo_source = self.testing.cargo_source(&name).map(Path::to_owned);
         let tx = self.test_jump_tx.clone();
         self.status = format!("Locating test {name}");
         std::thread::spawn(move || {
-            let hit = crate::testing::locate::find_test_source(&root, &name);
+            use crate::testing::locate::{find_cargo_test_source, find_test_source};
+            let hit = if let Some(path) = cargo_source
+                && let Some((_, test)) = name.split_once("::")
+            {
+                find_cargo_test_source(&path, test).or_else(|| find_test_source(&root, test))
+            } else {
+                find_test_source(&root, &name)
+            };
             let _ = tx.send((root, name, hit));
         });
     }
@@ -724,7 +828,10 @@ impl App {
         let (run, exact) = if let Some(py) = self.pytest_node_for_active_editor(&name, def_row) {
             py
         } else {
-            match self.testing.sole_case_with_leaf(&name) {
+            match self
+                .testing
+                .case_at_file(&name, self.editor.path.as_deref())
+            {
                 Some(full) => (full, true),
                 None => (name, false),
             }
@@ -768,8 +875,19 @@ impl App {
             return;
         };
         let root = self.active_test_root.clone();
-        let suite = crate::testing::worker::runner_for(&self.extensions_dir(), &root)
-            .and_then(|runner| file_test_suite(runner, &root, &path));
+        let suite =
+            crate::testing::worker::runner_for(&self.extensions_dir(), &root).and_then(|runner| {
+                let suite = file_test_suite(runner, &root, &path);
+                if runner == crate::testing::worker::Runner::Cargo
+                    && let Some(target) = self.testing.cargo_target_for(&path)
+                {
+                    if self.testing.cargo_source(&format!("{target}::")) == Some(&path) {
+                        return Some(target.to_owned());
+                    }
+                    return suite.map(|s| format!("{target}::{s}"));
+                }
+                suite
+            });
         let Some(suite) = suite else {
             self.status = String::from(
                 "Run Tests in Current File: the runner cannot pick out this file's tests; use Run All Tests",
@@ -925,7 +1043,10 @@ impl App {
     }
 
     pub(super) fn run_test_at_cursor_with_coverage_now(&mut self, name: String) {
-        let (run, exact) = match self.testing.sole_case_with_leaf(&name) {
+        let (run, exact) = match self
+            .testing
+            .case_at_file(&name, self.editor.path.as_deref())
+        {
             Some(full) => (full, true),
             None => (name, false),
         };
@@ -1441,8 +1562,13 @@ impl App {
         known.extend(crate::fleet::local_targets_in(command, &self.fleet_groups));
         if no_ssh_hosts
             && !crate::fleet::split_request(command).is_some_and(|(spec, _)| {
-                spec.split(',')
-                    .any(|n| crate::fleet::is_local_target(n.trim()))
+                crate::fleet::strip_timeout_suffix(spec)
+                    .0
+                    .split(',')
+                    .any(|n| {
+                        crate::fleet::is_local_target(n.trim())
+                            || self.fleet_groups.contains_key(n.trim())
+                    })
             })
         {
             self.status = String::from(
@@ -1455,17 +1581,21 @@ impl App {
         // a confirmation saying "run on 5 hosts?" asks them to approve a list
         // they cannot see, which is not consent. `*` is how to say "all of
         // them" deliberately.
-        let (picked, command) =
-            match crate::fleet::parse_request_with_groups(command, &known, &self.fleet_groups) {
+        let (picked, command, timeout_override) =
+            match crate::fleet::parse_request_with_timeout(command, &known, &self.fleet_groups) {
                 Ok(parsed) => parsed,
                 Err(refusal) => {
                     self.status = refusal.message(&known);
                     return;
                 }
             };
+        let limit = timeout_override
+            .or_else(|| self.fleet_timeout_secs.map(std::time::Duration::from_secs))
+            .unwrap_or(FLEET_TIMEOUT);
+        let timeout = (!limit.is_zero()).then_some(limit);
         let hosts: Vec<String> = picked.into_iter().cloned().collect();
         if self.fleet_run.is_some() {
-            self.status = String::from("A fleet run is already in flight");
+            self.reopen_running_fleet();
             return;
         }
         crate::output::push(
@@ -1473,24 +1603,57 @@ impl App {
             crate::output::OutputLevel::Info,
             &format!("$ {command}   on {}", hosts.join(", ")),
         );
-        // Off the event loop: the run waits on the network for up to
-        // FLEET_TIMEOUT, and blocking the loop for that would freeze the
+        // Off the event loop: the run waits on the network for up to the
+        // chosen timeout, and blocking the loop for that would freeze the
         // editor — the user could not scroll, type, or cancel while their
         // fleet answered. It runs as the `fleet-run` job, collected on a
         // later tick.
         let host_count = hosts.len();
-        let command = command.to_string();
+        let hosts_for_view = hosts.clone();
         self.fleet_command = command.clone();
-        let job = crate::jobs::Job::spawn("fleet-run", crate::jobs::Start::Now, move || {
-            crate::fleet::run_on_hosts(&hosts, &command, FLEET_TIMEOUT)
-        });
+        let job = crate::jobs::Job::spawn_cancellable(
+            "fleet-run",
+            crate::jobs::Start::Now,
+            move |cancel| {
+                crate::fleet::run_on_hosts_stoppable(&hosts, &command, timeout, Some(cancel))
+            },
+        );
         match job {
             Ok(job) => {
                 self.fleet_run = Some(job);
-                self.status = format!("Fleet: running on {host_count} hosts…");
+                self.fleet_hosts = hosts_for_view.clone();
+                self.fleet_timeout = timeout;
+                self.editor
+                    .open_fleet(crate::widgets::fleet::FleetView::running(
+                        self.fleet_command.clone(),
+                        &hosts_for_view,
+                        timeout,
+                    ));
+                self.focus_pane(Pane::Editor);
+                let noun = if host_count == 1 { "host" } else { "hosts" };
+                self.status =
+                    format!("Fleet: running on {host_count} {noun}\u{2026} (c to cancel)");
             }
             Err(e) => self.status = format!("Could not start the fleet run: {e}"),
         }
+    }
+
+    /// Reopen and focus the live Fleet tab when a run is already in flight so
+    /// closing the tab never strands an active run without its `c` cancel path
+    /// (#1040).
+    pub(super) fn reopen_running_fleet(&mut self) -> bool {
+        if self.fleet_run.is_none() {
+            return false;
+        }
+        self.editor
+            .open_fleet(crate::widgets::fleet::FleetView::running(
+                self.fleet_command.clone(),
+                &self.fleet_hosts,
+                self.fleet_timeout,
+            ));
+        self.focus_pane(Pane::Editor);
+        self.status = String::from("A fleet run is already in flight (c to cancel)");
+        true
     }
 
     /// Report a finished fleet run, if one arrived (#363).
@@ -1506,6 +1669,17 @@ impl App {
             // says why this one has no results.
             Some(crate::jobs::Poll::Died) => {
                 self.fleet_run = None;
+                self.fleet_hosts.clear();
+                self.fleet_timeout = None;
+                if let Some(view) = self.editor.fleet.as_mut()
+                    && view.running
+                {
+                    view.running = false;
+                    for r in &mut view.results {
+                        r.status = crate::fleet::HostStatus::Failed;
+                        r.output = String::from("the fleet run stopped without results");
+                    }
+                }
                 crate::output::push(
                     crate::output::CHANNEL_FLEET,
                     crate::output::OutputLevel::Error,
@@ -1515,12 +1689,16 @@ impl App {
             }
             Some(crate::jobs::Poll::Done(results)) => {
                 self.fleet_run = None;
+                self.fleet_hosts.clear();
+                self.fleet_timeout = None;
                 results
             }
         };
         let reference = crate::fleet::reference_output(&results).map(String::from);
         for r in &results {
             let mark = match (r.ok(), Some(r.output.as_str()) == reference.as_deref()) {
+                (false, _) if r.status == crate::fleet::HostStatus::TimedOut => "TIMEOUT",
+                (false, _) if r.status == crate::fleet::HostStatus::Cancelled => "CANCELLED",
                 (false, _) => "FAILED",
                 (true, true) => "same",
                 (true, false) => "DIFFERS",
@@ -1561,6 +1739,16 @@ impl App {
             &summary.line(),
         );
         self.status = format!("Fleet: {}", summary.line());
+        if results.iter().any(|r| {
+            r.host != "localhost"
+                && matches!(
+                    r.status,
+                    crate::fleet::HostStatus::TimedOut | crate::fleet::HostStatus::Cancelled
+                )
+        }) {
+            self.status
+                .push_str(" · Check the host before retrying. The command may still be running.");
+        }
         // The tiles (#363); OUTPUT keeps the text record above.
         self.editor
             .open_fleet(crate::widgets::fleet::FleetView::new(
@@ -1582,6 +1770,13 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => view.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => view.move_selection(-cols),
             KeyCode::Down | KeyCode::Char('j') => view.move_selection(cols),
+            KeyCode::Char('c') if view.running && key.modifiers.is_empty() => {
+                if let Some(job) = &self.fleet_run {
+                    job.request_stop();
+                    self.status = String::from("Fleet: cancelling run\u{2026}");
+                }
+            }
+            KeyCode::Char('d' | 'r' | 's') | KeyCode::Enter if view.running => {}
             KeyCode::Char('d') => view.diff_mode = !view.diff_mode,
             KeyCode::Char('r') => {
                 view.toggle_reference();
@@ -1593,8 +1788,15 @@ impl App {
             KeyCode::Char('s') => self.save_fleet_capture(),
             KeyCode::Enter => self.open_fleet_shell(),
             KeyCode::Esc | KeyCode::Char('q') => {
+                let still_running = self.fleet_run.is_some();
                 self.editor.close_active();
-                self.status = String::from("Closed the fleet results");
+                self.status = if still_running {
+                    String::from(
+                        "Closed the fleet tab (run still in flight — run Terminal: Fleet Run to reopen or cancel)",
+                    )
+                } else {
+                    String::from("Closed the fleet results")
+                };
             }
             _ => {}
         }
@@ -1652,6 +1854,7 @@ impl App {
     /// runs on a worker thread and [`Self::drain_http_responses`] opens the
     /// response tab when it lands.
     pub(crate) fn send_http_request_under_caret(&mut self) {
+        use crate::idle_wait::SendToUi;
         let Some((req, resolved, path)) = self.http_request_under_caret() else {
             return;
         };
@@ -1662,14 +1865,18 @@ impl App {
         // History records the RAW line: what the user wrote, secrets still
         // folded inside their {{names}}.
         let raw_line = format!("{} {}", req.method, req.url);
+        let timeout =
+            crate::http_file::effective_timeout(req.timeout_secs, self.http_request_timeout_secs);
+        let cancel = crate::net::RequestCancel::default();
+        let worker_cancel = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let file = path.clone();
         let line = raw_line.clone();
         let spawned = std::thread::Builder::new()
             .name(String::from("croft-http"))
             .spawn(move || {
-                let result = crate::http_file::send(&resolved, crate::http_file::REQUEST_TIMEOUT);
-                let _ = tx.send(HttpRunOutcome {
+                let result = crate::http_file::send(&resolved, timeout, worker_cancel);
+                let _ = tx.send_to_ui(HttpRunOutcome {
                     file,
                     raw_line: line,
                     result,
@@ -1679,8 +1886,24 @@ impl App {
             self.status = String::from("HTTP: could not start the request worker");
             return;
         }
-        self.http_run = Some(rx);
-        self.status = format!("Sending {raw_line}");
+        self.http_run = Some(HttpRun {
+            rx,
+            raw_line: raw_line.clone(),
+            started: std::time::Instant::now(),
+            cancel,
+        });
+        self.status = format!("Sending {raw_line} (Esc to cancel)");
+    }
+
+    /// HTTP: Cancel Request (#1086): abort an in-flight `.http`/`.rest`
+    /// request immediately, dropping the waiting handle so the response tab
+    /// never opens and another request can start right away.
+    pub(crate) fn cancel_http_request(&mut self) {
+        let Some(run) = self.http_run.take() else {
+            self.status = String::from("No HTTP request is in flight");
+            return;
+        };
+        self.status = format!("HTTP: {} cancelled", run.raw_line);
     }
 
     /// `.http` (#370): put the request under the caret on the clipboard as
@@ -1804,10 +2027,10 @@ impl App {
     /// a text document with status/headers as comments, or the image
     /// itself. Returns whether a repaint is due.
     pub fn drain_http_responses(&mut self) -> bool {
-        let Some(rx) = self.http_run.as_ref() else {
+        let Some(run) = self.http_run.as_ref() else {
             return false;
         };
-        let outcome = match rx.try_recv() {
+        let outcome = match run.rx.try_recv() {
             Ok(o) => o,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -2058,7 +2281,66 @@ impl App {
         if let Some((path, c)) = choice {
             self.open_kernel_picker(path, c.specs, Some(c.requested));
         }
-        changed
+        self.poll_notebook_input() || changed
+    }
+
+    /// A notebook must never replace a prompt or picker the user is
+    /// already using. Check again even on ticks without new kernel events.
+    fn poll_notebook_input(&mut self) -> bool {
+        use crate::widgets::input_prompt::{InputPrompt, InputPurpose};
+        if let Some(InputPurpose::NotebookInput { path, cell_id }) =
+            self.input_prompt.as_ref().map(|p| &p.purpose)
+        {
+            if self
+                .notebook_kernels
+                .get(path)
+                .and_then(|run| run.input_request.as_ref())
+                .is_some_and(|req| &req.cell_id == cell_id)
+            {
+                return false;
+            }
+            self.close_input_prompt();
+            return true;
+        }
+        let Some(path) = self.editor.path.as_ref() else {
+            return false;
+        };
+        let Some(req) = self
+            .notebook_kernels
+            .get(path)
+            .and_then(|run| run.input_request.as_ref())
+        else {
+            return false;
+        };
+        if self.popup_open() {
+            return false;
+        }
+        let question: String = req
+            .prompt
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(180)
+            .collect();
+        let title = if question.is_empty() {
+            String::from("Notebook input")
+        } else {
+            format!("Notebook input · {question}")
+        };
+        let mut prompt = InputPrompt::new(
+            InputPurpose::NotebookInput {
+                path: path.clone(),
+                cell_id: req.cell_id.clone(),
+            },
+            title,
+            "Enter to send, Esc to interrupt",
+        )
+        .allowing_blank();
+        if req.password {
+            prompt = prompt.masked();
+        }
+        self.open_input_prompt(prompt);
+        true
     }
 
     /// Notebook: Select Kernel (#1377): ask the bridge which kernels are
@@ -2886,7 +3168,9 @@ pub(super) fn file_test_suite(
                 _ => Some(module.replace('/', "::")),
             }
         }
-        Runner::Vitest | Runner::Jest => None,
+        Runner::Vitest | Runner::Jest | Runner::NodeTest | Runner::Mocha | Runner::NpmScript => {
+            None
+        }
     }
 }
 
@@ -2985,6 +3269,10 @@ pub(super) const LIVE_RUN_STOPPED: &str =
 
 /// The status when the test runner crashed with a run in flight (#2592).
 pub(super) const TEST_RUNNER_CRASHED: &str = "Test run stopped: the test runner crashed";
+
+/// Diagnostic source name under which failed-test assertion locations and
+/// reasons are published to PROBLEMS and open editors (#982).
+const TEST_RUNNER_DIAG_SOURCE: &str = "Test Runner";
 
 /// The status when the test runner crashed again soon after a restart and
 /// waits for the next run to start it (#2592).
